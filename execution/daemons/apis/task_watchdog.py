@@ -48,6 +48,7 @@ _REPO_ROOT = _Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_REPO_ROOT))
 
+from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import (  # noqa: E402
     MAX_ATTEMPTS,
     TaskStatus,
@@ -202,6 +203,27 @@ class TaskWatchdog:
             log.warning("[watchdog] Fly in-flight guard failed for %s, skipping it: %s", entity_id, exc)
             return True
 
+    def _moved_since_listing(self, entity_id: str, listed_status: str) -> bool:
+        """True when the live task no longer has the listed status, or cannot
+        be read.
+
+        A pass decides from one listing, and each retry waits for a whole
+        dispatch, so a later row may be minutes old. A task parked in the
+        backlog, closed or otherwise moved since then gets no write, notice or
+        dispatch; an unreadable one is left for the next pass.
+        """
+        live = _read_live(entity_id)
+        if live is not None and normalize(live.get("status")) == normalize(
+            listed_status
+        ):
+            return False
+        log.info(
+            "[watchdog] %s is no longer %s (or cannot be read) — leaving it",
+            entity_id,
+            normalize(listed_status),
+        )
+        return True
+
     # ── I/O (fail-open) ────────────────────────────────────────────────────
 
     async def sweep(self, notifier, dispatch_fn) -> dict:
@@ -218,6 +240,7 @@ class TaskWatchdog:
             "escalated": 0,
             "skipped_backoff": 0,
             "skipped_fly_in_flight": 0,
+            "skipped_moved": 0,
         }
         try:
             tasks = _query_tasks(QUERY_LIMIT)
@@ -243,6 +266,18 @@ class TaskWatchdog:
                 counts["skipped_fly_in_flight"] += 1
                 continue
 
+            # RETRY — respect backoff between attempts of the same task.
+            if action == WatchdogAction.RETRY and not self.should_retry_now(
+                entity_id, now
+            ):
+                counts["skipped_backoff"] += 1
+                continue
+
+            # Every action below writes: check the live record first.
+            if self._moved_since_listing(entity_id, status):
+                counts["skipped_moved"] += 1
+                continue
+
             if action == WatchdogAction.RECONCILE:
                 if _reconcile_completed_task(entity_id, snapshot):
                     counts["reconciled"] += 1
@@ -261,10 +296,6 @@ class TaskWatchdog:
                 self.forget(entity_id)
                 continue
 
-            # RETRY — respect backoff between attempts of the same task.
-            if not self.should_retry_now(entity_id, now):
-                counts["skipped_backoff"] += 1
-                continue
             n = self.record_retry(entity_id, now)
             log.info(
                 "[watchdog] re-dispatching %s (status=%s age=%ss attempt=%d/%d)",
@@ -340,6 +371,15 @@ def _reconcile_completed_task(entity_id: str, snapshot: dict) -> bool:
 
 
 # ── module-level I/O helpers ────────────────────────────────────────────────
+
+
+def _read_live(entity_id: str) -> dict | None:
+    """The task as it is now, or None when it cannot be read."""
+    try:
+        return fetch_task_snapshot(entity_id)
+    except Exception as exc:  # noqa: BLE001 — unreadable means leave it
+        log.warning("[watchdog] live read of %s failed: %s", entity_id, exc)
+        return None
 
 
 def _notify(notifier, entity_id: str, snapshot: dict, attempts: int) -> None:
