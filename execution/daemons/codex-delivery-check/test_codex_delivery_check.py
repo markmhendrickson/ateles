@@ -1499,3 +1499,33 @@ def test_scan_stops_at_total_without_a_further_request():
     r.scan_session_tasks()
     assert len(calls) == 2 * len(SESSION_WORDS)
     assert all(b["offset"] == 0 for b, _ in calls)
+
+
+# ── backlog: kept on purpose, alerts nobody ──────────────────────────────────
+
+
+def test_undated_session_task_alert_skips_backlog():
+    assert "backlog" not in cdc.open_task_statuses()
+    rows = [{"entity_id": "ent_backlog_8",
+             "snapshot": {"status": "backlog", "assigned_to": "session"}}]
+    assert cdc.undated_session_task_rows(rows) == []
+    rows[0]["snapshot"]["status"] = "pending"
+    assert cdc.undated_session_task_rows(rows) == rows
+
+
+@pytest.mark.parametrize("snap", [
+    {"status": "backlog", "due_date": "2026-11-25", "title": "overdue"},
+    {"status": "backlog", "due_date": "2026-11-30", "title": "blocked",
+     "blocked_reason": "no route/owner"},
+    {"status": " Backlog ", "due_date": "2026-11-28", "title": "due",
+     "assigned_to": "session"},
+])
+def test_dated_task_alerts_skip_backlog(snap):
+    rows = [{"entity_id": "ent_dated_1", "snapshot": snap}]
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    findings, _ = cdc.check_tasks(lambda off: (rows if off == 0 else [], False), now)
+    assert findings == [], [f.key for f in findings]
+    # The same row, pending, does alert: the skip is about backlog only.
+    rows[0]["snapshot"] = {**snap, "status": "pending"}
+    findings, _ = cdc.check_tasks(lambda off: (rows if off == 0 else [], False), now)
+    assert findings

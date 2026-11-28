@@ -70,6 +70,7 @@ from lib.daemon_runtime import (  # noqa: E402
 )
 from lib.daemon_runtime import label_gate  # noqa: E402
 from lib.daemon_runtime.neotoma_correct import correct_field  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import is_backlog  # noqa: E402
 from lib.notify import Notifier, Priority  # noqa: E402
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -475,6 +476,26 @@ def _snapshot_targets_neotoma_repo(snapshot: dict) -> bool:
 # ── Event handler ─────────────────────────────────────────────────────────────
 
 
+async def _live_task_snapshot(event: NeotomaEvent) -> dict | None:
+    """The task's live snapshot, or None when it cannot be read.
+
+    A snapshot `hydrate_snapshot` fetched itself is the live record. One the
+    stream embedded may predate a later correction (a reset to backlog), and
+    an unhydrated one is unknown; both are re-read before anything writes.
+    """
+    embedded = (event.raw or {}).get("snapshot")
+    if event.hydrated and not (isinstance(embedded, dict) and embedded):
+        return event.snapshot or {}
+    fresh = NeotomaEvent(
+        event_type=event.event_type,
+        entity_type=event.entity_type,
+        entity_id=event.entity_id,
+        action=event.action,
+    )
+    await hydrate_snapshot(fresh)
+    return fresh.snapshot if fresh.hydrated else None
+
+
 async def handle_event(event: NeotomaEvent, notifier: Notifier, grants: GrantChecker) -> None:
     """
     Handle a Neotoma SSE event.
@@ -499,16 +520,26 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier, grants: GrantChe
         title = snapshot.get("title", "(untitled)")
         log.info(f"[{DAEMON_NAME}] Task created: {title[:80]} ({entity_id})")
         if DUE_DATE_HYGIENE_ENABLED:
-            # An unread snapshot is {} — NOT "a task with no due date". Hygiene
-            # on it would write a default due date over the real one.
-            if not event.hydrated:
+            # Hygiene writes, so it acts only on the live record. A snapshot
+            # the stream embedded can predate a reset to backlog; an unread
+            # one is {} — NOT "a task with no due date".
+            live = await _live_task_snapshot(event)
+            if live is None:
                 log.warning(
-                    f"[{DAEMON_NAME}] task {entity_id} snapshot could not be read "
-                    "— skipping due-date hygiene rather than defaulting over "
+                    f"[{DAEMON_NAME}] task {entity_id} live record could not be "
+                    "read — skipping due-date hygiene rather than writing on "
                     "unknown fields"
                 )
+            elif is_backlog(live.get("status")):
+                # Parked by planning: a default due date would turn a kept
+                # task into due/overdue alerts, and inferred tags would decide
+                # its route when it is moved back to pending.
+                log.info(
+                    f"[{DAEMON_NAME}] task {entity_id} is in the backlog "
+                    "— skipping due-date hygiene"
+                )
             else:
-                await apply_due_date_hygiene(entity_id, snapshot)
+                await apply_due_date_hygiene(entity_id, live)
 
     elif entity_type == "issue" and action == "created":
         title = snapshot.get("title", "(untitled)")

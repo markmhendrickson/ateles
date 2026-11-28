@@ -451,3 +451,24 @@ def test_the_snapshot_and_its_version_come_from_one_read(monkeypatch):
     assert snap["status"] == "pending" and version == "c" * 64
     monkeypatch.setattr(gating, "fetch_task_record", lambda tid: None)
     assert gating.fetch_task_snapshot_and_version("ent_t") == (None, None)
+
+
+# ── backlog: kept, not dispatched ────────────────────────────────────────────
+
+
+def test_is_backlog_normalizes():
+    assert tl.is_backlog(" BackLog ") and not tl.is_backlog("pending")
+    assert not tl.is_backlog(None) and not tl.is_backlog("")
+
+
+def test_backlog_is_neither_terminal_nor_active():
+    assert not tl.is_terminal("backlog")
+    assert "backlog" not in tl.ACTIVE
+
+
+def test_backlog_leaves_only_by_an_explicit_move_or_by_closing():
+    assert can_transition("backlog", "pending")
+    assert can_transition("backlog", "declined")
+    assert can_transition("backlog", "superseded")
+    for automatic in ("routed", "in_progress", "executing", "awaiting_approval"):
+        assert not can_transition("backlog", automatic), automatic

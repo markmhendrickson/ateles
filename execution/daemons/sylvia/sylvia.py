@@ -52,6 +52,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
+from lib.daemon_runtime.task_lifecycle import is_backlog
 
 try:
     from lib.notify import Notifier
@@ -500,6 +501,12 @@ def process_recurring_tasks(
         status = str(fields.get("status") or "").lower()
         recurrence = str(fields.get("recurrence") or "")
         audience = str(fields.get("audience") or "agent").lower()
+
+        # Parked by planning: no calendar event, no reminder. The task stays in
+        # `tasks`, so import_calendar_tasks still matches its existing event
+        # and does not import a duplicate.
+        if is_backlog(status):
+            continue
 
         # Roll forward completed tasks whose due date has passed
         if status in ("done", "complete", "completed") and due_str:
