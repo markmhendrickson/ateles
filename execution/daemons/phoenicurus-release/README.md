@@ -210,7 +210,7 @@ When it is on, Apis (`execution/daemons/apis/release_review_approval.py`):
 - never sends a release pull request review to the merge path; the comment and
   email approval commands are refused for a release pull request too, and the
   email release approval (`/approve-release`, the `release_approve` trigger)
-  starts no publish at all: it sends a notice naming why instead;
+  starts no publish at all: it sends the refusal notice below instead;
 - publishes only when every condition holds, each read live at decision time:
   the review is the operator's (not a bot), is APPROVED on the current head, and
   its own comment box is empty (whitespace counts as empty); and the approval
@@ -255,22 +255,26 @@ When it is on, Apis (`execution/daemons/apis/release_review_approval.py`):
   run that prints one JSON result), so its report never mixes with Apis's
   output.
 
-Any condition that fails or cannot be read publishes nothing; Apis logs the
-reason, sends a notice, and posts one pull request comment as the App naming
-the condition. When the refusal is caused by the operator's own activity, both
-say plainly that this release pull request cannot be published by review once
-the operator has commented on it (or submitted any review other than an empty
-approval), and that the release then needs the operator's go relayed to the
-session running it. When a publish of the version was already started or is
-running, they say so and point to the release log and the package registry,
-without claiming nothing was released or asking for another approval. When a
-new approval cannot clear the condition (the pull request is no longer open,
-the release record is not `pending_approval`, something changed before
-publishing, the publish script is missing), they say what to check instead.
-Any other refusal names its own next step: once the condition is met, a new
-approving review on the current head with an empty comment box publishes it.
-An unexpected error during the check, or during the merge hold, refuses the
-same way and also raises a red alert.
+Any condition that fails or cannot be read starts no publish. Apis logs the
+reason, sends a notice, and posts one pull request comment as the App. Every
+refusal, every closed entrance (comment, email and email release approval) and
+every unexpected error raised before a publish start uses the same notice:
+
+> No new publish was started: <reason>. This notice does not say whether a
+> release of this version is already under way or done; check the release log
+> and the package registry. To release, give your go to the session running the
+> release.
+
+`<reason>` is a short factual phrase, for example "the pull request head is
+behind main" or "another approval of v1.2.3 is already being handled". A
+review or comment from the operator login other than a bare approval, or a
+dismissed review, gives the reason "the pull request carries a review or
+comment from the operator login other than a bare approval, or a dismissed
+review". The notice never says whether anything was released and never asks
+for another approval. An unexpected error before a start also raises a red
+alert carrying the same notice. An error raised after a publish start never
+uses this notice: it raises the publish-outcome alert, which says the publish
+may be partly done.
 The dispatcher forgets which versions it started when it restarts; the
 release record's status is then the guard. Apis reads
 reviews, conversation comments and inline review comments only; it does not

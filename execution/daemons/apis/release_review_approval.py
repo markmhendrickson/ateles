@@ -812,8 +812,8 @@ def build_for_dispatcher(dispatcher: Any, sd: Any) -> ReleaseReviewApproval:
 
 __all__ = [
     "FLAG_ENV",
-    "Deps",
     "REFUSAL_NOTICE",
+    "Deps",
     "Refusal",
     "ReleaseReviewApproval",
     "build_for_dispatcher",
