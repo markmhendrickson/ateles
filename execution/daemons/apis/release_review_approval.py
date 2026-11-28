@@ -99,8 +99,25 @@ def enabled(env: dict[str, str] | None = None) -> bool:
     return source.get(FLAG_ENV) == "1"
 
 
+# The kinds of refusal. Each call site names its kind; there is no default,
+# because the kind decides what the notice claims about the release.
+CONDITION = "condition"  # a new bare approval clears it once the condition is met
+STARTED = "started"  # a publish of this version was already started or is running
+FINAL = "final"  # a new approval cannot clear it; the reader checks the state instead
+ACTIVITY = "activity"  # the operator posted on the pull request
+ENTRANCE = "entrance"  # a comment or email approval, not a review
+ERROR = "error"  # an unexpected error stopped the check
+KINDS = (CONDITION, STARTED, FINAL, ACTIVITY, ENTRANCE, ERROR)
+
+
 class Refusal(Exception):
     """A condition failed; the message names it in plain words."""
+
+    def __init__(self, reason: str, kind: str) -> None:
+        if kind not in KINDS:
+            raise ValueError(f"unknown refusal kind {kind!r}")
+        super().__init__(reason)
+        self.kind = kind
 
 
 class NotReleasePR(Exception):
@@ -162,7 +179,7 @@ def _login_of(row: dict, what: str) -> str:
     """The casefolded author login of a list row; an unreadable author refuses."""
     user = row.get("user")
     if not isinstance(user, dict) or not isinstance(user.get("login"), str) or not user["login"]:
-        raise Refusal(f"the author of an item in {what} could not be read")
+        raise Refusal(f"the author of an item in {what} could not be read", kind=CONDITION)
     return user["login"].casefold()
 
 
@@ -179,36 +196,47 @@ def _fields(row: dict) -> dict:
     return row.get("snapshot") or row.get("fields") or row
 
 
-# The next step a refusal names, by kind of refusal.
-_AFTER_OPERATOR_ACTIVITY = (
-    "This release pull request cannot be published by review once the operator "
-    "has commented on it or submitted any review other than an empty approval; "
-    "the release then needs the operator's go relayed to the session running it."
-)
-_AFTER_CONDITION = (
-    "To publish once the condition is met, submit a new approving review on the "
-    "current head with an empty comment box."
-)
-_AFTER_OTHER_ENTRANCE = (
-    "To publish, submit an approving review on the current head in GitHub with "
-    "an empty comment box."
-)
-_AFTER_ERROR = (
-    "The check stopped on an unexpected error, named in the dispatcher log; "
-    "once it is resolved, submit a new approving review on the current head "
-    "with an empty comment box."
-)
+# What a refusal notice says after the reason, by kind of refusal. Only the
+# kinds raised before any publish of the version could start claim that
+# nothing was released.
+_AFTER = {
+    CONDITION: (
+        "Nothing was released. To publish once the condition is met, submit a "
+        "new approving review on the current head with an empty comment box."
+    ),
+    ACTIVITY: (
+        "Nothing was released. This release pull request cannot be published "
+        "by review once the operator has commented on it or submitted any "
+        "review other than an empty approval; the release then needs the "
+        "operator's go relayed to the session running it."
+    ),
+    ENTRANCE: (
+        "Nothing was released. To publish, submit an approving review on the "
+        "current head in GitHub with an empty comment box."
+    ),
+    STARTED: (
+        "A publish of this version was already started or is running; its "
+        "outcome is in the release log and the package registry."
+    ),
+    FINAL: (
+        "This check did not start a publish, and a new approving review does "
+        "not clear this. Check the pull request, its release record, the "
+        "release log and the package registry to see whether this version "
+        "was already published."
+    ),
+    ERROR: (
+        "The check stopped on an unexpected error, named in the dispatcher "
+        "log, and did not start a publish. Check the release log and the "
+        "package registry; once the error is resolved and the version is not "
+        "published, submit a new approving review on the current head with an "
+        "empty comment box."
+    ),
+}
 
 
-def _next_step(reason: str, kind: str = "condition") -> str:
-    """The sentence that tells the reader what to do after this refusal."""
-    if reason.startswith(OPERATOR_ACTIVITY) or OPERATOR_ACTIVITY in reason:
-        return _AFTER_OPERATOR_ACTIVITY
-    if kind == "entrance":
-        return _AFTER_OTHER_ENTRANCE
-    if kind == "error":
-        return _AFTER_ERROR
-    return _AFTER_CONDITION
+def _next_step(kind: str) -> str:
+    """The sentences that tell the reader the outcome and what to do next."""
+    return _AFTER[kind]
 
 
 class ReleaseReviewApproval:
@@ -226,9 +254,9 @@ class ReleaseReviewApproval:
         try:
             status, data, _ = await self.deps.github_get(path, params or {})
         except Exception as exc:
-            raise Refusal(f"{what} could not be read ({exc.__class__.__name__})") from exc
+            raise Refusal(f"{what} could not be read ({exc.__class__.__name__})", kind=CONDITION) from exc
         if status != 200 or data is None:
-            raise Refusal(f"{what} could not be read (HTTP {status})")
+            raise Refusal(f"{what} could not be read (HTTP {status})", kind=CONDITION)
         return data
 
     async def _get_all(self, path: str, what: str) -> list[dict]:
@@ -237,16 +265,16 @@ class ReleaseReviewApproval:
         for page in range(1, 51):
             data = await self._get(path, what, {"per_page": _PER_PAGE, "page": page})
             if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
-                raise Refusal(f"{what} came back in an unexpected shape")
+                raise Refusal(f"{what} came back in an unexpected shape", kind=CONDITION)
             rows.extend(data)
             if len(data) < _PER_PAGE:
                 return rows
-        raise Refusal(f"{what} has more pages than this check reads")
+        raise Refusal(f"{what} has more pages than this check reads", kind=CONDITION)
 
     async def _fetch_pr(self, repo: str, pr: int) -> dict:
         data = await self._get(f"/repos/{repo}/pulls/{pr}", "the pull request")
         if not isinstance(data, dict):
-            raise Refusal("the pull request came back in an unexpected shape")
+            raise Refusal("the pull request came back in an unexpected shape", kind=CONDITION)
         return data
 
     def _release_version(self, repo: str, pr_data: dict) -> str:
@@ -278,7 +306,7 @@ class ReleaseReviewApproval:
             await self._panel_gate(repo, pr, decision.head_sha)
             await self._publish(trigger, decision)
         except Refusal as exc:
-            await self._refuse(repo, pr, str(exc))
+            await self._refuse(repo, pr, str(exc), kind=exc.kind)
         except Exception as exc:  # noqa: BLE001 — an unexpected error refuses, reported
             await self._report_error(repo, pr, version, exc, started_before)
         return True
@@ -296,7 +324,7 @@ class ReleaseReviewApproval:
         except NotReleasePR:
             return False
         except Refusal as exc:
-            await self._refuse(repo, pr, f"the {source} was not acted on: {exc}", kind="entrance")
+            await self._refuse(repo, pr, f"the {source} was not acted on: {exc}", kind=ENTRANCE)
             return True
         except Exception as exc:  # noqa: BLE001 — unknown counts as a release PR
             await self._report_error(repo, pr, "", exc, None, what=f"the {source} was not acted on")
@@ -306,7 +334,7 @@ class ReleaseReviewApproval:
             pr,
             f"the {source} was not acted on: a release pull request is "
             "published only from the operator's approving review in GitHub",
-            kind="entrance",
+            kind=ENTRANCE,
         )
         return True
 
@@ -345,44 +373,44 @@ class ReleaseReviewApproval:
         raw_review = (getattr(trigger, "raw", None) or {}).get("review") or {}
         review_id = raw_review.get("id")
         if not isinstance(review_id, int) or isinstance(review_id, bool) or review_id <= 0:
-            raise Refusal("the review id in the event could not be read")
+            raise Refusal("the review id in the event could not be read", kind=CONDITION)
         if review_id in self._seen_reviews:
-            raise Refusal(f"review {review_id} was already handled once")
+            raise Refusal(f"review {review_id} was already handled once", kind=STARTED)
 
         version = self._release_version(repo, pr_data)
         head = pr_data.get("head") or {}
         base = pr_data.get("base") or {}
         head_sha = str(head.get("sha") or "")
         if not _FULL_SHA_RE.match(head_sha):
-            raise Refusal("the pull request head commit could not be read")
+            raise Refusal("the pull request head commit could not be read", kind=CONDITION)
         if pr_data.get("state") != "open" or pr_data.get("merged"):
-            raise Refusal("the pull request is not open")
+            raise Refusal("the pull request is not open", kind=FINAL)
         if str(base.get("ref") or "") != d.release_branch:
-            raise Refusal(f"the pull request is not based on {d.release_branch}")
+            raise Refusal(f"the pull request is not based on {d.release_branch}", kind=FINAL)
         head_repo = str((head.get("repo") or {}).get("full_name") or "")
         base_repo = str((base.get("repo") or {}).get("full_name") or "")
         if not head_repo or head_repo.casefold() != repo.casefold() or base_repo.casefold() != repo.casefold():
-            raise Refusal("the head branch is not in the release repository itself")
+            raise Refusal("the head branch is not in the release repository itself", kind=FINAL)
 
         operator = (d.operator_login or "").casefold()
         if not operator:
-            raise Refusal("the operator login is not configured")
+            raise Refusal("the operator login is not configured", kind=CONDITION)
 
         # The review, re-read by id.
         review = await self._get(f"/repos/{repo}/pulls/{pr}/reviews/{review_id}", "the review")
         if not isinstance(review, dict):
-            raise Refusal("the review came back in an unexpected shape")
+            raise Refusal("the review came back in an unexpected shape", kind=CONDITION)
         user = review.get("user") or {}
         if _is_bot(user):
-            raise Refusal("the review is not by a person")
+            raise Refusal("the review is not by a person", kind=CONDITION)
         if str(user.get("login") or "").casefold() != operator:
-            raise Refusal("the review is not by the operator")
+            raise Refusal("the review is not by the operator", kind=CONDITION)
         if str(review.get("state") or "") != "APPROVED":
-            raise Refusal("the review is not an approval")
+            raise Refusal("the review is not an approval", kind=CONDITION)
         if str(review.get("commit_id") or "") != head_sha:
-            raise Refusal("the approval is not on the pull request's current head")
+            raise Refusal("the approval is not on the pull request's current head", kind=CONDITION)
         if not _is_empty(review.get("body")):
-            raise Refusal("the approving review has a comment; an approval used to publish must have none")
+            raise Refusal("the approving review has a comment; an approval used to publish must have none", kind=CONDITION)
 
         # Every review by the operator must be a bare approval; and the App's
         # own approval must be on this head.
@@ -396,13 +424,13 @@ class ReleaseReviewApproval:
         for r in reviews:
             rid = r.get("id")
             if not isinstance(rid, int) or isinstance(rid, bool):
-                raise Refusal("a review in the list has no readable id")
+                raise Refusal("a review in the list has no readable id", kind=CONDITION)
             r_state = r.get("state")
             if not isinstance(r_state, str) or not r_state:
-                raise Refusal("a review in the list has no readable state")
+                raise Refusal("a review in the list has no readable state", kind=CONDITION)
             r_login = _login_of(r, "the review list")
             if r_login == operator and not (r_state == "APPROVED" and _is_empty(r.get("body"))):
-                raise Refusal(OPERATOR_ACTIVITY + "a review other than an empty approval")
+                raise Refusal(OPERATOR_ACTIVITY + "a review other than an empty approval", kind=ACTIVITY)
             if (
                 app_login
                 and r_login == app_login
@@ -411,9 +439,9 @@ class ReleaseReviewApproval:
             ):
                 app_approved = True
         if not app_login:
-            raise Refusal("the swarm App's login could not be read")
+            raise Refusal("the swarm App's login could not be read", kind=CONDITION)
         if not app_approved:
-            raise Refusal("the swarm App's panel approval is not on this head")
+            raise Refusal("the swarm App's panel approval is not on this head", kind=CONDITION)
 
         # Any comment by the operator, conversation or inline, at any time.
         for path, what, kind in (
@@ -422,7 +450,7 @@ class ReleaseReviewApproval:
         ):
             for c in await self._get_all(path, what):
                 if _login_of(c, what) == operator:
-                    raise Refusal(OPERATOR_ACTIVITY + kind)
+                    raise Refusal(OPERATOR_ACTIVITY + kind, kind=ACTIVITY)
 
         # Not behind the base branch.
         compare = await self._get(
@@ -430,24 +458,24 @@ class ReleaseReviewApproval:
         )
         behind = compare.get("behind_by") if isinstance(compare, dict) else None
         if not isinstance(behind, int) or isinstance(behind, bool):
-            raise Refusal("how far the branch is behind could not be read")
+            raise Refusal("how far the branch is behind could not be read", kind=CONDITION)
         if behind != 0:
-            raise Refusal(f"the release branch is behind {d.release_branch}")
+            raise Refusal(f"the release branch is behind {d.release_branch}", kind=CONDITION)
 
         # Exactly one matching release record, pending approval, on this head.
         try:
             rows, complete = await d.release_results()
         except Exception as exc:
-            raise Refusal(f"the release records could not be read ({exc.__class__.__name__})") from exc
+            raise Refusal(f"the release records could not be read ({exc.__class__.__name__})", kind=CONDITION) from exc
         if not complete:
-            raise Refusal("the release record list may be incomplete")
+            raise Refusal("the release record list may be incomplete", kind=CONDITION)
         pr_url = str(pr_data.get("html_url") or "")
         if not pr_url:
-            raise Refusal("the pull request URL could not be read")
+            raise Refusal("the pull request URL could not be read", kind=CONDITION)
         matches = []
         for row in rows:
             if not isinstance(row, dict):
-                raise Refusal("a release record came back in an unexpected shape")
+                raise Refusal("a release record came back in an unexpected shape", kind=CONDITION)
             f = _fields(row)
             if _norm_version(f.get("version")) != version:
                 continue
@@ -455,16 +483,16 @@ class ReleaseReviewApproval:
                 continue
             matches.append(row)
         if len(matches) != 1:
-            raise Refusal(f"{len(matches)} release records match {version} and this pull request, not exactly one")
+            raise Refusal(f"{len(matches)} release records match {version} and this pull request, not exactly one", kind=CONDITION)
         record = matches[0]
         f = _fields(record)
         entity_id = str(record.get("entity_id") or record.get("id") or "")
         if not entity_id:
-            raise Refusal("the release record id could not be read")
+            raise Refusal("the release record id could not be read", kind=CONDITION)
         if str(f.get("status") or "") != "pending_approval":
-            raise Refusal(f"the release record status is {f.get('status')!r}, not pending_approval")
+            raise Refusal(f"the release record status is {f.get('status')!r}, not pending_approval", kind=FINAL)
         if str(f.get("rc_head_sha") or "") != head_sha:
-            raise Refusal("the release record was prepared for a different head")
+            raise Refusal("the release record was prepared for a different head", kind=CONDITION)
 
         return _Decision(version=version, entity_id=entity_id, review_id=review_id, head_sha=head_sha)
 
@@ -475,9 +503,9 @@ class ReleaseReviewApproval:
         except BaseException as exc:
             if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 raise
-            raise Refusal(f"the review panel gate could not be evaluated ({exc.__class__.__name__})") from exc
+            raise Refusal(f"the review panel gate could not be evaluated ({exc.__class__.__name__})", kind=CONDITION) from exc
         if not passed:
-            raise Refusal(f"the review panel gate did not pass ({reason})")
+            raise Refusal(f"the review panel gate did not pass ({reason})", kind=CONDITION)
 
     # ── effects ─────────────────────────────────────────────────────────────
 
@@ -487,11 +515,11 @@ class ReleaseReviewApproval:
         version = decision.version
         lock = self._locks.setdefault(version, asyncio.Lock())
         if lock.locked():
-            await self._refuse(repo, pr, f"a publish of {version} is already running")
+            await self._refuse(repo, pr, f"a publish of {version} is already running", kind=STARTED)
             return
         async with lock:
             if version in self._started_versions or decision.review_id in self._seen_reviews:
-                await self._refuse(repo, pr, f"a publish of {version} was already started once")
+                await self._refuse(repo, pr, f"a publish of {version} was already started once", kind=STARTED)
                 return
             # Every live condition again, after the slow panel gate and
             # immediately before the start: a withdrawal or change made while
@@ -502,16 +530,16 @@ class ReleaseReviewApproval:
                 try:
                     self._release_version(repo, fresh)
                 except NotReleasePR as exc:
-                    raise Refusal("the pull request is no longer a release pull request") from exc
+                    raise Refusal("the pull request is no longer a release pull request", kind=FINAL) from exc
                 final = await self._evaluate(trigger, fresh)
             except Refusal as exc:
-                await self._refuse(repo, pr, str(exc))
+                await self._refuse(repo, pr, str(exc), kind=exc.kind)
                 return
             if final != decision:
-                await self._refuse(repo, pr, "the pull request or release record changed before publishing")
+                await self._refuse(repo, pr, "the pull request or release record changed before publishing", kind=FINAL)
                 return
             if not d.publish_script or not os.path.exists(d.publish_script):
-                await self._refuse(repo, pr, "the publish script is missing")
+                await self._refuse(repo, pr, "the publish script is missing", kind=FINAL)
                 return
             self._started_versions.add(version)
             self._seen_reviews.add(decision.review_id)
@@ -615,16 +643,17 @@ class ReleaseReviewApproval:
             reason = f"{what}: {reason}"
         self._safe_alert(
             version or f"check on {repo}#{pr}",
-            f"not published: {reason}. Nothing was released.",
+            f"not published: {reason}. This check did not start a publish; "
+            "check the release log and the package registry.",
         )
-        await self._refuse(repo, pr, reason, kind="error")
+        await self._refuse(repo, pr, reason, kind=ERROR)
 
-    async def _refuse(self, repo: str, pr: int, reason: str, kind: str = "condition") -> None:
+    async def _refuse(self, repo: str, pr: int, reason: str, *, kind: str) -> None:
         """Publish nothing; log, notify and comment once. Failures are logged only."""
-        step = _next_step(reason, kind)
+        step = _next_step(kind)
         log.warning(f"release review on {repo}#{pr}: not publishing — {reason}")
         self._safe_notify(f"Release pull request {repo}#{pr} was not published: {reason}. {step}")
-        body = f"{NOTICE_MARKER}\nNot published: {reason}.\n\nNothing was released. {step}"
+        body = f"{NOTICE_MARKER}\nNot published: {reason}.\n\n{step}"
         try:
             ok = await self.deps.post_comment(repo, pr, body)
             if not ok:

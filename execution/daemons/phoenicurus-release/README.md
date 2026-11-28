@@ -261,10 +261,18 @@ the condition. When the refusal is caused by the operator's own activity, both
 say plainly that this release pull request cannot be published by review once
 the operator has commented on it (or submitted any review other than an empty
 approval), and that the release then needs the operator's go relayed to the
-session running it. Any other refusal names its own next step: once the
-condition is met, a new approving review on the current head with an empty
-comment box publishes it. An unexpected error during the check, or during the
-merge hold, refuses the same way and also raises a red alert. Apis reads
+session running it. When a publish of the version was already started or is
+running, they say so and point to the release log and the package registry,
+without claiming nothing was released or asking for another approval. When a
+new approval cannot clear the condition (the pull request is no longer open,
+the release record is not `pending_approval`, something changed before
+publishing, the publish script is missing), they say what to check instead.
+Any other refusal names its own next step: once the condition is met, a new
+approving review on the current head with an empty comment box publishes it.
+An unexpected error during the check, or during the merge hold, refuses the
+same way and also raises a red alert.
+The dispatcher forgets which versions it started when it restarts; the
+release record's status is then the guard. Apis reads
 reviews, conversation comments and inline review comments only; it does not
 read commit comments, reactions, labels, title or description edits, or the
 draft state. The release records are read through Apis's own Neotoma client;

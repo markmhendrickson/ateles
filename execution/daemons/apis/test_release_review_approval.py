@@ -1352,3 +1352,184 @@ def test_operator_item_on_page_two_refuses(world, which):
     gate.deps.github_get = paged
     _run(gate)
     _assert_refused(fake, rra.OPERATOR_ACTIVITY.rstrip(": "))
+
+
+# ── every refusal: what its notice claims, by kind ──────────────────────────
+
+NOTHING = "Nothing was released"
+NEW_REVIEW = "submit a new approving review"
+CHECK_LOG = "the release log and the package registry"
+
+
+def _set(attr, value):
+    return lambda fake, gate: setattr(fake, attr, value)
+
+
+def _fail(what):
+    return lambda fake, gate: fake.fail.add(what)
+
+
+def _change_record_during_panel(fake, gate):
+    def change(f):
+        f.records = [{**_record(), "entity_id": "ent_changed"}]
+    fake.during_panel = change
+
+
+def _operator_login_unset(fake, gate):
+    gate.deps.operator_login = ""
+
+
+def _no_script(fake, gate):
+    gate.deps.publish_script = "/nonexistent/publish.py"
+
+
+def _seen_review(fake, gate):
+    gate._seen_reviews.add(REVIEW_ID)
+
+
+def _started_version(fake, gate):
+    gate._started_versions.add(VERSION)
+    fake.review = _review(id=REVIEW_ID)
+
+
+def _app_login_raises(fake, gate):
+    async def boom():
+        raise RuntimeError("down")
+    gate.deps.app_bot_login = boom
+    fake.app_login = ""
+
+
+def _unexpected(fake, gate):
+    async def boom(*_a, **_k):
+        raise KeyError("unexpected")
+    gate._evaluate = boom
+
+
+# (case id, setup, entrance, expected kind, words in the reason)
+REFUSALS = [
+    ("pr-unreadable", _fail("pr"), "review", rra.CONDITION, "pull request could not be read"),
+    ("pr-shape", _set("pr", ["x"]), "review", rra.CONDITION, "unexpected shape"),
+    ("review-id", None, "no-id", rra.CONDITION, "review id"),
+    ("review-unreadable", _fail("review"), "review", rra.CONDITION, "the review could not be read"),
+    ("review-shape", _set("review", ["x"]), "review", rra.CONDITION, "unexpected shape"),
+    ("head-sha", _set("pr", _pr(head={"ref": f"release/{VERSION}", "sha": "", "repo": {"full_name": REPO}})),
+     "review", rra.CONDITION, "head commit could not be read"),
+    ("operator-login", _operator_login_unset, "review", rra.CONDITION, "operator login is not configured"),
+    ("bot", _set("review", _review(user={"login": OPERATOR, "type": "Bot"})), "review", rra.CONDITION, "not by a person"),
+    ("not-operator", _set("review", _review(user={"login": "someone-else", "type": "User"})),
+     "review", rra.CONDITION, "not by the operator"),
+    ("not-approval", _set("review", _review(state="COMMENTED")), "review", rra.CONDITION, "not an approval"),
+    ("old-head", _set("review", _review(commit_id=OTHER)), "review", rra.CONDITION, "current head"),
+    ("review-body", _set("review", _review(body="ok")), "review", rra.CONDITION, "has a comment"),
+    ("list-shape", _fail("reviews"), "review", rra.CONDITION, "unexpected shape"),
+    ("list-id", _set("reviews", [_app_review(), _review(id="x")]), "review", rra.CONDITION, "no readable id"),
+    ("list-state", _set("reviews", [_app_review(), _review(state="")]), "review", rra.CONDITION,
+     "no readable state"),
+    ("list-author", _set("reviews", [_app_review(), _review(user={})]), "review", rra.CONDITION,
+     "author of an item"),
+    ("app-login", _set("app_login", ""), "review", rra.CONDITION, "App's login could not be read"),
+    ("app-login-raises", _app_login_raises, "review", rra.CONDITION, "App's login could not be read"),
+    ("app-approval", _set("reviews", [_review()]), "review", rra.CONDITION, "panel approval is not on this head"),
+    ("compare", _fail("compare"), "review", rra.CONDITION, "behind could not be read"),
+    ("behind", _set("behind", 2), "review", rra.CONDITION, "behind main"),
+    ("records-unreadable", _fail("records"), "review", rra.CONDITION, "release records could not be read"),
+    ("records-incomplete", _set("complete", False), "review", rra.CONDITION, "may be incomplete"),
+    ("pr-url", _set("pr", _pr(html_url="")), "review", rra.CONDITION, "URL could not be read"),
+    ("record-shape", _set("records", ["x"]), "review", rra.CONDITION, "release record came back"),
+    ("no-record", _set("records", []), "review", rra.CONDITION, "0 release records"),
+    ("record-id", _set("records", [{**_record(), "entity_id": ""}]), "review", rra.CONDITION,
+     "record id could not be read"),
+    ("record-head", _set("records", [_record(rc_head_sha=OTHER)]), "review", rra.CONDITION, "different head"),
+    ("panel-fail", _set("panel", (False, "lenses: FAIL")), "review", rra.CONDITION, "panel gate did not pass"),
+    ("panel-error", _fail("panel"), "review", rra.CONDITION, "could not be evaluated"),
+    ("head-changed", _set("pr_after", _pr(head={"ref": f"release/{VERSION}", "sha": OTHER,
+                                                "repo": {"full_name": REPO}})),
+     "review", rra.CONDITION, "current head"),
+    ("comment", _set("comments", [_comment("hold")]), "review", rra.ACTIVITY, ACTIVITY),
+    ("operator-review", _set("reviews", [_app_review(), _review(id=7, state="COMMENTED")]),
+     "review", rra.ACTIVITY, ACTIVITY),
+    ("handled", _seen_review, "review", rra.STARTED, "already handled once"),
+    ("started", _started_version, "review", rra.STARTED, f"a publish of {VERSION} was already started once"),
+    ("running", None, "locked", rra.STARTED, f"a publish of {VERSION} is already running"),
+    ("not-open", _set("pr", _pr(state="closed")), "review", rra.FINAL, "not open"),
+    ("base", _set("pr", _pr(base={"ref": "develop", "repo": {"full_name": REPO}})), "review", rra.FINAL,
+     "not based on main"),
+    ("fork", _set("pr", _pr(head={"ref": f"release/{VERSION}", "sha": HEAD, "repo": {"full_name": "x/fork"}})),
+     "review", rra.FINAL, "not in the release repository"),
+    ("not-pending", _set("records", [_record(status="published")]), "review", rra.FINAL, "not pending_approval"),
+    ("no-longer-release", _set("pr_after", _pr(head={"ref": "feature/x", "sha": HEAD,
+                                                     "repo": {"full_name": REPO}})),
+     "review", rra.FINAL, "no longer a release pull request"),
+    ("changed", _change_record_during_panel, "review", rra.FINAL, "changed before publishing"),
+    ("script", _no_script, "review", rra.FINAL, "publish script is missing"),
+    ("unexpected", _unexpected, "review", rra.ERROR, "unexpected error"),
+    ("entrance", None, "entrance", rra.ENTRANCE, "approve comment was not acted on"),
+    ("entrance-unreadable", _fail("pr"), "entrance", rra.ENTRANCE, "approve comment was not acted on"),
+]
+
+
+def _drive(gate, entrance):
+    if entrance == "entrance":
+        return asyncio.run(gate.guard_other_entrance(_trigger(kind="issue_comment"), "approve comment"))
+    if entrance == "no-id":
+        return _run(gate, _trigger(raw={}))
+    if entrance == "locked":
+        async def locked():
+            lock = gate._locks.setdefault(VERSION, asyncio.Lock())
+            await lock.acquire()
+            try:
+                return await gate.handle_review(_trigger())
+            finally:
+                lock.release()
+        return asyncio.run(locked())
+    return _run(gate)
+
+
+@pytest.mark.parametrize("case,setup,entrance,kind,words", REFUSALS, ids=[r[0] for r in REFUSALS])
+def test_every_refusal_states_a_true_outcome(world, case, setup, entrance, kind, words):
+    fake, gate = world
+    if setup is not None:
+        setup(fake, gate)
+    assert _drive(gate, entrance) is True
+    assert fake.publishes == [], "a refusal must never start publish"
+    assert len(fake.posted) == 1 and len(fake.notices) == 1, (fake.posted, fake.notices)
+    body, notice = fake.posted[0], fake.notices[0]
+    for text in (body, notice):
+        assert words in text, text
+        if kind == rra.STARTED:
+            assert "already started or is running" in text
+            assert CHECK_LOG in text
+            assert NOTHING not in text and NEW_REVIEW not in text
+            assert "approving review" not in text.split(words, 1)[1]
+        elif kind == rra.FINAL:
+            assert "did not start a publish" in text and CHECK_LOG in text
+            assert NOTHING not in text and NEW_REVIEW not in text
+        elif kind == rra.ERROR:
+            assert "did not start a publish" in text and CHECK_LOG in text
+            assert NOTHING not in text
+        elif kind == rra.ACTIVITY:
+            assert NOTHING in text and "relayed to the session" in text and NEW_REVIEW not in text
+        elif kind == rra.ENTRANCE:
+            assert NOTHING in text and "submit an approving review" in text
+        else:
+            assert kind == rra.CONDITION
+            assert NOTHING in text and NEW_REVIEW in text
+    for _, detail in fake.alerts:
+        assert NOTHING not in detail
+
+
+def test_every_refusal_site_names_its_kind():
+    # No refusal takes a default kind: each call site decides what it claims.
+    import inspect
+    import re
+    src = inspect.getsource(rra)
+    for match in re.finditer(r"(raise Refusal\(|self\._refuse\()", src):
+        depth, i = 1, match.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(src[i], 0)
+            i += 1
+        assert "kind=" in src[match.end():i], src[match.start():i]
+    with pytest.raises(TypeError):
+        rra.Refusal("no kind")  # the kind is required
+    with pytest.raises(ValueError):
+        rra.Refusal("bad kind", kind="other")
