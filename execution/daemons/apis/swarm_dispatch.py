@@ -13764,19 +13764,18 @@ class SwarmDispatcher:
         """
         version = (trigger.release_version or "").strip()
         if release_review_approval.enabled():
-            # With ATELES_PUBLISH_ON_OPERATOR_REVIEW on, a release is published
-            # only from the operator's approving review on its release pull
-            # request; this route starts nothing and says why.
+            # With ATELES_PUBLISH_ON_OPERATOR_REVIEW on, this route starts
+            # nothing and sends the release gate's one refusal notice.
             log.warning(
                 f"[{DAEMON_NAME}] release_approve for {version!r} not acted on: "
                 f"{release_review_approval.FLAG_ENV} is on"
             )
             self._release_red_alert(
                 version or "(no version)",
-                "approval by email was not acted on and nothing was published: "
-                f"while {release_review_approval.FLAG_ENV} is on, a release is "
-                "published only from the operator's approving review on its "
-                "release pull request in GitHub.",
+                release_review_approval.refusal_notice(
+                    "the email release approval was not acted on: this route "
+                    f"does not handle releases while {release_review_approval.FLAG_ENV} is on"
+                ),
             )
             return
         if not re.match(r"^v[0-9][0-9A-Za-z.\-+]*$", version):

@@ -299,7 +299,7 @@ def test_real_wiring_refusal_posts_app_comment_and_notice(wired):
     assert posts[0].url.path == f"/repos/{REPO}/issues/{PR}/comments"
     assert posts[0].headers.get("authorization") == f"Bearer {APP_TOKEN}"
     assert rra.NOTICE_MARKER in json.loads(posts[0].content)["body"]
-    assert any("was not published" in m and "pending_approval" in m for m in dispatcher.notifier.sent)
+    assert any("No new publish was started" in m and "pending_approval" in m for m in dispatcher.notifier.sent)
 
 
 def test_real_wiring_incomplete_record_list_refuses(wired):
