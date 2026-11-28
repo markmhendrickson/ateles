@@ -417,3 +417,60 @@ def test_no_replacement_checkpoint_for_a_backlog_task(monkeypatch):
         is None
     )
     assert effects == [] and notifier.sent == []
+
+
+# ── The watchdog's listing may be stale ──────────────────────────────────────
+
+
+def _sweep(monkeypatch, listed: str, live, attempts: int = 0):
+    """One watchdog pass whose listing says `listed` and live record says `live`."""
+    effects: list = []
+    row = {**_stale(listed), "result": "run_session=abc provenance=unverified"}
+    monkeypatch.setattr(tw, "_query_tasks", lambda _limit: [("ent_swept_1", row)])
+    monkeypatch.setattr(
+        tw, "_read_live", lambda _id: None if live is None else _stale(live)
+    )
+    monkeypatch.setattr(
+        tw, "set_task_status", lambda *a, **k: effects.append("write") or True
+    )
+    monkeypatch.setattr(tw, "_notify", lambda *a, **k: effects.append("notice"))
+    monkeypatch.setattr(
+        tw,
+        "_reconcile_completed_task",
+        lambda *a: effects.append("reconcile") or True,
+    )
+
+    async def _dispatch_fn(*_a):
+        effects.append("dispatch")
+
+    dog = tw.TaskWatchdog(stall_seconds=3600)
+    if attempts:
+        dog._state["ent_swept_1"] = tw._AttemptState(attempts=attempts)
+    counts = asyncio.run(dog.sweep(_Notifier(), _dispatch_fn))
+    return effects, counts
+
+
+@pytest.mark.parametrize("listed", ["failed", "executing", "routed", "verified"])
+@pytest.mark.parametrize("live", ["backlog", " Backlog ", "done", None])
+def test_watchdog_leaves_a_task_that_moved_since_the_listing(
+    listed, live, monkeypatch
+):
+    effects, counts = _sweep(monkeypatch, listed, live)
+    assert effects == [], effects
+    assert counts["skipped_moved"] == 1
+
+
+@pytest.mark.parametrize("live", ["backlog", "done", None])
+def test_watchdog_does_not_escalate_a_task_that_moved(live, monkeypatch):
+    effects, _ = _sweep(monkeypatch, "failed", live, attempts=tw.MAX_ATTEMPTS)
+    assert effects == [], effects
+
+
+def test_watchdog_still_retries_an_unmoved_task(monkeypatch):
+    effects, counts = _sweep(monkeypatch, "failed", "failed")
+    assert effects == ["write", "dispatch"] and counts["retried"] == 1
+
+
+def test_watchdog_still_escalates_an_unmoved_task(monkeypatch):
+    effects, _ = _sweep(monkeypatch, "failed", "failed", attempts=tw.MAX_ATTEMPTS)
+    assert effects == ["write", "notice"]
