@@ -296,6 +296,28 @@ The pause covers code that goes through the Fly runner. A deploy you run
 yourself with `fly deploy` or `flyctl` is not blocked by it: that deploy is
 the reason for the window.
 
+## Blocking one role on Fly
+
+The pause above stops every role. To keep a single role off Fly while the rest
+runs, block it by name:
+
+```bash
+python3 execution/scripts/fly_role_block.py set --role <role> --reason "<short reason>"
+python3 execution/scripts/fly_role_block.py show    # exit 1 while any role is blocked
+python3 execution/scripts/fly_role_block.py clear --role <role>    # or --all
+```
+
+The record is a small file at one fixed path,
+`~/.config/ateles/fly-runner-role-block.json`, that no environment or ledger
+setting moves. Unlike the pause it has no expiry and needs no renewal: it holds
+until cleared. A blocked role's launches (Apis dispatch, `dispatch_role.py
+--runner fly`, `fly_lens_review.py`) refuse up front with `Fly blocked for role
+<role>`, before any token is minted or reservation made, and never run locally
+instead; every other role launches as usual, and the host-wide pause, if set,
+is reported first. Jobs already running are left alone. An unreadable record
+blocks every role until `clear --all`. The reason is shown by `show` and the
+logs, never in a refusal.
+
 ## Login-machine status for supervision
 
 Supervise from the canonical records first: the task, its `fly_runner_result`
