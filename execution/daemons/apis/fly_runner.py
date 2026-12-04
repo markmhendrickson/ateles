@@ -200,6 +200,14 @@ class FlyPaused(FlyRefusal):
         self.state = state
 
 
+class FlyRoleBlocked(FlyPaused):
+    """The role block (``fly_pause.read_role_block``) names this job's role:
+    nothing was launched, no token minted and nothing reserved. It is a
+    ``FlyPaused`` so every caller refuses it the way it refuses the host-wide
+    pause: never a local fallback (a local run of a blocked role would read
+    through a different, unlimited identity)."""
+
+
 _OPAQUE_RUN = re.compile(r"[A-Za-z0-9+/=_\-]{40,}")
 
 # Every Machines API lease nonce this process has held. A nonce is a secret
@@ -725,6 +733,11 @@ class FlyConfig:
         """The host-wide Fly pause, read from its one fixed path
         (``fly_pause.pause_file``), whatever the ledger setting."""
         return fly_pause.read_pause(fly_pause.pause_file())
+
+    def role_block_state(self, role: str) -> "fly_pause.PauseState":
+        """Whether *role* is blocked by the role block record (one fixed path,
+        ``fly_pause.role_block_file``); an unreadable record blocks every role."""
+        return fly_pause.role_block_state(fly_pause.role_block_file(), role)
 
     def missing(self) -> list[str]:
         """Names of required settings that are unset (names only)."""
@@ -3254,6 +3267,11 @@ class FlyExecutor:
         paused = self.config.pause_state()
         if paused.paused:
             raise FlyPaused(paused)
+        blocked = self.config.role_block_state(job.role)
+        if blocked.paused:
+            log.warning(f"[fly] run={job.run_id}: refused, role {job.role!r} is blocked: "
+                        f"{blocked.message()}")  # fmt: skip
+            raise FlyRoleBlocked(blocked)
         self.config.require_valid_limits()
         tokens = _TokenOwner(self._revoke)
         launch = _LaunchState()

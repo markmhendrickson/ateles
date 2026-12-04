@@ -381,3 +381,6 @@ def _isolate_fly_pause_record(monkeypatch, tmp_path):
 
     (tmp_path / "fly-pause").mkdir(exist_ok=True)
     monkeypatch.setattr(fly_pause, "PAUSE_FILE", tmp_path / "fly-pause" / "fly-runner-pause.json")
+    monkeypatch.setattr(
+        fly_pause, "ROLE_BLOCK_FILE", tmp_path / "fly-pause" / "fly-runner-role-block.json"
+    )

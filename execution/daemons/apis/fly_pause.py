@@ -13,6 +13,10 @@ short reason. While it is in force:
   make no Fly call;
 * new launches refuse up front, minting no token and reserving nothing.
 
+A second, narrower record blocks named ROLES only (``fly-runner-role-block.json``,
+see ``read_role_block``): a blocked role's launches refuse exactly as under the
+pause, while every other role runs. It has no expiry: it holds until cleared.
+
 Fail closed: a record that exists but cannot be read or parsed counts as
 paused. An expired record is not a pause. Set, clear and show it with
 ``execution/scripts/fly_pause.py``.
@@ -24,6 +28,7 @@ import datetime as _dt
 import json
 import os
 import pwd
+import re
 import stat
 import time
 from dataclasses import dataclass
@@ -247,4 +252,181 @@ def clear_pause(path: Path) -> bool:
         Path(path).unlink()
     except FileNotFoundError:
         return False
+    return True
+
+
+# ── Role block ───────────────────────────────────────────────────────────────
+
+ROLE_BLOCK_FILE_NAME = "fly-runner-role-block.json"
+ROLE_BLOCK_FILE = _account_home() / ".config" / "ateles" / ROLE_BLOCK_FILE_NAME
+MAX_BLOCKED_ROLES = 32
+ROLE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
+ROLE_BLOCK_SHOW_COMMAND = "python3 execution/scripts/fly_role_block.py show"
+ROLE_BLOCK_CLEAR_COMMAND = "python3 execution/scripts/fly_role_block.py clear --all"
+
+
+def role_block_file() -> Path:
+    """The path every reader and writer of the role block uses."""
+    return Path(ROLE_BLOCK_FILE)
+
+
+@dataclass(frozen=True)
+class RoleBlockState(PauseState):
+    """A launch refusal for one blocked role. It is a ``PauseState`` so every
+    caller that already treats "Fly paused" as "nothing ran, never run it
+    locally" treats a role block the same way. ``role`` is "*" when the record
+    cannot be read (every role is then blocked, fail closed)."""
+
+    role: str = ""
+
+    def message(self) -> str:
+        try:
+            reason = " ".join(str(self.reason).split())[:MAX_REASON_CHARS]
+            if self.unreadable:
+                return (
+                    f"Fly role block: the record cannot be read ({reason}); every role is "
+                    f"treated as blocked until it is cleared with `{ROLE_BLOCK_CLEAR_COMMAND}`"
+                )
+            return f"Fly blocked for role {self.role}: {reason}"
+        except Exception:  # noqa: BLE001 - total by contract
+            return "Fly role block: the record cannot be read; every role is treated as blocked"
+
+    def summary(self) -> str:
+        """The refusal text without the operator's free-text reason."""
+        if self.unreadable:
+            return (
+                "Fly role block: the record cannot be read; every role is treated as "
+                f"blocked until it is cleared with `{ROLE_BLOCK_CLEAR_COMMAND}`"
+            )
+        return f"Fly blocked for role {self.role} (reason: `{ROLE_BLOCK_SHOW_COMMAND}`)"
+
+    def until_text(self) -> str:
+        return ""  # a role block has no end time
+
+
+@dataclass(frozen=True)
+class RoleBlock:
+    """The record's content. ``unreadable`` blocks every role."""
+
+    roles: frozenset[str] = frozenset()
+    reason: str = ""
+    unreadable: bool = False
+    detail: str = ""
+
+
+def _role_unreadable(why: str) -> RoleBlock:
+    return RoleBlock(unreadable=True, detail=why)
+
+
+def _parse_role_block(raw: bytes) -> RoleBlock:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        roles = data["roles"]
+        reason = data["reason"]
+        if not isinstance(roles, list) or not roles or len(roles) > MAX_BLOCKED_ROLES:
+            raise ValueError("roles is not a short non-empty list")
+        for role in roles:
+            if not isinstance(role, str) or not ROLE_NAME.match(role):
+                raise ValueError("a role name is not valid")
+        if not isinstance(reason, str):
+            raise ValueError("reason is not text")
+        reason = " ".join(reason.split())
+        reason.encode("utf-8")  # a lone surrogate cannot be shown
+        if not reason or len(reason) > MAX_REASON_CHARS:
+            raise ValueError("reason is empty or too long")
+    except Exception as exc:  # noqa: BLE001 - any invalid record blocks every role
+        return _role_unreadable(f"malformed record: {type(exc).__name__}")
+    return RoleBlock(roles=frozenset(roles), reason=reason)
+
+
+def read_role_block(path: Path) -> RoleBlock:
+    """The role block at *path*. No file: nothing blocked. Anything that is not
+    a small, valid regular file: unreadable, which blocks every role (fail
+    closed). Never raises."""
+    try:
+        raw = _read_record(Path(path))
+        if raw is None:
+            return RoleBlock()
+        if isinstance(raw, PauseState):
+            return _role_unreadable(raw.reason)
+        return _parse_role_block(raw)
+    except Exception as exc:  # noqa: BLE001 - fail closed, never raise
+        return _role_unreadable(type(exc).__name__)
+
+
+def role_block_state(path: Path, role: str) -> PauseState:
+    """``NOT_PAUSED`` unless *role* is blocked at *path*; then a ``RoleBlockState``."""
+    block = read_role_block(path)
+    if block.unreadable:
+        return RoleBlockState(True, None, block.detail or "unreadable", True, "*")
+    if str(role) in block.roles:
+        return RoleBlockState(True, None, block.reason, False, str(role))
+    return NOT_PAUSED
+
+
+def block_roles(
+    path: Path, roles: list[str], *, reason: str, now: float | None = None
+) -> RoleBlock:
+    """Add *roles* to the block (keeping any already there) and read it back.
+    An unreadable existing record is replaced. Refuses a name that is not a
+    role name, an empty list and an empty or over-long reason."""
+    now = time.time() if now is None else now
+    roles = [str(r) for r in roles]
+    if not roles:
+        raise ValueError("name at least one role")
+    for role in roles:
+        if not ROLE_NAME.match(role):
+            raise ValueError(f"not a role name: {role!r}")
+    reason = " ".join(reason.split())
+    if not reason:
+        raise ValueError("a role block needs a short reason")
+    if len(reason) > MAX_REASON_CHARS:
+        raise ValueError(f"reason is over {MAX_REASON_CHARS} characters")
+    path = Path(path)
+    existing = read_role_block(path)
+    merged = sorted(
+        set(roles) | (set() if existing.unreadable else set(existing.roles))
+    )
+    if len(merged) > MAX_BLOCKED_ROLES:
+        raise ValueError(f"more than {MAX_BLOCKED_ROLES} roles")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "roles": merged,
+        "reason": reason,
+        "set_at": now,
+        "set_at_utc": _render(now),
+    }
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    block = read_role_block(path)
+    if block.unreadable or not set(roles) <= set(block.roles):
+        raise OSError(f"role block at {path} did not read back with {roles}")
+    return block
+
+
+def unblock_roles(path: Path, roles: list[str] | None = None) -> bool:
+    """Remove *roles* from the block, or the whole record when *roles* is None
+    or leaves none. True when anything changed. Raises ``OSError`` when the
+    record cannot be removed or rewritten."""
+    path = Path(path)
+    existing = read_role_block(path)
+    if roles is None or existing.unreadable:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
+    left = sorted(set(existing.roles) - {str(r) for r in roles})
+    if left == sorted(existing.roles):
+        return False
+    if not left:
+        path.unlink()
+        return True
+    record = {"roles": left, "reason": existing.reason, "set_at": time.time()}
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
     return True
