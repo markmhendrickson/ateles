@@ -202,10 +202,14 @@ class FlyPaused(FlyRefusal):
 
 class FlyRoleBlocked(FlyPaused):
     """The role block (``fly_pause.read_role_block``) names this job's role:
-    nothing was launched, no token minted and nothing reserved. It is a
-    ``FlyPaused`` so every caller refuses it the way it refuses the host-wide
-    pause: never a local fallback (a local run of a blocked role would read
-    through a different, unlimited identity)."""
+    nothing was started. It is a ``FlyPaused`` so every caller refuses it the
+    way it refuses the host-wide pause: never a local fallback (a local run of
+    a blocked role would read through a different, unlimited identity)."""
+
+
+def _halt_refusal(state: "fly_pause.PauseState") -> FlyPaused:
+    """The refusal for a ``launch_halt`` answer that says no."""
+    return (FlyRoleBlocked if state.is_role_block else FlyPaused)(state)
 
 
 _OPAQUE_RUN = re.compile(r"[A-Za-z0-9+/=_\-]{40,}")
@@ -734,10 +738,10 @@ class FlyConfig:
         (``fly_pause.pause_file``), whatever the ledger setting."""
         return fly_pause.read_pause(fly_pause.pause_file())
 
-    def role_block_state(self, role: str) -> "fly_pause.PauseState":
-        """Whether *role* is blocked by the role block record (one fixed path,
-        ``fly_pause.role_block_file``); an unreadable record blocks every role."""
-        return fly_pause.role_block_state(fly_pause.role_block_file(), role)
+    def launch_halt(self, role: str) -> "fly_pause.PauseState":
+        """May *role* launch now? The host-wide pause, else its role block
+        (``fly_pause.launch_halt``)."""
+        return fly_pause.launch_halt(role)
 
     def missing(self) -> list[str]:
         """Names of required settings that are unset (names only)."""
@@ -3252,26 +3256,29 @@ class FlyExecutor:
         except FlyPaused:
             raise
         except Exception as exc:
-            state = _pause_behind(exc, self.config)
+            state = _pause_behind(exc, self.config, job.role)
             if state is None or isinstance(exc, FlyUncertainLaunch) or (
                 job.launch_requested and not isinstance(exc, _NOTHING_RAN)
             ):
                 raise
-            log.warning(f"[fly] run={job.run_id}: refused, Fly paused "
+            log.warning(f"[fly] run={job.run_id}: refused "
                         f"({type(exc).__name__}): {state.message()}")  # fmt: skip
-            raise FlyPaused(state) from None
+            raise _halt_refusal(state) from None
+
+    def _refuse_if_halted(self, job: FlyJob) -> None:
+        """Ask again whether this job's role may still launch. Called before
+        every step toward a start, since a job can wait a long time between the
+        up-front check and its start, and a queued job is not a running one."""
+        state = self.config.launch_halt(job.role)
+        if state.paused:
+            log.warning(f"[fly] run={job.run_id}: refused before start: "
+                        f"{state.message()}")  # fmt: skip
+            raise _halt_refusal(state)
 
     async def _run_unguarded(self, job: FlyJob) -> tuple[int, bytes, bytes]:
         """``run`` without its pause boundary."""
         # Before any credential, ledger write or machine call.
-        paused = self.config.pause_state()
-        if paused.paused:
-            raise FlyPaused(paused)
-        blocked = self.config.role_block_state(job.role)
-        if blocked.paused:
-            log.warning(f"[fly] run={job.run_id}: refused, role {job.role!r} is blocked: "
-                        f"{blocked.message()}")  # fmt: skip
-            raise FlyRoleBlocked(blocked)
+        self._refuse_if_halted(job)
         self.config.require_valid_limits()
         tokens = _TokenOwner(self._revoke)
         launch = _LaunchState()
@@ -3376,6 +3383,8 @@ class FlyExecutor:
                     _render_wall(self._clock() + 300),
                 ) from None
             launch.lock = lock
+        # After the queue wait, before any token is minted.
+        self._refuse_if_halted(job)
         if job.delivery is not None:
             # A refused or mismatched mint raises FlyIneligible here, before
             # any reservation or machine: the builder runs locally instead.
@@ -3395,6 +3404,7 @@ class FlyExecutor:
                 if name not in job.child_credential_names:
                     job.child_credential_names.append(name)
         async with self._admission() as pause:
+            self._refuse_if_halted(job)  # before the reservation
             # build_job refused a login provider with no machine configured.
             login_id = self.config.login_machines[job.provider] if job.login else ""
             self.ledger.reserve(self.config, run_id=job.run_id, owner=self.instance_id,
@@ -3415,6 +3425,7 @@ class FlyExecutor:
                     if pre is None:
                         raise FlyApiError(404, f"{job.provider} login machine not found")
                     self._refuse_unless_free(pre, job)
+                    self._refuse_if_halted(job)
                     nonce, expires = await self._acquire_lease(login_id, job, deadline)
                     launch.lease_nonce = nonce
                     self._launched[job.run_id] = {"machine_id": login_id, "login": True,
@@ -3435,6 +3446,7 @@ class FlyExecutor:
                                                     pause=pause)  # fmt: skip
                     machine_id, instance_id = login_id, ""
                 else:
+                    self._refuse_if_halted(job)  # before the create
                     created = await self._request(
                         launch, self.client.create(per_job_machine_body(job, self.config, deadline)),
                         job,
@@ -3721,6 +3733,7 @@ class FlyExecutor:
         waits = LOGIN_START_BACKOFF_SECONDS
         for number in range(len(waits) + 1):
             self._refuse_past_deadline(job, deadline, "start")
+            self._refuse_if_halted(job)  # before each start
             refused = await self._request(launch, attempt(), job)
             if refused is None:
                 return
@@ -3823,6 +3836,7 @@ class FlyExecutor:
         # An earlier attempt's accepted update that Fly may still apply: its
         # record must survive this attempt being refused.
         earlier = self._pending_claim_write(job.run_id, machine)
+        self._refuse_if_halted(job)  # before the job is written to the machine
         # Recorded first: an update with no clear answer may still be applied.
         self.ledger.set_claim_write(job.run_id, machine["instance_id"], self._clock())
         launch.config_written = True  # from here the stored config may hold this job
@@ -4871,10 +4885,11 @@ def get_executor() -> FlyExecutor:
 _NOTHING_RAN = (FlyRefusal, FlyIneligible, FlyLaunchError)
 
 
-def _pause_behind(exc: BaseException, config: FlyConfig) -> "fly_pause.PauseState | None":
+def _pause_behind(exc: BaseException, config: FlyConfig,
+                  role: str) -> "fly_pause.PauseState | None":  # fmt: skip
     """The pause that caused *exc* (a ``FlyPausedError`` in its cause or
-    context chain, even one ``raise ... from None`` hid), else the pause in
-    force now, else None."""
+    context chain, even one ``raise ... from None`` hid), else the halt in
+    force now for *role* (pause or role block), else None."""
     seen: set[int] = set()
     link: BaseException | None = exc
     while link is not None and id(link) not in seen:
@@ -4882,7 +4897,7 @@ def _pause_behind(exc: BaseException, config: FlyConfig) -> "fly_pause.PauseStat
         if isinstance(link, FlyPausedError):
             return link.state
         link = link.__cause__ or link.__context__
-    state = config.pause_state()
+    state = config.launch_halt(role)
     return state if state.paused else None
 
 
@@ -4897,6 +4912,18 @@ def refuse_if_paused() -> None:
     state = pause_state()
     if state.paused:
         raise FlyPaused(state)
+
+
+def launch_halt(role: str) -> "fly_pause.PauseState":
+    """``fly_pause.launch_halt`` for callers that hold no executor."""
+    return fly_pause.launch_halt(role)
+
+
+def refuse_if_halted(role: str) -> None:
+    """Raise ``FlyPaused`` or ``FlyRoleBlocked`` while *role* may not launch."""
+    state = launch_halt(role)
+    if state.paused:
+        raise _halt_refusal(state)
 
 
 async def settle_marked_reservations() -> list[str]:

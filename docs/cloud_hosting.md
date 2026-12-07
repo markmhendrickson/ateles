@@ -307,16 +307,33 @@ python3 execution/scripts/fly_role_block.py show    # exit 1 while any role is b
 python3 execution/scripts/fly_role_block.py clear --role <role>    # or --all
 ```
 
+`<role>` is the agent role name (`pavo`), not a lens name (`pm`): a name no
+agent has is refused, and a lens name is answered with the role to use.
+
+**What a block means.** While a role is blocked, that role's Fly-bound work does
+not run anywhere:
+
+- A dispatch that would go to Fly (an opted-in action class, a forced
+  `--runner fly`, a delivery, a lens review) refuses and is never run locally
+  instead, whether Fly would have taken it or not. A dispatch that never wanted
+  Fly still runs locally, unaffected.
+- A job still waiting to start (queued behind a login machine, or between its
+  admission and its start) is refused too.
+- A combined review pass bound for Fly leaves the blocked agent out, and that
+  review is not run.
+- Apis marks a task refused this way `blocked`, naming the role, and does not
+  retry it. After clearing the block, dispatch it again.
+- Jobs already running, reaping and settlement are left alone, and every other
+  role launches as usual.
+
 The record is a small file at one fixed path,
 `~/.config/ateles/fly-runner-role-block.json`, that no environment or ledger
 setting moves. Unlike the pause it has no expiry and needs no renewal: it holds
-until cleared. A blocked role's launches (Apis dispatch, `dispatch_role.py
---runner fly`, `fly_lens_review.py`) refuse up front with `Fly blocked for role
-<role>`, before any token is minted or reservation made, and never run locally
-instead; every other role launches as usual, and the host-wide pause, if set,
-is reported first. Jobs already running are left alone. An unreadable record
-blocks every role until `clear --all`. The reason is shown by `show` and the
-logs, never in a refusal.
+until cleared. The refusal reads `Fly blocked for role <role>`; the host-wide
+pause, if set, is reported first, and `fly_pause.py show` mentions an active
+role block. A record that cannot be read blocks every role, and only
+`clear --all` lifts it: `set` and `clear --role` refuse (exit 2). Each role
+keeps its own reason, shown by `show` and the logs, never in a refusal.
 
 ## Login-machine status for supervision
 

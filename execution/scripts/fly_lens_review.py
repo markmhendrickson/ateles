@@ -23,6 +23,11 @@ ent_161873dfe2a269554d60187f). For each requested lens it:
   6. when Fly cannot deliver (refused, failed twice, queue wait over the
      limit) prints ``FALL BACK TO LOCAL LENS: <lens> (<reason>)`` and exits 3.
 
+A lens whose role is blocked on Fly (``fly_role_block.py``), checked before it is
+dispatched and again after a failure, is not run: it prints ``NOT RUN: <lens>
+(...); do not run this lens locally``, never the fallback line, is recorded as
+``not_run``, and the other lenses still run.
+
 It posts NOTHING to GitHub unless ``--post`` is given; ``--post`` then calls
 ``post_lens_verdict.py`` for each verdict (which itself refuses a head that is
 no longer current).
@@ -40,7 +45,10 @@ lens needs the local fallback (failed, refused, queue wait, stale); 4 verdicts
 delivered but a --post failed (a POST FAILED line names the lens); 2 usage /
 head unresolvable; 5 Fly is paused on this host (``fly_pause.py``): nothing,
 or nothing further, was dispatched, and the lenses are NOT to be run locally
-instead. 3 wins when both 3 and 4 apply; 5 wins over both.
+instead; 6 at least one lens was not run because its role is blocked on Fly
+(``fly_role_block.py``): do NOT run those lenses locally. 3 wins when both 3
+and 4 apply; 6 wins over 3 and 4 (still run any lens a FALL BACK line names);
+5 wins over all.
 Standard library only. See docs/runbooks/fly-lens-review.md.
 """
 from __future__ import annotations
@@ -597,6 +605,34 @@ def fly_pause_message() -> str:
         return f"Fly paused: the pause state cannot be read ({type(exc).__name__})"
 
 
+def lens_halt(lens: str) -> tuple[str, str]:
+    """Whether *lens* may be dispatched or run locally instead:
+    ``("", "")``, ``("paused", why)`` or ``("role_blocked", why)``."""
+    paused = fly_pause_message()
+    if paused:
+        return "paused", paused
+    try:
+        import fly_pause  # noqa: PLC0415 - daemon module, on the path by now
+
+        state = fly_pause.launch_halt(LENS_ROLES[lens])
+    except Exception as exc:  # noqa: BLE001 - fail closed: an unknown halt is a halt
+        return "paused", f"Fly paused: the halt state cannot be read ({type(exc).__name__})"
+    if not state.paused:
+        return "", ""
+    if state.is_role_block:
+        return "role_blocked", state.summary()
+    return "paused", state.message()
+
+
+def blocked_row(lens: str, why: str, record: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Report a lens held by the role block; return its summary row."""
+    role = LENS_ROLES[lens]
+    log(f"{lens}: not run, role {role} is held. {why}. Do not run this lens locally.")
+    print(f"NOT RUN: {lens} ({why}); do not run this lens locally", flush=True)
+    return {**(record or {}), "lens": lens, "role": role, "status": "not_run",
+            "reason": f"{why}; do not run this lens locally"}
+
+
 def main(argv: list[str] | None = None, *,
          dispatch: Callable[..., dict[str, Any]] = dispatch_once,
          head_resolver: Callable[[str, int], str] = resolve_head,
@@ -672,10 +708,17 @@ def main(argv: list[str] | None = None, *,
 
     fallbacks = 0
     post_failures = 0
+    blocked = 0
     paused = ""
     try:
         for n, lens in enumerate(lenses):  # sequential: one job per provider at a time
-            paused = fly_pause_message()
+            kind, why = lens_halt(lens)
+            if kind == "role_blocked":
+                blocked += 1
+                summary["lenses"].append(blocked_row(lens, why))
+                save()
+                continue
+            paused = why
             if paused:
                 for other in lenses[n:]:
                     summary["lenses"].append({
@@ -697,7 +740,13 @@ def main(argv: list[str] | None = None, *,
                 # A refusal because Fly paused while this lens (even the last
                 # or only one) was dispatching is not a fallback: the lens is
                 # not run, here or locally, and the run ends with exit 5.
-                paused = fly_pause_message()
+                kind, why = lens_halt(lens)
+                if kind == "role_blocked":
+                    blocked += 1
+                    summary["lenses"].append(blocked_row(lens, why, exc.record))
+                    save()
+                    continue
+                paused = why
                 if paused:
                     summary["lenses"].append({
                         **exc.record, "lens": lens, "role": LENS_ROLES[lens],
@@ -729,17 +778,28 @@ def main(argv: list[str] | None = None, *,
                 record["verdict_file"] = str(stale)
                 record["status"] = "stale"
                 record["reason"] = f"PR head moved to {current or 'unreadable'} during review"
-                fallbacks += 1
-                print(f"FALL BACK TO LOCAL LENS: {lens} (STALE: {record['reason']})",
-                      flush=True)
                 rest = lenses[n + 1:]
-                for other in rest:  # their results would be stale too
-                    fallbacks += 1
-                    summary["lenses"].append({
-                        "lens": other, "role": LENS_ROLES[other], "status": "not_run",
-                        "reason": "stopped: PR head moved"})
-                    print(f"FALL BACK TO LOCAL LENS: {other} (not run: PR head moved)",
-                          flush=True)
+                # A halted lens gets no local-fallback line here either.
+                for other in [lens, *rest]:  # the rest would be stale too
+                    reason = (f"STALE: {record['reason']}" if other == lens
+                              else "not run: PR head moved")
+                    kind, why = lens_halt(other)
+                    if other != lens:
+                        summary["lenses"].append({
+                            "lens": other, "role": LENS_ROLES[other], "status": "not_run",
+                            "reason": "stopped: PR head moved"})
+                    if kind:
+                        row = record if other == lens else summary["lenses"][-1]
+                        row["reason"] += f"; {why}; do not run this lens locally"
+                        if kind == "paused":
+                            paused = why
+                        else:
+                            blocked += 1
+                        print(f"NOT RUN: {other} ({reason}; {why}); do not run this "
+                              "lens locally", flush=True)
+                    else:
+                        fallbacks += 1
+                        print(f"FALL BACK TO LOCAL LENS: {other} ({reason})", flush=True)
                 if rest:
                     print("stopped dispatching: the PR head moved, so the remaining "
                           "lenses would review a stale head", flush=True)
@@ -773,6 +833,8 @@ def main(argv: list[str] | None = None, *,
     print(f"summary: {out_dir / 'summary.json'}", flush=True)
     if paused:
         return 5
+    if blocked:
+        return 6
     if fallbacks:
         return 3
     return 4 if post_failures else 0
