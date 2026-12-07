@@ -141,12 +141,16 @@ that rather than re-implementing it.
 
 ## Known limitations
 
-- Claude and Codex can run on Fly with Neotoma MCP access through the loopback
-  signing proxy when the role has an admitted AAuth key and the required tool
-  grant. Codex receives the proxy URL through CLI MCP overrides; no static
-  bearer is supplied. A seated read-only review may run without Neotoma tools.
-  Cursor remains unavailable on Fly because its CLI cannot deny one MCP tool.
-  Provider headroom and role admission can still refuse an individual job.
+- On Fly only a Claude job whose role has neither web access nor a shell gets
+  Neotoma MCP access, through the loopback signing proxy when the role has an
+  admitted AAuth key. Every other job, including every Codex job and every
+  seated review, runs without Neotoma tools (see
+  `docs/cloud_hosting.md`). Provider headroom and role admission can still
+  refuse an individual job. A job given those tools has no shell, web or
+  subagent tool, loads no project settings, hooks or `CLAUDE.md`, and cannot
+  read process files, the login volume, its job files or its HOME's dot entries.
+- Cursor is off on Fly until its login volume is confirmed to declare no MCP
+  server; a Cursor job is refused there and does not run on the Mac instead.
 - Roughly a third of first runs ended with "no result recorded for run ..."
   (unknown outcome, 70 to 170 seconds); the one retry usually clears it.
 - Seated Fly reviews without a role's Neotoma tool grant use the repository

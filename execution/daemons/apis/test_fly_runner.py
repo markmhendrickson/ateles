@@ -435,7 +435,23 @@ def make_executor(fake: FakeFly, *, record=None, clock=None, mint=None, **overri
     return executor, minted, revoked
 
 
+# A role with neither web access nor a shell: the only kind of role a Fly job
+# gives Neotoma tools (test_fly_cloud_tool_selection.py has the rule).
+NO_NETWORK_ROLE_TOOLS = ["Read", "mcp__mcpsrv_neotoma__*"]
+
+
+def _no_network_role(monkeypatch):
+    """The ``seam`` role (``*`` by default) as one that gets its Neotoma tools."""
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(entity_id="e", name=role, prompt_markdown="You are lanius.",
+                                     tool_allowlist=NO_NETWORK_ROLE_TOOLS,
+                                     aauth_sub=f"{role}@ateles-swarm"),
+    )  # fmt: skip
+
+
 def _job(provider="claude", **kw):
+    kw.setdefault("role_tools", NO_NETWORK_ROLE_TOOLS)
     return fly_runner.build_job(
         provider=provider,
         role="lanius",
@@ -666,52 +682,44 @@ def _codex_overrides(argv: list[str]) -> dict:
     return out
 
 
-def test_key_only_codex_job_gets_the_signing_proxy_through_config_overrides(
-        fly_env, monkeypatch):  # fmt: skip
+def test_a_codex_job_gets_no_neotoma_tools_whatever_its_grant(fly_env, monkeypatch):
+    # Codex always has a shell: no proxy, no MCP override, no static token.
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
-    job = _codex_neotoma_job(neotoma_tool_grant={"mcpsrv_neotoma": ("retrieve_entities", "store")})
-    assert job.neotoma_mcp == "proxy" and job.neotoma_tools_unavailable is False
-    assert job.neotoma_jwk_name == fly_runner.AAUTH_JWK_JOB_NAME
-    assert job.neotoma_tool_allowlist == ("retrieve_entities", "store")
-    spec = json.loads(base64.b64decode(next(
-        f["raw_value"] for f in fly_runner.job_files(job, fly_runner.FlyConfig.from_env())
-        if f["guest_path"].endswith("/job.json"))))
-    assert spec["neotoma_tool_allowlist"] == ["retrieve_entities", "store"]
-    i = job.argv.index(fly_runner.MCP_CONFIG_PLACEHOLDER)
-    assert job.argv[i - 1] == "-c" and job.argv[:2] == ["codex", "exec"]
-    assert job.argv[-1] == "-"  # the prompt-from-stdin marker stays last
+    for grant in ({"mcpsrv_neotoma": ("retrieve_entities", "store")},
+                  {"mcpsrv_neotoma": None}, None):  # fmt: skip
+        job = _codex_neotoma_job(neotoma_tool_grant=grant, role_tools=NO_NETWORK_ROLE_TOOLS)
+        assert job.neotoma_mcp == "" and job.neotoma_tools_unavailable is True
+        assert job.neotoma_tool_allowlist is None
+        assert job.neotoma_jwk_name == fly_runner.AAUTH_JWK_JOB_NAME
+        assert "LANIUS_NEOTOMA_TOKEN" not in job.secrets
+        assert job.argv == ["codex", "exec", "--ignore-user-config", "--ephemeral", "-"]
+
+
+def _codex_proxy_argv(enabled_tools):
+    return fly_runner.runner_argv(
+        "codex", ["/x/codex", "exec", "--ephemeral", "-"], None,
+        codex_neotoma_proxy=True, codex_enabled_tools=enabled_tools)  # fmt: skip
+
+
+def test_codex_proxy_overrides_name_the_server_and_its_grant():
+    argv = _codex_proxy_argv(("retrieve_entities", "store"))
+    i = argv.index(fly_runner.MCP_CONFIG_PLACEHOLDER)
+    assert argv[i - 1] == "-c" and argv[:2] == ["codex", "exec"]
+    assert argv[-1] == "-"  # the prompt-from-stdin marker stays last
     server = "mcp_servers.mcpsrv_neotoma"
-    assert _codex_overrides(job.argv) == {
+    assert _codex_overrides(argv) == {
         f"{server}.required": True,
         f"{server}.enabled_tools": ["retrieve_entities", "store"],
         f"{server}.default_tools_approval_mode": "prompt",
         f"{server}.tools.retrieve_entities.approval_mode": "approve",
     }
-    # No bearer, token or env-sourced credential reaches the CLI's argv.
-    text = " ".join(job.argv)
-    assert "lanius-own-token-0009" not in text and "bearer" not in text.lower()
-    assert "LANIUS_NEOTOMA_TOKEN" not in job.child_credential_names
-    (request,) = _session(fly_env).requests  # the key was checked for admission
-    assert "authorization" not in request.headers
+    assert "bearer" not in " ".join(argv).lower()
 
 
-def test_codex_job_with_a_whole_server_grant_has_explicit_marker(fly_env, monkeypatch):
-    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
-    job = _codex_neotoma_job(neotoma_tool_grant={"mcpsrv_neotoma": None})
-    assert job.neotoma_mcp == "proxy"
-    assert job.neotoma_tool_allowlist == "tools_only"
-    spec = json.loads(base64.b64decode(next(
-        f["raw_value"] for f in fly_runner.job_files(job, fly_runner.FlyConfig.from_env())
-        if f["guest_path"].endswith("/job.json"))))
-    assert spec["neotoma_tool_allowlist"] == "tools_only"
-    assert "mcp_servers.mcpsrv_neotoma.enabled_tools" not in _codex_overrides(job.argv)
-
-
-def test_codex_job_without_its_tool_grant_is_refused(fly_env, monkeypatch):
-    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
-    with pytest.raises(fly_runner.FlyIneligible, match="codex tool grant was not provided"):
-        _codex_neotoma_job()
+def test_codex_proxy_overrides_for_a_whole_server_grant_name_no_tool_list():
+    assert "mcp_servers.mcpsrv_neotoma.enabled_tools" not in _codex_overrides(
+        _codex_proxy_argv(None))
 
 
 def test_codex_job_whose_key_neotoma_does_not_admit_is_refused(fly_env, monkeypatch):
@@ -723,14 +731,10 @@ def test_codex_job_whose_key_neotoma_does_not_admit_is_refused(fly_env, monkeypa
 
 
 def test_key_only_job_on_a_provider_without_the_proxy_is_ineligible(fly_env, monkeypatch):
-    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
+    monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset())
     with pytest.raises(fly_runner.FlyIneligible,
-                       match="the Fly runner cannot yet give a cursor job its Neotoma tools"):
-        fly_runner.build_job(
-            provider="cursor", role="lanius", cmd=["/x/cursor-agent", "--print"], stdin=b"t",
-            timeout=60, repository="owner/repo", github_requested=True,
-            mcp_config_path=None, neotoma_tools_granted=True,
-            neotoma_tool_grant={"mcpsrv_neotoma": None})
+                       match="the Fly runner cannot yet give a claude job its Neotoma tools"):
+        _job(neotoma_tools_granted=True)
     assert _session(fly_env).requests == []  # refused before asking Neotoma
 
 
@@ -752,19 +756,18 @@ def test_no_key_and_no_token_with_neotoma_tools_is_ineligible(fly_env, monkeypat
         _job(neotoma_tools_granted=True)
 
 
-def test_own_token_on_a_provider_other_than_claude_needs_no_tools(fly_env, monkeypatch):
-    # The legacy own-token path gives Neotoma tools on Claude only; without
-    # granted tools the same job is unaffected.
+def test_own_token_on_a_provider_other_than_claude_is_never_shipped(fly_env, monkeypatch):
+    # Codex gets no Neotoma tools, so its static token stays home; with no key
+    # either, the runner would have no identity, and the job is refused.
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
     monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     kw = dict(provider="codex", role="lanius", cmd=["/x/codex", "exec", "-"], stdin=b"t",
               timeout=60, repository="owner/repo", github_requested=True,
               mcp_config_path=None)
-    assert fly_runner.build_job(**kw).neotoma_token_name == "LANIUS_NEOTOMA_TOKEN"
-    with pytest.raises(fly_runner.FlyIneligible,
-                       match="is granted Neotoma tools but has no AAuth key or own"):
-        fly_runner.build_job(**kw, neotoma_tools_granted=True)
+    for granted in (False, True):
+        with pytest.raises(fly_runner.FlyConfigInvalid, match="no AAuth key"):
+            fly_runner.build_job(**kw, neotoma_tools_granted=granted)
 
 
 def test_legacy_own_token_on_claude_with_tools_builds_without_asking(fly_env, monkeypatch):
@@ -839,6 +842,7 @@ def test_admission_reason_is_only_a_safe_label(fly_env):
 
 def _bare_claude_job(**kw):
     """A Claude job whose local --mcp-config write failed: no slot in the argv."""
+    kw.setdefault("role_tools", NO_NETWORK_ROLE_TOOLS)
     return fly_runner.build_job(
         provider="claude", role="lanius", cmd=["/opt/homebrew/bin/claude", "--print"],
         stdin=b"the task", timeout=60, repository="owner/repo", github_requested=True,
@@ -855,7 +859,8 @@ def test_granted_claude_job_without_mcp_config_is_ineligible(fly_env):
         fly_runner.build_job(
             provider="claude", role="lanius", cmd=["/opt/homebrew/bin/claude", "--print"],
             stdin=b"t", timeout=60, repository="owner/repo", github_requested=True,
-            mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True)
+            mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
+            role_tools=NO_NETWORK_ROLE_TOOLS)
     assert _session(fly_env).requests == []  # refused before asking Neotoma
 
 
@@ -881,23 +886,25 @@ def test_mcp_config_path_outside_its_flag_is_no_slot(fly_env):
             fly_runner.build_job(
                 provider="claude", role="lanius", cmd=cmd, stdin=b"t", timeout=60,
                 repository="owner/repo", github_requested=True,
-                mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True)
+                mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
+                role_tools=NO_NETWORK_ROLE_TOOLS)
     assert _session(fly_env).requests == []
 
 
 def test_mcp_config_flag_with_its_path_is_a_slot(fly_env):
     job = fly_runner.build_job(
         provider="claude", role="lanius",
-        cmd=["/opt/homebrew/bin/claude", "--add-dir", "/tmp/apis_mcp_x.json",
+        cmd=["/opt/homebrew/bin/claude", "--model", "/tmp/apis_mcp_x.json",
              "--mcp-config", "/tmp/apis_mcp_x.json", "--print"],
         stdin=b"t", timeout=60, repository="owner/repo", github_requested=True,
-        mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True)
+        mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
+        role_tools=NO_NETWORK_ROLE_TOOLS)
     assert job.neotoma_mcp == "proxy"
     i = job.argv.index("--mcp-config")
     assert job.argv[i + 1] == fly_runner.MCP_CONFIG_PLACEHOLDER
     # Only the flag's value is rewritten; the same path elsewhere is left alone.
     assert job.argv.count(fly_runner.MCP_CONFIG_PLACEHOLDER) == 1
-    assert job.argv[job.argv.index("--add-dir") + 1] == "/tmp/apis_mcp_x.json"
+    assert job.argv[job.argv.index("--model") + 1] == "/tmp/apis_mcp_x.json"
 
 
 @pytest.mark.parametrize("kw", [
@@ -1378,6 +1385,14 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
     assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
 
 
+@pytest.fixture
+def cursor_on(monkeypatch):
+    """Cursor is off on Fly as committed; these tests cover how its jobs behave
+    once it is turned on (test_fly_cloud_tool_selection.py covers the refusal)."""
+    monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", True)
+
+
+@pytest.mark.usefixtures("cursor_on")
 def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
     executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
@@ -1586,6 +1601,7 @@ def test_run_skill_refuses_read_only_with_a_fly_delivery(fly_env, seam, monkeypa
 
 def test_seam_forced_fly_returns_the_machine_result(fly_env, seam, monkeypatch):
     spawned, fake_exec = seam
+    _no_network_role(monkeypatch)
     fake = FakeFly()
     executor, minted, revoked = make_executor(
         fake, record={"exit_code": 0, "stdout": "GATE_INHERITANCE: clear\n"}
@@ -1618,6 +1634,7 @@ def test_seam_mcp_config_write_failure_refuses_fly_instead_of_running_toolless(
         return real_mkstemp(*a, **kw)
 
     monkeypatch.setattr(skill_runner.tempfile, "mkstemp", failing_mkstemp)
+    _no_network_role(monkeypatch)
     monkeypatch.setattr(fly_runner, "get_executor", lambda: pytest.fail("Fly reached"))
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = _once(runner="fly", repository="owner/repo", github_token="")
@@ -1630,6 +1647,7 @@ def test_seam_mcp_config_write_failure_refuses_fly_instead_of_running_toolless(
 def test_seam_key_only_job_without_the_proxy_is_refused_not_run_toolless(
         fly_env, seam, monkeypatch):
     spawned, fake_exec = seam
+    _no_network_role(monkeypatch)
     monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset())
     monkeypatch.setattr(fly_runner, "get_executor", lambda: pytest.fail("Fly reached"))
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -1644,7 +1662,7 @@ def test_seam_key_only_job_without_the_proxy_is_refused_not_run_toolless(
     (False, True, True, True),  # a seated run gets no Neotoma tools on Fly
     (False, True, False, False),  # the signing proxy gives them
     (True, True, False, False),
-    (False, False, False, False),
+    (False, False, False, True),  # a role with a shell gets none
 ])
 def test_key_only_neotoma_tool_loss_is_disclosed_in_result_and_log(
         fly_env, seam, monkeypatch, caplog, capsys, own_token, tools_granted, seated,
@@ -1652,6 +1670,7 @@ def test_key_only_neotoma_tool_loss_is_disclosed_in_result_and_log(
     _, fake_exec = seam
     if own_token:
         monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    _no_network_role(monkeypatch)
     if not tools_granted:
         monkeypatch.setattr(
             skill_runner, "_load_agent_def",
@@ -5043,6 +5062,7 @@ def _cursor_job(**kw):
     )  # fmt: skip
 
 
+@pytest.mark.usefixtures("cursor_on")
 def test_a_cursor_job_carries_its_prompt_on_stdin(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
     prompt = "p" * 250_000
@@ -5073,6 +5093,7 @@ def test_a_claude_job_ships_its_system_prompt_as_a_file(fly_env):
     assert files["/run/job/system_prompt.md"].decode() == system
 
 
+@pytest.mark.usefixtures("cursor_on")
 @pytest.mark.parametrize("size", [100_001, 140_000])
 def test_an_oversized_argument_is_refused_before_launch(fly_env, monkeypatch, size):
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
@@ -5082,6 +5103,7 @@ def test_an_oversized_argument_is_refused_before_launch(fly_env, monkeypatch, si
         _cursor_job(cmd=cmd)
 
 
+@pytest.mark.usefixtures("cursor_on")
 def test_an_argument_at_the_bound_is_accepted(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
     job = _cursor_job(cmd=["/x/cursor-agent", "--print", "q" * 100_000])
@@ -5299,7 +5321,8 @@ def test_a_seated_read_only_codex_run_is_built_and_an_mcp_override_is_refused(
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     cmd = ["/x/codex", "exec", "--strict-config", "--model", "m"]
     job = _seated("codex", cmd, github_read_only=True)
-    assert job.argv[1:] == cmd[1:] and not any("mcp" in a for a in job.argv)
+    assert job.argv[1:] == ["exec", "--ignore-user-config", *cmd[2:]]
+    assert not any("mcp" in a for a in job.argv)
     for bad in (["-c", 'mcp_servers.x.url="https://e"'], ['--config=mcp_servers.x.url="u"']):
         with pytest.raises(fly_runner.FlyIneligible, match="MCP server"):
             _seated("codex", [*cmd, *bad], github_read_only=True)
@@ -5311,11 +5334,13 @@ def test_a_seated_read_only_codex_lens_for_a_neotoma_granted_role_stays_toolless
     cmd = ["/x/codex", "exec", "--strict-config", "-"]
     job = _seated("codex", cmd, github_read_only=True, neotoma_tools_granted=True,
                   neotoma_tool_grant={"mcpsrv_neotoma": None})  # fmt: skip
-    assert job.argv[1:] == cmd[1:] and not any("mcp" in a for a in job.argv)
+    assert job.argv[1:] == ["exec", "--ignore-user-config", *cmd[2:]]
+    assert not any("mcp" in a for a in job.argv)
     assert fly_runner.MCP_CONFIG_PLACEHOLDER not in job.argv
     assert job.neotoma_mcp == ""
 
 
+@pytest.mark.usefixtures("cursor_on")
 def test_a_seated_run_that_is_not_read_only_or_is_cursor_stays_on_the_mac(
         fly_env, claude_login, monkeypatch):  # fmt: skip
     with pytest.raises(fly_runner.FlyIneligible, match="gate-owning"):

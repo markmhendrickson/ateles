@@ -115,6 +115,54 @@
       }
     },
     {
+      "id": "role_with_a_shell_runs_on_fly_without_neotoma_tools",
+      "description": "Least privilege for cloud job tools: a role with a shell runs on Fly with no Neotoma tools. Its job ships the AAuth key for the runner's result record and no static role token, the child gets no MCP config, and the result says it had no Neotoma tools. It is not sent home to run locally.",
+      "role_tools": ["Read", "Bash"],
+      "settings": {
+        "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
+        "LANIUS_NEOTOMA_TOKEN": "synthetic-eval-token-not-a-secret"
+      },
+      "identity": "key",
+      "github_app": "configured",
+      "fly": {
+        "wait": "ok",
+        "record": {
+          "exit_code": 0,
+          "stdout": "FLY GATE_INHERITANCE: clear\n"
+        }
+      },
+      "args": [
+        "--action-class",
+        "carry_forward_check",
+        "--model",
+        "eval-model",
+        "--github-read",
+        "--github-token-env",
+        "EVAL_LOCAL_SCOPED_GH",
+        "--repository",
+        "owner/repo"
+      ],
+      "expect": {
+        "exit": 0,
+        "ok": true,
+        "stdout_contains": "this run had no Neotoma MCP tools",
+        "local_cli_ran": false,
+        "machines_created": 1,
+        "minted": 1,
+        "revoked_all_minted": true,
+        "in_flight_after": 0,
+        "machine_gone": true,
+        "key_only_no_agent_mcp": true,
+        "dispatch_events": [
+          "launch",
+          "key_only_notice"
+        ],
+        "result_record_aauth_key": true,
+        "probe_env_contains": "LANIUS_NEOTOMA_TOKEN",
+        "job_neotoma_mcp": ""
+      }
+    },
+    {
       "id": "key_only_job_without_the_signing_proxy_runs_locally_before_any_request",
       "description": "A key-only job granted Neotoma tools, on a provider the runner's signing proxy does not serve, is not eligible for Fly: nothing is sent to Fly or minted, and the opted-in dispatch runs locally with its normal tools instead of on Fly without them.",
       "neotoma_proxy_providers": [],

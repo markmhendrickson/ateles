@@ -8666,7 +8666,9 @@ class SwarmDispatcher:
 
                 result = await build_delivery.run_fly_delivery(plan, launch, blocked)
             if result is not None:
-                if result.fly_role_blocked and not result.fly_delivery_status:
+                # A refusal that stopped it before launch: say why.
+                if ((result.fly_role_blocked or result.fly_never_local)
+                        and not result.fly_delivery_status):
                     raise build_delivery.FlyDeliveryEnded(
                         f"build not started: {result.error}. Nothing ran, here or on Fly.")
                 summary = build_delivery.fly_delivery_summary(result, plan.key)

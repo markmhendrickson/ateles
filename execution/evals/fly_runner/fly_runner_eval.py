@@ -446,9 +446,11 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     if scenario.get("agent_prompt_bytes"):
         # A large agent definition, as real ones with their rule index are.
         role_prompt += "\n" + "Follow the rule. " * (int(scenario["agent_prompt_bytes"]) // 17)
-    # A Codex role is given no Neotoma tools: the Fly runner cannot give a
-    # Codex job its Neotoma tools yet, so a role granted them stays home.
-    tools = "Bash" if scenario.get("provider") == "codex" else "*"
+    # By default a Claude role with neither web access nor a shell, which is
+    # given its Neotoma tools on Fly; a scenario may name another list.
+    tools = scenario.get("role_tools") or (
+        "Bash" if scenario.get("provider") == "codex"
+        else ["Read", "mcp__mcpsrv_neotoma__*"])
     agent_def = AgentDefinition(entity_id="eval", name=ROLE, prompt_markdown=role_prompt,
                                 tool_allowlist=tools, aauth_sub=f"{ROLE}@ateles-swarm")  # fmt: skip
     monkeypatch.setattr(dispatch_role, "ATELES_REPO", tmp_path)

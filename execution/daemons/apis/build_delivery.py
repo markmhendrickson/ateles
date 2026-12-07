@@ -1694,7 +1694,8 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
     under the durable record. Returns the dispatch's SkillResult, ``blocked(
     reason)`` when a delivery for this key is already recorded, or None when
     nothing was sent to Fly (not eligible, or the mint was refused): the
-    builder then runs its local path, as it would without Fly.
+    builder then runs its local path, as it would without Fly. A refusal that
+    forbids the Mac (``fly_never_local``) is returned instead of None.
 
     Every write to the receipt after the reservation is a compare against the
     reservation's token: a dispatch that no longer owns the receipt (it was
@@ -1780,7 +1781,8 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
             result.fly_delivery_not_launched = True
             result.fly_delivery_cleanup = "released"
             return result
-        return None if result.fly_ineligible_before_launch else result
+        local_path = result.fly_ineligible_before_launch and not result.fly_never_local
+        return None if local_path else result
     if result.fly_delivery_status in {"opened", "updated"} and result.fly_pr_url:
         # The runner's record is its own report: read the real PR back before
         # the outcome is recorded or logged, so a receipt says whether it held.

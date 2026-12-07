@@ -37,6 +37,7 @@ def test_scenario_set_covers_the_required_behaviours():
         "forced_fly_without_app_refused_not_pat",
         "opted_in_class_runs_on_fly",
         "shared_role_token_uses_aauth_key_without_shipping_bearer",
+        "role_with_a_shell_runs_on_fly_without_neotoma_tools",
         "key_only_job_without_the_signing_proxy_runs_locally_before_any_request",
         "key_not_admitted_by_neotoma_runs_locally_before_any_request",
         "forced_fly_budget_deferral",

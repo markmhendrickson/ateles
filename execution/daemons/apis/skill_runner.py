@@ -2152,6 +2152,10 @@ class SkillResult:
     # alone (fly_runner.FlyIneligible.provider_specific): the provider loop
     # may try the next provider that runs on Fly in the same dispatch.
     fly_provider_ineligible: bool = False
+    # That refusal also forbids the Mac (FlyIneligible.never_local): every
+    # provider tried after it is Fly-only, and a builder does not take its local
+    # delivery path on it or on their refusals.
+    fly_never_local: bool = False
     # Fly declined this run before anything launched, and the Mac may not run
     # its provider either (not enabled locally, or gated). Nothing ran: the
     # provider loop tries the next provider, without cooling this one (it is
@@ -4383,6 +4387,7 @@ async def _run_skill_once(
     # refusal, never a local fallback (ateles#1456).
     _fly_disabled = False
     _fly_provider_specific = False
+    _fly_never_local = False
     def _fly_paused_result(state, run_id: str = "") -> SkillResult:
         """The one pause and role-block refusal. It carries the pause's end so
         a panel defers and resumes (an unreadable record and a role block have
@@ -4435,6 +4440,8 @@ async def _run_skill_once(
                 delivery=fly_delivery,
                 neotoma_tools_granted=bool(allowed_mcp_servers(agent_def.tools)),
                 neotoma_tool_grant=allowed_mcp_servers(agent_def.tools),
+                # Decides whether the child gets Neotoma tools at all.
+                role_tools=agent_def.tools,
                 # A read-only check keeps the local contract but takes the
                 # read-class Fly token: the delivery contract would make
                 # build_job refuse it (no delivery plan) and send it home.
@@ -4445,6 +4452,7 @@ async def _run_skill_once(
         except fly_runner.FlyIneligible as exc:
             _fly_reason = f"not eligible for Fly: {exc}"
             _fly_provider_specific = exc.provider_specific
+            _fly_never_local = exc.never_local
         except fly_runner.FlyPaused as exc:
             # The same refusal as a pause that begins inside run().
             _cleanup_launch_artifacts()
@@ -4456,7 +4464,7 @@ async def _run_skill_once(
             timeout = _fly_job.timeout  # the Fly-only timeout build_job resolved
 
     def _fly_refusal_or_fallback(
-        reason: str, provider_specific: bool = False
+        reason: str, provider_specific: bool = False, never_local: bool = False
     ) -> SkillResult | None:
         """A refusal to return, or None to run locally (logged and counted).
         The only local-fallback branch: while the host-wide pause is in force,
@@ -4465,7 +4473,7 @@ async def _run_skill_once(
         halted = fly_runner.launch_halt(_role)
         if halted.paused:
             return _fly_paused_result(halted, _fly_job.run_id if _fly_job else "")
-        fallback_ok = not _fly_forced and not fly_only and not _fly_disabled and (
+        fallback_ok = not (_fly_forced or fly_only or _fly_disabled or never_local) and (
             reason.startswith("not eligible")
             or fly_runner.get_executor().config.local_fallback
         )
@@ -4482,6 +4490,7 @@ async def _run_skill_once(
                 fly_provider_ineligible=(
                     provider_specific and not _fly_disabled
                     and reason.startswith("not eligible")),
+                fly_never_local=never_local,
                 fly_nothing_launched=True,
             )  # fmt: skip
         if local_fallback_check is not None:
@@ -4507,7 +4516,8 @@ async def _run_skill_once(
         return None
 
     if _fly_reason:
-        _refusal = _fly_refusal_or_fallback(_fly_reason, _fly_provider_specific)
+        _refusal = _fly_refusal_or_fallback(
+            _fly_reason, _fly_provider_specific, _fly_never_local)
         if _refusal is not None:
             _cleanup_launch_artifacts()
             return _refusal
@@ -4657,7 +4667,8 @@ async def _run_skill_once(
                         else f"Fly launch failed: {exc}"
                     )
                     _refusal = _fly_refusal_or_fallback(
-                        reason, getattr(exc, "provider_specific", False))
+                        reason, getattr(exc, "provider_specific", False),
+                        getattr(exc, "never_local", False))
                     if _refusal is not None:
                         _refusal.fly_run_id = _fly_job.run_id
                         return _refusal
@@ -4945,7 +4956,9 @@ async def _run_skill_once(
 
         if _fly_job is not None and _fly_job.neotoma_tools_unavailable:
             _note = fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE
-            _stdout_text = f"{_stdout_text.rstrip()}\n{_note}\n"
+            # Bracketed and set apart: a report line parser that reads on past
+            # a newline (GATE_PENDING) stops at the bracket.
+            _stdout_text = f"{_stdout_text.rstrip()}\n\n[{_note}]\n"
             _fly_note += f" {_note}"
             log.warning("[apis] %s: %s", skill, _note)
 
@@ -6013,6 +6026,7 @@ async def _run_provider_attempts(
     # launches nothing more ends as that refusal, with its retry time.
     fly_only = False
     claim_refusal: SkillResult | None = None
+    mac_forbidden = False  # a refusal so far said so (fly_never_local)
 
     def end_as_claim_refusal(last: SkillResult) -> SkillResult:
         if last is not claim_refusal:
@@ -6035,6 +6049,10 @@ async def _run_provider_attempts(
             options["fly_only"] = True
         result = await attempt(selected, **options)
         result.attempted_providers = tuple(attempted)
+        # A later provider's refusal carries it too, for the builder to read.
+        if mac_forbidden and result.fly_ineligible_before_launch:
+            result.fly_never_local = True
+        mac_forbidden = mac_forbidden or result.fly_never_local
         # ateles#1456: a remote run whose outcome is unknown may have done its
         # work. It ends the whole dispatch here, BEFORE any classification of
         # its text: no cooldown, no failover to another provider, no retry,
@@ -6106,6 +6124,7 @@ async def _run_provider_attempts(
                 result.fly_next_providers = tuple(others)
                 return result
             last_result = result
+            fly_only = fly_only or result.fly_never_local
             log.warning(
                 f"[apis] {skill}: Fly cannot run {selected} for this job "
                 f"({result.error}); trying {others[0]} on Fly"
