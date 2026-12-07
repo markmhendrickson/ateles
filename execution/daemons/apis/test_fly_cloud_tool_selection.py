@@ -655,6 +655,11 @@ def _run_on_runner(job, tmp_path, monkeypatch):
                  *json.loads(_files(job)["/run/job/job.json"])["probe_env_names"]):  # fmt: skip
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "runner-home"))
+    # The probe counts a path it cannot inspect as present (``/root`` on a
+    # Linux host this user cannot enter), so name only a path of the test's own,
+    # as the delivery tests do.
+    monkeypatch.setattr(run_job, "probe_paths_default",
+                        lambda: (str(tmp_path / "operator.env"),))  # fmt: skip
     seen: dict = {"proxy_starts": 0}
 
     class Proxy:
