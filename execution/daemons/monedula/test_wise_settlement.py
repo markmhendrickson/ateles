@@ -17,11 +17,18 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import payment_journal as journal  # noqa: E402
 import wise_reconcile  # noqa: E402
+from fake_wise import transfer_body  # noqa: E402
 from handlers import wise_transfer as wise  # noqa: E402
 from test_payment_approval import env as approval_env  # noqa: E402,F401
 from test_payment_approval_authority import _approve  # noqa: E402
 from test_telegram_gate import sent_messages, _install_handlers  # noqa: E402,F401
 from test_session_payments import _event, world  # noqa: E402,F401
+
+
+def _read_at(monkeypatch, stamp: str) -> None:
+    """Fix the time Monedula stamps on its next Wise reads."""
+    when = datetime.fromisoformat(stamp)
+    monkeypatch.setattr(wise_reconcile, "_utc_now", lambda: when)
 
 
 def test_pending_obligation_state_is_distinct_from_intent():
@@ -544,36 +551,8 @@ def test_existing_marker_serializes_ticks(attempt):
                 pytest.fail("a second tick acquired the same journal marker")
 
 
-def test_latest_status_uses_occurred_at_even_for_rollback():
-    body = {"statusHistory": [
-        {"status": "processing", "occurred_at": "2026-01-02T00:00:00Z"},
-        {"status": "outgoing_payment_sent", "occurred_at": "2026-01-01T00:00:00Z"},
-    ]}
-    assert wise_reconcile.latest_status(body)[0] == "processing"
-
-
-def test_same_time_conflicting_latest_status_is_unknown():
-    with pytest.raises(wise_reconcile.TransferReadError, match="ambiguous"):
-        wise_reconcile.latest_status({"statusHistory": [
-            {"status": "processing", "occurred_at": "2026-01-01T00:00:00Z"},
-            {"status": "outgoing_payment_sent", "occurred_at": "2026-01-01T00:00:00Z"},
-        ]})
-
-
-@pytest.mark.parametrize("stamp", [None, "not-a-date", "2026-01-01T00:00:00"])
-def test_untimed_or_unorderable_status_cannot_establish_payment(stamp):
-    body = {"status": "outgoing_payment_sent"}
-    if stamp is not None:
-        body["updated"] = stamp
-    with pytest.raises(wise_reconcile.TransferReadError, match="timestamp"):
-        wise_reconcile.latest_status(body)
-    assert wise_reconcile.discrepancy_report(
-        {"obligation": {"state": "done", "transfer_id": 3}}, {3: body}
-    )[0]["category"] == "unmatched"
-
-
 @pytest.mark.parametrize("prior_status", [None, "bounced_back"])
-def test_untimed_status_read_keeps_wise_outcome_held(attempt, monkeypatch, prior_status):
+def test_unusable_status_response_keeps_wise_outcome_held(attempt, monkeypatch, prior_status):
     import monedula
     from handlers.payment_profile import PaymentProfile
 
@@ -589,7 +568,8 @@ def test_untimed_status_read_keeps_wise_outcome_held(attempt, monkeypatch, prior
         neotoma_task_id="synthetic-task",
     ))
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {"status": "outgoing_payment_sent"})
+    monkeypatch.setattr(wise, "_wise_get",
+                        lambda *_: {**transfer_body("outgoing_payment_sent"), "id": 4})
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     assert monedula._reconcile_wise_entries([handler]) is False
@@ -597,14 +577,15 @@ def test_untimed_status_read_keeps_wise_outcome_held(attempt, monkeypatch, prior
     assert after == before
     assert after["state"] == "funding_pending"
     assert after.get("outcome_status") != "sent"
-    assert any("no orderable Wise timestamp" in text for text in alerts)
+    assert any("status response was not usable" in text and "do not pay again" in text
+               for text in alerts)
 
 
-def test_timestamped_status_still_settles_pending_transfer(attempt):
+def test_status_read_settles_pending_transfer(attempt):
     journal.record_transfer_created(attempt, "obligation", 3)
-    status, occurred_at = wise_reconcile.latest_status({
-        "status": "outgoing_payment_sent", "updated": "2026-01-02T00:00:00Z"
-    })
+    status, occurred_at = wise_reconcile.read_transfer_status(
+        "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent")
+    )
     assert journal.record_wise_status(attempt, "obligation", 3, status, occurred_at)
     assert journal.load(attempt)["obligations"]["obligation"]["outcome_status"] == "sent"
 
@@ -693,9 +674,9 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
     journal.schedule_wise_check(attempt, "obligation", time.time() - 1)
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": "outgoing_payment_sent", "updated": "2026-01-01T01:00:00+01:00"
-    })
+    monkeypatch.setattr(wise, "_wise_get",
+                        lambda *_: transfer_body("outgoing_payment_sent"))
+    _read_at(monkeypatch, "2026-01-01T01:00:00+01:00")
     monkeypatch.setattr(monedula, "_apply_confirmed_wise_effects", lambda *_:
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
@@ -710,8 +691,8 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
     assert any("two Wise reads" in text and "Check Wise Activity" in text
                and "do not pay again" in text for text in alerts)
     report = wise_reconcile.discrepancy_report(
-        {"obligation": row}, {3: {"status": "outgoing_payment_sent",
-                                  "updated": "2026-01-01T00:00:00Z"}}
+        {"obligation": row}, {3: transfer_body("outgoing_payment_sent")},
+        "2026-01-01T00:00:00Z",
     )
     assert report[0]["category"] == "unresolved"
     assert "two Wise reads" in report[0]["guidance"]
@@ -733,7 +714,7 @@ def test_discrepancy_report_guidance_follows_the_comparison_with_a_later_snapsho
     row = journal.load(attempt)["obligations"]["obligation"]
     assert row["timestamp_conflict_status"]
     report = wise_reconcile.discrepancy_report(
-        {"obligation": row}, {3: {"status": later_status, "updated": "2026-01-01T02:00:00Z"}}
+        {"obligation": row}, {3: transfer_body(later_status)}, "2026-01-01T02:00:00Z"
     )
     assert report[0]["category"] == category
     guidance = report[0]["guidance"]
@@ -760,9 +741,8 @@ def test_reconciliation_detects_equal_instant_conflict_before_paid_effects(
         journal.schedule_wise_check(attempt, "obligation", time.time() - 1)
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": read, "updated": "2026-01-01T01:00:00+01:00"
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body(read))
+    _read_at(monkeypatch, "2026-01-01T01:00:00+01:00")
     monkeypatch.setattr(monedula, "_apply_confirmed_wise_effects", lambda *_:
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
@@ -855,12 +835,11 @@ def test_stale_return_read_does_not_raise_a_false_discrepancy(attempt, monkeypat
     journal.mark_wise_effects_applied(attempt, "obligation", 3)
     journal.schedule_wise_check(attempt, "obligation", time.time() - 1)
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": "bounced_back", "updated": "2026-01-01T00:00:00Z"
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("bounced_back"))
+    _read_at(monkeypatch, "2026-01-01T00:00:00+00:00")
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda message, **kw: alerts.append(message))
-    assert monedula._reconcile_wise_entries([])
+    assert monedula._reconcile_wise_entries([]) is False
     assert not alerts
     assert journal.load(attempt)["obligations"]["obligation"].get("discrepancy_status") is None
 
@@ -891,11 +870,17 @@ def test_replacement_requires_terminal_failure_and_new_approval(attempt):
     assert entry["customer_transaction_id"] != entry["attempts"][0]["customer_transaction_id"]
 
 
-@pytest.mark.parametrize("body", [None, {}, {"statusHistory": []},
-                                  {"statusHistory": [{"status": "processing"}]},
-                                  {"statusHistory": [{"status": "processing",
-                                                      "occurred_at": "2026-01-01T00:00:00Z"}],
-                                   "hasMore": True}])
+@pytest.mark.parametrize("body", [
+    None, [], "outgoing_payment_sent", {},
+    {k: v for k, v in transfer_body("outgoing_payment_sent").items() if k != "id"},
+    {**transfer_body("outgoing_payment_sent"), "id": 4},
+    {**transfer_body("outgoing_payment_sent"), "id": "3"},
+    {**transfer_body("outgoing_payment_sent"), "id": 3.0},
+    {k: v for k, v in transfer_body("outgoing_payment_sent").items() if k != "status"},
+    transfer_body(""),
+    {**transfer_body("outgoing_payment_sent"), "status": None},
+    {**transfer_body("outgoing_payment_sent"), "status": 1},
+])
 def test_malformed_transfer_body_holds(body):
     with pytest.raises(wise_reconcile.TransferReadError):
         wise_reconcile.read_transfer_status("synthetic", 3, lambda *_: body)
@@ -914,7 +899,7 @@ def test_discrepancy_report_is_read_only_and_unmatched_without_id():
             "known": {"state": "done", "transfer_id": 3}}
     before = repr(rows)
     report = wise_reconcile.discrepancy_report(
-        rows, {3: {"status": "funds_refunded", "updated": "2026-01-02T00:00:00Z"}}
+        rows, {3: transfer_body("funds_refunded")}, "2026-01-02T00:00:00Z"
     )
     assert {row["obligation"]: row["category"] for row in report} == {
         "old": "unmatched", "known": "returned"
@@ -932,8 +917,8 @@ def test_report_command_does_not_edit_journal_or_marker(attempt, tmp_path, monke
     snapshots = tmp_path / "transfer_snapshots.json"
     snapshots.write_text(json.dumps({
         "coverage": {"complete": True, "from": "2026-01-01", "to": "2026-01-31"},
-        "transfers": {"3": {"status": "outgoing_payment_sent",
-                            "updated": "2026-01-02T00:00:00Z"}},
+        "observed_at": "2026-01-02T00:00:00Z",
+        "transfers": {"3": transfer_body("outgoing_payment_sent")},
     }))
     monkeypatch.setattr(sys, "argv", ["wise_reconcile.py", "report", "--journal",
                                   str(attempt), "--transfer-snapshots", str(snapshots)])
@@ -994,9 +979,8 @@ def test_reconciliation_recovers_unscheduled_confirmed_transfer(attempt, monkeyp
     monkeypatch.setattr("consent_email.STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
     reads = []
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: reads.append(3) or {
-        "status": "outgoing_payment_sent", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: reads.append(3)
+                        or transfer_body("outgoing_payment_sent"))
     monkeypatch.setattr(monedula, "_notify", lambda *a, **kw: None)
 
     assert monedula._reconcile_wise_entries([])
@@ -1046,9 +1030,7 @@ def test_reconciliation_confirms_and_applies_effects_once(attempt, monkeypatch):
     journal.record_funding_pending(attempt, "obligation", 3, "COMPLETED")
     statuses = iter(["incoming_payment_waiting", "outgoing_payment_sent"])
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": next(statuses), "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body(next(statuses)))
     effects = []
     alerts = []
     monkeypatch.setattr(wise, "_update_task", lambda p, r: effects.append(r) or True)
@@ -1086,9 +1068,7 @@ def test_confirmed_read_changes_real_task_fields_only_once(attempt, monkeypatch,
     journal.record_transfer_created(attempt, "obligation", 3)
     journal.record_funding_pending(attempt, "obligation", 3, "COMPLETED")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": "outgoing_payment_sent", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setattr(wise, "_find_next_event_due_date", lambda *_: "2026-12-01")
     monkeypatch.setattr(monedula, "_notify", lambda *a, **k: None)
@@ -1214,10 +1194,7 @@ def test_due_wise_read_checks_return_before_applying_effects(attempt, monkeypatc
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {"statusHistory": [
-        {"status": "bounced_back", "occurred_at": "2026-01-02T00:00:00Z"},
-        {"status": "outgoing_payment_sent", "occurred_at": "2026-01-01T00:00:00Z"},
-    ]})
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("bounced_back"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     assert monedula._reconcile_wise_entries([wise.WiseTransferHandler(profile)])
@@ -1352,9 +1329,7 @@ def test_default_approval_pending_then_confirmed_updates_session_once(
 
     monkeypatch.setattr(wise, "_create_transfer", create)
     monkeypatch.setattr(wise, "_fund_transfer", fund)
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": "outgoing_payment_sent", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     effects = []
     alerts = []
     import monedula
@@ -1418,9 +1393,7 @@ def test_telegram_pending_confirmation_never_closes_session_or_resends(
     monkeypatch.setattr(wise, "_create_transfer", lambda *args: calls.append("create") or 3)
     monkeypatch.setattr(wise, "_fund_transfer", lambda *args: calls.append("fund") or
                         {"status": "COMPLETED"})
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": "incoming_payment_waiting", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("incoming_payment_waiting"))
     assert monedula.main()
     path = consent_email.journal_path()
     assert list(journal.load(path)["obligations"].values())[0]["state"] == "funding_pending"
@@ -1506,9 +1479,7 @@ def test_oneoff_next_day_holds_same_attempt_on_default_approval(
     monkeypatch.setattr(wise, "_create_transfer", lambda *args: calls.append("create") or 3)
     monkeypatch.setattr(wise, "_fund_transfer", lambda *args: calls.append("fund") or
                         {"status": "COMPLETED"})
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
-        "status": rail_status, "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body(rail_status))
     first = consent_email.build_pending_items(
         [(world.handler, world.handler.matches([]))], "2026-11-18"
     )[0]
@@ -1786,9 +1757,7 @@ def test_reconcile_schedule_write_failure_uses_journal_alert(attempt, monkeypatc
     journal.record_funding_pending(attempt, "obligation", 3, "COMPLETED")
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *a: {
-        "status": "bounced_back", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *a: transfer_body("bounced_back"))
     monkeypatch.setattr(journal, "schedule_wise_check", lambda *a:
                         (_ for _ in ()).throw(journal.JournalError("synthetic write failure")))
     alerts = []
@@ -1845,9 +1814,7 @@ def test_email_second_tick_pending_sends_no_new_consent(world, monkeypatch):
     monkeypatch.setattr(wise, "_create_transfer", lambda *a: calls.append("create") or 3)
     monkeypatch.setattr(wise, "_fund_transfer", lambda *a: calls.append("fund") or
                         {"status": "COMPLETED"})
-    monkeypatch.setattr(wise, "_wise_get", lambda *a: {
-        "status": "incoming_payment_waiting", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *a: transfer_body("incoming_payment_waiting"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     world.tick()
@@ -1891,9 +1858,7 @@ def test_overdue_pending_transfer_alerts_without_another_submission(attempt, mon
     journal._write(attempt, data)
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
-    monkeypatch.setattr(wise, "_wise_get", lambda *a: {
-        "status": "processing", "updated": datetime.now(timezone.utc).isoformat()
-    })
+    monkeypatch.setattr(wise, "_wise_get", lambda *a: transfer_body("processing"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     assert monedula._reconcile_wise_entries([])

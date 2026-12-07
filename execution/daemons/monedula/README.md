@@ -492,7 +492,7 @@ shape and values validate; a Wise-shaped row tagged BTC is invalid and held.
 A modern Wise row accepts only its writer's closed field set: IDs and attempt
 numbers have the expected types and positive values, required identifiers
 are nonempty and bounded, statuses and states are known, epoch times are
-finite, and transfer occurrence times parse as timezone-aware ISO-8601.
+finite, and transfer observation times parse as timezone-aware ISO-8601.
 A modern `done/sent` row releases its profile only when the latest recorded
 status is `outgoing_payment_sent` (not older than the row's prior-attempt
 history), there is no discrepancy, effects are durably applied, and its
@@ -510,6 +510,12 @@ leaves `intent` or `funding_pending`, never a retry. A lost create response with
 no saved transfer ID returns `submission_unknown`: the journal remains at
 `intent`, and the operator checks Wise Activity by date, amount and reference.
 Monedula cannot automatically reconcile that attempt without a transfer ID.
+`GET /v1/transfers/{id}` states the transfer's current status and gives no time
+for it, so Monedula orders reads by the UTC time it requested each one, kept in
+the journal's `last_occurred_at`. A response with a missing or different `id`, or
+no status, records nothing. A read stamped earlier than the recorded observation
+(the clock moved back) is not recorded; it logs a warning and the run is not
+reported as clean.
 Task, profile, due-date and session effects require the latest recorded transfer
 status to be `outgoing_payment_sent`. If a transfer check is due, Monedula reads
 it before recovering unapplied effects. A later non-confirming status holds
@@ -561,9 +567,16 @@ Stranded Notifier dedupe: `monedula:stranded:<sorted keys fp>`.
 The operator must authorize a real report run. Prepare a complete Wise transfer
 snapshot export for the review window using a **read-only Wise token**. Its JSON
 shape is `{"coverage":{"from":"YYYY-MM-DD","to":"YYYY-MM-DD","complete":true},
-"transfers":{"<transfer-id>":{"status":"...","updated":"..."}}}`. The report
-does not fetch Wise or infer a match for legacy rows without transfer IDs. It
-reads both input files without changing the payment journal or first-use marker:
+"observed_at":"YYYY-MM-DDTHH:MM:SSZ",
+"transfers":{"<transfer-id>":<GET /v1/transfers/{id} response body>}}`. Store
+each response body unchanged. Set `observed_at` to the time, with a timezone,
+taken just **before** the first of those requests was sent; do not copy a
+transfer's `created` field. Without a usable `observed_at`, no row is classified
+`confirmed sent` or `returned`: readable rows are `unresolved`. So is a row the
+journal observed after `observed_at`. A body whose `id` does not match its key,
+or with no status, is `unmatched`. The report does not fetch Wise or infer a
+match for legacy rows without transfer IDs. It reads both input files without
+changing the payment journal or first-use marker:
 
 ```bash
 python3 execution/daemons/monedula/wise_reconcile.py report --journal /path/to/journal-copy.json --transfer-snapshots /path/to/wise-read-only-snapshots.json

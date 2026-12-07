@@ -1,7 +1,9 @@
 """Read a Wise transfer's latest status without interpreting funding as payment.
 
-The transport is injectable so tests never contact Wise. An incomplete or
-unreadable response raises and leaves the journal's retry hold in place.
+``GET /v1/transfers/{id}`` states the transfer's current status and gives no
+time for it, so reads are ordered by when this process made each request. The
+transport is injectable so tests never contact Wise. An unusable response raises
+and leaves the journal's retry hold in place.
 """
 
 from __future__ import annotations
@@ -42,7 +44,11 @@ def compare_observation(
     status: str, occurred_at: str, last_status: str | None,
     last_occurred_at: str | None,
 ) -> str:
-    """Order transfer reads; equal instants with different statuses are unknown."""
+    """Order transfer reads; equal instants with different statuses are unknown.
+
+    ``occurred_at`` is the time the read was requested (the journal keeps it in
+    ``last_occurred_at``); Wise provides no time for a status.
+    """
     current = _stamp(occurred_at)
     if last_occurred_at is None:
         return "later"
@@ -54,44 +60,39 @@ def compare_observation(
     return "same" if status == last_status else "conflict"
 
 
-def latest_status(body: Any) -> tuple[str, str]:
-    """Choose the latest event by occurred_at, including rollback transitions."""
+def current_status(body: Any, transfer_id: int) -> str:
+    """Return the current status a transfer response states for ``transfer_id``.
+
+    The body has no status time. Its ``created`` field is when the transfer was
+    created, and is never used to order status reads.
+    """
     if not isinstance(body, dict):
         raise TransferReadError("Wise transfer body malformed")
-    history = body.get("statusHistory")
-    if history is not None:
-        if body.get("hasMore") or body.get("nextPageToken") or body.get("next"):
-            raise TransferReadError("Wise transfer status history incomplete")
-        if not isinstance(history, list) or not history:
-            raise TransferReadError("Wise transfer status history incomplete")
-        events = []
-        for row in history:
-            if not isinstance(row, dict) or not isinstance(row.get("status"), str):
-                raise TransferReadError("Wise transfer status history malformed")
-            occurred = _stamp(row.get("occurred_at"))
-            events.append((occurred, row["status"]))
-        occurred = max(item[0] for item in events)
-        current = {status for stamp, status in events if stamp == occurred}
-        if len(current) != 1:
-            raise TransferReadError("Wise transfer latest status ambiguous")
-        status = current.pop()
-    else:
-        status = body.get("status")
-        if not isinstance(status, str) or not status:
-            raise TransferReadError("Wise transfer status missing")
-        if "updated" not in body:
-            raise TransferReadError("Wise transfer status cannot be ordered without timestamp")
-        occurred = _stamp(body["updated"])
+    returned_id = body.get("id")
+    if type(returned_id) is not int or returned_id != transfer_id:
+        raise TransferReadError("Wise transfer response id missing or different")
+    status = body.get("status")
+    if not isinstance(status, str) or not status:
+        raise TransferReadError("Wise transfer status missing")
     # Unknown values are unresolved, never a paid result.
-    return status, occurred.isoformat()
+    return status
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def read_transfer_status(
     token: str, transfer_id: int, transport: Callable[[str, str], Any],
 ) -> tuple[str, str]:
+    """Return ``(current status, observation time)`` for one transfer read."""
     if not isinstance(transfer_id, int) or transfer_id <= 0:
         raise TransferReadError("Wise transfer id invalid")
-    return latest_status(transport(token, f"/v1/transfers/{transfer_id}"))
+    # Stamped before the request is sent: a slow response must not look newer
+    # than a read that was requested after it.
+    observed_at = _utc_now().isoformat()
+    body = transport(token, f"/v1/transfers/{transfer_id}")
+    return current_status(body, transfer_id), observed_at
 
 
 def next_check_at(confirmed_at: datetime, now: datetime) -> datetime | None:
@@ -117,12 +118,21 @@ def next_check_at(confirmed_at: datetime, now: datetime) -> datetime | None:
     )
 
 
-def discrepancy_report(rows: dict[str, dict], transfer_reads: dict[int, Any]) -> list[dict]:
+def discrepancy_report(
+    rows: dict[str, dict], transfer_reads: dict[int, Any], observed_at: Any = None,
+) -> list[dict]:
     """Classify legacy done rows from supplied read-only transfer snapshots.
 
-    The caller must supply a complete, documented statement window. This
-    function does not read or write the journal or contact Wise.
+    The caller must supply a complete, documented statement window.
+    ``transfer_reads`` holds raw transfer response bodies and ``observed_at``
+    the time they were requested; without a usable time no row is classified
+    as sent or returned. This function does not read or write the journal or
+    contact Wise.
     """
+    try:
+        seen_at = _stamp(observed_at).isoformat()
+    except TransferReadError:
+        seen_at = None
     report = []
     for obligation, entry in rows.items():
         if not isinstance(entry, dict) or entry.get("state") != "done":
@@ -133,15 +143,18 @@ def discrepancy_report(rows: dict[str, dict], transfer_reads: dict[int, Any]) ->
         relation = None
         if isinstance(transfer_id, int) and transfer_id in transfer_reads:
             try:
-                status, occurred_at = latest_status(transfer_reads[transfer_id])
+                status = current_status(transfer_reads[transfer_id], transfer_id)
             except TransferReadError:
                 pass
             else:
-                relation = compare_observation(
-                    status, occurred_at, entry.get("last_status"),
-                    entry.get("last_occurred_at"),
-                )
-                if (entry.get("timestamp_conflict_status") and relation != "later"
+                if seen_at is not None:
+                    relation = compare_observation(
+                        status, seen_at, entry.get("last_status"),
+                        entry.get("last_occurred_at"),
+                    )
+                if seen_at is None:
+                    category = "unresolved"
+                elif (entry.get("timestamp_conflict_status") and relation != "later"
                         or relation == "conflict"):
                     category = "unresolved"
                 elif relation == "earlier":
@@ -187,7 +200,7 @@ def _report_command() -> int:
     if not isinstance(source, dict) or not isinstance(source.get("transfers"), dict):
         parser.error("transfer snapshots are malformed")
     reads = {int(key): value for key, value in source["transfers"].items()}
-    report = discrepancy_report(journal["obligations"], reads)
+    report = discrepancy_report(journal["obligations"], reads, source.get("observed_at"))
     print(json.dumps({"coverage": source.get("coverage"), "rows": report}, indent=2))
     return 0
 
