@@ -72,6 +72,16 @@ list cannot be read, `all` also runs legal.
 - `--extra-brief` appends your file to every lens brief (round notes, prior
   findings to re-check).
 
+## A role blocked on Fly
+
+`execution/scripts/fly_role_block.py` holds one role off Fly. Each lens's role
+is checked before its dispatch and again after a failure. A held lens prints
+`NOT RUN: <lens> (...); do not run this lens locally`, never a fallback line, and
+shows `not_run` in `summary.json`; the other lenses still run. Do not run the
+held lens locally, as a subagent or otherwise: the hold covers it until someone
+clears it (`fly_role_block.py show` names the reason and the command). A record
+that cannot be read holds every lens.
+
 ## Output location
 
 `--out-dir` defaults to `~/.ateles-work/fly-lens-review/<repo>-<pr>-<head8>-<time>`
@@ -88,10 +98,11 @@ keeps the partial results. A verdict whose head moved is renamed
 | 2 | Usage error, or the PR head could not be read | Fix the arguments |
 | 3 | At least one `FALL BACK TO LOCAL LENS: <lens> (<reason>)` line | Run exactly those lenses locally and post as usual; delivered lenses keep their verdicts |
 | 4 | Verdicts delivered but a `--post` failed (`POST FAILED: <lens> (...)` line) | The verdict is NOT on the PR; post it by hand (below) or re-run if the head moved |
+| 6 | At least one lens was not run because its role is blocked on Fly (`NOT RUN: <lens> (...)` line) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the block is cleared |
 | 5 | Fly is paused on this host (`execution/scripts/fly_pause.py`); the log line starts `Fly paused` | Wait for the pause to end, then re-run. Do NOT run the lenses locally instead; lenses stopped by the pause show `not_run` in `summary.json` |
 
-When both 3 and 4 apply, the exit is 3; 5 wins over both; read every line. Exit 0 with `--post`
-means the verdicts are on the PR.
+When both 3 and 4 apply, the exit is 3; 6 wins over 3 and 4; 5 wins over all;
+read every line. Exit 0 with `--post` means the verdicts are on the PR.
 
 Reasons in the fallback line: `queue wait` (the 60 minute queue limit, passed to
 the Fly runner as `APIS_FLY_QUEUE_MAX_WAIT_SECONDS`; set that variable first to
@@ -109,7 +120,7 @@ If the head moved, the lens must be re-run; do not post it.
 ## Fallback rule
 
 Run the lens locally as a subagent from its `agent_definition` and post as
-usual whenever the command says so. Do not retry by hand beyond the one
+usual whenever the command says so (and only then: never for a `NOT RUN` line). Do not retry by hand beyond the one
 automatic retry. Fall back locally, without retrying, on these known failures:
 
 - **qa and ux 403 grant gap.** The job cannot write its result; it appears as

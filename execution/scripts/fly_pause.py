@@ -20,6 +20,8 @@ command writes is the path Apis, ``dispatch_role.py`` and ``fly_lens_review.py``
 read, and ``set`` prints it.
 Exit codes: 0 done (``show``: not paused); 1 ``show``: paused; 2 refused
 (including a ``clear`` that could not remove what is at the record path).
+``show`` also names any role block in force (``fly_role_block.py``), which this
+command neither sets nor clears and which does not change its exit code.
 Standard library only. See docs/cloud_hosting.md.
 """
 
@@ -77,11 +79,21 @@ def main(argv: list[str] | None = None, *, pause_file: Path | None = None) -> in
         print("Fly pause cleared" if removed else f"no Fly pause was set ({path})")
         return 0
     state = fly_pause.read_pause(path)
-    if state.paused:
-        print(state.message())
-        return 1
-    print(f"Fly is not paused ({path})")
-    return 0
+    print(state.message() if state.paused else f"Fly is not paused ({path})")
+    _mention_role_block()
+    return 1 if state.paused else 0
+
+
+def _mention_role_block() -> None:
+    """Say that roles are also held, so "not paused" is not read as "all clear".
+    The exit code still answers for the pause alone."""
+    block = fly_pause.read_role_block(fly_pause.role_block_file())
+    if not (block.unreadable or block.roles):
+        return
+    who = ("every role (its record cannot be read)" if block.unreadable
+           else ", ".join(sorted(block.roles)))  # fmt: skip
+    print(f"A role block is also in force for {who}: "
+          f"`{fly_pause.ROLE_BLOCK_SHOW_COMMAND}`")  # fmt: skip
 
 
 if __name__ == "__main__":

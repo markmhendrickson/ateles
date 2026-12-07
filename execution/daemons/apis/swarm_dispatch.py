@@ -102,6 +102,7 @@ from review_panel import (
     select_panel,
 )
 import build_delivery
+import fly_pause
 import fly_runner
 import lens_authors
 import lens_receipts
@@ -3689,10 +3690,32 @@ def neotoma_read_failure_is_transient(result: SkillResult) -> bool:
     return bool(match) and match.group("code") in _TRANSIENT_NEOTOMA_READ_CODES
 
 
+FLY_ROLE_BLOCKED_FAILURE = "role blocked on Fly"
+
+
+def _held_by_role_block(lenses: list[Lens]) -> dict[str, SkillResult]:
+    """A not-run result for each of *lenses* whose agent is blocked on Fly."""
+    held: dict[str, SkillResult] = {}
+    for item in lenses:
+        state = fly_pause.role_block_state(fly_pause.role_block_file(), item.agent)
+        if state.paused:
+            log.warning(f"[{DAEMON_NAME}] lens {item.lens} not run: {state.message()}")
+            held[item.lens] = SkillResult(
+                item.agent, False, None, "", "",
+                error=f"fly runner refused: {state.summary()}",
+                fly_nothing_launched=True, fly_paused=True, fly_role_blocked=True,
+            )  # fmt: skip
+    return held
+
+
 def review_failure_class(result: SkillResult) -> str:
     """Return a public-safe reason for one incomplete review invocation."""
     if neotoma_read_failure_is_transient(result):
         return NEOTOMA_TEMPORARILY_UNAVAILABLE
+    # The Fly role block: nothing ran, and it clears only when an operator
+    # lifts it, so it is never a capacity wait that resumes by itself.
+    if getattr(result, "fly_role_blocked", False):
+        return FLY_ROLE_BLOCKED_FAILURE
     if getattr(result, "cooled_until", "") or detect_session_limit(
         result.stdout, result.stderr, result.error
     ):
@@ -8643,6 +8666,9 @@ class SwarmDispatcher:
 
                 result = await build_delivery.run_fly_delivery(plan, launch, blocked)
             if result is not None:
+                if result.fly_role_blocked and not result.fly_delivery_status:
+                    raise build_delivery.FlyDeliveryEnded(
+                        f"build not started: {result.error}. Nothing ran, here or on Fly.")
                 summary = build_delivery.fly_delivery_summary(result, plan.key)
                 if result.fly_delivery_status in {"opened", "updated"} and result.fly_pr_url:
                     # The runner's record is its own report: run_fly_delivery
@@ -16479,16 +16505,26 @@ class SwarmDispatcher:
         return-only, as a single lens does: the class picks the runner, each
         block must be exactly one well-formed review section
         (`unwrap_returned_review`), and the result names those lenses and their
-        expectation updates for the panel loop to publish."""
+        expectation updates for the panel loop to publish.
+
+        A lens whose agent is blocked on Fly is never reviewed inside another
+        agent's Fly job: it is left out of the pass and returned as not run, so
+        the panel loop does not run it anywhere either."""
         combinable = [item for item in panel if item.lens in review_carry.COMBINED_LENSES]
         if len(combinable) < 2:
             return CombinedPassResults()
+        held: dict[str, SkillResult] = {}
         try:
+            if _lens_return_only_on_fly(combinable[0]):  # the pass is Fly-bound
+                held = _held_by_role_block(combinable)
+                combinable = [item for item in combinable if item.lens not in held]
+                if len(combinable) < 2:
+                    return CombinedPassResults(held)
             first = combinable[0]
             if not all(self._lens_agent_prompt(item.agent) for item in combinable):
                 # A lens whose own prompt cannot be loaded cannot be reviewed
                 # in a pass that promises its full duties: run them one by one.
-                return CombinedPassResults()
+                return CombinedPassResults(held)
             # The run is launched as `first` under its class, so this is the
             # same decision the runner makes for it.
             return_only = _lens_return_only_on_fly(first)
@@ -16523,7 +16559,7 @@ class SwarmDispatcher:
                 escalation_signals=signals,
             )
             if not result.ok:
-                return CombinedPassResults()
+                return CombinedPassResults(held)
             lens_names = [item.lens for item in combinable]
             if return_only:
                 # Return-only combined replies are validated exactly as
@@ -16539,7 +16575,7 @@ class SwarmDispatcher:
                         "combined return-only reply has text outside its lens "
                         "blocks — lenses run one by one"
                     )
-                    return CombinedPassResults()
+                    return CombinedPassResults(held)
             else:
                 blocks = review_carry.split_combined_reply(result.stdout, lens_names)
             accepted: dict[str, SkillResult] = {}
@@ -16574,7 +16610,7 @@ class SwarmDispatcher:
             )
             kept = {lens: res for lens, res in accepted.items() if lens in posted}
             return CombinedPassResults(
-                kept,
+                {**kept, **held},
                 remote_lenses=set(kept) if return_only else (),
                 expectation_updates={
                     lens: text for lens, text in updates.items() if lens in kept
@@ -16585,7 +16621,7 @@ class SwarmDispatcher:
                 f"[{DAEMON_NAME}] {trigger.repository}#{trigger.number}: combined "
                 f"pm/qa/ux pass failed ({exc}) — lenses run one by one"
             )
-            return CombinedPassResults()
+            return CombinedPassResults(held)
 
     async def _post_combined_comments(
         self,
