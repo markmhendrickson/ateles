@@ -56,6 +56,7 @@ from lib.daemon_runtime import (  # noqa: E402
     hydrate_snapshot,
 )
 from lib.daemon_runtime import label_gate  # noqa: E402
+from lib import claude_launch  # noqa: E402
 from lib import github_app_token  # noqa: E402
 from lib.notify import Notifier, Priority  # noqa: E402
 from lib.activity import ActivityLogger  # noqa: E402
@@ -607,28 +608,24 @@ async def _spawn_agent(
         f"End your response with the artifact header line as specified in your SKILL.md."
     )
 
-    args = [
-        claude_bin,
-        "--print",
-        "--append-system-prompt",
-        skill_md,
-    ]
-    # --allowed-tools only pre-approves permission checks; it does not remove
-    # intrinsically available read tools. --tools also bounds the built-in
-    # surface. dontAsk denies unapproved MCP/write calls without a TTY, and
-    # disabling ambient settings prevents saved user/project allow rules from
-    # broadening this canonical grant. An explicit registered * stays broad.
-    builtin_tools = (
-        "default" if "*" in tools else ",".join(dict.fromkeys(
-            tool.split("(", 1)[0] for tool in tools if not tool.startswith("mcp__")
-        ))
-    )
-    args += [
-        "--tools", builtin_tools,
-        "--allowed-tools", ",".join(tools),
-        "--permission-mode", "dontAsk",
-        "--setting-sources", "",
-    ]
+    # The canonical tool list sets what is loaded and pre-approved: --tools
+    # bounds the built-ins, --allowed-tools pre-approves, and the shared
+    # isolation loads no ambient settings or MCP server and denies a call that
+    # nothing approves. A shell rule means the named commands plus the CLI's
+    # built-in read-only ones. An explicit registered * stays broad for
+    # built-ins. This launch gets no MCP server; granting one is a separate
+    # decision.
+    try:
+        args, child_env = claude_launch.job_launch(
+            claude_bin,
+            allowed=tools,
+            system_prompt=skill_md,
+            pass_env=claude_launch.ROLE_ENV_NAMES,
+            serve_neotoma=False,
+        )
+    except claude_launch.LaunchRefused as exc:
+        log.error(f"[{DAEMON_NAME}] {owner_agent} launch refused: {exc}")
+        return
     args.append(prompt)
 
     log.info(f"[{DAEMON_NAME}] spawning admitted {owner_agent} for {work_entity_id}")
@@ -639,6 +636,7 @@ async def _spawn_agent(
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
+            env=child_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

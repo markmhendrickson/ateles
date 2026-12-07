@@ -147,14 +147,16 @@ def test_the_guard_allows_loopback_and_local_sockets(address):
     assert _offline_violation("socket.connect", (None, address)) == ""
 
 
-def test_the_guard_is_wired_in(offline):
+def test_the_guard_is_wired_in(offline, blocked_attempts):
     # Neither would reach anything if the guard were broken: a name that cannot
     # resolve, and a program path that does not exist.
-    with pytest.raises(OfflineViolation):
+    # The tree-wide guard (lib/offline_test_guard.py) sees the lookup first, so
+    # count what either guard recorded.
+    with pytest.raises((OfflineViolation, PermissionError)):
         socket.getaddrinfo("guard.example.invalid", 443)
     with pytest.raises(OfflineViolation):
         subprocess.run(["/nonexistent-guard-dir/any-tool", "--version"], check=False)
-    assert len(offline) == 2
+    assert len(offline) + len(blocked_attempts()) == 2
     offline.clear()
 
 

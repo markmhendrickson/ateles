@@ -184,11 +184,11 @@ def test_unpinned_inference_only_never_reaches_another_provider(tmp_path, canari
         assert result.ok is False
 
 
-def test_ordinary_runs_are_unchanged(tmp_path, canaries):
-    """Without the flag the command is built exactly as before."""
+def test_ordinary_runs_keep_their_tools(tmp_path, canaries):
+    """Without the flag the run keeps its allow list and loads its built-ins."""
     result, cap, _ = _run(tmp_path, inference_only=False)
     assert result.ok
-    assert "--tools" not in cap["cmd"]
+    assert cap["cmd"][cap["cmd"].index("--tools") + 1] != ""
     assert "--allowed-tools" in cap["cmd"]
 
 

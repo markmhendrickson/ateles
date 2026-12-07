@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -59,6 +60,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
 
 try:
@@ -594,6 +596,29 @@ def create_neotoma_task(title: str, description: str, due_date: str, priority: s
 # ---------------------------------------------------------------------------
 
 
+def deep_prep_tools() -> tuple[str, ...]:
+    """Web search, mail reading, the Telegram sender, and Neotoma records.
+
+    The shell rules mean the named commands plus the CLI's built-in read-only
+    ones."""
+    return (
+        "WebSearch",
+        "Bash(gws gmail users messages list:*)",
+        "Bash(gws gmail users messages get:*)",
+        "Bash(gws gmail users threads get:*)",
+        f"Bash(node {PROJECT_ROOT}/execution/lib/telegram/send.mjs:*)",
+        *claude_launch.neotoma_tools(
+            "retrieve_entities",
+            "retrieve_entity_by_identifier",
+            "retrieve_entity_snapshot",
+            "retrieve_related_entities",
+            "list_recent_changes",
+            "store",
+            "create_relationship",
+        ),
+    )
+
+
 def spawn_deep_prep_agent(event: dict, attendees: list[dict], event_dt: datetime) -> None:
     """
     Spawn a background Claude agent to do deep participant research,
@@ -765,13 +790,23 @@ Work through all steps, then stop.
         import re
         safe_title = re.sub(r"[^A-Za-z0-9_-]", "_", event_title[:20])
         log_path = LOG_DIR / f"cotinga_deepprep_{event_date}_{safe_title}.log"
-        subprocess.Popen(
-            [claude, "--print", "--dangerously-skip-permissions", prompt],
-            env=os.environ,
-            stdout=open(log_path, "w"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+        cmd, child_env = claude_launch.job_launch(
+            claude,
+            allowed=deep_prep_tools(),
+            pass_env=("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"),
         )
+        # A file, not a pipe: this daemon does not wait for the agent.
+        with tempfile.TemporaryFile() as prompt_file:
+            prompt_file.write(prompt.encode())
+            prompt_file.seek(0)
+            subprocess.Popen(
+                cmd,
+                env=child_env,
+                stdin=prompt_file,
+                stdout=open(log_path, "w"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         log.info(f"Deep-prep agent spawned for {event_title!r} (background)")
     except Exception as exc:
         log.warning(f"Failed to spawn deep-prep agent for {event_title!r}: {exc}")

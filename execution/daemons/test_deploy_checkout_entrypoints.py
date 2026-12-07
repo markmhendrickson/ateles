@@ -87,6 +87,29 @@ def deploy_and_session(tmp_path):
     return deploy, session
 
 
+@pytest.fixture(autouse=True)
+def _daemons_cannot_reach_out(blocked_attempts, monkeypatch, tmp_path):
+    """These start real daemons. Give them an empty HOME, stand-ins for the
+    external tools they call, and a dead loopback endpoint for Neotoma and for
+    HTTP proxies."""
+    home = tmp_path / "daemon-home"
+    home.mkdir()
+    stubs = tmp_path / "daemon-stubs"
+    stubs.mkdir()
+    for tool in ("op", "sops", "gws", "gh", "telegram-send", "claude"):
+        stub = stubs / tool
+        stub.write_text("#!/bin/sh\n# ateles-test-stub\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    dead = "http://127.0.0.1:9"
+    monkeypatch.setenv("NEOTOMA_BASE_URL", dead)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, dead)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+
+
 def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     # Prevent live credential side-effects in happy-path probes.

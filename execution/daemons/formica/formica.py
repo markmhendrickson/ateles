@@ -67,7 +67,11 @@ from lib.daemon_runtime import (  # noqa: E402
     NeotomaEvent,
     SSEClient,
     hydrate_snapshot,
+    AgentDefinitionUnavailable,
+    AgentLoader,
+    admit_agent_definition,
 )
+from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime import label_gate  # noqa: E402
 from lib.notify import Notifier, Priority  # noqa: E402
 from lib.activity import ActivityLogger  # noqa: E402
@@ -259,17 +263,38 @@ async def _spawn_claude_skill(
         f"Work entity: {entity_id}."
     )
 
-    cmd = [CLAUDE_BIN, "--print", "--append-system-prompt", skill_md]
+    # Pass ATELES_PARTICIPATION_REF so the mcpsrv_neotoma MCP server can stamp
+    # retrieval_event entities keyed to this dispatch (#23 — auto retrieval attribution).
+    env_overrides = {}
+    if participation_ref:
+        env_overrides["ATELES_PARTICIPATION_REF"] = participation_ref
+
+    # The role's registered tool list sets what is loaded and pre-approved. No
+    # admitted definition, or no safety hooks, means no launch.
+    try:
+        definition = admit_agent_definition(
+            await asyncio.to_thread(AgentLoader(skill).load), skill
+        )
+        cmd, subprocess_env = claude_launch.job_launch(
+            CLAUDE_BIN,
+            allowed=definition.tools,
+            system_prompt=skill_md,
+            pass_env=claude_launch.ROLE_ENV_NAMES,
+            env_overrides=env_overrides,
+        )
+    except (AgentDefinitionUnavailable, claude_launch.LaunchRefused) as exc:
+        log.error(f"[{DAEMON_NAME}] {skill} launch refused for {entity_id}: {exc}")
+        notifier.send(
+            f"{skill} dispatch skipped — launch refused",
+            priority=Priority.WARN,
+            handler=DAEMON_NAME,
+        )
+        return
+
     log.info(
         f"[{DAEMON_NAME}] Spawning: claude --print --append-system-prompt <{skill}.SKILL.md> "
         f"timeout={DISPATCH_TIMEOUT_SECONDS}s entity={entity_id}"
     )
-
-    # Pass ATELES_PARTICIPATION_REF so the mcpsrv_neotoma MCP server can stamp
-    # retrieval_event entities keyed to this dispatch (#23 — auto retrieval attribution).
-    subprocess_env = {**os.environ}
-    if participation_ref:
-        subprocess_env["ATELES_PARTICIPATION_REF"] = participation_ref
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,

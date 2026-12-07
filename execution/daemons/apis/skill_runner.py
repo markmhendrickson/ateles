@@ -61,6 +61,7 @@ for _p in (str(_REPO_ROOT), str(_DAEMON_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from lib import claude_launch  # noqa: E402
 from lib import github_app_token as _github_app_token  # noqa: E402
 from lib.credential_scrub import (  # noqa: E402
     AGENT_CHILD_MARKER_ENV,
@@ -3965,16 +3966,13 @@ async def _run_skill_once(
         (Path(local_review_home) / ".config" / "gh").mkdir(parents=True, exist_ok=True)
 
     # ── Stage 6: inject Neotoma MCP config so dispatched child can reach Neotoma ─
-    # Dispatched `claude --print` children inherit the ambient Claude MCP config,
-    # but in the daemon's context (ateles project scope) there is no neotoma MCP
-    # server entry. Without it, role agents (Lanius/Pavo) cannot load
+    # Without a Neotoma server entry, role agents (Lanius/Pavo) cannot load
     # workflow_definition, init gate_status, or store plan_contribution — they
     # exit rc=0 without completing their Neotoma-dependent protocols.
     #
     # We inject a --mcp-config pointing the child at the local Neotoma HTTP MCP
-    # endpoint (NEOTOMA_BASE_URL/mcp + bearer auth). We do NOT use
-    # --strict-mcp-config so any other MCP servers the agent legitimately has
-    # (from its own ambient config) are preserved; we only ADD neotoma.
+    # endpoint (NEOTOMA_BASE_URL/mcp + bearer auth). The local spawn below adds
+    # --strict-mcp-config, so this is the only server a local child loads.
     #
     # MCP tool allowlist syntax (ateles#1687 finding):
     #   claude --print --allowed-tools accepts "mcp__<servername>__*" as a wildcard
@@ -4025,8 +4023,8 @@ async def _run_skill_once(
         # GATE WRITEBACK block was removed from `_panelist_prompt`), and
         # `mcp__mcpsrv_neotoma__correct` is no longer pre-approved for this
         # session either (see `GATE_WRITEBACK_TOOLS`) — an unsolicited `correct`
-        # attempt on `gate_status` would fall back to an unanswerable
-        # `default`-mode approval prompt, never a clearance path.
+        # attempt on `gate_status` is not approved and so is denied, never a
+        # clearance path.
         _neotoma_token, _ = neotoma_token_for_agent(_role)
         if not _neotoma_token:
             # Unlike the harness_event writer above, this is not a
@@ -4597,10 +4595,20 @@ async def _run_skill_once(
                 _gh_config_dir = _make_dispatch_scratch_dir(
                     (env_extra or {}).get("TMPDIR"), prefix="apis_gh_config_")
             subprocess_env["GH_CONFIG_DIR"] = _gh_config_dir
+        spawn_cmd = cmd
+        if provider == "claude":
+            # A local child loads the server named in the command built above,
+            # the role's built-ins and the safety hooks, in the deny-by-default
+            # permission mode. Added to a copy at the local spawn only:
+            # ``cmd`` is also what a Fly job is built from.
+            try:
+                spawn_cmd = [*cmd, *claude_launch.local_role_flags(cmd, agent_def.tools)]
+            except claude_launch.LaunchRefused as exc:
+                raise _LocalIsolationRefused(f"{exc} (repair: .claude/settings.json)") from None
         try:
             _remember_child_environment_credentials(subprocess_env)
             proc = await asyncio.create_subprocess_exec(
-                *cmd,
+                *spawn_cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -6420,8 +6428,9 @@ async def run_review_prompt(
                     "--strict-mcp-config",
                     "--mcp-config",
                     '{"mcpServers":{}}',
-                    "--setting-sources",
-                    "",
+                    "--settings",
+                    claude_launch.NO_MEMORY_SETTINGS,
+                    *claude_launch.ISOLATION_FLAGS,
                 ]
             else:
                 cmd = [

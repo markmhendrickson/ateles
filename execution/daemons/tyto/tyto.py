@@ -153,6 +153,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime import (  # noqa: E402
     AAuthSigner,
     load_agent_definition_or_exit,
@@ -348,6 +349,40 @@ def _parse_recording_timestamp(remote_path: Path) -> datetime | None:
         return None
 
 
+# Built-ins the meeting analysis loads. Search tools follow the Read rules.
+ANALYSIS_BUILTINS = ("Read", "Grep", "Glob", "Write", "Bash")
+
+
+def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
+    """Read the recording and the two checkouts, write the reports, look up the
+    calendar, stage a draft (no send rule), and read and write Neotoma records.
+
+    The shell rules mean the named commands plus the CLI's built-in read-only
+    ones."""
+    neotoma_repo = Path(
+        os.environ.get("NEOTOMA_REPO_PATH", str(Path.home() / "repos" / "neotoma"))
+    )
+    readable = (recording_dir, _REPO_ROOT, neotoma_repo)
+    return (
+        # `//` marks an absolute path in a permission rule.
+        *(f"Read(/{path.resolve()}/**)" for path in readable),
+        f"Edit(/{recording_dir.resolve()}/**)",
+        "Edit(./data/imports/**)",
+        "Bash(gws calendar events list:*)",
+        "Bash(gws gmail users drafts create:*)",
+        *claude_launch.neotoma_tools(
+            "retrieve_entities",
+            "retrieve_entity_by_identifier",
+            "retrieve_entity_snapshot",
+            "retrieve_related_entities",
+            "list_entity_types",
+            "store",
+            "correct",
+            "create_relationship",
+        ),
+    )
+
+
 def _run_analysis(
     remote_path: Path,
     transcription_entity_id: str | None,
@@ -471,13 +506,29 @@ If no calendar event matches within the ±90-minute window, note
         f"(source: {source_ref[:60]}...)"
     )
 
+    try:
+        cmd, child_env = claude_launch.job_launch(
+            claude_bin,
+            allowed=_analysis_tools(remote_path.parent),
+            builtins=ANALYSIS_BUILTINS,
+            pass_env=("MEETING_ANALYSIS_RECAP", "NEOTOMA_REPO_PATH"),
+        )
+    except claude_launch.LaunchRefused as exc:
+        log.error(f"[{DAEMON_NAME}] Meeting analysis launch refused: {exc}")
+        notifier.send(
+            f"Meeting analysis not started for {remote_path.name}: launch refused",
+            priority=Priority.BLOCKER,
+            handler=DAEMON_NAME,
+        )
+        return
+
     result = subprocess.run(
-        [claude_bin, "--print", "--dangerously-skip-permissions"],
+        cmd,
         input=prompt,
         capture_output=True,
         text=True,
         timeout=600,  # analysis can take a few minutes for long meetings
-        env={**os.environ},
+        env=child_env,
     )
 
     if result.returncode != 0:

@@ -21,6 +21,7 @@ on:
       - "deploy/cloud/**"
       - "execution/local_llm/**"
       - "execution/daemons/test_*.py"
+      - "execution/daemons/conftest.py"
       - "execution/daemons/codex-delivery-check/**"
       - "execution/daemons/decision-queue-reading/**"
       - "execution/scripts/decision_queue.py"
@@ -38,6 +39,14 @@ on:
       - "execution/daemons/formica/**"
       - "execution/daemons/neotoma-agent/**"
       - "execution/daemons/piculet/**"
+      # The shared Claude launch helper, the hook wiring it re-supplies, and a
+      # daemon that starts a Claude job; the launch tests read them.
+      - "lib/claude_launch.py"
+      - ".claude/settings.json"
+      # The offline test guard and the library conftest that applies it.
+      - "lib/offline_test_guard.py"
+      - "lib/conftest.py"
+      - "execution/daemons/morning-brief/**"
       - "execution/daemons/sylvia/**"
       - "execution/daemons/tyto/**"
       - "execution/daemons/turdus/**"

@@ -68,6 +68,7 @@ from pathlib import Path
 
 import harness_router
 from limit_reset import parse_refusal
+from lib import claude_launch
 
 log = logging.getLogger("apis.usage_probe")
 
@@ -211,6 +212,10 @@ def probe_command(binary: str) -> list[str]:
         "--no-session-persistence",
         "--disable-slash-commands",
         "--tools", "",
+        "--strict-mcp-config",
+        "--mcp-config", claude_launch.EMPTY_MCP_CONFIG,
+        "--settings", claude_launch.NO_MEMORY_SETTINGS,
+        *claude_launch.ISOLATION_FLAGS,
     ]  # the prompt goes on stdin: --tools is variadic and swallows a trailing argument
 
 
