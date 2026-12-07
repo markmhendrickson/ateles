@@ -102,11 +102,13 @@ from review_panel import (
     select_panel,
 )
 import build_delivery
+import fly_pause
 import fly_runner
 import lens_authors
 import lens_receipts
 import model_tiering
 import panel_check_gate
+import release_review_approval
 import review_carry
 import review_rounds
 import review_delta
@@ -3688,10 +3690,32 @@ def neotoma_read_failure_is_transient(result: SkillResult) -> bool:
     return bool(match) and match.group("code") in _TRANSIENT_NEOTOMA_READ_CODES
 
 
+FLY_ROLE_BLOCKED_FAILURE = "role blocked on Fly"
+
+
+def _held_by_role_block(lenses: list[Lens]) -> dict[str, SkillResult]:
+    """A not-run result for each of *lenses* whose agent is blocked on Fly."""
+    held: dict[str, SkillResult] = {}
+    for item in lenses:
+        state = fly_pause.role_block_state(fly_pause.role_block_file(), item.agent)
+        if state.paused:
+            log.warning(f"[{DAEMON_NAME}] lens {item.lens} not run: {state.message()}")
+            held[item.lens] = SkillResult(
+                item.agent, False, None, "", "",
+                error=f"fly runner refused: {state.summary()}",
+                fly_nothing_launched=True, fly_paused=True, fly_role_blocked=True,
+            )  # fmt: skip
+    return held
+
+
 def review_failure_class(result: SkillResult) -> str:
     """Return a public-safe reason for one incomplete review invocation."""
     if neotoma_read_failure_is_transient(result):
         return NEOTOMA_TEMPORARILY_UNAVAILABLE
+    # The Fly role block: nothing ran, and it clears only when an operator
+    # lifts it, so it is never a capacity wait that resumes by itself.
+    if getattr(result, "fly_role_blocked", False):
+        return FLY_ROLE_BLOCKED_FAILURE
     if getattr(result, "cooled_until", "") or detect_session_limit(
         result.stdout, result.stderr, result.error
     ):
@@ -8642,6 +8666,9 @@ class SwarmDispatcher:
 
                 result = await build_delivery.run_fly_delivery(plan, launch, blocked)
             if result is not None:
+                if result.fly_role_blocked and not result.fly_delivery_status:
+                    raise build_delivery.FlyDeliveryEnded(
+                        f"build not started: {result.error}. Nothing ran, here or on Fly.")
                 summary = build_delivery.fly_delivery_summary(result, plan.key)
                 if result.fly_delivery_status in {"opened", "updated"} and result.fly_pr_url:
                     # The runner's record is its own report: run_fly_delivery
@@ -8801,6 +8828,10 @@ class SwarmDispatcher:
         409 on a base-branch race — both surface as an honest "not merged".
         """
         method = method if method in ("squash", "merge", "rebase") else "squash"
+        release_hold = await self._release_merge_refusal(repo, pr_number)
+        if release_hold:
+            log.warning(f"[{DAEMON_NAME}] {repo}#{pr_number}: {release_hold}")
+            return False, release_hold
         api = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/merge"
         expected = _normalise_full_sha(expected_head)
         if require_default_base and not expected:
@@ -12293,11 +12324,81 @@ class SwarmDispatcher:
             )
             return
 
+        if await self._release_review_handled(trigger):
+            return
         log.info(
             f"[{DAEMON_NAME}] operator GitHub review APPROVED on {ref} — "
             "routing to shared approval path"
         )
         await self._approve_and_maybe_merge(trigger, source="GitHub review")
+
+    def _release_review_gate(self, trigger: SwarmTrigger):
+        """The release-review publish gate, or None when it does not apply.
+
+        None (no network call) unless ATELES_PUBLISH_ON_OPERATOR_REVIEW is
+        exactly "1" and the trigger is on the release repository.
+        """
+        return self._release_review_gate_for(trigger.repository)
+
+    def _release_review_gate_for(self, repository: str):
+        """``_release_review_gate`` keyed by repository alone."""
+        if not release_review_approval.enabled():
+            return None
+        if not release_review_approval.is_release_repo(
+            repository, PHOENICURUS_RELEASE_REPO
+        ):
+            return None
+        gate = self.__dict__.get("_release_review")
+        if gate is None:
+            gate = release_review_approval.build_for_dispatcher(
+                self, sys.modules[__name__]
+            )
+            self.__dict__["_release_review"] = gate
+        return gate
+
+    def _release_red_alert(self, version: str, detail: str) -> None:
+        """The dispatcher's red release alert, raised for the release-review gate."""
+        self.notifier.send(
+            f"🔴 Release {version} {detail}",
+            priority=Priority.BLOCKER,
+            handler=DAEMON_NAME,
+        )
+
+    async def _release_merge_refusal(self, repo: str, pr_number: int) -> str:
+        """Why ``_merge_pr`` must not merge this pull request ("" when it may).
+
+        Only while ATELES_PUBLISH_ON_OPERATOR_REVIEW is exactly "1" and only in
+        the release repository: a release pull request (head branch
+        ``release/<version>``, read live; unreadable counts as one) is merged
+        by publish.py after the operator's review, never by a dispatcher
+        merge, whichever caller asked.
+        """
+        gate = self._release_review_gate_for(repo)
+        if gate is None:
+            return ""
+        try:
+            return await gate.merge_refusal(repo, pr_number)
+        except Exception as exc:  # unreadable holds the merge (logged below)
+            log.exception(
+                f"[{DAEMON_NAME}] release merge check on {repo}#{pr_number} "
+                f"stopped on an unexpected error ({exc.__class__.__name__})"
+            )
+            self._release_red_alert(
+                f"check on {repo}#{pr_number}",
+                "merge held: the release check stopped on an unexpected error "
+                f"({exc.__class__.__name__}).",
+            )
+            return f"merge held: the release check could not run ({exc.__class__.__name__})"
+
+    async def _release_review_handled(self, trigger: SwarmTrigger) -> bool:
+        """True when a release PR review was published or refused by the gate."""
+        gate = self._release_review_gate(trigger)
+        return gate is not None and await gate.handle_review(trigger)
+
+    async def _release_entrance_closed(self, trigger: SwarmTrigger, source: str) -> bool:
+        """True when a comment/email approval on a release PR must stop here."""
+        gate = self._release_review_gate(trigger)
+        return gate is not None and await gate.guard_other_entrance(trigger, source)
 
     async def _handle_email_approve(self, trigger: SwarmTrigger) -> None:
         """Handle an operator email-reply approval (approval loop).
@@ -12314,6 +12415,8 @@ class SwarmDispatcher:
             f"[{DAEMON_NAME}] operator email APPROVE on {ref} — "
             "routing to shared approval path"
         )
+        if await self._release_entrance_closed(trigger, "email approval"):
+            return
         await self._approve_and_maybe_merge(trigger, source="email reply")
 
     async def _handle_ci_status(self, trigger: SwarmTrigger) -> None:
@@ -13686,6 +13789,21 @@ class SwarmDispatcher:
         or failure) so the operator always learns what their reply did.
         """
         version = (trigger.release_version or "").strip()
+        if release_review_approval.enabled():
+            # With ATELES_PUBLISH_ON_OPERATOR_REVIEW on, this route starts
+            # nothing and sends the release gate's one refusal notice.
+            log.warning(
+                f"[{DAEMON_NAME}] release_approve for {version!r} not acted on: "
+                f"{release_review_approval.FLAG_ENV} is on"
+            )
+            self._release_red_alert(
+                version or "(no version)",
+                release_review_approval.refusal_notice(
+                    "the email release approval was not acted on: this route "
+                    f"does not handle releases while {release_review_approval.FLAG_ENV} is on"
+                ),
+            )
+            return
         if not re.match(r"^v[0-9][0-9A-Za-z.\-+]*$", version):
             log.error(
                 f"[{DAEMON_NAME}] release_approve with invalid version "
@@ -13721,6 +13839,10 @@ class SwarmDispatcher:
                 "--from-email-approval",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                # Its own session: restarting Apis (launchctl kickstart -k)
+                # signals Apis's process group and must not stop a publish
+                # mid-step.
+                start_new_session=True,
             )
             out, _ = await asyncio.wait_for(
                 proc.communicate(), timeout=PHOENICURUS_PUBLISH_TIMEOUT_S
@@ -13779,6 +13901,8 @@ class SwarmDispatcher:
         # NB: the source label is echoed into the GitHub confirmation comment, so
         # it must NOT contain a command token (e.g. "/approve") — a comment body
         # carrying the token would re-trigger this handler (neotoma#1686).
+        if await self._release_entrance_closed(trigger, "approve comment"):
+            return
         await self._approve_and_maybe_merge(trigger, source="approve comment")
 
     async def _approve_and_maybe_merge(
@@ -16381,16 +16505,26 @@ class SwarmDispatcher:
         return-only, as a single lens does: the class picks the runner, each
         block must be exactly one well-formed review section
         (`unwrap_returned_review`), and the result names those lenses and their
-        expectation updates for the panel loop to publish."""
+        expectation updates for the panel loop to publish.
+
+        A lens whose agent is blocked on Fly is never reviewed inside another
+        agent's Fly job: it is left out of the pass and returned as not run, so
+        the panel loop does not run it anywhere either."""
         combinable = [item for item in panel if item.lens in review_carry.COMBINED_LENSES]
         if len(combinable) < 2:
             return CombinedPassResults()
+        held: dict[str, SkillResult] = {}
         try:
+            if _lens_return_only_on_fly(combinable[0]):  # the pass is Fly-bound
+                held = _held_by_role_block(combinable)
+                combinable = [item for item in combinable if item.lens not in held]
+                if len(combinable) < 2:
+                    return CombinedPassResults(held)
             first = combinable[0]
             if not all(self._lens_agent_prompt(item.agent) for item in combinable):
                 # A lens whose own prompt cannot be loaded cannot be reviewed
                 # in a pass that promises its full duties: run them one by one.
-                return CombinedPassResults()
+                return CombinedPassResults(held)
             # The run is launched as `first` under its class, so this is the
             # same decision the runner makes for it.
             return_only = _lens_return_only_on_fly(first)
@@ -16425,7 +16559,7 @@ class SwarmDispatcher:
                 escalation_signals=signals,
             )
             if not result.ok:
-                return CombinedPassResults()
+                return CombinedPassResults(held)
             lens_names = [item.lens for item in combinable]
             if return_only:
                 # Return-only combined replies are validated exactly as
@@ -16441,7 +16575,7 @@ class SwarmDispatcher:
                         "combined return-only reply has text outside its lens "
                         "blocks — lenses run one by one"
                     )
-                    return CombinedPassResults()
+                    return CombinedPassResults(held)
             else:
                 blocks = review_carry.split_combined_reply(result.stdout, lens_names)
             accepted: dict[str, SkillResult] = {}
@@ -16476,7 +16610,7 @@ class SwarmDispatcher:
             )
             kept = {lens: res for lens, res in accepted.items() if lens in posted}
             return CombinedPassResults(
-                kept,
+                {**kept, **held},
                 remote_lenses=set(kept) if return_only else (),
                 expectation_updates={
                     lens: text for lens, text in updates.items() if lens in kept
@@ -16487,7 +16621,7 @@ class SwarmDispatcher:
                 f"[{DAEMON_NAME}] {trigger.repository}#{trigger.number}: combined "
                 f"pm/qa/ux pass failed ({exc}) — lenses run one by one"
             )
-            return CombinedPassResults()
+            return CombinedPassResults(held)
 
     async def _post_combined_comments(
         self,

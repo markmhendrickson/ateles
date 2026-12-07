@@ -370,20 +370,6 @@ def _usage_alert_backoff_starts_empty():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fly_pause_record(monkeypatch, tmp_path):
-    """Never read or write the account's real Fly pause record.
-
-    ``fly_pause.PAUSE_FILE`` is the one fixed path every reader and writer
-    uses; it is never taken from the environment, so a test replaces it
-    in-process.
-    """
-    import fly_pause
-
-    (tmp_path / "fly-pause").mkdir(exist_ok=True)
-    monkeypatch.setattr(fly_pause, "PAUSE_FILE", tmp_path / "fly-pause" / "fly-runner-pause.json")
-
-
-@pytest.fixture(autouse=True)
 def _watchdog_live_read_echoes_the_listing(monkeypatch):
     """The watchdog re-reads each task before writing. Unless a test says
     otherwise, the live record is the one its stubbed listing returned, so no

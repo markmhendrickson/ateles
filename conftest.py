@@ -32,10 +32,12 @@ shared with the launchd plist renderer; credential-named names
 from __future__ import annotations
 
 import atexit
+import importlib.util
 import os
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -66,6 +68,39 @@ def scrub_credential_env(environ) -> list[str]:
         environ.pop(name, None)
     environ.update(updates)
     return remove
+
+
+def _fly_pause_module():
+    """The daemon's ``fly_pause`` module (``execution/scripts`` has a command of
+    the same name, so it is loaded by path unless already imported), or None."""
+    path = Path(_REPO_ROOT) / "execution" / "daemons" / "apis" / "fly_pause.py"
+    if not path.is_file():
+        return None
+    module = sys.modules.get("fly_pause")
+    if module is not None and Path(module.__file__).resolve() == path.resolve():
+        return module
+    spec = importlib.util.spec_from_file_location("fly_pause", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["fly_pause"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fly_halt_records(monkeypatch, tmp_path_factory):
+    """Never read or write the account's real Fly pause or role-block record.
+
+    Each is one fixed path that is never taken from the environment, so a test
+    replaces it in-process. Here, at the root, so every suite that can reach a
+    launch is covered, not only the daemon's own.
+    """
+    fly_pause = _fly_pause_module()
+    if fly_pause is None:
+        return
+    base = tmp_path_factory.getbasetemp() / "fly-halt" / uuid.uuid4().hex
+    base.mkdir(parents=True)
+    monkeypatch.setattr(fly_pause, "PAUSE_FILE", base / "fly-runner-pause.json")
+    monkeypatch.setattr(fly_pause, "ROLE_BLOCK_FILE", base / "fly-runner-role-block.json")
 
 
 def pytest_configure(config):  # noqa: ARG001 — pytest hook signature

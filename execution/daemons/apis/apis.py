@@ -4468,6 +4468,26 @@ async def _dispatch_task(
             )
             notifier.send(notice, priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
             job.failed(f"task {entity_id} → {skill} Fly delivery ended")
+        elif getattr(result, "fly_role_blocked", False):
+            # The Fly role block: nothing ran, here or on Fly, and it has no end
+            # time. BLOCKED, not FAILED: the watchdog retries FAILED tasks.
+            reason = (
+                f"not started: {result.error}. Nothing ran, here or on Fly, and this "
+                "task is not retried automatically: lift the block, then dispatch it again"
+            )
+            _run_stage("assistant", f"{skill}: {reason}", stage="blocked")
+            if run_session:
+                update_run_session_status(run_session, status="failed")
+            set_task_status(
+                entity_id, TaskStatus.BLOCKED, handler=DAEMON_NAME,
+                from_status=TaskStatus.EXECUTING.value, reason=reason,
+                result=reason, key_suffix=trigger,
+            )
+            notifier.send(
+                f"{skill} on {entity_id}: {reason}",
+                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+            )
+            job.failed(f"task {entity_id} → {skill} held by the Fly role block")
         elif (getattr(result, "fly_delivery_not_launched", False)
               and getattr(result, "fly_delivery_cleanup", "") in {"released", "not_reserved"}):
             reason = _redact_output_text(build_delivery.fly_prelaunch_failure_summary(result))
