@@ -113,7 +113,11 @@ def test_clear_one_role_keeps_the_rest_and_the_last_removes_the_record(tmp_path)
     path = tmp_path / "b.json"
     fly_pause.block_roles(path, ["pavo", "hirundo"], reason="x")
     first = fly_pause.unblock_roles(path, ["pavo"])
-    assert (first.changed, first.removed, first.remaining) == (True, ("pavo",), ("hirundo",))
+    assert (first.changed, first.removed, first.remaining) == (
+        True,
+        ("pavo",),
+        ("hirundo",),
+    )
     assert fly_pause.read_role_block(path).roles == {"hirundo"}
     again = fly_pause.unblock_roles(path, ["pavo"])  # already clear
     assert (again.changed, again.not_blocked) == (False, ("pavo",))
@@ -350,7 +354,9 @@ def test_a_writer_that_cannot_get_the_lock_refuses(tmp_path, monkeypatch):
     assert not path.exists()
 
 
-def test_unblock_reads_back_and_reports_a_write_that_did_not_land(tmp_path, monkeypatch):
+def test_unblock_reads_back_and_reports_a_write_that_did_not_land(
+    tmp_path, monkeypatch
+):
     path = tmp_path / "b.json"
     fly_pause.block_roles(path, ["pavo", "falco"], reason="x")
     monkeypatch.setattr(fly_pause.os, "replace", lambda src, dst: None)
@@ -442,7 +448,9 @@ def _assert_held(result, spawned):
     assert "read limit not enforced" not in result.error
 
 
-@pytest.mark.parametrize("why", ["eligible", "no_role_key", "working_directory", "forced"])
+@pytest.mark.parametrize(
+    "why", ["eligible", "no_role_key", "working_directory", "forced"]
+)
 def test_dispatch_of_a_blocked_role_never_runs_locally(
     fly_env, seam, monkeypatch, tmp_path, why
 ):
@@ -487,7 +495,9 @@ def test_a_dispatch_that_never_wanted_fly_still_runs_locally(fly_env, seam):
     assert result.ok and len(spawned) == 1
 
 
-def test_another_roles_block_does_not_stop_the_local_fallback(fly_env, seam, monkeypatch):
+def test_another_roles_block_does_not_stop_the_local_fallback(
+    fly_env, seam, monkeypatch
+):
     spawned, fake_exec = seam
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", _CLASS)
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
@@ -503,7 +513,8 @@ def test_a_delivery_of_a_blocked_role_does_not_take_the_local_path(
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")  # ineligible: would go local
     _block()
     plan = build_delivery.FlyDeliveryPlan(
-        "owner/repo", "lanius/delivery-1", "main", "owner/repo#5", 5)
+        "owner/repo", "lanius/delivery-1", "main", "owner/repo#5", 5
+    )
 
     async def launch():
         with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -512,8 +523,11 @@ def test_a_delivery_of_a_blocked_role_does_not_take_the_local_path(
                 action_class="open_or_merge_pr", repository="owner/repo",
                 runner="fly", fly_delivery=plan.spec())  # fmt: skip
 
-    result = asyncio.run(build_delivery.run_fly_delivery(
-        plan, launch, lambda reason: pytest.fail(reason)))
+    result = asyncio.run(
+        build_delivery.run_fly_delivery(
+            plan, launch, lambda reason: pytest.fail(reason)
+        )
+    )
     assert result is not None, "None sends the builder to its local worktree path"
     _assert_held(result, spawned)
     assert build_delivery.fly_delivery_blocker(plan.key) == ""  # receipt released
@@ -524,7 +538,11 @@ def test_a_delivery_of_a_blocked_role_does_not_take_the_local_path(
 
 @pytest.mark.parametrize("kind", ["delivery", "ordinary"])
 def test_dispatch_task_holds_a_refused_task_naming_the_role_block(
-    fly_env, seam, monkeypatch, dispatch_env, kind  # noqa: F811
+    fly_env,
+    seam,
+    monkeypatch,
+    dispatch_env,  # noqa: F811 - the imported fixture
+    kind,
 ):
     spawned, fake_exec = seam
     writes, _, store = dispatch_env
@@ -568,7 +586,9 @@ def test_dispatch_task_holds_a_refused_task_naming_the_role_block(
     eid = "ent_eval_role_blocked"
     store.rows[eid] = dict(snapshot)
     notifier = _Notifier()
-    asyncio.run(apis.dispatch_task(eid, snapshot, "approved", notifier, gate_override=True))
+    asyncio.run(
+        apis.dispatch_task(eid, snapshot, "approved", notifier, gate_override=True)
+    )
     row = store.rows[eid]
     assert row["status"] == "blocked", row  # not "failed": the watchdog retries that
     assert "Fly blocked for role lanius" in row["blocked_reason"]
@@ -596,7 +616,9 @@ def test_a_role_block_is_not_classed_as_a_capacity_wait():
                                       fly_role_blocked=True)  # fmt: skip
     failure = swarm_dispatch.review_failure_class(result)
     assert failure == "role blocked on Fly"
-    assert swarm_dispatch.incomplete_panel_reason([failure]) == "incomplete review panel"
+    assert (
+        swarm_dispatch.incomplete_panel_reason([failure]) == "incomplete review panel"
+    )
 
 
 # ── The executor: queued and mid-launch jobs are held ────────────────────────
@@ -605,7 +627,8 @@ def test_a_role_block_is_not_classed_as_a_capacity_wait():
 def test_a_job_queued_when_the_block_is_set_never_launches(fly_env, monkeypatch):
     fake = _codex_fake(monkeypatch)
     executor, minted, _ = make_executor(
-        fake, record={"exit_code": 0, "stdout": "x"}, clock=Clock())
+        fake, record={"exit_code": 0, "stdout": "x"}, clock=Clock()
+    )
     transport = _counted(executor, fake)
 
     async def scenario():
@@ -648,7 +671,8 @@ def test_a_block_set_during_a_login_claim_stops_before_the_start(
 ):
     fake = _codex_fake(monkeypatch)
     executor, _, revoked = make_executor(
-        fake, record={"exit_code": 0, "stdout": "x"}, clock=Clock())
+        fake, record={"exit_code": 0, "stdout": "x"}, clock=Clock()
+    )
     seen: list[httpx.Request] = []
 
     def handler(request):
@@ -659,7 +683,8 @@ def test_a_block_set_during_a_login_claim_stops_before_the_start(
         return response
 
     executor.client = fly_runner.FlyMachinesClient(
-        executor.config, transport=httpx.MockTransport(handler))
+        executor.config, transport=httpx.MockTransport(handler)
+    )
     job = _codex_job()
     with pytest.raises(fly_runner.FlyRoleBlocked):
         asyncio.run(executor.run(job))
@@ -710,9 +735,12 @@ def test_a_blocked_agents_review_is_not_run_inside_anothers_job(monkeypatch, blo
     monkeypatch.setattr(fly_runner, "FLY_VETTED_CLASSES", frozenset(classes))
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", ",".join(classes))
     dispatcher = SwarmDispatcher(_StubNotifier(), _config())
-    monkeypatch.setattr(dispatcher, "_lens_agent_prompt",
-                        lambda agent: f"prompt of {agent}")
-    monkeypatch.setattr(swarm_dispatch, "resolve_lens_provider", lambda *a, **k: "claude")
+    monkeypatch.setattr(
+        dispatcher, "_lens_agent_prompt", lambda agent: f"prompt of {agent}"
+    )
+    monkeypatch.setattr(
+        swarm_dispatch, "resolve_lens_provider", lambda *a, **k: "claude"
+    )
 
     async def providers():
         return ["claude"]
@@ -726,9 +754,18 @@ def test_a_blocked_agents_review_is_not_run_inside_anothers_job(monkeypatch, blo
 
     monkeypatch.setattr(swarm_dispatch, "run_skill", run_skill)
     _block(blocked)
-    results = asyncio.run(dispatcher._run_combined_pass(
-        _trigger(), lenses, {}, 80, "a" * 40,
-        pending_gates=set(), live_gates={}, signals=None))
+    results = asyncio.run(
+        dispatcher._run_combined_pass(
+            _trigger(),
+            lenses,
+            {},
+            80,
+            "a" * 40,
+            pending_gates=set(),
+            live_gates={},
+            signals=None,
+        )
+    )
     held = next(x.lens for x in lenses if x.agent == blocked)
     assert set(results) == {held}  # kept as not run, so the loop does not run it
     assert results[held].fly_role_blocked and not results[held].ok
@@ -764,8 +801,10 @@ def _review(tmp_path, dispatch, lens, heads=("a" * 40,)):
 
 def _verdict_env(**kw):
     review = _lens_driver()
-    body = (f"{review.PUBLIC_VERDICT_OPEN}\n**\U0001f916 Lens - Ateles swarm, lens panelist**\n"
-            f"**SIGNED_OFF**\n\nFine.\n{review.PUBLIC_VERDICT_CLOSE}\n")
+    body = (
+        f"{review.PUBLIC_VERDICT_OPEN}\n**\U0001f916 Lens - Ateles swarm, lens panelist**\n"
+        f"**SIGNED_OFF**\n\nFine.\n{review.PUBLIC_VERDICT_CLOSE}\n"
+    )
     return {"ok": True, "provider": "claude", "remote_run_id": "fly-1", "stdout": body}
 
 
@@ -844,11 +883,18 @@ def test_the_panel_loop_does_not_run_a_held_lens_anywhere(monkeypatch):
     is: held out of that pass, it is not then run alone on this host either."""
     from test_swarm_dispatch import _pr_dispatcher_with_stubs, _trigger
 
+    async def offline(*a, **kw):
+        raise httpx.ConnectError("offline test")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", offline)
     calls: list = []
     dispatcher = _pr_dispatcher_with_stubs(
-        monkeypatch, vanellus_stdout="**REQUEST_CHANGES**\nblocking", calls=calls)
+        monkeypatch, vanellus_stdout="**REQUEST_CHANGES**\nblocking", calls=calls
+    )
     dispatcher.config.combined_review_pass = True
-    monkeypatch.setattr(dispatcher, "_lens_agent_prompt", lambda agent: f"prompt of {agent}")
+    monkeypatch.setattr(
+        dispatcher, "_lens_agent_prompt", lambda agent: f"prompt of {agent}"
+    )
     monkeypatch.setattr(fly_runner, "FLY_VETTED_CLASSES", frozenset({"lens_review:pm"}))
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "lens_review:pm")
     launched: list[tuple[str, str]] = []
@@ -873,9 +919,16 @@ def test_the_build_handoff_names_the_role_block(monkeypatch):
 
     async def run_skill(*a, **kw):
         return skill_runner.SkillResult(
-            "cicada", False, None, "", "",
+            "cicada",
+            False,
+            None,
+            "",
+            "",
             error="fly runner refused: Fly blocked for role cicada",
-            fly_nothing_launched=True, fly_paused=True, fly_role_blocked=True)
+            fly_nothing_launched=True,
+            fly_paused=True,
+            fly_role_blocked=True,
+        )
 
     async def no_worktree(*a, **kw):
         raise AssertionError("the local build path was taken")
@@ -883,6 +936,8 @@ def test_the_build_handoff_names_the_role_block(monkeypatch):
     monkeypatch.setattr(swarm_dispatch, "run_skill", run_skill)
     monkeypatch.setattr(build_delivery, "prepare_build_worktree", no_worktree)
     with pytest.raises(build_delivery.FlyDeliveryEnded) as ended:
-        asyncio.run(dispatcher()._open_implementation_pr(trigger(), _empty_spec_state()))
+        asyncio.run(
+            dispatcher()._open_implementation_pr(trigger(), _empty_spec_state())
+        )
     assert "build not started" in ended.value.text
     assert "Fly blocked for role cicada" in ended.value.text

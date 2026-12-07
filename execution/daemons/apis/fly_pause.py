@@ -138,7 +138,9 @@ def _unreadable(why: str) -> PauseState:
     return PauseState(True, None, why, unreadable=True)
 
 
-def _read_record(path: Path, max_bytes: int = MAX_RECORD_BYTES) -> bytes | PauseState | None:
+def _read_record(
+    path: Path, max_bytes: int = MAX_RECORD_BYTES
+) -> bytes | PauseState | None:
     """The record's bytes; None when there is no record; an unreadable
     ``PauseState`` for anything at the path that is not a small regular file
     (a directory, a symlink, dangling or not, a FIFO, an oversized file)."""
@@ -390,7 +392,9 @@ def _parse_role_block(raw: bytes) -> RoleBlock:
                  if r in roles and isinstance(v, str) and v.isprintable()}  # fmt: skip
     except Exception as exc:  # noqa: BLE001 - any invalid record blocks every role
         return _role_unreadable(f"malformed record: {type(exc).__name__}")
-    return RoleBlock(roles=frozenset(roles), reason=reason, reasons=reasons, since=since)
+    return RoleBlock(
+        roles=frozenset(roles), reason=reason, reasons=reasons, since=since
+    )
 
 
 def read_role_block(path: Path) -> RoleBlock:
@@ -486,7 +490,9 @@ def _role_block_lock(path: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise OSError(f"another writer holds the role block lock for {path}") from None
+                    raise OSError(
+                        f"another writer holds the role block lock for {path}"
+                    ) from None
                 time.sleep(0.05)
         yield
     finally:

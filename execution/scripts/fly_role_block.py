@@ -63,7 +63,9 @@ def _set(path: Path, roles: list[str], reason: str) -> int:
     print(f"Fly blocked for roles: {', '.join(sorted(block.roles))} (record {path})")
     print(_listing(block))
     if block.replaced:
-        print(f"Already blocked, earlier reason replaced: {', '.join(sorted(block.replaced))}")
+        print(
+            f"Already blocked, earlier reason replaced: {', '.join(sorted(block.replaced))}"
+        )
     print("A blocked role's Fly-bound work does not run anywhere until cleared.")
     print(f"Undo: {_clear_command(set(roles))}")
     return 0
@@ -96,7 +98,9 @@ def _clear(path: Path, roles: list[str] | None) -> int:
     else:
         print("No role is blocked now.")
     for role in done.removed:
-        print(f"Undo: {_COMMAND} set --role {role} --reason {shlex.quote(done.reasons[role])}")
+        print(
+            f"Undo: {_COMMAND} set --role {role} --reason {shlex.quote(done.reasons[role])}"
+        )
     return 0
 
 
@@ -112,7 +116,9 @@ def _show(path: Path) -> int:
         return 0
     print(f"Fly blocked for roles: {', '.join(sorted(block.roles))}")
     print(_listing(block))
-    print(f"Undo: {_clear_command(block.roles)} (or `{fly_pause.ROLE_BLOCK_CLEAR_COMMAND}`)")
+    print(
+        f"Undo: {_clear_command(block.roles)} (or `{fly_pause.ROLE_BLOCK_CLEAR_COMMAND}`)"
+    )
     return 1
 
 
