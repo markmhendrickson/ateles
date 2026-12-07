@@ -137,15 +137,16 @@ def test_unexpected_shape_fails_closed_and_never_creates(monkeypatch):
         wt._get_or_create_recipient("tok", 1, IBAN, "Someone")
 
 
-def test_malformed_entries_are_skipped(monkeypatch):
+def test_entries_without_an_iban_are_skipped(monkeypatch):
+    """Balance accounts and other IBAN-less entries are not recipients."""
     monkeypatch.setattr(
         wt,
         "_wise_get",
         lambda *a, **k: [
-            None,
-            "junk",
-            {"no_details": True},
-            {"id": None, "details": {"iban": "ES9112340418450200051332"}},
+            {"id": 1, "no_details": True},
+            {"id": 2, "details": None},
+            {"id": 3, "details": {}},
+            {"id": 4, "details": {"iban": None}},
             _acct(555, "ES9112340418450200051332"),
         ],
     )
@@ -324,4 +325,57 @@ def test_execution_makes_no_post_on_an_untrusted_list(
     posted = _serve(monkeypatch, accounts)
     result = _handler().execute({"_wise_journal": (path, "synthetic")})
     assert result["status"] == "not_submitted"
+    assert not posted
+
+
+# ── An entry that cannot be read never permits creation ─────────────────────
+#
+# Each list below is shorter than the page limit, so before this check the
+# unreadable entry was dropped and the lookup read as a trusted "no match".
+
+_UNREADABLE = {
+    "entry is None": None,
+    "entry is a string": "junk",
+    "entry is a list": [MATCH_IBAN],
+    "entry is an int": 555,
+    "details is a string": {"id": 555, "active": True, "details": MATCH_IBAN},
+    "details is a list": {"id": 555, "active": True, "details": [MATCH_IBAN]},
+    "iban is an int": {"id": 555, "active": True, "details": {"iban": 9112340418}},
+    "iban is a list": {"id": 555, "active": True, "details": {"iban": [MATCH_IBAN]}},
+    "matching id missing": {"active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id null": {"id": None, "active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id zero": {"id": 0, "active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id negative": {"id": -5, "active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id string": {"id": "555", "active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id float": {"id": 555.0, "active": True, "details": {"iban": MATCH_IBAN}},
+    "matching id True": {"id": True, "active": True, "details": {"iban": MATCH_IBAN}},
+    "inactive matching id null": {
+        "id": None,
+        "active": False,
+        "details": {"iban": MATCH_IBAN},
+    },
+}
+
+
+@pytest.mark.parametrize("bad", list(_UNREADABLE.values()), ids=list(_UNREADABLE))
+def test_unreadable_entry_raises_and_never_creates(monkeypatch, bad):
+    posted = _serve(monkeypatch, _others(3) + [bad])
+    with pytest.raises(wt.WiseRecipientError):
+        wt._get_or_create_recipient("tok", 9, IBAN, "Someone")
+    assert not posted
+
+
+def test_unreadable_entry_blocks_reuse_of_a_valid_match(monkeypatch):
+    """A readable match next to an unreadable entry is not trusted either."""
+    posted = _serve(monkeypatch, [_entry(555, MATCH_IBAN), None])
+    with pytest.raises(wt.WiseRecipientError):
+        wt._get_or_create_recipient("tok", 9, IBAN, "Someone")
+    assert not posted
+
+
+def test_preflight_holds_on_an_unreadable_entry(monkeypatch):
+    monkeypatch.setenv("WISE_API_TOKEN", "fake-token")
+    posted = _serve(monkeypatch, _others(3) + ["junk"])
+    with pytest.raises(wt.WiseRecipientError):
+        _handler().preflight({})
     assert not posted

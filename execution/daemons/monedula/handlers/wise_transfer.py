@@ -584,8 +584,11 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     read as "not found" and fall through to creating a recipient, which is how
     a 401 turned into new recipients. So does a list of
     ``_RECIPIENT_PAGE_LIMIT`` or more entries with no active match, because it
-    may be incomplete. Inactive accounts are ignored; more than one active
-    match is ambiguous and raises.
+    may be incomplete. So does any entry that cannot be read: one that is not
+    an object, ``details`` or ``iban`` of the wrong type, or an IBAN match
+    without a positive integer ``id``. Entries with no IBAN (balance accounts)
+    are skipped. Inactive accounts are ignored; more than one active match is
+    ambiguous and raises.
     """
     try:
         accounts = _wise_get(token, f"/v1/accounts?profile={profile_id}&currency=EUR")
@@ -605,17 +608,45 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
 
     want = _normalize_iban(iban)
     active: list[int] = []
-    for acct in accounts:
+    for index, acct in enumerate(accounts):
+        # An entry that cannot be read might be the match, so it never reads
+        # as "no match": skipping it would permit creating a recipient.
         if not isinstance(acct, dict):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} is not an object "
+                f"({type(acct).__name__}). Not creating a recipient."
+            )
+        details = acct.get("details")
+        if details is None:
+            continue  # no details: not an IBAN recipient (e.g. a balance)
+        if not isinstance(details, dict):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has details of type "
+                f"{type(details).__name__}. Not creating a recipient."
+            )
+        entry_iban = details.get("iban")
+        if entry_iban is None:
+            continue  # no IBAN: not an IBAN recipient
+        if not isinstance(entry_iban, str):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has an IBAN of type "
+                f"{type(entry_iban).__name__}. Not creating a recipient."
+            )
+        if _normalize_iban(entry_iban) != want:
             continue
-        details = acct.get("details") or {}
-        if _normalize_iban(str(details.get("iban") or "")) != want:
-            continue
+        account_id = acct.get("id")
+        if (
+            isinstance(account_id, bool)
+            or not isinstance(account_id, int)
+            or account_id <= 0
+        ):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} matches this IBAN but has no "
+                "valid id. Not creating or reusing a recipient."
+            )
         if acct.get("active") is False:
             continue  # an inactive account is never a payable recipient
-        account_id = acct.get("id")
-        if account_id:
-            active.append(int(account_id))
+        active.append(account_id)
     if len(active) > 1:
         raise WiseRecipientError(
             f"{len(active)} active Wise recipients match this IBAN — ambiguous, "
