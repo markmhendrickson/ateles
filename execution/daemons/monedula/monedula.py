@@ -1944,6 +1944,14 @@ def _apply_confirmed_wise_effects(path: Path, obligation: str, entry: dict, hand
 WISE_PENDING_ALERT_AFTER_SECONDS = 2 * 86400
 
 
+def _warn_wise_read_out_of_order(obligation: str) -> None:
+    log.warning(
+        "Wise transfer read for %s is stamped earlier than the recorded observation "
+        "(did the system clock move back?); not recorded",
+        obligation[:12],
+    )
+
+
 def _reconcile_wise_entries(handlers: list) -> bool:
     """Check every unresolved Wise transfer, independent of calendar matching."""
     import payment_journal
@@ -2109,6 +2117,8 @@ def _reconcile_wise_entries(handlers: list) -> bool:
                 recorded.get("last_occurred_at"),
             )
             if relation == "earlier":
+                _warn_wise_read_out_of_order(obligation)
+                clean = False
                 continue
             first_paid = payment_journal.record_wise_status(
                 path, obligation, transfer_id, status, occurred_at
@@ -2118,13 +2128,15 @@ def _reconcile_wise_entries(handlers: list) -> bool:
                 status, occurred_at, persisted.get("last_status"),
                 persisted.get("last_occurred_at"),
             ) == "earlier":
+                _warn_wise_read_out_of_order(obligation)
+                clean = False
                 continue
         except Exception as exc:  # network, malformed body, 401/5xx, journal write
             log.error("Wise transfer read failed for %s: %s", obligation[:12], type(exc).__name__)
             clean = False
             detail = (
-                "status has no orderable Wise timestamp; outcome unknown; do not pay again."
-                if isinstance(exc, TransferReadError) and "timestamp" in str(exc)
+                "status response was not usable; outcome unknown; do not pay again."
+                if isinstance(exc, TransferReadError)
                 else "read failed; outcome unknown; do not pay again."
             )
             _notify(
