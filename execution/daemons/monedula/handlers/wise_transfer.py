@@ -50,6 +50,12 @@ log = logging.getLogger(__name__)
 
 WISE_BASE_URL = "https://api.transferwise.com"
 
+# A recipient list this long may be one truncated page, so "no match" in it is
+# not proof that the recipient does not exist. Whether /v1/accounts is capped,
+# and how it would be paged, is not established; Wise documents 20 as the page
+# maximum for recipient lists.
+_RECIPIENT_PAGE_LIMIT = 20
+
 
 class WiseRecipientError(RuntimeError):
     """The payee cannot be paid safely. Fail closed: raised to the operator,
@@ -198,8 +204,9 @@ class WiseTransferHandler(PaymentHandler):
 
         Raises :class:`WiseRecipientError` when the payee cannot be paid
         safely: token missing, payee unresolved, the pinned recipient
-        unknown/inactive, or an IBAN lookup that failed or is ambiguous. No
-        money has moved and nothing was recorded, so it is retried once fixed.
+        unknown/inactive, or an IBAN lookup that failed, is ambiguous, or found
+        no match in a list that may be incomplete. No money has moved and
+        nothing was recorded, so it is retried once fixed.
         """
         token = os.environ.get("WISE_API_TOKEN", "").strip()
         if not token:
@@ -214,8 +221,9 @@ class WiseTransferHandler(PaymentHandler):
                 "payee unresolved: profile has neither wise_recipient_id nor a "
                 "complete wise_iban + wise_recipient_name"
             )
-        # Lookup errors and ambiguity raise; a clean no-match is allowed (the
-        # recipient is created only on this no-recipient-id path).
+        # Lookup errors, ambiguity and a possibly incomplete list raise; a
+        # trusted no-match is allowed (the recipient is created only on this
+        # no-recipient-id path).
         _find_existing_recipient(token, _get_wise_profile_id(token), contact["iban"])
 
     def execute(self, match: dict) -> dict[str, Any]:
@@ -569,12 +577,15 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     account-holder name is a label that varies in spacing, accents and
     abbreviation between what a payee tells you and what their bank stores.
 
-    None means a lookup that SUCCEEDED and found no active match: the only
-    case in which the caller may create a recipient. A failed lookup (HTTP
-    error, unexpected shape) raises :class:`WiseRecipientError` — it used to
+    None means a lookup that SUCCEEDED, returned a list shorter than
+    ``_RECIPIENT_PAGE_LIMIT`` and found no active match: the only case in which
+    the caller may create a recipient. A failed lookup (HTTP error, or any body
+    that is not a plain list) raises :class:`WiseRecipientError` — it used to
     read as "not found" and fall through to creating a recipient, which is how
-    a 401 turned into new recipients. Inactive accounts are ignored; more than
-    one active match is ambiguous and raises.
+    a 401 turned into new recipients. So does a list of
+    ``_RECIPIENT_PAGE_LIMIT`` or more entries with no active match, because it
+    may be incomplete. Inactive accounts are ignored; more than one active
+    match is ambiguous and raises.
     """
     try:
         accounts = _wise_get(token, f"/v1/accounts?profile={profile_id}&currency=EUR")
@@ -584,8 +595,8 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
             "Not creating a recipient."
         ) from exc
 
-    if isinstance(accounts, dict):
-        accounts = accounts.get("content") or accounts.get("accounts") or []
+    # Only a plain list is understood. A wrapper object could carry paging
+    # state this code does not follow, so it is never read as empty.
     if not isinstance(accounts, list):
         raise WiseRecipientError(
             f"Wise /v1/accounts returned an unexpected shape ({type(accounts).__name__}). "
@@ -613,6 +624,14 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     if active:
         log.info(f"Reusing existing Wise recipient {active[0]} for this IBAN")
         return active[0]
+    if len(accounts) >= _RECIPIENT_PAGE_LIMIT:
+        raise WiseRecipientError(
+            "No active match for this IBAN, but the Wise recipient list has "
+            f"{_RECIPIENT_PAGE_LIMIT} or more entries and may be incomplete. "
+            "Not creating a recipient. Make sure the recipient exists in Wise, "
+            "then set wise_recipient_id on the payment profile (pinned "
+            "recipients skip the lookup)."
+        )
     return None
 
 
@@ -629,8 +648,9 @@ def _get_or_create_recipient(
 
     * ``recipient_id`` set: use EXACTLY that account. It must exist and be
       active, else :class:`WiseRecipientError`. Never creates.
-    * otherwise: look up by IBAN (active accounts only). A failed or ambiguous
-      lookup raises. Only a successful lookup with no match creates one.
+    * otherwise: look up by IBAN (active accounts only). A failed, ambiguous or
+      possibly incomplete lookup raises. Only a trusted no-match creates one
+      (see :func:`_find_existing_recipient`).
 
     legal_type must be PRIVATE (individual) or BUSINESS (company). Sending
     PRIVATE for a company-held account risks the transfer being returned on a
