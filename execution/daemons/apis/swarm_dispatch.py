@@ -102,6 +102,7 @@ from review_panel import (
     select_panel,
 )
 import build_delivery
+import cloud_only
 import fly_pause
 import fly_runner
 import lens_authors
@@ -3716,6 +3717,9 @@ def review_failure_class(result: SkillResult) -> str:
     # lifts it, so it is never a capacity wait that resumes by itself.
     if getattr(result, "fly_role_blocked", False):
         return FLY_ROLE_BLOCKED_FAILURE
+    # Cloud-only mode: nothing ran, and it does not clear by itself.
+    if getattr(result, "local_launch_refused", False):
+        return cloud_only.FAILURE_CLASS
     if getattr(result, "cooled_until", "") or detect_session_limit(
         result.stdout, result.stderr, result.error
     ):
@@ -7777,6 +7781,10 @@ class SwarmDispatcher:
         # instructs `correct(gate_status...)` and MUST carry the deny even
         # though this pipeline's own `sign_off` call is scoped to pm alone.
         pending_gates = parse_pending_gates(lanius.stdout)
+        # Agents whose run cloud-only mode refused: nothing ran for them.
+        refused = (
+            ["lanius"] if getattr(lanius, "local_launch_refused", False) else []
+        )
         # The record itself, read live (Falco's second security run,
         # non-blocking finding, PR #1181): the `correct` deny must not rest
         # on Lanius's stdout alone, which omits `GATE_PENDING:` on its
@@ -7852,6 +7860,10 @@ class SwarmDispatcher:
                 # exists yet, so there is nothing to escalate on.
                 action_class=model_tiering.lens_review_class(section.lens),
             )
+            if getattr(result, "local_launch_refused", False):
+                # Nothing ran: no section, no completed turn, no sign-off.
+                refused.append(section.agent)
+                continue
             section_text = self._extract_section_text(result.stdout, section)
             # Persist ADDITIVELY: correct only this section's field. Even when
             # extraction yields nothing usable we still record the turn ran so
@@ -8005,7 +8017,19 @@ class SwarmDispatcher:
                 ),
             )
 
-        await spec_store.mark_mirrored(state)
+        if completed or not refused:
+            await spec_store.mark_mirrored(state)
+        if refused:
+            self.notifier.send(
+                f"Issue {ref}: held. "
+                f"{cloud_only.refusal_reason('The run of ' + ', '.join(refused))}. "
+                f"Spec sections completed: {', '.join(completed) or 'none'}. No "
+                "gate was signed for a refused run and no build was started. "
+                f"{trigger.html_url}",
+                priority=Priority.OPERATOR_DECISION,
+                handler=DAEMON_NAME,
+            )
+            return
 
         # 3. Auto-build handoff (rollout-flagged). When ON and gates are green,
         #    chain into an implementation PR so the PR gate pipeline takes over
@@ -8685,6 +8709,14 @@ class SwarmDispatcher:
                 # A launched run is terminal, including success with no changes.
                 # Do not query another PR or start a local/provider fallback.
                 raise build_delivery.FlyDeliveryEnded(summary)
+        if cloud_only.enabled():
+            # Refused before a worktree is prepared for a build that cannot
+            # start here.
+            raise build_delivery.BuildNotStarted(
+                trigger.repository, trigger.number,
+                build_delivery.BuildWorktreeError(
+                    cloud_only.refusal_reason("The local build")),
+            )
         try:
             worktree = await build_delivery.prepare_build_worktree(
                 trigger.repository, f"issue-{trigger.number}"
@@ -9151,7 +9183,11 @@ class SwarmDispatcher:
         # A remote run with an unknown outcome is never re-dispatched
         # (ateles#1456): it fails open into review below, like any other
         # missing verdict, instead of being retried.
-        if verdict is None and not getattr(lanius, "remote_outcome_unknown", False):
+        if (
+            verdict is None
+            and not getattr(lanius, "remote_outcome_unknown", False)
+            and not getattr(lanius, "local_launch_refused", False)
+        ):
             # PR-87 self-dogfood finding: Lanius sometimes replies without the
             # mandatory verdict line. One sharper retry before failing open.
             # Applies whether the skill run reported ok (verdict line simply
@@ -9186,6 +9222,14 @@ class SwarmDispatcher:
                 ),
             )
             verdict = parse_gate_verdict(lanius.stdout)
+
+        if getattr(lanius, "local_launch_refused", False):
+            # The check was never run, which is not a missing verdict from a
+            # run: it does not fail open. The panel is held for the operator.
+            await self._handle_panel_session_limit(
+                trigger, parent, "lanius", "", "", reason=cloud_only.FAILURE_CLASS
+            )
+            return
 
         if verdict is None:
             # The retry above promised "one sharper retry before failing open"
@@ -9945,6 +9989,8 @@ class SwarmDispatcher:
             reason = (
                 incomplete_panel_reason([failure])
                 if failure in _SELF_CLEARING_FAILURE_CLASSES
+                else failure
+                if failure == cloud_only.FAILURE_CLASS
                 else "review execution failure"
             )
             await self._handle_panel_session_limit(
@@ -10748,6 +10794,17 @@ class SwarmDispatcher:
     # repository and the PR's head branch. Only a PR that neither the ledger
     # nor its audit file names keeps the local fix round, unchanged.
 
+    def _report_refused_fix_round(
+        self, trigger: SwarmTrigger, kind: str, round_n: int, result: SkillResult
+    ) -> None:
+        self.notifier.send(
+            f"PR {trigger.repository}#{trigger.number}: {kind} round {round_n} did "
+            f"not run. {result.error}. No fix round was used up. Needs your "
+            f"attention. Merge held. {trigger.html_url}",
+            priority=Priority.OPERATOR_DECISION,
+            handler=DAEMON_NAME,
+        )
+
     def _fix_round_route(self, trigger: SwarmTrigger):
         """Where this PR's fix round runs: ("local", None), ("fly", facts) or
         ("hold", reason).
@@ -11257,7 +11314,10 @@ class SwarmDispatcher:
         if route == "hold":
             self._hold_fix_round(trigger, "auto-fix", this_round, route_facts)
             return
-        if route != "fly":
+        # Cloud-only mode: a round whose run is refused uses up none of the
+        # budget, so a local-route round is recorded after the run instead.
+        record_after_run = route == "local" and cloud_only.enabled()
+        if route != "fly" and not record_after_run:
             await self._record_fix_round(trigger, this_round)
 
         # Each lens agent proposes fix guidance for its own findings.
@@ -11350,6 +11410,13 @@ class SwarmDispatcher:
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
         )
+        if record_after_run:
+            if getattr(cicada_result, "local_launch_refused", False):
+                self._report_refused_fix_round(
+                    trigger, "auto-fix", this_round, cicada_result)
+                return
+            # A run happened: count it before any early return below.
+            await self._record_fix_round(trigger, this_round)
         # An auth-expired claude call can exit 0 with the 401 in stdout, so a
         # bare `ok` is not enough — reframe an auth failure as an infra page.
         if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
@@ -11931,7 +11998,9 @@ class SwarmDispatcher:
             ):
                 await self._record_fix_round(trigger, this_round)
             return
-        await self._record_fix_round(trigger, this_round)
+        record_after_run = cloud_only.enabled()  # as for a review fix round
+        if not record_after_run:
+            await self._record_fix_round(trigger, this_round)
         head_before = await self._pr_head_sha(trigger)
         ci_signals = await self._tier_signals(
             trigger, prior_attempt_failed=this_round > 1
@@ -11951,6 +12020,13 @@ class SwarmDispatcher:
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
         )
+        if record_after_run:
+            if getattr(cicada_result, "local_launch_refused", False):
+                self._report_refused_fix_round(
+                    trigger, "CI-fix", this_round, cicada_result)
+                return
+            # A run happened: count it before any early return below.
+            await self._record_fix_round(trigger, this_round)
         if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
             await self._handle_panel_auth_failure(trigger, "cicada")
             return
@@ -13743,6 +13819,12 @@ class SwarmDispatcher:
             return
 
         sha = (trigger.push_after or "")[:9]
+        if cloud_only.enabled():
+            reason = cloud_only.refusal_reason(
+                f"Release preparation for {trigger.repository} at {sha}")
+            log.warning(f"[{DAEMON_NAME}] {reason}")
+            self.notifier.send(reason, priority=Priority.WARN, handler=DAEMON_NAME)
+            return
         log.info(
             f"[{DAEMON_NAME}] main advanced to {sha} on {trigger.repository} - "
             "invoking release prepare (--on-merge)"
@@ -13828,6 +13910,12 @@ class SwarmDispatcher:
             )
             return
 
+        if cloud_only.enabled():
+            reason = cloud_only.refusal_reason("The release publish")
+            log.warning(f"[{DAEMON_NAME}] release_approve for {version}: {reason}")
+            self._release_red_alert(
+                version, release_review_approval.refusal_notice(reason))
+            return
         log.info(
             f"[{DAEMON_NAME}] operator email-approved release {version} — "
             "invoking publish.py --from-email-approval"
@@ -18834,6 +18922,7 @@ class SwarmDispatcher:
             log.warning(
                 f"[{DAEMON_NAME}] {agent} panel on {t.repository}#{t.number} "
                 f"hit {reason}; deferring review resume until {iso} (~{delay}s)"
+                + (f". {cloud_only.NO_RESUME_NOTE}" if cloud_only.enabled() else "")
             )
         else:
             log.error(
@@ -18854,7 +18943,13 @@ class SwarmDispatcher:
             else ""
         )
         try:
-            if auto_resume:
+            if auto_resume and cloud_only.enabled():
+                message = (
+                    f"⚠️ Swarm review on {t.repository}#{t.number} paused: "
+                    f"{reason}. {cloud_only.NO_RESUME_NOTE}"
+                )
+                priority = Priority.BLOCKER
+            elif auto_resume:
                 message = (
                     f"⏳ Swarm review on {t.repository}#{t.number} paused: "
                     f"{reason}; auto-resumes at {iso}"
@@ -18924,6 +19019,9 @@ class SwarmDispatcher:
                 "run again."
             )
             marker = ""
+        if auto_resume and cloud_only.enabled():
+            # The marker stays, so the sweep can resume the panel with the mode off.
+            status_copy = cloud_only.NO_RESUME_NOTE
         body = (
             marker
             + f"{attribution_header('apis', 'swarm dispatcher')}\n\n"

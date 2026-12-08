@@ -103,6 +103,12 @@ GitHub trigger layer (ateles#80 — see github_gateway.py / swarm_dispatch.py):
                               negative) also turns it off, with a warning
   APIS_AUTONOMY_AUTO_MERGE    "1" lets the dispatcher merge after verified
                               review receipt + CI (default: 0 — checkpoint)
+  APIS_CLOUD_ONLY             Cloud-only mode (cloud_only.py). Unset, "", "0"
+                              or "false" is off; any other value is on. On: no
+                              model, agent or release process starts on this
+                              host (Fly launches are unchanged), and no start-up
+                              or periodic catch-up or clean-up runs. Live events
+                              are still handled. See docs/cloud_hosting.md
   GITHUB_TOKEN                Token for changed-files / issue-comment reads
 """
 
@@ -328,6 +334,7 @@ from lib.daemon_runtime.artifact_contract import (  # noqa: E402
     parse_github_ref,
     role_required_artifact,
     stdout_tail_for_reason,
+    without_automatic_retry,
 )
 from lib.notify import Notifier, Priority  # noqa: E402
 from lib.activity import ActivityLogger  # noqa: E402
@@ -690,6 +697,7 @@ import github_gateway  # noqa: E402
 import audit_queue  # noqa: E402
 
 import build_delivery  # noqa: E402
+import cloud_only  # noqa: E402
 import model_tiering  # noqa: E402
 import producer_confidence  # noqa: E402
 from red_conditions import ApisNotifier  # noqa: E402
@@ -1034,6 +1042,14 @@ async def _spawn_harness_skill(
             )  # fmt: skip
             if fly_result is not None:
                 return fly_result
+            if cloud_only.enabled():
+                # Refused before a worktree is prepared for a build that
+                # cannot start here.
+                return SkillResult(
+                    skill, False, None, "", "",
+                    error=cloud_only.refusal_reason(f"The local build by {skill}"),
+                    local_launch_refused=True,
+                )
             try:
                 worktree = await build_delivery.prepare_build_worktree(
                     repository, f"task-{entity_id[-8:]}"
@@ -2111,7 +2127,9 @@ def _spawn_background(coro, name: str) -> None:
 
 def schedule_deferred_recovery() -> None:
     """Start a recovery run in the background (no-op without a loop/notifier)."""
-    if _recovery_notifier is None:
+    if _recovery_notifier is None or cloud_only.skip_catch_up(
+        "deferred-build recovery on build release", log
+    ):
         return
     try:
         asyncio.get_running_loop()
@@ -3356,6 +3374,14 @@ async def _dispatch_task(
                 f"which {holder.holder!r} is building — deferred until that "
                 f"build ends (trigger={trigger})"
             )
+            if outcome.sweep_owns_it and cloud_only.enabled():
+                notifier.send(
+                    f"Task {entity_id} is deferred behind a running build, and "
+                    f"cloud-only mode ({cloud_only.ENV_VAR}) runs no deferred "
+                    "recovery: dispatch it again by hand once that build ends.",
+                    priority=Priority.OPERATOR_DECISION,
+                    handler=DAEMON_NAME,
+                )
             if outcome.sweep_owns_it and build_delivery.active_build(*key) is None:
                 # The build ended while the deferral was being recorded, and its
                 # release sweep may already have run without seeing a complete
@@ -3923,6 +3949,8 @@ async def _dispatch_task(
             `trigger` alone would replay attempt 1's idempotency key on attempts
             2 and 3.
             """
+            if cloud_only.enabled():
+                reason = without_automatic_retry(reason, cloud_only.NO_RESUME_NOTE)
             _run_stage("assistant", reason, stage=stage)
             if run_session and fail_session:
                 update_run_session_status(run_session, status="failed")
@@ -3934,7 +3962,11 @@ async def _dispatch_task(
             heads = {
                 "gate": (
                     f"{skill} ARTIFACT GATE FAILED on {entity_id} "
-                    "(task FAILED; the watchdog will retry it automatically)"
+                    + (
+                        f"(task FAILED). {cloud_only.NO_RESUME_NOTE}"
+                        if cloud_only.enabled()
+                        else "(task FAILED; the watchdog will retry it automatically)"
+                    )
                 ),
                 "agent_blocked": (
                     f"{skill} reports it is BLOCKED on {entity_id} "
@@ -4486,6 +4518,27 @@ async def _dispatch_task(
                 "Reconcile current task/admission before any later dispatch.\n" + reason)
             notifier.send(notice, priority=Priority.BLOCKER, handler=DAEMON_NAME)
             job.failed(f"task {entity_id} → {skill} prelaunch technical repair")
+        elif getattr(result, "local_launch_refused", False):
+            # Cloud-only mode refused the launch: nothing ran. BLOCKED, not
+            # FAILED: the watchdog retries FAILED tasks.
+            reason = (
+                f"not started: {result.error}. Nothing ran, and this task is not "
+                "retried automatically: dispatch it again once it can run on Fly or "
+                "the mode is off (turning it off also restarts the catch-up sweeps)"
+            )
+            _run_stage("assistant", f"{skill}: {reason}", stage="blocked")
+            if run_session:
+                update_run_session_status(run_session, status="failed")
+            set_task_status(
+                entity_id, TaskStatus.BLOCKED, handler=DAEMON_NAME,
+                from_status=TaskStatus.EXECUTING.value, reason=reason,
+                result=reason, key_suffix=trigger,
+            )
+            notifier.send(
+                f"{skill} on {entity_id}: {reason}",
+                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+            )
+            job.failed(f"task {entity_id} → {skill} refused by cloud-only mode")
         elif getattr(result, "remote_outcome_unknown", False):
             # ateles#1456: the remote run may have done its work. BLOCKED, not
             # FAILED: the watchdog retries FAILED tasks and leaves BLOCKED ones
@@ -6800,6 +6853,7 @@ async def _deferred_review_sweep_steps(dispatcher: SwarmDispatcher) -> None:
 async def main() -> None:
     denial_store = _require_checkpoint_denial_store()
     log.info(f"[{DAEMON_NAME}] Starting up...")
+    cloud_only.log_startup(log, DAEMON_NAME)
     # Every dispatch this process makes is attributed to the daemon on the tier
     # ledger (provider spend attribution, ent_e5259618cae6cafd4be120e0).
     model_tiering.set_process_caller(model_tiering.CALLER_KIND_DAEMON, DAEMON_NAME)
@@ -6856,8 +6910,14 @@ async def main() -> None:
 
     # 3. Load notification rubric
     notifier = ApisNotifier.from_neotoma()
+    started = f"{DAEMON_NAME} started (task dispatch, dry_run={DRY_RUN})"
+    if cloud_only.enabled():
+        started += (
+            f"; cloud-only mode ({cloud_only.ENV_VAR}) is on: no model or agent "
+            "runs on this host and no catch-up runs"
+        )
     notifier.send(
-        f"{DAEMON_NAME} started (task dispatch, dry_run={DRY_RUN})",
+        started,
         priority=Priority.INFO,
         handler=DAEMON_NAME,
     )
@@ -6923,6 +6983,10 @@ async def main() -> None:
     #     the deferral mechanism marked, never the general backlog (the
     #     reconciler above stays opt-in). Fire-and-forget, never blocks boot.
     async def deferred_recovery_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "deferred-build recovery sweep", log
+        ):
+            return
         try:
             await start_deferred_recovery(notifier)
         except Exception as exc:  # noqa: BLE001 — never let recovery kill startup
@@ -6936,6 +7000,10 @@ async def main() -> None:
     #     window strands it with nothing to resume it (2026-11-06). Report
     #     those once, at startup; see recover_unlaunched_fly_tasks.
     async def unlaunched_fly_recovery_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "report of Fly deliveries cut off before launch", log
+        ):
+            return
         try:
             await recover_unlaunched_fly_tasks(notifier)
         except Exception as exc:  # noqa: BLE001 — never let recovery kill startup
@@ -6952,6 +7020,10 @@ async def main() -> None:
     #    Fire-and-forget: it must never delay the SSE loop or the webhook
     #    gateway coming up, and never prevent boot on failure.
     async def resume_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "issue-pipeline resume", log
+        ):
+            return
         try:
             await dispatcher.resume_interrupted_pipelines(
                 list(dispatcher.config.resume_repositories)
@@ -6971,6 +7043,10 @@ async def main() -> None:
     #     always logs completion (including cleared=0) — silence must not mean
     #     "did not run".
     async def clear_closed_issue_markers_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "closed-issue marker clean-up", log
+        ):
+            return
         try:
             cleared = await dispatcher._clear_closed_issue_markers(
                 list(dispatcher.config.resume_repositories)
@@ -6990,6 +7066,10 @@ async def main() -> None:
     #    panel; the normal readiness logic rebuilds the hold or runs it.
     #    Fire-and-forget and fail-open, like the sweeps around it.
     async def labelled_panel_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "labelled-PR review panel restore and repeating sweep", log
+        ):
+            return
         try:
             await dispatcher.resume_labelled_panels(
                 list(dispatcher.config.resume_repositories)
@@ -7058,11 +7138,17 @@ async def main() -> None:
     deferred_interval = int(os.environ.get("APIS_DEFERRED_REVIEW_SWEEP_SECONDS", "600"))
 
     async def deferred_review_sweep() -> None:
+        if cloud_only.skip_catch_up(
+            "review sweep", log
+        ):
+            return
         while True:
             await deferred_review_sweep_pass(dispatcher)
             await asyncio.sleep(deferred_interval)
 
     async def held_checkpoint_sweep() -> None:
+        if cloud_only.skip_catch_up("held-checkpoint sweep", log):
+            return
         offset = 0
         while True:
             try:

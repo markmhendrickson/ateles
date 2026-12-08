@@ -82,6 +82,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+import cloud_only
+
 log = logging.getLogger("apis.release_review_approval")
 
 FLAG_ENV = "ATELES_PUBLISH_ON_OPERATOR_REVIEW"
@@ -505,6 +507,9 @@ class ReleaseReviewApproval:
             if not d.publish_script or not os.path.exists(d.publish_script):
                 await self._refuse(repo, pr, "the publish script was not found")
                 return
+            if cloud_only.enabled():
+                await self._refuse(repo, pr, cloud_only.refusal_reason("The publish"))
+                return
             self._started_versions.add(version)
             self._seen_reviews.add(decision.review_id)
             argv = [
@@ -777,6 +782,7 @@ def build_for_dispatcher(dispatcher: Any, sd: Any) -> ReleaseReviewApproval:
     async def run_publish(argv: list[str]) -> tuple[int, str]:
         # Its own session: restarting Apis (launchctl kickstart -k) signals
         # Apis's process group, and must not stop a publish mid-step.
+        cloud_only.check_spawn("The release publish")
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,

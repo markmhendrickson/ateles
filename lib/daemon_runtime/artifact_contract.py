@@ -178,6 +178,9 @@ _RECORD_BY_HAND = (
     "docs/agent_execution_runbook.md, 'Recording a deliverable by hand')."
 )
 _BLOCKED_NOTE = "The task is BLOCKED and is NOT retried automatically."
+_ROUTED_REDISPATCH = (
+    ", and the stall watchdog re-dispatches a routed task after its stall window."
+)
 
 # Words only. The recording commands (when there is a real value to record) are a
 # separate block added by `artifact_gate_reason`.
@@ -186,8 +189,8 @@ CAUSE_NEXT_STEPS: dict[CauseCode, str] = {
     "empty_body": _RETRY_NOTE + " " + _RECORD_BY_HAND,
     "blocked": (
         "Give the agent what it says it needs, then reopen the task by setting its "
-        "status back to routed (below); a BLOCKED task is not retried automatically, "
-        "and the stall watchdog re-dispatches a routed task after its stall window."
+        "status back to routed (below); a BLOCKED task is not retried automatically"
+        + _ROUTED_REDISPATCH
     ),
     "unresolvable_ref": _RETRY_NOTE + " " + _RECORD_BY_HAND,
     "invalid_ref_shape": _RETRY_NOTE + " " + _RECORD_BY_HAND,
@@ -217,6 +220,14 @@ RECORD_NOT_SAVED_TEXT_EXTRA = " The deliverable is not a PR; a retry would redo 
 # deliverable is never truncated into the command (a truncated value would be
 # recorded as the result); the words say where the full text is.
 MAX_RECORD_VALUE_CHARS = 500
+
+
+def without_automatic_retry(reason: str, note: str) -> str:
+    """*reason* for a dispatcher that is not re-running tasks: each sentence that
+    promises an automatic re-run gives way to *note*."""
+    return reason.replace(_RETRY_NOTE, f"The task is FAILED. {note}").replace(
+        _ROUTED_REDISPATCH, f". {note}"
+    )
 
 
 def trim_on_word(text: str, limit: int = 160) -> str:

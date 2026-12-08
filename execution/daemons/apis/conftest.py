@@ -24,6 +24,15 @@ def _short_gate_hold_retry_for_fakes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _cloud_only_mode_off(monkeypatch):
+    """A shell that exports the cloud-only switch must not change what a test
+    sees; tests of the mode set it themselves."""
+    import cloud_only
+
+    monkeypatch.delenv(cloud_only.ENV_VAR, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_operator_profile(monkeypatch):
     """Ownership tests never read the host's live operator profile.
 

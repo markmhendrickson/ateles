@@ -66,6 +66,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import cloud_only
 import harness_router
 from limit_reset import parse_refusal
 from lib import claude_launch
@@ -389,6 +390,8 @@ def read_codex_rate_limits(
     proc = None
     try:
         with tempfile.TemporaryDirectory(prefix="usage-probe-codex-rl-") as cwd:
+            if cloud_only.enabled():
+                return unknown(cloud_only.refusal_reason("The codex usage probe"))
             proc = spawn(
                 [binary, "app-server"],
                 cwd=cwd,
@@ -460,6 +463,8 @@ def probe_claude(
     run=subprocess.run,
 ) -> ProbeResult:
     """Run one probe and return its validated windows (no snapshot write)."""
+    if cloud_only.enabled():
+        return ProbeResult(False, cloud_only.refusal_reason("The claude usage probe"))
     try:
         with tempfile.TemporaryDirectory(prefix="usage-probe-") as cwd:
             proc = run(
@@ -580,6 +585,12 @@ def _native_probe(
     source = {"codex": "codex_exec", "cursor": "cursor_agent_print"}.get(
         provider, f"{provider}_native_probe"
     )
+    if cloud_only.enabled():
+        return ProbeResult(
+            False,
+            cloud_only.refusal_reason(f"The {provider} usage probe"),
+            source=source,
+        )
     try:
         command, stdin = provider_probe_command(provider, binary)
         with tempfile.TemporaryDirectory(prefix=f"usage-probe-{provider}-") as cwd:
@@ -659,6 +670,9 @@ def refresh_usage_if_stale(
     with ``APIS_USAGE_PROBE=off`` so a test or an operator can opt out.
     """
     if os.environ.get("APIS_USAGE_PROBE", "on").strip().lower() in ("off", "0", "false", "no"):
+        return {}
+    if cloud_only.enabled():
+        # No probe runs, so nothing is written: the reading ages as it stands.
         return {}
     outcomes: dict[str, str] = {}
     for provider in harness_router.configured_providers():
