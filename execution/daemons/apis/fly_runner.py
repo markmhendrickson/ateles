@@ -75,6 +75,10 @@ RESULT_ENTITY_TYPE = "fly_runner_result"
 # HTTP 401/403 (deploy/fly-runner/run_job.py EXIT_RECORD_REFUSED); equality is
 # asserted by a test, since the image does not import this module.
 EXIT_RECORD_REFUSED = 92
+# The job contract this launcher states in job.json. The runner image refuses an
+# older one (run_job.MIN_LAUNCH_CONTRACT); a test holds the two equal, since the
+# image does not import this module.
+LAUNCH_CONTRACT = 1
 RECORD_REFUSED_MESSAGE = (
     "result record refused by Neotoma (HTTP 401/403): for 401 the signature or key "
     "was not accepted; for 403 the role's agent grant likely lacks "
@@ -2972,6 +2976,7 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
         "role": job.role,
         "provider": job.provider,
         "repository": job.repository,
+        "launch_contract": LAUNCH_CONTRACT,
         "timeout_seconds": job.timeout,
         "origin_cap_bytes": origin_cap_for_repository(job.repository),
         "credential_names": sorted(job.secrets),

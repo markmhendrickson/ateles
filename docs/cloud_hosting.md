@@ -93,6 +93,15 @@ reflects the change.
 Changes only to the dispatcher under `execution/daemons/apis/` need a dispatcher
 restart, not an image rebuild.
 
+Each job also states the job contract its launcher was built with
+(`launch_contract` in `job.json`). The runner refuses a job that states an older
+one or none, before it reads any credential: it exits 96 and records no result,
+so the launcher reports a failed run. Update the checkout that launched it and
+run it again. When a launcher-side change must hold for every job, raise
+`LAUNCH_CONTRACT` and `MIN_LAUNCH_CONTRACT` together, update the checkouts that
+launch jobs, then switch the image. This catches outdated checkouts. It is not
+authentication: anyone who can start a machine can set the field.
+
 For an already admitted read-only pilot task, the existing dispatcher command
 is:
 

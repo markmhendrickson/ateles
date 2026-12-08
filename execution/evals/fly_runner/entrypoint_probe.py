@@ -171,6 +171,7 @@ def write_job(job_dir: Path, cli_pid_file: Path) -> None:
     spec = {
         "run_id": "fly-eval-entrypoint", "role": "lanius", "provider": "claude",
         "repository": "owner/repo", "timeout_seconds": 30,
+        "launch_contract": 1,
         "credential_names": ["LANIUS_NEOTOMA_TOKEN"], "child_credential_names": [],
         "neotoma_token_name": "LANIUS_NEOTOMA_TOKEN", "neotoma_jwk_name": "",
         "neotoma_base_url": "https://neotoma.example.test", "probe_env_names": [],

@@ -13,6 +13,7 @@ import base64
 import contextlib
 import copy
 import fcntl
+import importlib.util
 import json
 import logging
 import math
@@ -570,6 +571,43 @@ def test_off_by_default(monkeypatch):
 
 
 # ── Per-job machine ──────────────────────────────────────────────────────────
+
+
+def _runner_image_module():
+    path = Path(__file__).resolve().parents[3] / "deploy" / "fly-runner" / "run_job.py"
+    spec = importlib.util.spec_from_file_location("fly_run_job_contract", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_launcher_and_the_runner_agree_on_the_job_contract():
+    assert fly_runner.LAUNCH_CONTRACT == _runner_image_module().MIN_LAUNCH_CONTRACT
+
+
+def test_a_job_this_launcher_sends_is_accepted_by_the_runner_and_not_without_the_field(
+    fly_env, tmp_path
+):
+    """Both real sides: the files a launch ships, read by the runner's loader."""
+    runner = _runner_image_module()
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ok\n", "stderr_tail": ""})
+    asyncio.run(executor.run(_job()))
+    (create,) = fake.calls("POST", "/machines")
+    job_dir = tmp_path / "job"
+    for guest_path, content in _files(json.loads(create.content)).items():
+        target = job_dir / guest_path.removeprefix("/run/job/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    assert runner.load_job(job_dir).role
+
+    spec = json.loads((job_dir / "job.json").read_text())
+    del spec["launch_contract"]
+    (job_dir / "job.json").write_text(json.dumps(spec))
+    with pytest.raises(runner.JobError, match="older than this runner accepts"):
+        runner.load_job(job_dir)
 
 
 def test_per_job_machine_config_and_credential_set(fly_env, caplog):
