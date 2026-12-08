@@ -55,6 +55,7 @@ from lib.daemon_runtime.task_lifecycle import (  # noqa: E402
     normalize,
     set_task_status,
 )
+import cloud_only  # noqa: E402
 from lib.daemon_runtime.session_finalize import (  # noqa: E402
     recover_run_session,
     update_run_session_status,
@@ -287,6 +288,8 @@ class TaskWatchdog:
 
     async def run(self, notifier, dispatch_fn) -> None:
         """Sweep forever on SWEEP_INTERVAL_SECONDS. Fail-open per iteration."""
+        if cloud_only.skip_catch_up("task watchdog", log):
+            return
         log.info(
             "[watchdog] starting (stall=%ss, interval=%ss, max_attempts=%d)",
             self.stall_seconds, SWEEP_INTERVAL_SECONDS, MAX_ATTEMPTS,

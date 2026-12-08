@@ -139,6 +139,7 @@ if str(_REPO_ROOT) not in _sys.path:
 from lib.daemon_runtime.task_lifecycle import TaskStatus, normalize  # noqa: E402
 
 # Sibling daemon module (imported bare, as apis.py does at runtime).
+import cloud_only  # noqa: E402
 from task_watchdog import _age_seconds as _watchdog_age  # noqa: E402
 
 log = logging.getLogger("apis.reconciler")
@@ -413,6 +414,8 @@ class TaskReconciler:
 
     async def run(self, dispatch_fn) -> None:
         """Sweep forever on INTERVAL_SECONDS. Fail-open per iteration."""
+        if cloud_only.skip_catch_up("task reconciliation sweep", log):
+            return
         if not ENABLED:
             log.info(
                 "[reconciler] DISABLED (APIS_RECONCILE_ENABLED != 1) — stranded "

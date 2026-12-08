@@ -380,6 +380,59 @@ role block. A record that cannot be read blocks every role, and only
 `clear --all` lifts it: `set` and `clear --role` refuse (exit 2). Each role
 keeps its own reason, shown by `show` and the logs, never in a refusal.
 
+## Running the dispatcher in cloud-only mode
+
+`APIS_CLOUD_ONLY` is an operating option of the Apis dispatcher. Unset, empty,
+`0` or `false` is off, which is the ordinary behaviour; any other value is on.
+Only `execution/daemons/apis/cloud_only.py` reads it. Restart the dispatcher
+after changing it. At start-up the log says the mode is on and lists what it
+switches off, and the start-up notice says the same.
+
+**No model or agent process starts on this host.** Each of these is refused
+before it spawns:
+
+- local Claude, Codex, Cursor and local-model runs, including a local build and
+  its worktree;
+- a local run in place of a Fly run that was not eligible or failed to launch.
+  Fly launches are otherwise unchanged, with the same pause, role block, budget
+  and admission checks;
+- usage probes, which start a model CLI. The host's usage reading therefore
+  ages, and anything that judges a host provider by it sees a stale reading;
+- the confidence scorer, unless its class runs on Fly. A task it could not
+  score is held for approval;
+- review-prompt runs;
+- release preparation and publish started by the dispatcher.
+
+**What a refusal looks like.** The reason names the mode. A refused run cools
+no provider and is not retried, and nothing is replayed when the mode is later
+turned off:
+
+- a task is marked `blocked` with the reason. Dispatch it again by hand;
+- a review panel stops for attention, including when its gate-inheritance check
+  is the run that was refused;
+- an issue-spec run records no section and signs no gate for a refused agent,
+  and hands nothing to a build;
+- a fix round whose builder was refused uses up none of the round budget;
+- a release preparation or publish is reported and not started;
+- each refused runner call writes a failed `harness_event`.
+
+**No catch-up or clean-up.** At start-up and while running, the dispatcher does
+not run the task watchdog, the task reconciliation sweep, deferred-build
+recovery, the report of Fly deliveries cut off before launch, the issue-pipeline
+resume, the closed-issue marker clean-up, the labelled-PR panel restore and its
+repeating sweep, the review sweep (which also settles marked Fly reservations)
+or the held-checkpoint sweep. A task deferred behind a running build has to be
+dispatched again by hand.
+
+Live events are still handled: the task event stream and the GitHub webhook
+gateway run as usual, and so do the workflow gate-owner check, the lens-comment
+identity check, the unroutable-task report and the GitHub App token refresh.
+The mode limits what this dispatcher starts; it does not stop its writes to
+Neotoma or GitHub, or its notifications.
+
+The variable acts on the process that carries it. A command-line tool that uses
+the same runner (`dispatch_role.py`, for example) follows its own environment.
+
 ## Login-machine status for supervision
 
 Supervise from the canonical records first: the task, its `fly_runner_result`

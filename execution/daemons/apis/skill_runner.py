@@ -74,6 +74,7 @@ from lib.daemon_runtime import (  # noqa: E402
 from lib.daemon_runtime.artifact_contract import sanitize_text  # noqa: E402
 from dispatch_usage import DispatchUsage, parse_dispatch_usage  # noqa: E402
 import audit_queue  # noqa: E402
+import cloud_only  # noqa: E402
 from foundation import (  # noqa: E402
     SWARM_FOUNDATION_CONTRACT,  # noqa: F401 — re-exported beside the sibling contracts
     foundation_contract,
@@ -2178,6 +2179,9 @@ class SkillResult:
     # (fly_runner.FlyClaimRefused.left_nothing): the provider loop may try the
     # next provider on Fly in the same dispatch.
     fly_claim_failover: bool = False
+    # Nothing ran: cloud-only mode refused the local launch. The dispatch ends
+    # with this, with no cooldown, retry or local run.
+    local_launch_refused: bool = False
     # Nothing ran: the model this attempt would have launched (named here) is
     # inside its own usage-cap cooling window and no declared same-provider
     # fallback model could replace it. The provider itself is healthy, so the
@@ -4475,21 +4479,31 @@ async def _run_skill_once(
             reason.startswith("not eligible")
             or fly_runner.get_executor().config.local_fallback
         )
-        if not fallback_ok:
+        before_launch = not _fly_disabled and reason.startswith(
+            ("not eligible", "Fly launch failed"))
+        # Cloud-only mode: neither this fallback nor the one a builder takes
+        # after an ineligible delivery (build_delivery.run_fly_delivery) runs
+        # here. ``fly_never_local`` is what stops the second.
+        refused_by_mode = cloud_only.enabled() and (
+            fallback_ok
+            or (fly_delivery is not None and before_launch and not never_local))
+        if not fallback_ok or refused_by_mode:
             # Deliberately NOT the "<provider> launch failed:" shape: a Fly
             # infrastructure failure says nothing about the provider, so it
             # must not cool the provider or fail over as if it did.
             msg = f"fly runner refused: {reason}"
+            if refused_by_mode:
+                msg = f"{msg}. {cloud_only.refusal_reason('A local run instead')}"
             log.error(f"[apis] {skill} dispatch refused — {msg}")
             return SkillResult(
                 skill, False, None, "", "", error=msg, provider=provider,
-                fly_ineligible_before_launch=not _fly_disabled and reason.startswith(
-                    ("not eligible", "Fly launch failed")),
+                fly_ineligible_before_launch=before_launch,
                 fly_provider_ineligible=(
                     provider_specific and not _fly_disabled
                     and reason.startswith("not eligible")),
-                fly_never_local=never_local,
+                fly_never_local=never_local or refused_by_mode,
                 fly_nothing_launched=True,
+                local_launch_refused=refused_by_mode,
             )  # fmt: skip
         if local_fallback_check is not None:
             # This provider was chosen WITHOUT the Mac's usage gate because
@@ -4607,6 +4621,7 @@ async def _run_skill_once(
                 raise _LocalIsolationRefused(f"{exc} (repair: .claude/settings.json)") from None
         try:
             _remember_child_environment_credentials(subprocess_env)
+            cloud_only.check_spawn(f"The local {provider} run of {skill}")
             proc = await asyncio.create_subprocess_exec(
                 *spawn_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -4762,6 +4777,12 @@ async def _run_skill_once(
                         )
             else:
                 returncode, stdout, stderr = await _run_local()
+        except cloud_only.LocalLaunchRefused as exc:
+            log.warning(f"[apis] {skill} dispatch refused before launch — {exc}")
+            return SkillResult(
+                skill, False, None, "", "", error=str(exc), provider=provider,
+                local_launch_refused=True,
+            )
         except _LocalIsolationRefused as exc:
             # A configuration repair, not a provider failure: no child started.
             msg = f"{provider} launch failed: {HARNESS_ISOLATION_REFUSED}: {exc}"
@@ -5414,6 +5435,21 @@ async def run_skill(
     exactly as before.
     """
     model = model_tiering.validate_model_selector(model)
+    if cloud_only.enabled() and not fly_runner.wants_fly(
+        "fly" if fly_delivery is not None else runner, action_class
+    ):
+        # Refused before any of the work a launch would need (identity, usage
+        # reading, provider selection).
+        refused = SkillResult(
+            skill, False, None, "", "",
+            error=cloud_only.refusal_reason(f"The local run of {skill}"),
+            local_launch_refused=True,
+        )
+        await _record_local_launch_refusal(
+            refused, skill=skill, role=role, task_entity_id=task_entity_id,
+            agent_session_id=agent_session_id, notifier=notifier,
+        )
+        return refused
     agent_git_env: dict[str, str] | None = None
     if agent_git_identity:
         agent_git_env = agent_git_identity_env()
@@ -5572,6 +5608,7 @@ async def run_skill(
 
     local_first = (
         provider is None
+        and not cloud_only.enabled()  # claude-local is a process on this host
         and not deny_correct
         # A GitHub-delivery dispatch (commit/push/PR) must never route
         # local-first: local_provider.build_lean_prompt deliberately omits
@@ -5615,6 +5652,11 @@ async def run_skill(
         exclude_providers=tuple(exclude_providers),
         model_fallback=True,
     )
+    if result.local_launch_refused:
+        await _record_local_launch_refusal(
+            result, skill=skill, role=role, task_entity_id=task_entity_id,
+            agent_session_id=agent_session_id, notifier=notifier,
+        )
     if required_provider is not None and not result.ok and result.error:
         result.error = (
             f"{result.error} (the task requires harness provider "
@@ -5829,6 +5871,36 @@ async def _record_local_failover(
         log.debug(f"[apis] failover harness_event write failed: {exc}")
 
 
+async def _record_local_launch_refusal(
+    result: SkillResult, *, skill: str, role: str | None = None,
+    task_entity_id: str = "", agent_session_id: str = "", notifier=None,
+) -> None:
+    """The record of a launch cloud-only mode refused: a log line, a failed
+    harness_event carrying the reason and, for a run no task will report, one
+    notification. Never raises."""
+    log.warning(f"[apis] {skill} not dispatched — {result.error}")
+    try:
+        await _emit_harness_event(
+            task_entity_id=task_entity_id,
+            agent_session_id=agent_session_id,
+            role=(role or skill).lower(),
+            agent_sub="",
+            event_type="subprocess",
+            tool_name=f"{result.provider or 'local'}:{skill}",
+            success="false",
+            output_summary=result.error,
+        )
+    except Exception as exc:  # noqa: BLE001 — the refusal stands without its row
+        log.debug(f"[apis] refused-launch harness_event failed: {exc}")
+    if notifier is not None and not task_entity_id:
+        try:
+            from lib.notify import Priority
+
+            notifier.send(result.error, priority=Priority.WARN, handler="apis")
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"[apis] refused-launch notification failed: {exc}")
+
+
 async def _run_provider_attempts(
     skill, attempt, *, binaries, provider=None, role=None, task_entity_id="",
     notifier=None, retry_safe=False, preferred_provider=None,
@@ -6035,6 +6107,7 @@ async def _run_provider_attempts(
     fly_only = False
     claim_refusal: SkillResult | None = None
     mac_forbidden = False  # a refusal so far said so (fly_never_local)
+    mode_refused = False  # cloud-only mode refused a local run in this dispatch
 
     def end_as_claim_refusal(last: SkillResult) -> SkillResult:
         if last is not claim_refusal:
@@ -6061,6 +6134,11 @@ async def _run_provider_attempts(
         if mac_forbidden and result.fly_ineligible_before_launch:
             result.fly_never_local = True
         mac_forbidden = mac_forbidden or result.fly_never_local
+        # Carried the same way: a later Fly refusal of this dispatch, with
+        # nothing launched and no retry time, is still that refusal.
+        if mode_refused and result.fly_nothing_launched and not result.cooled_until:
+            result.local_launch_refused = True
+        mode_refused = mode_refused or result.local_launch_refused
         # ateles#1456: a remote run whose outcome is unknown may have done its
         # work. It ends the whole dispatch here, BEFORE any classification of
         # its text: no cooldown, no failover to another provider, no retry,
@@ -6070,6 +6148,11 @@ async def _run_provider_attempts(
         # The host-wide Fly pause: a structured refusal, ended here BEFORE any
         # classification, so no reason text can cool or fail over a provider.
         if result.fly_paused:
+            return result
+        # Cloud-only mode refused the launch: ended here, before any
+        # classification, so it never cools a provider. A refusal that is only
+        # about one provider's fitness for Fly still tries the next one on Fly.
+        if result.local_launch_refused and not result.fly_provider_ineligible:
             return result
         # The role's definition or policy could not be loaded: nothing ran, and every other
         # provider would hit the same failure. Ends the dispatch BEFORE any
@@ -6364,6 +6447,14 @@ async def run_review_prompt(
     evidence of review capability. Cursor has no verified tool-free adapter and
     is therefore ineligible on this surface until that adapter is provided.
     """
+    if cloud_only.enabled():
+        refused = SkillResult(
+            role, False, None, "", "",
+            error=cloud_only.refusal_reason(f"The review-prompt run of {role}"),
+            local_launch_refused=True,
+        )
+        await _record_local_launch_refusal(refused, skill=role, role=role)
+        return refused
     try:
         models = json.loads(os.environ.get("APIS_REVIEW_MODELS", "{}"))
     except (TypeError, ValueError):
@@ -6458,6 +6549,7 @@ async def run_review_prompt(
             started = time.monotonic()
             process = None
             try:
+                cloud_only.check_spawn(f"The review-prompt run of {role}")
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
@@ -6506,6 +6598,11 @@ async def run_review_prompt(
                     "",
                     error=f"review timed out after {timeout}s",
                     provider=provider,
+                )
+            except cloud_only.LocalLaunchRefused as exc:
+                result = SkillResult(
+                    role, False, None, "", "", error=str(exc), provider=provider,
+                    local_launch_refused=True,
                 )
             except OSError as exc:
                 result = SkillResult(
