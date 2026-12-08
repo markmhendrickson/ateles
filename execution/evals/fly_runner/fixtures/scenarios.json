@@ -327,7 +327,7 @@
     },
     {
       "id": "forced_fly_disconnect_cleans_up",
-      "description": "The connection drops while waiting on the machine: the machine is destroyed and confirmed gone before its slot is released, and the token is revoked.",
+      "description": "The connection drops while waiting on the machine and stays down: the poll is retried until the run's deadline, then the outcome is reported unknown, the machine is destroyed and confirmed gone before its slot is released, and the token is revoked.",
       "settings": {},
       "identity": "key",
       "github_app": "configured",
@@ -351,6 +351,38 @@
         "machine_gone": true,
         "revoked_all_minted": true,
         "in_flight_after": 0
+      }
+    },
+    {
+      "id": "transient_wait_errors_are_retried_and_the_job_completes",
+      "description": "Two wait polls in a row time out while the job is still working. They are retried, the machine is left to finish, and its recorded result is returned.",
+      "settings": {},
+      "identity": "key",
+      "github_app": "configured",
+      "fly": {
+        "wait": "flaky",
+        "record": {
+          "exit_code": 0,
+          "stdout": "GATE_INHERITANCE: clear\n"
+        }
+      },
+      "args": [
+        "--runner",
+        "fly",
+        "--github-read",
+        "--repository",
+        "owner/repo"
+      ],
+      "expect": {
+        "exit": 0,
+        "ok": true,
+        "stdout_contains": "GATE_INHERITANCE: clear",
+        "remote_outcome_unknown": false,
+        "local_cli_ran": false,
+        "machines_created": 1,
+        "machine_gone": true,
+        "in_flight_after": 0,
+        "revoked_all_minted": true
       }
     },
     {

@@ -115,6 +115,13 @@ class FakeFly:
         self.reject_stale_nonce = False
         # Malformed answers: {"list": "malformed"|"object"|"null", "get": "null"|"other-id"}
         self.bad: dict[str, str] = {}
+        # One entry per wait request, taken in order: an exception to raise,
+        # or ``(wait_status, get_answer)``: the wait answers that status and
+        # the next machine read answers get_answer (a status, an exception,
+        # "invalid", or None for a normal read).
+        self.wait_faults: list = []
+        self.get_fault = None
+        self.get_down = False  # every machine read fails to connect
 
     @property
     def create_lost(self) -> bool:
@@ -235,6 +242,22 @@ class FakeFly:
                 del machine["_settle"]
             else:
                 machine["_settle"] -= 1
+        if method == "GET" and parts[3:] == ["wait"] and self.wait_faults:
+            fault = self.wait_faults.pop(0)
+            if isinstance(fault, Exception):
+                raise fault
+            status, self.get_fault = fault
+            return httpx.Response(status, json={"error": "injected wait failure"})
+        if method == "GET" and len(parts) == 3:
+            if self.get_down:
+                raise httpx.ConnectError("injected: machine read failed")
+            fault, self.get_fault = self.get_fault, None
+            if isinstance(fault, Exception):
+                raise fault
+            if fault == "invalid":
+                return httpx.Response(200, json=None)
+            if fault is not None:
+                return httpx.Response(fault, json={"error": "injected read failure"})
         if method == "GET" and len(parts) == 4 and parts[3] == "wait":
             if not self.stop_effective and self.machines.get(mid, {}).get("state") == "started":
                 return httpx.Response(408, json={"error": "still running"})  # never stops
@@ -1939,6 +1962,24 @@ def _async(fn):
     return wrapper
 
 
+def _fake_sleep(executor) -> list[float]:
+    """Sleeps move the executor's fake clock; returns the delays asked for."""
+    slept: list[float] = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        executor._clock.now += seconds
+
+    executor._sleep = sleep
+    return slept
+
+
+def _disconnect_every_poll(executor) -> None:
+    """Every wait poll fails, so the run reaches its deadline unobserved."""
+    _fake_sleep(executor)
+    executor.client.wait = _async(_disconnect)
+
+
 def _codex_job():
     return fly_runner.build_job(
         provider="codex", role="lanius", cmd=["/x/codex", "exec", "-"], stdin=b"t",
@@ -1967,7 +2008,7 @@ class RealWait:
 def test_wait_disconnect_destroys_per_job_machine_before_release(fly_env):
     fake = FakeFly()
     executor, _, revoked = make_executor(fake, record={"exit_code": 0, "stdout": "x"})
-    executor.client.wait = _async(_disconnect)
+    _disconnect_every_poll(executor)
     job = _job()
     rc, out, err = asyncio.run(executor.run(job))
     assert rc == 1 and b"error while waiting" in err  # a failed result, not a raise
@@ -1982,7 +2023,7 @@ def test_unconfirmed_termination_keeps_the_slot_for_the_reaper(fly_env):
     fake = FakeFly()
     clock = Clock()
     executor, _, revoked = make_executor(fake, record=None, clock=clock)
-    executor.client.wait = _async(_disconnect)
+    _disconnect_every_poll(executor)
     fake.sticky_all = True
     job = _job()
     asyncio.run(executor.run(job))
@@ -1996,8 +2037,9 @@ def test_unconfirmed_termination_keeps_the_slot_for_the_reaper(fly_env):
     clock.now += 30
     assert job.run_id in asyncio.run(executor.reap())
     assert executor.ledger.entry(job.run_id) is None
+    # The polls failed to the deadline, so the whole reserved window is charged.
     assert executor.ledger.snapshot(clock.now)["spend_usd"] == pytest.approx(
-        30 * executor.config.rate_per_second_usd
+        (entry["deadline"] - entry["started_at"]) * executor.config.rate_per_second_usd
     )
 
 
@@ -2025,11 +2067,158 @@ def test_cancellation_still_terminates_before_release(fly_env):
     assert revoked == [MINTED]
 
 
+_TRANSIENT_FAULTS = {
+    "read_timeout": lambda: httpx.ReadTimeout("injected"),
+    "remote_protocol": lambda: httpx.RemoteProtocolError("injected"),
+    "connect": lambda: httpx.ConnectError("injected"),
+    "http_429": lambda: (429, 429),
+    "http_5xx": lambda: (502, 503),
+    "read_fails_after_wait_error": lambda: (500, httpx.ReadTimeout("injected")),
+}
+
+
+@pytest.mark.parametrize("fault", sorted(_TRANSIENT_FAULTS))
+def test_one_transient_poll_error_is_retried_and_the_result_is_collected(
+        fly_env, caplog, fault):  # fmt: skip
+    fake = FakeFly()
+    fake.wait_faults = [_TRANSIENT_FAULTS[fault]()]
+    executor, _, revoked = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    slept = _fake_sleep(executor)
+    job = _job()
+    rc, out, _ = asyncio.run(executor.run(job))
+    assert (rc, out) == (0, b"done")
+    assert not job.outcome_unknown and job.remote_state == "terminated"
+    assert slept == [2] and len(fake.calls("GET", "/wait")) == 2
+    assert not fake.calls("POST", "/stop") and not fake.calls("DELETE")  # left to finish
+    assert executor.ledger.snapshot()["in_flight"] == {} and revoked == [MINTED]
+    assert any(r.levelno == logging.WARNING and "wait poll" in r.getMessage()
+               for r in caplog.records)  # fmt: skip
+
+
+def test_several_transient_poll_errors_back_off_to_a_cap(fly_env):
+    fake = FakeFly()
+    fake.wait_faults = [httpx.ReadTimeout("injected") for _ in range(7)]
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    slept = _fake_sleep(executor)
+    job = _job(timeout=600)
+    assert asyncio.run(executor.run(job))[:2] == (0, b"done")
+    assert slept == [2, 4, 8, 16, 30, 30, 30]
+    assert not fake.calls("POST", "/stop") and not fake.calls("DELETE")
+
+
+def test_a_successful_poll_resets_the_retry_backoff(fly_env):
+    fake = FakeFly()
+    fake.wait_faults = [
+        httpx.ConnectError("injected"), httpx.ConnectError("injected"),
+        (408, None),  # a successful poll: still running
+        httpx.ConnectError("injected"),
+    ]  # fmt: skip
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    slept = _fake_sleep(executor)
+    assert asyncio.run(executor.run(_job()))[0] == 0
+    assert slept == [2, 4, 2]
+
+
+def test_poll_errors_up_to_the_deadline_leave_the_outcome_unknown(fly_env):
+    fake = FakeFly()
+    fake.wait_faults = [httpx.ConnectError("injected") for _ in range(100)]
+    # A successful record exists, but the run was never observed to finish.
+    executor, _, revoked = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    started = executor._clock.now
+    slept: list[float] = []
+
+    async def sleep(seconds):
+        assert not fake.calls("POST", "/stop")  # untouched while still retrying
+        slept.append(seconds)
+        executor._clock.now += seconds
+
+    executor._sleep = sleep
+    job = _job(timeout=50)
+    rc, out, err = asyncio.run(executor.run(job))
+    assert rc == 1 and out == b""
+    assert b"error while waiting" in err and b"outcome is unknown" in err
+    assert job.outcome_unknown is True and job.remote_state == "terminated"
+    assert slept == [2, 4, 8, 16, 30, 30, 30, 30, 20]  # the last one is cut short
+    assert executor._clock.now == started + 50 + fly_runner.APIS_DEADLINE_GRACE_SECONDS
+    assert fake.machines == {} and revoked == [MINTED]
+
+
+@pytest.mark.parametrize("fault", [(400, 400), (401, 401), (403, 403), (500, "invalid")],
+                         ids=["400", "401", "403", "invalid_answer"])  # fmt: skip
+def test_a_non_transient_poll_error_is_not_retried(fly_env, fault):
+    fake = FakeFly()
+    fake.wait_faults = [fault]
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    slept = _fake_sleep(executor)
+    job = _job()
+    rc, _, err = asyncio.run(executor.run(job))
+    assert rc == 1 and b"error while waiting" in err and b"outcome is unknown" in err
+    assert job.outcome_unknown is True and job.remote_state == "terminated"
+    assert slept == [] and len(fake.calls("GET", "/wait")) == 1
+
+
+def test_cancellation_during_a_retry_backoff_still_terminates(fly_env):
+    fake = FakeFly()
+    fake.wait_faults = [httpx.ConnectError("injected")]
+    executor, _, revoked = make_executor(fake, record=None)
+
+    async def go():
+        backing_off = asyncio.Event()
+
+        async def sleep(seconds):
+            backing_off.set()
+            await asyncio.Event().wait()
+
+        executor._sleep = sleep
+        task = asyncio.create_task(executor.run(_job()))
+        await asyncio.wait_for(backing_off.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert fake.calls("DELETE") and fake.machines == {}
+    assert executor.ledger.snapshot()["in_flight"] == {} and revoked == [MINTED]
+
+
+@pytest.mark.parametrize("provider", ["per_job", "login"])
+@pytest.mark.parametrize("ledger_broken", [False, True], ids=["ledger_ok", "ledger_broken"])
+def test_a_machine_that_cannot_be_read_is_left_untouched(
+        fly_env, monkeypatch, caplog, provider, ledger_broken):  # fmt: skip
+    login = provider == "login"
+    fake = _codex_fake(monkeypatch) if login else FakeFly()
+    executor, _, _ = make_executor(fake, record=None)
+    _fake_sleep(executor)
+
+    async def wait(machine_id, **k):
+        fake.get_down = True  # from here on, nothing can be read
+        if ledger_broken:
+            executor.ledger.path.write_bytes(b"null")
+        raise httpx.ConnectError("injected disconnect")
+
+    executor.client.wait = wait
+    job = _codex_job() if login else _job()
+    asyncio.run(executor.run(job))
+    assert job.remote_state == "unconfirmed"
+    assert not fake.calls("POST", "/stop") and not fake.calls("DELETE")
+    assert fake.machines[job.machine_id]["state"] == "started"
+    assert fake.machines[job.machine_id]["config"]["metadata"]["ateles_run_id"] == job.run_id
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("could not read machine" in m for m in messages)
+    assert not any("is not this run's" in m for m in messages)
+    if not ledger_broken:
+        assert executor.ledger.entry(job.run_id)["unconfirmed"] is True
+        assert any(f"machine {job.machine_id} could not be read; left untouched" in m
+                   for m in messages)  # fmt: skip
+    verdict = asyncio.run(executor._ownership(job.machine_id, job.run_id, login=login))
+    assert verdict == "unreadable"
+
+
 def test_login_machine_disconnect_stops_and_unconfirmed_blocks_reuse(fly_env, monkeypatch):
     fake = _codex_fake(monkeypatch)
     fake.stop_effective = False  # the stop is never confirmed
     executor, _, revoked = make_executor(fake, record=None)
-    executor.client.wait = _async(_disconnect)
+    _disconnect_every_poll(executor)
     first = _codex_job()
     asyncio.run(executor.run(first))
     assert fake.calls("POST", "/stop")
@@ -2111,7 +2300,7 @@ def test_an_invalid_listing_never_confirms_termination(fly_env, bad):
 def test_an_invalid_machine_read_never_confirms_termination(fly_env, bad):
     fake = FakeFly()
     executor, _, _ = make_executor(fake, record=None)
-    executor.client.wait = _async(_disconnect)
+    _disconnect_every_poll(executor)
     fake.sticky_all = True
     fake.bad = bad
     job = _job()
@@ -4911,6 +5100,7 @@ def _break_ledger_while_running(executor, contents=b"null"):
         executor.ledger.path.write_bytes(contents)
         raise httpx.ConnectError("injected disconnect")
 
+    _fake_sleep(executor)
     executor.client.wait = wait
 
 
@@ -4946,7 +5136,7 @@ def test_the_reaper_stops_only_machines_this_process_launched_while_invalid(fly_
     fake = FakeFly()
     fake.sticky_all = True  # the run's own destroy is not confirmed
     executor, _, _ = make_executor(fake, record=None)
-    executor.client.wait = _async(_disconnect)
+    _disconnect_every_poll(executor)
     job = _job()
     with contextlib.suppress(Exception):
         asyncio.run(executor.run(job))
