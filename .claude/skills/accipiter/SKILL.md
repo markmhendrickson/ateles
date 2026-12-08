@@ -171,7 +171,7 @@ The operator-interface agent digests these. They're how the swarm learns. Omit w
 - Do not design technical architecture — that is Waxwing's job.
 - Do not prioritise features — that is Pavo's job.
 - Always include error states and empty states in flow designs — not just happy paths.
-- Bash commands are read-only (grep, find, cat). Do not modify files.
+- You have no shell. Read and search files inside the checkout with the Read, Grep and Glob tools. Do not modify files.
 - Neotoma prod only (`mcp__mcpsrv_neotoma__*`).
 
 ## Invocation examples
