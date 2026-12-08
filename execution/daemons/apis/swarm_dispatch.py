@@ -11410,17 +11410,18 @@ class SwarmDispatcher:
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
         )
-        # An auth-expired claude call can exit 0 with the 401 in stdout, so a
-        # bare `ok` is not enough — reframe an auth failure as an infra page.
-        if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
-            await self._handle_panel_auth_failure(trigger, "cicada")
-            return
         if record_after_run:
             if getattr(cicada_result, "local_launch_refused", False):
                 self._report_refused_fix_round(
                     trigger, "auto-fix", this_round, cicada_result)
                 return
+            # A run happened: count it before any early return below.
             await self._record_fix_round(trigger, this_round)
+        # An auth-expired claude call can exit 0 with the 401 in stdout, so a
+        # bare `ok` is not enough — reframe an auth failure as an infra page.
+        if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
+            await self._handle_panel_auth_failure(trigger, "cicada")
+            return
         if not cicada_result.ok:
             self.notifier.send(
                 f"PR {ref}: auto-fix round {this_round} — Cicada could not apply "
@@ -12019,15 +12020,16 @@ class SwarmDispatcher:
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
         )
-        if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
-            await self._handle_panel_auth_failure(trigger, "cicada")
-            return
         if record_after_run:
             if getattr(cicada_result, "local_launch_refused", False):
                 self._report_refused_fix_round(
                     trigger, "CI-fix", this_round, cicada_result)
                 return
+            # A run happened: count it before any early return below.
             await self._record_fix_round(trigger, this_round)
+        if detect_auth_failure(cicada_result.stdout, cicada_result.stderr):
+            await self._handle_panel_auth_failure(trigger, "cicada")
+            return
         if not cicada_result.ok:
             self.notifier.send(
                 f"PR {ref}: CI-fix round {this_round} — Cicada could not resolve "

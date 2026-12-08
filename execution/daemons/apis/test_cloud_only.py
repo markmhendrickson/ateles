@@ -34,6 +34,7 @@ import test_fly_runner
 import test_producer_confidence_on_dispatch as producer_tests
 import test_tiering_call_sites
 import usage_probe
+from issue_spec import DESIGN_BASIS
 from test_build_delivery import (
     REPO,
     _local,
@@ -47,6 +48,7 @@ from test_swarm_dispatch import (
     SwarmDispatcher,
     _config,
     _FakeSpecStore,
+    _install_pipeline_stubs,
     _issue_trigger,
     _pr_dispatcher_with_stubs,
     _push_main_trigger,
@@ -703,6 +705,68 @@ def test_a_refused_spec_section_is_not_recorded_or_built(monkeypatch, on):
     assert any(MARK in m for m in d.notifier.sent)
 
 
+def _section_reply(agent: str, lens: str) -> str:
+    """A section turn that ran and, for a gate lens, reads as an explicit clear."""
+    return (
+        f"**\U0001F916 {agent.title()} — Ateles swarm, {lens} gate owner**\n"
+        "**SIGNED_OFF**\n\n"
+        f"<<<SPEC_SECTION>>>**Scope:** {agent} section body with enough substance "
+        "to pass the not-just-narration floor.<<<END_SPEC_SECTION>>>\n"
+        f"{lens} gate passes."
+    )
+
+
+@pytest.mark.parametrize(
+    "refused_agent, sections, signed",
+    [
+        ("waxwing", {"pm", "eng", "qa"}, [("pm", "pavo")]),
+        ("lanius", {"pm", "eng", "qa", "security"},
+         [("pm", "pavo"), ("arch", "waxwing")]),
+    ],
+)
+def test_a_partly_refused_spec_run_is_held(
+    monkeypatch, on, refused_agent, sections, signed
+):
+    lens_of = {"pavo": "pm", "cicada": "eng", "phoenicurus": "qa",
+               "waxwing": "arch", "lanius": "triage"}
+
+    async def run_skill(skill, prompt, **kw):
+        if skill == refused_agent:
+            return _refused_result(skill)
+        return skill_runner.SkillResult(
+            skill, True, 0, _section_reply(skill, lens_of[skill]), "")
+
+    # Gates read as cleared and auto-build is on: only the hold stops the build.
+    _install_pipeline_stubs(
+        monkeypatch, run_skill,
+        select_agents=lambda *a, **kw: [SimpleNamespace(agent="waxwing")])
+    signed_off: list = []
+    stand_in = swarm_dispatch.IssueGateStore.sign_off  # vocab-ok: the existing method this test fakes
+
+    async def recording(self, repo, number, gate, agent, head):
+        signed_off.append((gate, agent))
+        return await stand_in(self, repo, number, gate, agent, head)
+
+    monkeypatch.setattr(swarm_dispatch.IssueGateStore, "sign_off", recording)  # vocab-ok: the existing method this test fakes
+    handed_off: list = []
+
+    async def hand_off(self, *a, **kw):
+        handed_off.append(True)
+
+    monkeypatch.setattr(SwarmDispatcher, "_hand_off_to_build", hand_off)
+    d = SwarmDispatcher(_StubNotifier(), _config(auto_build=True))
+    asyncio.run(d._run_issue_spec_pipeline(_issue_trigger()))
+
+    [store] = _FakeSpecStore.instances
+    assert {key for key, _ in store.upserts} - {DESIGN_BASIS.key} == sections
+    assert signed_off == signed
+    assert store.mirrored is True
+    assert handed_off == []
+    [notice] = [m for m in d.notifier.sent if MARK in m]
+    assert f"The run of {refused_agent} was not started" in notice
+    assert "no build was started" in notice
+
+
 def test_a_refused_gate_check_holds_the_panel(monkeypatch, on):
     calls: list = []
     d = _pr_dispatcher_with_stubs(
@@ -791,35 +855,47 @@ def test_the_build_handoff_does_not_prepare_a_worktree(monkeypatch, on):
         asyncio.run(d._open_implementation_pr(issue_trigger_123(), _empty_spec_state()))
 
 
-@pytest.mark.parametrize("route", ["review", "ci"])
-@pytest.mark.parametrize("value", ["0", "1"])
-def test_a_refused_fix_round_uses_up_no_round(
-    round_world, monkeypatch, tmp_path, route, value
-):
-    monkeypatch.setenv(cloud_only.ENV_VAR, value)
+_AUTH_FAILURE = "authentication_error: invalid api key"
+_FIX_RUNS = {
+    "ok": lambda: skill_runner.SkillResult("cicada", True, 0, "fixed", ""),
+    "failed": lambda: skill_runner.SkillResult("cicada", False, 1, "", "boom"),
+    # Exit 0 with the failure in the output: the route returns early on it.
+    "auth_failure": lambda: skill_runner.SkillResult(
+        "cicada", True, 0, _AUTH_FAILURE, ""),
+    "refused": lambda: _refused_result("cicada"),
+}
+
+
+def _fix_round(monkeypatch, tmp_path, route, outcome) -> list:
+    """Drive one fix-round route; return the run and record steps, in order."""
     monkeypatch.setenv(
         build_delivery.FLY_DELIVERY_REGISTRY_ENV, str(tmp_path / "ledger.json"))
     seed_fly_delivery(number=999)  # names another PR: this one stays local
     empty_audit_file()
-    recorded: list = []
+    steps: list = []
 
     async def record(self, t, n):
-        recorded.append(n)
+        steps.append(f"record {n}")
 
     async def failing(self, t):
         return [{"name": "unit-tests", "html_url": "https://example.invalid/run/1"}]
 
     async def run_skill(skill, prompt, **kw):
-        if skill == "cicada" and value == "1":
-            return _refused_result(skill)
-        return skill_runner.SkillResult(skill, True, 0, "fixed", "")
+        if skill != "cicada":
+            return skill_runner.SkillResult(skill, True, 0, "guidance", "")
+        steps.append("run")
+        return _FIX_RUNS[outcome]()
 
     async def no_noop(*a, **kw):
         return False
 
+    async def auth_page(self, t, agent):
+        steps.append("auth page")
+
     monkeypatch.setattr(SwarmDispatcher, "_record_fix_round", record)
     monkeypatch.setattr(SwarmDispatcher, "_escalate_noop_fix_round", no_noop)
     monkeypatch.setattr(SwarmDispatcher, "_failing_check_runs", failing)
+    monkeypatch.setattr(SwarmDispatcher, "_handle_panel_auth_failure", auth_page)
     monkeypatch.setattr(swarm_dispatch, "run_skill", run_skill)
     d = test_tiering_call_sites._dispatcher()
     pr = _trigger(kind="pr_synchronize", action="synchronize",
@@ -830,7 +906,34 @@ def test_a_refused_fix_round_uses_up_no_round(
         asyncio.run(d._route_blocking_findings(
             pr, parent=80, reviews=[("ux", "[BLOCKING] naming: unclear\ndetail")],
             verdict="request_changes"))
-    assert recorded == ([1] if value == "0" else [])
+    return steps
+
+
+@pytest.mark.parametrize("route", ["review", "ci"])
+@pytest.mark.parametrize("outcome", ["ok", "failed", "auth_failure"])
+def test_a_fix_run_that_happened_records_one_round(
+    round_world, monkeypatch, tmp_path, on, route, outcome
+):
+    steps = _fix_round(monkeypatch, tmp_path, route, outcome)
+    tail = ["auth page"] if outcome == "auth_failure" else []
+    assert steps == ["run", "record 1", *tail]
+
+
+@pytest.mark.parametrize("route", ["review", "ci"])
+def test_a_refused_fix_round_uses_up_no_round(
+    round_world, monkeypatch, tmp_path, on, route
+):
+    assert _fix_round(monkeypatch, tmp_path, route, "refused") == ["run"]
+
+
+@pytest.mark.parametrize("route", ["review", "ci"])
+@pytest.mark.parametrize("outcome", ["ok", "failed", "auth_failure"])
+def test_a_fix_round_is_recorded_before_the_run_with_the_mode_off(
+    round_world, monkeypatch, tmp_path, route, outcome
+):
+    steps = _fix_round(monkeypatch, tmp_path, route, outcome)
+    tail = ["auth page"] if outcome == "auth_failure" else []
+    assert steps == ["record 1", "run", *tail]
 
 
 # ── Start-up and periodic catch-up ────────────────────────────────────────────
