@@ -683,7 +683,7 @@ def test_a_refused_spec_section_is_not_recorded_or_built(monkeypatch, on):
     _FakeSpecStore.instances = []
     monkeypatch.setattr(swarm_dispatch, "run_skill", run_skill)
     monkeypatch.setattr(swarm_dispatch, "IssueSpecStore", _FakeSpecStore)
-    monkeypatch.setattr(swarm_dispatch.IssueGateStore, "sign_off", never)
+    monkeypatch.setattr(swarm_dispatch.IssueGateStore, "sign_off", never)  # vocab-ok: the existing method this test fakes
     monkeypatch.setattr(SwarmDispatcher, "_mirror_spec_to_issue", never)
     monkeypatch.setattr(SwarmDispatcher, "_hand_off_to_build", never)
 
