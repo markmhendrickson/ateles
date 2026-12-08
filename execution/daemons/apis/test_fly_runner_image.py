@@ -223,6 +223,7 @@ def _write_job(job_dir: Path, *, secrets: dict[str, str], spec: dict | None = No
         "role": "lanius",
         "provider": "claude",
         "repository": "owner/repo",
+        "launch_contract": run_job.MIN_LAUNCH_CONTRACT,
         "timeout_seconds": 30,
         "credential_names": sorted(secrets),
         "child_credential_names": [n for n in ("GITHUB_TOKEN", "GH_TOKEN") if n in secrets],
@@ -241,6 +242,48 @@ def _write_job(job_dir: Path, *, secrets: dict[str, str], spec: dict | None = No
     (job_dir / "stdin").write_bytes(b"the task")
     for name, value in secrets.items():
         (job_dir / "secrets" / name).write_text(value)
+
+
+_ABSENT = object()
+
+
+def _older_job(job_dir: Path, contract, **spec) -> None:
+    _write_job(job_dir, secrets={"LANIUS_NEOTOMA_TOKEN": "own-token-123"})
+    written = json.loads((job_dir / "job.json").read_text())
+    written.update(spec)
+    if contract is _ABSENT:
+        del written["launch_contract"]
+    else:
+        written["launch_contract"] = contract
+    (job_dir / "job.json").write_text(json.dumps(written))
+
+
+@pytest.mark.parametrize("contract", [_ABSENT, None, 0, -1, "1", True, 1.0])
+def test_a_job_from_an_older_launcher_is_refused_before_any_credential_is_read(tmp_path, contract):
+    job_dir = tmp_path / "job"
+    # A credential that was never shipped: reading credentials first would
+    # raise about that file instead.
+    _older_job(job_dir, contract, credential_names=["NOT_SHIPPED"])
+    with pytest.raises(run_job.JobError, match="older than this runner accepts"):
+        run_job.load_job(job_dir)
+
+
+def test_a_newer_launcher_is_accepted(tmp_path):
+    job_dir = tmp_path / "job"
+    _older_job(job_dir, run_job.MIN_LAUNCH_CONTRACT + 1)
+    assert run_job.load_job(job_dir).run_id == "fly-test-1"
+
+
+def test_a_refused_older_job_runs_nothing_writes_no_record_and_leaves_no_files(tmp_path):
+    job_dir = tmp_path / "job"
+    _older_job(job_dir, _ABSENT)
+    rc = run_job.main(
+        job_dir, writer=lambda *a, **k: pytest.fail("no record for a refused job"),
+        runner=lambda *a, **k: pytest.fail("the CLI must not run"),
+        hard_exit=lambda code: None,  # a failure stays a failure, not a dead test process
+    )  # fmt: skip
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert not job_dir.exists()
 
 
 def _test_jwk() -> dict:

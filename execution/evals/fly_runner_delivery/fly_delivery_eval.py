@@ -166,7 +166,8 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     if delivering:
         secrets[run_job.DELIVERY_TOKEN_NAME] = TOKEN
     spec = {"run_id": "fly-eval-delivery", "role": "lanius", "provider": "codex",
-            "repository": REPO, "timeout_seconds": 300, "credential_names": sorted(secrets),
+            "repository": REPO, "timeout_seconds": 300,
+            "launch_contract": run_job.MIN_LAUNCH_CONTRACT, "credential_names": sorted(secrets),
             "child_credential_names": [], "neotoma_token_name": "LANIUS_NEOTOMA_TOKEN",
             "neotoma_jwk_name": "", "neotoma_base_url": "https://neotoma.eval.invalid",
             "probe_env_names": [], "probe_paths": [], "child_user": ""}
