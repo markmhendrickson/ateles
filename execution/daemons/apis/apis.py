@@ -4523,8 +4523,8 @@ async def _dispatch_task(
             # FAILED: the watchdog retries FAILED tasks.
             reason = (
                 f"not started: {result.error}. Nothing ran, and this task is not "
-                "retried automatically: turn the mode off or route the work to Fly, "
-                "then dispatch it again"
+                "retried automatically: dispatch it again once it can run on Fly or "
+                "the mode is off (turning it off also restarts the catch-up sweeps)"
             )
             _run_stage("assistant", f"{skill}: {reason}", stage="blocked")
             if run_session:

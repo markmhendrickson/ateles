@@ -386,7 +386,7 @@ keeps its own reason, shown by `show` and the logs, never in a refusal.
 `0` or `false` is off, which is the ordinary behaviour; any other value is on.
 Only `execution/daemons/apis/cloud_only.py` reads it. Restart the dispatcher
 after changing it. At start-up the log says the mode is on and lists what it
-switches off, and the start-up notice says the same.
+switches off, and the start-up notice says it is on.
 
 **No model or agent process starts on this host.** Each of these is refused
 before it spawns:
@@ -404,8 +404,7 @@ before it spawns:
 - release preparation and publish started by the dispatcher.
 
 **What a refusal looks like.** The reason names the mode. A refused run cools
-no provider and is not retried, and nothing is replayed when the mode is later
-turned off:
+no provider and is not retried while the mode is on:
 
 - a task is marked `blocked` with the reason. Dispatch it again by hand;
 - a review panel stops for attention, including when its gate-inheritance check
@@ -429,6 +428,17 @@ gateway run as usual, and so do the workflow gate-owner check, the lens-comment
 identity check, the unroutable-task report and the GitHub App token refresh.
 The mode limits what this dispatcher starts; it does not stop its writes to
 Neotoma or GitHub, or its notifications.
+
+**Starting older work.** Changing a task's status does not dispatch it: the
+stream dispatches a newly created task, and the sweeps that would pick up an
+older one are off. Resolving a held task's checkpoint is still acted on.
+Otherwise dispatch the task again by hand.
+
+**Turning the mode off.** A start with the mode off runs every catch-up over
+whatever has accumulated, from before and during the mode, and some of it is
+picked up again: for example the watchdog retries a failed task, and a review
+panel paused for capacity keeps its resume marker. Check that backlog before you
+turn the mode off.
 
 The variable acts on the process that carries it. A command-line tool that uses
 the same runner (`dispatch_role.py`, for example) follows its own environment.
