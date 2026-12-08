@@ -103,6 +103,10 @@ APIS_DEADLINE_GRACE_SECONDS = 120
 REAPER_INTERVAL_SECONDS = 600
 # While Fly is paused, how often a waiting run re-reads the pause record.
 PAUSE_POLL_SECONDS = 30
+# After a transient error on a wait poll: the first retry delay, doubled after
+# each further failure in a row, up to the cap.
+WAIT_RETRY_FIRST_SECONDS = 2
+WAIT_RETRY_MAX_SECONDS = 30
 # Binary names on the runner image (argv[0] on the Mac is a local path).
 RUNNER_BINARIES: dict[str, str] = {
     "claude": "claude",
@@ -287,6 +291,14 @@ class FlyPausedError(FlyApiError):
 
 class FlyLeaseBusy(FlyApiError):
     """Another holder has the machine's lease."""
+
+
+def _transient_poll_error(exc: BaseException) -> bool:
+    """Whether a failed poll is worth asking again: the request did not get
+    through, or Fly answered 429 or 5xx. It says nothing about the machine."""
+    if isinstance(exc, FlyApiError):
+        return exc.status == 429 or 500 <= exc.status < 600
+    return isinstance(exc, httpx.TransportError)
 
 
 # ── Strict validation, one validator per response or record type ──────────────
@@ -4428,13 +4440,18 @@ class FlyExecutor:
             elif verdict == "idle":
                 confirmed = True  # a stopped login machine holding no job at all
             else:
-                # Another run's job, or one nobody can attribute: this
-                # reservation has no right to touch the machine. Nothing is
-                # stopped or scrubbed; the reservation is kept and reported.
+                # Another run's job, one nobody can attribute, or a machine
+                # that could not be read: this reservation has no right to
+                # touch it. Nothing is stopped or scrubbed; the reservation
+                # is kept and reported.
                 confirmed = False
+                why = (
+                    "could not be read" if verdict == "unreadable"
+                    else f"is not this run's ({verdict})"
+                )  # fmt: skip
                 log.error(
-                    f"[fly] run={run_id}: machine {machine_id} is not this run's "
-                    f"({verdict}); left untouched, reservation kept unconfirmed"
+                    f"[fly] run={run_id}: machine {machine_id} {why}; "
+                    "left untouched, reservation kept unconfirmed"
                 )
         else:
             confirmed = await self._terminate_by_run_id(run_id)
@@ -4488,13 +4505,14 @@ class FlyExecutor:
         machine, carries none; a per-job machine is created for one run).
         ``"gone"``: it no longer exists. ``"idle"``: a stopped login machine
         with no job config at all. ``"other"``: another run's id, an
-        unattributed job config, a running login machine with no job, or an
-        unreadable state. Only ``"ours"`` may be stopped or scrubbed."""
+        unattributed job config, or a running login machine with no job.
+        ``"unreadable"``: the machine could not be read, so nothing is known
+        about whose it is. Only ``"ours"`` may be stopped or scrubbed."""
         try:
             machine = await self.client.get(machine_id)
         except Exception as exc:  # noqa: BLE001 — unknown state: not ours to touch
             log.warning(f"[fly] could not read machine {machine_id}: {exc}")
-            return "other"
+            return "unreadable"
         if machine is None or machine["state"] == "destroyed":
             return "gone"
         cfg = machine["config"]  # validated: present, an object
@@ -4589,14 +4607,25 @@ class FlyExecutor:
                 raise FlyApiError(409, "login machine from a previous job is not confirmed stopped")
 
     async def _wait_until_done(self, handle: FlyHandle) -> str:
+        """``"reached"``, ``"gone"`` or ``"deadline"``.
+
+        A transient poll error (``_transient_poll_error``) says nothing about
+        the job, which may still be working, so the poll is retried with a
+        capped backoff. If the deadline passes while polls are still failing,
+        the last error is raised: the outcome was never observed."""
+        failure: Exception | None = None  # the last poll's error, until one succeeds
+        delay = WAIT_RETRY_FIRST_SECONDS
         while True:
             remaining = handle.deadline - self._clock()
             if remaining <= 0:
+                if failure is not None:
+                    raise failure
                 return "deadline"
             if self.config.pause_state().paused:
                 # Fly is paused: the job keeps running untouched and nothing
                 # asks Fly about it. Wait, then poll again once the pause ends.
                 await self._sleep(min(PAUSE_POLL_SECONDS, remaining))
+                failure, delay = None, WAIT_RETRY_FIRST_SECONDS
                 continue
             try:
                 result = await self.client.wait(
@@ -4605,6 +4634,18 @@ class FlyExecutor:
                 )  # fmt: skip
             except FlyPausedError:
                 continue  # paused between the two reads: the check above waits it out
+            except (httpx.TransportError, FlyApiError) as exc:
+                if not _transient_poll_error(exc):
+                    raise
+                failure = exc
+                log.warning(
+                    f"[fly] run={handle.job.run_id}: wait poll on {handle.machine_id} failed "
+                    f"({type(exc).__name__}: {exc}); retrying until the run's deadline"
+                )
+                await self._sleep(max(0, min(delay, handle.deadline - self._clock())))
+                delay = min(delay * 2, WAIT_RETRY_MAX_SECONDS)
+                continue
+            failure, delay = None, WAIT_RETRY_FIRST_SECONDS
             if result in ("reached", "gone"):
                 return result
 

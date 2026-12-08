@@ -42,6 +42,7 @@ def test_scenario_set_covers_the_required_behaviours():
         "key_not_admitted_by_neotoma_runs_locally_before_any_request",
         "forced_fly_budget_deferral",
         "forced_fly_disconnect_cleans_up",
+        "transient_wait_errors_are_retried_and_the_job_completes",
         "forced_fly_timeout_cleans_up",
         "oversized_output_is_flagged",
         "login_start_response_lost",

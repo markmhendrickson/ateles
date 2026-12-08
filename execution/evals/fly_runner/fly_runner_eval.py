@@ -88,6 +88,7 @@ class FakeFly:
     def __init__(self, wait_mode: str, *, start_lost: bool = False, create: str = "ok"):
         self.wait_mode = wait_mode
         self.start_lost = start_lost
+        self.poll_failures = 0  # "flaky": the first two wait polls fail
         self.lost_error = "eval: response lost"
         self.scrub_ignored = False  # a config clear is acknowledged but not applied
         self.starts: list[str] = []  # the run id each start found in the config
@@ -197,6 +198,9 @@ class FakeFly:
                 # The runner exits when its one job is done; the machine stops.
                 self.machines[mid]["state"] = "stopped"
                 return httpx.Response(200, json={"state": "stopped"})
+            if self.wait_mode == "flaky" and self.poll_failures < 2:
+                self.poll_failures += 1
+                raise httpx.ReadTimeout("eval: a wait poll timed out")
             if self.wait_mode == "disconnect":
                 raise httpx.ConnectError("eval: connection dropped while waiting")
             if self.wait_mode == "timeout":
@@ -252,13 +256,17 @@ class FakeFly:
 
 class AdvancingClock:
     """Wall clock for the executor that jumps a minute on every wait call, so
-    a timeout scenario reaches its deadline without sleeping."""
+    a timeout scenario reaches its deadline without sleeping. The executor's
+    own sleeps move it too."""
 
     def __init__(self, start: float = 1_900_000_000.0):
         self.now = start
 
     def __call__(self) -> float:
         return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 @dataclass
@@ -565,6 +573,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
         revoke=revoked.append,
         read_result=read_result,
         clock=clock,
+        sleep=clock.sleep,
     )
     # A dispatcher restart: reservations left by a collector that is gone.
     seeded_cost = 0.0
