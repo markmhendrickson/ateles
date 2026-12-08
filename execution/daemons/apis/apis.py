@@ -334,6 +334,7 @@ from lib.daemon_runtime.artifact_contract import (  # noqa: E402
     parse_github_ref,
     role_required_artifact,
     stdout_tail_for_reason,
+    without_automatic_retry,
 )
 from lib.notify import Notifier, Priority  # noqa: E402
 from lib.activity import ActivityLogger  # noqa: E402
@@ -3948,6 +3949,8 @@ async def _dispatch_task(
             `trigger` alone would replay attempt 1's idempotency key on attempts
             2 and 3.
             """
+            if cloud_only.enabled():
+                reason = without_automatic_retry(reason, cloud_only.NO_RESUME_NOTE)
             _run_stage("assistant", reason, stage=stage)
             if run_session and fail_session:
                 update_run_session_status(run_session, status="failed")
@@ -3959,7 +3962,11 @@ async def _dispatch_task(
             heads = {
                 "gate": (
                     f"{skill} ARTIFACT GATE FAILED on {entity_id} "
-                    "(task FAILED; the watchdog will retry it automatically)"
+                    + (
+                        f"(task FAILED). {cloud_only.NO_RESUME_NOTE}"
+                        if cloud_only.enabled()
+                        else "(task FAILED; the watchdog will retry it automatically)"
+                    )
                 ),
                 "agent_blocked": (
                     f"{skill} reports it is BLOCKED on {entity_id} "

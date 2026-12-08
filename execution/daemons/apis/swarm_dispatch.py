@@ -18920,6 +18920,7 @@ class SwarmDispatcher:
             log.warning(
                 f"[{DAEMON_NAME}] {agent} panel on {t.repository}#{t.number} "
                 f"hit {reason}; deferring review resume until {iso} (~{delay}s)"
+                + (f". {cloud_only.NO_RESUME_NOTE}" if cloud_only.enabled() else "")
             )
         else:
             log.error(
@@ -18940,7 +18941,13 @@ class SwarmDispatcher:
             else ""
         )
         try:
-            if auto_resume:
+            if auto_resume and cloud_only.enabled():
+                message = (
+                    f"⚠️ Swarm review on {t.repository}#{t.number} paused: "
+                    f"{reason}. {cloud_only.NO_RESUME_NOTE}"
+                )
+                priority = Priority.BLOCKER
+            elif auto_resume:
                 message = (
                     f"⏳ Swarm review on {t.repository}#{t.number} paused: "
                     f"{reason}; auto-resumes at {iso}"
@@ -19010,6 +19017,9 @@ class SwarmDispatcher:
                 "run again."
             )
             marker = ""
+        if auto_resume and cloud_only.enabled():
+            # The marker stays, so the sweep can resume the panel with the mode off.
+            status_copy = cloud_only.NO_RESUME_NOTE
         body = (
             marker
             + f"{attribution_header('apis', 'swarm dispatcher')}\n\n"

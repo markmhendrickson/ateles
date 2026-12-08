@@ -52,6 +52,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
+import cloud_only  # noqa: E402
 import skill_runner  # noqa: E402
 from lib.daemon_runtime import task_lifecycle as tl  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import CompletionOutcome, TaskStatus  # noqa: E402
@@ -1066,6 +1067,39 @@ def test_agent_blocked_alert_reads_differently_from_a_gate_failure(spawn):
     assert "ARTIFACT GATE FAILED" not in blocked_msg
     assert "ARTIFACT GATE FAILED" in gate_msg and "BLOCKED" not in gate_msg
     assert "Next:" in blocked_msg and "Next:" in gate_msg
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_the_gate_alert_promises_a_retry_only_with_cloud_only_off(
+    writes, spawn, monkeypatch, value
+):
+    monkeypatch.setenv(cloud_only.ENV_VAR, value)
+    notifier = _Notifier()
+    spawn.result = _SpawnResult(stdout="no header at all\n")
+    _dispatch("ent_alert_cloud_only", _cicada_task(), notifier=notifier)
+    message = notifier.sent[-1]
+    reason = _with_status(writes, "failed")[-1]["reason"]
+    assert "ARTIFACT GATE FAILED" in message
+    on = value == "1"
+    for text in (message, reason):
+        assert (cloud_only.NO_RESUME_NOTE in text) is on
+        assert ("stall watchdog re-runs it" in text) is not on
+    assert ("retry it automatically" in message) is not on
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_a_blocked_report_promises_a_redispatch_only_with_cloud_only_off(
+    writes, spawn, monkeypatch, value
+):
+    monkeypatch.setenv(cloud_only.ENV_VAR, value)
+    spawn.result = _SpawnResult(
+        stdout="[cicada] pull_request_link: BLOCKED — need repo access\n"
+    )
+    _dispatch("ent_blocked_cloud_only", _cicada_task())
+    reason = _with_status(writes, "blocked")[-1]["reason"]
+    on = value == "1"
+    assert (cloud_only.NO_RESUME_NOTE in reason) is on
+    assert ("re-dispatches a routed task" in reason) is not on
 
 
 def test_secrets_in_the_header_and_blocked_body_are_redacted(

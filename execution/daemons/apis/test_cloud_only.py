@@ -387,6 +387,105 @@ def test_review_prompt_runs_are_refused(monkeypatch, events, on):
     _assert_refused(result)
 
 
+def test_the_refusal_text_is_not_read_as_a_provider_failure():
+    text = cloud_only.refusal_reason("The local claude run of cicada")
+    assert not swarm_dispatch.detect_session_limit("", "", text)
+    assert not swarm_dispatch.detect_auth_failure(text, text)
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_an_ineligible_delivery_takes_the_local_path_only_with_the_mode_off(
+    fly_env, seam, monkeypatch, tmp_path, value
+):
+    spawned, fake_exec = seam
+    monkeypatch.setenv(cloud_only.ENV_VAR, value)
+    monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")  # ineligible for Fly
+    monkeypatch.setenv(
+        build_delivery.FLY_DELIVERY_REGISTRY_ENV, str(tmp_path / "ledger.json"))
+    plan = build_delivery.FlyDeliveryPlan(
+        "owner/repo", "lanius/delivery-1", "main", "owner/repo#5", 5)
+
+    async def launch():
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            return await skill_runner._run_skill_once(
+                "lanius", "build it", provider="claude", role="lanius",
+                action_class="open_or_merge_pr", repository="owner/repo",
+                runner="fly", fly_delivery=plan.spec())
+
+    result = asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: pytest.fail(reason)))
+    assert spawned == []
+    assert build_delivery.fly_delivery_blocker(plan.key) == ""  # receipt released
+    if value == "0":
+        assert result is None  # the builder goes on to its local path
+    else:
+        _assert_refused(result)
+        assert result.fly_never_local
+
+
+def test_the_refusal_survives_a_later_fly_refusal_of_the_same_dispatch(on):
+    async def attempt(selected, **kw):
+        first = selected == "claude"
+        return skill_runner.SkillResult(
+            "lanius", False, None, "", "", error="fly runner refused: synthetic",
+            provider=selected, fly_nothing_launched=True,
+            fly_provider_ineligible=first, fly_never_local=first,
+            local_launch_refused=first)
+
+    result = asyncio.run(skill_runner._run_provider_attempts(
+        "lanius", attempt, binaries={"claude": "/x/claude", "codex": "/x/codex"},
+        fly_bound=frozenset({"claude", "codex"})))
+    assert result.attempted_providers == ("claude", "codex")
+    assert result.local_launch_refused
+
+
+def test_the_review_prompt_spawn_itself_refuses(monkeypatch, events):
+    """Only the first read of the switch says off, so the check at the top of
+    run_review_prompt passes and the one at the spawn has to hold."""
+    answers = iter([False])
+    monkeypatch.setattr(cloud_only, "enabled", lambda: next(answers, True))
+    monkeypatch.setenv("APIS_REVIEW_MODELS", json.dumps({"claude": "m"}))
+    monkeypatch.setattr(skill_runner, "CLAUDE_BIN", "/usr/bin/claude-test")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_process)
+    result = asyncio.run(skill_runner.run_review_prompt(role="loxia", prompt="review"))
+    _assert_refused(result)
+
+
+def test_a_refused_attempt_is_never_read_as_capacity(monkeypatch, on):
+    cooled: list = []
+    seen: list = []
+    monkeypatch.setattr(skill_runner, "cool_down", lambda *a, **kw: cooled.append(a))
+
+    async def attempt(selected, **kw):
+        seen.append(selected)
+        return skill_runner.SkillResult(
+            "lanius", False, None, "", "", provider=selected,
+            error="You've hit your session limit · resets 3pm",
+            local_launch_refused=True)
+
+    result = asyncio.run(skill_runner._run_provider_attempts(
+        "lanius", attempt, binaries={"claude": "/x/claude", "codex": "/x/codex"},
+        retry_safe=True))
+    assert result.local_launch_refused
+    assert len(seen) == 1 and cooled == []
+
+
+def test_a_fly_bound_run_is_not_tried_on_a_local_model_first(
+    fly_env, seam, monkeypatch, on
+):
+    seen: dict = {}
+
+    async def attempts(skill, attempt, **kw):
+        seen.update(kw)
+        return skill_runner.SkillResult(skill, True, 0, "", "")
+
+    monkeypatch.setattr(skill_runner, "_run_provider_attempts", attempts)
+    monkeypatch.setattr(skill_runner.local_provider, "is_eligible", lambda *a: True)
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+    _run_skill(action_class="carry_forward_check", work_class="ci_log_triage", model="m")
+    assert seen["local_first"] is False
+
+
 # ── Usage probes ──────────────────────────────────────────────────────────────
 
 
@@ -486,8 +585,9 @@ def _held_store(monkeypatch, writes, store):
     monkeypatch.setattr(apis, "set_task_status", save)
 
 
+@pytest.mark.parametrize("kind", ["ordinary", "build"])
 def test_a_refused_task_is_blocked_with_the_reason(
-    seam, events, monkeypatch, dispatch_env, on  # noqa: F811
+    seam, events, monkeypatch, dispatch_env, on, kind  # noqa: F811
 ):
     writes, _, store = dispatch_env
     skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "cicada"
@@ -507,6 +607,10 @@ def test_a_refused_task_is_blocked_with_the_reason(
         assigned_to="cicada", status="pending", confidence=0.95,
         action_type="local_edit",
     )
+    if kind == "build":
+        snapshot.update(
+            title="Implement the approved spec", description="Open a PR",
+            action_type="open_or_merge_pr", repository="owner/repo", issue_number=5)
     store.rows[eid] = dict(snapshot)
     notifier = _StubNotifier()
     asyncio.run(apis.dispatch_task(eid, snapshot, "approved", notifier, gate_override=True))
@@ -618,6 +722,61 @@ def test_a_refused_gate_check_holds_the_panel(monkeypatch, on):
     assert seated == ["lanius"], "no retry and no lens behind a gate check that did not run"
     assert not any(c[0] in {"gate", "route", "review"} for c in calls)
     assert any(MARK in m for m in d.notifier.sent)
+
+
+def test_a_refused_aggregation_stops_the_panel_naming_the_mode(monkeypatch, on):
+    calls: list = []
+    d = _pr_dispatcher_with_stubs(
+        monkeypatch, vanellus_stdout="**APPROVE**\nlgtm", calls=calls)
+
+    async def run_skill(skill, prompt, **kw):
+        if skill == "vanellus":
+            return _refused_result(skill)
+        out = "GATE_INHERITANCE: clear" if skill == "lanius" else "**COMMENT**\nlgtm"
+        return skill_runner.SkillResult(skill, True, 0, out, "")
+
+    async def offline(*a, **kw):
+        raise httpx.ConnectError("offline test")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", offline)
+    monkeypatch.setattr(swarm_dispatch, "run_skill", run_skill)
+    asyncio.run(d._handle_pr(_trigger(body="Closes #80.")))
+    assert not any(c[0] in {"gate", "route", "review"} for c in calls)
+    assert any(cloud_only.FAILURE_CLASS in m for m in d.notifier.sent)
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_a_paused_panel_promises_a_resume_only_with_the_mode_off(monkeypatch, value):
+    monkeypatch.setenv(cloud_only.ENV_VAR, value)
+    notifier = _StubNotifier()
+    d = SwarmDispatcher(notifier, _config())
+    posted: list = []
+
+    async def allowed(*a, **kw):
+        return True
+
+    async def no_comments(*a, **kw):
+        return [], True
+
+    async def post(client, url, *, json, headers):
+        posted.append(json["body"])
+        return httpx.Response(201, request=httpx.Request("POST", url), json={})
+
+    monkeypatch.setattr(d, "_require_github_write_credential", allowed)
+    monkeypatch.setattr(d, "_issue_comments_scan", no_comments)
+    monkeypatch.setattr(d, "_github_headers", lambda repo: {})
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    asyncio.run(d._handle_panel_session_limit(
+        _trigger(), 80, "waxwing", "", "", reason="usage limit"))
+
+    [notice], [body] = notifier.sent, posted
+    on_now = value == "1"
+    assert (cloud_only.NO_RESUME_NOTE in notice) is on_now
+    assert (cloud_only.NO_RESUME_NOTE in body) is on_now
+    assert ("No action needed" in notice) is not on_now
+    assert ("will resume automatically" in body) is not on_now
+    # The deferral marker stays in both, so the sweep can resume it with the mode off.
+    assert d._REVIEW_DEFERRED_RE.search(body)
 
 
 def test_the_build_handoff_does_not_prepare_a_worktree(monkeypatch, on):

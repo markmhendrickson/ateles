@@ -29,6 +29,12 @@ _OFF_VALUES = ("", "0", "false")
 # scheduling a resume.
 FAILURE_CLASS = "local launch refused (cloud-only mode)"
 
+# Said wherever a notice would otherwise promise an automatic resume or retry.
+NO_RESUME_NOTE = (
+    f"Cloud-only mode ({ENV_VAR}) runs no automatic resume or retry, so while "
+    "it is on this needs a re-run by hand."
+)
+
 LAUNCHES_REFUSED = (
     "local Claude, Codex, Cursor and local-model runs",
     "the fallback from a Fly run to a local run",
