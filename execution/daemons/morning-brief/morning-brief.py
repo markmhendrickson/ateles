@@ -71,6 +71,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
 
 # Rotating + repeat-suppressing (lib/daemon_runtime/logging_setup.py):
@@ -248,12 +249,15 @@ Good morning. Here's your day.
 Output only the Telegram message text. Nothing else."""
 
     try:
+        # The digest is composed from the briefs in the prompt: no tool at all.
+        cmd, child_env = claude_launch.job_launch(claude, allowed=())
         result = subprocess.run(
-            [claude, "--print", "--dangerously-skip-permissions", prompt],
+            cmd,
+            input=prompt,
             capture_output=True,
             text=True,
             timeout=120,
-            env=os.environ,
+            env=child_env,
         )
         text = result.stdout.strip()
         if text:

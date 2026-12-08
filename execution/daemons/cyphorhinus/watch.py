@@ -174,6 +174,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
 
 # Rotating + repeat-suppressing (lib/daemon_runtime/logging_setup.py):
@@ -536,6 +537,18 @@ def notify(title: str, message: str) -> None:
         log.warning(f"Telegram notification failed: {e}")
 
 
+# Transcript entity extraction reads and writes Neotoma records, nothing else.
+EXTRACTION_TOOLS = claude_launch.neotoma_tools(
+    "retrieve_entities",
+    "retrieve_entity_by_identifier",
+    "retrieve_entity_snapshot",
+    "retrieve_related_entities",
+    "store",
+    "correct",
+    "create_relationship",
+)
+
+
 def run_entity_extraction(new_files: list[Path]) -> str:
     """
     Invoke a Claude agent to extract entities and relationships from the
@@ -594,10 +607,12 @@ If no entities were extracted, output: ENTITY_SUMMARY: none
 
     log.info(f"Running entity extraction for {len(new_files)} file(s)...")
     try:
+        cmd, child_env = claude_launch.job_launch(claude, allowed=EXTRACTION_TOOLS)
         result = subprocess.run(
-            [claude, "--print", "--dangerously-skip-permissions", prompt],
+            cmd,
+            input=prompt,
             timeout=3600,
-            env=os.environ,
+            env=child_env,
             capture_output=True,
             text=True,
         )

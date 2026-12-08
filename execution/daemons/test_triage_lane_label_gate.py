@@ -48,7 +48,7 @@ _REPO_ROOT = _DAEMONS.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from lib.daemon_runtime import NeotomaEvent  # noqa: E402
+from lib.daemon_runtime import AgentDefinition, NeotomaEvent  # noqa: E402
 from lib.daemon_runtime import label_gate  # noqa: E402
 
 CANARY = "swarm-canary"
@@ -116,7 +116,8 @@ def launched(monkeypatch, tmp_path):
     """Replace the process launch in both daemons with a recorder.
 
     Everything up to the launch is real: the triage check, the gate, the
-    SKILL.md read, the prompt build. Only `create_subprocess_exec` is faked.
+    SKILL.md read, the prompt build. Only `create_subprocess_exec` and the role
+    definition read are faked.
     """
     calls: list[list[str]] = []
 
@@ -133,7 +134,15 @@ def launched(monkeypatch, tmp_path):
         (d / "SKILL.md").write_text(f"# {skill}\n")
     monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
 
+    def role_loader(name):
+        definition = AgentDefinition(
+            entity_id="ent_role", name=name, status="active",
+            prompt_markdown="Role", tool_allowlist=["Read"],
+        )
+        return SimpleNamespace(load=lambda: definition)
+
     for mod in (formica, neotoma_agent):
+        monkeypatch.setattr(mod, "AgentLoader", role_loader)
         monkeypatch.setattr(mod.asyncio, "create_subprocess_exec", fake_exec)
         monkeypatch.setattr(mod, "hydrate_snapshot", no_hydrate)
         monkeypatch.setattr(mod, "CLAUDE_BIN", "/nonexistent/claude")

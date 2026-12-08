@@ -114,6 +114,7 @@ class NaturalAuthPreflight(unittest.TestCase):
         executable = self.root / "op"
         executable.write_text(
             "#!" + sys.executable + "\n"
+            "# ateles-test-stub\n"
             "import sys,json\n"
             "from pathlib import Path\n"
             "root=Path(__file__).parent\n"

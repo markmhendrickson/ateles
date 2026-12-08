@@ -454,6 +454,11 @@ def _stub_agent_def():
                            aauth_sub="cicada@ateles-swarm")
 
 
+def _is_local(cmd) -> bool:
+    """Only the claude-local command replaces the system prompt."""
+    return "--system-prompt" in cmd
+
+
 class _Spawns:
     """Fake create_subprocess_exec: records argv/env, replies per provider."""
 
@@ -463,8 +468,7 @@ class _Spawns:
 
     async def spawn(self, *cmd, **kwargs):
         self.calls.append((list(cmd), kwargs.get("env") or {}))
-        is_local = "--settings" in cmd and "--setting-sources" in cmd
-        rc, out, err = self.local_reply if is_local else (0, b"frontier ok", b"")
+        rc, out, err = self.local_reply if _is_local(cmd) else (0, b"frontier ok", b"")
         proc = MagicMock()
         proc.returncode = rc
 
@@ -638,7 +642,7 @@ def test_local_failure_falls_over_to_frontier_and_records_why(tmp_path, fallback
 
     assert result.ok and result.provider == "claude"
     assert result.attempted_providers == (LOCAL, "claude")
-    assert "--settings" in spawns.calls[0][0] and "--settings" not in spawns.calls[1][0]
+    assert _is_local(spawns.calls[0][0]) and not _is_local(spawns.calls[1][0])
     failover, = [e for e in events if e["event_type"] == "provider_failover"]
     assert "failover_reason=endpoint_unreachable" in failover["output_summary"]
     assert "next_provider=claude" in failover["output_summary"]
@@ -652,7 +656,7 @@ def test_over_ceiling_prompt_is_refused_before_launch_and_falls_over(tmp_path, f
     result = _run(spawns, events, prompt="x" * 60_000, work_class="rebase")
 
     assert result.ok and result.provider == "claude"
-    assert len(spawns.calls) == 1 and "--settings" not in spawns.calls[0][0]
+    assert len(spawns.calls) == 1 and not _is_local(spawns.calls[0][0])
     failover, = [e for e in events if e["event_type"] == "provider_failover"]
     assert "failover_reason=context_ceiling" in failover["output_summary"]
     # A prompt that is too long says nothing about the endpoint's health.
@@ -677,7 +681,7 @@ def test_missing_repo_path_env_refuses_local_launch_and_falls_over(tmp_path, mon
     # same shape as any other guards_unavailable refusal.
     assert result.ok and result.provider == "claude"
     assert result.attempted_providers == (LOCAL, "claude")
-    assert all("--settings" not in cmd for cmd, _ in spawns.calls)
+    assert not any(_is_local(cmd) for cmd, _ in spawns.calls)
     failover, = [e for e in events if e["event_type"] == "provider_failover"]
     assert "failover_reason=guards_unavailable" in failover["output_summary"]
     assert LOCAL in harness_router.cooling_providers()
@@ -770,7 +774,7 @@ def test_non_mechanical_or_gated_work_never_runs_local(tmp_path, kwargs):
     spawns, events = _Spawns(local_reply=(0, b"local", b"")), []
     result = _run(spawns, events, **kwargs)
     assert result.provider == "claude"
-    assert all("--settings" not in cmd for cmd, _ in spawns.calls)
+    assert not any(_is_local(cmd) for cmd, _ in spawns.calls)
 
 
 def test_github_delivery_never_routes_local_even_for_an_eligible_class(tmp_path, monkeypatch):
@@ -785,7 +789,7 @@ def test_github_delivery_never_routes_local_even_for_an_eligible_class(tmp_path,
         include_github_contract=True, github_token="tok",
     )
     assert result.provider == "claude"
-    assert all("--settings" not in cmd for cmd, _ in spawns.calls)
+    assert not any(_is_local(cmd) for cmd, _ in spawns.calls)
 
 
 @pytest.mark.parametrize("guard", ["command_wrapper", "local_review"])
@@ -807,7 +811,7 @@ def test_guarded_lens_dispatch_never_routes_local_even_for_an_eligible_class(
     spawns, events = _Spawns(local_reply=(0, b"local", b"")), []
     result = _run(spawns, events, work_class="rebase", **kwargs)
     assert result.provider == "claude"
-    assert all("--settings" not in cmd for cmd, _ in spawns.calls)
+    assert not any(_is_local(cmd) for cmd, _ in spawns.calls)
 
 
 def test_unconfigured_host_never_runs_local():
@@ -960,7 +964,7 @@ def test_failed_local_run_is_refused_not_replayed_on_the_frontier_default(tmp_pa
 
     assert result.ok is False
     assert result.attempted_providers == (LOCAL,)
-    assert len(spawns.calls) == 1 and "--settings" in spawns.calls[0][0], "no frontier spawn"
+    assert len(spawns.calls) == 1 and _is_local(spawns.calls[0][0]), "no frontier spawn"
     assert "frontier fallback was refused" in result.error
     assert result.local_failure == "local_run_failed:autocompact_thrash"
     failover, = [e for e in events if e["event_type"] == "provider_failover"]

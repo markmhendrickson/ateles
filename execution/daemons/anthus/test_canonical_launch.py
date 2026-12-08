@@ -30,8 +30,11 @@ def test_actual_cli_launch_binds_canonical_capabilities(
 ):
     receipt = tmp_path / "receipt.json"
     cli = tmp_path / "claude"
-    cli.write_text(f"#!{sys.executable}\n" + r'''
-import json, os, sys
+    # The child gets an allowlisted environment, so the probe is written into
+    # the fixture rather than passed through it.
+    probe = f"RECEIPT = {str(receipt)!r}\nREQUESTED = {requested!r}\n"
+    cli.write_text(f"#!{sys.executable}\n" + probe + r'''
+import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 def value(flag, default=None):
@@ -45,19 +48,17 @@ mode = value('--permission-mode', 'default')
 bypass = '--dangerously-skip-permissions' in args or mode == 'bypassPermissions'
 # Simulate a saved ambient write allow rule, unless settings sources are disabled.
 ambient = value('--setting-sources', 'user,project,local') != ''
-requested = os.environ['FIXTURE_REQUESTED_TOOL']
+requested = REQUESTED
 visible = requested.startswith('mcp__') or requested in available
 approved = requested == 'Read' or requested in allows or '*' in allows or ambient
 allowed = bypass or (visible and approved)
-Path(os.environ['FIXTURE_RECEIPT']).write_text(json.dumps({
+Path(RECEIPT).write_text(json.dumps({
     'allowed': allowed,
     'canonical': 'Canonical launch authority' in value('--append-system-prompt', ''),
     'mode': mode,
 }))
 ''')
     cli.chmod(0o700)
-    monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
-    monkeypatch.setenv("FIXTURE_REQUESTED_TOOL", requested)
     # No local SKILL.md exists: only the canonical source authorizes launch.
     monkeypatch.setenv("ATELES_REPO_ROOT", str(tmp_path))
     monkeypatch.setattr("shutil.which", lambda _: str(cli))
@@ -150,6 +151,29 @@ def test_direct_launch_refuses_policy_failure_then_recovers(monkeypatch, tmp_pat
     argv = children[0]
     assert "REQUIRED POLICY CANARY" in argv[argv.index("--append-system-prompt") + 1]
     assert policy["reads"] == [{"agent_definition_id": "ent_role"}] * 2
+
+
+def test_launch_gets_no_server_and_no_bearer(monkeypatch, tmp_path):
+    """A listed Neotoma tool does not by itself give this launch a server."""
+    from types import SimpleNamespace
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "http://fixture.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "fixture-token")
+    monkeypatch.setenv("ATELES_REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr("shutil.which", lambda _: "/bin/true")
+    definition = anthus.AgentDefinition(
+        entity_id="ent_role", name="pavo", status="active", prompt_markdown="Canonical role",
+        tool_allowlist=["Read", "mcp__mcpsrv_neotoma__retrieve_entities"],
+    )
+    children = []
+    async def child(*args, **kwargs):
+        children.append((args, kwargs["env"]))
+        return SimpleNamespace(pid=123)
+    monkeypatch.setattr(anthus.asyncio, "create_subprocess_exec", child)
+    asyncio.run(anthus._spawn_agent("pavo", "ent_work", "pm", {}, definition, ""))
+    (argv, env), = children
+    assert "--strict-mcp-config" in argv
+    assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert "NEOTOMA_BEARER_TOKEN" not in env
 
 
 @pytest.mark.parametrize("mutation", ["remove_builtin_bound", "restore_ambient_allows", "restore_bypass"])

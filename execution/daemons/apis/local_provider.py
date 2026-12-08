@@ -457,6 +457,8 @@ def build_command(
         "--settings", guards_path,
         "--tools", tools,
         "--allowed-tools", tools,
+        "--permission-mode", "dontAsk",
+        "--no-chrome",
         "--system-prompt", system_prompt,
     ]
     if "--bare" in cmd:  # pragma: no cover - structural guarantee, pinned by tests
@@ -491,6 +493,8 @@ def apply_env(env: dict[str, str], config: LocalProviderConfig) -> dict[str, str
     # same overflow surfaces as a plain "Prompt is too long" (a classified
     # context ceiling), which is a failure this module already names.
     env["DISABLE_AUTO_COMPACT"] = "1"
+    # Setting sources do not cover auto memory, so it is switched off here.
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     # Bound what one tool result may add to context, so a large `git log` or
     # file read cannot alone fill the window. The same probe with these caps
     # (compaction left on) completed instead of thrashing.
