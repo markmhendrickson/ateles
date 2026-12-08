@@ -911,6 +911,17 @@ def test_a_single_dispatchs_prelaunch_cleanup_still_removes_its_own_reservation(
     assert delivery.fly_delivery_blocker(KEY) == ""
 
 
+def test_a_refusal_that_forbids_the_mac_is_returned_not_run_locally():
+    async def launch():
+        return SkillResult("cicada", False, None, "", "", error="fly runner refused: x",
+                           fly_ineligible_before_launch=True, fly_never_local=True)  # fmt: skip
+
+    got = asyncio.run(delivery.run_fly_delivery(_plan(), launch, lambda r: "blocked"))
+    assert got is not None and got.error == "fly runner refused: x"
+    # Nothing launched, so its own reservation is still removed.
+    assert KEY not in delivery._delivery_ledger().delivery_receipts()
+
+
 def test_the_ledger_changes_a_receipt_only_for_its_own_reservation():
     ledger = delivery._delivery_ledger()
     token = delivery._reserve_delivery(_plan())

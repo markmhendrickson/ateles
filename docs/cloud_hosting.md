@@ -173,15 +173,44 @@ before starting the CLI, constructs its child environment from the shared
 allowlist, and keeps signing/result-publishing authority out of the child.
 A role needs its own Neotoma identity; the shared daemon bearer is not a Fly
 fallback. Probe reports contain names and presence checks, never values.
-A Fly job reaches Neotoma through the runner's root-owned signing proxy, which
-signs each request with the role's AAuth key; the child never holds the key or
-a bearer. The role needs an active `agent_grant` that pins that key. Before a
+A Fly job's model child gets Neotoma tools only when its role has neither web
+access nor a shell: the provider is Claude and every entry of the role's tool
+allowlist is `Read`, `Grep`, `Glob`, `LS`, `Edit`, `Write`, `NotebookEdit`,
+`TodoWrite` or a `mcp__mcpsrv_neotoma__` tool
+(`cloud_neotoma_tools_allowed` in `fly_runner.py`). Anything else, including a
+missing or malformed list and every Codex or Cursor job, runs on Fly with no
+Neotoma MCP server, no signing proxy and no static role token; its result says
+so. The role's AAuth key still travels for the runner's own result record, so
+such a role with a static token and no key is refused, without a local
+fallback. Every Claude job on Fly carries `--strict-mcp-config`.
+A child that is given Neotoma tools holds nothing else, because
+`--allowed-tools` only preapproves. Its command names the role's built-in tools
+with `--tools` (empty if none), denies the shell, web and subagent tools, loads
+no user, project or local settings (`--setting-sources ""`) and no skills, and
+is refused if it carries any other option (`confined_claude_argv`). Such a job
+therefore runs without the checkout's hooks and `CLAUDE.md`. It is also denied
+reading `/proc`, the login volume (`/data`), the job files (`/run/job`) and
+every dot entry of its own HOME (`CLOUD_CONFINED_DENIED_PATHS`); the CLI applies
+those `Read` rules to `Grep`, `Glob`, `Edit`, `Write` and `@` mentions too.
+Codex jobs run with `--ignore-user-config`.
+
+Cursor is off on Fly, because a job's command cannot exclude an MCP server
+declared in Cursor's login volume. The runner refuses every Cursor job, the
+router may try another provider on Fly, and nothing runs on the Mac instead,
+including a build delivery's local path and a task pinned to Cursor
+(shapes that only ever run on the Mac are unchanged). To turn it on, confirm
+that the volume declares no MCP server and set
+`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True` in `fly_runner.py` in a
+reviewed change; a Cursor job then runs without `--approve-mcps`.
+
+Where tools are given, the job reaches Neotoma through the runner's root-owned
+signing proxy, which signs each request with the role's AAuth key; the child
+never holds the key or a bearer. The role needs an active `agent_grant` that pins that key. Before a
 role granted Neotoma tools is sent to Fly, the dispatcher asks Neotoma, with a
-signed `GET /session`, whether the key is admitted; a refused key, or a
-provider the proxy does not serve yet (only Claude today), keeps the job off
-Fly rather than running it without its tools. The only other way such a role
-runs on Fly is the legacy path of its own Neotoma token on Claude; no new
-tokens are minted for it. A seated run still gets no Neotoma tools on Fly.
+signed `GET /session`, whether the key is admitted; a refused key keeps the job
+off Fly. The other way an allowed role gets its tools is the legacy path of its
+own Neotoma token on Claude; no new tokens are minted for it. A seated run still
+gets no Neotoma tools on Fly.
 
 Repository delivery additionally needs a distinct PR-opener App configuration.
 The [existing App helper](../lib/github_app_token.py) resolves that identity;

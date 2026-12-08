@@ -26,6 +26,7 @@ import skill_runner
 from test_fly_runner import (  # noqa: F401 -- fixtures
     Clock,
     FakeFly,
+    _no_network_role,
     fly_env,
     make_executor,
     seam,
@@ -40,13 +41,13 @@ def loop(fly_env, seam, monkeypatch, tmp_path):  # noqa: F811 -- pytest fixtures
     """The provider loop over real Fly-forced attempts. Returns a runner and
     what it observed: attempts, local spawns, cooldowns, Machines API."""
     spawned, fake_exec = seam
-    # Claude runs per job; codex and cursor are login providers. Codex has its
-    # login machine, so what refuses it is the Neotoma-tools check (the case
-    # seen in production, before codex got the signing proxy); cursor has
-    # none. The proxy is withheld from codex here to keep that refusal.
+    # These tests are about moving between providers, Cursor among them, so it
+    # is turned on here; test_fly_cloud_tool_selection.py covers it being off.
+    monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", True)
+    # Claude runs per job; codex and cursor are login providers. Neither has
+    # its login machine here, so that provider-specific reason refuses them.
     monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset({"codex", "cursor"}))
-    monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"claude"}))
-    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
     monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_ID", raising=False)
     # _run_skill_once looks up the provider binary before the Fly path, so a
     # host without codex or cursor would end on "binary unavailable" rather
@@ -141,7 +142,7 @@ def test_pinned_codex_is_refused_with_no_failover(loop, pin):
     run, seen = loop
     result = run(["codex", "claude"], **{pin: "codex"})
     assert not result.ok
-    assert "the Fly runner cannot yet give a codex job its Neotoma tools" in result.error
+    assert "no codex login machine configured" in result.error
     assert seen["attempts"] == ["codex"]
     assert seen["minted"] == [] and seen["spawned"] == [] and seen["cooled"] == []
 
@@ -244,14 +245,14 @@ def unforced(loop, monkeypatch):
     _, seen = loop
     fake = seen["fake"]
     # Codex can take this job here: what stops it is only its login machine.
-    monkeypatch.setattr(
-        fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"claude", "codex"}))
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
     # A Mac that could run anything: an unwanted local fallback would show.
     monkeypatch.setattr(skill_runner, "_local_fallback_refusal", lambda *a, **k: None)
     fake.machines["m-codex"] = {"id": "m-codex", "state": "stopped", "login": True,
                                 "instance_id": "v1", "config": {"mounts": []}}  # fmt: skip
     executor = fly_runner.get_executor()
+    executor.config.login_machines["codex"] = "m-codex"
     clock = Clock()
     executor._clock = executor.ledger._clock = clock
 
@@ -395,8 +396,9 @@ def test_when_the_next_provider_cannot_run_either_the_retry_later_refusal_stands
     run, _, _, seen, executor = unforced
     fake = seen["fake"]
     if second == "ineligible":  # unforced, but after a failover: never the Mac
-        monkeypatch.setattr(
-            fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"codex"}))
+        # Claude must give this role its tools, and has no proxy to do it with.
+        _no_network_role(monkeypatch)
+        monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset())
     else:
         fake.create_mode = "refused"
     result = run()

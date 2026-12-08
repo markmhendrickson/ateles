@@ -137,11 +137,15 @@ class FlyIneligible(Exception):
 
     ``provider_specific``: the reason is this job's provider and nothing
     else about the job, so the same job on another provider may still be
-    eligible (skill_runner then tries that provider in the same dispatch)."""
+    eligible (skill_runner then tries that provider in the same dispatch).
 
-    def __init__(self, *args, provider_specific: bool = False):
+    ``never_local``: the job must not run on the Mac instead, either now or on
+    a provider tried after this one."""
+
+    def __init__(self, *args, provider_specific: bool = False, never_local: bool = False):
         super().__init__(*args)
         self.provider_specific = provider_specific
+        self.never_local = never_local
 
 
 def _command_too_large(provider: str, size: int) -> "FlyConfigInvalid":
@@ -2352,9 +2356,123 @@ CODEX_PROXY_URL_KEY = f"mcp_servers.{CODEX_NEOTOMA_SERVER}.url"
 # Cursor stays on the Mac (it cannot deny a single MCP tool).
 SEATED_FLY_PROVIDERS = ("claude", "codex")
 
+# A job's command cannot exclude an MCP server declared in Cursor's login volume,
+# so no job runs on Cursor on Fly while this is False. Set it to True, in a
+# reviewed change, only once that volume is confirmed to declare no MCP server.
+CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False
+
+# Tools a role may hold and still be given Neotoma tools on Fly: none of them
+# reaches the network or runs a command.
+CLOUD_NO_NETWORK_TOOLS = frozenset(
+    {"Read", "Grep", "Glob", "LS", "Edit", "Write", "NotebookEdit", "TodoWrite"})
+# One Neotoma tool rule, or that server's wildcard. The whole entry must be one
+# rule, because the list is joined into a single `--allowed-tools` value.
+_CLOUD_NEOTOMA_TOOL = re.compile(rf"mcp__{CODEX_NEOTOMA_SERVER}__(?:\*|[A-Za-z0-9_-]+)")
+
+
+def cloud_neotoma_tools_allowed(provider: str, role_tools: Any) -> bool:
+    """Least privilege for a Fly job: its child may be given Neotoma tools only
+    when the role has neither web access nor a shell. Codex and Cursor always
+    have a shell. A list that is missing, empty or malformed, and any entry not
+    known here, is a no."""
+    if provider != "claude" or not isinstance(role_tools, (list, tuple)) or not role_tools:
+        return False
+    return all(
+        isinstance(tool, str)
+        and (tool in CLOUD_NO_NETWORK_TOOLS or _CLOUD_NEOTOMA_TOOL.fullmatch(tool) is not None)
+        for tool in role_tools)
+
+
+def with_strict_mcp_config(argv: list[str]) -> list[str]:
+    """A Claude argv carrying ``--strict-mcp-config`` exactly once, so the CLI
+    reads no MCP configuration but the one the job names."""
+    return [*(a for a in argv if a != "--strict-mcp-config"), "--strict-mcp-config"]
+
+
+# Built-in tools denied by name to a Fly child that holds Neotoma tools (shell,
+# web, subagents and what can start them): a second layer behind `--tools`.
+CLOUD_CONFINED_DENIED_TOOLS = (
+    "Bash", "BashOutput", "KillShell", "Monitor", "PowerShell", "REPL",
+    "WebFetch", "WebSearch", "Task", "Agent", "Workflow", "Skill")
+# Paths outside such a child's task: system process files, the runner's volume and
+# job directory, and the dot entries of its HOME. The CLI applies a Read rule to
+# Grep, Glob, Edit, Write and `@` mentions as well.
+CLOUD_CONFINED_DENIED_PATHS = (
+    "Read(//proc/**)", "Read(//data/**)", "Read(//run/job/**)",
+    "Read(~/.*)", "Read(~/.*/**)")
+# The only options such a child's argv may arrive with, and how many values each
+# takes. Anything else could hand a capability back, so it is not shipped.
+_CONFINED_CLAUDE_OPTIONS = {
+    "--print": 0, "--model": 1, "--append-system-prompt-file": 1, "--mcp-config": 1,
+    "--strict-mcp-config": 0, "--allowed-tools": 1, "--disallowed-tools": 1}
+
+
+def confined_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
+    """The argv of a Claude Fly job whose child is given Neotoma tools, with
+    every other capability removed. ``--allowed-tools`` only preapproves, so:
+
+    ``--tools`` names exactly the role's built-in tools (empty if it has none),
+    ``--disallowed-tools`` denies the shell, web and subagent tools as well, and
+    reading ``CLOUD_CONFINED_DENIED_PATHS``,
+    ``--setting-sources ""`` loads no user, project or local settings, so a
+    checkout adds no permission, hook or plugin,
+    ``--disable-slash-commands`` loads no skill, and ``--strict-mcp-config``
+    reads no MCP server but the job's own.
+
+    Raises ``FlyConfigInvalid`` (a refusal, never a local run) for an argv
+    carrying any option not listed in ``_CONFINED_CLAUDE_OPTIONS``."""
+    out = argv[:1]
+    denied: list[str] = []
+    i = 1
+    while i < len(argv):
+        option = argv[i]
+        values = _CONFINED_CLAUDE_OPTIONS.get(option)
+        if (values is None or i + values >= len(argv)
+                or (option == "--mcp-config" and argv[i + 1] != MCP_CONFIG_PLACEHOLDER)):
+            name = option if re.fullmatch(r"--[A-Za-z-]{1,60}", option) else "an argument"
+            raise FlyConfigInvalid(
+                f"a Fly job with Neotoma tools cannot be confined: {name} is not expected "
+                "in its command; nothing was launched")
+        if option == "--disallowed-tools":
+            denied += argv[i + 1].split(",")
+        elif option != "--strict-mcp-config":
+            out += argv[i:i + 1 + values]
+        i += 1 + values
+    builtins = dict.fromkeys(t for t in role_tools if t in CLOUD_NO_NETWORK_TOOLS)
+    return [
+        *out, "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+        "--tools", ",".join(builtins),
+        "--disallowed-tools", ",".join(dict.fromkeys(
+            [*denied, *CLOUD_CONFINED_DENIED_TOOLS, *CLOUD_CONFINED_DENIED_PATHS]))]
+
+
+def without_ambient_mcp_config(provider: str, argv: list[str]) -> list[str]:
+    """A Codex or Cursor Fly job gets no Neotoma tools, so it also loads no MCP
+    server from configuration outside its argv, as far as its argv can say so.
+
+    Codex: ``--ignore-user-config`` skips the login volume's ``config.toml``,
+    and with it the project trust a checkout's ``.codex/config.toml`` needs;
+    the login itself is still read.
+
+    Cursor: ``--approve-mcps`` is dropped. Its login volume's configuration is
+    outside what argv controls; see
+    ``CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP``."""
+    if provider == "codex":
+        if "exec" not in argv:
+            raise FlyConfigInvalid(
+                "the codex command is not the expected shape; nothing was launched")
+        if "--ignore-user-config" in argv:
+            return argv
+        i = argv.index("exec") + 1
+        return [*argv[:i], "--ignore-user-config", *argv[i:]]
+    if provider == "cursor":
+        return [a for a in argv if a != "--approve-mcps"]
+    return argv
+
 
 def without_neotoma_mcp(provider: str, argv: list[str]) -> list[str]:
-    """A seated run's shipped argv with no Neotoma MCP server at all.
+    """A shipped argv with no Neotoma MCP server at all: for a seated run, and
+    for a job `cloud_neotoma_tools_allowed` says no to.
 
     The Mac's ``--mcp-config`` is removed, so ``run_job.prepare_child`` finds
     no placeholder and writes no config, and ``--strict-mcp-config`` keeps the
@@ -2363,8 +2481,6 @@ def without_neotoma_mcp(provider: str, argv: list[str]) -> list[str]:
     ``--mcp-config``: its home is the login volume, so only a ``-c`` or
     ``--config`` override naming an MCP server could grant one, and any such
     argv is refused. Raises ``FlyIneligible`` when it cannot hold."""
-    if provider not in SEATED_FLY_PROVIDERS:
-        raise FlyIneligible(f"a seated {provider} run stays on the Mac")
     out: list[str] = []
     skip = False
     for i, arg in enumerate(argv):
@@ -2373,11 +2489,12 @@ def without_neotoma_mcp(provider: str, argv: list[str]) -> list[str]:
             continue
         if arg == "--mcp-config":
             if i + 1 >= len(argv) or argv[i + 1] != MCP_CONFIG_PLACEHOLDER:
-                raise FlyIneligible("a seated run carries an MCP config that is not the Mac's own")
+                raise FlyIneligible(
+                    "a run with no Neotoma tools carries an MCP config that is not the Mac's own")
             skip = True
             continue
         if arg == "--strict-mcp-config":
-            continue
+            continue  # added back once, below
         out.append(arg)
     # Only option values can grant a server (the system prompt text may say
     # anything), so look at what follows `-c` / `--config` and `--config=...`.
@@ -2385,10 +2502,9 @@ def without_neotoma_mcp(provider: str, argv: list[str]) -> list[str]:
         value = arg.split("=", 1)[1] if arg.startswith("--config=") else (
             out[i + 1] if arg in ("-c", "--config") and i + 1 < len(out) else "")
         if "mcp_servers" in value or "mcp-config" in arg or MCP_CONFIG_PLACEHOLDER in arg:
-            raise FlyIneligible("a seated run's argv names an MCP server; it gets none on Fly")
-    if provider == "claude":
-        out.append("--strict-mcp-config")
-    return out
+            raise FlyIneligible(
+                "the argv of a run with no Neotoma tools names an MCP server; it gets none")
+    return with_strict_mcp_config(out) if provider == "claude" else out
 
 
 def externalize_system_prompt(provider: str, argv: list[str]) -> tuple[list[str], str]:
@@ -2558,6 +2674,7 @@ def build_job(
     delivery: dict | None = None,
     neotoma_tools_granted: bool = False,
     neotoma_tool_grant: dict | None = None,
+    role_tools: list[str] | None = None,
     github_delivery_contract: bool = False,
     github_read_only: bool = False,
     default_timeout: int | None = None,
@@ -2576,7 +2693,14 @@ def build_job(
 
     ``neotoma_tool_grant``: the role's ``allowed_mcp_servers`` grant. A codex
     job given Neotoma tools needs it to carry the role's tool allowlist; when
-    it is absent the job is refused rather than given the whole tool set."""
+    it is absent the job is refused rather than given the whole tool set.
+
+    ``role_tools``: the role's full tool allowlist, which decides whether the
+    child gets Neotoma tools at all (``cloud_neotoma_tools_allowed``; absent
+    means no). A job given none ships no MCP config, no signing proxy and no
+    static role token; its AAuth key still travels for the runner's result
+    record. Without a key it is refused (``FlyConfigInvalid``, never a local
+    fallback)."""
     from skill_runner import neotoma_token_env_name
 
     config = config or FlyConfig.from_env()
@@ -2601,6 +2725,14 @@ def build_job(
     ):
         if flag:
             raise FlyIneligible(why)
+    # Every run that could otherwise go to Fly on Cursor. A seated run that may
+    # write is the Mac's for any provider and is left to the check below.
+    if (provider == "cursor" and not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP
+            and (github_read_only or not owns_pending_gate)):
+        raise FlyIneligible(
+            "Cursor is off on Fly until its login volume is confirmed to declare no MCP "
+            "server (CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP)",
+            provider_specific=True, never_local=True)
     if owns_pending_gate and not (github_read_only and provider in SEATED_FLY_PROVIDERS):
         # A seated run keeps its Neotoma `correct` denial on the Mac. On Fly
         # the only seated run allowed is a read-only one that gets no Neotoma
@@ -2647,9 +2779,12 @@ def build_job(
             f"role {role!r} has no Neotoma identity of its own ({token_name} or an AAuth "
             "key); the shared daemon bearer never leaves the Mac"
         )
-    if owns_pending_gate and jwk_text:
-        # A seated run's child has no Neotoma tools. The runner's own record
-        # is signed with the key, so the role's static token stays home.
+    tools_allowed = cloud_neotoma_tools_allowed(provider, role_tools)
+    give_neotoma_tools = tools_allowed and not owns_pending_gate
+    # With no tools to give, the role's static token stays home. A seated run
+    # of an allowed role keeps it only when there is no key to sign the
+    # runner's own record with.
+    if not tools_allowed or (owns_pending_gate and jwk_text):
         own_token = ""
     if jwk_text:
         secrets[AAUTH_JWK_JOB_NAME] = jwk_text
@@ -2666,31 +2801,33 @@ def build_job(
     base_url = os.environ.get("NEOTOMA_BASE_URL", "").strip().rstrip("/")
     if not base_url.startswith("https://"):
         raise FlyIneligible("NEOTOMA_BASE_URL must be an https URL for a Fly run")
-    # A role granted Neotoma tools goes to Fly only when its tools can be
-    # given there: through the signing proxy with a key Neotoma admits, or the
-    # legacy own token on Claude. A seated run gets no Neotoma tools on Fly
-    # (see `without_neotoma_mcp`), so it is not judged here.
+    # A role that is to be given its Neotoma tools goes to Fly only when they
+    # can be given there: through the signing proxy with a key Neotoma admits,
+    # or the legacy own token on Claude. A job that gets none (seated, or see
+    # `cloud_neotoma_tools_allowed`) is never ineligible for lack of them.
     if neotoma_tools_granted and not owns_pending_gate:
-        # Both paths give the tools through the CLI's MCP config slot, which
-        # `runner_argv` turns into the placeholder the runner fills. A local
-        # config-write failure leaves no slot, and the job would run toolless.
-        if provider == "claude" and mcp_config_slot(cmd, mcp_config_path) is None:
-            raise FlyIneligible(
-                f"role {role!r} is granted Neotoma tools but its MCP config could not be "
-                "provided (no --mcp-config slot)")
-        if jwk_text:
-            if provider not in FLY_NEOTOMA_PROXY_PROVIDERS:
+        if give_neotoma_tools:
+            # Both paths give the tools through the CLI's MCP config slot,
+            # which `runner_argv` turns into the placeholder the runner fills.
+            # A local config-write failure leaves no slot.
+            if mcp_config_slot(cmd, mcp_config_path) is None:
+                raise FlyIneligible(
+                    f"role {role!r} is granted Neotoma tools but its MCP config could not "
+                    "be provided (no --mcp-config slot)")
+            if jwk_text and provider not in FLY_NEOTOMA_PROXY_PROVIDERS:
                 raise FlyIneligible(
                     f"the Fly runner cannot yet give a {provider} job its Neotoma tools",
                     provider_specific=True)
+            if not jwk_text and not own_token:
+                raise FlyIneligible(
+                    f"role {role!r} is granted Neotoma tools but has no AAuth key or own "
+                    "Neotoma identity")
+        # The key also signs the runner's own result record.
+        if jwk_text:
             admitted, reason = role_admission(role, jwk, base_url)
             if not admitted:
                 raise FlyIneligible(
                     f"role {role!r}'s AAuth key is not admitted by Neotoma ({reason})")
-        elif not (own_token and provider == "claude"):
-            raise FlyIneligible(
-                f"role {role!r} is granted Neotoma tools but has no AAuth key or own "
-                "Neotoma identity")
 
     probe = list(dict.fromkeys([
         "NEOTOMA_BEARER_TOKEN", "TELEGRAM_BOT_TOKEN", "APIS_GITHUB_WEBHOOK_SECRET",
@@ -2709,8 +2846,9 @@ def build_job(
         raise FlyIneligible(
             "a job that delivers to GitHub needs a delivery plan and the PR-opener "
             "token; it cannot run on Fly without one")
+    # `give_neotoma_tools` is never true for codex under the current rule.
     codex_proxy = bool(provider == "codex" and jwk_text and neotoma_tools_granted
-                       and not owns_pending_gate)
+                       and give_neotoma_tools)
     codex_tools: tuple[str, ...] | None = None
     if codex_proxy:
         grant = neotoma_tool_grant if isinstance(neotoma_tool_grant, dict) else {}
@@ -2723,9 +2861,14 @@ def build_job(
             codex_tools = tuple(codex_tools)
     argv = runner_argv(provider, cmd, mcp_config_path, codex_neotoma_proxy=codex_proxy,
                        codex_enabled_tools=codex_tools)  # fmt: skip
-    if owns_pending_gate:
-        argv = without_neotoma_mcp(provider, argv)
+    # The system prompt leaves argv first, so its text is never read as a flag.
     argv, system_prompt = externalize_system_prompt(provider, argv)
+    # Neotoma tools and any other capability never travel together: the child
+    # given them is Claude, confined; every other child gets none.
+    if give_neotoma_tools:
+        argv = confined_claude_argv(argv, role_tools)
+    else:
+        argv = without_ambient_mcp_config(provider, without_neotoma_mcp(provider, argv))
     if delivery is not None:
         delivery = _check_delivery(delivery, repository=repository, stdin=stdin,
                                    github_requested=github_requested, timeout=timeout)  # fmt: skip
@@ -2736,11 +2879,18 @@ def build_job(
         raise _command_too_large(provider, largest)
     # The role's key wins over a legacy token: the CLI's MCP server is the
     # runner's signing proxy. Only when the argv still has an MCP config slot
-    # (a seated run's was removed above, and it gets no Neotoma tools).
+    # (it was removed above from a job that gets no Neotoma tools).
     neotoma_mcp = ""
     if (jwk_text and neotoma_tools_granted and provider in FLY_NEOTOMA_PROXY_PROVIDERS
             and MCP_CONFIG_PLACEHOLDER in argv):
         neotoma_mcp = "proxy"
+    if not tools_allowed and not jwk_text:
+        # Judged last, so any other reason keeps its own handling. This one is
+        # a refusal: the rule never turns a Fly run into a local one.
+        raise FlyConfigInvalid(
+            f"role {role!r} has no AAuth key: this job gets no Neotoma tools, so "
+            f"{token_name} is not shipped and the runner would have no identity for its "
+            "result record; nothing was launched")
     return FlyJob(
         run_id=f"fly-{uuid.uuid4().hex[:16]}",
         role=role,
@@ -2756,8 +2906,8 @@ def build_job(
         neotoma_token_name=token_name if own_token else "",
         neotoma_jwk_name=AAUTH_JWK_JOB_NAME if jwk_text else "",
         neotoma_base_url=base_url,
-        neotoma_tools_unavailable=bool(neotoma_tools_granted and not own_token
-                                       and not neotoma_mcp),
+        neotoma_tools_unavailable=not (
+            neotoma_mcp or (own_token and MCP_CONFIG_PLACEHOLDER in argv)),
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
                                ) if codex_proxy else None,
