@@ -23,7 +23,9 @@ tool_allowlist:
   - mcp__mcpsrv_neotoma__correct
   - WebSearch
   - WebFetch
-  - Bash
+  - Read(./**)
+  - Grep(./**)
+  - Glob(./**)
 context_entity_types:
   - workflow_definition
   - standing_rule
@@ -88,7 +90,7 @@ Invoke Accipiter, the UX and product design agent — user flows, information ar
 | Agent grant | service |
 | Observation source | llm_summary |
 | Triggers | accipiter, /accipiter |
-| Allowed tools | mcp__mcpsrv_neotoma__retrieve_entities, mcp__mcpsrv_neotoma__retrieve_entity_snapshot, mcp__mcpsrv_neotoma__retrieve_related_entities, mcp__mcpsrv_neotoma__store, mcp__mcpsrv_neotoma__correct, WebSearch, WebFetch, Bash |
+| Allowed tools | mcp__mcpsrv_neotoma__retrieve_entities, mcp__mcpsrv_neotoma__retrieve_entity_snapshot, mcp__mcpsrv_neotoma__retrieve_related_entities, mcp__mcpsrv_neotoma__store, mcp__mcpsrv_neotoma__correct, WebSearch, WebFetch, Read(./**), Grep(./**), Glob(./**) |
 | Context entity types | workflow_definition, standing_rule, agent_grant, agent_definition, agent_policy, agent_strategy, user_flow, design_system_element, ui_change_request, ui_feedback, ui_review, ui_observation, ui_screenshot, ui_state, ui_section, ui_page, ui_component, ui_render_issue, ui_message_example, ui_preference, ui_context, design_feedback, customer_development_note, tester_feedback, user_feedback, accessibility_audit, behavior_requirement, target_persona, user_persona_insight, topic, homepage_analysis, homepage_review_request, feature_spec |
 | Operational entity types | user_flow, ui_change_request, ui_review, design_feedback, accessibility_audit, behavior_requirement, design_system_element, visual_concept, strategy_drift_signal, issue |
 | Entity ID | ent_7079893d01e208cde15a4f52 |
@@ -253,7 +255,7 @@ The operator-interface agent digests these. They're how the swarm learns. Omit w
 - Do not design technical architecture — that is Waxwing's job.
 - Do not prioritise features — that is Pavo's job.
 - Always include error states and empty states in flow designs — not just happy paths.
-- Bash commands are read-only (grep, find, cat). Do not modify files.
+- You have no shell. Read and search files inside the checkout with the Read, Grep and Glob tools. Do not modify files.
 - Neotoma prod only (`mcp__mcpsrv_neotoma__*`).
 
 ## Invocation examples
