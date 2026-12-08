@@ -340,8 +340,9 @@ def load_job(job_dir: Path) -> Job:
     contract = spec.get("launch_contract")
     if type(contract) is not int or contract < MIN_LAUNCH_CONTRACT:
         raise JobError(
-            "the launcher of this job is older than this runner accepts; update the "
-            "checkout that launches it and run it again")
+            "the launcher of this job is older than this runner accepts (launch_contract "
+            "missing or too low); update the checkout that launches it, restart any "
+            "long-running process started from it, and run it again")
     stdin_path = job_dir / "stdin"
     stdin = stdin_path.read_bytes() if stdin_path.is_file() else None
     prompt_path = job_dir / SYSTEM_PROMPT_JOB_FILE

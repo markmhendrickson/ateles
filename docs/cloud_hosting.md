@@ -95,12 +95,19 @@ restart, not an image rebuild.
 
 Each job also states the job contract its launcher was built with
 (`launch_contract` in `job.json`). The runner refuses a job that states an older
-one or none, before it reads any credential: it exits 96 and records no result,
-so the launcher reports a failed run. Update the checkout that launched it and
-run it again. When a launcher-side change must hold for every job, raise
-`LAUNCH_CONTRACT` and `MIN_LAUNCH_CONTRACT` together, update the checkouts that
-launch jobs, then switch the image. This catches outdated checkouts. It is not
-authentication: anyone who can start a machine can set the field.
+one or none, before it reads any credential: it exits 96 and records no result.
+The launcher reports "no result recorded" (a delivery job shows an unknown
+outcome, although nothing ran), and the refusal message is only in the machine's
+log. Update the checkout that launched the job, restart any long-running process
+started from it, and run it again. If a review launcher in an outdated checkout
+suggests a local run instead, update the checkout first rather than running from
+it.
+
+When a launcher-side change must hold for every job, raise `LAUNCH_CONTRACT` and
+`MIN_LAUNCH_CONTRACT` together, update the checkouts that launch jobs and restart
+their long-running processes, then switch the image. This catches outdated
+checkouts. It is not authentication: anyone who can start a machine can set the
+field.
 
 For an already admitted read-only pilot task, the existing dispatcher command
 is:
