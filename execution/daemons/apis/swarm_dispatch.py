@@ -5458,9 +5458,9 @@ class SwarmDispatcher:
             prs = [p for p in (resp.json() or []) if isinstance(p, dict)]
             if cache is not None:
                 cache["lists"][repository] = (time.monotonic(), prs)
-        # A list cut off by `per_page`, or one full page (more may follow), is
-        # not the whole set of open PRs: absence from it proves nothing.
-        if len(prs) > per_page or len(prs) >= 100:
+        # A list that fills `per_page`, or the 100 the API returns at most, may
+        # have been cut off: absence from it proves nothing.
+        if len(prs) >= per_page or len(prs) >= 100:
             unreliable.add(repository)
         # Steps annotate PR dicts, so each gets its own shallow copies.
         copies = [dict(p) for p in prs[:per_page]]

@@ -606,3 +606,20 @@ def test_an_unreadable_label_never_clears_a_key(monkeypatch, gh):
     for _ in range(3):
         sweep()
     assert len(transport.sent) == 1
+
+
+def test_a_full_missing_lens_page_never_clears_a_key(monkeypatch, gh):
+    """The missing-lens scan reads 50 PRs at a time; a full page may hide more."""
+    transport = _Transport()
+    d = _restart(transport)
+    sweep = _missing_lens_setup(monkeypatch, d, gh)
+    for _ in range(4):
+        sweep()
+    key = "red:missing-lens:o/r#11:arch"
+    assert d.notifier.is_dedupe_open(key) is True
+    gh.prs = [{**_pr(2000 + i), "draft": True} for i in range(50)]  # #11 is not on it
+    sweep()
+    assert d.notifier.is_dedupe_open(key) is True, "a full page cleared a key"
+    gh.prs = [{**_pr(2000 + i), "draft": True} for i in range(10)]  # a short, complete list
+    sweep()
+    assert d.notifier.is_dedupe_open(key) is False, "a complete read must still resolve"
