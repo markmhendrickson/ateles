@@ -297,9 +297,7 @@ def test_consent_builder_excludes_wrong_series_without_deduplication():
 
 
 def test_mismatch_notice_dedupes_across_ticks_and_restart(env, monkeypatch, tmp_path):
-    import json
-
-    from lib.notify import Notifier, held_view
+    from lib.notify import Notifier
 
     world, neo = env
     world.handler = BtcTransferHandler(_payment_profile("btc"))
@@ -309,10 +307,6 @@ def test_mismatch_notice_dedupes_across_ticks_and_restart(env, monkeypatch, tmp_
 
     def notifier():
         n = Notifier(rubric={})
-        # This test is about restart dedupe, not start-from-now: arm long ago.
-        held_view.atomic_write(
-            held_view.armed_path(n._digest_path), json.dumps({"armed_at": 0})
-        )
         n._in_silence_window = lambda: False
         n._deliver = lambda message, **kwargs: sent.append(message) or True
         n._deliver_email = lambda message: sent.append(message) or True
