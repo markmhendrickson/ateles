@@ -224,6 +224,14 @@ class Notifier:
     at startup, or Notifier(rubric=...) for testing.
     """
 
+    # Cap and start-from-now state. Class-level defaults mean an instance built
+    # without __init__ (some tests do) behaves as an unarmed notifier.
+    _armed = False
+    _cap_unreadable_logged = False
+    _armed_problem_logged = False
+    _baseline_recorded = 0
+    _baseline_final_logged = True
+
     def __init__(
         self,
         rubric: dict[str, Any] | None = None,
