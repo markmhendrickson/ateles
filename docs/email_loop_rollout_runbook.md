@@ -35,7 +35,7 @@ The additive, no-parking step: a run gets a conversation + kickoff/outcome email
 # add to ~/.config/neotoma/.env
 APIS_RUN_CONVERSATIONS=1
 APIS_RUN_EMAIL=1
-# (optional) ATELES_NOTIFY_EMAIL=1   # system notifications via email too
+# (optional) ATELES_NOTIFY_EMAIL=1   # system notifications via email too (read "Notification volume controls" below first)
 
 # start Riparia (inbound) + restart Apis to pick up the env
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ateles.riparia.plist
@@ -99,19 +99,86 @@ Only after Stage 3 is clean:
 
 ## Notification volume controls
 
-The notifier limits how much a newly enabled channel can say. These settings only
-bound volume; none of them turns a channel on, and with no transport configured
-the notifier behaves as before.
+The notifier limits how much a newly enabled channel can say. These settings
+only bound volume; none of them turns a channel on, and with no transport
+configured the notifier behaves as before. They apply to every channel (email
+and Telegram alike). Before enabling a channel, read the switch-on order below.
 
-| Variable | Default | Effect |
+### Hourly cap per alert class
+
+Direct sends handed to a transport are counted per hourly window, summed over
+every daemon that shares the held-notice queue path. Each class has its own
+allowance, so one noisy class cannot use up another's:
+
+| Class | Allowance | Variable (default) |
 |---|---|---|
-| `ATELES_NOTIFY_HOURLY_CAP` | `10` | Direct sends handed to a transport per hourly window, shared by every process using the same queue path. Past the cap a send is dropped (not queued) and one info line per window reports how many. |
-| `ATELES_NOTIFY_CRITICAL_HOURLY_CAP` | `30` | Separate cap for CRITICAL sends, which never count against the standard one. |
-| `ATELES_NOTIFY_BASELINE_SECONDS` | `900` | After a transport is first found configured, a keyed send whose key is not yet journaled is recorded as already reported instead of delivered, so conditions already open at switch-on are not announced. CRITICAL is exempt. |
+| Red stuck-PR alerts (dedupe key starts `red:`) | own bucket | `ATELES_NOTIFY_HOURLY_CAP` (10) |
+| WARN and OPERATOR_DECISION | own bucket | `ATELES_NOTIFY_HOURLY_CAP` (10) |
+| Every other BLOCKER (release, merge hold, provider, watchdog, approval-reply) | own bucket | `ATELES_NOTIFY_BLOCKER_HOURLY_CAP` (20) |
+| CRITICAL, and payment and consent alerts (handler `monedula`) | own bucket | `ATELES_NOTIFY_CRITICAL_HOURLY_CAP` (30) |
 
-An invalid, zero or negative value falls back to the default; nothing means
-unlimited. If the hourly counter cannot be read, standard sends are held and an
-error is logged once; CRITICAL sends still go out. The counter and the armed-at
-marker are small files beside the held-notice queue. Red alerts about stuck pull
-requests also carry a persisted dedupe key, so restarting a daemon does not
-repeat them; the key is cleared when the condition resolves.
+Payment and consent alerts skip the start-from-now baseline and the standard
+buckets, and draw on the CRITICAL allowance, so a burst of 30 CRITICAL alerts in
+an hour can use it up and drop a payment alert. Past its allowance a send is
+dropped: it is neither sent nor queued. A dropped alert that carries a dedupe
+key is released, so the daemon that raised it reports it again on a later pass
+once the window rolls; an alert without a key is lost. Held notices drained
+after a silence window are not counted, so the cap bounds direct sends only.
+
+An invalid, zero or negative value uses the default. There is no unlimited
+setting; to loosen a cap, set a larger number.
+
+If the counter file cannot be read, sends in every class except the CRITICAL
+one are DROPPED (not held) until the file is fixed, and one error line an hour
+says so with the file name. The counter holds only counts: remove it to reset.
+The held-notice viewer (`python3 lib/notify/held_view.py`) also prints a
+`RECOVERY REQUIRED` line for an unreadable counter or armed-at marker.
+
+### Start from now (baseline)
+
+The first time a notifier is constructed with a working transport it writes an
+armed-at marker (`<queue name>-armed-at.json`, beside the held-notice queue).
+For `ATELES_NOTIFY_BASELINE_SECONDS` (default 900) after that moment, a keyed
+alert whose key is not yet in the dedupe journal is recorded as already
+reported and not delivered, so conditions that were already open when the
+channel was switched on are not announced. Each one is logged as
+`[notify] baseline: key '<key>' recorded as already reported, not announced`
+(key only, never the message), so it can be told from an old one.
+
+What the baseline also swallows: any genuinely new keyed alert raised in those
+first 15 minutes, including held-checkpoint notices from the dispatcher (the
+checkpoint itself is still listed; only the notice is not sent). CRITICAL alerts
+and the payment/consent handler are exempt. Alerts without a dedupe key are not
+affected. The marker is per queue path and persists: a second channel enabled
+later, or a channel re-enabled after weeks, gets no baseline. To run a fresh
+baseline, remove the marker file. If the marker cannot be read or written,
+new keyed alerts are held back, not recorded, and one error line an hour names
+the file; they are announced once it is repaired.
+
+### Switch-on order
+
+1. Merge and restart the daemons with the channel still OFF. Stuck-PR alerts
+   are recorded in the dedupe journal even with no transport, so the conditions
+   that are open now are already quiet.
+2. Enable the channel (for example `ATELES_NOTIFY_EMAIL=1`) and restart.
+3. Expect the 15-minute baseline. To test the channel without the test being
+   swallowed, send a message with no dedupe key (an unkeyed test message).
+   A keyed test message raised in the first 15 minutes is recorded and not sent.
+
+### Where to look
+
+All of these are in the daemon logs (for example `apis.log`), logger
+`lib.notify.notifier`:
+
+- `[notify] N alert(s) suppressed by the hourly cap in the previous window
+  (dropped, not queued); keys: ...` appears once per window, logged by the first
+  send after the window ends (so a quiet hour after a burst prints it with the
+  next send). It names dropped keys, never message bodies.
+- `[notify] baseline: key ...` as above.
+- `[notify] hourly send cap: counter unreadable ...` and
+  `[notify] armed-at marker unreadable ...`, at most once an hour.
+
+Red alerts about stuck pull requests also carry a persisted dedupe key
+(`red:<kind>:...`), so restarting a daemon does not repeat them. The key is
+cleared when the condition resolves, and a pass that could not read a PR's
+merge state, or failed a per-PR read, neither raises nor clears alerts.
