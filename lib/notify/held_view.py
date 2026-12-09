@@ -867,8 +867,9 @@ def _print_notices(main: Path, show_all: bool) -> int:
         print("RECOVERY REQUIRED: held-email budget unreadable; preserve and repair it before draining email notices.")
     bad_cap = send_cap_unreadable(main)
     if bad_cap:
-        print(f"RECOVERY REQUIRED: hourly send-cap counter unreadable; standard alerts are "
-              f"being dropped. It holds only counts: remove {send_cap_path(main)} to reset it.")
+        print(f"RECOVERY REQUIRED: hourly send-cap counter unreadable; every alert except "
+              f"CRITICAL and payment/consent is being dropped. It holds only counts: "
+              f"remove {send_cap_path(main)} to reset it.")
     bad_armed = armed_unreadable(main)
     if bad_armed:
         print(f"RECOVERY REQUIRED: armed-at marker unreadable; new keyed alerts are held "

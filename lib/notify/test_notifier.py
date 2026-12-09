@@ -2630,7 +2630,7 @@ def _armed(paths, clock):
 
 def _summary_lines(caplog):
     return [r.getMessage() for r in caplog.records
-            if "suppressed by the hourly cap" in r.getMessage()]
+            if "dropped by the hourly cap in the previous window" in r.getMessage()]
 
 
 def _red(n, i, **kw):
@@ -2647,7 +2647,7 @@ def test_eleventh_standard_send_in_an_hour_is_suppressed(paths, caplog):
         assert n.send(f"later {i}", Priority.WARN, handler="t") is False
     assert len(transport.sent) == 10
     assert n._digest_queue == [], "a capped send is dropped, not queued"
-    assert _summary_lines(caplog) == [], "nothing is logged until the window ends"
+    assert _summary_lines(caplog) == [], "the window summary waits for the window to end"
 
 
 def test_one_summary_line_per_window_logged_by_the_next_send(paths, caplog):
@@ -2658,8 +2658,8 @@ def test_one_summary_line_per_window_logged_by_the_next_send(paths, caplog):
     clock.t += 3601
     assert n.send("after the hour", Priority.WARN, handler="t") is True
     lines = _summary_lines(caplog)
-    assert lines == ["[notify] 4 alert(s) suppressed by the hourly cap in the "
-                     "previous window (dropped, not queued)"]
+    assert lines == ["[notify] 4 send attempt(s) dropped by the hourly cap in the "
+                     "previous window (not queued)"]
     n.send("again", Priority.WARN, handler="t")
     assert len(_summary_lines(caplog)) == 1, "the total is logged once, not per send"
 
@@ -2673,7 +2673,8 @@ def test_summary_line_names_dropped_keys_not_messages(paths, caplog):
     clock.t += 3601
     n.send("next", Priority.WARN, handler="t")
     (line,) = _summary_lines(caplog)
-    assert "'k:one'" in line and "SECRET BODY" not in line
+    assert Notifier._key_label("k:one") in line and "SECRET BODY" not in line
+    assert "k:one" not in line, "an id-bearing key is named by hash, never in full"
 
 
 def test_red_flood_is_bounded_and_cannot_starve_a_release_blocker(paths):
@@ -2927,3 +2928,237 @@ def test_monedula_still_sends_when_the_counter_is_unreadable(paths):
     assert n.send("routine", Priority.WARN, handler="apis") is False
     assert n.send("payment alert", Priority.BLOCKER, handler="monedula") is True
     assert len(transport.sent) == 1
+
+
+# ── Round 2: drop logging, key labels, future markers, fail-closed branches ──
+
+
+def _lines(caplog, needle):
+    return [r.getMessage() for r in caplog.records if needle in r.getMessage()]
+
+
+def test_the_first_drop_of_a_window_is_logged_when_it_happens(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    n, transport, clock = _capped(paths)
+    for i in range(10):
+        n.send(f"warn {i}", Priority.WARN, handler="t")
+    assert _lines(caplog, "hourly cap reached") == []
+    n.send("SECRET BODY", Priority.WARN, handler="t")
+    n.send("SECRET BODY 2", Priority.WARN, handler="t")
+    (line,) = _lines(caplog, "hourly cap reached")
+    assert "standard allowance" in line and "no dedupe key" in line
+    assert "SECRET BODY" not in line, "never a message body"
+    # A different bucket has its own first drop; a new window logs again.
+    for i in range(21):
+        n.send(f"b{i}", Priority.BLOCKER, handler="apis")
+    assert len(_lines(caplog, "hourly cap reached")) == 2
+    clock.t += 3601
+    for i in range(11):
+        n.send(f"w{i}", Priority.WARN, handler="t")
+    assert len(_lines(caplog, "hourly cap reached")) == 3
+
+
+def test_a_dropped_payment_alert_is_named_by_class_and_hash_not_by_id(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    n, transport, clock = _capped(paths)
+    key = "monedula:wise_hold:ent_0123456789abcdef"
+    for i in range(30):
+        assert n.send(f"p{i}", Priority.BLOCKER, handler="monedula") is True
+    assert n.send("payment", Priority.BLOCKER, handler="monedula", dedupe_key=key) is False
+    clock.t += 3601
+    n.send("later", Priority.WARN, handler="t")
+    lines = _lines(caplog, "hourly cap reached") + _summary_lines(caplog)
+    assert len(lines) == 2
+    for line in lines:
+        assert "ent_0123456789abcdef" not in line and "wise_hold" not in line
+        assert Notifier._key_label(key) in line
+
+
+def test_a_stuck_pr_key_is_logged_in_full_and_an_id_key_is_hashed():
+    assert Notifier._key_label("red:stalled-review:o/r#408") == "'red:stalled-review:o/r#408'"
+    label = Notifier._key_label("monedula:hold:ent_abc")
+    assert label.startswith("monedula:#") and "ent_abc" not in label
+    assert label == Notifier._key_label("monedula:hold:ent_abc"), "stable"
+    assert label != Notifier._key_label("monedula:hold:ent_abd")
+    assert Notifier._key_label(None) == "no dedupe key"
+
+
+def test_baseline_log_names_an_id_key_by_hash(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    clock.t += 60
+    n.send("x", Priority.BLOCKER, handler="apis", dedupe_key="grant:ent_999")
+    (line,) = _lines(caplog, "baseline")
+    assert "ent_999" not in line and Notifier._key_label("grant:ent_999") in line
+
+
+def _write_marker(n, armed_at):
+    from lib.notify import held_view
+    held_view.atomic_write(held_view.armed_path(n._digest_path),
+                           json.dumps({"armed_at": armed_at}))
+
+
+def test_a_marker_dated_in_the_future_does_not_hold_the_baseline_open(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    _write_marker(n, clock.t + 7 * 86400)  # clock moved back, or a bad value
+    assert n.send("first", Priority.BLOCKER, dedupe_key="red:a") is False  # window
+    assert len(_lines(caplog, "dated in the future")) == 1, "logged once"
+    n.send("second", Priority.BLOCKER, dedupe_key="red:b")
+    assert len(_lines(caplog, "dated in the future")) == 1
+    clock.t += 901  # one baseline window later, not seven days
+    assert n.send("new", Priority.BLOCKER, dedupe_key="red:new") is True
+    assert transport.sent == ["new"]
+
+
+def test_a_future_marker_that_cannot_be_rewritten_holds_keyed_alerts_back(paths, monkeypatch):
+    from lib.notify import held_view
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    _write_marker(n, clock.t + 86400)
+
+    def refuse(path, text):  # noqa: ANN001
+        raise OSError("read-only")
+
+    monkeypatch.setattr(held_view, "atomic_write", refuse)
+    assert n.send("x", Priority.BLOCKER, dedupe_key="red:a") is False
+    assert n.is_dedupe_open("red:a") is False, "held back, not recorded as reported"
+    assert transport.sent == []
+
+
+def test_a_counter_window_dated_in_the_future_is_rolled_not_trusted(paths):
+    n, transport, clock = _capped(paths)
+    from lib.notify import held_view
+    held_view.atomic_write(n._cap_path(), json.dumps(
+        {"window_start": clock.t + 5 * 86400, "standard": 10, "red": 0,
+         "blocker": 0, "critical": 0, "suppressed": 0, "dropped": []}))
+    assert n.send("warn", Priority.WARN, handler="t") is True
+
+
+def test_a_counter_that_cannot_be_written_drops_all_but_critical(paths, monkeypatch, caplog):
+    from lib.notify import held_view
+    n, transport, clock = _capped(paths)
+    real = held_view.atomic_write
+
+    def refuse_counter(path, text):  # noqa: ANN001
+        if Path(path).name == n._cap_path().name:
+            raise OSError("disk full")
+        return real(path, text)
+
+    monkeypatch.setattr(held_view, "atomic_write", refuse_counter)
+    assert n.send("warn", Priority.WARN, handler="t") is False
+    assert n.send("blocker", Priority.BLOCKER, handler="apis") is False
+    assert transport.sent == []
+    assert n.send("payment", Priority.BLOCKER, handler="monedula") is True
+    assert n.send("critical", Priority.CRITICAL, handler="t") is True
+    assert len(transport.sent) == 2
+
+
+def test_an_unavailable_counter_lock_drops_all_but_critical(paths, monkeypatch):
+    import contextlib
+    from lib.notify import held_view
+    n, transport, clock = _capped(paths)
+    real = held_view.file_lock
+
+    @contextlib.contextmanager
+    def lock(lock_path, *args, **kwargs):  # noqa: ANN001
+        if "send-cap" in Path(lock_path).name:
+            yield False
+            return
+        with real(lock_path, *args, **kwargs) as ok:
+            yield ok
+
+    monkeypatch.setattr(held_view, "file_lock", lock)
+    assert n.send("warn", Priority.WARN, handler="t") is False
+    assert n.send("blocker", Priority.BLOCKER, handler="apis") is False
+    assert transport.sent == []
+    assert n.send("payment", Priority.BLOCKER, handler="monedula") is True
+    assert n.send("critical", Priority.CRITICAL, handler="t") is True
+
+
+def test_every_environment_name_the_notifier_package_reads_is_allowlisted():
+    """Derived from the package source, so a name read through a constant (as
+    the caps and baseline are) cannot be missed the way a literal-only scan
+    missed ATELES_NOTIFY_BLOCKER_HOURLY_CAP."""
+    from lib.credential_env_names import is_credential_env_name
+    from lib.environment_allowlist import is_allowed_environment_name
+
+    names = _environment_names_read(Path(notifier_mod.__file__).parent)
+    # Instrument check: the derivation must see names read three different ways.
+    assert {"ATELES_NOTIFY_BLOCKER_HOURLY_CAP", "ATELES_NOTIFY_HOURLY_CAP",
+            "ATELES_NOTIFY_BASELINE_SECONDS", "ATELES_NOTIFY_EMAIL",
+            "ATELES_NOTIFY_SINK_DIR"} <= names
+    missing = sorted(n for n in names
+                     if not is_credential_env_name(n) and not is_allowed_environment_name(n))
+    assert missing == [], f"declare these in lib/environment_allowlist.py: {missing}"
+
+
+def _environment_names_read(package_dir: Path) -> set[str]:
+    """Names passed to an environment read in non-test modules of a package.
+
+    Resolves a constant (``HOURLY_CAP_ENV``) to its string, and follows a helper
+    that reads the environment through one of its own parameters
+    (``_positive_int_env(NAME_ENV, ...)``), so each call site's name counts.
+    """
+    import ast
+
+    trees = {}
+    for path in sorted(package_dir.glob("*.py")):
+        if path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        trees[path.name] = ast.parse(path.read_text(encoding="utf-8"))
+
+    constants: dict[str, str] = {}
+    for tree in trees.values():
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        constants[target.id] = node.value.value
+
+    def is_env_read(call: ast.Call) -> bool:
+        func = call.func
+        text = ast.unparse(func)
+        return text in {"os.environ.get", "os.getenv", "environ.get"}
+
+    # Helpers whose first parameter is passed to an environment read.
+    helpers: set[str] = set()
+    for tree in trees.values():
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.args.args:
+                first = fn.args.args[0].arg
+                for call in ast.walk(fn):
+                    if (isinstance(call, ast.Call) and is_env_read(call) and call.args
+                            and isinstance(call.args[0], ast.Name)
+                            and call.args[0].id == first):
+                        helpers.add(fn.name)
+
+    def resolve(arg: ast.expr) -> str | None:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return arg.value
+        if isinstance(arg, ast.Name):
+            return constants.get(arg.id)
+        return None
+
+    found: set[str] = set()
+    for tree in trees.values():
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not call.args:
+                continue
+            name = call.func.id if isinstance(call.func, ast.Name) else None
+            if is_env_read(call) or name in helpers:
+                value = resolve(call.args[0])
+                if value and value == value.upper() and value.replace("_", "").isalnum():
+                    found.add(value)
+        for sub in ast.walk(tree):  # os.environ["NAME"]
+            if (isinstance(sub, ast.Subscript) and ast.unparse(sub.value) == "os.environ"):
+                value = resolve(sub.slice)
+                if value:
+                    found.add(value)
+    # Constants named like a setting (`*_ENV`) are reads even when the call is
+    # indirect, so a future read through a new helper is still caught.
+    found.update(v for k, v in constants.items() if k.endswith("_ENV"))
+    return found

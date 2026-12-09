@@ -865,6 +865,22 @@ class Notifier:
             return _positive_int_env(BLOCKER_HOURLY_CAP_ENV, DEFAULT_BLOCKER_HOURLY_CAP)
         return _positive_int_env(HOURLY_CAP_ENV, DEFAULT_HOURLY_CAP)
 
+    @staticmethod
+    def _key_label(key: str | None) -> str:
+        """A log-safe name for a dedupe key: never an id-bearing key in full.
+
+        Stuck-PR keys (``red:<kind>:<repo>#<n>``) name a PR and are logged as
+        they are. Any other key may embed an obligation or account id, so it is
+        logged as its first segment plus a short stable hash (the first eight
+        hex characters of its SHA-256), which still tells one key from another.
+        """
+        if not key:
+            return "no dedupe key"
+        if key.startswith(RED_KEY_PREFIX):
+            return repr(key)
+        digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:8]
+        return f"{key.split(':', 1)[0]}:#{digest}"
+
     def _log_hourly(self, slot: str, text: str, *args: Any) -> None:
         """Log an error at most once an hour per slot, so a stuck file is not
         silent forever and is not logged on every send either."""
@@ -892,9 +908,9 @@ class Notifier:
         if now - state["window_start"] >= _SEND_CAP_WINDOW_SECONDS \
                 or state["window_start"] > now:
             if state["suppressed"]:
-                keys = ", ".join(repr(k) for k in state["dropped"])
-                log.info("[notify] %d alert(s) suppressed by the hourly cap in the "
-                         "previous window (dropped, not queued)%s",
+                keys = ", ".join(self._key_label(k) for k in state["dropped"])
+                log.info("[notify] %d send attempt(s) dropped by the hourly cap in "
+                         "the previous window (not queued)%s",
                          state["suppressed"], f"; keys: {keys}" if keys else "")
             return fresh
         return state
@@ -912,6 +928,7 @@ class Notifier:
                 if state is None:
                     return self._cap_failed(fail_open, "counter unreadable")
                 if state[bucket] >= cap:
+                    self._log_cap_drop(bucket, cap, dedupe_key, state["window_start"])
                     state["suppressed"] += 1
                     if dedupe_key and dedupe_key not in state["dropped"] \
                             and len(state["dropped"]) < held_view.SEND_CAP_DROPPED_KEYS_MAX:
@@ -924,6 +941,20 @@ class Notifier:
                 return True
         except Exception as exc:  # noqa: BLE001
             return self._cap_failed(fail_open, f"counter error {type(exc).__name__}")
+
+    def _log_cap_drop(self, bucket: str, cap: int, dedupe_key: str | None,
+                      window_start: float) -> None:
+        """One line at the first drop of each bucket per window: the key or
+        class only, never a message body. Later drops are counted and named in
+        the window summary."""
+        seen = self.__dict__.setdefault("_drop_logged", {})
+        if seen.get(bucket) == window_start:
+            return
+        seen[bucket] = window_start
+        log.warning("[notify] hourly cap reached for the %s allowance (%d an hour): "
+                    "dropped a send (%s), not queued; further drops this hour are "
+                    "counted and summarised once the window ends",
+                    bucket, cap, self._key_label(dedupe_key))
 
     def _cap_write(self, state: dict[str, Any]) -> bool:
         try:
@@ -1005,16 +1036,49 @@ class Notifier:
         if armed_at is None:
             return "unknown"
         now = self._wall_clock()
-        if armed_at > now or now - armed_at < _positive_int_env(
+        if armed_at > now:
+            # A marker later than the clock (clock moved back, or a bad value)
+            # would hold the baseline open until the clock caught up. It is not
+            # valid: re-arm from now, once, and log it.
+            armed_at = self._rearm_future_marker(now)
+            if armed_at is None:
+                return "unknown"
+        if now - armed_at < _positive_int_env(
                 BASELINE_SECONDS_ENV, DEFAULT_BASELINE_SECONDS):
             return "window"
         return "off"
 
+    def _rearm_future_marker(self, now: float) -> float | None:
+        """Replace a marker dated after ``now`` with ``now``; None if that fails."""
+        path = held_view.armed_path(self._digest_path)
+        try:
+            with held_view.file_lock(path.with_name(path.name + ".lock"),
+                                     fail_open=False) as locked:
+                if not locked:
+                    raise OSError("marker lock unavailable")
+                current = self._armed_at()
+                if current is not None and current <= now:
+                    return current  # another process already corrected it
+                held_view.atomic_write(path, json.dumps({"armed_at": now}))
+        except Exception as exc:  # noqa: BLE001
+            self._log_hourly(
+                "armed",
+                "[notify] armed-at marker is dated in the future and could not be "
+                "re-armed (%s) — new keyed alerts are held back; remove %s to re-arm",
+                type(exc).__name__, path.name,
+            )
+            return None
+        log.warning("[notify] armed-at marker was dated in the future; re-armed at "
+                    "the current time, so new keyed alerts are recorded and not "
+                    "announced for the next %d seconds",
+                    _positive_int_env(BASELINE_SECONDS_ENV, DEFAULT_BASELINE_SECONDS))
+        return now
+
     def _record_baseline(self, key: str, handler: str) -> None:
         """Journal ``key`` as already reported without delivering it."""
         self._mark_dedupe_notified(key, handler)
-        log.info("[notify] baseline: key %r recorded as already reported, "
-                 "not announced", key)
+        log.info("[notify] baseline: key %s recorded as already reported, "
+                 "not announced", self._key_label(key))
 
     def _remove_delivered(self, path: Path, delivered: list[str]) -> None:
         """Drop delivered items from a queue, by multiset, from a fresh read.

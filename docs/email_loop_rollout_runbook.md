@@ -121,9 +121,11 @@ Payment and consent alerts skip the start-from-now baseline and the standard
 buckets, and draw on the CRITICAL allowance, so a burst of 30 CRITICAL alerts in
 an hour can use it up and drop a payment alert. Past its allowance a send is
 dropped: it is neither sent nor queued. A dropped alert that carries a dedupe
-key is released, so the daemon that raised it reports it again on a later pass
-once the window rolls; an alert without a key is lost. Held notices drained
-after a silence window are not counted, so the cap bounds direct sends only.
+key is released: a one-shot key is reported again by the daemon that raised it
+on a later pass once the window rolls, and a retryable key stays pending for its
+owner, which retries (the provider-usage alerts do this). An alert without a key
+is lost. Held notices drained after a silence window are not counted, so the cap
+bounds direct sends only.
 
 An invalid, zero or negative value uses the default. There is no unlimited
 setting; to loosen a cap, set a larger number.
@@ -142,8 +144,10 @@ For `ATELES_NOTIFY_BASELINE_SECONDS` (default 900) after that moment, a keyed
 alert whose key is not yet in the dedupe journal is recorded as already
 reported and not delivered, so conditions that were already open when the
 channel was switched on are not announced. Each one is logged as
-`[notify] baseline: key '<key>' recorded as already reported, not announced`
-(key only, never the message), so it can be told from an old one.
+`[notify] baseline: key <label> recorded as already reported, not announced`
+(a key label, never the message), so it can be told from an old one. A keyed
+alert whose owner retries until delivered gets `False` back for a swallowed
+alert and keeps retrying quietly until the condition ends; nothing is sent.
 
 What the baseline also swallows: any genuinely new keyed alert raised in those
 first 15 minutes, including held-checkpoint notices from the dispatcher (the
@@ -153,7 +157,10 @@ affected. The marker is per queue path and persists: a second channel enabled
 later, or a channel re-enabled after weeks, gets no baseline. To run a fresh
 baseline, remove the marker file. If the marker cannot be read or written,
 new keyed alerts are held back, not recorded, and one error line an hour names
-the file; they are announced once it is repaired.
+the file; they are announced once it is repaired. A marker dated later than the
+clock (the clock moved back, or a bad value) is not trusted: it is rewritten to
+the current time once, with one warning line, and the 15-minute baseline then
+runs from that moment, so it can never hold alerts back longer than that.
 
 ### Switch-on order
 
@@ -162,23 +169,48 @@ the file; they are announced once it is repaired.
    that are open now are already quiet.
 2. Enable the channel (for example `ATELES_NOTIFY_EMAIL=1`) and restart.
 3. Expect the 15-minute baseline. To test the channel without the test being
-   swallowed, send a message with no dedupe key (an unkeyed test message).
-   A keyed test message raised in the first 15 minutes is recorded and not sent.
+   swallowed, send a message with no dedupe key (an unkeyed test message):
+
+   ```sh
+   cd ~/ateles-rc-src
+   set -a; source ~/.config/neotoma/.env; set +a
+   .venv/bin/python -c "from lib.notify import Notifier, Priority; print(Notifier().send('Ateles channel test, please ignore', Priority.WARN, handler='channel-test'))"
+   ```
+
+   It prints `True` and the message arrives on the enabled channel (outside any
+   silence window; a WARN sent during one is held for the digest instead). It
+   uses one of the 10 an hour in the WARN allowance. A keyed test message raised
+   in the first 15 minutes is recorded and not sent, and prints `False`.
 
 ### Where to look
 
-All of these are in the daemon logs (for example `apis.log`), logger
-`lib.notify.notifier`:
+All of these are in the daemon logs (for example `~/Library/Logs/ateles/apis.log`),
+logger `lib.notify.notifier`:
 
-- `[notify] N alert(s) suppressed by the hourly cap in the previous window
-  (dropped, not queued); keys: ...` appears once per window, logged by the first
-  send after the window ends (so a quiet hour after a burst prints it with the
-  next send). It names dropped keys, never message bodies.
+- `[notify] hourly cap reached for the <class> allowance (N an hour): dropped a
+  send (<key label>), not queued ...` logged at the first drop of each class in
+  each window, at the moment it happens.
+- `[notify] N send attempt(s) dropped by the hourly cap in the previous window
+  (not queued); keys: ...` once per window, logged by the first send after the
+  window ends (so a quiet hour after a burst prints it with the next send). N
+  counts attempts, so a keyed alert retried every pass counts each time; the
+  keys list names each distinct key once. Never a message body.
 - `[notify] baseline: key ...` as above.
 - `[notify] hourly send cap: counter unreadable ...` and
-  `[notify] armed-at marker unreadable ...`, at most once an hour.
+  `[notify] armed-at marker unreadable ...` (or `dated in the future`), at most
+  once an hour.
+
+A key label is the key itself for a stuck-PR key (`red:<kind>:<repo>#<n>`), and
+for any other key its first segment plus `#` and the first eight hex characters
+of its SHA-256 (for example `monedula:#1a2b3c4d`), so logs never carry the
+obligation or account ids a key may embed.
 
 Red alerts about stuck pull requests also carry a persisted dedupe key
 (`red:<kind>:...`), so restarting a daemon does not repeat them. The key is
-cleared when the condition resolves, and a pass that could not read a PR's
-merge state, or failed a per-PR read, neither raises nor clears alerts.
+cleared only when a complete, successful read shows the condition resolved. In
+all four sweeps (stalled review, unactioned revision, approved-and-unmerged,
+missing lens), a pass that failed a per-PR read, could not read a merge state or
+head time, could not read a PR's parent-issue label, or listed a full page of
+open PRs (100, so more may follow) neither raises nor clears alerts for that
+repository. A repository with 100 or more open PRs therefore never has its keys
+cleared by these sweeps until it has fewer.
