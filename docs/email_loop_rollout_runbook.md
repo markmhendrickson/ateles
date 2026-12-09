@@ -94,3 +94,24 @@ Only after Stage 3 is clean:
 - **Quiet window for first enable.** With global flags, enabling during a burst means many emails at once. Enable when the dispatch stream is calm, or create one controlled low-blast task and dispatch it right after enabling.
 - **Everything is fail-open.** A missing address / gws error / Neotoma blip logs and no-ops; it never crashes dispatch. Worst case of a bad enable is noise + some parked tasks, both reversible.
 - **The readiness gate is the only behavior-changing flag.** If in doubt, run Stages 1 and 3 with just conversations+email for a while before adding Stage 2.
+
+---
+
+## Notification volume controls
+
+The notifier limits how much a newly enabled channel can say. These settings only
+bound volume; none of them turns a channel on, and with no transport configured
+the notifier behaves as before.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ATELES_NOTIFY_HOURLY_CAP` | `10` | Direct sends handed to a transport per hourly window, shared by every process using the same queue path. Past the cap a send is dropped (not queued) and one info line per window reports how many. |
+| `ATELES_NOTIFY_CRITICAL_HOURLY_CAP` | `30` | Separate cap for CRITICAL sends, which never count against the standard one. |
+| `ATELES_NOTIFY_BASELINE_SECONDS` | `900` | After a transport is first found configured, a keyed send whose key is not yet journaled is recorded as already reported instead of delivered, so conditions already open at switch-on are not announced. CRITICAL is exempt. |
+
+An invalid, zero or negative value falls back to the default; nothing means
+unlimited. If the hourly counter cannot be read, standard sends are held and an
+error is logged once; CRITICAL sends still go out. The counter and the armed-at
+marker are small files beside the held-notice queue. Red alerts about stuck pull
+requests also carry a persisted dedupe key, so restarting a daemon does not
+repeat them; the key is cleared when the condition resolves.

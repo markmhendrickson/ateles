@@ -968,7 +968,7 @@ class Notifier:
                 and not self._in_baseline_window()):
             log.info("[notify] baseline: %d open condition(s) recorded as already "
                      "reported, not announced", self._baseline_recorded)
-        self._baseline_final_logged = True
+            self._baseline_final_logged = True
 
     def _remove_delivered(self, path: Path, delivered: list[str]) -> None:
         """Drop delivered items from a queue, by multiset, from a fresh read.

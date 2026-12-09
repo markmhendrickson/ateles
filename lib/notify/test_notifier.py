@@ -2568,3 +2568,245 @@ def test_a_failing_sink_cannot_break_send_or_clear_dedupe(monkeypatch):
     assert any("x" in m for m in n._digest_queue)
     n.clear_dedupe("k")
     assert n._is_duplicate("k") is True
+
+
+# ── Hourly direct-send cap and start-from-now baseline ───────────────────────
+
+
+class _Transport:
+    """Recording stand-in for the only delivery route; nothing real is sent."""
+
+    def __init__(self):
+        self.sent = []
+
+    def __len__(self):
+        return 1
+
+    def notify(self, body=""):
+        self.sent.append(body)
+        return True
+
+
+class _Clock:
+    t = 1_800_000_000.0
+
+
+@pytest.fixture
+def paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATELES_DIGEST_QUEUE_PATH", str(tmp_path / "digest.json"))
+    monkeypatch.setenv("ATELES_DEDUPE_JOURNAL_PATH", str(tmp_path / "dedupe.json"))
+    monkeypatch.setenv("ATELES_NOTIFY_SINK_DIR", str(tmp_path / "sink"))
+    for name in ("ATELES_NOTIFY_HOURLY_CAP", "ATELES_NOTIFY_CRITICAL_HOURLY_CAP",
+                 "ATELES_NOTIFY_BASELINE_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    return tmp_path
+
+
+def _capped(paths, clock=None):
+    """A notifier with a transport added after construction (never armed)."""
+    clock = clock or _Clock()
+    n = Notifier(rubric=NO_SILENCE)
+    n._email_primary = False
+    n._apprise = _Transport()
+    n._wall_clock = lambda: clock.t
+    return n, n._apprise, clock
+
+
+def _armed(paths, clock, monkeypatch=None):
+    """A notifier whose transport exists at construction, so it arms itself."""
+
+    class Armed(Notifier):
+        def _wall_clock(self):
+            return clock.t
+
+        def has_transport(self, email_eligible=True):
+            return True
+
+    n = Armed(rubric=NO_SILENCE)
+    n._email_primary = False
+    n._apprise = _Transport()
+    return n, n._apprise
+
+
+def _capture(caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    return lambda: [r.getMessage() for r in caplog.records
+                    if "suppressed by the hourly cap" in r.getMessage()]
+
+
+def test_eleventh_direct_send_in_an_hour_is_suppressed(paths, caplog):
+    n, transport, clock = _capped(paths)
+    lines = _capture(caplog)
+    results = [n.send(f"blocker {i}", Priority.BLOCKER, handler="t") for i in range(10)]
+    assert results == [True] * 10
+    assert n.send("blocker 10", Priority.BLOCKER, handler="t") is False
+    assert len(transport.sent) == 10
+    # Three more in the same window: still exactly one line, never one per alert.
+    for i in range(3):
+        assert n.send(f"later {i}", Priority.BLOCKER, handler="t") is False
+    assert len(transport.sent) == 10
+    assert lines() == ["[notify] 1 alert(s) suppressed by the hourly cap"]
+    # Nothing was queued either.
+    assert n._digest_queue == []
+
+
+def test_window_rolls_over_after_an_hour_and_reports_the_total(paths, caplog):
+    n, transport, clock = _capped(paths)
+    lines = _capture(caplog)
+    for i in range(14):
+        n.send(f"blocker {i}", Priority.BLOCKER, handler="t")
+    assert len(transport.sent) == 10
+    clock.t += 3601
+    assert n.send("after the hour", Priority.BLOCKER, handler="t") is True
+    assert len(transport.sent) == 11
+    assert lines() == [
+        "[notify] 1 alert(s) suppressed by the hourly cap",
+        "[notify] 4 alert(s) suppressed by the hourly cap",
+    ]
+
+
+def test_critical_is_exempt_from_the_standard_cap_but_bounded_by_its_own(paths):
+    n, transport, clock = _capped(paths)
+    for i in range(10):
+        n.send(f"blocker {i}", Priority.BLOCKER, handler="t")
+    assert n.send("one more blocker", Priority.BLOCKER, handler="t") is False
+    for i in range(30):
+        assert n.send(f"critical {i}", Priority.CRITICAL, handler="t") is True
+    assert n.send("critical 30", Priority.CRITICAL, handler="t") is False
+    assert len(transport.sent) == 40
+
+
+def test_cap_environment_overrides_and_never_means_unlimited(paths, monkeypatch):
+    monkeypatch.setenv("ATELES_NOTIFY_HOURLY_CAP", "2")
+    n, transport, _ = _capped(paths)
+    results = [n.send(f"b{i}", Priority.BLOCKER) for i in range(4)]
+    assert results == [True, True, False, False]
+    for bad in ("0", "-5", "abc", "1.5", ""):
+        monkeypatch.setenv("ATELES_NOTIFY_HOURLY_CAP", bad)
+        assert notifier_mod._positive_int_env("ATELES_NOTIFY_HOURLY_CAP", 10) == 10
+
+
+def test_unreadable_counter_sends_nothing_but_critical_still_goes(paths):
+    n, transport, _ = _capped(paths)
+    n._cap_path().write_text("{not json")
+    assert n.send("blocker", Priority.BLOCKER, handler="t") is False
+    assert transport.sent == []
+    for bad in ('{"window_start": "x", "standard": 0, "critical": 0, "suppressed": 0}',
+                '{"window_start": 1, "standard": -1, "critical": 0, "suppressed": 0}',
+                '[]'):
+        n._cap_path().write_text(bad)
+        assert n.send("blocker", Priority.BLOCKER, handler="t") is False
+    assert transport.sent == []
+    assert n.send("payment problem", Priority.CRITICAL, handler="t") is True
+    assert len(transport.sent) == 1
+
+
+def test_capped_keyed_send_is_released_and_reports_after_the_window(paths):
+    n, transport, clock = _capped(paths)
+    for i in range(10):
+        n.send(f"blocker {i}", Priority.BLOCKER)
+    assert n.send("stuck pr", Priority.BLOCKER, dedupe_key="red:x") is False
+    assert n.is_dedupe_open("red:x") is False, "a suppressed alert must not read as reported"
+    clock.t += 3601
+    assert n.send("stuck pr", Priority.BLOCKER, dedupe_key="red:x") is True
+    assert n.is_dedupe_open("red:x") is True
+
+
+def test_cap_is_shared_by_a_second_process_over_the_same_files(paths):
+    first, transport, clock = _capped(paths)
+    for i in range(10):
+        first.send(f"blocker {i}", Priority.BLOCKER)
+    second, transport2, _ = _capped(paths, clock)
+    assert second.send("from another process", Priority.BLOCKER) is False
+    assert transport2.sent == []
+
+
+def test_no_transport_leaves_behaviour_unchanged(paths):
+    n = Notifier(rubric=NO_SILENCE)
+    n._apprise = None
+    n._email_primary = False
+    n._wall_clock = lambda: _Clock.t
+    for i in range(15):
+        assert n.send(f"blocker {i}", Priority.BLOCKER) is False
+    assert not n._cap_path().exists(), "nothing was handed to a transport"
+    assert n._armed is False
+    from lib.notify import held_view
+    assert not held_view.armed_path(n._digest_path).exists()
+    # A keyed send reports once and then is a duplicate, exactly as before.
+    assert n.send("x", Priority.BLOCKER, dedupe_key="k") is False
+    assert n.is_dedupe_open("k") is True
+
+
+def test_baseline_records_open_conditions_without_delivering(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    assert n._armed is True
+    clock.t += 60  # inside the 900 second window
+    assert n.send("already stuck", Priority.BLOCKER, dedupe_key="red:a") is False
+    assert n.send("also stuck", Priority.BLOCKER, dedupe_key="red:b") is False
+    assert transport.sent == []
+    assert n.is_dedupe_open("red:a") and n.is_dedupe_open("red:b")
+    # Unkeyed sends and CRITICAL are not baselined.
+    assert n.send("no key", Priority.BLOCKER) is True
+    assert n.send("critical", Priority.CRITICAL, dedupe_key="red:c") is True
+    clock.t += 900
+    # After the window a new key sends; a key recorded in it stays quiet.
+    assert n.send("new", Priority.BLOCKER, dedupe_key="red:new") is True
+    assert n.send("already stuck", Priority.BLOCKER, dedupe_key="red:a") is False
+    assert transport.sent == ["no key", "critical", "new"]
+    baseline = [r.getMessage() for r in caplog.records if "baseline" in r.getMessage()]
+    assert baseline == [
+        "[notify] baseline: 1 open condition(s) recorded as already reported, not announced",
+        "[notify] baseline: 2 open condition(s) recorded as already reported, not announced",
+    ]
+
+
+def test_baseline_survives_a_restart_without_restarting_the_window(paths):
+    clock = _Clock()
+    first, _ = _armed(paths, clock)
+    clock.t += 1000  # past the window
+    second, transport = _armed(paths, clock)  # a restart finds the marker
+    assert second.send("new", Priority.BLOCKER, dedupe_key="red:z") is True
+    assert transport.sent == ["new"]
+
+
+def test_baseline_window_is_configurable(paths, monkeypatch):
+    monkeypatch.setenv("ATELES_NOTIFY_BASELINE_SECONDS", "30")
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    clock.t += 31
+    assert n.send("new", Priority.BLOCKER, dedupe_key="red:q") is True
+    monkeypatch.setenv("ATELES_NOTIFY_BASELINE_SECONDS", "nonsense")
+    assert notifier_mod._positive_int_env("ATELES_NOTIFY_BASELINE_SECONDS", 900) == 900
+
+
+def test_unwritable_armed_marker_is_restrictive(paths, monkeypatch, caplog):
+    caplog.set_level("ERROR", logger="lib.notify.notifier")
+    from lib.notify import held_view
+    real = held_view.atomic_write
+
+    def refuse(path, text):
+        if "armed-at" in path.name:
+            raise OSError("read-only")
+        return real(path, text)
+
+    monkeypatch.setattr(held_view, "atomic_write", refuse)
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    clock.t += 100_000  # far outside any window: still restrictive
+    assert n.send("open", Priority.BLOCKER, dedupe_key="red:m") is False
+    assert transport.sent == []
+    assert n.send("no key", Priority.BLOCKER) is True  # unkeyed sends are unaffected
+    errors = [r.getMessage() for r in caplog.records if "armed-at" in r.getMessage()]
+    assert len(errors) == 1, "the marker problem is logged once"
+
+
+def test_unreadable_armed_marker_is_restrictive(paths):
+    from lib.notify import held_view
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    held_view.armed_path(n._digest_path).write_text("garbage")
+    clock.t += 100_000
+    assert n.send("open", Priority.BLOCKER, dedupe_key="red:m") is False
+    assert transport.sent == []
