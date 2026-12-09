@@ -338,23 +338,6 @@ def test_unknown_merge_state_neither_raises_nor_clears(monkeypatch):
     assert len(transport.sent) == 1
 
 
-def test_a_scan_with_a_failed_per_pr_read_does_not_clear_alerts(monkeypatch):
-    transport = _Transport()
-    d = _restart(transport)
-    _approved(monkeypatch, d, [_approved_pr(7, "dirty")])
-    _run(d.report_pr_review_queue([REPO]))
-
-    async def partial(repository, now):  # noqa: ANN001
-        d.__dict__.setdefault("_approved_scan_incomplete", set()).add(repository)
-        return []  # PR 7's review read failed, so it dropped out of the list
-
-    monkeypatch.setattr(d, "_approved_unmerged_prs", partial)
-    _run(d.report_pr_review_queue([REPO]))
-    _approved(monkeypatch, d, [_approved_pr(7, "dirty")])
-    _run(d.report_pr_review_queue([REPO]))
-    assert len(transport.sent) == 1, "a gap in the scan re-announced the alert"
-
-
 def test_a_condition_open_when_the_channel_is_armed_is_never_announced(monkeypatch):
     clock, transport = _Clock(), _Transport()
 
@@ -380,3 +363,246 @@ def test_a_condition_open_when_the_channel_is_armed_is_never_announced(monkeypat
     _stalled(monkeypatch, d, [_pr(408), _pr(409)])
     _stalled_passes(d)
     assert len(transport.sent) == 1 and "#409" in transport.sent[0]
+
+
+# ── A failed, partial or unknown read never clears a key ─────────────────────
+#
+# A key is cleared only when the condition is positively resolved by a complete
+# read. These tests drive the REAL scan of each sweep against a scripted GitHub
+# whose reads can be made to fail, over a real notifier and journal.
+
+HEAD = "c" * 40
+LENSES = {"pm", "qa", "ux", "arch", "security"}
+
+
+class _Resp:
+    def __init__(self, payload) -> None:  # noqa: ANN001
+        self._payload = payload
+        self.headers: dict = {}
+        self.content = b"x"
+        self.status_code = 200
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+class _GitHub:
+    """Scripted GitHub reads; ``fail`` names the reads that raise."""
+
+    def __init__(self) -> None:
+        self.prs: list[dict] = []
+        self.reviews: dict[int, list[dict]] = {}
+        self.fail: set[str] = set()
+        self.commit_date = datetime.now(timezone.utc) - timedelta(days=2)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):  # noqa: ANN002
+        return False
+
+    async def get(self, url, params=None, headers=None):  # noqa: ANN001
+        if url.endswith("/pulls"):
+            return _Resp(self.prs)
+        if "/reviews" in url:
+            if "reviews" in self.fail:
+                raise RuntimeError("reviews read failed")
+            number = int(url.split("/pulls/")[1].split("/")[0])
+            return _Resp(self.reviews.get(number, []))
+        if "/commits/" in url:
+            if "commit" in self.fail:
+                raise RuntimeError("commit read failed")
+            when = self.commit_date.isoformat().replace("+00:00", "Z")
+            return _Resp({"commit": {"committer": {"date": when}}})
+        if "/comments" in url:
+            if "comments" in self.fail:
+                raise RuntimeError("comments read failed")
+            return _Resp([])
+        return _Resp({"mergeable_state": "dirty"})  # single-PR detail
+
+
+@pytest.fixture
+def gh(monkeypatch):
+    fake = _GitHub()
+    monkeypatch.setattr(sd.httpx, "AsyncClient", lambda **kw: fake)
+
+    async def authored(self, repository, number, comments):  # noqa: ANN001
+        return comments
+
+    monkeypatch.setattr(sd.SwarmDispatcher, "_swarm_authored", authored)
+    return fake
+
+
+def _review(state: str, days_ago: int) -> dict:
+    when = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return {"state": state, "user": {"login": "lens"},
+            "submitted_at": when.isoformat().replace("+00:00", "Z")}
+
+
+def _lens_comment(lens: str) -> dict:
+    agent = sd.lens_by_name(lens).agent
+    body = (f"{sd.compose_lens_review_marker(lens, HEAD)}\n"
+            f"{sd.attribution_header(agent, f'{lens} lens panelist')}\n"
+            "**SIGNED_OFF**\n\nfine")
+    return {"id": abs(hash(lens)) & 0xFFFF, "created_at": "2026-11-06T00:00:01Z",
+            "user": {"login": "x", "type": "User"}, "body": body}
+
+
+def _aggregation() -> dict:
+    return {"id": 999, "created_at": "2026-11-06T00:00:09Z",
+            "user": {"login": "x", "type": "User"},
+            "body": (f"<!-- vanellus-aggregation commit={HEAD} -->\n"
+                     "**🤖 Vanellus — Ateles swarm, PR steward**\n**APPROVE**\n\n"
+                     "Blocking: 0")}
+
+
+def _stalled_setup(monkeypatch, d, gh):
+    gh.prs = [_pr(408)]
+
+    async def handle(trigger):  # noqa: ANN001
+        return None
+
+    monkeypatch.setattr(d, "_handle_pr", handle)
+    return lambda: _run(d.resume_stalled_reviews([REPO]))
+
+
+def _revision_setup(monkeypatch, d, gh):
+    monkeypatch.setenv("APIS_REVISION_MAX_RETRIES", "1")
+    gh.prs = [{**_pr(9), "draft": False}]
+    gh.reviews = {9: [_review("CHANGES_REQUESTED", 5)]}
+    d._revision_retries[f"{REPO}#9@{HEAD}"] = 1  # budget already spent
+    return lambda: _run(d.resume_unactioned_revisions([REPO]))
+
+
+def _approved_setup(monkeypatch, d, gh):
+    gh.prs = [_pr(7)]
+    gh.reviews = {7: [_review("APPROVED", 9)]}
+    return lambda: _run(d.report_pr_review_queue([REPO]))
+
+
+def _missing_lens_setup(monkeypatch, d, gh, *, stranded_arch=False):
+    gh.prs = [_pr(11)]
+
+    async def scoped(repository, number, client):  # noqa: ANN001
+        if "comments" in gh.fail:
+            raise RuntimeError("comments read failed")
+        missing = set() if stranded_arch else {"arch"}
+        seated = [_lens_comment(lens) for lens in sorted(LENSES - missing)]
+        return seated + [_aggregation()]
+
+    async def required(trigger):  # noqa: ANN001
+        return frozenset(LENSES)
+
+    async def stranded(trigger, comments, head, required):  # noqa: ANN001
+        if "carry" in gh.fail:
+            return None  # the carry inputs could not be read
+        return ["arch"] if stranded_arch else []
+
+    async def redispatch(repository, pr, lens):  # noqa: ANN001
+        return None
+
+    monkeypatch.setattr(d, "_lens_scoped_comments", scoped)
+    monkeypatch.setattr(d, "_path_required_lenses", required)
+    monkeypatch.setattr(d, "_stranded_carry_lenses", stranded)
+    monkeypatch.setattr(d, "_redispatch_missing_lens", redispatch)
+    return lambda: _run(d.resume_missing_lens_reviews([REPO]))
+
+
+def _stranded_lens_setup(monkeypatch, d, gh):
+    """Every lens seated; arch's verdict sits at an earlier head the gate will
+    not carry, so the alert exists only through the carry check."""
+    return _missing_lens_setup(monkeypatch, d, gh, stranded_arch=True)
+
+
+@pytest.mark.parametrize(
+    "setup,failing_read,key",
+    [
+        (_stalled_setup, "reviews", "red:stalled-review:o/r#408"),
+        (_stalled_setup, "comments", "red:stalled-review:o/r#408"),
+        (_revision_setup, "reviews", f"red:revision:o/r#9@{HEAD}"),
+        (_revision_setup, "commit", f"red:revision:o/r#9@{HEAD}"),
+        (_approved_setup, "reviews", "red:approved:o/r#7:dirty"),
+        (_missing_lens_setup, "comments", "red:missing-lens:o/r#11:arch"),
+        (_stranded_lens_setup, "carry", "red:missing-lens:o/r#11:arch"),
+    ],
+    ids=lambda v: v if isinstance(v, str) else getattr(v, "__name__", str(v)),
+)
+def test_a_failed_read_never_clears_a_key_or_repeats_the_alert(
+    monkeypatch, gh, setup, failing_read, key
+):
+    transport = _Transport()
+    d = _restart(transport)
+    sweep = setup(monkeypatch, d, gh)
+    for _ in range(4):
+        sweep()
+    assert len(transport.sent) == 1
+    assert d.notifier.is_dedupe_open(key) is True
+
+    gh.fail = {failing_read}  # the PR drops out of the scan: not a resolution
+    sweep()
+    assert d.notifier.is_dedupe_open(key) is True, "a failed read cleared the key"
+
+    gh.fail = set()
+    for _ in range(3):
+        sweep()
+    assert len(transport.sent) == 1, "a still-stuck PR was announced again"
+
+
+def test_the_failed_read_guard_does_not_block_a_real_resolution(monkeypatch, gh):
+    """Instrument check: a complete read that finds the PR resolved clears the key."""
+    transport = _Transport()
+    d = _restart(transport)
+    sweep = _stalled_setup(monkeypatch, d, gh)
+    for _ in range(4):
+        sweep()
+    assert d.notifier.is_dedupe_open("red:stalled-review:o/r#408") is True
+    gh.reviews = {408: [_review("APPROVED", 1)]}  # a formal review landed
+    sweep()
+    assert d.notifier.is_dedupe_open("red:stalled-review:o/r#408") is False
+
+
+def test_a_truncated_pr_list_never_clears_a_key(monkeypatch, gh):
+    transport = _Transport()
+    d = _restart(transport)
+    sweep = _stalled_setup(monkeypatch, d, gh)
+    for _ in range(4):
+        sweep()
+    assert len(transport.sent) == 1
+    fresh = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    # One full page of other PRs: #408 may be on a page that was never read.
+    gh.prs = [{**_pr(1000 + i), "updated_at": fresh} for i in range(100)]
+    sweep()
+    assert d.notifier.is_dedupe_open("red:stalled-review:o/r#408") is True
+    gh.prs = [_pr(408)]
+    for _ in range(3):
+        sweep()
+    assert len(transport.sent) == 1
+
+
+def test_an_unreadable_label_never_clears_a_key(monkeypatch, gh):
+    transport = _Transport()
+    d = _restart(transport)
+    d.config.require_label = "swarm-canary"
+    sweep = _stalled_setup(monkeypatch, d, gh)
+    in_lane = {**_pr(408), "labels": [{"name": "swarm-canary"}]}
+    gh.prs = [in_lane]
+    for _ in range(4):
+        sweep()
+    assert len(transport.sent) == 1
+
+    async def unreadable(repository, number):  # noqa: ANN001
+        raise RuntimeError("issue read failed")
+
+    monkeypatch.setattr(d, "_fetch_issue_fields", unreadable)
+    # The label is no longer on the PR itself and its parent cannot be read, so
+    # the gate fails closed and the PR leaves the list for that reason only.
+    gh.prs = [{**_pr(408), "body": "Closes #5", "labels": []}]
+    sweep()
+    assert d.notifier.is_dedupe_open("red:stalled-review:o/r#408") is True
+    gh.prs = [in_lane]
+    for _ in range(3):
+        sweep()
+    assert len(transport.sent) == 1

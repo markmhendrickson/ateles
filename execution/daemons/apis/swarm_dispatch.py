@@ -5246,6 +5246,11 @@ class SwarmDispatcher:
                     # so an INFO-level skip in a busy daemon's log stream is
                     # easy to miss — "the label gate ate my review" must not
                     # be a silent failure mode.
+                    # The PR is dropped for an unreadable label, not for being
+                    # out of the lane: a scan must not read that as resolved.
+                    self.__dict__.setdefault("_list_unreliable", set()).add(
+                        trigger.repository
+                    )
                     self._label_gate_log(
                         source,
                         ref,
@@ -5426,6 +5431,8 @@ class SwarmDispatcher:
         (APIS_SWEEP_LIST_SHARE_SECONDS, default 120). Raises on an HTTP error,
         and `_SweepQuotaLow` before any call while the quota floor is breached.
         """
+        unreliable = self.__dict__.setdefault("_list_unreliable", set())
+        unreliable.discard(repository)
         if self.sweep_quota_low():
             raise _SweepQuotaLow(f"{repository}: GitHub quota low")
         cache = self._sweep_pass
@@ -5451,6 +5458,10 @@ class SwarmDispatcher:
             prs = [p for p in (resp.json() or []) if isinstance(p, dict)]
             if cache is not None:
                 cache["lists"][repository] = (time.monotonic(), prs)
+        # A list cut off by `per_page`, or one full page (more may follow), is
+        # not the whole set of open PRs: absence from it proves nothing.
+        if len(prs) > per_page or len(prs) >= 100:
+            unreliable.add(repository)
         # Steps annotate PR dicts, so each gets its own shallow copies.
         copies = [dict(p) for p in prs[:per_page]]
         if not gated:
@@ -6422,6 +6433,30 @@ class SwarmDispatcher:
     def _red_key(kind: str, memo_key: str) -> str:
         return f"red:{kind}:{memo_key}"
 
+    # A red key is cleared only when the condition is POSITIVELY resolved by a
+    # complete, successful read. A PR that drops out of a scan because a read
+    # failed, was cut off by a list limit or could not be classified is not
+    # resolved: clearing its key would announce a still-stuck PR again. Each
+    # scan marks its repository incomplete for its own alert kind, and
+    # `_resolve_red_alerts` clears nothing for a repository so marked.
+
+    def _scan_begin(self, kind: str, repository: str) -> None:
+        marks = self.__dict__.setdefault("_red_scan_incomplete", {})
+        marks.setdefault(kind, set()).discard(repository)
+
+    def _scan_note_incomplete(self, kind: str, repository: str) -> None:
+        marks = self.__dict__.setdefault("_red_scan_incomplete", {})
+        marks.setdefault(kind, set()).add(repository)
+
+    def _scan_complete(self, kind: str, repository: str) -> bool:
+        marks = self.__dict__.get("_red_scan_incomplete", {})
+        return repository not in marks.get(kind, ())
+
+    def _scan_note_list(self, kind: str, repository: str) -> None:
+        """Fold the open-PR list's own reliability into this scan's mark."""
+        if repository in self.__dict__.get("_list_unreliable", ()):
+            self._scan_note_incomplete(kind, repository)
+
     def _red_alert_due(self, kind: str, memo_key: str, flagged: bool) -> bool:
         """True when this red condition still has to be reported.
 
@@ -6465,8 +6500,15 @@ class SwarmDispatcher:
         ``known`` the in-process flags, ``forget`` drops one. A journaled key
         whose condition is gone is cleared, so a recurrence reports again.
         Keys under ``keep_prefixes`` are conditions whose state could not be
-        read this pass: they are neither raised nor cleared.
+        read this pass: they are neither raised nor cleared. Nothing is cleared
+        for a repository whose scan was marked incomplete.
         """
+        if not self._scan_complete(kind, repository):
+            log.info(
+                f"[{DAEMON_NAME}] {kind} scan of {repository} was incomplete; "
+                "leaving its alert keys untouched"
+            )
+            return
         scope = f"{repository}#"
         stale = {k for k in known if k.startswith(scope) and k not in active}
         listing = getattr(self.notifier, "dedupe_keys_with_prefix", None)
@@ -7065,13 +7107,12 @@ class SwarmDispatcher:
             # A PR that merged, closed, left the stale/rotted states, or changed
             # state no longer holds its old alert; a recurrence reports again.
             # A scan with a failed per-PR read is not evidence of resolution.
-            if repository not in self.__dict__.get("_approved_scan_incomplete", ()):
-                self._resolve_red_alerts(
-                    "approved", repository, active_alerts,
-                    list(self._approved_escalated),
-                    lambda k: self._approved_escalated.pop(k, None),
-                    keep_prefixes=tuple(unreadable_refs),
-                )
+            self._resolve_red_alerts(
+                "approved", repository, active_alerts,
+                list(self._approved_escalated),
+                lambda k: self._approved_escalated.pop(k, None),
+                keep_prefixes=tuple(unreadable_refs),
+            )
 
         if report["approved_unmerged"]:
             log.info(
@@ -7102,8 +7143,11 @@ class SwarmDispatcher:
         except Exception:
             # Cannot tell → assume a marker might be live so we don't double-
             # dispatch. Same "false negative costs a delay" bias as the caller.
+            # An unreadable thread is not a resolved stall either.
+            self._scan_note_incomplete("stalled-review", repository)
             return True
         if not complete:
+            self._scan_note_incomplete("stalled-review", repository)
             return True
         latest_iso = None
         # ateles#430 audit: this scan is CORRECT and must stay last-write-wins.
@@ -7426,13 +7470,16 @@ class SwarmDispatcher:
         long-settled hold and re-dispatch a lens that has since reported.
         """
         out: list[tuple[dict, list[str]]] = []
+        self._scan_begin("missing-lens", repository)
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client,
                 repository,
                 source="resume_missing_lens_reviews",
                 per_page=50,
-            ):
+            )
+            self._scan_note_list("missing-lens", repository)
+            for pr in listed:
                 if pr.get("draft"):
                     continue
                 number = int(pr.get("number"))
@@ -7445,6 +7492,7 @@ class SwarmDispatcher:
                         f"[{DAEMON_NAME}] missing-lens sweep: could not read "
                         f"comments on {repository}#{number} ({exc}) — skipping"
                     )
+                    self._scan_note_incomplete("missing-lens", repository)
                     continue
                 latest = latest_aggregation_comment(comments)
                 if not latest:
@@ -7478,6 +7526,10 @@ class SwarmDispatcher:
                         self._pr_trigger_from_api(repository, pr),
                         comments, head, required,
                     )
+                    if stranded is None:
+                        # The carry inputs were unreadable: unknown, so the
+                        # PR's alert keys must survive this pass.
+                        self._scan_note_incomplete("missing-lens", repository)
                     for lens in stranded or []:
                         if lens not in lenses:
                             lenses.append(lens)
@@ -7499,16 +7551,20 @@ class SwarmDispatcher:
             those — re-dispatching here too would double-handle the same PR).
         """
         out: list[dict] = []
+        self._scan_begin("stalled-review", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="resume_stalled_reviews"
-            ):
+            )
+            self._scan_note_list("stalled-review", repository)
+            for pr in listed:
                 try:
                     updated = datetime.fromisoformat(
                         str(pr.get("updated_at", "")).replace("Z", "+00:00")
                     )
                 except ValueError:
+                    self._scan_note_incomplete("stalled-review", repository)
                     continue
                 if (now - updated).total_seconds() < stall_after_seconds:
                     continue
@@ -7527,6 +7583,8 @@ class SwarmDispatcher:
                 except Exception:
                     # Cannot tell → do not re-dispatch. A false negative costs a
                     # delay; a false positive re-runs a panel that may be fine.
+                    # Nor is it evidence the stall resolved.
+                    self._scan_note_incomplete("stalled-review", repository)
                     continue
                 if await self._has_live_deferral_marker(client, repository, number):
                     # The deferred sweep already owns this PR; re-dispatching
@@ -7630,11 +7688,14 @@ class SwarmDispatcher:
         push is what distinguishes "answered" from "abandoned".
         """
         out: list[dict] = []
+        self._scan_begin("revision", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="resume_unactioned_revisions"
-            ):
+            )
+            self._scan_note_list("revision", repository)
+            for pr in listed:
                 if pr.get("draft"):
                     continue
                 number = pr.get("number")
@@ -7650,6 +7711,7 @@ class SwarmDispatcher:
                     # Cannot tell → do not re-dispatch. Same bias as the sibling
                     # sweeps: a false negative costs a delay, a false positive
                     # burns a panel run on a PR that may be perfectly fine.
+                    self._scan_note_incomplete("revision", repository)
                     continue
 
                 blocking_at = self._changes_requested_since(reviews)
@@ -7657,7 +7719,11 @@ class SwarmDispatcher:
                     continue
 
                 pushed_at = await self._head_commit_time(client, repository, pr)
-                if pushed_at is None or pushed_at <= blocking_at:
+                if pushed_at is None:
+                    # Head commit time unreadable: not a resolution either.
+                    self._scan_note_incomplete("revision", repository)
+                    continue
+                if pushed_at <= blocking_at:
                     # No revision since the block: the ball is with the author.
                     continue
                 if (now - pushed_at).total_seconds() < stale_after_seconds:
@@ -7774,13 +7840,14 @@ class SwarmDispatcher:
         """
         out: list[dict] = []
         unreviewed: list[dict] = []
-        incomplete = self.__dict__.setdefault("_approved_scan_incomplete", set())
-        incomplete.discard(repository)
+        self._scan_begin("approved", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="report_pr_review_queue", gated=False
-            ):
+            )
+            self._scan_note_list("approved", repository)
+            for pr in listed:
                 if pr.get("draft"):
                     continue
                 number = pr.get("number")
@@ -7794,7 +7861,7 @@ class SwarmDispatcher:
                     reviews = rv.json() or []
                 except Exception:
                     # This PR drops out of the list: not evidence it resolved.
-                    incomplete.add(repository)
+                    self._scan_note_incomplete("approved", repository)
                     continue
                 approved_at = self._standing_approval_at(reviews)
                 if approved_at is None:
