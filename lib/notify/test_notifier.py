@@ -2597,7 +2597,7 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setenv("ATELES_DEDUPE_JOURNAL_PATH", str(tmp_path / "dedupe.json"))
     monkeypatch.setenv("ATELES_NOTIFY_SINK_DIR", str(tmp_path / "sink"))
     for name in ("ATELES_NOTIFY_HOURLY_CAP", "ATELES_NOTIFY_CRITICAL_HOURLY_CAP",
-                 "ATELES_NOTIFY_BASELINE_SECONDS"):
+                 "ATELES_NOTIFY_BLOCKER_HOURLY_CAP", "ATELES_NOTIFY_BASELINE_SECONDS"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path
 
@@ -2612,7 +2612,7 @@ def _capped(paths, clock=None):
     return n, n._apprise, clock
 
 
-def _armed(paths, clock, monkeypatch=None):
+def _armed(paths, clock):
     """A notifier whose transport exists at construction, so it arms itself."""
 
     class Armed(Notifier):
@@ -2628,48 +2628,85 @@ def _armed(paths, clock, monkeypatch=None):
     return n, n._apprise
 
 
-def _capture(caplog):
+def _summary_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "suppressed by the hourly cap" in r.getMessage()]
+
+
+def _red(n, i, **kw):
+    return n.send(f"stuck pr {i}", Priority.BLOCKER, handler="apis",
+                  dedupe_key=f"red:stalled-review:o/r#{i}", **kw)
+
+
+def test_eleventh_standard_send_in_an_hour_is_suppressed(paths, caplog):
     caplog.set_level("INFO", logger="lib.notify.notifier")
-    return lambda: [r.getMessage() for r in caplog.records
-                    if "suppressed by the hourly cap" in r.getMessage()]
-
-
-def test_eleventh_direct_send_in_an_hour_is_suppressed(paths, caplog):
     n, transport, clock = _capped(paths)
-    lines = _capture(caplog)
-    results = [n.send(f"blocker {i}", Priority.BLOCKER, handler="t") for i in range(10)]
+    results = [n.send(f"warn {i}", Priority.WARN, handler="t") for i in range(10)]
     assert results == [True] * 10
-    assert n.send("blocker 10", Priority.BLOCKER, handler="t") is False
+    for i in range(4):
+        assert n.send(f"later {i}", Priority.WARN, handler="t") is False
     assert len(transport.sent) == 10
-    # Three more in the same window: still exactly one line, never one per alert.
-    for i in range(3):
-        assert n.send(f"later {i}", Priority.BLOCKER, handler="t") is False
-    assert len(transport.sent) == 10
-    assert lines() == ["[notify] 1 alert(s) suppressed by the hourly cap"]
-    # Nothing was queued either.
-    assert n._digest_queue == []
+    assert n._digest_queue == [], "a capped send is dropped, not queued"
+    assert _summary_lines(caplog) == [], "nothing is logged until the window ends"
 
 
-def test_window_rolls_over_after_an_hour_and_reports_the_total(paths, caplog):
+def test_one_summary_line_per_window_logged_by_the_next_send(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
     n, transport, clock = _capped(paths)
-    lines = _capture(caplog)
     for i in range(14):
-        n.send(f"blocker {i}", Priority.BLOCKER, handler="t")
-    assert len(transport.sent) == 10
+        n.send(f"warn {i}", Priority.WARN, handler="t")
     clock.t += 3601
-    assert n.send("after the hour", Priority.BLOCKER, handler="t") is True
-    assert len(transport.sent) == 11
-    assert lines() == [
-        "[notify] 1 alert(s) suppressed by the hourly cap",
-        "[notify] 4 alert(s) suppressed by the hourly cap",
-    ]
+    assert n.send("after the hour", Priority.WARN, handler="t") is True
+    lines = _summary_lines(caplog)
+    assert lines == ["[notify] 4 alert(s) suppressed by the hourly cap in the "
+                     "previous window (dropped, not queued)"]
+    n.send("again", Priority.WARN, handler="t")
+    assert len(_summary_lines(caplog)) == 1, "the total is logged once, not per send"
 
 
-def test_critical_is_exempt_from_the_standard_cap_but_bounded_by_its_own(paths):
+def test_summary_line_names_dropped_keys_not_messages(paths, caplog):
+    caplog.set_level("INFO", logger="lib.notify.notifier")
     n, transport, clock = _capped(paths)
     for i in range(10):
-        n.send(f"blocker {i}", Priority.BLOCKER, handler="t")
-    assert n.send("one more blocker", Priority.BLOCKER, handler="t") is False
+        n.send(f"warn {i}", Priority.WARN, handler="t")
+    n.send("SECRET BODY", Priority.WARN, handler="t", dedupe_key="k:one")
+    clock.t += 3601
+    n.send("next", Priority.WARN, handler="t")
+    (line,) = _summary_lines(caplog)
+    assert "'k:one'" in line and "SECRET BODY" not in line
+
+
+def test_red_flood_is_bounded_and_cannot_starve_a_release_blocker(paths):
+    n, transport, clock = _capped(paths)
+    results = [_red(n, i) for i in range(12)]
+    assert results == [True] * 10 + [False] * 2, "the red bucket still bounds the flood"
+    # A release-style BLOCKER (not keyed red:) still goes out.
+    assert n.send("release 1.2.3 held", Priority.BLOCKER, handler="apis") is True
+    assert any("release 1.2.3 held" in m for m in transport.sent)
+
+
+def test_blocker_bucket_is_separate_and_bounded(paths):
+    n, transport, _ = _capped(paths)
+    results = [n.send(f"b{i}", Priority.BLOCKER, handler="apis") for i in range(21)]
+    assert results == [True] * 20 + [False]
+    # Red and standard buckets are untouched by it.
+    assert _red(n, 1) is True
+    assert n.send("warn", Priority.WARN, handler="t") is True
+
+
+def test_warn_bucket_is_not_spent_by_red_alerts(paths):
+    n, transport, _ = _capped(paths)
+    for i in range(10):
+        _red(n, i)
+    assert n.send("warn", Priority.WARN, handler="t") is True
+    assert n.send("decision", Priority.OPERATOR_DECISION, handler="t") is True
+
+
+def test_critical_is_exempt_from_other_buckets_but_bounded_by_its_own(paths):
+    n, transport, clock = _capped(paths)
+    for i in range(10):
+        n.send(f"warn {i}", Priority.WARN, handler="t")
+    assert n.send("one more warn", Priority.WARN, handler="t") is False
     for i in range(30):
         assert n.send(f"critical {i}", Priority.CRITICAL, handler="t") is True
     assert n.send("critical 30", Priority.CRITICAL, handler="t") is False
@@ -2678,22 +2715,28 @@ def test_critical_is_exempt_from_the_standard_cap_but_bounded_by_its_own(paths):
 
 def test_cap_environment_overrides_and_never_means_unlimited(paths, monkeypatch):
     monkeypatch.setenv("ATELES_NOTIFY_HOURLY_CAP", "2")
+    monkeypatch.setenv("ATELES_NOTIFY_BLOCKER_HOURLY_CAP", "3")
     n, transport, _ = _capped(paths)
-    results = [n.send(f"b{i}", Priority.BLOCKER) for i in range(4)]
-    assert results == [True, True, False, False]
-    for bad in ("0", "-5", "abc", "1.5", ""):
-        monkeypatch.setenv("ATELES_NOTIFY_HOURLY_CAP", bad)
-        assert notifier_mod._positive_int_env("ATELES_NOTIFY_HOURLY_CAP", 10) == 10
+    assert [n.send(f"w{i}", Priority.WARN) for i in range(4)] == [True, True, False, False]
+    assert [n.send(f"b{i}", Priority.BLOCKER) for i in range(5)] == [
+        True, True, True, False, False]
+    for name, default in (("ATELES_NOTIFY_HOURLY_CAP", 10),
+                          ("ATELES_NOTIFY_CRITICAL_HOURLY_CAP", 30),
+                          ("ATELES_NOTIFY_BLOCKER_HOURLY_CAP", 20)):
+        for bad in ("0", "-5", "abc", "1.5", "", "   "):
+            monkeypatch.setenv(name, bad)
+            assert notifier_mod._positive_int_env(name, default) == default
 
 
-def test_unreadable_counter_sends_nothing_but_critical_still_goes(paths):
-    n, transport, _ = _capped(paths)
+def test_unreadable_counter_drops_everything_but_critical(paths, caplog):
+    n, transport, clock = _capped(paths)
     n._cap_path().write_text("{not json")
+    assert n.send("warn", Priority.WARN, handler="t") is False
     assert n.send("blocker", Priority.BLOCKER, handler="t") is False
+    assert _red(n, 1) is False
     assert transport.sent == []
-    for bad in ('{"window_start": "x", "standard": 0, "critical": 0, "suppressed": 0}',
-                '{"window_start": 1, "standard": -1, "critical": 0, "suppressed": 0}',
-                '[]'):
+    for bad in ('{"window_start": "x", "standard": 0}',
+                '{"window_start": 1, "standard": -1}', '[]'):
         n._cap_path().write_text(bad)
         assert n.send("blocker", Priority.BLOCKER, handler="t") is False
     assert transport.sent == []
@@ -2701,23 +2744,48 @@ def test_unreadable_counter_sends_nothing_but_critical_still_goes(paths):
     assert len(transport.sent) == 1
 
 
+def test_unreadable_counter_is_logged_hourly_with_the_remedy(paths, caplog):
+    caplog.set_level("ERROR", logger="lib.notify.notifier")
+    n, transport, clock = _capped(paths)
+    n._cap_path().write_text("{not json")
+    for i in range(5):
+        n.send(f"w{i}", Priority.WARN, handler="t")
+    errors = [r.getMessage() for r in caplog.records if "send cap" in r.getMessage()]
+    assert len(errors) == 1 and "remove" in errors[0] and n._cap_path().name in errors[0]
+    clock.t += 3601
+    n.send("w", Priority.WARN, handler="t")
+    errors = [r.getMessage() for r in caplog.records if "send cap" in r.getMessage()]
+    assert len(errors) == 2, "still broken an hour later: logged again"
+
+
+def test_operator_view_names_an_unreadable_counter_and_marker(paths, capsys):
+    from lib.notify import held_view
+    n, _, _ = _capped(paths)
+    n._cap_path().write_text("garbage")
+    held_view.armed_path(n._digest_path).write_text("garbage")
+    held_view._print_notices(n._digest_path, False)
+    out = capsys.readouterr().out
+    assert "send-cap counter unreadable" in out and "armed-at marker unreadable" in out
+    assert "No held operator notices" not in out
+
+
 def test_capped_keyed_send_is_released_and_reports_after_the_window(paths):
     n, transport, clock = _capped(paths)
     for i in range(10):
-        n.send(f"blocker {i}", Priority.BLOCKER)
-    assert n.send("stuck pr", Priority.BLOCKER, dedupe_key="red:x") is False
-    assert n.is_dedupe_open("red:x") is False, "a suppressed alert must not read as reported"
+        n.send(f"warn {i}", Priority.WARN)
+    assert n.send("stuck", Priority.WARN, dedupe_key="k:x") is False
+    assert n.is_dedupe_open("k:x") is False, "a suppressed alert must not read as reported"
     clock.t += 3601
-    assert n.send("stuck pr", Priority.BLOCKER, dedupe_key="red:x") is True
-    assert n.is_dedupe_open("red:x") is True
+    assert n.send("stuck", Priority.WARN, dedupe_key="k:x") is True
+    assert n.is_dedupe_open("k:x") is True
 
 
 def test_cap_is_shared_by_a_second_process_over_the_same_files(paths):
     first, transport, clock = _capped(paths)
     for i in range(10):
-        first.send(f"blocker {i}", Priority.BLOCKER)
+        first.send(f"warn {i}", Priority.WARN)
     second, transport2, _ = _capped(paths, clock)
-    assert second.send("from another process", Priority.BLOCKER) is False
+    assert second.send("from another process", Priority.WARN) is False
     assert transport2.sent == []
 
 
@@ -2755,10 +2823,10 @@ def test_baseline_records_open_conditions_without_delivering(paths, caplog):
     assert n.send("new", Priority.BLOCKER, dedupe_key="red:new") is True
     assert n.send("already stuck", Priority.BLOCKER, dedupe_key="red:a") is False
     assert transport.sent == ["no key", "critical", "new"]
-    baseline = [r.getMessage() for r in caplog.records if "baseline" in r.getMessage()]
-    assert baseline == [
-        "[notify] baseline: 1 open condition(s) recorded as already reported, not announced",
-        "[notify] baseline: 2 open condition(s) recorded as already reported, not announced",
+    logged = [r.getMessage() for r in caplog.records if "baseline" in r.getMessage()]
+    assert logged == [
+        "[notify] baseline: key 'red:a' recorded as already reported, not announced",
+        "[notify] baseline: key 'red:b' recorded as already reported, not announced",
     ]
 
 
@@ -2781,7 +2849,7 @@ def test_baseline_window_is_configurable(paths, monkeypatch):
     assert notifier_mod._positive_int_env("ATELES_NOTIFY_BASELINE_SECONDS", 900) == 900
 
 
-def test_unwritable_armed_marker_is_restrictive(paths, monkeypatch, caplog):
+def test_unwritable_armed_marker_is_restrictive_and_not_journaled(paths, monkeypatch, caplog):
     caplog.set_level("ERROR", logger="lib.notify.notifier")
     from lib.notify import held_view
     real = held_view.atomic_write
@@ -2797,12 +2865,21 @@ def test_unwritable_armed_marker_is_restrictive(paths, monkeypatch, caplog):
     clock.t += 100_000  # far outside any window: still restrictive
     assert n.send("open", Priority.BLOCKER, dedupe_key="red:m") is False
     assert transport.sent == []
+    assert n.is_dedupe_open("red:m") is False, "held back, not recorded as reported"
     assert n.send("no key", Priority.BLOCKER) is True  # unkeyed sends are unaffected
+    assert n.send("open again", Priority.BLOCKER, dedupe_key="red:m") is False
     errors = [r.getMessage() for r in caplog.records if "armed-at" in r.getMessage()]
-    assert len(errors) == 1, "the marker problem is logged once"
+    # Once when armed, once an hour later; not once per send.
+    assert len(errors) == 2, "the marker problem is logged once an hour"
+    # After repair a fresh marker starts a new baseline, where the key is judged.
+    monkeypatch.setattr(held_view, "atomic_write", real)
+    clock.t += 100_000
+    held_view.armed_path(n._digest_path).unlink(missing_ok=True)
+    n.send("open", Priority.BLOCKER, dedupe_key="red:m")
+    assert transport.sent == ["no key"], "a fresh marker starts a new baseline"
 
 
-def test_unreadable_armed_marker_is_restrictive(paths):
+def test_unreadable_armed_marker_is_restrictive_and_not_journaled(paths):
     from lib.notify import held_view
     clock = _Clock()
     n, transport = _armed(paths, clock)
@@ -2810,6 +2887,7 @@ def test_unreadable_armed_marker_is_restrictive(paths):
     clock.t += 100_000
     assert n.send("open", Priority.BLOCKER, dedupe_key="red:m") is False
     assert transport.sent == []
+    assert n.is_dedupe_open("red:m") is False
 
 
 # ── Payment/consent handler exemption ────────────────────────────────────────
@@ -2827,11 +2905,11 @@ def test_monedula_alert_inside_the_baseline_window_is_delivered(paths):
     assert not [m for m in transport.sent if "stuck pr" in m]
 
 
-def test_monedula_alert_after_ten_standard_sends_is_delivered(paths):
+def test_monedula_alert_after_standard_sends_are_spent_is_delivered(paths):
     n, transport, clock = _capped(paths)
     for i in range(10):
-        assert n.send(f"routine {i}", Priority.BLOCKER, handler="apis") is True
-    assert n.send("another routine", Priority.BLOCKER, handler="apis") is False
+        assert n.send(f"routine {i}", Priority.WARN, handler="apis") is True
+    assert n.send("another routine", Priority.WARN, handler="apis") is False
     assert n.send("payment alert", Priority.BLOCKER, handler="monedula") is True
     assert any("payment alert" in m for m in transport.sent)
     assert not any("another routine" in m for m in transport.sent)
@@ -2846,6 +2924,6 @@ def test_monedula_is_bounded_by_the_critical_cap_not_unlimited(paths):
 def test_monedula_still_sends_when_the_counter_is_unreadable(paths):
     n, transport, _ = _capped(paths)
     n._cap_path().write_text("{not json")
-    assert n.send("routine", Priority.BLOCKER, handler="apis") is False
+    assert n.send("routine", Priority.WARN, handler="apis") is False
     assert n.send("payment alert", Priority.BLOCKER, handler="monedula") is True
     assert len(transport.sent) == 1
