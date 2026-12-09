@@ -44,7 +44,8 @@ Start from now: the first time a Notifier finds a transport configured it
 writes an armed-at marker beside the queue. For ATELES_NOTIFY_BASELINE_SECONDS
 (default 900) after it, a keyed send whose key is not yet journaled is recorded
 as already reported instead of delivered, so conditions already open when a
-channel was switched on are not announced. CRITICAL sends are exempt. No setting
+channel was switched on are not announced. CRITICAL sends and the payment/consent
+handler below are exempt. No setting
 here turns a channel on.
 
 All times are in the rubric's configured timezone (default: Europe/Madrid).
@@ -136,6 +137,12 @@ _SEND_CAP_WINDOW_SECONDS = 3600
 # After a transport is first found configured, keyed sends that were not already
 # journaled are recorded rather than delivered for this many seconds.
 DEFAULT_BASELINE_SECONDS = 900
+# Payment and consent alerts come from this handler. They are exempt from the
+# start-from-now baseline and from the standard hourly cap, and are counted
+# against the CRITICAL cap instead (operator ruling): a payment hold or consent
+# failure must never be swallowed because a channel was just armed or because
+# routine alerts used the hour's allowance.
+CAP_EXEMPT_HANDLERS = frozenset({"monedula"})
 BASELINE_SECONDS_ENV = "ATELES_NOTIFY_BASELINE_SECONDS"
 _WARNED_ENV: set[str] = set()
 
@@ -499,6 +506,7 @@ class Notifier:
         # Start from now: a condition that was already open when the channel was
         # switched on is recorded as reported, not announced. CRITICAL is exempt.
         if (dedupe_key and prio not in (Priority.INFO, Priority.CRITICAL)
+                and handler not in CAP_EXEMPT_HANDLERS
                 and self._in_baseline_window()
                 and dedupe_key not in self._dedupe_journal):
             self._record_baseline(dedupe_key, handler)
@@ -542,7 +550,8 @@ class Notifier:
             return result
 
         def deliver_now(text: str, force: bool) -> bool | SendResult:
-            if self._cap_applies(email_eligible) and not self._cap_reserve(prio):
+            if self._cap_applies(email_eligible) and not self._cap_reserve(
+                    prio, exempt=handler in CAP_EXEMPT_HANDLERS):
                 # Neither sent nor queued. A keyed one-shot is released so the
                 # condition can be reported once the window rolls; a retryable
                 # key stays pending for its owner to retry.
@@ -854,9 +863,14 @@ class Notifier:
             return fresh
         return {"window_start": float(start), **counts}
 
-    def _cap_reserve(self, prio: Priority) -> bool:
-        """Reserve one direct send; False when it must not be handed on."""
-        critical = prio == Priority.CRITICAL
+    def _cap_reserve(self, prio: Priority, exempt: bool = False) -> bool:
+        """Reserve one direct send; False when it must not be handed on.
+
+        ``exempt`` (a payment/consent handler) uses the CRITICAL bucket and its
+        fail-open posture: an unreadable counter must not hold such an alert.
+        Other CRITICAL sends keep the same fail-open posture as before.
+        """
+        critical = prio == Priority.CRITICAL or exempt
         kind = "critical" if critical else "standard"
         cap = (_positive_int_env(CRITICAL_HOURLY_CAP_ENV, DEFAULT_CRITICAL_HOURLY_CAP)
                if critical else _positive_int_env(HOURLY_CAP_ENV, DEFAULT_HOURLY_CAP))

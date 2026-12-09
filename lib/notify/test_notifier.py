@@ -2810,3 +2810,42 @@ def test_unreadable_armed_marker_is_restrictive(paths):
     clock.t += 100_000
     assert n.send("open", Priority.BLOCKER, dedupe_key="red:m") is False
     assert transport.sent == []
+
+
+# ── Payment/consent handler exemption ────────────────────────────────────────
+
+
+def test_monedula_alert_inside_the_baseline_window_is_delivered(paths):
+    clock = _Clock()
+    n, transport = _armed(paths, clock)
+    clock.t += 60
+    assert n.send("payment on hold", Priority.BLOCKER, handler="monedula",
+                  dedupe_key="monedula:wise_hold:a") is True
+    assert n.send("stuck pr", Priority.BLOCKER, handler="apis",
+                  dedupe_key="red:other") is False
+    assert [m for m in transport.sent if "payment on hold" in m]
+    assert not [m for m in transport.sent if "stuck pr" in m]
+
+
+def test_monedula_alert_after_ten_standard_sends_is_delivered(paths):
+    n, transport, clock = _capped(paths)
+    for i in range(10):
+        assert n.send(f"routine {i}", Priority.BLOCKER, handler="apis") is True
+    assert n.send("another routine", Priority.BLOCKER, handler="apis") is False
+    assert n.send("payment alert", Priority.BLOCKER, handler="monedula") is True
+    assert any("payment alert" in m for m in transport.sent)
+    assert not any("another routine" in m for m in transport.sent)
+
+
+def test_monedula_is_bounded_by_the_critical_cap_not_unlimited(paths):
+    n, transport, _ = _capped(paths)
+    results = [n.send(f"p{i}", Priority.BLOCKER, handler="monedula") for i in range(31)]
+    assert results == [True] * 30 + [False]
+
+
+def test_monedula_still_sends_when_the_counter_is_unreadable(paths):
+    n, transport, _ = _capped(paths)
+    n._cap_path().write_text("{not json")
+    assert n.send("routine", Priority.BLOCKER, handler="apis") is False
+    assert n.send("payment alert", Priority.BLOCKER, handler="monedula") is True
+    assert len(transport.sent) == 1
