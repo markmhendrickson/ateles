@@ -4450,6 +4450,8 @@ async def _run_skill_once(
                 github_delivery_contract=include_github_contract and not github_read_only,
                 # Lets a seated read-only run go to Fly with no Neotoma tools.
                 github_read_only=github_read_only,
+                # The full rule block is swapped for the short cloud list.
+                policy_prompt=policy_prompt,
             )
         except fly_runner.FlyIneligible as exc:
             _fly_reason = f"not eligible for Fly: {exc}"

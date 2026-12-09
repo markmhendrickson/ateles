@@ -2511,6 +2511,29 @@ def without_neotoma_mcp(provider: str, argv: list[str]) -> list[str]:
     return with_strict_mcp_config(out) if provider == "claude" else out
 
 
+def _limit_job_rules(policy_prompt: str, stdin: bytes, argv: list[str],
+                     system_prompt: str) -> tuple[bytes, list[str], str]:
+    """The job's input, argv and system prompt with only the cloud rule set in them.
+
+    ``FlyIneligible`` when the short list cannot be loaded or the full block
+    cannot be proven absent; the job then never goes to Fly."""
+    try:
+        from lib.daemon_runtime import cloud_rule_set as rules
+    except ImportError:
+        raise FlyIneligible("cloud rule set: the module lib/daemon_runtime/cloud_rule_set.py is not available; "
+                            "restore it from main") from None
+    try:
+        system_prompt, argv, stdin = rules.confine(
+            policy_prompt, system_prompt=system_prompt, argv=argv, stdin=stdin)
+        rules.check_no_foreign_rules(
+            [system_prompt, *argv, stdin.decode("utf-8", errors="replace")],
+            labels=["system prompt", *[f"argv[{i}]" for i in range(len(argv))], "input"])
+    except rules.CloudRuleSetError as exc:
+        raise FlyIneligible(
+            f"cloud rule set: {exc} (docs/cloud_rule_set.md)") from None
+    return stdin, argv, system_prompt
+
+
 def externalize_system_prompt(provider: str, argv: list[str]) -> tuple[list[str], str]:
     """Claude's ``--append-system-prompt <text>`` rewritten to
     ``--append-system-prompt-file <placeholder>``, and the text, which is
@@ -2682,6 +2705,7 @@ def build_job(
     github_delivery_contract: bool = False,
     github_read_only: bool = False,
     default_timeout: int | None = None,
+    policy_prompt: str = "",
 ) -> FlyJob:
     """Check eligibility and assemble the job, minus the GitHub token (which
     is minted at launch). Raises ``FlyIneligible`` with the reason.
@@ -2867,6 +2891,10 @@ def build_job(
                        codex_enabled_tools=codex_tools)  # fmt: skip
     # The system prompt leaves argv first, so its text is never read as a flag.
     argv, system_prompt = externalize_system_prompt(provider, argv)
+    # A Fly job is shown the short reviewed rule list, never the full rule block.
+    # The check below runs whether or not the caller named the block: a rule
+    # outside the list anywhere in the job refuses it.
+    stdin, argv, system_prompt = _limit_job_rules(policy_prompt, stdin, argv, system_prompt)
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
     if give_neotoma_tools:
