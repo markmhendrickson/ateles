@@ -433,6 +433,16 @@ def budget_path(main: Path) -> Path:
     return main.with_name(f"{main.stem}-email-budget.json")
 
 
+def send_cap_path(main: Path) -> Path:
+    """Hourly counter for direct sends, beside the queue like the budget."""
+    return main.with_name(f"{main.stem}-send-cap.json")
+
+
+def armed_path(main: Path) -> Path:
+    """Marker recording when a transport was first found configured."""
+    return main.with_name(f"{main.stem}-armed-at.json")
+
+
 def recovery_path(main: Path) -> Path:
     return main.with_name(f"{main.stem}-recovery.json")
 
