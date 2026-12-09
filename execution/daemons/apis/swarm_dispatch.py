@@ -6414,6 +6414,58 @@ class SwarmDispatcher:
         ) | set(path_required)
         return panel_finished_at_head(comments, head, required)
 
+    # Red alerts about a stuck pull request carry a persisted dedupe key, so a
+    # restart does not announce them again. The in-process flags stay as the
+    # cheap first check; the notifier's journal is what survives a restart.
+
+    @staticmethod
+    def _red_key(kind: str, memo_key: str) -> str:
+        return f"red:{kind}:{memo_key}"
+
+    def _red_alert_open(self, kind: str, memo_key: str) -> bool:
+        """True when this red condition was already reported (journaled)."""
+        check = getattr(self.notifier, "is_dedupe_open", None)
+        if check is None:
+            return False
+        try:
+            return check(self._red_key(kind, memo_key)) is True
+        except Exception:  # noqa: BLE001 - a broken check must not stop a sweep
+            return False
+
+    def _resolve_red_alerts(
+        self,
+        kind: str,
+        repository: str,
+        active: set[str],
+        known: list[str],
+        forget,
+    ) -> None:
+        """Re-arm red conditions of ``repository`` that no longer hold.
+
+        ``active`` are the conditions still present after a successful scan,
+        ``known`` the in-process flags, ``forget`` drops one. A journaled key
+        whose condition is gone is cleared, so a recurrence reports again.
+        """
+        scope = f"{repository}#"
+        stale = {k for k in known if k.startswith(scope) and k not in active}
+        listing = getattr(self.notifier, "dedupe_keys_with_prefix", None)
+        head = self._red_key(kind, "")
+        try:
+            if listing is not None:
+                stale |= {
+                    k[len(head):]
+                    for k in listing(self._red_key(kind, scope))
+                    if k[len(head):] not in active
+                }
+            for memo_key in stale:
+                forget(memo_key)
+                self.notifier.clear_dedupe(self._red_key(kind, memo_key))
+        except Exception as exc:  # noqa: BLE001 - fail-open like the sweeps
+            log.warning(
+                f"[{DAEMON_NAME}] could not re-arm resolved {kind} alerts "
+                f"for {repository} ({exc})"
+            )
+
     async def resume_stalled_reviews(self, repositories: list[str]) -> dict:
         """Re-dispatch open PRs whose review died without leaving any marker.
 
@@ -6468,6 +6520,12 @@ class SwarmDispatcher:
                 continue
 
             summary["scanned"] += len(candidates)
+            self._resolve_red_alerts(
+                "stalled-review", repository,
+                {f"{repository}#{int(pr.get('number'))}" for pr in candidates},
+                list(self._stall_escalated),
+                lambda k: self._stall_escalated.pop(k, None),
+            )
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6503,15 +6561,17 @@ class SwarmDispatcher:
                             f"no formal review after {attempts} re-dispatches — "
                             "not retrying. Operator attention needed."
                         )
-                        self.notifier.send(
-                            f"🔴 {ref} has no formal review after {attempts} "
-                            "automatic re-dispatches. The review agent is failing "
-                            "on this PR — check the apis log for why. Merge is "
-                            "blocked until a review lands.",
-                            priority=Priority.BLOCKER,
-                        )
                         self._stall_escalated[ref] = True
-                        summary["escalated"] += 1
+                        if not self._red_alert_open("stalled-review", ref):
+                            self.notifier.send(
+                                f"🔴 {ref} has no formal review after {attempts} "
+                                "automatic re-dispatches. The review agent is failing "
+                                "on this PR — check the apis log for why. Merge is "
+                                "blocked until a review lands.",
+                                priority=Priority.BLOCKER,
+                                dedupe_key=self._red_key("stalled-review", ref),
+                            )
+                            summary["escalated"] += 1
                     continue
 
                 log.warning(
@@ -6603,6 +6663,16 @@ class SwarmDispatcher:
                 continue
 
             summary["scanned"] += len(candidates)
+            self._resolve_red_alerts(
+                "revision", repository,
+                {
+                    f"{repository}#{int(pr.get('number'))}"
+                    f"@{((pr.get('head') or {}).get('sha')) or ''}"
+                    for pr in candidates
+                },
+                list(self._revision_escalated),
+                lambda k: self._revision_escalated.pop(k, None),
+            )
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6632,18 +6702,20 @@ class SwarmDispatcher:
                             f"after {attempts} re-dispatches against {head_sha[:8]} "
                             "— not retrying. Operator attention needed."
                         )
-                        self.notifier.send(
-                            f"🔴 {ref}: the author pushed a revision answering the "
-                            f"requested changes, but {attempts} automatic "
-                            "re-reviews failed to produce a verdict. The PR is "
-                            "stuck at CHANGES_REQUESTED with its feedback already "
-                            "addressed — check the apis log for why the panel "
-                            "cannot complete.",
-                            priority=Priority.BLOCKER,
-                            handler=DAEMON_NAME,
-                        )
                         self._revision_escalated[key] = True
-                        summary["escalated"] += 1
+                        if not self._red_alert_open("revision", key):
+                            self.notifier.send(
+                                f"🔴 {ref}: the author pushed a revision answering the "
+                                f"requested changes, but {attempts} automatic "
+                                "re-reviews failed to produce a verdict. The PR is "
+                                "stuck at CHANGES_REQUESTED with its feedback already "
+                                "addressed — check the apis log for why the panel "
+                                "cannot complete.",
+                                priority=Priority.BLOCKER,
+                                handler=DAEMON_NAME,
+                                dedupe_key=self._red_key("revision", key),
+                            )
+                            summary["escalated"] += 1
                     continue
 
                 log.warning(
@@ -6831,6 +6903,7 @@ class SwarmDispatcher:
                 continue
 
             report["scanned"] += 1
+            active_alerts: set[str] = set()
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6856,8 +6929,11 @@ class SwarmDispatcher:
                         }
                     )
                     notify_key = f"{ref}:unreviewed"
+                    active_alerts.add(notify_key)
                     if not self._approved_escalated.get(notify_key):
                         self._approved_escalated[notify_key] = True
+                        if self._red_alert_open("approved", notify_key):
+                            continue
                         report["escalated"] += 1
                         self.notifier.send(
                             f"🔴 {ref} has NO FORMAL REVIEW and an empty "
@@ -6875,6 +6951,7 @@ class SwarmDispatcher:
                             f"comments before trusting it. {pr.get('html_url', '')}",
                             priority=Priority.BLOCKER,
                             handler=DAEMON_NAME,
+                            dedupe_key=self._red_key("approved", notify_key),
                         )
                     continue
 
@@ -6915,9 +6992,12 @@ class SwarmDispatcher:
                 if not (stale or rotted):
                     continue
                 notify_key = f"{ref}:{state}"
+                active_alerts.add(notify_key)
                 if self._approved_escalated.get(notify_key):
                     continue
                 self._approved_escalated[notify_key] = True
+                if self._red_alert_open("approved", notify_key):
+                    continue
                 report["escalated"] += 1
                 if state == "dirty":
                     message = (
@@ -6939,8 +7019,18 @@ class SwarmDispatcher:
                         f"day it can rot into a conflict. {pr.get('html_url', '')}"
                     )
                 self.notifier.send(
-                    message, priority=Priority.BLOCKER, handler=DAEMON_NAME
+                    message,
+                    priority=Priority.BLOCKER,
+                    handler=DAEMON_NAME,
+                    dedupe_key=self._red_key("approved", notify_key),
                 )
+            # A PR that merged, closed, left the stale/rotted states, or changed
+            # state no longer holds its old alert; a recurrence reports again.
+            self._resolve_red_alerts(
+                "approved", repository, active_alerts,
+                list(self._approved_escalated),
+                lambda k: self._approved_escalated.pop(k, None),
+            )
 
         if report["approved_unmerged"]:
             log.info(
@@ -7154,6 +7244,9 @@ class SwarmDispatcher:
                     f"'{lens}' still produced no verdict after "
                     f"{attempts} re-dispatches — not retrying."
                 )
+                escalated.add(lens)
+                if self._red_alert_open("missing-lens", f"{ref}:{lens}"):
+                    continue
                 self.notifier.send(
                     f"🔴 {ref}: the '{lens}' lens has produced no verdict "
                     f"after {attempts} automatic re-dispatches. The panel "
@@ -7161,8 +7254,8 @@ class SwarmDispatcher:
                     "only on this. A green CI gate is NOT a substitute — "
                     "the lens verdict is still required.",
                     priority=Priority.BLOCKER,
+                    dedupe_key=self._red_key("missing-lens", f"{ref}:{lens}"),
                 )
-                escalated.add(lens)
                 summary["escalated"] += 1
                 continue
 
@@ -7182,6 +7275,10 @@ class SwarmDispatcher:
                     f"'{lens}' re-dispatch failed ({exc})",
                     exc_info=True,
                 )
+
+    def _forget_missing_lens_alert(self, memo_key: str) -> None:
+        ref, _, lens = memo_key.rpartition(":")
+        self._missing_lens_escalated.get(ref, set()).discard(lens)
 
     async def resume_missing_lens_reviews(self, repositories: list[str]) -> dict:
         """Re-dispatch a lens that never answered on an otherwise-clear panel.
@@ -7230,6 +7327,20 @@ class SwarmDispatcher:
                 )
                 continue
 
+            self._resolve_red_alerts(
+                "missing-lens", repository,
+                {
+                    f"{repository}#{int(pr.get('number'))}:{lens}"
+                    for pr, lenses in candidates
+                    for lens in lenses
+                },
+                [
+                    f"{ref}:{lens}"
+                    for ref, flagged in self._missing_lens_escalated.items()
+                    for lens in flagged
+                ],
+                self._forget_missing_lens_alert,
+            )
             for pr, lenses in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
