@@ -162,12 +162,24 @@ def test_a_recipient_id_stranding_detail_has_no_raw_value(monkeypatch):
 NO_SILENCE = {"silence_start": "", "silence_end": "", "timezone": "Europe/Madrid"}
 
 
+def _past_baseline(n):
+    """These tests are about delivery, not start-from-now: arm the notifier long ago."""
+    import json
+
+    from lib.notify import held_view
+
+    held_view.atomic_write(
+        held_view.armed_path(n._digest_path), json.dumps({"armed_at": 0})
+    )
+
+
 def _real_notifier(monkeypatch, tmp_path):
     from lib.notify import Notifier
     from lib.notify import notifier as notifier_mod
 
     n = Notifier(rubric=NO_SILENCE)
     n._digest_path = tmp_path / "held.json"
+    _past_baseline(n)
     delivered: list[str] = []
     monkeypatch.setattr(
         n,
