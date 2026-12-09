@@ -205,12 +205,21 @@ for any other key its first segment plus `#` and the first eight hex characters
 of its SHA-256 (for example `monedula:#1a2b3c4d`), so logs never carry the
 obligation or account ids a key may embed.
 
-Red alerts about stuck pull requests also carry a persisted dedupe key
+Red alerts about stuck pull requests from three sweeps (stalled review,
+unactioned revision, approved-and-unmerged) also carry a persisted dedupe key
 (`red:<kind>:...`), so restarting a daemon does not repeat them. The key is
 cleared only when a complete, successful read shows the condition resolved. In
-all four sweeps (stalled review, unactioned revision, approved-and-unmerged,
-missing lens), a pass that failed a per-PR read, could not read a merge state or
-head time, could not read a PR's parent-issue label, or listed a full page of
-open PRs (100, so more may follow) neither raises nor clears alerts for that
-repository. A repository with 100 or more open PRs therefore never has its keys
-cleared by these sweeps until it has fewer.
+those three sweeps, a pass that failed a per-PR read, could not read a merge
+state or head time, could not read a PR's parent-issue label, could not read a
+deferral-comment thread to its last page, met an unreadable update time, or
+listed a full page of open PRs (100, so more may follow) neither raises nor
+clears alerts for that repository. A repository with 100 or more open PRs
+therefore never has its keys cleared by these sweeps until it has fewer.
+
+The missing-lens alert (a review lens that produced no verdict after its
+automatic re-runs) is NOT yet persisted. It is remembered only in the daemon's
+memory, so it can be announced again after a restart. It carries no dedupe key,
+so the start-from-now window does not hold it back either: one that is open when
+a channel is switched on can be announced in the first 15 minutes. What bounds
+it is the hourly cap (the "other BLOCKER" allowance, 20 an hour). Persisting it
+is a follow-up.

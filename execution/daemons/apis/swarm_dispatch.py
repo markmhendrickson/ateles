@@ -7061,13 +7061,15 @@ class SwarmDispatcher:
                 if rotted:
                     report["rotted"] += 1
 
-                if not (stale or rotted):
-                    continue
                 if state == "unknown":
                     # GitHub had not computed mergeability, or the detail read
                     # failed. That is no new condition: do not raise one, and do
-                    # not clear what was already reported for this PR.
+                    # not clear what was already reported for this PR. Checked
+                    # before the age test: a young PR already reported as
+                    # conflicting is just as unknown this pass.
                     unreadable_refs.append(f"{ref}:")
+                    continue
+                if not (stale or rotted):
                     continue
                 notify_key = f"{ref}:{state}"
                 active_alerts.add(notify_key)
@@ -7324,10 +7326,6 @@ class SwarmDispatcher:
             attempts = per_lens.get(lens, 0)
 
             if attempts >= max_retries:
-                if not self._red_alert_due(
-                    "missing-lens", f"{ref}:{lens}", lens in escalated
-                ):
-                    continue
                 log.error(
                     f"[{DAEMON_NAME}] {sweep}: {ref} lens "
                     f"'{lens}' still produced no verdict after "
@@ -7340,11 +7338,9 @@ class SwarmDispatcher:
                     "only on this. A green CI gate is NOT a substitute — "
                     "the lens verdict is still required.",
                     priority=Priority.BLOCKER,
-                    dedupe_key=self._red_key("missing-lens", f"{ref}:{lens}"),
                 )
-                if self._red_alert_settled("missing-lens", f"{ref}:{lens}"):
-                    escalated.add(lens)
-                    summary["escalated"] += 1
+                escalated.add(lens)
+                summary["escalated"] += 1
                 continue
 
             log.warning(
@@ -7363,10 +7359,6 @@ class SwarmDispatcher:
                     f"'{lens}' re-dispatch failed ({exc})",
                     exc_info=True,
                 )
-
-    def _forget_missing_lens_alert(self, memo_key: str) -> None:
-        ref, _, lens = memo_key.rpartition(":")
-        self._missing_lens_escalated.get(ref, set()).discard(lens)
 
     async def resume_missing_lens_reviews(self, repositories: list[str]) -> dict:
         """Re-dispatch a lens that never answered on an otherwise-clear panel.
@@ -7415,20 +7407,6 @@ class SwarmDispatcher:
                 )
                 continue
 
-            self._resolve_red_alerts(
-                "missing-lens", repository,
-                {
-                    f"{repository}#{int(pr.get('number'))}:{lens}"
-                    for pr, lenses in candidates
-                    for lens in lenses
-                },
-                [
-                    f"{ref}:{lens}"
-                    for ref, flagged in self._missing_lens_escalated.items()
-                    for lens in flagged
-                ],
-                self._forget_missing_lens_alert,
-            )
             for pr, lenses in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -7470,16 +7448,13 @@ class SwarmDispatcher:
         long-settled hold and re-dispatch a lens that has since reported.
         """
         out: list[tuple[dict, list[str]]] = []
-        self._scan_begin("missing-lens", repository)
         async with httpx.AsyncClient(timeout=30) as client:
-            listed = await self._list_open_prs(
+            for pr in await self._list_open_prs(
                 client,
                 repository,
                 source="resume_missing_lens_reviews",
                 per_page=50,
-            )
-            self._scan_note_list("missing-lens", repository)
-            for pr in listed:
+            ):
                 if pr.get("draft"):
                     continue
                 number = int(pr.get("number"))
@@ -7492,7 +7467,6 @@ class SwarmDispatcher:
                         f"[{DAEMON_NAME}] missing-lens sweep: could not read "
                         f"comments on {repository}#{number} ({exc}) — skipping"
                     )
-                    self._scan_note_incomplete("missing-lens", repository)
                     continue
                 latest = latest_aggregation_comment(comments)
                 if not latest:
@@ -7526,10 +7500,6 @@ class SwarmDispatcher:
                         self._pr_trigger_from_api(repository, pr),
                         comments, head, required,
                     )
-                    if stranded is None:
-                        # The carry inputs were unreadable: unknown, so the
-                        # PR's alert keys must survive this pass.
-                        self._scan_note_incomplete("missing-lens", repository)
                     for lens in stranded or []:
                         if lens not in lenses:
                             lenses.append(lens)
