@@ -47,14 +47,6 @@ child's user and answers only the MCP route and one uploaded file's bytes by
 id; a web fetch is a plain GET, which the MCP route refuses. This holds by
 construction; it would not for a role with a shell, which stays refused.
 
-## Risk that remains (accepted in the ruling)
+## Before switching it on
 
-- Data read from Neotoma can leave in the text of a search query or fetch URL,
-  and a fetched page can steer what the model reads. The read list and the
-  absence of writes bound what can be changed, not what can be read or sent.
-  The server-side per-role read limit is the real control.
-- The child's own Claude login credential is in its process environment. The
-  path denials and the lack of a shell keep it out of reach; a flaw in those
-  rules combined with web egress would be a leak that the no-network class
-  does not have.
-- Reads stay within the role's Neotoma grant; a broad grant is a broad exposure.
+It is off by default and has a security prerequisite: do not switch it on until the operator has recorded that the prerequisite is met. The details of that review are kept in the private task record, not here.
