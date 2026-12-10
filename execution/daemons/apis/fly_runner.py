@@ -2387,6 +2387,60 @@ def cloud_neotoma_tools_allowed(provider: str, role_tools: Any) -> bool:
         for tool in role_tools)
 
 
+# Operator ruling 2026-12-10: a Fly job may hold Neotoma READ tools beside web
+# search while a per-role read limit is built on the Neotoma side. Off unless
+# this variable is exactly "1" (read at each build, so flipping it needs no
+# code change and merging changes nothing). A role with a shell never gets
+# Neotoma tools, switch or no switch.
+CLOUD_WEB_NEOTOMA_READS_ENV = "APIS_FLY_CLOUD_WEB_NEOTOMA_READS"
+CLOUD_WEB_TOOLS = frozenset({"WebSearch", "WebFetch"})
+# The only built-ins such a role may hold beside the web tools: none runs a
+# command, writes a file or starts another agent.
+CLOUD_WEB_READ_BUILTINS = frozenset({"Read", "Grep", "Glob", "LS"})
+# The only Neotoma tools such a job may hold, by bare name. An explicit list:
+# no wildcard, no prefix. A tool not named here (any write, any new tool) is a no.
+CLOUD_NEOTOMA_READ_TOOLS = frozenset({
+    "retrieve_entities", "retrieve_entity_by_identifier", "retrieve_entity_snapshot",
+    "retrieve_related_entities", "retrieve_graph_neighborhood", "retrieve_field_provenance",
+    "list_entity_types", "describe_entity_type", "get_entity_type_counts",
+    "list_observations", "list_relationships", "get_relationship_snapshot",
+    "list_relationship_types", "list_timeline_events", "list_recent_changes",
+    "get_session_identity"})
+_CLOUD_NEOTOMA_PREFIX = f"mcp__{CODEX_NEOTOMA_SERVER}__"
+
+
+def cloud_web_neotoma_reads_enabled() -> bool:
+    """True only when the operator switched the web-with-reads class on."""
+    return os.environ.get(CLOUD_WEB_NEOTOMA_READS_ENV) == "1"
+
+
+def cloud_web_neotoma_read_names(provider: str, role_tools: Any) -> tuple[str, ...]:
+    """The Neotoma read tools (bare names, in order, no repeats) of a role that
+    may hold them beside web search, or ``()`` when it may not. Every entry must
+    be a bare ``Read``/``Grep``/``Glob``/``LS``, a bare ``WebSearch``/``WebFetch``
+    or one named Neotoma read tool, with at least one web tool and one read
+    tool. A shell in any form, a subagent or skill tool, a file-writing tool, a
+    Neotoma write, a wildcard, a scoped rule, an unknown entry, and a list that is
+    missing, empty or malformed are each a no."""
+    if provider != "claude" or not isinstance(role_tools, (list, tuple)) or not role_tools:
+        return ()
+    names: list[str] = []
+    web = False
+    for tool in role_tools:
+        if not isinstance(tool, str):
+            return ()
+        if tool in CLOUD_WEB_TOOLS:
+            web = True
+        elif tool in CLOUD_WEB_READ_BUILTINS:
+            continue
+        elif (tool.startswith(_CLOUD_NEOTOMA_PREFIX)
+              and tool[len(_CLOUD_NEOTOMA_PREFIX):] in CLOUD_NEOTOMA_READ_TOOLS):
+            names.append(tool[len(_CLOUD_NEOTOMA_PREFIX):])
+        else:
+            return ()
+    return tuple(dict.fromkeys(names)) if web else ()
+
+
 def with_strict_mcp_config(argv: list[str]) -> list[str]:
     """A Claude argv carrying ``--strict-mcp-config`` exactly once, so the CLI
     reads no MCP configuration but the one the job names."""
@@ -2411,20 +2465,10 @@ _CONFINED_CLAUDE_OPTIONS = {
     "--strict-mcp-config": 0, "--allowed-tools": 1, "--disallowed-tools": 1}
 
 
-def confined_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
-    """The argv of a Claude Fly job whose child is given Neotoma tools, with
-    every other capability removed. ``--allowed-tools`` only preapproves, so:
-
-    ``--tools`` names exactly the role's built-in tools (empty if it has none),
-    ``--disallowed-tools`` denies the shell, web and subagent tools as well, and
-    reading ``CLOUD_CONFINED_DENIED_PATHS``,
-    ``--setting-sources ""`` loads no user, project or local settings, so a
-    checkout adds no permission, hook or plugin,
-    ``--disable-slash-commands`` loads no skill, and ``--strict-mcp-config``
-    reads no MCP server but the job's own.
-
-    Raises ``FlyConfigInvalid`` (a refusal, never a local run) for an argv
-    carrying any option not listed in ``_CONFINED_CLAUDE_OPTIONS``."""
+def _confined_base(argv: list[str]) -> tuple[list[str], list[str]]:
+    """The argv's permitted options (less its own ``--disallowed-tools`` and
+    ``--strict-mcp-config``) and the denials it carried. Raises
+    ``FlyConfigInvalid`` for any option not in ``_CONFINED_CLAUDE_OPTIONS``."""
     out = argv[:1]
     denied: list[str] = []
     i = 1
@@ -2442,12 +2486,61 @@ def confined_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
         elif option != "--strict-mcp-config":
             out += argv[i:i + 1 + values]
         i += 1 + values
+    return out, denied
+
+
+def confined_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
+    """The argv of a Claude Fly job whose child is given Neotoma tools, with
+    every other capability removed. ``--allowed-tools`` only preapproves, so:
+
+    ``--tools`` names exactly the role's built-in tools (empty if it has none),
+    ``--disallowed-tools`` denies the shell, web and subagent tools as well, and
+    reading ``CLOUD_CONFINED_DENIED_PATHS``,
+    ``--setting-sources ""`` loads no user, project or local settings, so a
+    checkout adds no permission, hook or plugin,
+    ``--disable-slash-commands`` loads no skill, and ``--strict-mcp-config``
+    reads no MCP server but the job's own.
+
+    Raises ``FlyConfigInvalid`` (a refusal, never a local run) for an argv
+    carrying any option not listed in ``_CONFINED_CLAUDE_OPTIONS``."""
+    out, denied = _confined_base(argv)
     builtins = dict.fromkeys(t for t in role_tools if t in CLOUD_NO_NETWORK_TOOLS)
     return [
         *out, "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
         "--tools", ",".join(builtins),
         "--disallowed-tools", ",".join(dict.fromkeys(
             [*denied, *CLOUD_CONFINED_DENIED_TOOLS, *CLOUD_CONFINED_DENIED_PATHS]))]
+
+
+# Denied to a child that holds both web tools and Neotoma reads: everything the
+# confined child is denied except the web tools, plus the file-writing tools.
+CLOUD_WEB_CONFINED_DENIED_TOOLS = (
+    *(t for t in CLOUD_CONFINED_DENIED_TOOLS if t not in CLOUD_WEB_TOOLS),
+    "Edit", "Write", "NotebookEdit", "MultiEdit")
+
+
+def confined_web_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
+    """The argv of a Claude Fly job that holds web tools and Neotoma READ tools
+    (``cloud_web_neotoma_read_names``), and nothing else.
+
+    Same confinement as ``confined_claude_argv`` (no settings, no skills, only
+    the job's MCP server, the same unreadable paths), except that ``--tools``
+    names the role's ``Read``/``Grep``/``Glob``/``LS`` and web tools, shell,
+    subagent and file-writing tools are denied by name, and ``--allowed-tools``
+    is replaced by exactly the role's validated rules, so a wider preapproval in
+    the command cannot survive. The signing proxy enforces the Neotoma read list
+    again, outside the child. Raises ``FlyConfigInvalid`` as above."""
+    out, denied = _confined_base(argv)
+    out = [a for i, a in enumerate(out) if a != "--allowed-tools"
+           and not (i > 0 and out[i - 1] == "--allowed-tools")]
+    builtins = dict.fromkeys(
+        t for t in role_tools if t in CLOUD_WEB_READ_BUILTINS or t in CLOUD_WEB_TOOLS)
+    return [
+        *out, "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+        "--tools", ",".join(builtins),
+        "--allowed-tools", ",".join(dict.fromkeys(role_tools)),
+        "--disallowed-tools", ",".join(dict.fromkeys(
+            [*denied, *CLOUD_WEB_CONFINED_DENIED_TOOLS, *CLOUD_CONFINED_DENIED_PATHS]))]
 
 
 def without_ambient_mcp_config(provider: str, argv: list[str]) -> list[str]:
@@ -2808,11 +2901,21 @@ def build_job(
             "key); the shared daemon bearer never leaves the Mac"
         )
     tools_allowed = cloud_neotoma_tools_allowed(provider, role_tools)
+    # Web search with Neotoma reads (off unless the operator switched it on): only
+    # through the signing proxy with the role's key, never a static token, and
+    # only where the role was granted Neotoma tools and the command has a slot.
+    web_read_names: tuple[str, ...] = ()
+    if (not tools_allowed and cloud_web_neotoma_reads_enabled() and jwk_text
+            and neotoma_tools_granted and not owns_pending_gate
+            and mcp_config_slot(cmd, mcp_config_path) is not None):
+        web_read_names = cloud_web_neotoma_read_names(provider, role_tools)
+    web_reads = bool(web_read_names)
+    tools_allowed = tools_allowed or web_reads
     give_neotoma_tools = tools_allowed and not owns_pending_gate
     # With no tools to give, the role's static token stays home. A seated run
     # of an allowed role keeps it only when there is no key to sign the
-    # runner's own record with.
-    if not tools_allowed or (owns_pending_gate and jwk_text):
+    # runner's own record with. A job holding web tools never carries it.
+    if not tools_allowed or web_reads or (owns_pending_gate and jwk_text):
         own_token = ""
     if jwk_text:
         secrets[AAUTH_JWK_JOB_NAME] = jwk_text
@@ -2897,7 +3000,9 @@ def build_job(
     stdin, argv, system_prompt = _limit_job_rules(policy_prompt, stdin, argv, system_prompt)
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
-    if give_neotoma_tools:
+    if web_reads:
+        argv = confined_web_claude_argv(argv, role_tools)
+    elif give_neotoma_tools:
         argv = confined_claude_argv(argv, role_tools)
     else:
         argv = without_ambient_mcp_config(provider, without_neotoma_mcp(provider, argv))
@@ -2942,7 +3047,7 @@ def build_job(
             neotoma_mcp or (own_token and MCP_CONFIG_PLACEHOLDER in argv)),
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
-                               ) if codex_proxy else None,
+                               ) if codex_proxy else (web_read_names or None),
         probe_env_names=probe,
         system_prompt=system_prompt,
         delivery=delivery,
@@ -3015,7 +3120,9 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
         "probe_env_names": job.probe_env_names,
         **({"neotoma_mcp": job.neotoma_mcp} if job.neotoma_mcp else {}),
         **({"neotoma_tool_allowlist": job.neotoma_tool_allowlist}
-           if job.provider == "codex" and job.neotoma_mcp == "proxy" else {}),
+           if job.neotoma_mcp == "proxy" and (
+               job.provider == "codex" or isinstance(job.neotoma_tool_allowlist, tuple))
+           else {}),
         **({"delivery": job.delivery} if job.delivery is not None else {}),
     }
     if job.provider == "claude" and job.login:
