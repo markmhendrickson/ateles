@@ -208,7 +208,7 @@ def _claude_cmd(*extra: str) -> list[str]:
     return ["/opt/homebrew/bin/claude", "--print", "--mcp-config", MCP_PATH, *extra]
 
 
-def _build(provider="claude", *, cmd=None, **kw):
+def _build(provider="claude", *, cmd=None, role="lanius", **kw):
     if cmd is None:
         cmd = {"claude": _claude_cmd(),
                "codex": ["/x/codex", "exec", "--ephemeral", "-"],
@@ -216,7 +216,7 @@ def _build(provider="claude", *, cmd=None, **kw):
     kw.setdefault("neotoma_tools_granted", True)
     kw.setdefault("neotoma_tool_grant", {"mcpsrv_neotoma": None})
     return fly_runner.build_job(
-        provider=provider, role="lanius", cmd=cmd, stdin=b"the task", timeout=60,
+        provider=provider, role=role, cmd=cmd, stdin=b"the task", timeout=60,
         repository="owner/repo", github_requested=True,
         mcp_config_path=MCP_PATH if provider == "claude" else None, **kw)  # fmt: skip
 
@@ -785,19 +785,22 @@ def test_the_note_does_not_change_what_a_report_line_parser_reads(fly_env, seam,
     assert swarm_dispatch.parse_gate_verdict(result.stdout) == "blocked"
 
 
-# ── Web search with Neotoma READ tools (operator ruling 2026-12-10) ─────────
+# ── Web search with Neotoma read tools, for the roles the operator names ────
 #
-# Off unless APIS_FLY_CLOUD_WEB_NEOTOMA_READS is exactly "1". A role with a
-# shell never gets Neotoma tools either way.
+# APIS_FLY_CLOUD_WEB_NEOTOMA_READS is a comma-separated list of exact role
+# names. Unset, empty or malformed means no role. A role with a shell never
+# gets Neotoma tools, named or not.
 
 NEO = "mcp__mcpsrv_neotoma__"
 WEB_READ = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities", NEO + "list_entity_types"]
 SWITCH = fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV
+READ_NAMES = ("retrieve_entities", "list_entity_types")
 
 
 @pytest.fixture
 def web_reads_on(monkeypatch):
-    monkeypatch.setenv(SWITCH, "1")
+    """The role the generic builds use (``lanius``) is named."""
+    monkeypatch.setenv(SWITCH, "lanius")
 
 
 @pytest.fixture(autouse=True)
@@ -805,29 +808,59 @@ def _web_reads_default_off(monkeypatch):
     monkeypatch.delenv(SWITCH, raising=False)
 
 
-def test_the_switch_is_off_in_code():
-    assert fly_runner.cloud_web_neotoma_reads_enabled() is False
+def _build_as(fly_env, role, tools, **kw):
+    """A build for another role, with that role's key file in place."""
+    key = _valid_role_jwk()
+    key["sub"] = f"{role}@ateles-swarm"
+    (fly_env / "keys" / f"{role}.jwk.json").write_text(json.dumps(key))
+    return _build(role=role, role_tools=tools, **kw)
 
 
-@pytest.mark.parametrize("value", ["", "0", "true", "yes", "on", "1 ", "2"])
-def test_only_the_exact_value_one_turns_the_switch_on(monkeypatch, value):
+def test_the_switch_names_nobody_in_code():
+    assert fly_runner.cloud_web_neotoma_reads_roles() == frozenset()
+    assert fly_runner.cloud_web_neotoma_reads_enabled("lanius") is False
+
+
+@pytest.mark.parametrize("value", [
+    "", "1", "0", "true", "*", "all", "waxwing,all", "waxwing,*", "waxwing,", ",waxwing",
+    "waxwing,,pavo", "waxwing, pavo", " waxwing", "waxwing ", "Waxwing", "waxwing;pavo",
+    "waxwing pavo", "wax*", "waxwing,1",
+])  # fmt: skip
+def test_an_unset_empty_or_malformed_value_names_nobody(monkeypatch, value):
     monkeypatch.setenv(SWITCH, value)
-    assert fly_runner.cloud_web_neotoma_reads_enabled() is False
+    assert fly_runner.cloud_web_neotoma_reads_roles() == frozenset()
+    assert fly_runner.cloud_web_neotoma_reads_enabled("waxwing") is False
+    assert fly_runner.cloud_web_neotoma_reads_enabled("lanius") is False
 
 
-def test_a_web_and_reads_role_gets_no_neotoma_tools_while_the_switch_is_off(logins):
+@pytest.mark.parametrize(("value", "named"), [
+    ("waxwing", {"waxwing"}), ("waxwing,pavo", {"waxwing", "pavo"}),
+    ("waxwing,waxwing", {"waxwing"}),
+])  # fmt: skip
+def test_a_list_of_exact_role_names_names_exactly_those(monkeypatch, value, named):
+    monkeypatch.setenv(SWITCH, value)
+    assert fly_runner.cloud_web_neotoma_reads_roles() == frozenset(named)
+    assert fly_runner.cloud_web_neotoma_reads_enabled("lanius") is False
+    assert all(fly_runner.cloud_web_neotoma_reads_enabled(r) for r in named)
+
+
+def test_a_named_role_gets_no_neotoma_tools_while_the_switch_is_unset(logins):
     _assert_no_neotoma_tools(_build(role_tools=WEB_READ))
 
 
-def test_a_web_and_reads_role_gets_the_proxy_with_only_its_reads_when_on(logins, web_reads_on):
+@pytest.mark.parametrize("value", ["", "1", "*", "all", "waxwing", "waxwing,pavo"])
+def test_a_role_not_named_is_unchanged(logins, monkeypatch, value):
+    monkeypatch.setenv(SWITCH, value)
+    _assert_no_neotoma_tools(_build(role_tools=WEB_READ))
+
+
+def test_a_named_role_gets_the_proxy_with_only_its_reads(logins, web_reads_on):
     job = _build(role_tools=WEB_READ)
     assert job.neotoma_mcp == "proxy"
     assert job.neotoma_tools_unavailable is False
-    assert job.neotoma_tool_allowlist == ("retrieve_entities", "list_entity_types")
+    assert job.neotoma_tool_allowlist == READ_NAMES
     spec = json.loads(_files(job)["/run/job/job.json"])
-    assert spec["neotoma_tool_allowlist"] == ["retrieve_entities", "list_entity_types"]
-    # The role's static token never ships to a child that holds web tools; the
-    # key stays with the runner.
+    assert spec["neotoma_tool_allowlist"] == list(READ_NAMES)
     assert job.neotoma_token_name == "" and OWN_TOKEN not in job.secrets.values()
     assert set(job.secrets) == {fly_runner.AAUTH_JWK_JOB_NAME}
     assert all(OWN_TOKEN not in v for v in _files(job).values())
@@ -841,14 +874,13 @@ def _assert_web_confined(job, builtins: list[str], allowed: list[str]):
     assert _value(job.argv, "--tools") == ",".join(builtins)
     assert _value(job.argv, "--allowed-tools") == ",".join(allowed)
     denied = set(_value(job.argv, "--disallowed-tools").split(","))
-    # The confined child's denials, less the web tools, plus the file writers.
     assert (MUST_BE_DENIED - {"WebFetch", "WebSearch"}) <= denied
     assert {"Edit", "Write", "NotebookEdit", "MultiEdit"} <= denied
     assert MUST_BE_UNREADABLE <= denied
     assert not {"WebFetch", "WebSearch"} & denied
 
 
-def test_the_web_and_reads_child_holds_only_reads_and_the_web(logins, web_reads_on):
+def test_the_child_holds_only_the_reads_and_the_web(logins, web_reads_on):
     _assert_web_confined(_build(role_tools=WEB_READ), ["Read", "WebSearch", "WebFetch"], WEB_READ)
 
 
@@ -865,7 +897,7 @@ def test_a_wider_preapproval_in_the_command_does_not_survive(logins, web_reads_o
     ["--permission-mode", "bypassPermissions"], ["--dangerously-skip-permissions"],
     ["--mcp-config", "/x/other.json"], ["a-positional-argument"],
 ], ids=lambda extra: extra[0])  # fmt: skip
-def test_the_web_child_refuses_an_option_that_could_add_a_capability(logins, web_reads_on, extra):
+def test_an_option_that_could_add_a_capability_is_refused(logins, web_reads_on, extra):
     with pytest.raises(fly_runner.FlyConfigInvalid, match="cannot be confined"):
         _build(cmd=_claude_cmd(*extra), role_tools=WEB_READ)
 
@@ -874,15 +906,17 @@ SHELLS = ["Bash", "Bash(ls)", "Bash(gh pr:*)", "BashOutput", "KillShell", "Monit
           "PowerShell", "REPL", "bash"]
 SUBAGENTS = ["Task", "Agent", "Workflow", "Skill", "SlashCommand"]
 FILE_WRITERS = ["Edit", "Write", "NotebookEdit", "MultiEdit", "TodoWrite"]
-NEOTOMA_WRITES = ["store", "correct", "delete_entity", "create_relationship",
-                  "merge_entities", "publish_rendered_page", "submit_issue", "parse_file",
-                  "retrieve_file_url", "*", "", "retrieve_entities,store", "retrieve_entities store",
-                  "Retrieve_entities", "retrieve_entities_x"]  # fmt: skip
+# Neotoma tools a role may list that are not named reads: dropped from what ships.
+NOT_READS = ["store", "correct", "delete_entity", "create_relationship", "merge_entities",
+             "publish_rendered_page", "submit_issue", "parse_file", "retrieve_file_url",
+             "Retrieve_entities", "retrieve_entities_x", "update_schema_incremental"]
+# Malformed Neotoma entries: the whole list is refused.
+MALFORMED_NEOTOMA = ["*", "", "retrieve_entities,store", "retrieve_entities store", "a(b)"]
 WEB_READ_REFUSALS = {
     **{f"shell-{t}": [*WEB_READ, t] for t in SHELLS},
     **{f"subagent-{t}": [*WEB_READ, t] for t in SUBAGENTS},
     **{f"writer-{t}": [*WEB_READ, t] for t in FILE_WRITERS},
-    **{f"neotoma-{t or 'bare'}": [*WEB_READ, NEO + t] for t in NEOTOMA_WRITES},
+    **{f"malformed-{t or 'bare'}": [*WEB_READ, NEO + t] for t in MALFORMED_NEOTOMA},
     "bare-star": [*WEB_READ, "*"],
     "scoped-web": [*WEB_READ, "WebFetch(domain:example.test)"],
     "scoped-read": [*WEB_READ, "Read(docs/*)"],
@@ -892,26 +926,25 @@ WEB_READ_REFUSALS = {
     "non-string": [*WEB_READ, None],
     "unhashable": [*WEB_READ, ["Read"]],
     "no-neotoma-tool": ["Read", "WebSearch"],
+    "only-writes-left": ["Read", "WebSearch", NEO + "store", NEO + "correct"],
     "web-only": ["WebFetch"],
-    "reads-without-web-plus-shell": ["Read", NEO + "retrieve_entities", "Glob", "Bash"],
     "empty": [], "missing": None, "bare-string": "WebSearch", "a-set": {"WebSearch"},
     "a-mapping": {"WebSearch": 1},
 }
 
 
 @pytest.mark.parametrize("tools", WEB_READ_REFUSALS.values(), ids=WEB_READ_REFUSALS.keys())
-def test_the_web_and_reads_class_refuses_everything_not_named_even_when_on(
-        logins, web_reads_on, tools):  # fmt: skip
+def test_a_named_role_with_anything_else_in_its_list_is_refused(logins, web_reads_on, tools):
     _assert_no_neotoma_tools(_build(role_tools=tools))
 
 
 @pytest.mark.parametrize("tools", REFUSED_LISTS.values(), ids=REFUSED_LISTS.keys())
-def test_every_earlier_refusal_still_holds_with_the_switch_on(logins, web_reads_on, tools):
+def test_every_earlier_refusal_still_holds_for_a_named_role(logins, web_reads_on, tools):
     _assert_no_neotoma_tools(_build(role_tools=tools))
 
 
 @pytest.mark.parametrize("tools", ALLOWED_LISTS.values(), ids=ALLOWED_LISTS.keys())
-def test_the_earlier_allowed_lists_are_unchanged_with_the_switch_on(logins, web_reads_on, tools):
+def test_the_earlier_allowed_lists_are_unchanged_for_a_named_role(logins, web_reads_on, tools):
     on = _build(role_tools=tools)
     assert on.neotoma_tool_allowlist is None
     assert "--allowed-tools" not in on.argv
@@ -919,7 +952,31 @@ def test_the_earlier_allowed_lists_are_unchanged_with_the_switch_on(logins, web_
     assert on.secrets["LANIUS_NEOTOMA_TOKEN"] == OWN_TOKEN
 
 
-def test_every_neotoma_read_tool_alone_is_named_and_none_is_a_write():
+def _assert_ships_no_write(job, builtins: list[str], reads: tuple[str, ...]):
+    allowed = _value(job.argv, "--allowed-tools").split(",")
+    shipped_neotoma = tuple(t.removeprefix(NEO) for t in allowed if t.startswith(NEO))
+    assert shipped_neotoma == reads
+    assert set(reads) <= fly_runner.CLOUD_NEOTOMA_READ_TOOLS
+    assert job.neotoma_tool_allowlist == reads
+    spec = json.loads(_files(job)["/run/job/job.json"])
+    assert tuple(spec["neotoma_tool_allowlist"]) == reads
+    for name in NOT_READS:
+        assert NEO + name not in job.argv and name not in job.neotoma_tool_allowlist
+        assert NEO + name not in _value(job.argv, "--allowed-tools").split(",")
+    # What the role needs to browse and read is still in the shipped command.
+    assert _value(job.argv, "--tools").split(",") == builtins
+
+
+@pytest.mark.parametrize("name", NOT_READS)
+def test_a_write_in_the_list_is_stripped_and_never_reaches_argv_or_allowlist(
+        logins, web_reads_on, name):  # fmt: skip
+    job = _build(role_tools=[*WEB_READ, NEO + name])
+    _assert_ships_no_write(job, ["Read", "WebSearch", "WebFetch"], READ_NAMES)
+    same = _build(role_tools=WEB_READ)
+    assert _value(job.argv, "--allowed-tools") == _value(same.argv, "--allowed-tools")
+
+
+def test_every_named_neotoma_read_is_a_read_and_none_is_a_write():
     names = fly_runner.CLOUD_NEOTOMA_READ_TOOLS
     assert names and all(re.fullmatch(r"[a-z_]+", n) for n in names)
     for tool in sorted(names):
@@ -927,8 +984,73 @@ def test_every_neotoma_read_tool_alone_is_named_and_none_is_a_write():
             "claude", ["WebSearch", NEO + tool]) == (tool,)
     verbs = ("store", "correct", "delete", "create", "merge", "split", "update", "register",
              "publish", "submit", "sync", "subscribe", "restore", "patch", "add_", "remove",
-             "resolve", "manage", "parse", "unsubscribe")  # fmt: skip
+             "resolve", "manage", "parse", "unsubscribe", "file_url")  # fmt: skip
     assert not [n for n in names if any(v in n for v in verbs)]
+
+
+# The tool lists of the roles with web access and no shell, as built here from
+# their definitions (synthetic; no live read). Each also lists writes.
+_READS = [NEO + n for n in ("retrieve_entities", "retrieve_entity_by_identifier",
+                            "retrieve_entity_snapshot", "retrieve_related_entities",
+                            "list_entity_types")]  # fmt: skip
+_WRITES = [NEO + "store", NEO + "correct"]
+WEB_NO_SHELL = {
+    "waxwing": ["Read", "Grep", "Glob", "WebSearch", "WebFetch", *_READS, *_WRITES],
+    "pavo": ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch", *_WRITES, *_READS],
+    "gorilla": ["WebSearch", "WebFetch", "Read", *_READS, *_WRITES],
+    "buteo": ["Read", "Grep", "Glob", "WebFetch", "WebSearch", *_READS, *_WRITES],
+    "corvus": ["Read", "WebSearch", "WebFetch", *_READS[:2], *_WRITES],
+    "manucode": ["Read", "Grep", "WebSearch", "WebFetch", *_READS, *_WRITES],
+    "accipiter": ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch", *_READS, *_WRITES],
+}
+# Roles with a shell or a wildcard stay refused even when named.
+SHELL_OR_WILDCARD = {
+    "aquila": ["*"],
+    "ateles": ["*"],
+    "cotinga": ["Read", "Bash", "WebSearch", *_READS, *_WRITES],
+    "lanius": ["Read", "Grep", "Bash(git status:*)", "Bash(gh pr view:*)", "WebFetch",
+               *_READS, *_WRITES],
+    "robin": ["Read", "Bash", "WebSearch", "WebFetch", *_READS],
+    "vanellus": ["Read", "Edit", "Write", "Bash(npm test:*)", "WebSearch", *_READS, *_WRITES],
+    "cicada": ["Read", "Edit", "Write", "Bash", "Task", "WebFetch", *_READS, *_WRITES],
+    "phoenicurus": ["Read", "Grep", "Bash(pytest:*)", "Bash(git diff:*)", "WebSearch", *_READS],
+    "falco": ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git diff:*)", *_READS, *_WRITES],
+}
+
+
+@pytest.mark.parametrize("role", WEB_NO_SHELL)
+def test_each_web_role_without_a_shell_qualifies_when_named_and_ships_no_write(
+        logins, monkeypatch, role):  # fmt: skip
+    monkeypatch.setenv(SWITCH, role)
+    tools = WEB_NO_SHELL[role]
+    job = _build_as(logins, role, tools)
+    reads = tuple(dict.fromkeys(
+        t.removeprefix(NEO) for t in tools if t in _READS))
+    assert job.neotoma_mcp == "proxy"
+    builtins = [t for t in tools if t in ("Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch")]
+    _assert_ships_no_write(job, builtins, reads)
+    # A lens review role still has what it needs to read and browse, and the
+    # command still carries its confinement.
+    shipped = set(_value(job.argv, "--tools").split(","))
+    assert {"Read", "WebSearch", "WebFetch"} <= shipped
+    assert shipped <= {"Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"}
+    assert MUST_BE_UNREADABLE <= set(_value(job.argv, "--disallowed-tools").split(","))
+
+
+@pytest.mark.parametrize("role", WEB_NO_SHELL)
+def test_each_web_role_without_a_shell_is_unchanged_when_not_named(logins, monkeypatch, role):
+    monkeypatch.setenv(SWITCH, "someone-else")
+    _assert_no_neotoma_tools(_build_as(logins, role, WEB_NO_SHELL[role]))
+
+
+@pytest.mark.parametrize("role", SHELL_OR_WILDCARD)
+def test_a_role_with_a_shell_or_wildcard_is_refused_even_when_named(logins, monkeypatch, role):
+    monkeypatch.setenv(SWITCH, ",".join([*SHELL_OR_WILDCARD, *WEB_NO_SHELL]))
+    job = _build_as(logins, role, SHELL_OR_WILDCARD[role])
+    assert fly_runner.cloud_web_neotoma_shipped_tools("claude", SHELL_OR_WILDCARD[role]) == ()
+    assert job.neotoma_mcp == "" and job.neotoma_tool_allowlist is None
+    assert not any(fly_runner.MCP_CONFIG_PLACEHOLDER in a for a in job.argv)
+    assert not any(NEO in a for a in job.argv)
 
 
 @pytest.mark.parametrize("provider", ["codex", "cursor"])
@@ -940,8 +1062,7 @@ def test_a_provider_with_a_shell_gets_nothing_from_the_switch(logins, web_reads_
     assert "mcp_servers.mcpsrv_neotoma" not in " ".join(job.argv)
 
 
-def test_the_web_class_needs_the_roles_key_and_never_a_static_token(logins, web_reads_on,
-                                                                    monkeypatch):  # fmt: skip
+def test_the_class_needs_the_roles_identity_file(logins, web_reads_on, monkeypatch):
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
     with pytest.raises(fly_runner.FlyConfigInvalid, match="no AAuth key"):
         _build(role_tools=WEB_READ)
@@ -959,18 +1080,19 @@ def test_a_gate_owning_run_gets_none_from_the_switch(logins, web_reads_on):
 
 def test_the_runner_hands_the_proxy_only_the_roles_reads(logins, web_reads_on, tmp_path,
                                                         monkeypatch):  # fmt: skip
-    seen = _run_on_runner(_build(role_tools=WEB_READ), tmp_path, monkeypatch)
+    seen = _run_on_runner(_build(role_tools=[*WEB_READ, NEO + "store"]), tmp_path, monkeypatch)
     assert seen["proxy_starts"] == 1
-    assert seen["proxy_allowlist"] == ("retrieve_entities", "list_entity_types")
+    assert seen["proxy_allowlist"] == READ_NAMES
     assert OWN_TOKEN not in seen["visible"]
     _assert_signed_record_and_key_kept_back(seen)
 
 
 def test_the_runner_starts_the_proxy_with_that_list_and_no_wildcard(logins, web_reads_on,
                                                                     monkeypatch):  # fmt: skip
-    job = _build(role_tools=WEB_READ)
+    job = _build(role_tools=[*WEB_READ, NEO + "store", NEO + "correct"])
     run_job = _load_run_job()
     spec = json.loads(_files(job)["/run/job/job.json"])
+    assert spec["neotoma_tool_allowlist"] == list(READ_NAMES)
     made: dict = {}
 
     class Proxy:
@@ -994,5 +1116,5 @@ def test_the_runner_starts_the_proxy_with_that_list_and_no_wildcard(logins, web_
         job, neotoma_tool_allowlist=tuple(spec["neotoma_tool_allowlist"]))
     _, port, problem = run_job.start_neotoma_proxy(loaded, (1000, 1000))
     assert (port, problem) == (4999, "")
-    assert made["allowed_tools"] == ("retrieve_entities", "list_entity_types")
+    assert made["allowed_tools"] == READ_NAMES
     assert made["allow_all_tools"] is False
