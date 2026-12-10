@@ -2416,8 +2416,10 @@ _CLOUD_NEOTOMA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 def cloud_web_neotoma_reads_roles() -> frozenset[str]:
     """The roles the operator named for the web-with-reads class. Fails closed:
     one malformed entry makes the whole value name nobody."""
-    raw = os.environ.get(CLOUD_WEB_NEOTOMA_READS_ENV, "")
-    names = raw.split(",") if raw else []
+    raw = os.environ.get(CLOUD_WEB_NEOTOMA_READS_ENV)
+    if raw is None or raw == "":
+        return frozenset()
+    names = raw.split(",")
     if any(_CLOUD_WEB_READS_ROLE.fullmatch(n) is None or n in _CLOUD_WEB_READS_RESERVED for n in names):
         return frozenset()
     return frozenset(names)
@@ -3081,7 +3083,7 @@ def build_job(
             neotoma_mcp or (own_token and MCP_CONFIG_PLACEHOLDER in argv)),
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
-                               ) if codex_proxy else (web_read_names or None),
+                               ) if codex_proxy else (web_read_names if web_reads else None),
         probe_env_names=probe,
         system_prompt=system_prompt,
         delivery=delivery,
