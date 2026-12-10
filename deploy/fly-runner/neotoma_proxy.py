@@ -81,6 +81,20 @@ FORWARDED_RESPONSE_HEADERS = (
 
 Signer = Callable[[str, str, Optional[bytes], str], Mapping[str, str]]
 
+# Header the proxy itself sets so Neotoma can tell which job a request came
+# from. The agent cannot set it (it is not in FORWARDED_REQUEST_HEADERS).
+RUN_ID_HEADER = "x-neotoma-run-id"
+# Neotoma ignores a value that is not 1 to 64 of these characters, so the
+# proxy sends only a value that fits instead of one the server would drop.
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+
+
+def valid_run_id(value: object) -> Optional[str]:
+    """The run id if Neotoma would accept it as the header value, else None."""
+    if isinstance(value, str) and _RUN_ID_RE.fullmatch(value):
+        return value
+    return None
+
 PROC_NET_TCP_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")
 SESSION_PATH = "/session"
 HEALTH_INITIALIZE_BODY = json.dumps(
@@ -301,6 +315,7 @@ class NeotomaSigningProxy:
         allowed_tools: Optional[Sequence[str]] = None,
         allow_all_tools: bool = False,
         allow_any_peer_for_tests: bool = False,
+        run_id: Optional[str] = None,
     ) -> None:
         parts = _parse_upstream_base(upstream_base)
         if allowed_peer_uid is None and not allow_any_peer_for_tests:
@@ -310,6 +325,7 @@ class NeotomaSigningProxy:
         self.upstream_base = upstream_base
         self.upstream_url = upstream_base + MCP_PATH
         self._sign = sign
+        self.run_id = valid_run_id(run_id)
         self.allowed_peer_uid = allowed_peer_uid
         # None means every TOOL name; request-method checks still bind.
         self.allowed_tools = None if allow_all_tools else frozenset(allowed_tools)
@@ -466,6 +482,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         signature = self.proxy._sign(method, upstream_url, signed_body, content_type)
         for name, value in signature.items():
             headers[name] = value
+        if self.proxy.run_id is not None:
+            headers[RUN_ID_HEADER] = self.proxy.run_id
 
         conn = None
         try:

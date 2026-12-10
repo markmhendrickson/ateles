@@ -1191,6 +1191,7 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
             job.neotoma_base_url, sign, allowed_peer_uid=ident[0],
             allowed_tools=grant if isinstance(grant, tuple) else None,
             allow_all_tools=grant is None or grant in ("all", "tools_only"),
+            run_id=job.run_id,
         )
         port = proxy.start()
         reason = module.health_check(job.neotoma_base_url, sign)
