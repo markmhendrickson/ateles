@@ -6,14 +6,12 @@ together, as local runs already can. A role with a shell in any form still
 gets no Neotoma tools on Fly.
 
 ## Switch
-
 `APIS_FLY_CLOUD_WEB_NEOTOMA_READS=1` in the dispatcher's environment turns the
 class on. Any other value, or none, leaves it off, which is the state in code
 (`cloud_web_neotoma_reads_enabled` in `execution/daemons/apis/fly_runner.py`),
 read at each job build; merging the code changes no job.
 
 ## Who qualifies
-
 `cloud_web_neotoma_read_names` is default-deny. Every entry of the role's tool
 list must be one of: bare `Read`, `Grep`, `Glob`, `LS`; bare `WebSearch` or
 `WebFetch`; or `mcp__mcpsrv_neotoma__<name>` with `<name>` in the explicit
