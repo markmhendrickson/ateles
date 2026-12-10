@@ -401,6 +401,78 @@ def budget_unreadable(main: Path) -> bool:
         return True
 
 
+SEND_CAP_BUCKETS = ("standard", "red", "blocker", "critical")
+SEND_CAP_DROPPED_KEYS_MAX = 10
+
+
+def send_cap_state(main: Path) -> dict | None:
+    """The persisted send-cap counter; None when unreadable or invalid.
+
+    Raises FileNotFoundError when there is no counter yet. Buckets a counter
+    written before they existed lack are read as zero.
+    """
+    try:
+        raw = json.loads(read_text_nofollow(send_cap_path(main)))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, UnicodeError):
+        return None
+    try:
+        start = raw["window_start"]
+        if (isinstance(start, bool) or not isinstance(start, (int, float))
+                or not math.isfinite(start)):
+            return None
+        state = {"window_start": float(start)}
+        for name in (*SEND_CAP_BUCKETS, "suppressed"):
+            value = raw.get(name, 0)
+            if type(value) is not int or value < 0:
+                return None
+            state[name] = value
+        dropped = raw.get("dropped", [])
+        if (not isinstance(dropped, list)
+                or not all(isinstance(k, str) for k in dropped)):
+            return None
+        state["dropped"] = dropped[:SEND_CAP_DROPPED_KEYS_MAX]
+        return state
+    except (TypeError, KeyError, AttributeError):
+        return None
+
+
+def armed_at_epoch(main: Path) -> float | None:
+    """The persisted armed-at epoch; None when unreadable or invalid.
+
+    Raises FileNotFoundError when no marker exists.
+    """
+    try:
+        raw = json.loads(read_text_nofollow(armed_path(main)))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, UnicodeError):
+        return None
+    try:
+        value = raw["armed_at"]
+    except (TypeError, KeyError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def send_cap_unreadable(main: Path) -> bool:
+    try:
+        return send_cap_state(main) is None
+    except FileNotFoundError:
+        return False
+
+
+def armed_unreadable(main: Path) -> bool:
+    try:
+        return armed_at_epoch(main) is None
+    except FileNotFoundError:
+        return False
+
+
 def notice_text(item: str | dict) -> str:
     return item.get("message", "") if isinstance(item, dict) else item
 
@@ -431,6 +503,16 @@ def email_queue_path(main: Path) -> Path:
 
 def budget_path(main: Path) -> Path:
     return main.with_name(f"{main.stem}-email-budget.json")
+
+
+def send_cap_path(main: Path) -> Path:
+    """Hourly counter for direct sends, beside the queue like the budget."""
+    return main.with_name(f"{main.stem}-send-cap.json")
+
+
+def armed_path(main: Path) -> Path:
+    """Marker recording when a transport was first found configured."""
+    return main.with_name(f"{main.stem}-armed-at.json")
 
 
 def recovery_path(main: Path) -> Path:
@@ -783,10 +865,20 @@ def _print_notices(main: Path, show_all: bool) -> int:
         print(f"RECOVERY REQUIRED: notification sink state unreadable at {path}; preserve and repair it before key migration or resolution.")
     if budget_unreadable(main):
         print("RECOVERY REQUIRED: held-email budget unreadable; preserve and repair it before draining email notices.")
+    bad_cap = send_cap_unreadable(main)
+    if bad_cap:
+        print(f"RECOVERY REQUIRED: hourly send-cap counter unreadable; every alert except "
+              f"CRITICAL and payment/consent is being dropped. It holds only counts: "
+              f"remove {send_cap_path(main)} to reset it.")
+    bad_armed = armed_unreadable(main)
+    if bad_armed:
+        print(f"RECOVERY REQUIRED: armed-at marker unreadable; new keyed alerts are held "
+              f"back. Remove {armed_path(main)} to re-arm (a fresh 15-minute baseline follows).")
     items = actionable_items(main)
     if not items:
         if not (unreadable or recovery or journal_uncertain or in_flight or journal_unreadable
-                or orphaned or budget_unreadable(main) or unreadable_sink_states()):
+                or orphaned or budget_unreadable(main) or unreadable_sink_states()
+                or bad_cap or bad_armed):
             print("No held operator notices.")
         return 1 if unreadable else 0
     info = summary(main)

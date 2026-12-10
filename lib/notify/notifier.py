@@ -32,6 +32,25 @@ delivers; every later send for the same key is suppressed until the caller
 calls ``clear_dedupe(key)`` once the condition resolves. Without a key, every
 call is delivered independently, same as before.
 
+Direct-send hourly cap: direct sends handed to a transport are counted per
+hourly window in a file beside the queue, so every process shares it. Four
+buckets, so one class can never starve another: red stuck-PR alerts (dedupe key
+starting "red:") and WARN/OPERATOR_DECISION sends each draw on their own bucket
+at ATELES_NOTIFY_HOURLY_CAP (default 10); every other BLOCKER draws on
+ATELES_NOTIFY_BLOCKER_HOURLY_CAP (default 20); CRITICAL and the payment/consent
+handler draw on ATELES_NOTIFY_CRITICAL_HOURLY_CAP (default 30). A capped send is
+dropped, neither sent nor queued; one info line per window, logged by the first
+send after the window ends, gives the total and the keys. A counter that cannot
+be read drops sends in every bucket except the CRITICAL one.
+
+Start from now: the first time a Notifier finds a transport configured it
+writes an armed-at marker beside the queue. For ATELES_NOTIFY_BASELINE_SECONDS
+(default 900) after it, a keyed send whose key is not yet journaled is recorded
+as already reported instead of delivered, so conditions already open when a
+channel was switched on are not announced. CRITICAL sends and the payment/consent
+handler below are exempt. No setting
+here turns a channel on.
+
 All times are in the rubric's configured timezone (default: Europe/Madrid).
 
 Retryable held-notice state table (journal x queue x queue lock):
@@ -109,6 +128,52 @@ _HELD_EMAIL_WINDOW_SECONDS = 3600
 # Newest items kept per queue; a queue nobody can drain must not grow forever.
 HELD_QUEUE_MAX = 500
 
+# Direct sends (the ones not held for later) handed to a transport per hourly
+# window, summed over every process sharing the queue path. Overridable with the
+# environment variables below; an invalid, zero or negative value falls back to
+# the default and is never read as "unlimited".
+DEFAULT_HOURLY_CAP = 10
+DEFAULT_CRITICAL_HOURLY_CAP = 30
+DEFAULT_BLOCKER_HOURLY_CAP = 20
+HOURLY_CAP_ENV = "ATELES_NOTIFY_HOURLY_CAP"
+CRITICAL_HOURLY_CAP_ENV = "ATELES_NOTIFY_CRITICAL_HOURLY_CAP"
+BLOCKER_HOURLY_CAP_ENV = "ATELES_NOTIFY_BLOCKER_HOURLY_CAP"
+# Red stuck-PR alerts carry this dedupe-key prefix. They are the volume source
+# the cap exists to bound, so they draw on their own bucket and can never
+# starve another alert class.
+RED_KEY_PREFIX = "red:"
+_SEND_CAP_WINDOW_SECONDS = 3600
+# After a transport is first found configured, keyed sends that were not already
+# journaled are recorded rather than delivered for this many seconds.
+DEFAULT_BASELINE_SECONDS = 900
+# Payment and consent alerts come from this handler. They are exempt from the
+# start-from-now baseline and from the standard hourly cap, and are counted
+# against the CRITICAL cap instead (operator ruling): a payment hold or consent
+# failure must never be swallowed because a channel was just armed or because
+# routine alerts used the hour's allowance. The CRITICAL bucket also fails open
+# on an unreadable counter, and this is the only class besides CRITICAL itself
+# that does.
+CAP_EXEMPT_HANDLERS = frozenset({"monedula"})
+BASELINE_SECONDS_ENV = "ATELES_NOTIFY_BASELINE_SECONDS"
+_WARNED_ENV: set[str] = set()
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    """A positive integer from the environment, else ``default``."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            log.warning("[notify] %s is not a positive integer; using %d", name, default)
+        return default
+    return value
+
 
 class SendResult(str, Enum):
     DELIVERED_RECEIPT_UNKNOWN = "delivered_receipt_unknown"
@@ -176,6 +241,10 @@ class Notifier:
     Instantiate with Notifier.from_neotoma() to load the priority_rubric
     at startup, or Notifier(rubric=...) for testing.
     """
+
+    # Cap and start-from-now state. Class-level defaults mean an instance built
+    # without __init__ (some tests do) behaves as an unarmed notifier.
+    _armed = False
 
     def __init__(
         self,
@@ -256,6 +325,8 @@ class Notifier:
         # are guarded by flock sidecars (held_view.file_lock).
         self._notification_lock = threading.RLock()
         self._last_unrouted = 0
+        # Hourly cap and start-from-now state (see the module docstring).
+        self._armed = False
         self._apprise: Any = None
         if HAS_APPRISE:
             self._apprise = apprise.Apprise()
@@ -271,6 +342,7 @@ class Notifier:
             self._recover_sending_entries()
         except UnreadableDedupeJournal:
             self._hold_unreadable_journal(None, "", "")
+        self._arm_if_transport()
 
     # ── Factory ──────────────────────────────────────────────────────────────
 
@@ -434,6 +506,20 @@ class Notifier:
                              for key in related_dedupe_keys):
             return False
 
+        # Start from now: a condition that was already open when the channel was
+        # switched on is recorded as reported, not announced. CRITICAL and the
+        # payment/consent handler are exempt. If the marker cannot be read or
+        # written the send is held back WITHOUT being journaled, so it is still
+        # reported once the marker is repaired.
+        if (dedupe_key and prio not in (Priority.INFO, Priority.CRITICAL)
+                and handler not in CAP_EXEMPT_HANDLERS):
+            baseline = self._baseline_state()
+            if baseline == "unknown":
+                return False
+            if baseline == "window" and dedupe_key not in self._dedupe_journal:
+                self._record_baseline(dedupe_key, handler)
+                return False
+
         # Record the key as reported BEFORE routing, not after. The dedupe
         # contract is "have I already told the operator about this open
         # condition", which is true the moment this call is let through —
@@ -471,6 +557,14 @@ class Notifier:
             return result
 
         def deliver_now(text: str, force: bool) -> bool | SendResult:
+            if self._cap_applies(email_eligible) and not self._cap_reserve(
+                    self._cap_bucket(prio, handler, dedupe_key), dedupe_key):
+                # Neither sent nor queued. A keyed one-shot is released so the
+                # condition can be reported once the window rolls; a retryable
+                # key stays pending for its owner to retry.
+                if dedupe_key and not retryable:
+                    self.release_dedupe(dedupe_key)
+                return False
             if retryable and dedupe_key:
                 if not self._mark_dedupe_sending((dedupe_key, *related_dedupe_keys), handler):
                     log.error("[notify] could not record sending state for %r; delivery deferred", dedupe_key)
@@ -735,6 +829,256 @@ class Notifier:
                 )
             except Exception as exc:  # noqa: BLE001
                 log.error("[notify] could not persist held-email budget (%s)", exc)
+
+    # ── Direct-send hourly cap ───────────────────────────────────────────────
+    # One JSON object {"window_start", <one count per bucket>, "suppressed",
+    # "dropped"} beside the queue, guarded by its own flock sidecar so it binds
+    # every process. Same fail-closed posture as the held-email budget, except
+    # for the CRITICAL bucket (see CAP_EXEMPT_HANDLERS).
+
+    def _cap_path(self) -> Path:
+        return held_view.send_cap_path(self._digest_path)
+
+    def _cap_applies(self, email_eligible: bool) -> bool:
+        """The cap counts sends handed to a transport; with none, nothing is."""
+        try:
+            return self.has_transport(email_eligible)
+        except TypeError:  # a stand-in transport that has no length
+            return self._apprise is not None
+
+    @staticmethod
+    def _cap_bucket(prio: Priority, handler: str, dedupe_key: str | None) -> str:
+        """The allowance a direct send draws on; classes never share one."""
+        if prio == Priority.CRITICAL or handler in CAP_EXEMPT_HANDLERS:
+            return "critical"
+        if dedupe_key and dedupe_key.startswith(RED_KEY_PREFIX):
+            return "red"
+        if prio == Priority.BLOCKER:
+            return "blocker"
+        return "standard"
+
+    @staticmethod
+    def _bucket_cap(bucket: str) -> int:
+        if bucket == "critical":
+            return _positive_int_env(CRITICAL_HOURLY_CAP_ENV, DEFAULT_CRITICAL_HOURLY_CAP)
+        if bucket == "blocker":
+            return _positive_int_env(BLOCKER_HOURLY_CAP_ENV, DEFAULT_BLOCKER_HOURLY_CAP)
+        return _positive_int_env(HOURLY_CAP_ENV, DEFAULT_HOURLY_CAP)
+
+    @staticmethod
+    def _key_label(key: str | None) -> str:
+        """A log-safe name for a dedupe key: never an id-bearing key in full.
+
+        Stuck-PR keys (``red:<kind>:<repo>#<n>``) name a PR and are logged as
+        they are. Any other key may embed an obligation or account id, so it is
+        logged as its first segment plus a short stable hash (the first eight
+        hex characters of its SHA-256), which still tells one key from another.
+        """
+        if not key:
+            return "no dedupe key"
+        if key.startswith(RED_KEY_PREFIX):
+            return repr(key)
+        digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:8]
+        return f"{key.split(':', 1)[0]}:#{digest}"
+
+    def _log_hourly(self, slot: str, text: str, *args: Any) -> None:
+        """Log an error at most once an hour per slot, so a stuck file is not
+        silent forever and is not logged on every send either."""
+        logged = self.__dict__.setdefault("_hourly_logged", {})
+        now = self._wall_clock()
+        last = logged.get(slot)
+        if last is None or now - last >= _SEND_CAP_WINDOW_SECONDS or last > now:
+            logged[slot] = now
+            log.error(text, *args)
+
+    def _cap_read(self, now: float) -> dict[str, Any] | None:
+        """Current counter, rolled over if its window passed; None = unreadable.
+
+        The first read after a window with drops logs that window's single
+        summary line.
+        """
+        fresh = {"window_start": now, "suppressed": 0, "dropped": [],
+                 **{b: 0 for b in held_view.SEND_CAP_BUCKETS}}
+        try:
+            state = held_view.send_cap_state(self._digest_path)
+        except FileNotFoundError:
+            return fresh
+        if state is None:
+            return None
+        if now - state["window_start"] >= _SEND_CAP_WINDOW_SECONDS \
+                or state["window_start"] > now:
+            if state["suppressed"]:
+                keys = ", ".join(self._key_label(k) for k in state["dropped"])
+                log.info("[notify] %d send attempt(s) dropped by the hourly cap in "
+                         "the previous window (not queued)%s",
+                         state["suppressed"], f"; keys: {keys}" if keys else "")
+            return fresh
+        return state
+
+    def _cap_reserve(self, bucket: str, dedupe_key: str | None = None) -> bool:
+        """Reserve one direct send; False when it must not be handed on."""
+        fail_open = bucket == "critical"
+        cap = self._bucket_cap(bucket)
+        lock_path = self._cap_path().with_name(self._cap_path().name + ".lock")
+        try:
+            with held_view.file_lock(lock_path, fail_open=False) as locked:
+                if not locked:
+                    return self._cap_failed(fail_open, "counter lock unavailable")
+                state = self._cap_read(self._wall_clock())
+                if state is None:
+                    return self._cap_failed(fail_open, "counter unreadable")
+                if state[bucket] >= cap:
+                    self._log_cap_drop(bucket, cap, dedupe_key, state["window_start"])
+                    state["suppressed"] += 1
+                    if dedupe_key and dedupe_key not in state["dropped"] \
+                            and len(state["dropped"]) < held_view.SEND_CAP_DROPPED_KEYS_MAX:
+                        state["dropped"].append(dedupe_key)
+                    self._cap_write(state)
+                    return False
+                state[bucket] += 1
+                if not self._cap_write(state):
+                    return self._cap_failed(fail_open, "counter not writable")
+                return True
+        except Exception as exc:  # noqa: BLE001
+            return self._cap_failed(fail_open, f"counter error {type(exc).__name__}")
+
+    def _log_cap_drop(self, bucket: str, cap: int, dedupe_key: str | None,
+                      window_start: float) -> None:
+        """One line at the first drop of each bucket per window: the key or
+        class only, never a message body. Later drops are counted and named in
+        the window summary."""
+        seen = self.__dict__.setdefault("_drop_logged", {})
+        if seen.get(bucket) == window_start:
+            return
+        seen[bucket] = window_start
+        log.warning("[notify] hourly cap reached for the %s allowance (%d an hour): "
+                    "dropped a send (%s), not queued; further drops this hour are "
+                    "counted and summarised once the window ends",
+                    bucket, cap, self._key_label(dedupe_key))
+
+    def _cap_write(self, state: dict[str, Any]) -> bool:
+        try:
+            held_view.atomic_write(self._cap_path(), json.dumps(state))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.error("[notify] could not persist send cap counter (%s)", type(exc).__name__)
+            return False
+
+    def _cap_failed(self, fail_open: bool, why: str) -> bool:
+        """An unknown counter drops sends; the CRITICAL bucket is never held by it."""
+        self._log_hourly(
+            "cap",
+            "[notify] hourly send cap: %s — %s. It holds only counts; remove %s to reset.",
+            why,
+            "CRITICAL and payment/consent alerts still sent, others dropped"
+            if fail_open else "dropping this send",
+            self._cap_path().name,
+        )
+        return fail_open
+
+    # ── Start from now ────────────────────────────────────────────────────────
+
+    def _arm_if_transport(self) -> None:
+        """Create the armed-at marker the first time a transport is configured."""
+        try:
+            if not self.has_transport():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        self._armed = True
+        if self._armed_at() is None and not os.path.lexists(
+                held_view.armed_path(self._digest_path)):
+            self._write_armed_marker()
+
+    def _armed_at(self) -> float | None:
+        """The persisted armed-at epoch; None when missing or invalid."""
+        try:
+            return held_view.armed_at_epoch(self._digest_path)
+        except FileNotFoundError:
+            return None
+
+    def _write_armed_marker(self) -> bool:
+        path = held_view.armed_path(self._digest_path)
+        try:
+            with held_view.file_lock(path.with_name(path.name + ".lock"),
+                                     fail_open=False) as locked:
+                if not locked:
+                    raise OSError("marker lock unavailable")
+                if os.path.lexists(path):
+                    return self._armed_at() is not None  # another process armed first
+                held_view.atomic_write(path, json.dumps({"armed_at": self._wall_clock()}))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._log_hourly(
+                "armed",
+                "[notify] could not write armed-at marker (%s) — new keyed alerts "
+                "are held back until it can be written",
+                type(exc).__name__,
+            )
+            return False
+
+    def _baseline_state(self) -> str:
+        """"off" (not armed or window over), "window", or "unknown" (marker problem)."""
+        if not self._armed:
+            return "off"
+        armed_at = self._armed_at()
+        if armed_at is None:
+            if not os.path.lexists(held_view.armed_path(self._digest_path)):
+                if self._write_armed_marker():
+                    armed_at = self._armed_at()
+            else:
+                self._log_hourly(
+                    "armed",
+                    "[notify] armed-at marker unreadable — new keyed alerts are held "
+                    "back; remove %s to re-arm",
+                    held_view.armed_path(self._digest_path).name,
+                )
+        if armed_at is None:
+            return "unknown"
+        now = self._wall_clock()
+        if armed_at > now:
+            # A marker later than the clock (clock moved back, or a bad value)
+            # would hold the baseline open until the clock caught up. It is not
+            # valid: re-arm from now, once, and log it.
+            armed_at = self._rearm_future_marker(now)
+            if armed_at is None:
+                return "unknown"
+        if now - armed_at < _positive_int_env(
+                BASELINE_SECONDS_ENV, DEFAULT_BASELINE_SECONDS):
+            return "window"
+        return "off"
+
+    def _rearm_future_marker(self, now: float) -> float | None:
+        """Replace a marker dated after ``now`` with ``now``; None if that fails."""
+        path = held_view.armed_path(self._digest_path)
+        try:
+            with held_view.file_lock(path.with_name(path.name + ".lock"),
+                                     fail_open=False) as locked:
+                if not locked:
+                    raise OSError("marker lock unavailable")
+                current = self._armed_at()
+                if current is not None and current <= now:
+                    return current  # another process already corrected it
+                held_view.atomic_write(path, json.dumps({"armed_at": now}))
+        except Exception as exc:  # noqa: BLE001
+            self._log_hourly(
+                "armed",
+                "[notify] armed-at marker is dated in the future and could not be "
+                "re-armed (%s) — new keyed alerts are held back; remove %s to re-arm",
+                type(exc).__name__, path.name,
+            )
+            return None
+        log.warning("[notify] armed-at marker was dated in the future; re-armed at "
+                    "the current time, so new keyed alerts are recorded and not "
+                    "announced for the next %d seconds",
+                    _positive_int_env(BASELINE_SECONDS_ENV, DEFAULT_BASELINE_SECONDS))
+        return now
+
+    def _record_baseline(self, key: str, handler: str) -> None:
+        """Journal ``key`` as already reported without delivering it."""
+        self._mark_dedupe_notified(key, handler)
+        log.info("[notify] baseline: key %s recorded as already reported, "
+                 "not announced", self._key_label(key))
 
     def _remove_delivered(self, path: Path, delivered: list[str]) -> None:
         """Drop delivered items from a queue, by multiset, from a fresh read.

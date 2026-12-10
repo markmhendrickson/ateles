@@ -5246,6 +5246,11 @@ class SwarmDispatcher:
                     # so an INFO-level skip in a busy daemon's log stream is
                     # easy to miss — "the label gate ate my review" must not
                     # be a silent failure mode.
+                    # The PR is dropped for an unreadable label, not for being
+                    # out of the lane: a scan must not read that as resolved.
+                    self.__dict__.setdefault("_list_unreliable", set()).add(
+                        trigger.repository
+                    )
                     self._label_gate_log(
                         source,
                         ref,
@@ -5426,6 +5431,8 @@ class SwarmDispatcher:
         (APIS_SWEEP_LIST_SHARE_SECONDS, default 120). Raises on an HTTP error,
         and `_SweepQuotaLow` before any call while the quota floor is breached.
         """
+        unreliable = self.__dict__.setdefault("_list_unreliable", set())
+        unreliable.discard(repository)
         if self.sweep_quota_low():
             raise _SweepQuotaLow(f"{repository}: GitHub quota low")
         cache = self._sweep_pass
@@ -5451,6 +5458,10 @@ class SwarmDispatcher:
             prs = [p for p in (resp.json() or []) if isinstance(p, dict)]
             if cache is not None:
                 cache["lists"][repository] = (time.monotonic(), prs)
+        # A list that fills `per_page`, or the 100 the API returns at most, may
+        # have been cut off: absence from it proves nothing.
+        if len(prs) >= per_page or len(prs) >= 100:
+            unreliable.add(repository)
         # Steps annotate PR dicts, so each gets its own shallow copies.
         copies = [dict(p) for p in prs[:per_page]]
         if not gated:
@@ -6414,6 +6425,112 @@ class SwarmDispatcher:
         ) | set(path_required)
         return panel_finished_at_head(comments, head, required)
 
+    # Red alerts about a stuck pull request carry a persisted dedupe key, so a
+    # restart does not announce them again. The in-process flags stay as the
+    # cheap first check; the notifier's journal is what survives a restart.
+
+    @staticmethod
+    def _red_key(kind: str, memo_key: str) -> str:
+        return f"red:{kind}:{memo_key}"
+
+    # A red key is cleared only when the condition is POSITIVELY resolved by a
+    # complete, successful read. A PR that drops out of a scan because a read
+    # failed, was cut off by a list limit or could not be classified is not
+    # resolved: clearing its key would announce a still-stuck PR again. Each
+    # scan marks its repository incomplete for its own alert kind, and
+    # `_resolve_red_alerts` clears nothing for a repository so marked.
+
+    def _scan_begin(self, kind: str, repository: str) -> None:
+        marks = self.__dict__.setdefault("_red_scan_incomplete", {})
+        marks.setdefault(kind, set()).discard(repository)
+
+    def _scan_note_incomplete(self, kind: str, repository: str) -> None:
+        marks = self.__dict__.setdefault("_red_scan_incomplete", {})
+        marks.setdefault(kind, set()).add(repository)
+
+    def _scan_complete(self, kind: str, repository: str) -> bool:
+        marks = self.__dict__.get("_red_scan_incomplete", {})
+        return repository not in marks.get(kind, ())
+
+    def _scan_note_list(self, kind: str, repository: str) -> None:
+        """Fold the open-PR list's own reliability into this scan's mark."""
+        if repository in self.__dict__.get("_list_unreliable", ()):
+            self._scan_note_incomplete(kind, repository)
+
+    def _red_alert_due(self, kind: str, memo_key: str, flagged: bool) -> bool:
+        """True when this red condition still has to be reported.
+
+        With a journal-backed notifier the persisted key is the single source:
+        the in-process flag never stands in for a delivery, so an alert the
+        hourly cap dropped (key released) is due again on the next sweep. A
+        stand-in notifier without a journal falls back to the flag.
+        """
+        if getattr(self.notifier, "is_dedupe_open", None) is None:
+            return not flagged
+        return not self._red_alert_open(kind, memo_key)
+
+    def _red_alert_settled(self, kind: str, memo_key: str) -> bool:
+        """After a send: True when the condition now counts as reported."""
+        if getattr(self.notifier, "is_dedupe_open", None) is None:
+            return True
+        return self._red_alert_open(kind, memo_key)
+
+    def _red_alert_open(self, kind: str, memo_key: str) -> bool:
+        """True when this red condition was already reported (journaled)."""
+        check = getattr(self.notifier, "is_dedupe_open", None)
+        if check is None:
+            return False
+        try:
+            return check(self._red_key(kind, memo_key)) is True
+        except Exception:  # noqa: BLE001 - a broken check must not stop a sweep
+            return False
+
+    def _resolve_red_alerts(
+        self,
+        kind: str,
+        repository: str,
+        active: set[str],
+        known: list[str],
+        forget,
+        keep_prefixes: tuple[str, ...] = (),
+    ) -> None:
+        """Re-arm red conditions of ``repository`` that no longer hold.
+
+        ``active`` are the conditions still present after a successful scan,
+        ``known`` the in-process flags, ``forget`` drops one. A journaled key
+        whose condition is gone is cleared, so a recurrence reports again.
+        Keys under ``keep_prefixes`` are conditions whose state could not be
+        read this pass: they are neither raised nor cleared. Nothing is cleared
+        for a repository whose scan was marked incomplete.
+        """
+        if not self._scan_complete(kind, repository):
+            log.info(
+                f"[{DAEMON_NAME}] {kind} scan of {repository} was incomplete; "
+                "leaving its alert keys untouched"
+            )
+            return
+        scope = f"{repository}#"
+        stale = {k for k in known if k.startswith(scope) and k not in active}
+        listing = getattr(self.notifier, "dedupe_keys_with_prefix", None)
+        head = self._red_key(kind, "")
+        try:
+            if listing is not None:
+                stale |= {
+                    k[len(head):]
+                    for k in listing(self._red_key(kind, scope))
+                    if k[len(head):] not in active
+                }
+            stale = {k for k in stale if not k.startswith(keep_prefixes)} \
+                if keep_prefixes else stale
+            for memo_key in stale:
+                forget(memo_key)
+                self.notifier.clear_dedupe(self._red_key(kind, memo_key))
+        except Exception as exc:  # noqa: BLE001 - fail-open like the sweeps
+            log.warning(
+                f"[{DAEMON_NAME}] could not re-arm resolved {kind} alerts "
+                f"for {repository} ({exc})"
+            )
+
     async def resume_stalled_reviews(self, repositories: list[str]) -> dict:
         """Re-dispatch open PRs whose review died without leaving any marker.
 
@@ -6468,6 +6585,12 @@ class SwarmDispatcher:
                 continue
 
             summary["scanned"] += len(candidates)
+            self._resolve_red_alerts(
+                "stalled-review", repository,
+                {f"{repository}#{int(pr.get('number'))}" for pr in candidates},
+                list(self._stall_escalated),
+                lambda k: self._stall_escalated.pop(k, None),
+            )
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6497,7 +6620,9 @@ class SwarmDispatcher:
                 if attempts >= max_retries:
                     # Stop and tell the operator. Repeating a failing review
                     # forever burns agent budget and buries the cause.
-                    if not self._stall_escalated.get(ref):
+                    if self._red_alert_due(
+                        "stalled-review", ref, bool(self._stall_escalated.get(ref))
+                    ):
                         log.error(
                             f"[{DAEMON_NAME}] stalled-review sweep: {ref} still has "
                             f"no formal review after {attempts} re-dispatches — "
@@ -6509,9 +6634,11 @@ class SwarmDispatcher:
                             "on this PR — check the apis log for why. Merge is "
                             "blocked until a review lands.",
                             priority=Priority.BLOCKER,
+                            dedupe_key=self._red_key("stalled-review", ref),
                         )
-                        self._stall_escalated[ref] = True
-                        summary["escalated"] += 1
+                        if self._red_alert_settled("stalled-review", ref):
+                            self._stall_escalated[ref] = True
+                            summary["escalated"] += 1
                     continue
 
                 log.warning(
@@ -6603,6 +6730,16 @@ class SwarmDispatcher:
                 continue
 
             summary["scanned"] += len(candidates)
+            self._resolve_red_alerts(
+                "revision", repository,
+                {
+                    f"{repository}#{int(pr.get('number'))}"
+                    f"@{((pr.get('head') or {}).get('sha')) or ''}"
+                    for pr in candidates
+                },
+                list(self._revision_escalated),
+                lambda k: self._revision_escalated.pop(k, None),
+            )
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6626,7 +6763,9 @@ class SwarmDispatcher:
                 attempts = self._revision_retries.get(key, 0)
 
                 if attempts >= max_retries:
-                    if not self._revision_escalated.get(key):
+                    if self._red_alert_due(
+                        "revision", key, bool(self._revision_escalated.get(key))
+                    ):
                         log.error(
                             f"[{DAEMON_NAME}] revision sweep: {ref} still blocked "
                             f"after {attempts} re-dispatches against {head_sha[:8]} "
@@ -6641,9 +6780,11 @@ class SwarmDispatcher:
                             "cannot complete.",
                             priority=Priority.BLOCKER,
                             handler=DAEMON_NAME,
+                            dedupe_key=self._red_key("revision", key),
                         )
-                        self._revision_escalated[key] = True
-                        summary["escalated"] += 1
+                        if self._red_alert_settled("revision", key):
+                            self._revision_escalated[key] = True
+                            summary["escalated"] += 1
                     continue
 
                 log.warning(
@@ -6831,6 +6972,8 @@ class SwarmDispatcher:
                 continue
 
             report["scanned"] += 1
+            active_alerts: set[str] = set()
+            unreadable_refs: list[str] = []
             for pr in candidates:
                 number = int(pr.get("number"))
                 ref = f"{repository}#{number}"
@@ -6856,9 +6999,11 @@ class SwarmDispatcher:
                         }
                     )
                     notify_key = f"{ref}:unreviewed"
-                    if not self._approved_escalated.get(notify_key):
-                        self._approved_escalated[notify_key] = True
-                        report["escalated"] += 1
+                    active_alerts.add(notify_key)
+                    if self._red_alert_due(
+                        "approved", notify_key,
+                        bool(self._approved_escalated.get(notify_key)),
+                    ):
                         self.notifier.send(
                             f"🔴 {ref} has NO FORMAL REVIEW and an empty "
                             "reviewDecision. That is an absence of evidence, "
@@ -6875,7 +7020,11 @@ class SwarmDispatcher:
                             f"comments before trusting it. {pr.get('html_url', '')}",
                             priority=Priority.BLOCKER,
                             handler=DAEMON_NAME,
+                            dedupe_key=self._red_key("approved", notify_key),
                         )
+                        if self._red_alert_settled("approved", notify_key):
+                            self._approved_escalated[notify_key] = True
+                            report["escalated"] += 1
                     continue
 
                 age = int(pr.get("_approved_age_days") or 0)
@@ -6912,13 +7061,23 @@ class SwarmDispatcher:
                 if rotted:
                     report["rotted"] += 1
 
+                if state == "unknown":
+                    # GitHub had not computed mergeability, or the detail read
+                    # failed. That is no new condition: do not raise one, and do
+                    # not clear what was already reported for this PR. Checked
+                    # before the age test: a young PR already reported as
+                    # conflicting is just as unknown this pass.
+                    unreadable_refs.append(f"{ref}:")
+                    continue
                 if not (stale or rotted):
                     continue
                 notify_key = f"{ref}:{state}"
-                if self._approved_escalated.get(notify_key):
+                active_alerts.add(notify_key)
+                if not self._red_alert_due(
+                    "approved", notify_key,
+                    bool(self._approved_escalated.get(notify_key)),
+                ):
                     continue
-                self._approved_escalated[notify_key] = True
-                report["escalated"] += 1
                 if state == "dirty":
                     message = (
                         f"🔴 {ref} was APPROVED {age}d ago and has since rotted to "
@@ -6939,8 +7098,23 @@ class SwarmDispatcher:
                         f"day it can rot into a conflict. {pr.get('html_url', '')}"
                     )
                 self.notifier.send(
-                    message, priority=Priority.BLOCKER, handler=DAEMON_NAME
+                    message,
+                    priority=Priority.BLOCKER,
+                    handler=DAEMON_NAME,
+                    dedupe_key=self._red_key("approved", notify_key),
                 )
+                if self._red_alert_settled("approved", notify_key):
+                    self._approved_escalated[notify_key] = True
+                    report["escalated"] += 1
+            # A PR that merged, closed, left the stale/rotted states, or changed
+            # state no longer holds its old alert; a recurrence reports again.
+            # A scan with a failed per-PR read is not evidence of resolution.
+            self._resolve_red_alerts(
+                "approved", repository, active_alerts,
+                list(self._approved_escalated),
+                lambda k: self._approved_escalated.pop(k, None),
+                keep_prefixes=tuple(unreadable_refs),
+            )
 
         if report["approved_unmerged"]:
             log.info(
@@ -6971,8 +7145,11 @@ class SwarmDispatcher:
         except Exception:
             # Cannot tell → assume a marker might be live so we don't double-
             # dispatch. Same "false negative costs a delay" bias as the caller.
+            # An unreadable thread is not a resolved stall either.
+            self._scan_note_incomplete("stalled-review", repository)
             return True
         if not complete:
+            self._scan_note_incomplete("stalled-review", repository)
             return True
         latest_iso = None
         # ateles#430 audit: this scan is CORRECT and must stay last-write-wins.
@@ -7344,16 +7521,20 @@ class SwarmDispatcher:
             those — re-dispatching here too would double-handle the same PR).
         """
         out: list[dict] = []
+        self._scan_begin("stalled-review", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="resume_stalled_reviews"
-            ):
+            )
+            self._scan_note_list("stalled-review", repository)
+            for pr in listed:
                 try:
                     updated = datetime.fromisoformat(
                         str(pr.get("updated_at", "")).replace("Z", "+00:00")
                     )
                 except ValueError:
+                    self._scan_note_incomplete("stalled-review", repository)
                     continue
                 if (now - updated).total_seconds() < stall_after_seconds:
                     continue
@@ -7372,6 +7553,8 @@ class SwarmDispatcher:
                 except Exception:
                     # Cannot tell → do not re-dispatch. A false negative costs a
                     # delay; a false positive re-runs a panel that may be fine.
+                    # Nor is it evidence the stall resolved.
+                    self._scan_note_incomplete("stalled-review", repository)
                     continue
                 if await self._has_live_deferral_marker(client, repository, number):
                     # The deferred sweep already owns this PR; re-dispatching
@@ -7475,11 +7658,14 @@ class SwarmDispatcher:
         push is what distinguishes "answered" from "abandoned".
         """
         out: list[dict] = []
+        self._scan_begin("revision", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="resume_unactioned_revisions"
-            ):
+            )
+            self._scan_note_list("revision", repository)
+            for pr in listed:
                 if pr.get("draft"):
                     continue
                 number = pr.get("number")
@@ -7495,6 +7681,7 @@ class SwarmDispatcher:
                     # Cannot tell → do not re-dispatch. Same bias as the sibling
                     # sweeps: a false negative costs a delay, a false positive
                     # burns a panel run on a PR that may be perfectly fine.
+                    self._scan_note_incomplete("revision", repository)
                     continue
 
                 blocking_at = self._changes_requested_since(reviews)
@@ -7502,7 +7689,11 @@ class SwarmDispatcher:
                     continue
 
                 pushed_at = await self._head_commit_time(client, repository, pr)
-                if pushed_at is None or pushed_at <= blocking_at:
+                if pushed_at is None:
+                    # Head commit time unreadable: not a resolution either.
+                    self._scan_note_incomplete("revision", repository)
+                    continue
+                if pushed_at <= blocking_at:
                     # No revision since the block: the ball is with the author.
                     continue
                 if (now - pushed_at).total_seconds() < stale_after_seconds:
@@ -7619,11 +7810,14 @@ class SwarmDispatcher:
         """
         out: list[dict] = []
         unreviewed: list[dict] = []
+        self._scan_begin("approved", repository)
         list_url = f"https://api.github.com/repos/{repository}/pulls"
         async with httpx.AsyncClient(timeout=30) as client:
-            for pr in await self._list_open_prs(
+            listed = await self._list_open_prs(
                 client, repository, source="report_pr_review_queue", gated=False
-            ):
+            )
+            self._scan_note_list("approved", repository)
+            for pr in listed:
                 if pr.get("draft"):
                     continue
                 number = pr.get("number")
@@ -7636,6 +7830,8 @@ class SwarmDispatcher:
                     rv.raise_for_status()
                     reviews = rv.json() or []
                 except Exception:
+                    # This PR drops out of the list: not evidence it resolved.
+                    self._scan_note_incomplete("approved", repository)
                     continue
                 approved_at = self._standing_approval_at(reviews)
                 if approved_at is None:
