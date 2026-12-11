@@ -215,6 +215,53 @@ def test_proxy_constructor_preserves_tool_grant():
     assert proxy.allowed_tools == frozenset({"store"})
 
 
+def _proxy_with_run_id(run_id):
+    proxy = neotoma_proxy.NeotomaSigningProxy(
+        UPSTREAM_BASE, lambda *args: dict(SIGNATURE), allow_any_peer_for_tests=True,
+        allow_all_tools=True, run_id=run_id,
+    )
+    return proxy
+
+
+def _post_through(proxy, upstream, extra_headers=None):
+    proxy._connect = lambda: http.client.HTTPConnection("127.0.0.1", upstream.port, timeout=10)
+    port = proxy.start()
+    try:
+        conn = _client(port)
+        headers = {"content-type": "application/json"}
+        headers.update(extra_headers or {})
+        conn.request("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}', headers=headers)
+        conn.getresponse().read()
+        conn.close()
+    finally:
+        proxy.stop()
+    return _lower(upstream.requests[-1]["headers"])
+
+
+def test_valid_run_id_is_sent_upstream_as_header(upstream):
+    sent = _post_through(_proxy_with_run_id("run_abc-123.x"), upstream)
+    assert sent["x-neotoma-run-id"] == "run_abc-123.x"
+
+
+def test_agent_cannot_set_run_id_header(upstream):
+    sent = _post_through(_proxy_with_run_id(None), upstream, {"X-Neotoma-Run-Id": "forged"})
+    assert "x-neotoma-run-id" not in sent
+    sent = _post_through(_proxy_with_run_id("real-run"), upstream, {"X-Neotoma-Run-Id": "forged"})
+    assert sent["x-neotoma-run-id"] == "real-run"
+
+
+@pytest.mark.parametrize("bad", ["", "a b", "x" * 65, "run/1", "run\r\nX-Evil: 1", None, 42])
+def test_run_id_neotoma_would_ignore_is_not_sent(upstream, bad):
+    assert neotoma_proxy.valid_run_id(bad) is None
+    sent = _post_through(_proxy_with_run_id(bad), upstream)
+    assert "x-neotoma-run-id" not in sent
+
+
+def test_run_id_of_64_characters_is_sent(upstream):
+    sent = _post_through(_proxy_with_run_id("r" * 64), upstream)
+    assert sent["x-neotoma-run-id"] == "r" * 64
+
+
 def test_granted_tool_is_signed_and_forwarded():
     body = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"store","arguments":{}}}'
     status, _, sign_calls, upstream_requests = _in_memory_mcp_request(body, ("retrieve_entities", "store"))

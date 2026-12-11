@@ -535,7 +535,7 @@ class _FakeProxyModule:
     def __init__(self, health=None, port=43210):
         self.health, self.port = health, port
         self.constructed, self.stopped, self.signs, self.allowed_tools = [], [], [], []
-        self.allow_all_tools = []
+        self.allow_all_tools, self.run_ids = [], []
         module = self
 
         class Proxy:
@@ -544,6 +544,7 @@ class _FakeProxyModule:
                 module.signs.append(sign)
                 module.allowed_tools.append(kw.get("allowed_tools"))
                 module.allow_all_tools.append(kw.get("allow_all_tools"))
+                module.run_ids.append(kw.get("run_id"))
 
             def start(self):
                 return module.port
@@ -753,6 +754,17 @@ class TestNeotomaProxyJob:
         assert problem == "" and port == module.port and proxy is not None
         assert module.allowed_tools == [None]
         assert module.allow_all_tools == [True]
+        proxy.stop()
+
+    def test_proxy_is_given_the_jobs_run_id(self, proxy_job, monkeypatch):
+        job = run_job.load_job(proxy_job)
+        module = _FakeProxyModule()
+        _use_proxy(monkeypatch, module)
+        monkeypatch.setattr(run_job, "_role_signer", lambda job: type(
+            "Signer", (), {"sign_headers": lambda self, **kw: {}})())
+        proxy, _, problem = run_job.start_neotoma_proxy(job, _CHILD_IDENT)
+        assert problem == "" and job.run_id
+        assert module.run_ids == [job.run_id]
         proxy.stop()
 
     @pytest.mark.parametrize("grant", [None, "ALL", {}, {"all": True}, 1])
