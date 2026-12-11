@@ -162,7 +162,7 @@ def test_a_lens_prompt_that_cannot_be_read_makes_the_brief_require_review_not_pe
     assert m["prompts"]["pavo"] is None and any("pavo lens prompt" in n for n in m["omitted"])
     text = brief(m)
     assert "review-not-performed" in text and "approve nothing" in text
-    assert "usual review criteria" not in text
+    assert "LENS PROMPT" not in text
 
 
 def test_an_oversize_lens_prompt_makes_the_brief_require_review_not_performed(monkeypatch):
@@ -188,6 +188,18 @@ def test_a_cut_pr_text_is_listed_as_omitted(monkeypatch):
     m = REAL_FETCH("o/r", 7, HEAD, ["pavo"])
     assert len(m["body"]) == f.MAX_EMBEDDED_PROSE_BYTES
     assert any("PR text" in note for note in m["omitted"])
+
+
+def test_a_cut_pr_text_is_cut_at_bytes_not_characters(monkeypatch):
+    fake_gh(monkeypatch, body="é" * f.MAX_EMBEDDED_PROSE_BYTES)
+    m = REAL_FETCH("o/r", 7, HEAD, ["pavo"])
+    assert len(m["body"].encode()) <= f.MAX_EMBEDDED_PROSE_BYTES
+    assert any("PR text" in note for note in m["omitted"])
+
+
+def test_a_diff_left_out_with_no_note_is_still_named_in_the_brief():
+    text = brief(dict(MATERIAL, diff=None, omitted=[]))
+    assert "Not given to you: the diff" in text and "review-not-performed" in text
 
 
 def test_fetch_refuses_a_moved_head(monkeypatch):

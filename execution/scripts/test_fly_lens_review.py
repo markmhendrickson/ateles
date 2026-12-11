@@ -23,7 +23,7 @@ def _no_real_github_for_material(monkeypatch):
     monkeypatch.setattr(f, "fetch_review_material", offline)
 
 
-GOOD ="**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
+GOOD = "**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
 
 
 def block(inner=GOOD, before="", after=""):
