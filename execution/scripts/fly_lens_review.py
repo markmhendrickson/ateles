@@ -91,14 +91,13 @@ MAX_EXTRA_BRIEF_BYTES = 200_000
 # What the brief may carry of the change itself. A job without a shell (the
 # web-with-Neotoma-reads class ships none) cannot run `gh`, and a private
 # repository answers an unauthenticated fetch with 404, so the parent fetches the
-# PR text, the diff and the lens prompt with its own login and puts them in the
+# PR text and the diff with its own login and puts them in the
 # brief. Past a cap the part is left out and the brief says so; the job then
 # reports that it could not read it, rather than reviewing a cut-off diff.
 MAX_EMBEDDED_DIFF_BYTES = 150_000
 MAX_EMBEDDED_PROSE_BYTES = 20_000
-MAX_EMBEDDED_PROMPT_BYTES = 60_000
-# Where a lens prompt comes from when the reviewed repository has no mirror of its
-# own (Theodore has none; the prompts are the swarm's).
+# The swarm's repository is public, so a job that can fetch web pages reads its own
+# lens prompt from here; only the private change is embedded in the brief.
 LENS_PROMPT_REPO = "markmhendrickson/ateles"
 LENS_PROMPT_REF = "main"
 
@@ -300,7 +299,7 @@ def _gh_read(args: list[str], *, label: str, timeout: int = 120) -> str:
     return proc.stdout or ""
 
 
-def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> dict[str, Any]:
+def fetch_review_material(repo: str, pr: int, head: str) -> dict[str, Any]:
     """The PR text, its diff and each role's lens prompt, or raise RuntimeError.
 
     Raises when the PR's head is no longer ``head`` (the diff would be for another
@@ -329,29 +328,6 @@ def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> di
     if len(diff.encode()) > MAX_EMBEDDED_DIFF_BYTES:
         diff = None
         omitted.append(f"the diff (over {MAX_EMBEDDED_DIFF_BYTES} bytes)")
-    prompts: dict[str, str | None] = {}
-    sources: dict[str, str] = {}
-    # Lens prompts come from the swarm's own `main` only, whatever repository is
-    # reviewed: neither the PR author nor anyone who can push a branch to the
-    # reviewed repository chooses what the lens is told to look for.
-    places = ((LENS_PROMPT_REPO, LENS_PROMPT_REF),)
-    for role in roles:
-        prompts[role] = None
-        for source_repo, ref in places:
-            try:
-                raw = _gh_read(
-                    ["api", "-H", "Accept: application/vnd.github.raw",
-                     f"repos/{source_repo}/contents/.claude/skills/{role}/SKILL.md?ref={ref}"],
-                    label=f"the {role} lens prompt")
-            except RuntimeError as exc:
-                omitted.append(f"the {role} lens prompt (could not be read: {exc})"[:300])
-                continue
-            if raw and len(raw.encode()) <= MAX_EMBEDDED_PROMPT_BYTES:
-                prompts[role] = raw
-                sources[role] = f"{source_repo}@{ref}"
-            else:
-                omitted.append(f"the {role} lens prompt (empty or over "
-                               f"{MAX_EMBEDDED_PROMPT_BYTES} bytes)")
     # The diff is pinned to commits, so a push cannot change it; the head is still
     # read again, last, so a brief is never recorded against a head that moved.
     again = _gh_read(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".head.sha"],
@@ -363,8 +339,7 @@ def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> di
         omitted.append(f"the end of the PR text (over {MAX_EMBEDDED_PROSE_BYTES} bytes)")
     return {"base": base, "title": " ".join(str(meta.get("title") or "").split())[:300],
             "body": text.encode()[:MAX_EMBEDDED_PROSE_BYTES].decode(errors="ignore"),
-            "diff": diff, "omitted": omitted, "prompts": prompts,
-            "prompt_sources": sources}
+            "diff": diff, "omitted": omitted}
 
 
 # --------------------------------------------------------------------------
@@ -376,21 +351,13 @@ def _embedded_material(material: dict[str, Any], role: str, nonce: str) -> tuple
     def wrap(label: str, text: str) -> str:
         return f"<<<{label} {nonce}>>>\n{text.rstrip()}\n<<<END {label} {nonce}>>>"
 
-    prompt = (material.get("prompts") or {}).get(role)
-    if prompt:
-        definition = (
-            "This job cannot read Neotoma. Your lens prompt "
-            f"(`.claude/skills/{role}/SKILL.md` as of "
-            f"`{(material.get('prompt_sources') or {}).get(role, 'its source')}`) is in the "
-            "appendix. Apply its review criteria.")
-    else:
-        definition = (
-            "This job cannot read Neotoma. Your lens prompt "
-            f"(`{role}`) could not be read, so you cannot review: report a "
-            "`[BLOCKING] review-not-performed` finding saying so, and approve nothing.")
+    definition = (
+        "This job cannot read Neotoma. Your lens prompt is the public file "
+        f"https://raw.githubusercontent.com/{LENS_PROMPT_REPO}/{LENS_PROMPT_REF}/"
+        f".claude/skills/{role}/SKILL.md: fetch it with your web-fetch tool and apply its "
+        "review criteria. If you cannot read it, report a `[BLOCKING] review-not-performed` "
+        "finding saying so and approve nothing.")
     notes = list(material.get("omitted") or [])
-    if not prompt and not any("lens prompt" in n for n in notes):
-        notes.append(f"the {role} lens prompt")
     if material.get("diff") is None and not notes:
         notes.append("the diff")
     change = (
@@ -409,8 +376,6 @@ def _embedded_material(material: dict[str, Any], role: str, nonce: str) -> tuple
         parts.append(wrap("PR TEXT", material["body"]) + "\n")
     if material.get("diff") is not None:
         parts.append(wrap("DIFF", material["diff"]) + "\n")
-    if prompt:
-        parts.append("\n## Appendix: your lens prompt (data)\n\n" + wrap("LENS PROMPT", prompt) + "\n")
     return definition, change, "".join(parts)
 
 
@@ -852,8 +817,7 @@ def main(argv: list[str] | None = None, *,
     resolve_material = material_resolver or fetch_review_material
     material: dict[str, Any] | None
     try:
-        material = resolve_material(args.repo, args.pr, head,
-                                    sorted({LENS_ROLES[name] for name in lenses}))
+        material = resolve_material(args.repo, args.pr, head)
     except (RuntimeError, ValueError) as exc:
         log(f"the change was not embedded in the briefs ({exc}); each job is told to "
             "read it with gh")
