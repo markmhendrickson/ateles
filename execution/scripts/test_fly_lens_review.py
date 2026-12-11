@@ -13,6 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
 
 HEAD = "a" * 40
+
+
+@pytest.fixture(autouse=True)
+def _no_real_github_for_prompts(monkeypatch):
+    """main() reads each lens prompt with the real `gh` unless a test says otherwise."""
+    monkeypatch.setattr(f, "fetch_lens_prompts",
+                        lambda roles: {role: f"PROMPT {role}" for role in roles})
 GOOD = "**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
 
 
