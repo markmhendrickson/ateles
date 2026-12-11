@@ -376,3 +376,17 @@ def _usage_alert_backoff_starts_empty():
     usage_alerts._retry_after.clear()
     yield
     usage_alerts._retry_after.clear()
+
+
+@pytest.fixture(autouse=True)
+def _watchdog_live_read_echoes_the_listing(monkeypatch):
+    """The watchdog re-reads each task before writing. Unless a test says
+    otherwise, the live record is the one its stubbed listing returned, so no
+    test reaches the network for it."""
+    import task_watchdog
+
+    def _echo(entity_id):
+        rows = task_watchdog._query_tasks(10_000)
+        return next((snap for eid, snap in rows if eid == entity_id), None)
+
+    monkeypatch.setattr(task_watchdog, "_read_live", _echo)
