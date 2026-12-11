@@ -56,7 +56,7 @@ def test_fetched_text_cannot_close_its_own_section():
 def test_a_missing_prompt_and_an_omitted_diff_are_said_not_hidden():
     text = brief(dict(MATERIAL, diff=None, omitted=["the diff (over 150000 bytes)"]),
                  lens="arch", role="waxwing")
-    assert "prompt was not available" in text
+    assert "could not be read, so you cannot review" in text
     assert "Not given to you: the diff (over 150000 bytes)" in text
     assert "review-not-performed" in text and "+added line" not in text
 
@@ -125,13 +125,6 @@ def test_a_repo_with_no_mirror_gets_the_swarms_lens_prompt(monkeypatch):
     assert f.LENS_PROMPT_REPO in brief(m)
 
 
-def test_in_the_swarms_own_repo_only_main_supplies_the_lens_prompt(monkeypatch):
-    calls = fake_gh(monkeypatch)
-    REAL_FETCH(f.LENS_PROMPT_REPO, 7, HEAD, ["pavo"])
-    skill_reads = [c for c in calls if "contents/.claude/skills" in c]
-    assert skill_reads and all(f"ref={f.LENS_PROMPT_REF}" in c for c in skill_reads)
-
-
 def test_a_push_during_the_fetch_is_refused(monkeypatch):
     fake_gh(monkeypatch, later_head="c" * 40)
     with pytest.raises(RuntimeError, match="moved off head"):
@@ -155,12 +148,39 @@ def test_the_diff_is_requested_pinned_to_the_base_and_head_commits(monkeypatch):
     assert f"compare/{BASE_SHA}...{HEAD}" in diff_calls[0] and "/pulls/" not in diff_calls[0]
 
 
-def test_a_repos_own_lens_prompt_is_read_from_its_default_branch_not_the_base(monkeypatch):
+def test_no_repository_supplies_its_own_lens_prompt(monkeypatch):
     calls = fake_gh(monkeypatch)
     REAL_FETCH("o/r", 7, HEAD, ["pavo"])
-    own = [c for c in calls if "contents/.claude/skills" in c and "repos/o/r/" in c]
-    assert own and all("ref=main" in c for c in own)
-    assert not any("release/x" in c for c in calls if "contents/.claude/skills" in c)
+    reads = [c for c in calls if "contents/.claude/skills" in c]
+    assert reads and all(f"repos/{f.LENS_PROMPT_REPO}/" in c and f"ref={f.LENS_PROMPT_REF}" in c
+                         for c in reads)
+
+
+def test_a_lens_prompt_that_cannot_be_read_makes_the_brief_require_review_not_performed(monkeypatch):
+    fake_gh(monkeypatch, skill_ok=False)
+    m = REAL_FETCH("o/r", 7, HEAD, ["pavo"])
+    assert m["prompts"]["pavo"] is None and any("pavo lens prompt" in n for n in m["omitted"])
+    text = brief(m)
+    assert "review-not-performed" in text and "approve nothing" in text
+    assert "usual review criteria" not in text
+
+
+def test_an_oversize_lens_prompt_makes_the_brief_require_review_not_performed(monkeypatch):
+    def run_gh(args, **kw):
+        joined = " ".join(args)
+        if "contents/.claude/skills" in joined:
+            return subprocess.CompletedProcess(args, 0, "p" * (f.MAX_EMBEDDED_PROMPT_BYTES + 1), "")
+        if "vnd.github.diff" in joined:
+            return subprocess.CompletedProcess(args, 0, "diff --git a/x b/x\n+y\n", "")
+        if "--jq" in joined:
+            return subprocess.CompletedProcess(args, 0, HEAD + "\n", "")
+        return subprocess.CompletedProcess(args, 0, json.dumps(
+            {"head": {"sha": HEAD}, "base": {"ref": "release/x", "sha": BASE_SHA}, "title": "T",
+             "body": ""}), "")
+    monkeypatch.setattr(f.subprocess, "run", run_gh)
+    m = REAL_FETCH("o/r", 7, HEAD, ["pavo"])
+    assert m["prompts"]["pavo"] is None
+    assert "review-not-performed" in brief(m)
 
 
 def test_a_cut_pr_text_is_listed_as_omitted(monkeypatch):

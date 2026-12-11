@@ -317,7 +317,6 @@ def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> di
     base_sha = str((meta.get("base") or {}).get("sha") or "")
     if not SHA_RE.match(base_sha):
         raise RuntimeError(f"{repo}#{pr} names no base commit")
-    default_branch = str(((meta.get("base") or {}).get("repo") or {}).get("default_branch") or "")
     omitted: list[str] = []
     # Pinned to two commits, so no push can change what is embedded. (Three dots:
     # from the merge base, which is what the PR's own diff shows.)
@@ -332,13 +331,10 @@ def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> di
         omitted.append(f"the diff (over {MAX_EMBEDDED_DIFF_BYTES} bytes)")
     prompts: dict[str, str | None] = {}
     sources: dict[str, str] = {}
-    # The reviewed repository's own mirror first, read from its DEFAULT branch only
-    # (never the PR, and never a base branch: the PR author picks the base, and
-    # anyone who can push a branch could put a lens prompt there); most
-    # repositories carry none, so then the swarm's own `main`. In the swarm's own
-    # repository only `main` counts.
-    places = (((repo, default_branch),) if repo != LENS_PROMPT_REPO and default_branch
-              else ()) + ((LENS_PROMPT_REPO, LENS_PROMPT_REF),)
+    # Lens prompts come from the swarm's own `main` only, whatever repository is
+    # reviewed: neither the PR author nor anyone who can push a branch to the
+    # reviewed repository chooses what the lens is told to look for.
+    places = ((LENS_PROMPT_REPO, LENS_PROMPT_REF),)
     for role in roles:
         prompts[role] = None
         for source_repo, ref in places:
@@ -347,15 +343,17 @@ def fetch_review_material(repo: str, pr: int, head: str, roles: list[str]) -> di
                     ["api", "-H", "Accept: application/vnd.github.raw",
                      f"repos/{source_repo}/contents/.claude/skills/{role}/SKILL.md?ref={ref}"],
                     label=f"the {role} lens prompt")
-            except RuntimeError:
+            except RuntimeError as exc:
+                omitted.append(f"the {role} lens prompt (could not be read: {exc})"[:300])
                 continue
             if raw and len(raw.encode()) <= MAX_EMBEDDED_PROMPT_BYTES:
                 prompts[role] = raw
                 sources[role] = f"{source_repo}@{ref}"
-                break
-    # The diff was read by PR number, not by commit, so a push during the reads
-    # above would put another commit's diff in a brief recorded against `head`.
-    # Read the head again, last, and refuse if it moved.
+            else:
+                omitted.append(f"the {role} lens prompt (empty or over "
+                               f"{MAX_EMBEDDED_PROMPT_BYTES} bytes)")
+    # The diff is pinned to commits, so a push cannot change it; the head is still
+    # read again, last, so a brief is never recorded against a head that moved.
     again = _gh_read(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".head.sha"],
                      label=f"{repo}#{pr} head").strip()
     if again != head:
@@ -387,10 +385,12 @@ def _embedded_material(material: dict[str, Any], role: str, nonce: str) -> tuple
             "appendix. Apply its review criteria.")
     else:
         definition = (
-            "This job cannot read Neotoma. No prompt mirror for "
-            f"`{role}` could be read, so apply the {role} lens's "
-            "usual review criteria and say in your verdict that its prompt was not available.")
+            "This job cannot read Neotoma. Your lens prompt "
+            f"(`{role}`) could not be read, so you cannot review: report a "
+            "`[BLOCKING] review-not-performed` finding saying so, and approve nothing.")
     notes = list(material.get("omitted") or [])
+    if not prompt and not any("lens prompt" in n for n in notes):
+        notes.append(f"the {role} lens prompt")
     if material.get("diff") is None and not notes:
         notes.append("the diff")
     change = (
