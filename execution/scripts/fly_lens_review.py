@@ -26,7 +26,9 @@ ent_161873dfe2a269554d60187f). For each requested lens it:
 A lens whose role is blocked on Fly (``fly_role_block.py``), checked before it is
 dispatched and again after a failure, is not run: it prints ``NOT RUN: <lens>
 (...); do not run this lens locally``, never the fallback line, is recorded as
-``not_run``, and the other lenses still run.
+``not_run``, and the other lenses still run. So is a lens whose prompt could not be
+read from the swarm's `main`: it is never dispatched, nothing is stored or posted for
+it, and the run exits 6.
 
 It posts NOTHING to GitHub unless ``--post`` is given; ``--post`` then calls
 ``post_lens_verdict.py`` for each verdict (which itself refuses a head that is
@@ -297,7 +299,7 @@ def fetch_lens_prompts(roles: list[str]) -> dict[str, str | None]:
             proc = subprocess.run(
                 ["gh", "api", "-H", "Accept: application/vnd.github.raw",
                  f"repos/{LENS_PROMPT_REPO}/contents/.claude/skills/{role}/SKILL.md"
-                 f"?ref={LENS_PROMPT_REF}"],
+                 f"?ref=refs/heads/{LENS_PROMPT_REF}"],
                 capture_output=True, text=True, timeout=120)
         except (subprocess.TimeoutExpired, OSError):
             continue
@@ -683,7 +685,7 @@ def lens_halt(lens: str) -> tuple[str, str]:
 def blocked_row(lens: str, why: str, record: dict[str, Any] | None = None) -> dict[str, Any]:
     """Report a lens held by the role block; return its summary row."""
     role = LENS_ROLES[lens]
-    log(f"{lens}: not run, role {role} is held. {why}. Do not run this lens locally.")
+    log(f"{lens}: not run ({role}). {why}. Do not run this lens locally.")
     print(f"NOT RUN: {lens} ({why}); do not run this lens locally", flush=True)
     return {**(record or {}), "lens": lens, "role": role, "status": "not_run",
             "reason": f"{why}; do not run this lens locally"}
@@ -760,8 +762,8 @@ def main(argv: list[str] | None = None, *,
         sorted({LENS_ROLES[name] for name in lenses}))
     for name in lenses:
         if not prompts.get(LENS_ROLES[name]):
-            log(f"the {LENS_ROLES[name]} lens prompt could not be read; that lens is told "
-                "it cannot review")
+            log(f"the {LENS_ROLES[name]} lens prompt could not be read; that lens is not "
+                "dispatched and nothing is posted for it")
     summary: dict[str, Any] = {
         "repo": args.repo, "pr": args.pr, "head": head, "started": now_iso(),
         "task_entity_id": args.task_entity_id, "posted": False, "complete": False,
@@ -777,6 +779,15 @@ def main(argv: list[str] | None = None, *,
     paused = ""
     try:
         for n, lens in enumerate(lenses):  # sequential: one job per provider at a time
+            if not prompts.get(LENS_ROLES[lens]):
+                # Told in the brief to approve nothing is only guidance to the model: the
+                # script itself never dispatches, stores or posts for a lens that has no
+                # criteria to review against. It is not run, here or locally.
+                blocked += 1
+                summary["lenses"].append(blocked_row(
+                    lens, "its lens prompt could not be read"))
+                save()
+                continue
             kind, why = lens_halt(lens)
             if kind == "role_blocked":
                 blocked += 1

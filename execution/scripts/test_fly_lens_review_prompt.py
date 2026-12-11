@@ -4,6 +4,7 @@ A cloud job's web fetch returns a model's summary of a page, not the page, so a 
 told to read its prompt from a URL or from the repository could review against a
 summary of its own criteria without anyone noticing.
 """
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +72,9 @@ def test_prompts_are_read_from_the_swarms_main_only(monkeypatch):
     _gh(monkeypatch, seen=seen)
     assert f.fetch_lens_prompts(["pavo"]) == {"pavo": PROMPT}
     url = " ".join(seen[0])
-    assert "repos/markmhendrickson/ateles/contents/.claude/skills/pavo/SKILL.md?ref=main" in url
+    # the full branch ref, so a tag named `main` can never be what is read
+    assert ("repos/markmhendrickson/ateles/contents/.claude/skills/pavo/SKILL.md"
+            "?ref=refs/heads/main") in url
     assert "vnd.github.raw" in url
 
 
@@ -114,13 +117,48 @@ def test_main_puts_the_resolved_prompt_in_the_brief_the_job_gets(tmp_path):
     assert PROMPT.rstrip() in given
 
 
-def test_main_tells_a_lens_whose_prompt_is_missing_that_it_cannot_review(tmp_path, capsys):
+def test_a_lens_whose_prompt_cannot_be_read_is_not_dispatched_and_nothing_is_posted(
+        tmp_path, capsys):
+    # The brief's "approve nothing" is only guidance to the model; the script itself
+    # must never dispatch, store or post an approval for a lens with no criteria.
     script = Script(ok_env())
-    f.main(["--repo", "o/r", "--pr", "7", "--lens", "pm", "--task-entity-id", "ent_x",
-            "--out-dir", str(tmp_path)],
-           dispatch=script, head_resolver=lambda r, p: HEAD,
-           prompt_resolver=lambda roles: {"pavo": None},
-           files_resolver=lambda r, p: ["README.md"])
-    given = Path(script.calls[0]["task_file"]).read_text()
-    assert "approve nothing" in given and "<<<LENS PROMPT" not in given
-    assert "could not be read" in capsys.readouterr().err
+    posted = []
+
+    def poster(**kw):
+        posted.append(kw)
+        return True, "ok"
+
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "pm", "--task-entity-id", "ent_x",
+                 "--out-dir", str(tmp_path), "--post"],
+                dispatch=script, head_resolver=lambda r, p: HEAD, poster=poster,
+                prompt_resolver=lambda roles: {"pavo": None},
+                files_resolver=lambda r, p: ["README.md"])
+    out = capsys.readouterr()
+    assert rc == 6
+    assert script.calls == []
+    assert posted == []
+    assert "NOT RUN: pm" in out.out and "do not run this lens locally" in out.out
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["lenses"][0]["status"] == "not_run"
+    assert summary["posted"] is False
+
+
+def test_only_the_lens_without_a_prompt_is_held_back(tmp_path):
+    script = Script(*[ok_env() for _ in f.LENS_ROLES])
+    posted = []
+
+    def poster(**kw):
+        posted.append(kw["lens"])
+        return True, "ok"
+
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "all", "--task-entity-id", "ent_x",
+                 "--out-dir", str(tmp_path), "--post"],
+                dispatch=script, head_resolver=lambda r, p: HEAD, poster=poster,
+                prompt_resolver=lambda roles: {r: (None if r == "pavo" else PROMPT)
+                                               for r in roles},
+                files_resolver=lambda r, p: ["README.md"])
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    by_lens = {row["lens"]: row["status"] for row in summary["lenses"]}
+    assert by_lens["pm"] == "not_run"
+    assert "pm" not in posted and posted
+    assert rc == 6
