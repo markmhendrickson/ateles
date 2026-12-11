@@ -778,6 +778,18 @@ def test_a_blocked_agents_review_is_not_run_inside_anothers_job(monkeypatch, blo
 # ── The lens driver ──────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _no_real_github_for_lens_prompts(monkeypatch):
+    """The lens driver reads each lens prompt with the real `gh`; a lens whose prompt
+    cannot be read is not dispatched, so these tests give it one."""
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
+    import fly_lens_review
+
+    monkeypatch.setattr(fly_lens_review, "fetch_lens_prompts",
+                        lambda roles: {role: f"PROMPT {role}" for role in roles})
+
+
 def _lens_driver():
     if str(_SCRIPTS) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS))
