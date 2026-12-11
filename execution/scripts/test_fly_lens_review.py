@@ -13,7 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
 
 HEAD = "a" * 40
-GOOD = "**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_github_for_material(monkeypatch):
+    """main() fetches the change for the briefs; no test may reach GitHub."""
+    def offline(*args, **kwargs):
+        raise RuntimeError("offline test")
+    monkeypatch.setattr(f, "fetch_review_material", offline)
+
+
+GOOD ="**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
 
 
 def block(inner=GOOD, before="", after=""):
