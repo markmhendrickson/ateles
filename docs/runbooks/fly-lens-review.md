@@ -98,7 +98,7 @@ keeps the partial results. A verdict whose head moved is renamed
 | 2 | Usage error, or the PR head could not be read | Fix the arguments |
 | 3 | At least one `FALL BACK TO LOCAL LENS: <lens> (<reason>)` line | Run exactly those lenses locally and post as usual; delivered lenses keep their verdicts |
 | 4 | Verdicts delivered but a `--post` failed (`POST FAILED: <lens> (...)` line) | The verdict is NOT on the PR; post it by hand (below) or re-run if the head moved |
-| 6 | At least one lens was not run because its role is blocked on Fly (`NOT RUN: <lens> (...)` line) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the block is cleared |
+| 6 | At least one lens was not run (`NOT RUN: <lens> (...)` line): its role is blocked on Fly, or its prompt could not be read from the swarm's `main` (the line says which) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the role block is cleared, or once the prompt is readable (a `gh` failure is usually temporary; check `gh auth status`). Nothing was dispatched, stored or posted for them |
 | 5 | Fly is paused on this host (`execution/scripts/fly_pause.py`); the log line starts `Fly paused` | Wait for the pause to end, then re-run. Do NOT run the lenses locally instead; lenses stopped by the pause show `not_run` in `summary.json` |
 
 When both 3 and 4 apply, the exit is 3; 6 wins over 3 and 4; 5 wins over all;
@@ -153,9 +153,13 @@ that rather than re-implementing it.
   server; a Cursor job is refused there and does not run on the Mac instead.
 - Roughly a third of first runs ended with "no result recorded for run ..."
   (unknown outcome, 70 to 170 seconds); the one retry usually clears it.
-- Seated Fly reviews without a role's Neotoma tool grant use the repository
-  prompt mirror `.claude/skills/<role>/SKILL.md`; changes present only in
-  Neotoma are not visible to those jobs until mirrored.
+- Seated Fly reviews without a role's Neotoma tool grant get the lens prompt from
+  the repository prompt mirror `.claude/skills/<role>/SKILL.md` on the swarm's
+  `main` (`refs/heads/main`, whichever repository is reviewed). The runner reads
+  it with `gh` and puts it in the brief word for word, because a job's web fetch
+  returns a model's summary of a page, not the page. Changes present only in
+  Neotoma are not visible to those jobs until mirrored. A prompt that cannot be
+  read (error, empty, over 60,000 bytes) means that lens is not run (exit 6).
 - The Fly job holds a read-only GitHub token for `--repo`; it cannot comment or
   approve, which is why posting is a separate step.
 - It needs the Neotoma env pair in the environment and a Neotoma task id (the

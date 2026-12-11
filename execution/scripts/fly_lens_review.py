@@ -47,8 +47,10 @@ lens needs the local fallback (failed, refused, queue wait, stale); 4 verdicts
 delivered but a --post failed (a POST FAILED line names the lens); 2 usage /
 head unresolvable; 5 Fly is paused on this host (``fly_pause.py``): nothing,
 or nothing further, was dispatched, and the lenses are NOT to be run locally
-instead; 6 at least one lens was not run because its role is blocked on Fly
-(``fly_role_block.py``): do NOT run those lenses locally. 3 wins when both 3
+instead; 6 at least one lens was not run, either because its role is blocked on Fly
+(``fly_role_block.py``) or because its prompt could not be read from the swarm's
+`main` (a temporary ``gh`` failure, say): do NOT run those lenses locally; clear the
+block, or re-run once the prompt is readable. 3 wins when both 3
 and 4 apply; 6 wins over 3 and 4 (still run any lens a FALL BACK line names);
 5 wins over all.
 Standard library only. See docs/runbooks/fly-lens-review.md.
