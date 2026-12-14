@@ -220,6 +220,7 @@ import mechanical_first  # noqa: E402
 from skill_runner import (  # noqa: E402
     ATELES_REPO,
     SkillResult,
+    _fly_routing,
     _load_agent_def,
     run_skill,
 )
@@ -541,13 +542,25 @@ def _signals_from_args(args: argparse.Namespace) -> "model_tiering.EscalationSig
     )
 
 
-def _preflight(role: str, *, provider: str | None) -> str | None:
+def _preflight(
+    role: str,
+    *,
+    provider: str | None,
+    runner: str | None = None,
+    action_class: str | None = None,
+) -> str | None:
     """Return a human-readable reason to refuse, or None to proceed.
 
     Catches the misconfigurations that would otherwise surface as an opaque
     run_skill error string, and reports them BEFORE any harness_event is
     written — a refused dispatch should leave no audit trail suggesting work
     was attempted.
+
+    A forced provider must be in the configured order, unless the dispatch is
+    Fly-bound and ``skill_runner._fly_routing`` makes it selectable there
+    (Claude with its Fly login machine configured). The same rule run_skill
+    routes by; a local or unforced-local run still refuses it, and a Fly run
+    that falls back to this machine is refused there by run_skill.
     """
     roles = available_roles()
     if not roles:
@@ -566,7 +579,8 @@ def _preflight(role: str, *, provider: str | None) -> str | None:
                 f"provider {LOCAL_PROVIDER!r} is not configured: no valid, "
                 f"enabled config at {local_config_path()}"
             )
-    elif provider is not None and provider not in configured_providers():
+    elif (provider is not None and provider not in configured_providers()
+          and provider not in _fly_routing(runner, action_class)[1]):
         return (
             f"provider {provider!r} is not in the configured order "
             f"({', '.join(configured_providers())}); "
@@ -1081,7 +1095,9 @@ def main(argv: list[str] | None = None) -> int:
             "omitting it would otherwise be refused deeper in the dispatch)",
         )
 
-    refusal = _preflight(role, provider=args.provider)
+    refusal = _preflight(
+        role, provider=args.provider, runner=args.runner, action_class=args.action_class
+    )
     if refusal:
         print(f"dispatch_role: {refusal}", file=sys.stderr)
         emitter.emit_failure(refusal)
