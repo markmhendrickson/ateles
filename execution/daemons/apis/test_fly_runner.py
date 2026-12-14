@@ -5222,6 +5222,11 @@ def claude_login(monkeypatch):
     return "m-claude"
 
 
+# Every wait in a Claude pool test is bounded, so a lock never granted or never
+# released fails the test instead of hanging the suite.
+POOL_TEST_WAIT_SECONDS = 15
+
+
 def _claude_fake() -> FakeFly:
     fake = FakeFly()
     fake.machines["m-claude"] = {"id": "m-claude", "state": "stopped", "login": True,
@@ -5269,20 +5274,22 @@ def test_claude_pool_runs_on_second_machine_while_first_is_busy(fly_env, claude_
     async def collect(handle):
         if handle.machine_id == "m-claude":
             first_collect.set()
-            await finish_first.wait()
+            await asyncio.wait_for(finish_first.wait(), POOL_TEST_WAIT_SECONDS)
         return await original_collect(handle)
 
     executor._collect = collect
 
     async def run_both():
         first = asyncio.create_task(executor.run(_job()))
-        await first_collect.wait()
-        second = _job()
-        result = await executor.run(second)
-        assert second.machine_id == "m-second" and result[0] == 0
-        assert "m-claude" in fake.leases
-        finish_first.set()
-        await first
+        try:
+            await asyncio.wait_for(first_collect.wait(), POOL_TEST_WAIT_SECONDS)
+            second = _job()
+            result = await asyncio.wait_for(executor.run(second), POOL_TEST_WAIT_SECONDS)
+            assert second.machine_id == "m-second" and result[0] == 0
+            assert "m-claude" in fake.leases
+        finally:
+            finish_first.set()
+            await asyncio.wait_for(first, POOL_TEST_WAIT_SECONDS)
 
     asyncio.run(run_both())
     assert executor.ledger.snapshot()["in_flight"] == {}
@@ -5297,7 +5304,7 @@ def test_claude_pool_skips_a_stuck_first_machine(fly_env, claude_login, monkeypa
                                   "instance_id": "v1", "config": {"mounts": []}}
     executor, _, _ = make_executor(fake, record={"exit_code": 0})
     job = _job()
-    assert asyncio.run(executor.run(job))[0] == 0
+    assert asyncio.run(asyncio.wait_for(executor.run(job), POOL_TEST_WAIT_SECONDS))[0] == 0
     assert job.machine_id == "m-second"
     assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "stuck-run"
 
@@ -5310,7 +5317,7 @@ def test_claude_pool_clears_an_orphan_on_only_its_machine(fly_env, claude_login,
     fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
                                   "instance_id": "v1", "config": _job_config("orphan-run")}
     executor, _, _ = make_executor(fake)
-    asyncio.run(executor._clear_orphan_login_configs())
+    asyncio.run(asyncio.wait_for(executor._clear_orphan_login_configs(), POOL_TEST_WAIT_SECONDS))
     assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "active-run"
     assert not fly_runner._has_job_config(fake.machines["m-second"]["config"])
     assert fake.leases == {}
@@ -5327,13 +5334,15 @@ def test_claude_pool_waits_then_refuses_when_every_machine_is_locked(fly_env, cl
     async def blocked():
         locks = [executor.config.login_lock("claude", mid)
                  for mid in executor.config.login_machine_ids("claude")]
-        for lock in locks:
-            await lock.acquire()
+        held = []
         try:
-            with pytest.raises(fly_runner.FlyRefusal, match="busy for longer than 1s"):
-                await executor.run(_job())
-        finally:
             for lock in locks:
+                await asyncio.wait_for(lock.acquire(), POOL_TEST_WAIT_SECONDS)
+                held.append(lock)
+            with pytest.raises(fly_runner.FlyRefusal, match="busy for longer than 1s"):
+                await asyncio.wait_for(executor.run(_job()), POOL_TEST_WAIT_SECONDS)
+        finally:
+            for lock in held:
                 lock.release()
 
     asyncio.run(blocked())
