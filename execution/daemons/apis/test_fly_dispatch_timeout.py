@@ -268,7 +268,8 @@ def _stall(**env):
 
 def test_the_watchdog_outlasts_queue_execution_delivery_and_grace():
     fly = {"APIS_FLY_RUNNER_CLASSES": "open_or_merge_pr",
-           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "3600", FLY_SETTING: str(FLY)}  # fmt: skip
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "3600",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "3600", FLY_SETTING: str(FLY)}  # fmt: skip
     span = (3600 + FLY + fly_runner.DELIVERY_RESERVE_SECONDS
             + fly_runner.APIS_DEADLINE_GRACE_SECONDS)  # fmt: skip
     assert span == 3600 + 2700 + 300 + 120
@@ -277,7 +278,8 @@ def test_the_watchdog_outlasts_queue_execution_delivery_and_grace():
 
 def test_the_watchdog_uses_the_longer_of_the_local_and_fly_timeouts():
     fly = {"APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
-           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "600", FLY_SETTING: "900"}  # fmt: skip
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "600",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "600", FLY_SETTING: "900"}  # fmt: skip
     assert _stall(**fly) == 600 + LOCAL + 300 + 120 + 600
 
 

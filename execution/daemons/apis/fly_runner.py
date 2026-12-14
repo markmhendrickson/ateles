@@ -128,6 +128,7 @@ DEFAULT_MONTHLY_BUDGET_USD = 20.0
 DEFAULT_MAX_MACHINES_PER_DAY = 50
 DEFAULT_MAX_CONCURRENT = 3
 DEFAULT_QUEUE_MAX_WAIT_SECONDS = 1800
+DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS = 21600
 # The longest dispatch timeout a Fly job may carry.
 MAX_JOB_TIMEOUT_SECONDS = 6 * 3600
 # The largest number any accounting record may hold (dollars, timestamps,
@@ -479,6 +480,8 @@ LIMITS: tuple[Limit, ...] = (
     Limit("APIS_FLY_MAX_CONCURRENT", "max_concurrent", int, 1, 50, DEFAULT_MAX_CONCURRENT),
     Limit("APIS_FLY_QUEUE_MAX_WAIT_SECONDS", "queue_max_wait_seconds", int, 1, 86400,
           DEFAULT_QUEUE_MAX_WAIT_SECONDS),
+    Limit("APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS", "build_queue_max_wait_seconds", int, 1, 86400,
+          DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS),
     Limit("APIS_FLY_RATE_PER_HOUR_USD", "rate_per_second_usd", float, 0.0001, 100.0,
           DEFAULT_RATE_PER_HOUR_USD, scale=3600),
     Limit("APIS_FLY_STORAGE_GB_MONTH_USD", "storage_gb_month_usd", float, 0.001, 10.0,
@@ -684,6 +687,7 @@ class FlyConfig:
     ledger_path: Path = Path.home() / ".config" / "ateles" / "fly-runner-ledger.json"
     login_machines: dict[str, str] = field(default_factory=dict)
     queue_max_wait_seconds: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS
+    build_queue_max_wait_seconds: int = DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS
     local_fallback: bool = True
     github_app_prefix: str = "ATELES_REVIEWER_APP"
     extra_probe_env_names: tuple[str, ...] = ()
@@ -3220,6 +3224,7 @@ LOGIN_REVIEW_POLL_SECONDS = 0.25
 # inside the watchdog's slack), so a stuck review waiter cannot hold a build
 # past it: once spent, the build competes for the machine as before.
 LOGIN_REVIEW_YIELD_MAX_SECONDS = 60.0
+LOGIN_BUILD_AGE_SECONDS = 1800.0
 
 # The roles whose jobs are lens reviews: the review panel's registry (the list
 # fly_lens_review.LENS_ROLES must equal), less the lenses the approval tooling
@@ -3243,9 +3248,11 @@ class _CrossProcessLoginLock:
     This holds the in-process lock (FIFO within a process) AND an exclusive
     ``flock`` on ``<lock_dir>/fly-login-<provider>.lock`` (across processes).
 
-    A waiting lens review is served before any waiting build, in any process.
+    A waiting lens review is served before a young waiting build, in any process.
     While it waits, a review holds a SHARED ``flock`` on
-    ``fly-login-<provider>.review-waiting.lock``; a build that sees that file
+    ``fly-login-<provider>.review-waiting.lock``. After the aging threshold, a
+    delivering build holds that same marker EXCLUSIVELY; later reviews wait
+    for it to take the machine. A young build that sees the marker
     held does not try for the machine (and, when the review waits in this
     process, lets go of the in-process lock so the review can reach the lock
     file). The kernel drops the marker when the waiter's descriptor closes,
@@ -3306,14 +3313,16 @@ class _CrossProcessLoginLock:
         else:
             await asyncio.wait_for(self._local.acquire(), timeout=remaining)
 
-    async def _mark_review_waiting(self, loop, deadline: float | None) -> int:
-        """The review-waiting marker's descriptor, held shared. A build's
-        probe holds the file exclusively for an instant, so retry briefly."""
+    async def _mark_review_waiting(self, loop, deadline: float | None,
+                                   *, exclusive: bool = False) -> int:
+        """The waiting marker's descriptor, shared for reviews and exclusive
+        for aged builds. A young build probes it exclusively, so retry briefly."""
         fd = self._open(self.review_path)
         try:
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
                     return fd
                 except BlockingIOError:
                     pass
@@ -3323,10 +3332,11 @@ class _CrossProcessLoginLock:
             os.close(fd)
             raise
 
-    async def acquire(self, timeout: float | None = None, *, review: bool = False) -> bool:
+    async def acquire(self, timeout: float | None = None, *, review: bool = False,
+                      age_after: float | None = None) -> bool:
         """Wait for both locks; raise ``asyncio.TimeoutError`` after *timeout*
-        seconds overall, holding neither. *review* marks a lens review, which
-        is served before waiting builds."""
+        seconds overall, holding neither. *review* marks a lens review;
+        *age_after* promotes a build to the same marker after that many seconds."""
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + max(0.0, timeout)
         marker: int | None = None
@@ -3334,7 +3344,18 @@ class _CrossProcessLoginLock:
             marker = await self._mark_review_waiting(loop, deadline)
             self._reviews_waiting += 1
         try:
-            fd = await self._acquire_both(loop, deadline, review)
+            if age_after is not None and not review and (timeout is None or age_after < timeout):
+                try:
+                    fd = await self._acquire_both(loop, loop.time() + age_after, False)
+                except asyncio.TimeoutError:
+                    # The first phase released both locks. An aged build holds
+                    # the existing waiting marker exclusively so later reviews
+                    # cannot pass it, including in another process.
+                    marker = await self._mark_review_waiting(loop, deadline, exclusive=True)
+                    self._reviews_waiting += 1
+                    fd = await self._acquire_both(loop, deadline, True)
+            else:
+                fd = await self._acquire_both(loop, deadline, review)
         finally:
             if marker is not None:
                 self._reviews_waiting -= 1
@@ -3837,12 +3858,16 @@ class FlyExecutor:
                 # every process (a build that stands aside for a review queued
                 # in THIS process rejoins the back of this process's queue).
                 # Queue time does not count against the dispatch timeout.
-                await lock.acquire(timeout=self.config.queue_max_wait_seconds,
-                                   review=is_lens_review_role(job.role))
+                queue_wait = self.config.queue_max_wait_seconds
+                if job.delivery is not None:
+                    queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
+                await lock.acquire(timeout=queue_wait,
+                                   review=is_lens_review_role(job.role),
+                                   age_after=LOGIN_BUILD_AGE_SECONDS if job.delivery is not None else None)
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
-                    f"{self.config.queue_max_wait_seconds}s",
+                    f"{queue_wait}s",
                     _render_wall(self._clock() + 300),
                 ) from None
             launch.lock = lock
