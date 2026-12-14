@@ -64,7 +64,7 @@ The current Ateles T1 for Ateles is OpenClaw. For a single-channel operator setu
 ### agent_definition entities
 Each agent's configuration is a Neotoma `agent_definition` entity:
 - `prompt_markdown` — the system prompt
-- `allowed_tools` — advisory list of permitted tools (enforced via `agent_grant` capabilities and the MCP tool grant proxy — [ateles#26](https://github.com/markmhendrickson/ateles/issues/26), shipped)
+- `allowed_tools` — advisory list of permitted tools (intended to be enforced via `agent_grant` capabilities and the MCP tool grant proxy — [ateles#26](https://github.com/markmhendrickson/ateles/issues/26); the proxy is built but not yet wired into a launch configuration)
 - `context_entity_types` — entity types the agent reads for context
 - `operational_entity_types` — entity types the agent writes
 - `override_policy` — per-field rules for `agent_definition_override` entities
@@ -88,7 +88,7 @@ Each daemon has a per-role AAuth keypair (`sub = <name>@ateles-swarm`). All Neot
 
 Each `agent_grant` entity declares:
 - Which **Neotoma operations** the agent can perform (`store_structured`, `correct`, `retrieve`, etc.), scoped to specific entity types rather than `*`
-- Which **MCP tools** the agent can call, with per-parameter constraints — enforced by the `mcp_tool_grant_proxy` server in `execution/mcp/` ([ateles#26](https://github.com/markmhendrickson/ateles/issues/26), shipped)
+- Which **MCP tools** the agent can call, with per-parameter constraints — to be enforced by the `mcp_tool_grant_proxy` server in `execution/mcp/` ([ateles#26](https://github.com/markmhendrickson/ateles/issues/26); built, not yet wired into a launch configuration)
 - Which **external resources** the agent can touch (e.g. `github_harness:write` scoped to specific repos)
 
 Input attribution — recording which entities an agent *read* before deciding — is tracked in [ateles#19](https://github.com/markmhendrickson/ateles/issues/19) and sub-issues [#20–#25](https://github.com/markmhendrickson/ateles/issues/20).
@@ -156,7 +156,7 @@ The **three-layer constitution**: (1) `core_principles` entity (project-wide); (
 T4 invocable agents connect to capabilities via MCP servers, not local filesystem worktrees:
 
 - **`github_harness`** MCP server (`execution/mcp/github_harness/`): AAuth-verified issue/PR read-write, branch management, per-repo PAT loading, observation recording — live
-- **`mcp_tool_grant_proxy`** (`execution/mcp/mcp_tool_grant_proxy/`): enforcement proxy between agents and downstream MCP servers, applying `agent_grant` tool allowlists + parameter constraints — live
+- **`mcp_tool_grant_proxy`** (`execution/mcp/mcp_tool_grant_proxy/`): enforcement proxy between agents and downstream MCP servers, applying `agent_grant` tool allowlists + parameter constraints — built, not yet wired into a launch configuration
 - **`code_harness`** MCP server: file read, apply patches, run tests — planned
 
 Neotoma is the config plane (agent_definition, execution_policy, checkpoint_brief). MCP is the capability plane. Worktrees are temporary scaffolding until the harness servers are live.

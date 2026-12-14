@@ -6,7 +6,8 @@ capability-scoped, and queryable.**
 
 That is the category Ateles is built toward. What ships today is its first proving ground: a
 **single-operator reference implementation** — an AI agent swarm that runs a founder's company and personal
-life end to end, with the governance substrate (identity, capability, gating, audit) already real. See
+life end to end, with the governance substrate (identity, capability, gating, audit) built, and enforced
+only in part (see [What runs today](#what-runs-today)). See
 [Vision and execution status](#vision-and-execution-status) for exactly where the implementation stands
 against the vision.
 
@@ -26,8 +27,9 @@ issue triage, email, calendar, recurring payments (fiat + Bitcoin), meeting capt
 tracking, customer development, content and social, multi-jurisdiction tax prep, and CRM.
 
 Everything is built around [Neotoma](https://github.com/markmhendrickson/neotoma) as the system of record
-for AI agents. Agents are Neotoma entities, act under signed identities, and are audited through the same
-observations they write. Open source. Local-first. MIT licensed.
+for AI agents. Agents are Neotoma entities with their own identities, and their work is recorded as
+observations in the same store. Signed attribution on every write is the design, not yet the running
+default. Open source. Local-first. MIT licensed.
 
 **Who it's for:** [docs/icp.md](docs/icp.md) · **What the rules are for:** [docs/foundation/charter.md](docs/foundation/charter.md)
 · **The design of record:** [docs/foundation/](docs/foundation/)
@@ -38,6 +40,19 @@ observations they write. Open source. Local-first. MIT licensed.
 > product. Today it assumes one operator who owns the machine, the keypairs, and the Neotoma instance — the
 > single-principal case of the multi-operator model described below. See
 > [Who this is for](docs/icp.md) for the precise profile and the explicit anti-profile.
+
+## What runs today
+
+This README describes the design. Do not rely on it as a security boundary. As of December 2026:
+
+- **Runs:** an action held for the operator stays held until the operator decides; no timeout approves it.
+  `operator_only` and unrecognized action types never run unattended.
+- **Runs:** a confidence and blast-radius gate decides which dispatched tasks run unattended and which are
+  held.
+- **Partial:** capability grants are checked at some entry points only, not on every tool call.
+- **Partial:** per-agent signing exists, but not every write is signed.
+- **Not yet:** recurring work running without asking after clean runs. The gate supports it; nothing counts
+  the runs.
 
 ## What makes the fleet trustworthy
 
@@ -220,7 +235,8 @@ complete. A step opens, and its owner claims it. The step owner's own sign-off c
 
 **The action gate.** Every action carries a class; the class resolves to a blast tier under the
 `action_policy` at the moment the action would be taken. `LOW` is taken at or above the confidence
-threshold. `HIGH` is checkpointed until a recurring series of that class graduates it. `NEVER` —
+threshold. `HIGH` is checkpointed. Graduating a clean recurring series is designed and supported by the
+gate, but nothing counts the runs yet, so no series graduates today. `NEVER` —
 `operator_only` — is cleared by no confidence and no recurrence, and short-circuits ahead of both axes, so
 a policy cannot demote it. A declared class in neither set logs a warning and resolves to `NEVER`, never to
 the policy default. An unreachable policy source is a halt, not an empty low-blast set.
@@ -369,7 +385,8 @@ from I/O, so a policy decision can be tested without a network.
 
 MCP servers live under `execution/mcp/`: **`github_harness`** (signed GitHub operations, per-repo PAT
 loading, observation recording) and **`mcp_tool_grant_proxy`** (an enforcement point that checks
-`agent_grant` on every `tools/call` and records an observation).
+`agent_grant` on every `tools/call` and records an observation). Built, not yet wired into a launch
+configuration.
 
 Module-by-module build state, and which paths still fail open, is
 [`status.md`](docs/foundation/status.md). A count of test files is not evidence that the substrate is
@@ -492,9 +509,9 @@ behaviour — it denies, holds, or halts — and the rows say which.
 
 | Property | Without swarm infra | Ad-hoc agents | Ateles design |
 | --- | --- | --- | --- |
-| 🪪 Agent identity verifiable | ❌ | ⚠️ partial (PAT only) | ✅ per-agent signature on every write; unknown identity denies |
-| 🔍 Attribution names the principal, not just the credential | ❌ | ❌ | ✅ the agent that wrote and the principal it acted for; a shared bearer is not attribution |
-| 🚧 Capability scope enforced | ❌ | ⚠️ via PAT scopes only | ✅ `agent_grant` read at the enforcement point; zero grants denies; unreachable policy source denies |
+| 🪪 Agent identity verifiable | ❌ | ⚠️ partial (PAT only) | ⚠️ partial today (design: per-agent signature on every write; unknown identity denies) |
+| 🔍 Attribution names the principal, not just the credential | ❌ | ❌ | ⚠️ partial today (design: the agent that wrote and the principal it acted for; a shared bearer is not attribution) |
+| 🚧 Capability scope enforced | ❌ | ⚠️ via PAT scopes only | ⚠️ partial today (design: `agent_grant` read at the enforcement point; zero grants denies) |
 | 📋 Per-action history | ❌ | ⚠️ git commits only | ✅ append-only observations with provenance; no parallel log |
 | 🚦 Outbound effects gated | ❌ | ❌ | ✅ action gate per action, at the moment it would be taken; `operator_only` is never auto-cleared |
 | 🔄 Step and workflow sequencing | ⚠️ manual | ⚠️ manual | ✅ `workflow` steps + `successors` / `FOLLOWS`; one engine, sequencing from the entities |
@@ -532,16 +549,16 @@ it is the authoritative side for implementation state; this README states design
 
 **What is designed and in daily use:**
 
-- The **runtime substrate** — signing, grant checking with parameter constraints, the action gate, readiness
-  scoring, task handling, drift-driven generalization, SSE subscription, notification routing.
-- **Enforcement at the MCP boundary** — the grant proxy checks out-of-scope tool calls before any effect and
-  records an observation; the session-integrity check rides the same enforcement point.
+- The **runtime substrate** — signing and grant checking (both applied only in part), the action gate,
+  readiness scoring, task handling, drift-driven generalization, SSE subscription, notification routing.
 - **The foundation binding** — review lenses read the kernel documents on every change; anchors and
   vocabulary are checked mechanically; every issue and PR states the foundation section it conforms to.
 - **Session-integrity hooks** — `.claude/hooks/` check plan binding and turn storage at Stop (WARN by
   default, BLOCK behind a flag).
 - **Operational tooling** — linters, git hooks, GitHub Actions (secret/PII scan, Loxia PR review, Lanius
   stale-issue sweep), and a SOPS+age cloud-deploy path.
+
+**Built but not yet wired in:** the MCP tool-grant proxy ([docs/tool_grant_grammar.md](docs/tool_grant_grammar.md)).
 
 **Known gaps between the design and what fires**, each recorded in `status.md` with where the gap lives:
 the confidence input the gate is designed around; adapters and the workflow engine still sharing a process
@@ -565,18 +582,18 @@ the Neotoma instance.
   apply: a credential read from a file is returned as a value and never written into the process
   environment (an environment is inherited by every child process), and it is resolved once per invocation
   and reused across that invocation's retries. The fallback also collapses per-agent attribution, which is
-  its real cost.
+  its real cost. Per-write signing is opt-in today, not universal.
 - **Custody follows revocability.** A credential that *is* the asset — a wallet seed, a signing key whose
   compromise cannot be undone by withdrawing it — is never materialized into a resident process; it is
   loaded inside the short-lived subprocess that takes the one action, which ends with the action. A
   revocable credential may be materialized, because recovery from its exposure exists.
-- **Authorization:** `agent_grant` is read at the enforcement point on every check. Zero grants denies; a
+- **Authorization (design; enforced only in part today):** `agent_grant` is read at the enforcement point on every check. Zero grants denies; a
   grant declaring no such tool denies for that tool; a check that raises denies. Revocation reaches every
   grant that matched the credential — which is why credentials stay narrow.
 - **Sensitive material:** GitHub PATs live in `.env` only, loaded per-repo by the harness PAT loader. Agents
   never see PATs. Operator secrets ride a SOPS+age snapshot decrypted offline (never committed to this
   public repo).
-- **Audit:** every harness and proxy call writes an observation carrying its provenance — the author, and
+- **Audit (design; partial today):** every harness and proxy call writes an observation carrying its provenance — the author, and
   for an adapter the external system and the delivery id. Provenance is what makes the observation
   auditable; the write alone is not.
 - **Public-repo hygiene:** a structural PII gitleaks config + a `check_hardcoded_config` linter keep prompts
