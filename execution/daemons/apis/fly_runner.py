@@ -64,6 +64,7 @@ import httpx
 
 import fly_pause
 import model_tiering
+import review_panel
 
 log = logging.getLogger("apis.fly_runner")
 
@@ -3211,6 +3212,26 @@ def per_job_machine_body(job: FlyJob, config: FlyConfig, deadline: float) -> dic
 # ── Executor ─────────────────────────────────────────────────────────────────
 
 LOGIN_LOCK_POLL_SECONDS = 2.0
+# A waiting lens review polls the lock file this often, so a machine freed
+# while reviews wait sits idle for at most this long.
+LOGIN_REVIEW_POLL_SECONDS = 0.25
+# The most queue time a build is credited back for standing aside while the
+# machine is free and a review waits. Bounded well below the queue wait (and
+# inside the watchdog's slack), so a stuck review waiter cannot hold a build
+# past it: once spent, the build competes for the machine as before.
+LOGIN_REVIEW_YIELD_MAX_SECONDS = 60.0
+
+# The roles whose jobs are lens reviews: the review panel's registry (the list
+# fly_lens_review.LENS_ROLES must equal), less the lenses the approval tooling
+# never runs.
+LENS_REVIEW_ROLES: frozenset[str] = frozenset(
+    lens.agent for lens in review_panel.LENSES
+    if lens.lens not in review_panel.APPROVAL_EXCLUDED_LENSES
+)
+
+
+def is_lens_review_role(role: str) -> bool:
+    return role in LENS_REVIEW_ROLES
 
 
 class _CrossProcessLoginLock:
@@ -3221,53 +3242,158 @@ class _CrossProcessLoginLock:
     so the other process reached the ledger's busy check and failed its task.
     This holds the in-process lock (FIFO within a process) AND an exclusive
     ``flock`` on ``<lock_dir>/fly-login-<provider>.lock`` (across processes).
+
+    A waiting lens review is served before any waiting build, in any process.
+    While it waits, a review holds a SHARED ``flock`` on
+    ``fly-login-<provider>.review-waiting.lock``; a build that sees that file
+    held does not try for the machine (and, when the review waits in this
+    process, lets go of the in-process lock so the review can reach the lock
+    file). The kernel drops the marker when the waiter's descriptor closes,
+    so a cancelled or dead review waiter blocks nobody. Time a build spends
+    standing aside while the machine is free is not charged to its queue
+    wait, up to ``LOGIN_REVIEW_YIELD_MAX_SECONDS``.
     """
 
     def __init__(self, provider: str, lock_dir: Path):
         self.provider = provider
         self.lock_dir = Path(lock_dir)
         self.path = self.lock_dir / f"fly-login-{provider}.lock"
+        self.review_path = self.lock_dir / f"fly-login-{provider}.review-waiting.lock"
         self._local = asyncio.Lock()
         self._fd: int | None = None
+        self._reviews_waiting = 0  # lens reviews in THIS process waiting
 
     def locked(self) -> bool:
         """True while a job in THIS process holds the lock."""
         return self._local.locked()
 
-    async def acquire(self, timeout: float | None = None) -> bool:
-        """Wait for both locks; raise ``asyncio.TimeoutError`` after *timeout*
-        seconds overall, holding neither."""
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + timeout
+    def _open(self, path: Path) -> int:
+        self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def review_waiting(self) -> bool:
+        """True while a lens review in any process waits for this machine."""
+        fd = self._open(self.review_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)  # also drops the probe's lock
+        return False
+
+    @staticmethod
+    def _remaining(loop, deadline: float | None) -> float | None:
         if deadline is None:
+            return None
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return remaining
+
+    async def _acquire_local(self, loop, deadline: float | None) -> None:
+        remaining = self._remaining(loop, deadline)
+        if remaining is None:
             await self._local.acquire()
         else:
-            await asyncio.wait_for(self._local.acquire(), timeout=max(0.0, timeout))
+            await asyncio.wait_for(self._local.acquire(), timeout=remaining)
+
+    async def _mark_review_waiting(self, loop, deadline: float | None) -> int:
+        """The review-waiting marker's descriptor, held shared. A build's
+        probe holds the file exclusively for an instant, so retry briefly."""
+        fd = self._open(self.review_path)
         try:
-            self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    pass
+                remaining = self._remaining(loop, deadline)
+                await asyncio.sleep(0.01 if remaining is None else min(0.01, remaining))
+        except BaseException:
+            os.close(fd)
+            raise
+
+    async def acquire(self, timeout: float | None = None, *, review: bool = False) -> bool:
+        """Wait for both locks; raise ``asyncio.TimeoutError`` after *timeout*
+        seconds overall, holding neither. *review* marks a lens review, which
+        is served before waiting builds."""
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+        marker: int | None = None
+        if review:
+            marker = await self._mark_review_waiting(loop, deadline)
+            self._reviews_waiting += 1
+        try:
+            fd = await self._acquire_both(loop, deadline, review)
+        finally:
+            if marker is not None:
+                self._reviews_waiting -= 1
+                os.close(marker)  # releases the marker
+        self._fd = fd
+        return True
+
+    async def _acquire_both(self, loop, deadline: float | None, review: bool) -> int:
+        await self._acquire_local(loop, deadline)
+        holding_local = True
+        try:
+            fd = self._open(self.path)
             try:
+                credited = 0.0
                 while True:
+                    if (not review and credited < LOGIN_REVIEW_YIELD_MAX_SECONDS
+                            and self.review_waiting()):  # fmt: skip
+                        # Stand aside. Is the machine free right now? Then this
+                        # wait is the review's turn, not this build's queue time.
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            free = True
+                        except BlockingIOError:
+                            free = False
+                        if self._reviews_waiting:
+                            # The review waits in this process, behind our
+                            # in-process lock: let it through.
+                            self._local.release()
+                            holding_local = False
+                        remaining = self._remaining(loop, deadline)
+                        if free:
+                            wait = min(LOGIN_LOCK_POLL_SECONDS,
+                                       LOGIN_REVIEW_YIELD_MAX_SECONDS - credited)  # fmt: skip
+                        else:  # ordinary queue time: charged as before
+                            wait = LOGIN_LOCK_POLL_SECONDS if remaining is None else min(
+                                LOGIN_LOCK_POLL_SECONDS, remaining)  # fmt: skip
+                        started = loop.time()
+                        await asyncio.sleep(wait)
+                        if free:
+                            credit = min(loop.time() - started,
+                                         LOGIN_REVIEW_YIELD_MAX_SECONDS - credited)  # fmt: skip
+                            credited += credit
+                            if deadline is not None:
+                                deadline += credit
+                        if not holding_local:
+                            await self._acquire_local(loop, deadline)
+                            holding_local = True
+                        continue
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
                         pass
-                    wait = LOGIN_LOCK_POLL_SECONDS
-                    if deadline is not None:
-                        remaining = deadline - loop.time()
-                        if remaining <= 0:
-                            raise asyncio.TimeoutError
+                    wait = LOGIN_REVIEW_POLL_SECONDS if review else LOGIN_LOCK_POLL_SECONDS
+                    remaining = self._remaining(loop, deadline)
+                    if remaining is not None:
                         wait = min(wait, remaining)
                     await asyncio.sleep(wait)
             except BaseException:
                 os.close(fd)
                 raise
         except BaseException:
-            self._local.release()
+            if holding_local:
+                self._local.release()
             raise
-        self._fd = fd
-        return True
+        return fd
 
     @contextlib.contextmanager
     def held_if_idle(self):
@@ -3699,9 +3825,11 @@ class FlyExecutor:
             try:
                 # FIFO within this process (asyncio.Lock wakes waiters in
                 # arrival order); another process's job is waited out on the
-                # lock file. Queue time does not count against the dispatch
-                # timeout.
-                await lock.acquire(timeout=self.config.queue_max_wait_seconds)
+                # lock file. A lens review goes ahead of waiting builds in
+                # every process. Queue time does not count against the
+                # dispatch timeout.
+                await lock.acquire(timeout=self.config.queue_max_wait_seconds,
+                                   review=is_lens_review_role(job.role))
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
