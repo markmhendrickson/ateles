@@ -519,7 +519,10 @@ def anthropic_archive_key(admin_key: str, api_key_id: str) -> dict[str, Any]:
 # Daemons/plists known to read each var, by NAME only (never inline secret
 # values). Kept here as a documented starting point; the manifest and
 # .claude/hooks are the living source — this list is advisory for the
-# operator's restart step, not authoritative.
+# operator's restart step, not authoritative. Each in-repo daemon entry starts
+# with its launchd label: test_rotate_provider_key.py derives, from the source
+# under execution/daemons/, every daemon whose code names OPENAI_API_KEY and
+# fails if its label is missing here.
 ENV_VAR_CONSUMERS = {
     "ANTHROPIC_API_KEY": [
         "com.ateles.apis (Apis daemon — claude --print review panel)",
@@ -527,6 +530,9 @@ ENV_VAR_CONSUMERS = {
         "openclaw agent core/watchdog (via ~/repos/openclaw/.env)",
     ],
     "OPENAI_API_KEY": [
+        "com.ateles.apis (Apis daemon — passes it to an agent child only under APIS_ALLOW_METERED_HARNESS=1)",
+        "com.ateles.apis-a2a (Apis A2A gateway — loads the same dotenv as Apis)",
+        "com.markmhendrickson.monedula (Monedula daemon — loads the shared dotenv; strips it from the claude CLI)",
         "openclaw agent core/watchdog (via ~/repos/openclaw/.env)",
         "Bottega8 hosted instance (Fly app bottega8-neotoma — separate materialize target)",
     ],
