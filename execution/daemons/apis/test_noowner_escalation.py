@@ -455,22 +455,57 @@ def test_operator_assigned_task_is_not_spawned(monkeypatch):
 
 def test_unknown_assignee_escalates_instead_of_being_reassigned(monkeypatch):
     """A named owner nobody can spawn blocks visibly rather than being replaced."""
+    import routing
+
+    monkeypatch.setattr(routing, "_profile_operator_names", lambda: (frozenset(), None))
     spawned: list = []
     monkeypatch.setattr(
         apis, "_activity",
         type("A", (), {"started": lambda self, *a, **k: spawned.append(a)})(),
     )
     n = _Notifier()
-    # `pavo` is a real roster agent that owns no domain. Before the fix the
-    # finance tag sent this to monedula, the payment executor.
+    # An unrecognized assignee cannot fall through to the finance tag.
     _dispatch(
-        "ent_pavo",
+        "ent_unknown",
         {"title": "Reconcile the payment spreadsheet", "tags": ["finance"],
-         "assigned_to": "pavo"},
+         "assigned_to": "not-on-roster"},
         n,
     )
     assert spawned == [], f"reassigned to another agent: {spawned}"
     assert len(n.sent) == 1 and "unroutable" in n.sent[0], n.sent
+
+
+@pytest.mark.parametrize("assignee", ["pavo", "accipiter"])
+def test_research_role_is_claimable_without_domain_route(_world, assignee):
+    with pytest.raises(_Stop):
+        _dispatch_with({"title": "Research the issue", "tags": [],
+                        "assigned_to": assignee, "action_type": "analysis"}, _Notifier())
+    assert _world["started"] and f"→ {assignee}:" in _world["started"][0][0]
+    assert not any(reason and "no route/owner" in reason for _, reason in _world["statuses"])
+
+
+@pytest.mark.parametrize("status", ["waiting", "in_progress", "done", "blocked", "pending"])
+def test_unroutable_task_preserves_existing_status_and_reason(_world, status):
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": status,
+                    "blocked_reason": "existing reason"}, n)
+    _left_as_filed(_world, n)
+
+
+def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "blocked_reason": "reason added during dispatch",
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
+
+def test_failed_noowner_write_does_not_report_success(monkeypatch):
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: False)
+    n = _Notifier()
+    _dispatch("ent_failed", {"title": "Unknown work", "tags": []}, n)
+    assert n.sent == []
 
 
 # ── session-owned tasks are left as filed (no route/owner is for ownerless work) ─
@@ -518,6 +553,14 @@ def test_session_assignee_is_left_as_filed(_world):
     n = _Notifier()
     _dispatch_with({"title": "Billing follow-up", "assigned_to": "Codex session billing",
                     "tags": []}, n)
+    _left_as_filed(_world, n)
+
+
+@pytest.mark.parametrize("assignee", ["Platform lead", "Finances lead", "Platform desk"])
+def test_plain_area_session_assignee_is_left_as_filed(_world, assignee):
+    n = _Notifier()
+    _dispatch_with({"title": "Review work", "assigned_to": assignee,
+                    "status": "in_progress", "tags": []}, n)
     _left_as_filed(_world, n)
 
 
@@ -623,7 +666,7 @@ def test_area_lead_session_assignee_is_left_as_filed(_world, assignee):
     _left_as_filed(_world, n)
 
 
-@pytest.mark.parametrize("assignee", ["Claude", "Claude Martin", "Finance lead", "desk"])
+@pytest.mark.parametrize("assignee", ["Claude", "Claude Martin", "desk"])
 def test_marker_or_role_word_alone_still_blocks(_world, assignee):
     n = _Notifier()
     _dispatch_with({"title": "Something with no domain words", "assigned_to": assignee,

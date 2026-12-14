@@ -50,6 +50,9 @@ SESSIONS = [
     "constara (Claude local_77de7679)",
     "Logik client lead — Claude Code (from 2026-11-12, under ateles inbox "
     "local_117abff0-4498-445c-858d-2c9da04b86a1); previously Codex 01a186bf",
+    "Platform lead",
+    "Finances lead",
+    "Platform desk",
 ]
 
 # A session verdict silences the dispatcher's only escalation, so a person, a
@@ -66,6 +69,8 @@ SINGLE_MARKER_WORD_IS_NOT_A_SESSION = [
     "operator session notes",
     "a session took this on",
     "Marketing coordinator",
+    "pavo lead",
+    "cicada desk",
     "coordinator",
     "Existing platform coordinator; maintenance queue",
     "operator (separate session)",
@@ -122,7 +127,7 @@ def test_every_accepted_session_contains_a_search_word(value):
 def test_session_words_are_lowercase_sorted_and_unique():
     assert list(SESSION_WORDS) == sorted(set(SESSION_WORDS))
     assert all(w == w.lower() for w in SESSION_WORDS)
-    assert {"session", "subagent", "codex", "root"} <= set(SESSION_WORDS)
+    assert {"session", "subagent", "codex", "root", "lead", "desk"} <= set(SESSION_WORDS)
 
 
 @pytest.mark.parametrize("value", NOT_SESSIONS)
@@ -209,7 +214,7 @@ def test_codex_leading_names_are_sessions():
 
 
 @_pytest_lead.mark.parametrize("value", [
-    "Claude", "Claude Martin", "Finance lead", "desk", "Lead Claude",
+    "Claude", "Claude Martin", "desk", "Lead Claude",
     "Claude Leadbetter", "Claude Desk", "Claude lead", "x claude lead",
     "Claude Martin, Lead Engineer", "Claude Dupont, team lead",
 ])

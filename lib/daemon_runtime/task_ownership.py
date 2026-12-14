@@ -12,8 +12,10 @@ vocabulary alone.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
+from pathlib import Path
 
 
 def _required_profile_fields(value: object, expected: dict) -> bool:
@@ -181,10 +183,8 @@ _ID_PREFIXES = _SESSION_MARKERS | {"root", "local"}
 # Words a server-side `contains` filter can search on to narrow task rows to
 # the ones this recognizer might accept. Invariant: every value
 # `names_a_session` accepts contains one of these words, case-insensitively, as
-# a substring. It holds because each accepting rule needs a marker, `root` with
-# an id, `subagent`, `codex` or `session`, all of which are in `_ID_PREFIXES`.
-# Derived, not a second list, so a new marker widens the search automatically.
-SESSION_WORDS = tuple(sorted(_ID_PREFIXES))
+# a substring. Plain area leads and desks add their own search words.
+SESSION_WORDS = tuple(sorted(_ID_PREFIXES | {"lead", "desk"}))
 _HEX_ID = re.compile(r"[0-9a-f]{6,}")
 # A marker run directly into an id (`chat0a1b2c3d`, `coordinator0a1b...`).
 _PREFIX_RUN_INTO_ID = re.compile(
@@ -218,9 +218,29 @@ def _prefix_with_id(tokens: list[str]) -> bool:
 # A lead or desk session is named for its area, not its id: `claude-theodore-
 # lead`, `claude finances lead`. A harness marker followed by one of these role
 # words is a session; the marker alone (`Claude`, a person's name) is not, and
-# neither is the role word alone (`Finance lead`).
+# neither is the bare role word (`lead`). Plain area names are handled below.
 _HARNESS_MARKERS = frozenset({"claude", "codex"})
 _ROLE_WORDS = frozenset({"lead", "desk"})
+
+
+def available_agent_roles() -> frozenset[str]:
+    """Roles with a runnable skill in the roster used by this checkout.
+
+    An explicit repository override must stand on its own: a missing roster
+    cannot silently authorize a role from a different checkout.
+    """
+    root = (
+        Path(os.environ["ATELES_REPO_PATH"])
+        if "ATELES_REPO_PATH" in os.environ
+        else Path(__file__).resolve().parents[2]
+    )
+    skills = root / ".claude" / "skills"
+    try:
+        return frozenset(
+            p.name.lower() for p in skills.iterdir() if (p / "SKILL.md").is_file()
+        )
+    except OSError:
+        return frozenset()
 
 
 def _harness_role_desk(first: str) -> bool:
@@ -241,6 +261,18 @@ def _harness_role_desk(first: str) -> bool:
     return any(t in _HARNESS_MARKERS for t in head[:-2])
 
 
+def _plain_area_role_desk(first: str) -> bool:
+    """An area lead or desk without a harness prefix names its session."""
+    if "," in first:
+        return False
+    head = _tokens(first.split("(", 1)[0])
+    return (
+        len(head) >= 2 and head[-1] in _ROLE_WORDS
+        and head[0] not in (_HARNESS_MARKERS | {"operator"})
+        and head[0] not in available_agent_roles()
+    )
+
+
 def names_a_session(value: object) -> bool:
     """True when ``value`` names an interactive session as the owner.
 
@@ -257,6 +289,8 @@ def names_a_session(value: object) -> bool:
       0a1b2c3d`, `chat0a1b2c3d`);
     - a harness marker (`claude`, `codex`) an area word, then `lead` or `desk` last
       (`claude-theodore-lead`, `codex-recordings-desk`);
+    - a plain area followed by `lead` or `desk` (`Platform lead`), unless the
+      area is itself an agent role in the runnable roster;
     - a space-free identifier starting with `session` (`session-email-review`).
 
     This reads free text, so it can be wrong in both directions, and word order
@@ -287,6 +321,8 @@ def names_a_session(value: object) -> bool:
     if _prefix_with_id(tokens):
         return True
     if _harness_role_desk(first):
+        return True
+    if _plain_area_role_desk(first):
         return True
     return tokens[0] == "session" and not any(c.isspace() for c in first)
 

@@ -415,9 +415,8 @@ def test_sentinel_assignee_is_absence_not_an_owner() -> None:
 
 @pytest.mark.parametrize(
     "assignee",
-    # Real roster agents that own no domain, so ASSIGNED_TO_ROUTES has no key
-    # for them. 17 owners against a ~38-name roster: every one of these was
-    # treated as "absent" and reassigned by keyword.
+    # Real roster agents that own no domain. They must own their task without
+    # falling through to a domain specialist inferred from its tags.
     ["pavo", "apus", "turdus", "waxwing", "lanius", "sylvia", "tyto", "formica"],
 )
 def test_unrouted_roster_agent_does_not_reach_the_payment_executor(
@@ -431,7 +430,7 @@ def test_unrouted_roster_agent_does_not_reach_the_payment_executor(
     checked a known-good assignee routes correctly passes against the live bug.
     """
     assert resolve_skill(["finance"], assigned_to=assignee) != "monedula"
-    assert resolve_skill(["finance"], assigned_to=assignee) is None
+    assert resolve_skill(["finance"], assigned_to=assignee) == assignee
 
 
 def test_pm_assignee_does_not_become_a_code_change() -> None:
@@ -440,7 +439,14 @@ def test_pm_assignee_does_not_become_a_code_change() -> None:
     A design task silently became a code change by a different agent.
     """
     assert resolve_skill(["product"], assigned_to="pavo") != "cicada"
-    assert resolve_skill(["product"], assigned_to="pavo") is None
+    assert resolve_skill(["product"], assigned_to="pavo") == "pavo"
+
+
+def test_roster_routes_are_derived_from_skill_files() -> None:
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    assert set(ASSIGNED_TO_ROUTES) == set(available_agent_roles())
+    assert {"pavo", "accipiter"} <= set(ASSIGNED_TO_ROUTES)
 
 
 def test_unknown_assignee_is_terminal_not_a_lookup_miss() -> None:
@@ -585,6 +591,8 @@ _PARITY_ASSIGNEES = (
     "apis session",
     "Codex session billing",
     "ateles session",
+    "Platform lead",
+    "Finances desk",
     "coordinator chat0a1b2c3d",
     "Codex session@ateles-swarm",
     "ateles session@ateles-swarm",

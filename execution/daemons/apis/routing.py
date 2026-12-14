@@ -18,6 +18,8 @@ import os
 import re
 from collections.abc import Iterable
 
+from lib.daemon_runtime.task_ownership import available_agent_roles
+
 # Domain tags → T4 skill mappings. First matching tag wins in _resolve_skill.
 #
 # Ordering is load-bearing: DOMAIN_PATTERNS below is walked in list order and
@@ -53,12 +55,9 @@ DOMAIN_ROUTES: dict[str, str] = {
 
 # An explicit task.assigned_to value always wins over tag inference. Maps an
 # agent name (as written in agent_definition.name / task.assigned_to) to the
-# skill Apis dispatches. Keep in sync with the active swarm roster.
-#
-# Derived from DOMAIN_ROUTES so an agent that owns a domain is, by construction,
-# also addressable by name — the two tables cannot drift apart (guarded by
-# test_routing.test_every_domain_owner_is_addressable_by_name).
-ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in DOMAIN_ROUTES.values()}
+# skill Apis dispatches. The runnable SKILL.md roster is the source, including
+# research roles that own no domain. An absent roster authorizes no agent.
+ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in available_agent_roles()}
 
 # ── Negative-context guards ───────────────────────────────────────────────────
 #

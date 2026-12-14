@@ -2707,6 +2707,12 @@ def _never_started(status) -> bool:
     return normalize_status(status) in _NOT_STARTED_STATUSES
 
 
+def _no_existing_block_reason(snapshot: dict) -> bool:
+    """Only absence or an empty string permits a first no-owner reason."""
+    value = snapshot.get("blocked_reason")
+    return value is None or value == ""
+
+
 def _stored_tags(snapshot: dict) -> list:
     """The tags the task itself carries (set by neotoma-agent hygiene)."""
     tags = snapshot.get("tags", []) or []
@@ -2875,7 +2881,9 @@ async def _recheck_ownership(
     )
 
 
-async def _task_status_still(entity_id: str, expected_status, step: str) -> bool:
+async def _task_status_still(
+    entity_id: str, expected_status, step: str, *, require_new_unblocked: bool = False,
+) -> bool:
     """Re-read the task and say whether a gate write may still land.
 
     A create/dispatch decision is drawn from a snapshot read before it writes;
@@ -2894,6 +2902,14 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
         )
         return False
     now = fresh.get("status")
+    if require_new_unblocked and (
+        not _never_started(now) or not _no_existing_block_reason(fresh)
+    ):
+        log.info(
+            "[%s] task %s is no longer new and unblocked before %s — leaving as filed",
+            DAEMON_NAME, entity_id, step,
+        )
+        return False
     if is_terminal(now):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} became terminal "
@@ -3281,6 +3297,12 @@ async def _dispatch_task(
                     notifier.send(report, priority=Priority.WARN, handler=DAEMON_NAME)
             return
 
+        # A no-owner finding only changes a newly filed task. A waiting,
+        # executing or already blocked task owns its lifecycle and reason.
+        if not _never_started(current_status) or not _no_existing_block_reason(snapshot):
+            _unroutable.forget(entity_id)
+            return
+
         # ── Guard: a snapshot with no ownership signal may be a read that raced
         # the task's own write. Re-check once, in the background, instead of
         # blocking now; the handler returns at once.
@@ -3325,9 +3347,11 @@ async def _dispatch_task(
             f"(trigger={trigger}, tags={existing_tags}, assigned_to={assigned_to}) "
             "— unroutable (no owner)"
         )
-        if not await _task_status_still(entity_id, current_status, "no-owner block"):
+        if not await _task_status_still(
+            entity_id, current_status, "no-owner block", require_new_unblocked=True,
+        ):
             return
-        set_task_status(
+        written = set_task_status(
             entity_id,
             TaskStatus.BLOCKED,
             handler=DAEMON_NAME,
@@ -3335,6 +3359,9 @@ async def _dispatch_task(
             reason=f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})",
             key_suffix=trigger,
         )
+        if not written:
+            log.warning("[%s] no-owner write failed for task %s", DAEMON_NAME, entity_id)
+            return
         # Stage it; the aggregated report goes out on the window boundary.
         if _unroutable.note(entity_id, title, existing_tags, assigned_to):
             report = _unroutable.drain()
