@@ -237,16 +237,15 @@ def _load_config() -> fly_runner.FlyConfig:
 
 
 def _binding_problem(config: fly_runner.FlyConfig, provider: str) -> str:
-    machine_id = config.login_machines.get(provider)
-    if not machine_id:
+    ids = config.login_machine_ids(provider)
+    if not ids:
         return MISSING_BINDING
-    if not _MACHINE_ID_RE.fullmatch(machine_id):
+    if len(ids) > (5 if provider == "claude" else 1) or any(
+        not isinstance(mid, str) or not _MACHINE_ID_RE.fullmatch(mid) for mid in ids
+    ) or len(set(ids)) != len(ids):
         return INVALID_BINDING
-    others = [
-        p
-        for p, mid in config.login_machines.items()
-        if p != provider and mid == machine_id
-    ]
+    others = [p for p in config.login_machines if p != provider
+              and set(ids) & set(config.login_machine_ids(p))]
     return DUPLICATE_BINDING if others else ""
 
 
@@ -263,11 +262,23 @@ def _failure_code(exc: BaseException) -> tuple[str, int | None]:
 
 
 async def _read(client: fly_runner.FlyMachinesClient, provider: str,
-                machine_id: str) -> dict:  # fmt: skip
-    machine = await client.get(machine_id)
-    if machine is None:
-        return fly_runner.project_machine_status(provider, None, absent=True)
-    return fly_runner.project_machine_status(provider, machine)
+                machine_ids: tuple[str, ...]) -> dict:  # fmt: skip
+    machines = await asyncio.gather(*(client.get(mid) for mid in machine_ids))
+    rows = [fly_runner.project_machine_status(provider, machine,
+             absent=machine is None) for machine in machines]
+    if len(rows) == 1:
+        return rows[0]
+    states = {row["machine_state"] for row in rows}
+    # One provider row cannot express mixed machine states. Unknown is the
+    # restrictive answer; flags still report whether any machine has a job.
+    def present(field: str) -> bool | None:
+        values = [row[field] for row in rows]
+        return True if True in values else None if None in values else False
+
+    return fly_runner.status_row(
+        provider, states.pop() if len(states) == 1 else "unknown",
+        present("run_marker_present"), present("job_config_present"),
+    )
 
 
 def _remaining(deadline: float) -> float:
@@ -304,7 +315,7 @@ async def collect(providers: tuple[str, ...], *,
     client = fly_runner.FlyMachinesClient(config, transport=transport)
     reads: dict[str, asyncio.Task] = {
         provider: asyncio.ensure_future(
-            _read(client, provider, config.login_machines[provider])
+            _read(client, provider, config.login_machine_ids(provider))
         )
         for provider in providers
     }

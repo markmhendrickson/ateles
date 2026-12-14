@@ -188,6 +188,23 @@ def test_single_provider_reads_only_that_machine(env, capsys, caplog):
     ]
 
 
+def test_claude_pool_status_reads_every_member_and_reports_mixed_state(env, capsys,
+                                                                      caplog, monkeypatch):
+    second = "dddd4444"
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", f"{IDS['claude']},{second}")
+    fake = Fake({IDS["claude"]: _machine(IDS["claude"], "stopped", {}),
+                 second: _machine(second, "started", {"metadata": {
+                     "ateles_run_id": "synthetic-run-77"}})})
+    code, out, err, logs = run(capsys, caplog, ["--provider=claude"], fake)
+    doc = envelope(out)
+    assert code == 2 and err == "" and not doc["complete"]
+    assert doc["machines"] == [{"provider": "claude", "machine_state": "unknown",
+                                "run_marker_present": True, "job_config_present": True}]
+    assert {r.url.path.rsplit("/", 1)[-1] for r in fake.requests} == {
+        IDS["claude"], second}
+    assert_no_leak(out, err, logs)
+
+
 # 2. Sentinels everywhere reach nothing.
 
 
