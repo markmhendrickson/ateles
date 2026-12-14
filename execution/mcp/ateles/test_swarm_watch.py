@@ -120,7 +120,9 @@ class FakeNeotoma:
             for field, cond in (body.get("snapshot_filters") or {}).items():
                 rows = [e for e in rows if e["snapshot"].get(field) == cond["value"]]
             rows.sort(key=lambda e: e["entity_id"])
-            return {"entities": copy.deepcopy(rows[: body.get("limit", 100)]), "total": len(rows)}
+            offset, limit = body.get("offset", 0), body.get("limit", 100)
+            return {"entities": copy.deepcopy(rows[offset: offset + limit]), "total": len(rows),
+                    "offset": offset, "limit": limit}
         raise AssertionError(f"unexpected POST {path}")
 
 
@@ -228,6 +230,69 @@ def test_timeline_scan_reads_the_window_not_the_traffic_after_it(fake):
     later = sum(1 for o in fake.observations if o["observed_at"] >= "2026-09-23")
     assert later == 40
     assert scans[0]["offset"] == later - srv._SCAN_OFFSET_MARGIN
+
+
+def test_timeline_reads_current_runner_entities_when_legacy_scan_is_too_deep(fake):
+    for i in range(2101):
+        fake.add_observation(
+            "ent_laterharnessevents000001", "harness_event",
+            f"2026-09-24T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}.000Z",
+            {"event_type": "subprocess"},
+        )
+    original = [o for o in fake.observations if o["entity_type"] == "harness_event"
+                and o["fields"].get("task_entity_id") == TASK]
+    for i, observation in enumerate(original):
+        fake.entities[f"ent_currentrunner0000000000{i}"] = {
+            "entity_id": f"ent_currentrunner0000000000{i}",
+            "entity_type": "harness_event",
+            "snapshot": observation["fields"],
+            "last_observation_at": observation["observed_at"],
+        }
+    fake.fail = lambda method, path, body: (
+        path == "/observations/query" and body.get("entity_type") == "harness_event"
+        and body.get("offset", 0) > 2000
+    )
+    out = srv._get_task_timeline(TASK)
+    runner = [entry for entry in out["timeline"] if entry["kind"].startswith("runner_")]
+    assert [entry["kind"] for entry in runner] == ["runner_started", "runner_ended"]
+    assert any(source["source"] == "harness_event" and source["status"] == "error"
+               for source in out["sources"]), out["sources"]
+
+
+def test_timeline_reads_every_page_of_task_linked_runner_events(fake):
+    for i in range(125):
+        fake.entities[f"ent_runnerpage{i:016d}"] = {
+            "entity_id": f"ent_runnerpage{i:016d}",
+            "entity_type": "harness_event",
+            "snapshot": {
+                "task_entity_id": TASK, "event_type": "subprocess",
+                "event_at": f"2026-09-22T20:{i // 60:02d}:{i % 60:02d}.000Z",
+                "tool_name": "codex:corvus", "success": "true",
+            },
+        }
+    out = srv._get_task_timeline(TASK)
+    runner = [entry for entry in out["timeline"] if entry["kind"].startswith("runner_")]
+    assert len(runner) == 127
+    pages = [body for method, path, body in fake.calls if path == "/entities/query"
+             and body.get("entity_type") == "harness_event"]
+    assert [page.get("offset", 0) for page in pages] == [0, 100]
+
+
+def test_timeline_reports_an_unread_task_harness_page(fake):
+    for i in range(101):
+        fake.entities[f"ent_runnerpage{i:016d}"] = {
+            "entity_id": f"ent_runnerpage{i:016d}",
+            "entity_type": "harness_event",
+            "snapshot": {"task_entity_id": TASK, "event_type": "subprocess"},
+        }
+    fake.fail = lambda method, path, body: (
+        path == "/entities/query" and body.get("entity_type") == "harness_event"
+        and body.get("offset") == 100
+    )
+    out = srv._get_task_timeline(TASK)
+    by_source = {source["source"]: source for source in out["sources"]}
+    assert by_source["harness_event entities"]["status"] == "error"
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
 
 
 def test_timeline_window_cap_is_reported(fake):

@@ -3456,12 +3456,9 @@ def _get_dispatch_health() -> dict:
 # ateles#1275). Every response states which sources it joined and names what it
 # could not see under `gaps`, so an absence is never mistaken for a fact:
 #
-#   * Runner events are not addressable per task. `skill_runner` writes them as
-#     observations of ~15 SHARED `harness_event` entities, roughly one per
-#     agent, so a snapshot filter on `task_entity_id` finds nothing. They are
-#     found here by scanning `harness_event` observations inside a BOUNDED time
-#     window around the task's own history. Beyond that window they are not
-#     looked for, and the response says so.
+#   * Current runner events have one entity per event and a task id in their
+#     snapshot, so a filtered entity query reads them directly. Older events
+#     were observations of shared entities and still need a bounded scan.
 #   * A runner's start and end carry no common id; they pair by agent and time.
 #   * A runner's output is a host-local file, and a timed-out run keeps none.
 #   * Most issue and PR runs carry no task reference at all, so PR and review
@@ -3482,6 +3479,8 @@ TIMELINE_MAX_SCAN = int(os.environ.get("ATELES_TIMELINE_MAX_SCAN", "2000"))
 RUNNER_LIVE_SECONDS = float(os.environ.get("ATELES_RUNNER_LIVE_SECONDS", "2100"))
 
 _OBS_PAGE = 500
+_TASK_HARNESS_PAGE = 100
+_TASK_HARNESS_MAX = 2000
 _ENTITY_OBS_PAGE = 200
 _WINDOW_LEAD_SECONDS = 60
 _WINDOW_TAIL_SECONDS = 300
@@ -3866,6 +3865,46 @@ def _scan_type_window(
     }
 
 
+def _task_harness_events(task_id: str) -> tuple[list[dict] | None, str | None]:
+    """Read the current per-event harness entities for a task, page by page."""
+    rows: list[dict] = []
+    seen: set[str] = set()
+    filters = {"task_entity_id": {"op": "eq", "value": task_id}}
+    expected_total: int | None = None
+    for offset in range(0, _TASK_HARNESS_MAX, _TASK_HARNESS_PAGE):
+        page = _retrieve_page(
+            "harness_event", snapshot_filters=filters,
+            limit=_TASK_HARNESS_PAGE, offset=offset,
+        )
+        if page is None:
+            return None, _read_error(f"harness_event entities for {task_id} at offset {offset}")
+        problem = _checkpoint_page_problem(page, offset, _TASK_HARNESS_PAGE)
+        if problem:
+            return None, _malformed_error(f"harness_event entities at offset {offset}", problem)
+        if expected_total is not None and page["total"] != expected_total:
+            return None, "harness_event entities: total changed during paging"
+        expected_total = page["total"]
+        batch = page["entities"]
+        for entity in batch:
+            entity_id = entity.get("entity_id") or entity.get("id")
+            if entity_id in seen:
+                return None, "harness_event entities: id repeated across pages"
+            seen.add(entity_id)
+            fields = _snapshot_of(entity)
+            if fields.get("task_entity_id") != task_id:
+                return None, f"harness_event entity {entity_id}: task filter mismatch"
+            rows.append({
+                "id": entity.get("last_observation_id"),
+                "entity_id": entity_id,
+                "entity_type": "harness_event",
+                "observed_at": entity.get("last_observation_at") or fields.get("event_at"),
+                "fields": fields,
+            })
+        if offset + len(batch) >= page["total"]:
+            return rows, None
+    return None, f"harness_event entities for {task_id}: more than {_TASK_HARNESS_MAX} rows"
+
+
 def _runner_entry(obs: dict) -> dict:
     fields = obs.get("fields") or {}
     tool = str(fields.get("tool_name") or "")
@@ -4171,43 +4210,65 @@ class _TimelineBuilder:
         return start, end
 
     def join_harness_events(self) -> None:
+        current_rows, current_error = _task_harness_events(self.task_id)
+        if current_error:
+            self.source("harness_event entities", "error", detail=current_error)
+            self.gaps.append("task-linked runner events could not be read; run history may be incomplete")
+            current_rows = []
+        elif len(current_rows) > _TASK_HARNESS_PAGE:
+            self.gaps.append(
+                "task-linked runner events crossed offset pages while the record could change; "
+                "a fresh timeline read is needed to confirm completeness"
+            )
         bounds = self._scan_bounds()
         if bounds is None:
             self.source("harness_event", "not_joinable", detail="task has no timestamps")
-            return
-        start, end = bounds
-        scan = _scan_type_window("harness_event", start, end, TIMELINE_MAX_SCAN)
-        self.window = {
-            "start": _iso(start),
-            "end": _iso(end),
-            "harness_event_observations_in_window": scan.get("in_window"),
-            "scanned": scan.get("scanned"),
-            "complete": bool(scan.get("complete")) and not scan.get("error"),
-        }
-        if scan.get("error"):
-            self.source("harness_event", "error", detail=scan["error"])
-            self.gaps.append("runner events could not be read; who ran this task and how it ended is unknown")
-            return
-        if not scan.get("complete"):
-            self.gaps.append(
-                f"the window holds {scan.get('in_window')} harness_event observations and "
-                f"only the newest {scan.get('scanned')} were scanned; older runner events "
-                "in the window were not looked at"
-            )
+            scan = {"rows": [], "error": None}
+        else:
+            start, end = bounds
+            scan = _scan_type_window("harness_event", start, end, TIMELINE_MAX_SCAN)
+            self.window = {
+                "start": _iso(start),
+                "end": _iso(end),
+                "harness_event_observations_in_window": scan.get("in_window"),
+                "scanned": scan.get("scanned"),
+                "complete": bool(scan.get("complete")) and not scan.get("error"),
+            }
+            if scan.get("error"):
+                self.source("harness_event", "error", detail=scan["error"])
+                self.gaps.append("legacy runner events could not be read; older run history may be incomplete")
+            elif not scan.get("complete"):
+                self.gaps.append(
+                    f"the window holds {scan.get('in_window')} harness_event observations and "
+                    f"only the newest {scan.get('scanned')} were scanned; older runner events "
+                    "in the window were not looked at"
+                )
         refs = self.subject_refs
         runner_rows = []
+        current_keys = {
+            (row["entity_id"], (row.get("fields") or {}).get("event_at"))
+            for row in current_rows
+        }
+        for obs in current_rows:
+            if _is_runner_event(obs, {self.task_id}):
+                runner_rows.append(obs)
         for obs in scan["rows"]:
+            if (obs.get("entity_id"), (obs.get("fields") or {}).get("event_at")) in current_keys:
+                continue
             if _is_runner_event(obs, {self.task_id}):
                 runner_rows.append(obs)
             elif refs and str((obs.get("fields") or {}).get("subject_ref") or "") in refs:
                 self.github_rows.append(obs)
         self.runner_entries = [_runner_entry(o) for o in runner_rows]
+        self.runner_entries.sort(key=lambda entry: str(entry.get("at") or ""))
         self.timeline.extend(self.runner_entries)
         self.source(
             "harness_event runner events",
-            "joined" if runner_rows else "none_found",
+            "joined" if runner_rows else (
+                "error" if current_error and (scan.get("error") or bounds is None) else "none_found"
+            ),
             len(runner_rows),
-            "matched by task_entity_id within the scanned window only",
+            "current task-filtered entities plus legacy observations in the scanned window",
         )
 
     def join_github_events(self) -> None:
@@ -4446,8 +4507,7 @@ class _TimelineBuilder:
         )
         self.gaps.extend(
             [
-                "runner events live on shared per-agent harness_event entities and are found only "
-                "inside the scanned window; a start and its end share no id and are paired by agent and time",
+                "legacy runner events on shared harness_event entities are found only inside the scanned window",
                 "the runner's own output is a host-local file and is not in the record; a timed-out run keeps none",
                 _WITHHELD_FIELDS_GAP,
             ]
