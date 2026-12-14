@@ -49,6 +49,7 @@ import math
 import os
 import re
 import socket
+import stat as stat_module
 import subprocess
 import threading
 import time
@@ -3251,8 +3252,9 @@ class _CrossProcessLoginLock:
     A waiting lens review is served before a young waiting build, in any process.
     While it waits, a review holds a SHARED ``flock`` on
     ``fly-login-<provider>.review-waiting.lock``. After the aging threshold, a
-    delivering build holds that same marker EXCLUSIVELY; later reviews wait
-    for it to take the machine. A young build that sees the marker
+    delivering build holds a shared claim on a separate file. Later reviews
+    check that claim before and after marking themselves as waiting and stand
+    aside until it is released. A young build that sees the marker
     held does not try for the machine (and, when the review waits in this
     process, lets go of the in-process lock so the review can reach the lock
     file). The kernel drops the marker when the waiter's descriptor closes,
@@ -3266,6 +3268,7 @@ class _CrossProcessLoginLock:
         self.lock_dir = Path(lock_dir)
         self.path = self.lock_dir / f"fly-login-{provider}.lock"
         self.review_path = self.lock_dir / f"fly-login-{provider}.review-waiting.lock"
+        self.claim_path = self.lock_dir / f"fly-login-{provider}.build-claim.lock"
         self._local = asyncio.Lock()
         self._fd: int | None = None
         self._reviews_waiting = 0  # lens reviews in THIS process waiting
@@ -3277,6 +3280,58 @@ class _CrossProcessLoginLock:
     def _open(self, path: Path) -> int:
         self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def _open_claim(self) -> int:
+        self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.claim_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            stat = os.fstat(fd)
+            if (not stat_module.S_ISREG(stat.st_mode) or stat.st_uid != os.geteuid()
+                    or stat.st_mode & 0o077 or stat.st_nlink != 1):
+                raise PermissionError(f"unsafe build claim: {self.claim_path}")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _build_claim_pending(self) -> bool:
+        fd = self._open_claim()
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+        finally:
+            os.close(fd)
+
+    async def _claim_build(self, loop, deadline: float | None) -> int:
+        fd = self._open_claim()
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    remaining = self._remaining(loop, deadline)
+                    await asyncio.sleep(0.01 if remaining is None else min(0.01, remaining))
+        except BaseException:
+            os.close(fd)
+            raise
+
+    async def _mark_review_after_claim(self, loop, deadline: float | None) -> int:
+        while True:
+            if not self._build_claim_pending():
+                marker = await self._mark_review_waiting(loop, deadline)
+                try:
+                    if not self._build_claim_pending():
+                        return marker
+                except BaseException:
+                    os.close(marker)
+                    raise
+                os.close(marker)
+            remaining = self._remaining(loop, deadline)
+            await asyncio.sleep(0.01 if remaining is None else min(0.01, remaining))
 
     def review_waiting(self) -> bool:
         """True while a lens review in any process waits for this machine.
@@ -3313,16 +3368,14 @@ class _CrossProcessLoginLock:
         else:
             await asyncio.wait_for(self._local.acquire(), timeout=remaining)
 
-    async def _mark_review_waiting(self, loop, deadline: float | None,
-                                   *, exclusive: bool = False) -> int:
-        """The waiting marker's descriptor, shared for reviews and exclusive
-        for aged builds. A young build probes it exclusively, so retry briefly."""
+    async def _mark_review_waiting(self, loop, deadline: float | None) -> int:
+        """The review marker's shared descriptor; a young build probes it
+        exclusively, so retry briefly."""
         fd = self._open(self.review_path)
         try:
             while True:
                 try:
-                    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     return fd
                 except BlockingIOError:
                     pass
@@ -3340,30 +3393,32 @@ class _CrossProcessLoginLock:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + max(0.0, timeout)
         marker: int | None = None
+        claim: int | None = None
         if review:
-            marker = await self._mark_review_waiting(loop, deadline)
+            marker = await self._mark_review_after_claim(loop, deadline)
             self._reviews_waiting += 1
         try:
             if age_after is not None and not review and (timeout is None or age_after < timeout):
                 try:
                     fd = await self._acquire_both(loop, loop.time() + age_after, False)
                 except asyncio.TimeoutError:
-                    # The first phase released both locks. An aged build holds
-                    # the existing waiting marker exclusively so later reviews
-                    # cannot pass it, including in another process.
-                    marker = await self._mark_review_waiting(loop, deadline, exclusive=True)
-                    self._reviews_waiting += 1
-                    fd = await self._acquire_both(loop, deadline, True)
+                    # The first phase released both locks. A shared claim lets
+                    # multiple aged builds queue without deadlocking each other.
+                    claim = await self._claim_build(loop, deadline)
+                    fd = await self._acquire_both(loop, deadline, False, claimed=True)
             else:
                 fd = await self._acquire_both(loop, deadline, review)
         finally:
             if marker is not None:
                 self._reviews_waiting -= 1
                 os.close(marker)  # releases the marker
+            if claim is not None:
+                os.close(claim)
         self._fd = fd
         return True
 
-    async def _acquire_both(self, loop, deadline: float | None, review: bool) -> int:
+    async def _acquire_both(self, loop, deadline: float | None, review: bool,
+                            *, claimed: bool = False) -> int:
         await self._acquire_local(loop, deadline)
         holding_local = True
         try:
@@ -3371,7 +3426,21 @@ class _CrossProcessLoginLock:
             try:
                 credited = 0.0
                 while True:
+                    if claimed and self.review_waiting():
+                        # These markers belong to reviews admitted before the
+                        # claim. Let them reach the machine and finish first.
+                        if self._reviews_waiting:
+                            self._local.release()
+                            holding_local = False
+                        remaining = self._remaining(loop, deadline)
+                        await asyncio.sleep(LOGIN_LOCK_POLL_SECONDS if remaining is None
+                                            else min(LOGIN_LOCK_POLL_SECONDS, remaining))
+                        if not holding_local:
+                            await self._acquire_local(loop, deadline)
+                            holding_local = True
+                        continue
                     if (not review and credited < LOGIN_REVIEW_YIELD_MAX_SECONDS
+                            and not claimed
                             and self.review_waiting()):  # fmt: skip
                         # Stand aside. Is the machine free right now? Then this
                         # wait is the review's turn, not this build's queue time.

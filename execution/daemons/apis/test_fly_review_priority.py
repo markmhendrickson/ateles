@@ -97,6 +97,92 @@ def test_aged_build_precedes_a_new_review_across_processes(tmp_path):
     assert order == ["build", "review"]
 
 
+def test_aged_build_claim_survives_an_earlier_review_marker(tmp_path):
+    holder, build_lock, later_review = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        earlier_review = _lock(tmp_path)
+        marker = await earlier_review._mark_review_waiting(asyncio.get_running_loop(), None)
+        try:
+            build = asyncio.create_task(_take(build_lock, "build", order, age_after=0.1))
+            await asyncio.sleep(0.25)
+            review = asyncio.create_task(_take(later_review, "later_review", order,
+                                               review=True))
+            await asyncio.sleep(0.1)
+        finally:
+            os.close(marker)  # the earlier review finishes
+            holder.release()
+        await asyncio.wait_for(asyncio.gather(build, review), BOUND)
+
+    asyncio.run(go())
+    assert order == ["build", "later_review"]
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
+def test_aged_build_releases_claim_on_exit(tmp_path, cancel):
+    holder, build_lock, reviewer = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+
+    async def go():
+        await holder.acquire(timeout=1)
+        try:
+            build = asyncio.create_task(build_lock.acquire(
+                timeout=1 if cancel else 0.3, age_after=0.1))
+            await asyncio.sleep(0.2)
+            assert reviewer._build_claim_pending()
+            if cancel:
+                build.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await build
+            else:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(build, BOUND)
+            assert not reviewer._build_claim_pending()
+            assert not build_lock.locked()
+        finally:
+            holder.release()
+        await asyncio.wait_for(reviewer.acquire(timeout=1, review=True), BOUND)
+        reviewer.release()
+
+    asyncio.run(go())
+
+
+def test_two_aged_builds_can_share_the_claim(tmp_path):
+    holder, first, second = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        builds = [asyncio.create_task(_take(lock, name, order, age_after=0.1))
+                  for lock, name in ((first, "first"), (second, "second"))]
+        await asyncio.sleep(0.25)
+        assert holder._build_claim_pending()
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(*builds), BOUND)
+
+    asyncio.run(go())
+    assert sorted(order) == ["first", "second"]
+
+
+@pytest.mark.parametrize("unsafe", ["symlink", "permissions"])
+def test_unsafe_build_claim_refuses_a_review(tmp_path, unsafe):
+    lock = _lock(tmp_path)
+    lock.lock_dir.mkdir(mode=0o700, parents=True)
+    if unsafe == "symlink":
+        lock.claim_path.symlink_to(lock.lock_dir / "target")
+    else:
+        lock.claim_path.touch(mode=0o666)
+        lock.claim_path.chmod(0o666)
+
+    async def go():
+        with pytest.raises((OSError, PermissionError)):
+            await lock.acquire(timeout=1, review=True)
+        assert not lock.locked()
+
+    asyncio.run(go())
+
+
 def test_young_build_still_yields_to_review(tmp_path):
     holder, build_lock, reviewer = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
     order: list[str] = []
