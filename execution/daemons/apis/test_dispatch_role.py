@@ -70,6 +70,63 @@ def test_preflight_allows_a_provider_inside_the_configured_order(
     assert dispatch_role._preflight("cicada", provider="codex") is None
 
 
+@pytest.fixture
+def claude_off_here(fake_repo, monkeypatch):
+    """Claude is off for this machine; its Fly login machine is configured."""
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "codex,cursor")
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES", raising=False)
+
+
+def test_preflight_accepts_claude_pinned_to_fly_when_its_machine_is_configured(
+    claude_off_here,
+) -> None:
+    # Red before the fix: "provider 'claude' is not in the configured order".
+    assert dispatch_role._preflight("cicada", provider="claude", runner="fly") is None
+
+
+def test_preflight_accepts_claude_for_a_class_that_goes_to_fly(
+    claude_off_here, monkeypatch
+) -> None:
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "lens_review:arch")
+    assert dispatch_role._preflight(
+        "cicada", provider="claude", action_class="lens_review:arch"
+    ) is None
+
+
+@pytest.mark.parametrize("runner", ["local", None])
+def test_preflight_still_refuses_claude_for_a_run_on_this_machine(
+    claude_off_here, runner
+) -> None:
+    refusal = dispatch_role._preflight("cicada", provider="claude", runner=runner)
+    assert refusal is not None and "not in the configured order" in refusal
+
+
+def test_preflight_refuses_claude_on_fly_without_its_login_machine(
+    claude_off_here, monkeypatch
+) -> None:
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    refusal = dispatch_role._preflight("cicada", provider="claude", runner="fly")
+    assert refusal is not None and "not in the configured order" in refusal
+
+
+def test_cli_forwards_the_runner_to_the_provider_check(
+    claude_off_here, monkeypatch, capsys
+) -> None:
+    seen = {}
+
+    def fake_preflight(role, **kwargs):
+        seen.update(kwargs)
+        return "stop here"
+
+    monkeypatch.setattr(dispatch_role, "_preflight", fake_preflight)
+    rc = dispatch_role.main(
+        ["cicada", "--task", "t", "--provider", "claude", "--runner", "fly"]
+    )
+    assert rc == 1
+    assert seen == {"provider": "claude", "runner": "fly", "action_class": None}
+
+
 def test_unknown_role_exits_nonzero_without_dispatching(
     fake_repo, monkeypatch
 ) -> None:

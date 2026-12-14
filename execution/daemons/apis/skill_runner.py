@@ -5591,8 +5591,11 @@ async def run_skill(
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
                 # on the Mac it must be enabled there, like any unpinned run.
+                # Nor does a provider selectable only for Fly (``fly_extra``):
+                # pinning it is not enabling it on the Mac.
                 (lambda name: _local_fallback_refusal(
-                    name, pinned=provider is not None and required_provider is None))
+                    name, pinned=(provider is not None and required_provider is None
+                                  and name not in fly_extra)))
                 if selected in fly_bound else None
             ),
         )

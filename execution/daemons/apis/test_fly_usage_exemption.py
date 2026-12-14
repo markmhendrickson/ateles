@@ -217,6 +217,32 @@ def test_run_skill_bound_for_the_mac_gets_no_fallback_exemption(monkeypatch):
     assert result.usage_gate_exempted == ""
 
 
+def test_a_pinned_fly_only_provider_falling_back_to_the_mac_is_refused_there(
+        monkeypatch):
+    # dispatch_role --provider claude --runner fly, with Claude off for the Mac:
+    # pinning Claude to Fly must not let a fallback run it on the Mac.
+    # Red before the fix: the pinned exemption skipped the enablement check
+    # and the check returned None (Claude would have run locally).
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
+    calls = _stub_attempts(monkeypatch, on_fly=True)
+    hr.record_usage("claude", [{"name": "weekly_all", "used_percent": 1.0,
+                                "resets_at": hr._iso_from_wall(time.time() + 86400)}])
+    result = asyncio.run(skill_runner.run_skill("lanius", "task", role="lanius",
+                                                provider="claude", runner="fly"))  # fmt: skip
+    assert result.ok and [c[0] for c in calls] == ["claude"]
+    reason = calls[0][1]["local_fallback_check"]("claude")
+    assert reason and "not enabled for local dispatch" in reason
+
+
+def test_a_pinned_locally_enabled_provider_keeps_its_fallback_exemption(monkeypatch):
+    calls = _stub_attempts(monkeypatch, on_fly=True)
+    hr.record_usage("codex", [{"name": "weekly_all", "used_percent": 1.0,
+                               "resets_at": hr._iso_from_wall(time.time() + 86400)}])
+    asyncio.run(skill_runner.run_skill("lanius", "task", role="lanius",
+                                       provider="codex", runner="fly"))  # fmt: skip
+    assert calls[0][1]["local_fallback_check"]("codex") is None
+
+
 # ── Operator overrides always win, for Fly-bound dispatches too ─────────────
 # The Fly exemption removes ONLY the Mac's own readings, and it removes them
 # from the evidence BEFORE resolution: a Mac reading can then neither stand as
