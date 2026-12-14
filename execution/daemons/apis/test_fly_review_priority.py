@@ -98,26 +98,26 @@ def test_aged_build_precedes_a_new_review_across_processes(tmp_path):
 
 
 def test_aged_build_claim_survives_an_earlier_review_marker(tmp_path):
-    holder, build_lock, later_review = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    holder, earlier_review, build_lock, later_review = (
+        _lock(tmp_path), _lock(tmp_path), _lock(tmp_path), _lock(tmp_path))
     order: list[str] = []
 
     async def go():
         await holder.acquire(timeout=1)
-        earlier_review = _lock(tmp_path)
-        marker = await earlier_review._mark_review_waiting(asyncio.get_running_loop(), None)
-        try:
-            build = asyncio.create_task(_take(build_lock, "build", order, age_after=0.1))
-            await asyncio.sleep(0.25)
-            review = asyncio.create_task(_take(later_review, "later_review", order,
-                                               review=True))
-            await asyncio.sleep(0.1)
-        finally:
-            os.close(marker)  # the earlier review finishes
-            holder.release()
-        await asyncio.wait_for(asyncio.gather(build, review), BOUND)
+        earlier = asyncio.create_task(_take(earlier_review, "earlier_review", order,
+                                            review=True, hold=0.3))
+        await asyncio.sleep(0.1)
+        assert holder.review_waiting()
+        build = asyncio.create_task(_take(build_lock, "build", order, age_after=0.1))
+        await asyncio.sleep(0.25)
+        review = asyncio.create_task(_take(later_review, "later_review", order,
+                                           review=True))
+        await asyncio.sleep(0.1)
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(earlier, build, review), BOUND)
 
     asyncio.run(go())
-    assert order == ["build", "later_review"]
+    assert order == ["earlier_review", "build", "later_review"]
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
