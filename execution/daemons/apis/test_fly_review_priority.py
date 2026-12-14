@@ -232,6 +232,7 @@ def test_a_dead_review_process_blocks_nobody(tmp_path):
     finally:
         child.kill()
         child.wait(timeout=BOUND)
+        child.stdout.close()
     assert not lock.review_waiting()
 
     async def go():
