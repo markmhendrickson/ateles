@@ -262,13 +262,20 @@ def _harness_role_desk(first: str) -> bool:
 
 
 def _plain_area_role_desk(first: str) -> bool:
-    """An area lead or desk without a harness prefix names its session."""
+    """An area lead or desk with no harness marker names its session.
+
+    A harness marker anywhere before the role word leaves the name to
+    `_harness_role_desk`, which requires the marker first: `x claude lead`
+    puts the marker after the area, so it matches neither form and stays
+    reported.
+    """
     if "," in first:
         return False
     head = _tokens(first.split("(", 1)[0])
     return (
         len(head) >= 2 and head[-1] in _ROLE_WORDS
-        and head[0] not in (_HARNESS_MARKERS | {"operator"})
+        and not _HARNESS_MARKERS.intersection(head[:-1])
+        and head[0] != "operator"
         and head[0] not in available_agent_roles()
     )
 
@@ -290,7 +297,8 @@ def names_a_session(value: object) -> bool:
     - a harness marker (`claude`, `codex`) an area word, then `lead` or `desk` last
       (`claude-theodore-lead`, `codex-recordings-desk`);
     - a plain area followed by `lead` or `desk` (`Platform lead`), unless the
-      area is itself an agent role in the runnable roster;
+      area is itself an agent role in the runnable roster or contains a
+      harness marker (`x claude lead` matches neither this nor the form above);
     - a space-free identifier starting with `session` (`session-email-review`).
 
     This reads free text, so it can be wrong in both directions, and word order
