@@ -58,6 +58,8 @@ This README describes the design. Do not rely on it as a security boundary. As o
 
 ## What makes the fleet trustworthy
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 Most agent infrastructure argues trustworthiness from record-keeping: identities are signed, calls are
 logged, state is centralized. Ateles keeps all of that, and it is not the argument. Logging an action does
 not constrain it, and a record nobody must write is a record that goes missing exactly when it matters.
@@ -115,6 +117,8 @@ design. Where the two differ, `status.md` is the honest side.
 
 ## Vision and execution status
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 As AI makes execution abundant, the constraint stops being "can we produce the work?" and becomes **agency
 fragmentation**: many humans and many agents can initiate and execute work, but authority, accountability,
 approval, and reconciliation stay implicit — scattered across chat threads, managerial memory, and
@@ -134,6 +138,8 @@ Two commitments define the direction:
   when new work displaces old.
 
 ### Where execution stands
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The phases below are a **roadmap over one design**, not five designs. The foundation is phase-agnostic:
 each document states its part whole and marks undecided questions open. Which sections are built, which
@@ -167,6 +173,8 @@ substrate the swarm acts against.
 
 ## Why this exists
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 You run AI agents across tools and tasks. Without a swarm infrastructure layer, *you* become the swarm:
 
 - Every agent operates from zero context — nothing it learns is shared across agents or sessions.
@@ -182,6 +190,8 @@ across more than two products. You compensate with bespoke scripts, redundant pr
 Ateles removes that tax.
 
 ## What the swarm actually does
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The largest part of this repo is not abstract — it is concrete automation the operator uses every day. The
 fleet spans the operator's whole surface area, company and life alike:
@@ -202,10 +212,12 @@ fleet spans the operator's whole surface area, company and life alike:
 | **Mirror & sync** | Neotoma → git mirror of agent definitions, env/secret sync | `apus` daemon; `sync-env-from-1password`, `deploy-website` skills |
 
 Every one of these produces **tasks**, which enter intake and are executed through a declared workflow, and
-**actions** — a send, a publish, a merge, a payment, a release — each of which passes the action gate on its
-own. A blog post and a code merge are gated by the same mechanism; non-code work is not a second system.
+**actions** — a send, a publish, a merge, a payment, a release — each of which, by design, passes the action
+gate on its own. By design, a blog post and a code merge are gated by the same mechanism; non-code work is not a second system.
 
 ## How work moves
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 Four concepts carry the whole model. Definitions are [`vocabulary.md`](docs/foundation/vocabulary.md); how
 each is recorded is [`data_model.md`](docs/foundation/data_model.md).
@@ -238,13 +250,14 @@ graph TB
 Read the diagram for what is *absent*: no arrow delivers work to an agent, and no coordinator marks a step
 complete. A step opens, and its owner claims it. The step owner's own sign-off closes it.
 
-**The action gate.** Every action carries a class; the class resolves to a blast tier under the
+**The action gate.** By design, every action carries a class; the class resolves to a blast tier under the
 `action_policy` at the moment the action would be taken. `LOW` is taken at or above the confidence
 threshold. `HIGH` is checkpointed. Graduating a clean recurring series is designed and supported by the
 gate, but nothing counts the runs yet. `NEVER` —
 `operator_only` — is cleared by no confidence and no recurrence, and short-circuits ahead of both axes, so
 a policy cannot demote it. A declared class in neither set logs a warning and resolves to `NEVER`, never to
-the policy default. By design, an unreachable policy source is a halt, not an empty low-blast set.
+the policy default. By design, an unreachable policy source is a halt, not an empty low-blast set. Today the gate runs on a
+dispatched task's kind of action, not on each action at the moment of effect.
 
 ⚠️ **In flight:** the gate decides on confidence *and* blast by design, but the proposing agents do not
 supply the confidence score. A fallback score is used in its place, so the kind of action does most of the
@@ -254,6 +267,8 @@ gap in the agents rather than a design change, and what an absent confidence sco
 ([`gates_and_workflows.md`](docs/foundation/gates_and_workflows.md), C11).
 
 ## Entities, not files
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 Everything Ateles knows about itself lives in Neotoma. The filesystem is a generated mirror — useful for IDE
 tooling and for daemons that need code on disk, but never the source of truth.
@@ -294,7 +309,7 @@ They are not restated here: one rule, one home
   defect. The sequence is **merge upward, then render downward**. A `--check` failure says only that the two
   sides differ — it does not say which one is ahead, so read both before regenerating
   ([`conformance.md`](docs/foundation/conformance.md)).
-- **History is a query, not a grep.** An entity's history is read from its observations: every write is
+- **History is a query, not a grep.** By design, an entity's history is read from its observations: every write is
   append-only, with a timestamp and provenance, and there is no parallel log, transition event, or
   assignment record. A task's chain is read along `FOLLOWS` from its live batch back to intake. A complete
   record of every write and call is the design; today not every write is signed and not every call is
@@ -302,28 +317,33 @@ They are not restated here: one rule, one home
 
 ## Reconstructing what happened
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 Because step state is derived rather than stored, the record does not hold a per-step status history to read
-back. What it holds is stronger in one respect and narrower in another, and the difference is worth being
+back. What the design has it hold is stronger in one respect and narrower in another, and the difference is worth being
 precise about.
 
-**What reconstructs:** a batch's sign-offs, each carrying its verdict, its findings, the agent and the
+**What reconstructs:** By design, the record holds a batch's sign-offs, each carrying its verdict, its findings, the agent and the
 `agent_definition` version behind it, and the artifact heads it judged; the `FOLLOWS` chain back to intake;
 every entity's own observations, with provenance; the checkpoints raised, whom they awaited, and who
 resolved them. Together those answer what was decided, by whom, against which version of the artifact, and
-on whose authority.
+on whose authority. Today the batch chain is not written, who resolved a checkpoint is not recorded, and not
+every write or call leaves an audit record.
 
 **What does not, yet:** there is no audit read model indexed by agent and time window, so "what did this
 agent do last Tuesday, across everything" is not a read the design defines. Per-entity history is designed;
 per-agent-per-window is not. Note also that `replay` names something this design deliberately **refuses** —
 re-executing pre-interrupt code repeats every outbound effect that already ran, which with consent-gated
-sends and payments is a repeat send. A lapsed task is re-claimed and its verdict re-derived, never replayed
+sends and payments is a repeat send. By design, a lapsed task is re-claimed and its verdict re-derived, never replayed
 ([`failure_posture.md`](docs/foundation/failure_posture.md)).
 
-⚠️ **In flight:** input attribution. The record carries who acted and what they produced, but not yet the
+⚠️ **In flight:** input attribution. By design, the record carries who acted and what they produced (partial today), but not yet the
 full set of entities each agent read before deciding. The foundation names input attribution as part of the
 record; closing that loop enables reverse impact analysis and precedent graphs.
 
 ## Agent taxonomy
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 Four tiers, named after bird and animal genera. Agent definitions live in Neotoma; the generated table in
 [docs/taxonomy.md](docs/taxonomy.md) is the canonical list, and counts there carry their own as-of date.
@@ -345,6 +365,8 @@ Full agent table with tiers, genera, and status: [docs/taxonomy.md](docs/taxonom
 
 ## Daemons
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 Daemons live under `execution/daemons/`. They split into **event-driven** (subscribe to the Neotoma SSE
 stream or an HTTP webhook) and **scheduled** (launchd calendar interval or a poll timer). Per-daemon build
 state, and where the adapter and the engine are still one process, is
@@ -359,7 +381,7 @@ state, and where the adapter and the engine are still one process, is
 | **cotinga** | 05:00 meeting-prep briefings (calendar + contacts + research) | launchd (daily) |
 | **formica** | GitHub issue/PR intake for the ateles repo | SSE |
 | **gorilla** | Weekly fitness summaries + inactivity nudges | poll |
-| **monedula** | Daily recurring payments (Wise + Bitcoin), each an action through the gate | launchd (daily) |
+| **monedula** | Daily recurring payments (Wise + Bitcoin), each by design an action through the gate | launchd (daily) |
 | **morning-brief** | 05:30 operator digest in Ateles voice | launchd (daily) |
 | **neotoma-agent** | neotoma-repo automation + task due-date hygiene | SSE |
 | **phoenicurus-release** | Mon–Thu release-candidate preparation | launchd (weekdays) |
@@ -374,6 +396,8 @@ Scheduling is `launchd` on macOS (plist templates in-repo for several daemons) o
 small cloud host — see [deploy/cloud/](deploy/cloud/) and [docs/cloud_hosting.md](docs/cloud_hosting.md).
 
 ## Runtime substrate
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The shared library under `lib/daemon_runtime/` is the engineered core. Pure decision logic is kept separate
 from I/O, so a policy decision can be tested without a network.
@@ -394,8 +418,8 @@ from I/O, so a policy decision can be tested without a network.
 MCP servers live under `execution/mcp/`: **`github_harness`** (GitHub operations with per-repo PAT
 loading; signed, scoped, observation-recorded operations are the design, and signing and scoping are only
 partial today) and **`mcp_tool_grant_proxy`** (an enforcement point that checks
-`agent_grant` on every `tools/call` and records an observation). Built, not yet wired into a launch
-configuration.
+`agent_grant` on every `tools/call` and records an observation; built, not yet wired into a launch
+configuration).
 
 Module-by-module build state, and which paths still fail open, is
 [`status.md`](docs/foundation/status.md). A count of test files is not evidence that the substrate is
@@ -404,6 +428,8 @@ goes red, and say in the PR what red looked like
 ([`principles.md`](docs/foundation/principles.md), invariant 4).
 
 ## Skills
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 `.claude/skills/` holds two kinds of skill:
 
@@ -438,6 +464,8 @@ lives in [docs/setup.md](docs/setup.md).
 
 ### Roadmap that shapes adoption
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 - **Installability.** Adopt-by-forking works today; install-by-package does not yet exist — identity
   provisioning UX, an operator config schema, keypair-format unification, plist generation, and a
   multi-operator path are the gating work. Tracked on the
@@ -446,6 +474,8 @@ lives in [docs/setup.md](docs/setup.md).
   backward as well as forward.
 
 ## Example: an issue traced through the entity layer
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The CLI invocation is one step among many; the rest happens in Neotoma. Walkthroughs of the model in full
 are [`scenarios.md`](docs/foundation/scenarios.md).
@@ -473,7 +503,7 @@ are [`scenarios.md`](docs/foundation/scenarios.md).
 9. **The batch advances.** The next step opens and is claimed by its own step owner. If a sign-off is
    blocking, the step's `on_fail` names the earlier step that opens again — from the artifact's recorded
    head, not the previous round's branch point.
-10. **Effects outside the system are actions.** Opening the PR, merging it, cutting the release — each is an
+10. **By design, effects outside the system are actions.** Opening the PR, merging it, cutting the release — each is an
     `action` with its own class, gated on its own at the moment it would be taken, and taken by the adapter,
     which reads the external system back to confirm the effect landed.
 
@@ -482,6 +512,8 @@ is claimed and no work is done — the halt announces itself off-record, and the
 returns. That halt is not yet the running behaviour.
 
 ## Structure
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The filesystem is the runtime substrate that supports the entity layer — the mirror, not the source.
 
@@ -509,6 +541,8 @@ ateles/
 ```
 
 ## What the design commits to 🔒
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 The table compares **designs**, not checkouts: it says what each approach makes binding. Whether a given
 mechanism fires on a given checkout, and where any of them still fail open, is
@@ -540,6 +574,8 @@ confidence score is absent. Both are named in the foundation as open rather than
 
 ## Interfaces
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 The swarm exposes operational surfaces that all converge on Neotoma as the record.
 
 | Interface | Description |
@@ -551,6 +587,8 @@ The swarm exposes operational surfaces that all converge on Neotoma as the recor
 | **Neotoma SSE** | The substrate. Daemons subscribe by entity type; nothing an SSE event carries advances a step by itself — it wakes an agent, and the agent claims. |
 
 ## Current status
+
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
 **Phase:** P1 of the [vision roadmap](#vision-and-execution-status) — a single-principal reference
 architecture in daily autonomous and operator-driven use. **Operator:** one. **License:** MIT.
@@ -586,6 +624,8 @@ renames of the current design not yet reflected in the checkout's field names.
 
 ## Security defaults
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 Ateles is single-operator infrastructure. Defaults assume the operator owns the machine, the keypairs, and
 the Neotoma instance.
 
@@ -595,7 +635,7 @@ the Neotoma instance.
   environment (an environment is inherited by every child process), and it is resolved once per invocation
   and reused across that invocation's retries. The fallback also collapses per-agent attribution, which is
   its real cost. Per-write signing is opt-in today, not universal.
-- **Custody follows revocability.** A credential that *is* the asset — a wallet seed, a signing key whose
+- **Custody follows revocability.** By design, a credential that *is* the asset — a wallet seed, a signing key whose
   compromise cannot be undone by withdrawing it — is never materialized into a resident process; it is
   loaded inside the short-lived subprocess that takes the one action, which ends with the action. A
   revocable credential may be materialized, because recovery from its exposure exists.
@@ -662,6 +702,8 @@ instance, the `op` CLI for `.env` loading, and the `gh` and `gws` CLIs.
 
 ## Using with AI tools
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 Ateles operates through the `claude` CLI and MCP servers. The MCP layer connects each agent to the Neotoma
 record and the GitHub harness.
 
@@ -685,6 +727,8 @@ observation on the artifact, never a sign-off. See
 
 ## Common questions
 
+*This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
+
 **Why a reference architecture instead of a packaged framework?**
 A single-operator agent swarm is too tightly coupled to the operator's tooling, repos, identities, and
 grants to package generically. Ateles is the design and a working example — fork it, adapt the daemons to
@@ -705,8 +749,8 @@ daemons also operate under `docker-compose` on a cloud host; they don't care abo
 
 **Is this production-ready?**
 The substrate routes and gates low-blast work unattended, and scopes it only in part today; high-blast actions are held as
-checkpoints awaiting the operator's decision. A checkpoint ends in a terminal approval — silence never
-accepts, a deferral is bounded, and a timeout is terminal rather than a quiet continuation. Full autonomous
+checkpoints awaiting the operator's decision, and silence never accepts. A bounded deferral and a terminal
+timeout are design, not built. Full autonomous
 step sequencing is still in validation, and many T4 agents are not yet active. Current build state, and the
 open questions around the surrounding safety model, are
 [`status.md`](docs/foundation/status.md).
