@@ -1,0 +1,282 @@
+"""Lens reviews are served before waiting builds on a login machine
+(execution/daemons/apis/fly_runner.py, ``_CrossProcessLoginLock``).
+
+The dispatcher and ``fly_lens_review`` run in separate processes and share one
+login machine per provider. Before this change, when a job finished, the same
+process's next waiter took the lock file at once while another process retried
+only every ``LOGIN_LOCK_POLL_SECONDS``, so a review in a separate process got
+the machine only when the dispatcher had no build waiting.
+
+Two lock instances on one directory model two processes (flock conflicts
+between separate open file descriptions, even in one process); one test uses a
+real child process. Every wait here is bounded by ``asyncio.wait_for`` or a
+subprocess timeout, so a regression fails instead of hanging.
+
+What these looked like RED: against the unchanged lock, the ordering tests
+fail (the dispatcher's next build takes the machine first; with no ``review``
+argument they fail at the call), and the yield-credit test has no yield to
+credit. ``test_ordering_fails_with_the_yield_disabled`` pins that RED state
+by setting the yield allowance to zero.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import fly_runner
+import test_fly_runner
+
+# A fixture of the Fly runner tests, used here by name.
+fly_env = test_fly_runner.fly_env
+
+BOUND = 10.0  # no test here waits longer than this for anything
+
+
+@pytest.fixture(autouse=True)
+def _fast_poll(monkeypatch):
+    monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.02)
+
+
+def _lock(tmp_path: Path) -> fly_runner._CrossProcessLoginLock:
+    return fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks")
+
+
+async def _take(lock, name: str, order: list, *, review: bool = False, hold: float = 0.05,
+                timeout: float | None = 5.0) -> None:
+    await lock.acquire(timeout=timeout, review=review)
+    order.append(name)
+    try:
+        await asyncio.sleep(hold)
+    finally:
+        lock.release()
+
+
+async def _queue_builds_then_review(dispatcher, reviewer, order):
+    """A job runs on the dispatcher's lock; three builds queue behind it in
+    that process; then a review queues in the other process."""
+    await dispatcher.acquire(timeout=1)
+    builds = [asyncio.ensure_future(_take(dispatcher, f"build{i}", order)) for i in range(3)]
+    await asyncio.sleep(0.1)  # the builds are queued
+    review = asyncio.ensure_future(_take(reviewer, "review", order, review=True))
+    await asyncio.sleep(0.1)  # the review is queued after them
+    assert order == []
+    dispatcher.release()
+    await asyncio.wait_for(asyncio.gather(*builds, review), BOUND)
+
+
+def test_review_in_another_process_is_served_before_queued_builds(tmp_path):
+    dispatcher, reviewer = _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+    asyncio.run(_queue_builds_then_review(dispatcher, reviewer, order))
+    assert order[0] == "review", order
+    assert sorted(order[1:]) == ["build0", "build1", "build2"]
+
+
+def test_ordering_fails_with_the_yield_disabled(tmp_path, monkeypatch):
+    """The RED state: with no yield, the dispatcher's next build takes the
+    machine the moment the running job lets go."""
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_YIELD_MAX_SECONDS", 0.0)
+    dispatcher, reviewer = _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+    asyncio.run(_queue_builds_then_review(dispatcher, reviewer, order))
+    assert order[0] == "build0", order
+
+
+def test_review_in_the_same_process_is_served_before_queued_builds(tmp_path):
+    """A review queued behind builds on the SAME lock instance: the builds
+    let go of the in-process lock rather than deadlock it."""
+    lock = _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await lock.acquire(timeout=1)
+        builds = [asyncio.ensure_future(_take(lock, f"build{i}", order)) for i in range(3)]
+        await asyncio.sleep(0.1)
+        review = asyncio.ensure_future(_take(lock, "review", order, review=True))
+        await asyncio.sleep(0.1)
+        lock.release()
+        await asyncio.wait_for(asyncio.gather(*builds, review), BOUND)
+
+    asyncio.run(go())
+    assert order[0] == "review", order
+    assert sorted(order[1:]) == ["build0", "build1", "build2"]
+
+
+def test_two_waiting_reviews_both_go_before_a_build(tmp_path):
+    dispatcher, reviewer_a, reviewer_b = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await dispatcher.acquire(timeout=1)
+        build = asyncio.ensure_future(_take(dispatcher, "build", order))
+        await asyncio.sleep(0.1)
+        reviews = [asyncio.ensure_future(_take(r, n, order, review=True, hold=0.2))
+                   for r, n in ((reviewer_a, "review_a"), (reviewer_b, "review_b"))]
+        await asyncio.sleep(0.1)
+        dispatcher.release()
+        await asyncio.wait_for(asyncio.gather(build, *reviews), BOUND)
+
+    asyncio.run(go())
+    assert order[-1] == "build", order
+
+
+def test_yield_while_the_machine_is_free_is_not_charged_to_the_build(tmp_path, monkeypatch):
+    """A review marker that never takes the machine (a stuck waiter): the
+    build stands aside for the bounded allowance, which is not charged to its
+    0.3 s queue timeout, then takes the free machine instead of being refused."""
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_YIELD_MAX_SECONDS", 0.8)
+    lock = _lock(tmp_path)
+    lock.lock_dir.mkdir(mode=0o700, parents=True)
+    marker = os.open(lock.review_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(marker, fcntl.LOCK_SH)
+    try:
+        async def go():
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await asyncio.wait_for(lock.acquire(timeout=0.3), BOUND)
+            waited = loop.time() - started
+            lock.release()
+            return waited
+
+        waited = asyncio.run(go())
+    finally:
+        os.close(marker)
+    assert 0.7 <= waited < 3.0, waited
+
+
+def test_yield_while_another_job_holds_the_machine_is_ordinary_queue_time(tmp_path):
+    """Standing aside while the machine is busy anyway earns no credit: the
+    build is refused at its queue timeout as before, holding nothing."""
+    holder, build_lock = _lock(tmp_path), _lock(tmp_path)
+
+    async def go():
+        await holder.acquire(timeout=1)
+        reviewer = _lock(tmp_path)
+        review = asyncio.ensure_future(reviewer.acquire(timeout=BOUND, review=True))
+        await asyncio.sleep(0.1)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(build_lock.acquire(timeout=0.3), BOUND)
+        assert not build_lock.locked()
+        review.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await review
+        holder.release()
+
+    asyncio.run(go())
+
+
+def test_a_cancelled_review_waiter_blocks_nobody(tmp_path):
+    holder, reviewer, build_lock = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+
+    async def go():
+        await holder.acquire(timeout=1)
+        review = asyncio.ensure_future(reviewer.acquire(timeout=BOUND, review=True))
+        await asyncio.sleep(0.1)
+        assert holder.review_waiting()
+        review.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await review
+        assert not reviewer.locked()
+        assert not holder.review_waiting()
+        holder.release()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(build_lock.acquire(timeout=1), BOUND)
+        build_lock.release()
+        return loop.time() - started
+
+    # Far less than the yield allowance: the build did not stand aside.
+    assert asyncio.run(go()) < 0.5
+
+
+def test_a_timed_out_review_waiter_releases_its_marker(tmp_path):
+    holder, reviewer = _lock(tmp_path), _lock(tmp_path)
+
+    async def go():
+        await holder.acquire(timeout=1)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(reviewer.acquire(timeout=0.2, review=True), BOUND)
+        assert not holder.review_waiting()
+        holder.release()
+
+    asyncio.run(go())
+
+
+_WAITER = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_SH)
+print("marked", flush=True)
+time.sleep(60)
+"""
+
+
+def test_a_dead_review_process_blocks_nobody(tmp_path):
+    """A review waiter in another process that dies (SIGKILL, no clean-up):
+    the kernel drops its marker and a build proceeds at once."""
+    lock = _lock(tmp_path)
+    lock.lock_dir.mkdir(mode=0o700, parents=True)
+    child = subprocess.Popen([sys.executable, "-c", _WAITER, str(lock.review_path)],
+                             stdout=subprocess.PIPE, text=True)  # fmt: skip
+    try:
+        assert child.stdout.readline().strip() == "marked"
+        assert lock.review_waiting()
+    finally:
+        child.kill()
+        child.wait(timeout=BOUND)
+    assert not lock.review_waiting()
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(lock.acquire(timeout=1), BOUND)
+        lock.release()
+        return loop.time() - started
+
+    assert asyncio.run(go()) < 0.5
+
+
+def test_lens_review_roles_are_the_review_tooling_roles():
+    """The list is the review tooling's own: fly_lens_review's lens roles."""
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    sys.path.insert(0, str(scripts))
+    try:
+        import fly_lens_review
+    finally:
+        sys.path.remove(str(scripts))
+    assert fly_runner.LENS_REVIEW_ROLES == frozenset(fly_lens_review.LENS_ROLES.values())
+    assert fly_runner.is_lens_review_role("falco")
+    assert not fly_runner.is_lens_review_role("cicada")
+
+
+def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
+    """The executor passes the job's role through: a lens role's launch
+    waits as a review, a builder's as a build."""
+    import test_fly_runner
+
+    seen: list[tuple[str, bool]] = []
+
+    class Recording(fly_runner._CrossProcessLoginLock):
+        async def acquire(self, timeout=None, *, review=False):
+            seen.append((self.provider, review))
+            raise asyncio.TimeoutError  # stop before any Fly call
+
+    fake = test_fly_runner._codex_fake(monkeypatch)
+    executor, _, _ = test_fly_runner.make_executor(fake)
+    monkeypatch.setattr(fly_runner, "_login_lock",
+                        lambda provider, lock_dir: Recording(provider, lock_dir))
+    for role in ("falco", "cicada"):
+        job = test_fly_runner._codex_job()
+        job.role = role
+        with pytest.raises(fly_runner.FlyRefusal):
+            asyncio.run(asyncio.wait_for(executor.run(job), BOUND))
+    assert seen == [("codex", True), ("codex", False)]
+
