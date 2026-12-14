@@ -5244,7 +5244,7 @@ def test_claude_is_a_login_provider_with_its_own_machine_setting(fly_env, claude
     assert is_allowed_environment_name("APIS_FLY_CLAUDE_MACHINE_ID")
 
 
-def test_claude_pool_setting_counts_storage_and_rejects_bad_bindings(fly_env, monkeypatch):
+def test_claude_pool_setting_counts_storage_and_rejects_bad_bindings(fly_env, claude_login, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-one, m-two")
     config = fly_runner.FlyConfig.from_env()
     assert config.login_machine_ids("claude") == ("m-one", "m-two")
@@ -5256,7 +5256,7 @@ def test_claude_pool_setting_counts_storage_and_rejects_bad_bindings(fly_env, mo
             fly_runner.FlyConfig.from_env().require_valid_limits()
 
 
-def test_claude_pool_runs_on_second_machine_while_first_is_busy(fly_env, monkeypatch):
+def test_claude_pool_runs_on_second_machine_while_first_is_busy(fly_env, claude_login, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
     fake = _claude_fake()
     fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
@@ -5289,7 +5289,7 @@ def test_claude_pool_runs_on_second_machine_while_first_is_busy(fly_env, monkeyp
     assert fake.leases == {}
 
 
-def test_claude_pool_skips_a_stuck_first_machine(fly_env, monkeypatch):
+def test_claude_pool_skips_a_stuck_first_machine(fly_env, claude_login, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
     fake = _claude_fake()
     fake.machines["m-claude"]["config"] = _job_config("stuck-run")
@@ -5302,7 +5302,7 @@ def test_claude_pool_skips_a_stuck_first_machine(fly_env, monkeypatch):
     assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "stuck-run"
 
 
-def test_claude_pool_clears_an_orphan_on_only_its_machine(fly_env, monkeypatch):
+def test_claude_pool_clears_an_orphan_on_only_its_machine(fly_env, claude_login, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
     fake = _claude_fake()
     fake.machines["m-claude"]["state"] = "started"
@@ -5316,8 +5316,8 @@ def test_claude_pool_clears_an_orphan_on_only_its_machine(fly_env, monkeypatch):
     assert fake.leases == {}
 
 
-def test_claude_pool_waits_then_refuses_when_every_machine_is_locked(fly_env,
-                                                                     monkeypatch):
+def test_claude_pool_waits_then_refuses_when_every_machine_is_locked(fly_env, claude_login,
+                                                                     monkeypatch):  # fmt: skip
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
     fake = _claude_fake()
     fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
