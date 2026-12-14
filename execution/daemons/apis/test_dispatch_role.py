@@ -121,7 +121,7 @@ def test_cli_forwards_the_runner_to_the_provider_check(
 
     monkeypatch.setattr(dispatch_role, "_preflight", fake_preflight)
     rc = dispatch_role.main(
-        ["cicada", "--task", "t", "--provider", "claude", "--runner", "fly"]
+        ["--role", "cicada", "--task", "t", "--provider", "claude", "--runner", "fly"]
     )
     assert rc == 1
     assert seen == {"provider": "claude", "runner": "fly", "action_class": None}
