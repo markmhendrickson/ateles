@@ -63,8 +63,8 @@ def _write(tmp_path, name, content=PDF):
     return path
 
 
-# Red without the fix: with a bearer fallback in place of the hard stop, the
-# no-key case returned 0 and recorded a request; here it must send nothing.
+# Seen red: with the no-key pre-check disabled, the request was sent and main
+# returned 0. With the check, nothing is sent.
 def test_refuses_when_filer_has_no_key(tmp_path, calls, monkeypatch, capsys):
     monkeypatch.setattr(ns, "agent_identity", lambda *a, **k: None)
     rc = ssf.main([str(_write(tmp_path, "doc.pdf"))])
@@ -75,8 +75,8 @@ def test_refuses_when_filer_has_no_key(tmp_path, calls, monkeypatch, capsys):
     assert "no other identity" in err
 
 
-# Red without the fix: catching the signing error and retrying with the bearer
-# made a second request (or returned 0); here exactly one signed attempt is made.
+# Seen red: with the signing-error handler changed to carry on as if stored,
+# main returned 0. Here it exits non-zero after exactly one signed attempt.
 def test_signing_failure_does_not_fall_back(tmp_path, calls, monkeypatch, capsys):
     def failing(method, url, body=None, agent_name="", timeout=20, **kw):
         calls.append(agent_name)
@@ -92,9 +92,9 @@ def test_signing_failure_does_not_fall_back(tmp_path, calls, monkeypatch, capsys
     assert "/secret/path" not in err
 
 
-# Red without the fix: the signer hands its environment to the helper, so with no
-# withholding the bearer token was present in the recorded environment, and an
-# ambient NEOTOMA_AAUTH_SUB chose the subject when sub was not passed explicitly.
+# Seen red twice: with the environment withholding removed, the bearer token was in
+# the environment the signer would hand its helper; with sub= dropped from the
+# call, the subject was not pinned to filer.
 def test_signs_as_filer_with_no_bearer_in_environment(tmp_path, calls):
     rc = ssf.main([str(_write(tmp_path, "doc.pdf"))])
     assert rc == 0
@@ -125,8 +125,8 @@ def test_default_idempotency_key_is_derived_from_content(tmp_path, calls):
         f"store-source-file-{hashlib.sha256(PDF).hexdigest()}"
 
 
-# Red without the fix: a mimetypes-based lookup accepted .html and .svg (active
-# content) and sent them; here each is refused before any request.
+# Seen red: with a mimetypes fallback added to the lookup, .html, .svg, .sh, .exe
+# and .zip were all sent. Here each is refused before any request.
 @pytest.mark.parametrize("name", ["page.html", "logo.svg", "run.sh", "tool.exe", "bundle.zip",
                                   "noextension"])
 def test_unsupported_type_is_refused_unsent(tmp_path, calls, capsys, name):
@@ -144,8 +144,8 @@ def test_oversized_file_is_refused_unsent(tmp_path, calls, monkeypatch, capsys):
     assert "limit" in capsys.readouterr().err
 
 
-# Red without the fix: printing the response or the body put the file's bytes
-# (or their base64) on stdout and omitted the hash; here only ids, size and hash.
+# Guards the output contract: only ids, size and hash; no file bytes, base64 or
+# credential on stdout.
 def test_reports_ids_size_and_hash_only(tmp_path, calls, capsys):
     rc = ssf.main([str(_write(tmp_path, "doc.pdf"))])
     out = capsys.readouterr().out
@@ -176,6 +176,8 @@ def test_nested_response_shape_is_read_back(tmp_path, calls, monkeypatch, capsys
     (200, {"source_id": "<script>not an id</script>"}),        # malformed id
     (200, ["not", "an", "object"]),
 ])
+# Seen red: with the missing-source-id check disabled, the no-id and malformed-id
+# responses were reported as stored.
 def test_unconfirmed_store_exits_non_zero(tmp_path, calls, monkeypatch, capsys, status, response):
     monkeypatch.setattr(ns, "signed_request", lambda *a, **k: (status, response))
     rc = ssf.main([str(_write(tmp_path, "doc.pdf"))])
