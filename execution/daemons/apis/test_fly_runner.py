@@ -5222,6 +5222,11 @@ def claude_login(monkeypatch):
     return "m-claude"
 
 
+# Every wait in a Claude pool test is bounded, so a lock never granted or never
+# released fails the test instead of hanging the suite.
+POOL_TEST_WAIT_SECONDS = 15
+
+
 def _claude_fake() -> FakeFly:
     fake = FakeFly()
     fake.machines["m-claude"] = {"id": "m-claude", "state": "stopped", "login": True,
@@ -5242,6 +5247,108 @@ def test_claude_is_a_login_provider_with_its_own_machine_setting(fly_env, claude
     from lib.environment_allowlist import is_allowed_environment_name
 
     assert is_allowed_environment_name("APIS_FLY_CLAUDE_MACHINE_ID")
+
+
+def test_claude_pool_setting_counts_storage_and_rejects_bad_bindings(fly_env, claude_login,
+                                                                     monkeypatch):  # fmt: skip
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-one, m-two")
+    config = fly_runner.FlyConfig.from_env()
+    assert config.login_machine_ids("claude") == ("m-one", "m-two")
+    assert config.monthly_storage_usd() == pytest.approx(
+        2 * (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd)
+    for value in ("m-one,", "m-one,m-one", "a,b,c,d,e,f"):
+        monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", value)
+        with pytest.raises(fly_runner.FlyConfigInvalid):
+            fly_runner.FlyConfig.from_env().require_valid_limits()
+
+
+def test_claude_pool_runs_on_second_machine_while_first_is_busy(fly_env, claude_login, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
+    fake = _claude_fake()
+    fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
+                                  "instance_id": "v1", "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, max_concurrent=2)
+    first_collect = asyncio.Event()
+    finish_first = asyncio.Event()
+    original_collect = executor._collect
+
+    async def collect(handle):
+        if handle.machine_id == "m-claude":
+            first_collect.set()
+            await asyncio.wait_for(finish_first.wait(), POOL_TEST_WAIT_SECONDS)
+        return await original_collect(handle)
+
+    executor._collect = collect
+
+    async def run_both():
+        first = asyncio.create_task(executor.run(_job()))
+        try:
+            await asyncio.wait_for(first_collect.wait(), POOL_TEST_WAIT_SECONDS)
+            second = _job()
+            result = await asyncio.wait_for(executor.run(second), POOL_TEST_WAIT_SECONDS)
+            assert second.machine_id == "m-second" and result[0] == 0
+            assert "m-claude" in fake.leases
+        finally:
+            finish_first.set()
+            await asyncio.wait_for(first, POOL_TEST_WAIT_SECONDS)
+
+    asyncio.run(run_both())
+    assert executor.ledger.snapshot()["in_flight"] == {}
+    assert fake.leases == {}
+
+
+def test_claude_pool_skips_a_stuck_first_machine(fly_env, claude_login, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
+    fake = _claude_fake()
+    fake.machines["m-claude"]["config"] = _job_config("stuck-run")
+    fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
+                                  "instance_id": "v1", "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, record={"exit_code": 0})
+    job = _job()
+    assert asyncio.run(asyncio.wait_for(executor.run(job), POOL_TEST_WAIT_SECONDS))[0] == 0
+    assert job.machine_id == "m-second"
+    assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "stuck-run"
+
+
+def test_claude_pool_clears_an_orphan_on_only_its_machine(fly_env, claude_login, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
+    fake = _claude_fake()
+    fake.machines["m-claude"]["state"] = "started"
+    fake.machines["m-claude"]["config"] = _job_config("active-run")
+    fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
+                                  "instance_id": "v1", "config": _job_config("orphan-run")}
+    executor, _, _ = make_executor(fake)
+    asyncio.run(asyncio.wait_for(executor._clear_orphan_login_configs(), POOL_TEST_WAIT_SECONDS))
+    assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "active-run"
+    assert not fly_runner._has_job_config(fake.machines["m-second"]["config"])
+    assert fake.leases == {}
+
+
+def test_claude_pool_waits_then_refuses_when_every_machine_is_locked(fly_env, claude_login,
+                                                                     monkeypatch):  # fmt: skip
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude,m-second")
+    fake = _claude_fake()
+    fake.machines["m-second"] = {"id": "m-second", "state": "stopped", "login": True,
+                                  "instance_id": "v1", "config": {"mounts": []}}
+    executor, minted, _ = make_executor(fake, queue_max_wait_seconds=1)
+
+    async def blocked():
+        locks = [executor.config.login_lock("claude", mid)
+                 for mid in executor.config.login_machine_ids("claude")]
+        held = []
+        try:
+            for lock in locks:
+                await asyncio.wait_for(lock.acquire(), POOL_TEST_WAIT_SECONDS)
+                held.append(lock)
+            with pytest.raises(fly_runner.FlyRefusal, match="busy for longer than 1s"):
+                await asyncio.wait_for(executor.run(_job()), POOL_TEST_WAIT_SECONDS)
+        finally:
+            for lock in held:
+                lock.release()
+
+    asyncio.run(blocked())
+    assert minted == [] and fake.requests == []
+    assert executor.ledger.snapshot()["in_flight"] == {}
 
 
 def test_a_claude_job_names_the_volume_token_file_and_ships_no_token(fly_env, claude_login):

@@ -21,8 +21,8 @@ materialization entrypoint.
 | Dispatcher routing for builder delivery | Merged in [#1475](https://github.com/markmhendrickson/ateles/pull/1475) (2026-10-20, `8656c9a2`). It adds the explicit `open_or_merge_pr` opt-in; merging it does not enable it, and this guide does not enable it. A delivery counts as verified only after the pull request is read back from GitHub and matches the runner's reported repository, base, branch and commit. |
 
 The design starts at [#1456](https://github.com/markmhendrickson/ateles/issues/1456).
-Later accepted rulings use a single login machine per provider, stopped between
-jobs, including Claude. Earlier per-job Claude and API-key recommendations
+Later accepted rulings use persistent login machines, stopped between jobs.
+Codex and Cursor use one each; Claude can use a pool of up to five. Earlier per-job Claude and API-key recommendations
 must not be treated as the current activation instructions.
 
 A merge, an image build, a successful CLI process or an earlier pilot receipt
@@ -145,12 +145,19 @@ takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
 ## Provider login and job credentials
 
-Each provider uses its own single login machine and persistent login volume;
-jobs queue for that provider and the machine stops between jobs. Do not copy
-one login across concurrent machines. Codex retains its own ChatGPT login,
+Codex and Cursor each use one login machine and persistent login volume.
+Claude can use one to five machines, set by comma-separated IDs in
+`APIS_FLY_CLAUDE_MACHINE_ID` (one ID keeps the original queue behaviour).
+Each machine has its own cross-process lock, lease and reservation; a Claude
+job takes the first free machine and waits up to `APIS_FLY_QUEUE_MAX_WAIT_SECONDS`
+when all are busy. The existing job deadline, daily launch cap, monthly budget
+ledger and concurrency cap still apply. The warning against copying one login
+across concurrent machines applies to rotating logins; Claude's setup token
+does not rotate. Codex retains its own ChatGPT login,
 Cursor its own plan login, and Claude its supplied OAuth token. Claude's token
 belongs only on its Fly login volume as a mode-0600 file at
-`/data/claude/oauth_token`; it must not be copied into the dispatcher's env file.
+`/data/claude/oauth_token` on each configured Claude login machine; it must not
+be copied into the dispatcher's env file.
 No metered API-key fallback is implied by a missing or failed login.
 
 The login volume is the declared persistent exception. Job scratch and the
@@ -466,7 +473,8 @@ stray spaces are refused.
 It checks every requested binding before any request: if one is missing,
 malformed or shared with another provider, it reads no machine at all and
 reports the faulty bindings. Otherwise it makes one `GET` per requested login
-machine through the existing Machines client. The whole run, including
+machine through the existing Machines client, including every configured Claude
+pool member. The whole run, including
 cancelling unfinished reads and closing the client, ends within one 10-second
 deadline; a read still unfinished then reports `timed_out`. It takes no lease,
 starts, stops, updates or destroys nothing, and touches no ledger, executor or
@@ -478,7 +486,9 @@ The output is always one JSON object of at most 4 KiB:
 
 - `machines`: per provider, `machine_state` (a Fly machine state, `absent` for
   an explicit 404, or `unknown`) and whether a run marker or any job config is
-  present (`true`/`false`, or `null` when it could not be read).
+  present (`true`/`false`, or `null` when it could not be read). A Claude pool
+  reports one provider row: differing member states produce `unknown`, while
+  either presence flag is true if any member has it.
 - `errors`: per provider (or `null` for the whole command), a fixed `code` and,
   for an HTTP failure, its numeric status. The codes are `missing_configuration`,
   `invalid_configuration`, `missing_binding`, `invalid_binding`,
@@ -487,6 +497,8 @@ The output is always one JSON object of at most 4 KiB:
   `unexpected_error`. A well-formed machine whose state the command does not
   recognize reads `unknown` with `unrecognized_state`, not
   `malformed_response`: the response was fine, the state is new to the command.
+  A Claude pool with mixed member states also reads `unknown` with
+  `unrecognized_state`, because the one-row schema cannot represent the mix.
 - `complete`: every requested machine was read. Exit 0 only when complete;
   otherwise exit 2.
 

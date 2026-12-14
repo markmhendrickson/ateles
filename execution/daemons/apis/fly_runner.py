@@ -43,6 +43,7 @@ import base64
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -681,7 +682,7 @@ class FlyConfig:
     max_per_day: int = DEFAULT_MAX_MACHINES_PER_DAY
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
     ledger_path: Path = Path.home() / ".config" / "ateles" / "fly-runner-ledger.json"
-    login_machines: dict[str, str] = field(default_factory=dict)
+    login_machines: dict[str, str | tuple[str, ...]] = field(default_factory=dict)
     queue_max_wait_seconds: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS
     local_fallback: bool = True
     github_app_prefix: str = "ATELES_REVIEWER_APP"
@@ -719,7 +720,11 @@ class FlyConfig:
         for provider in sorted(LOGIN_PROVIDERS):
             name = login_machine_setting(provider)
             if name in env and env[name].strip():
-                login[provider] = env[name].strip()
+                value = env[name].strip()
+                if provider == "claude" and "," in value:
+                    login[provider] = tuple(part.strip() for part in value.split(","))
+                else:
+                    login[provider] = value
         ledger = env.get("APIS_FLY_LEDGER_FILE", "").strip()
         return cls(
             app=env.get("APIS_FLY_APP", "").strip(),
@@ -769,6 +774,18 @@ class FlyConfig:
         the problems found when loading, plus a check of the fields
         themselves (a config may be constructed directly)."""
         out = list(self.setting_problems)
+        seen: set[str] = set()
+        for provider, configured in self.login_machines.items():
+            ids = (configured,) if isinstance(configured, str) else configured
+            if (not isinstance(ids, tuple) or not ids or
+                    len(ids) > (5 if provider == "claude" else 1) or
+                    any(not isinstance(mid, str) or not mid.strip() or "," in mid for mid in ids) or
+                    len(set(ids)) != len(ids) or
+                    any(mid in seen for mid in ids)):
+                out.append(
+                    f"{login_machine_setting(provider)} has invalid or duplicate machine IDs")
+            else:
+                seen.update(ids)
         for limit in (*LIMITS, *FIXED_LIMITS, *OPTIONAL_LIMITS):
             if any(p.startswith(limit.env + " ") for p in out):
                 continue
@@ -801,8 +818,30 @@ class FlyConfig:
 
     def monthly_storage_usd(self) -> float:
         """Volume plus stopped-rootfs storage of the long-lived login machines."""
-        n = len(self.login_machines)
+        n = len(self.all_login_machine_ids())
         return n * (self.login_volume_gb + self.rootfs_gb) * self.storage_gb_month_usd
+
+    def login_machine_ids(self, provider: str) -> tuple[str, ...]:
+        configured = self.login_machines.get(provider)
+        if configured is None:
+            return ()
+        return (configured,) if isinstance(configured, str) else configured
+
+    def all_login_machine_ids(self) -> set[str]:
+        return {mid for provider in self.login_machines
+                for mid in self.login_machine_ids(provider)}
+
+    def login_provider(self, machine_id: str) -> str:
+        return next((provider for provider in self.login_machines
+                     if machine_id in self.login_machine_ids(provider)), "")
+
+    def login_lock(self, provider: str, machine_id: str) -> "_CrossProcessLoginLock":
+        # Claude's lock name follows the machine ID, even when a dispatcher
+        # currently has only one ID configured. Different pool orderings then
+        # still agree on the same cross-process lock.
+        suffix = (provider if provider != "claude" else
+                  f"{provider}-{hashlib.sha256(machine_id.encode()).hexdigest()[:16]}")
+        return _login_lock(suffix, self.ledger_path.parent)
 
 
 # ── Ledger: dollars, daily count, concurrency, in-flight machines ─────────────
@@ -3214,7 +3253,7 @@ LOGIN_LOCK_POLL_SECONDS = 2.0
 
 
 class _CrossProcessLoginLock:
-    """The queue for one provider's login machine, across processes.
+    """The queue for one login machine, across processes.
 
     Apis and the MCP server's in-process consumer both launch on the same
     login machine. An ``asyncio.Lock`` alone queues only one process's jobs,
@@ -3233,6 +3272,27 @@ class _CrossProcessLoginLock:
     def locked(self) -> bool:
         """True while a job in THIS process holds the lock."""
         return self._local.locked()
+
+    async def try_acquire(self) -> bool:
+        """Take both locks without waiting, or leave both free."""
+        if self._local.locked():
+            return False
+        await self._local.acquire()
+        try:
+            self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                self._local.release()
+                return False
+            self._fd = fd
+            return True
+        except BaseException:
+            if self._local.locked() and self._fd is None:
+                self._local.release()
+            raise
 
     async def acquire(self, timeout: float | None = None) -> bool:
         """Wait for both locks; raise ``asyncio.TimeoutError`` after *timeout*
@@ -3695,13 +3755,39 @@ class FlyExecutor:
             # The deadline the token's life was checked against (#1469).
             max_run = int(delivery_run_seconds(job.timeout))
         if job.login:
-            lock = _login_lock(job.provider, self.config.ledger_path.parent)
+            ids = self.config.login_machine_ids(job.provider)
             try:
-                # FIFO within this process (asyncio.Lock wakes waiters in
-                # arrival order); another process's job is waited out on the
-                # lock file. Queue time does not count against the dispatch
-                # timeout.
-                await lock.acquire(timeout=self.config.queue_max_wait_seconds)
+                if len(ids) == 1:
+                    # Preserve the single-machine FIFO queue.
+                    machine_id = ids[0]
+                    lock = self.config.login_lock(job.provider, machine_id)
+                    await lock.acquire(timeout=self.config.queue_max_wait_seconds)
+                else:
+                    # Every poll tries machines in configured order. A busy
+                    # machine does not hold up admission to another one.
+                    loop = asyncio.get_running_loop()
+                    queue_deadline = loop.time() + self.config.queue_max_wait_seconds
+                    while True:
+                        for machine_id in ids:
+                            lock = self.config.login_lock(job.provider, machine_id)
+                            if await lock.try_acquire():
+                                try:
+                                    if await self._login_candidate_free(machine_id, job):
+                                        break
+                                except (asyncio.CancelledError, FlyLedgerError, FlyPausedError):
+                                    lock.release()
+                                    raise
+                                except Exception as exc:  # noqa: BLE001 — this machine is unavailable
+                                    log.warning(f"[fly] login candidate {machine_id} could not be read: "
+                                                f"{type(exc).__name__}")
+                                lock.release()
+                        else:
+                            remaining = queue_deadline - loop.time()
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                            await asyncio.sleep(min(LOGIN_LOCK_POLL_SECONDS, remaining))
+                            continue
+                        break
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
@@ -3709,6 +3795,7 @@ class FlyExecutor:
                     _render_wall(self._clock() + 300),
                 ) from None
             launch.lock = lock
+            job.machine_id = machine_id
         # After the queue wait, before any token is minted.
         self._refuse_if_halted(job)
         if job.delivery is not None:
@@ -3732,7 +3819,7 @@ class FlyExecutor:
         async with self._admission() as pause:
             self._refuse_if_halted(job)  # before the reservation
             # build_job refused a login provider with no machine configured.
-            login_id = self.config.login_machines[job.provider] if job.login else ""
+            login_id = machine_id if job.login else ""
             self.ledger.reserve(self.config, run_id=job.run_id, owner=self.instance_id,
                                 max_run_seconds=max_run, login=job.login, machine_id=login_id,
                                 now=self._clock())  # fmt: skip
@@ -3794,6 +3881,19 @@ class FlyExecutor:
             f"machine={machine_id} launched"
         )
         return FlyHandle(job, machine_id, instance_id, started, deadline)
+
+    async def _login_candidate_free(self, machine_id: str, job: FlyJob) -> bool:
+        """A pool candidate must have no known owner, job or foreign lease.
+
+        Admission repeats these checks under its lock after reservation; this
+        read only keeps a stuck machine from monopolising pool selection.
+        """
+        if self.ledger.find_by_machine(machine_id):
+            return False
+        machine = await self.client.get(machine_id)
+        if machine is None or _login_admission_refusal(machine, job.run_id):
+            return False
+        return await self.client.get_lease(machine_id) is None
 
     async def _read_login_machine(self, machine_id: str, job: FlyJob) -> dict | None:
         """The login machine for admission. An incomplete answer is never
@@ -4088,7 +4188,8 @@ class FlyExecutor:
         if (self._clock() if now is None else now) >= deadline:
             # Every caller is a login claim, so the provider has a login
             # machine; an absent one is named as absent, not as a machine.
-            machine_id = self.config.login_machines.get(job.provider)
+            ids = self.config.login_machine_ids(job.provider)
+            machine_id = job.machine_id or (ids[0] if ids else None)
             reason = f" (last claim attempt: reason {label})" if label else ""
             raise self._claim_refusal_class(label)(
                 f"{job.provider} login machine claim reached the run's deadline before "
@@ -4571,7 +4672,7 @@ class FlyExecutor:
         machine_id = entry["machine_id"] if "machine_id" in entry else ""
         # A machine configured as a login machine is one, whatever the entry
         # says: a login machine is never destroyed.
-        login = entry["login"] or machine_id in set(self.config.login_machines.values())
+        login = entry["login"] or machine_id in self.config.all_login_machine_ids()
         nonce = entry["lease_nonce"] if "lease_nonce" in entry else ""
         if machine_id:
             verdict = await self._ownership(machine_id, run_id, login=login)
@@ -4688,7 +4789,7 @@ class FlyExecutor:
         except Exception as exc:  # noqa: BLE001 — unknown state keeps the reservation
             log.warning(f"[fly] could not list machines to find run {run_id}: {exc}")
             return False
-        login_ids = set(self.config.login_machines.values())
+        login_ids = self.config.all_login_machine_ids()
         found = [
             m["id"] for m in machines
             if _machine_run_id(m) == run_id and m["state"] != "destroyed"
@@ -4854,9 +4955,9 @@ class FlyExecutor:
             entry = fresh["in_flight"][run_id]
             if not self._reapable(run_id, entry, now, fresh["owners"]):
                 continue
-            provider = next((p for p, m in self.config.login_machines.items()
-                             if m == entry.get("machine_id")), "")  # fmt: skip
-            if provider and _login_lock(provider, self.config.ledger_path.parent).locked():
+            machine_id = entry.get("machine_id", "")
+            provider = self.config.login_provider(machine_id)
+            if provider and self.config.login_lock(provider, machine_id).locked():
                 continue  # a job holds that machine; its launch reconciles first
             if await self._settle_locked(run_id):  # admission is held
                 settled.append(run_id)
@@ -4865,7 +4966,7 @@ class FlyExecutor:
         # Every reservation naming a machine claims it (the snapshot is
         # validated as a whole, so every reservation is readable here).
         tracked_machines = {e["machine_id"] for e in current.values() if "machine_id" in e}
-        login_ids = set(self.config.login_machines.values())
+        login_ids = self.config.all_login_machine_ids()
         for machine in machines:
             mid = machine["id"]
             run_id = _machine_run_id(machine)
@@ -4891,12 +4992,13 @@ class FlyExecutor:
     async def _clear_orphan_login_configs(self) -> None:
         """Clear a job config that a login machine holds with no owner, so it
         does not refuse every later run. The caller holds the admission lock."""
-        for provider, machine_id in self.config.login_machines.items():
-            try:
-                await self._clear_orphan_login_config(provider, machine_id)
-            except Exception as exc:  # noqa: BLE001 — unknown ownership: left alone
-                log.warning(f"[fly] could not check the {provider} login machine for an "
-                            f"orphaned job config: {type(exc).__name__}")
+        for provider in self.config.login_machines:
+            for machine_id in self.config.login_machine_ids(provider):
+                try:
+                    await self._clear_orphan_login_config(provider, machine_id)
+                except Exception as exc:  # noqa: BLE001 — unknown ownership: left alone
+                    log.warning(f"[fly] could not check the {provider} login machine for an "
+                                f"orphaned job config: {type(exc).__name__}")
 
     async def _clear_orphan_login_config(self, provider: str, machine_id: str) -> None:
         """One machine's orphaned job config, cleared only when ALL of these
@@ -4916,7 +5018,7 @@ class FlyExecutor:
 
         The clear itself is ``_scrub_login_machine``: re-read under the lease,
         the same run only, version-checked, and read back."""
-        with _login_lock(provider, self.config.ledger_path.parent).held_if_idle() as idle:
+        with self.config.login_lock(provider, machine_id).held_if_idle() as idle:
             if not idle:
                 return
             machine = await self.client.get(machine_id)
@@ -4976,9 +5078,9 @@ class FlyExecutor:
                     continue
                 if not self._reapable(run_id, entry, now, fresh["owners"]):
                     continue
-                provider = next((p for p, m in self.config.login_machines.items()
-                                 if m == entry.get("machine_id")), "")  # fmt: skip
-                if provider and _login_lock(provider, self.config.ledger_path.parent).locked():
+                machine_id = entry.get("machine_id", "")
+                provider = self.config.login_provider(machine_id)
+                if provider and self.config.login_lock(provider, machine_id).locked():
                     continue  # a job holds that machine; its launch reconciles first
                 if await self._settle_locked(run_id):  # admission is held
                     settled.append(run_id)
