@@ -285,3 +285,55 @@ def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
             asyncio.run(asyncio.wait_for(executor.run(job), BOUND))
     assert seen == [("codex", True), ("codex", False)]
 
+
+
+@pytest.mark.parametrize("review", [False, True], ids=["build probe", "review marker"])
+def test_an_unreadable_review_marker_refuses_the_machine(tmp_path, monkeypatch, review):
+    """Fail closed: if the marker cannot be opened, neither a build's probe nor
+    a review's mark takes the machine, and nothing is left holding it."""
+    lock = _lock(tmp_path)
+    real_open = lock._open
+
+    def deny_marker(path):
+        if path == lock.review_path:
+            raise PermissionError(13, "unreadable marker")
+        return real_open(path)
+
+    monkeypatch.setattr(lock, "_open", deny_marker)
+
+    async def go():
+        with pytest.raises(PermissionError):
+            await lock.acquire(timeout=1, review=review)
+
+    asyncio.run(go())
+    assert not lock.locked()
+    # Nothing leaked: once the marker is readable again the machine is free.
+    monkeypatch.setattr(lock, "_open", real_open)
+
+    async def again():
+        await asyncio.wait_for(lock.acquire(timeout=1), BOUND)
+        lock.release()
+
+    asyncio.run(again())
+
+
+@pytest.mark.parametrize("role", ["falco", "cicada"], ids=["review", "build"])
+def test_an_unreadable_review_marker_launches_nothing(fly_env, monkeypatch, role):
+    """The same failure through the executor: no machine is created or started."""
+    import test_fly_runner
+
+    class Denied(fly_runner._CrossProcessLoginLock):
+        def _open(self, path):
+            if path == self.review_path:
+                raise PermissionError(13, "unreadable marker")
+            return super()._open(path)
+
+    fake = test_fly_runner._codex_fake(monkeypatch)
+    executor, _, _ = test_fly_runner.make_executor(fake)
+    monkeypatch.setattr(fly_runner, "_login_lock",
+                        lambda provider, lock_dir: Denied(provider, lock_dir))
+    job = test_fly_runner._codex_job()
+    job.role = role
+    with pytest.raises(PermissionError):
+        asyncio.run(asyncio.wait_for(executor.run(job), BOUND))
+    assert [r.method for r in fake.requests if r.method == "POST"] == []
