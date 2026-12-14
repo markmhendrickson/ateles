@@ -28,8 +28,8 @@ tracking, customer development, content and social, multi-jurisdiction tax prep,
 
 Everything is built around [Neotoma](https://github.com/markmhendrickson/neotoma) as the system of record
 for AI agents. Agents are Neotoma entities with their own identities, and their work is recorded as
-observations in the same store. Signed attribution on every write is the design, not yet the running
-default. Open source. Local-first. MIT licensed.
+observations in the same store. Signed attribution on every write, and a complete audit record, are the
+design, not yet the running default. Open source. Local-first. MIT licensed.
 
 **Who it's for:** [docs/icp.md](docs/icp.md) · **What the rules are for:** [docs/foundation/charter.md](docs/foundation/charter.md)
 · **The design of record:** [docs/foundation/](docs/foundation/)
@@ -43,16 +43,18 @@ default. Open source. Local-first. MIT licensed.
 
 ## What runs today
 
-This README describes the design. Do not rely on it as a security boundary. As of December 2026:
+This README describes the design. Do not rely on it as a security boundary. As of 14 December 2026, read from the source rather than tested live:
 
 - **Runs:** an action held for the operator stays held until the operator decides; no timeout approves it.
   `operator_only` and unrecognized action types never run unattended.
-- **Runs:** a confidence and blast-radius gate decides which dispatched tasks run unattended and which are
-  held.
+- **Runs:** a gate on each dispatched task's kind of action decides which run unattended and which are held.
+  It also reads a confidence score, which the proposing agents do not yet supply.
 - **Partial:** capability grants are checked at some entry points only, not on every tool call.
 - **Partial:** per-agent signing exists, but not every write is signed.
-- **Not yet:** recurring work running without asking after clean runs. The gate supports it; nothing counts
-  the runs.
+- **Partial:** not every write or call leaves an audit record.
+- **Not yet:** halting all work whenever the record is unreachable.
+- **Not yet:** counting clean recurring runs. The gate has a rule for them, but nothing in this repository
+  records the count.
 
 ## What makes the fleet trustworthy
 
@@ -63,7 +65,8 @@ not constrain it, and a record nobody must write is a record that goes missing e
 The argument is **bindingness**: for each rule, name the thing that fails when the rule is violated. If
 nothing fails, it is reporting, not a control
 ([`principles.md`](docs/foundation/principles.md), invariant 1). Six properties carry the weight, and each
-one is a mechanism something breaks against rather than a fact something writes down.
+one is a mechanism something breaks against rather than a fact something writes down. They are the design;
+which of them run today is listed under [What runs today](#what-runs-today).
 
 - **Nothing is delivered; work is claimed.** No router chooses who does what. An agent takes a task by
   claiming it, and the claim *is* the lease — one atomic primitive, read back after the write. Assignment
@@ -86,7 +89,8 @@ one is a mechanism something breaks against rather than a fact something writes 
   different claims. Every reader of gate, grant, or reachability state carries `Indeterminate`, and at a
   policy enforcement point `Indeterminate` resolves to deny — never to permit, never coerced to pending or
   clear ([`authority_model.md`](docs/foundation/authority_model.md)).
-- **When the record is unreachable, the swarm stops.** Not degraded operation, not a hardcoded fallback.
+- **When the record is unreachable, the swarm stops** (design; not yet the running behaviour). Not degraded
+  operation, not a hardcoded fallback.
   A swarm that acts while its record is unreachable produces work with no record, which across unattended
   daemons is unaccountable work — worse than the work not happening. The halt announces itself on a path
   that survives the outage, and observation, forensics, and alerting stay live throughout
@@ -98,9 +102,10 @@ one is a mechanism something breaks against rather than a fact something writes 
   reviewing lens ([`adapters.md`](docs/foundation/adapters.md)).
 
 Authority sits underneath all six: `principal + domain + scope + action + conditions + time`, structured,
-scoped, delegable, revocable, and inspectable. Zero grants is deny; a grant declaring no such tool is deny
-for that tool; a policy check that raises is deny. Every write carries the agent that made it and the
-principal it acted for — a shared bearer that never identifies its caller is not attribution.
+scoped, delegable, revocable, and inspectable. By design, zero grants is deny; a grant declaring no such tool
+is deny for that tool; a policy check that raises is deny; and every write carries the agent that made it
+and the principal it acted for — a shared bearer that never identifies its caller is not attribution. Today
+grant checks and signed attribution are both partial.
 
 The design of record is [`docs/foundation/`](docs/foundation/); what a given checkout actually implements,
 with its as-of date and instrument, is [`status.md`](docs/foundation/status.md); what a checkout would have
@@ -137,7 +142,7 @@ are designed and unbuilt, and which are open is
 
 | Vision phase | What it means | Foundation sections | Status |
 | --- | --- | --- | --- |
-| **P1 — Governed execution for one principal** | Agent identity, agent-to-principal binding, capability grants, risk-gated actions with operator checkpoints, declared workflows, append-only audit | `principles` · `work_model` · `gates_and_workflows` · `failure_posture` · `authority_model` (tuple, grants, attribution) · `conformance` | ✅ **In daily use.** This is the current repo: one operator, the full governance substrate. Per-section build state is `status.md` |
+| **P1 — Governed execution for one principal** | Agent identity, agent-to-principal binding, capability grants, risk-gated actions with operator checkpoints, declared workflows, append-only audit | `principles` · `work_model` · `gates_and_workflows` · `failure_posture` · `authority_model` (tuple, grants, attribution) · `conformance` | ⚠️ **Partial.** This is the current repo: one operator; the governance substrate is in daily use but only partly enforced. Per-section build state is `status.md` |
 | **P2 — Multi-operator identity & ownership** | Multiple human operators, teams, workflow ownership, named accountability, personal/shared queues, basic roles | `authority_model` (principals, tenant, ownership) | 🔜 Design stated; unbuilt. The identity question is settled: the human principal is an `operator` entity (C9) |
 | **P3 — Delegation & approval** | Scoped delegation, approval matrices, escalation, veto, timeouts, substitution, operator absence, risk-tiered checkpoints across principals | `authority_model` (delegation, approval) | 🔜 Design stated; unbuilt |
 | **P4 — Distributed authority & initiative** | Two kinds of mechanism, doing different work: rights that *scope* what a principal may do (domain ownership, budget/resource rights, cross-team workflows, first-class initiative + proposal + reprioritization objects), and structural checks on how those rights get *exercised* (quorum, separation of duties) — which make an outcome depend on more than one interest rather than on one principal's judgement | `authority_model` (structural checks, initiative objects) | 🔭 Object set decided; eight questions open, awaiting the operator |
@@ -153,9 +158,9 @@ principal may do; it says nothing about a principal exercising authority they le
 motivated way — which is the failure most organizational governance exists to catch. Quorum and separation
 of duties are what address that, structurally, by refusing to let one interest decide alone.
 
-The substrate was deliberately built so the single-operator case is not a dead end: agents already carry
-their own verified identities, capability is already entity-scoped rather than assumed, and high-blast
-actions already checkpoint to a principal. Multi-operator is an extension of the entity model (more
+The substrate was deliberately built so the single-operator case is not a dead end: by design, agents carry
+their own verified identities and capability is entity-scoped rather than assumed (both partial today), and
+high-blast actions checkpoint to a principal. Multi-operator is an extension of the entity model (more
 principals, ownership, delegation edges), not a rewrite.
 [Neotoma](https://github.com/markmhendrickson/neotoma) evolves in lock-step as the shared, governed state
 substrate the swarm acts against.
@@ -236,13 +241,14 @@ complete. A step opens, and its owner claims it. The step owner's own sign-off c
 **The action gate.** Every action carries a class; the class resolves to a blast tier under the
 `action_policy` at the moment the action would be taken. `LOW` is taken at or above the confidence
 threshold. `HIGH` is checkpointed. Graduating a clean recurring series is designed and supported by the
-gate, but nothing counts the runs yet, so no series graduates today. `NEVER` —
+gate, but nothing counts the runs yet. `NEVER` —
 `operator_only` — is cleared by no confidence and no recurrence, and short-circuits ahead of both axes, so
 a policy cannot demote it. A declared class in neither set logs a warning and resolves to `NEVER`, never to
-the policy default. An unreachable policy source is a halt, not an empty low-blast set.
+the policy default. By design, an unreachable policy source is a halt, not an empty low-blast set.
 
-⚠️ **In flight:** the gate decides on confidence *and* blast by design, but the confidence input is not
-produced by the proposing agents, which degrades the gate to blast alone. The foundation records this as a
+⚠️ **In flight:** the gate decides on confidence *and* blast by design, but the proposing agents do not
+supply the confidence score. A fallback score is used in its place, so the kind of action does most of the
+deciding. The foundation records this as a
 gap in the agents rather than a design change, and what an absent confidence score should do — the
 `Indeterminate` treatment every other reader carries — is not yet settled
 ([`gates_and_workflows.md`](docs/foundation/gates_and_workflows.md), C11).
@@ -255,7 +261,7 @@ tooling and for daemons that need code on disk, but never the source of truth.
 | Concept | Authoritative side | Mirror |
 | --- | --- | --- |
 | Agent prompt | `agent_definition.prompt_markdown` | `.claude/skills/<agent>/SKILL.md`, `docs/agents/<agent>.md` |
-| Agent capability | `agent_grant` | none — read at the enforcement point on every check |
+| Agent capability | `agent_grant` | none — by design read at the enforcement point on every check (partial today) |
 | Workflow steps | the `workflow` entity for (project, type) | `docs/foundation/workflows.md` tables, via `render_workflow_docs.py --check` |
 | Step closure | `sign_off` | none |
 | Step state | derived from batch + lease + sign-off | none — never stored |
@@ -277,8 +283,8 @@ They are not restated here: one rule, one home
   read-back after it — a response code is not evidence
   ([`principles.md`](docs/foundation/principles.md), invariant 2).
 - **Capability changes are entities, not configs.** Granting an agent access to a new repo is a `correct()`
-  on the `agent_grant`. How fast that takes effect is a property of the reader, not of the record: grants
-  are read at every check, or from a cache whose staleness bound is declared and whose expiry resolves to
+  on the `agent_grant`. How fast that takes effect is a property of the reader, not of the record. By
+  design (partial today, since grants are checked at some entry points only), grants are read at every check, or from a cache whose staleness bound is declared and whose expiry resolves to
   `Indeterminate` — which denies. A checker that loads grants once at startup enforces a snapshot, and the
   failure is silent ([`authority_model.md`](docs/foundation/authority_model.md)). Rotation is staged, never
   a flag day: the new credential is admitted alongside the old before the agent presents it, so at no
@@ -290,7 +296,9 @@ They are not restated here: one rule, one home
   ([`conformance.md`](docs/foundation/conformance.md)).
 - **History is a query, not a grep.** An entity's history is read from its observations: every write is
   append-only, with a timestamp and provenance, and there is no parallel log, transition event, or
-  assignment record. A task's chain is read along `FOLLOWS` from its live batch back to intake.
+  assignment record. A task's chain is read along `FOLLOWS` from its live batch back to intake. A complete
+  record of every write and call is the design; today not every write is signed and not every call is
+  recorded.
 
 ## Reconstructing what happened
 
@@ -383,8 +391,9 @@ from I/O, so a policy decision can be tested without a network.
 | `notify/notifier.py` | Apprise-backed priority routing (Telegram + email), silence windows, digest collapse |
 | `checkout_drift.py` | Reports whether a daemon's checkout diverged from upstream — **reporting, not enforcement**, and named as such in `principles.md` invariant 10 |
 
-MCP servers live under `execution/mcp/`: **`github_harness`** (signed GitHub operations, per-repo PAT
-loading, observation recording) and **`mcp_tool_grant_proxy`** (an enforcement point that checks
+MCP servers live under `execution/mcp/`: **`github_harness`** (GitHub operations with per-repo PAT
+loading; signed, scoped, observation-recorded operations are the design, and signing and scoping are only
+partial today) and **`mcp_tool_grant_proxy`** (an enforcement point that checks
 `agent_grant` on every `tools/call` and records an observation). Built, not yet wired into a launch
 configuration.
 
@@ -456,7 +465,7 @@ are [`scenarios.md`](docs/foundation/scenarios.md).
 6. **The runner starts** with the agent's prompt loaded from its `agent_definition` mirror. The agent reads
    only the context entity types its own definition names — a grant that would admit more is not permission
    to read more.
-7. **The agent does the work**, writing entities attributed to its own signed identity, each an append-only
+7. **The agent does the work**, writing entities attributed, by design, to its own signed identity, each an append-only
    observation with provenance.
 8. **The step owner writes a sign-off**, closing the step: a verdict, the findings behind it, and the
    artifact heads as observed at the moment the verdict was made. A blocking finding cites an executed
@@ -468,8 +477,9 @@ are [`scenarios.md`](docs/foundation/scenarios.md).
     `action` with its own class, gated on its own at the moment it would be taken, and taken by the adapter,
     which reads the external system back to confirm the effect landed.
 
-Everything after step 1 is driven by the record. If Neotoma cannot be reached at step 5, no step is claimed
-and no work is done — the halt announces itself off-record, and the work resumes when the record returns.
+Everything after step 1 is driven by the record. By design, if Neotoma cannot be reached at step 5, no step
+is claimed and no work is done — the halt announces itself off-record, and the work resumes when the record
+returns. That halt is not yet the running behaviour.
 
 ## Structure
 
@@ -507,20 +517,22 @@ mechanism fires on a given checkout, and where any of them still fail open, is
 Read the third column as three values, not two. `unknown` is a real outcome that the design gives a defined
 behaviour — it denies, holds, or halts — and the rows say which.
 
-| Property | Without swarm infra | Ad-hoc agents | Ateles design |
+The last column is the design; what runs today is listed under [What runs today](#what-runs-today).
+
+| Property | Without swarm infra | Ad-hoc agents | Ateles design (target) |
 | --- | --- | --- | --- |
-| 🪪 Agent identity verifiable | ❌ | ⚠️ partial (PAT only) | ⚠️ partial today (design: per-agent signature on every write; unknown identity denies) |
-| 🔍 Attribution names the principal, not just the credential | ❌ | ❌ | ⚠️ partial today (design: the agent that wrote and the principal it acted for; a shared bearer is not attribution) |
-| 🚧 Capability scope enforced | ❌ | ⚠️ via PAT scopes only | ⚠️ partial today (design: `agent_grant` read at the enforcement point; zero grants denies) |
-| 📋 Per-action history | ❌ | ⚠️ git commits only | ✅ append-only observations with provenance; no parallel log |
-| 🚦 Outbound effects gated | ❌ | ❌ | ✅ action gate per action, at the moment it would be taken; `operator_only` is never auto-cleared |
-| 🔄 Step and workflow sequencing | ⚠️ manual | ⚠️ manual | ✅ `workflow` steps + `successors` / `FOLLOWS`; one engine, sequencing from the entities |
-| ✍️ Step closure | ⚠️ convention | ⚠️ convention | ✅ only a sign-off closes a step; no principal signs for another; no step closes on a timer |
-| ⏪ Reconstructable step history | ❌ | ❌ | ✅ sign-offs + the batch `FOLLOWS` chain (per-agent-per-window audit: not designed) |
-| 📜 Agent definitions versioned | ❌ | ⚠️ git history | ✅ Neotoma observation history; a sign-off pins the version it was made under |
-| 🛑 Behaviour when the record is unreachable | ⚠️ undefined | ⚠️ undefined | ✅ halt: no claim, no step opens, nothing claimed complete; announced off-record |
-| 🧠 Inputs to a decision recorded | ❌ | ❌ | ⚠️ in flight (input attribution) |
-| 🎚️ Confidence axis on the gate | ❌ | ❌ | ⚠️ in flight (designed; the input is not produced — C11) |
+| 🪪 Agent identity verifiable | ❌ | ⚠️ partial (PAT only) | 🎯 per-agent signature on every write; unknown identity denies |
+| 🔍 Attribution names the principal, not just the credential | ❌ | ❌ | 🎯 the agent that wrote and the principal it acted for; a shared bearer is not attribution |
+| 🚧 Capability scope enforced | ❌ | ⚠️ via PAT scopes only | 🎯 `agent_grant` read at the enforcement point; zero grants denies |
+| 📋 Per-action history | ❌ | ⚠️ git commits only | 🎯 append-only observations with provenance; no parallel log |
+| 🚦 Outbound effects gated | ❌ | ❌ | 🎯 action gate per action, at the moment it would be taken; `operator_only` is never auto-cleared |
+| 🔄 Step and workflow sequencing | ⚠️ manual | ⚠️ manual | 🎯 `workflow` steps + `successors` / `FOLLOWS`; one engine, sequencing from the entities |
+| ✍️ Step closure | ⚠️ convention | ⚠️ convention | 🎯 only a sign-off closes a step; no principal signs for another; no step closes on a timer |
+| ⏪ Reconstructable step history | ❌ | ❌ | 🎯 sign-offs + the batch `FOLLOWS` chain (per-agent-per-window audit: not designed) |
+| 📜 Agent definitions versioned | ❌ | ⚠️ git history | 🎯 Neotoma observation history; a sign-off pins the version it was made under |
+| 🛑 Behaviour when the record is unreachable | ⚠️ undefined | ⚠️ undefined | 🎯 halt: no claim, no step opens, nothing claimed complete; announced off-record |
+| 🧠 Inputs to a decision recorded | ❌ | ❌ | 🎯 input attribution (in flight) |
+| 🎚️ Confidence axis on the gate | ❌ | ❌ | 🎯 confidence read with blast (in flight; the input is not produced — C11) |
 
 Two rows rest on questions the foundation marks **open**, and the README does not assert past them: which
 readers, if any, may fail open when a policy source is unreachable, and what the gate does when a
@@ -535,7 +547,7 @@ The swarm exposes operational surfaces that all converge on Neotoma as the recor
 | **Telegram (Ateles)** | The operator's decision surface. Checkpoints awaiting the operator are presented here; the operator replies inline. |
 | **Email (swarm mailbox)** | Run-thread transport: Apis emails run kickoff/outcome; Riparia routes operator replies back into the run conversation. |
 | **`claude --print`** | The runner surface. Each invocation loads the agent's prompt with `--append-system-prompt "$(cat SKILL.md)"`. |
-| **github_harness MCP** | Every code-touching agent's call surface — signed, capability-scoped, observation-recorded. |
+| **github_harness MCP** | Every code-touching agent's call surface — by design signed, capability-scoped, and observation-recorded; signing and scoping are only partial today. |
 | **Neotoma SSE** | The substrate. Daemons subscribe by entity type; nothing an SSE event carries advances a step by itself — it wakes an agent, and the agent claims. |
 
 ## Current status
@@ -658,7 +670,7 @@ record and the GitHub harness.
 | **Claude Code** | Operator-driven sessions. Skills under `.claude/skills/` load an agent's prompt. |
 | **`claude --print`** | The headless runner. `--append-system-prompt` loads the agent's SKILL.md. |
 | **mcpsrv_neotoma** | Every agent reads and writes the record via this MCP. Schema-aware tool surface. |
-| **github_harness MCP** | Signed GitHub operations — issues, PRs, comments, branches, commits, reviews — all observation-recorded. |
+| **github_harness MCP** | GitHub operations — issues, PRs, comments, branches, commits, reviews — by design signed and observation-recorded; signing and scoping are only partial today. |
 | **typefully MCP** | Corvus's social-post scheduling surface. |
 | **parquet MCP** | Bulk-data query surface for finance, transcription, and messaging parquet stores. |
 
@@ -677,11 +689,12 @@ observation on the artifact, never a sign-off. See
 A single-operator agent swarm is too tightly coupled to the operator's tooling, repos, identities, and
 grants to package generically. Ateles is the design and a working example — fork it, adapt the daemons to
 your infrastructure, keep the contract: signed identity, observations with provenance, workflows and steps
-as data, and only a sign-off closing a step.
+as data, and only a sign-off closing a step. That contract is the design; signing and grant checks are
+partial today.
 
 **How does this compare to LangGraph / CrewAI / AutoGen?**
 Those frameworks orchestrate multi-step LLM calls inside one process — they coordinate *computation*.
-Ateles coordinates long-running background daemons and per-task runners, each with its own signed identity,
+Ateles coordinates long-running background daemons and per-task runners, each with its own signed identity by design,
 writing to a canonical record — and is built toward coordinating *legitimate action*: authority, approval,
 accountability, and reconciliation across humans and agents. Different problem — governed fleets across
 days, not chains across seconds.
@@ -691,7 +704,7 @@ Single operator, one machine. launchd is the lowest-overhead scheduler that surv
 daemons also operate under `docker-compose` on a cloud host; they don't care about the scheduler.
 
 **Is this production-ready?**
-The substrate routes, scopes, and gates low-blast work unattended; high-blast actions are held as
+The substrate routes and gates low-blast work unattended, and scopes it only in part today; high-blast actions are held as
 checkpoints awaiting the operator's decision. A checkpoint ends in a terminal approval — silence never
 accepts, a deferral is bounded, and a timeout is terminal rather than a quiet continuation. Full autonomous
 step sequencing is still in validation, and many T4 agents are not yet active. Current build state, and the

@@ -18,7 +18,7 @@ Ateles is a Neotoma-canonical personal agent swarm. "Neotoma-canonical" means:
 
 1. **Agent definitions live in Neotoma**, not in code. Each agent is an `agent_definition` entity with `prompt_markdown`, `tool_allowlist`, and `agent_grant` fields. Updating an agent's prompt is a `correct()` call — no commit, no redeploy, full version history with author attribution.
 
-2. **Every agent action is an attributed observation.** Neotoma's observation provenance model records which agent wrote which field, when, and from which source. "Why did this happen?" always has a traceable answer.
+2. **Every agent action is an attributed observation** (design; partial today, since not every write is signed or recorded). Neotoma's observation provenance model records which agent wrote which field, when, and from which source. By design, "Why did this happen?" always has a traceable answer.
 
 3. **Code is runtime mechanics.** The daemon code in this repo handles scheduling, event subscription, and API calls. The *intelligence* — what agents do, what they're allowed to do, how they behave — lives in Neotoma.
 
@@ -64,7 +64,7 @@ The current Ateles T1 for Ateles is OpenClaw. For a single-channel operator setu
 ### agent_definition entities
 Each agent's configuration is a Neotoma `agent_definition` entity:
 - `prompt_markdown` — the system prompt
-- `allowed_tools` — advisory list of permitted tools (intended to be enforced via `agent_grant` capabilities and the MCP tool grant proxy — [ateles#26](https://github.com/markmhendrickson/ateles/issues/26); the proxy is built but not yet wired into a launch configuration)
+- `allowed_tools` — advisory list of permitted tools (intended to be enforced via `agent_grant` capabilities and the MCP tool grant proxy — [ateles#26](https://github.com/markmhendrickson/ateles/issues/26), which is closed although that wiring is not done; the proxy is built but not yet wired into a launch configuration)
 - `context_entity_types` — entity types the agent reads for context
 - `operational_entity_types` — entity types the agent writes
 - `override_policy` — per-field rules for `agent_definition_override` entities
@@ -84,11 +84,11 @@ A `tool_allowlist` entry that scopes a bash command to a specific subcommand MUS
 `scripts/linters/validate_tool_allowlist.py` (wired into `scripts/lint.sh` and the `agent-config-validation` CI workflow) fails the build if a `bash:` prefix reappears in any `agent_definition.tool_allowlist`. Edit the Neotoma entity via `correct()`, then regenerate the `docs/agents/*.md` / `.claude/skills/*/SKILL.md` mirrors with `execution/scripts/render_agent_docs.py` — never hand-edit the mirrored `.md` files.
 
 ### AAuth identity and capability grants
-Each daemon has a per-role AAuth keypair (`sub = <name>@ateles-swarm`). All Neotoma observations carry agent attribution. Capabilities are enforced at the data layer via `agent_grant` entities — Menura cannot write private entities regardless of what code it runs.
+Each daemon has a per-role AAuth keypair (`sub = <name>@ateles-swarm`). By design, all Neotoma observations carry agent attribution, and capabilities are enforced at the data layer via `agent_grant` entities — Menura cannot write private entities regardless of what code it runs. Both are partial today: per-agent signing exists, but not every write is signed, and capability grants are checked at some entry points only, not on every call.
 
 Each `agent_grant` entity declares:
 - Which **Neotoma operations** the agent can perform (`store_structured`, `correct`, `retrieve`, etc.), scoped to specific entity types rather than `*`
-- Which **MCP tools** the agent can call, with per-parameter constraints — to be enforced by the `mcp_tool_grant_proxy` server in `execution/mcp/` ([ateles#26](https://github.com/markmhendrickson/ateles/issues/26); built, not yet wired into a launch configuration)
+- Which **MCP tools** the agent can call, with per-parameter constraints — to be enforced by the `mcp_tool_grant_proxy` server in `execution/mcp/` ([ateles#26](https://github.com/markmhendrickson/ateles/issues/26) is closed, but the wiring is not done; built, not yet wired into a launch configuration)
 - Which **external resources** the agent can touch (e.g. `github_harness:write` scoped to specific repos)
 
 Input attribution — recording which entities an agent *read* before deciding — is tracked in [ateles#19](https://github.com/markmhendrickson/ateles/issues/19) and sub-issues [#20–#25](https://github.com/markmhendrickson/ateles/issues/20).
@@ -122,7 +122,7 @@ startup:
 event loop:
   on event → spawn T4 invocable agent or execute skill
   on schedule → run periodic task (digest, cleanup, etc.)
-  on result → store observation in Neotoma with AAuth attribution
+  on result → store observation in Neotoma with AAuth attribution (design; not every write is signed today)
   on error → route via lib/notify/ per priority_rubric
 ```
 
@@ -155,7 +155,7 @@ The **three-layer constitution**: (1) `core_principles` entity (project-wide); (
 
 T4 invocable agents connect to capabilities via MCP servers, not local filesystem worktrees:
 
-- **`github_harness`** MCP server (`execution/mcp/github_harness/`): AAuth-verified issue/PR read-write, branch management, per-repo PAT loading, observation recording — live
+- **`github_harness`** MCP server (`execution/mcp/github_harness/`): issue/PR read-write, branch management, per-repo PAT loading — live; AAuth-verified, scoped calls with observation recording are the design, and signing and scoping are only partial today
 - **`mcp_tool_grant_proxy`** (`execution/mcp/mcp_tool_grant_proxy/`): enforcement proxy between agents and downstream MCP servers, applying `agent_grant` tool allowlists + parameter constraints — built, not yet wired into a launch configuration
 - **`code_harness`** MCP server: file read, apply patches, run tests — planned
 
@@ -197,8 +197,8 @@ Neotoma collapses 7 systems into 1:
 | Without Neotoma | With Neotoma |
 |---|---|
 | Humanloop/PromptLayer for prompt versioning | `agent_definition` entity with correction history |
-| Custom event log for agent actions | Observation provenance on every field write |
-| Auth0 + custom IAM | AAuth keypairs + AgentGrant at data layer |
+| Custom event log for agent actions | Observation provenance on every field write (design; partial today) |
+| Auth0 + custom IAM | AAuth keypairs + AgentGrant at data layer (design; signing and grant checks partial today) |
 | Neo4j or custom graph | Cross-entity relationships native |
 | LangSmith for tracing | Durable observation graph (not ephemeral traces) |
 | Separate chat archive | Conversation + message entity types |
