@@ -2883,6 +2883,7 @@ async def _recheck_ownership(
 
 async def _task_status_still(
     entity_id: str, expected_status, step: str, *, require_new_unblocked: bool = False,
+    expected_ownership: dict | None = None,
 ) -> bool:
     """Re-read the task and say whether a gate write may still land.
 
@@ -2907,6 +2908,16 @@ async def _task_status_still(
     ):
         log.info(
             "[%s] task %s is no longer new and unblocked before %s — leaving as filed",
+            DAEMON_NAME, entity_id, step,
+        )
+        return False
+    if expected_ownership is not None and (
+        any(fresh.get(field) != expected_ownership.get(field)
+            for field in ("assigned_to", "owner"))
+        or ("tags" in fresh and _stored_tags(fresh) != _stored_tags(expected_ownership))
+    ):
+        log.info(
+            "[%s] task %s ownership changed before %s — leaving as filed",
             DAEMON_NAME, entity_id, step,
         )
         return False
@@ -3349,6 +3360,7 @@ async def _dispatch_task(
         )
         if not await _task_status_still(
             entity_id, current_status, "no-owner block", require_new_unblocked=True,
+            expected_ownership=snapshot,
         ):
             return
         written = set_task_status(

@@ -501,6 +501,16 @@ def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monke
     _left_as_filed(_world, n)
 
 
+@pytest.mark.parametrize("assignee", ["Platform lead", "operator"])
+def test_unroutable_task_does_not_block_new_owner(_world, monkeypatch, assignee):
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "assigned_to": assignee, "tags": [],
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
+
 def test_failed_noowner_write_does_not_report_success(monkeypatch):
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: False)
     n = _Notifier()
