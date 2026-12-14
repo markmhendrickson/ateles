@@ -531,12 +531,18 @@ def test_a_scorer_that_cannot_run_holds_the_task(scorer_world, events, monkeypat
 # ── Release preparation and publish ───────────────────────────────────────────
 
 
-def test_a_push_to_main_prepares_no_release(monkeypatch, on):
+def test_a_push_to_main_prepares_no_release_or_notice(monkeypatch, on, caplog):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_process)
     monkeypatch.setattr(swarm_dispatch.os.path, "exists", lambda p: True)
     d = SwarmDispatcher(_StubNotifier(), _config())
-    asyncio.run(d._handle_push_main(_push_main_trigger()))
-    assert any(MARK in m for m in d.notifier.sent)
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(d._handle_push_main(_push_main_trigger()))
+    assert d.notifier.sent == []
+    assert any(
+        record.levelno == logging.WARNING and "cloud" in record.message
+        and "neotoma /release" in record.message
+        for record in caplog.records
+    )
 
 
 def test_an_email_approval_publishes_nothing(monkeypatch, on):

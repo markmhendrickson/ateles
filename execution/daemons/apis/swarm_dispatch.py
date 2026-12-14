@@ -14016,10 +14016,11 @@ class SwarmDispatcher:
 
         sha = (trigger.push_after or "")[:9]
         if cloud_only.enabled():
-            reason = cloud_only.refusal_reason(
-                f"Release preparation for {trigger.repository} at {sha}")
-            log.warning(f"[{DAEMON_NAME}] {reason}")
-            self.notifier.send(reason, priority=Priority.WARN, handler=DAEMON_NAME)
+            log.warning(
+                f"[{DAEMON_NAME}] release preparation refused in cloud-only mode "
+                f"for {trigger.repository} at {sha}; use the manual cloud route "
+                "(neotoma /release skill)"
+            )
             return
         log.info(
             f"[{DAEMON_NAME}] main advanced to {sha} on {trigger.repository} - "
