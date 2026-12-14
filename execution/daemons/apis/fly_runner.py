@@ -3272,15 +3272,23 @@ class _CrossProcessLoginLock:
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
 
     def review_waiting(self) -> bool:
-        """True while a lens review in any process waits for this machine."""
+        """True while a lens review in any process waits for this machine.
+
+        The probe takes the marker exclusively for an instant, so another
+        build's probe can collide with it; a review's shared hold lasts its
+        whole wait. Only a second refusal, a moment later, reads as a review."""
         fd = self._open(self.review_path)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
+            for attempt in range(2):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return False
+                except BlockingIOError:
+                    if attempt == 0:
+                        time.sleep(0.002)
         finally:
             os.close(fd)  # also drops the probe's lock
-        return False
+        return True
 
     @staticmethod
     def _remaining(loop, deadline: float | None) -> float | None:
@@ -3826,8 +3834,9 @@ class FlyExecutor:
                 # FIFO within this process (asyncio.Lock wakes waiters in
                 # arrival order); another process's job is waited out on the
                 # lock file. A lens review goes ahead of waiting builds in
-                # every process. Queue time does not count against the
-                # dispatch timeout.
+                # every process (a build that stands aside for a review queued
+                # in THIS process rejoins the back of this process's queue).
+                # Queue time does not count against the dispatch timeout.
                 await lock.acquire(timeout=self.config.queue_max_wait_seconds,
                                    review=is_lens_review_role(job.role))
             except asyncio.TimeoutError:
