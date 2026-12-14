@@ -84,6 +84,10 @@ def test_ordering_fails_with_the_yield_disabled(tmp_path, monkeypatch):
     """The RED state: with no yield, the dispatcher's next build takes the
     machine the moment the running job lets go."""
     monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_YIELD_MAX_SECONDS", 0.0)
+    # Without the yield the two processes only race on their polls. A review
+    # that polls slower than a build makes the losing order certain instead of
+    # platform-dependent (it passed on macOS and failed on the Linux runner).
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.5)
     dispatcher, reviewer = _lock(tmp_path), _lock(tmp_path)
     order: list[str] = []
     asyncio.run(_queue_builds_then_review(dispatcher, reviewer, order))
