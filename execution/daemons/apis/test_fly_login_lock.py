@@ -155,7 +155,15 @@ def test_a_claim_fly_applies_late_keeps_its_reservation_until_it_is_cleared(
     assert executor.ledger.entry(job.run_id) is not None
     # And the next launch does not claim it.
     claims = slow.claims
-    with pytest.raises(fly_runner.FlyLaunchError, match="not confirmed stopped"):
+    # This launch waits for the pending window. Move the fake clock during
+    # each queue pause, or the queue deadline can never arrive in this test.
+    executor.config.queue_max_wait_seconds = 3
+
+    async def advance(seconds):
+        clock.now += seconds
+
+    executor._sleep = advance
+    with pytest.raises(fly_runner.FlyRefusal, match="pending claim outlasted the queue wait"):
         asyncio.run(executor.run(_codex_job()))
     assert slow.claims == claims
 
