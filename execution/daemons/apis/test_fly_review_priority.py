@@ -50,8 +50,8 @@ def _lock(tmp_path: Path) -> fly_runner._CrossProcessLoginLock:
 
 
 async def _take(lock, name: str, order: list, *, review: bool = False, hold: float = 0.05,
-                timeout: float | None = 5.0) -> None:
-    await lock.acquire(timeout=timeout, review=review)
+                timeout: float | None = 5.0, age_after: float | None = None) -> None:
+    await lock.acquire(timeout=timeout, review=review, age_after=age_after)
     order.append(name)
     try:
         await asyncio.sleep(hold)
@@ -78,6 +78,146 @@ def test_review_in_another_process_is_served_before_queued_builds(tmp_path):
     asyncio.run(_queue_builds_then_review(dispatcher, reviewer, order))
     assert order[0] == "review", order
     assert sorted(order[1:]) == ["build0", "build1", "build2"]
+
+
+def test_aged_build_precedes_a_new_review_across_processes(tmp_path):
+    holder, build_lock, reviewer = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        build = asyncio.create_task(_take(build_lock, "build", order, age_after=0.15))
+        await asyncio.sleep(0.3)
+        review = asyncio.create_task(_take(reviewer, "review", order, review=True))
+        await asyncio.sleep(0.1)
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(build, review), BOUND)
+
+    asyncio.run(go())
+    assert order == ["build", "review"]
+
+
+def test_aged_build_claim_survives_an_earlier_review_marker(tmp_path):
+    holder, earlier_review, build_lock, later_review = (
+        _lock(tmp_path), _lock(tmp_path), _lock(tmp_path), _lock(tmp_path))
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        earlier = asyncio.create_task(_take(earlier_review, "earlier_review", order,
+                                            review=True, hold=0.3))
+        await asyncio.sleep(0.1)
+        assert holder.review_waiting()
+        build = asyncio.create_task(_take(build_lock, "build", order, age_after=0.1))
+        await asyncio.sleep(0.25)
+        review = asyncio.create_task(_take(later_review, "later_review", order,
+                                           review=True))
+        await asyncio.sleep(0.1)
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(earlier, build, review), BOUND)
+
+    asyncio.run(go())
+    assert order == ["earlier_review", "build", "later_review"]
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
+def test_aged_build_releases_claim_on_exit(tmp_path, cancel):
+    holder, build_lock, reviewer = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+
+    async def go():
+        await holder.acquire(timeout=1)
+        try:
+            build = asyncio.create_task(build_lock.acquire(
+                timeout=1 if cancel else 0.3, age_after=0.1))
+            await asyncio.sleep(0.2)
+            assert reviewer._build_claim_pending()
+            if cancel:
+                build.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await build
+            else:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(build, BOUND)
+            assert not reviewer._build_claim_pending()
+            assert not build_lock.locked()
+        finally:
+            holder.release()
+        await asyncio.wait_for(reviewer.acquire(timeout=1, review=True), BOUND)
+        reviewer.release()
+
+    asyncio.run(go())
+
+
+def test_two_aged_builds_can_share_the_claim(tmp_path):
+    holder, first, second = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        builds = [asyncio.create_task(_take(lock, name, order, age_after=0.1))
+                  for lock, name in ((first, "first"), (second, "second"))]
+        await asyncio.sleep(0.25)
+        assert holder._build_claim_pending()
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(*builds), BOUND)
+
+    asyncio.run(go())
+    assert sorted(order) == ["first", "second"]
+
+
+@pytest.mark.parametrize("unsafe", ["symlink", "permissions"])
+def test_unsafe_build_claim_refuses_a_review(tmp_path, unsafe):
+    lock = _lock(tmp_path)
+    lock.lock_dir.mkdir(mode=0o700, parents=True)
+    if unsafe == "symlink":
+        lock.claim_path.symlink_to(lock.lock_dir / "target")
+    else:
+        lock.claim_path.touch(mode=0o666)
+        lock.claim_path.chmod(0o666)
+
+    async def go():
+        with pytest.raises((OSError, PermissionError)):
+            await lock.acquire(timeout=1, review=True)
+        assert not lock.locked()
+
+    asyncio.run(go())
+
+
+def test_young_build_still_yields_to_review(tmp_path):
+    holder, build_lock, reviewer = _lock(tmp_path), _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        build = asyncio.create_task(_take(build_lock, "build", order, age_after=2))
+        await asyncio.sleep(0.1)
+        review = asyncio.create_task(_take(reviewer, "review", order, review=True))
+        await asyncio.sleep(0.1)
+        holder.release()
+        await asyncio.wait_for(asyncio.gather(build, review), BOUND)
+
+    asyncio.run(go())
+    assert order == ["review", "build"]
+
+
+def test_build_outlives_review_wait_limit_and_runs(tmp_path):
+    holder, build_lock = _lock(tmp_path), _lock(tmp_path)
+    order: list[str] = []
+
+    async def go():
+        await holder.acquire(timeout=1)
+        build = asyncio.create_task(_take(build_lock, "build", order, timeout=0.7,
+                                          age_after=0.15))
+        ordinary = _lock(tmp_path)
+        with pytest.raises(asyncio.TimeoutError):
+            await ordinary.acquire(timeout=0.2)
+        await asyncio.sleep(0.35)  # past the review/ordinary wait limit
+        assert not build.done()
+        holder.release()
+        await asyncio.wait_for(build, BOUND)
+
+    asyncio.run(go())
+    assert order == ["build"]
 
 
 def test_ordering_fails_with_the_yield_disabled(tmp_path, monkeypatch):
@@ -267,15 +407,16 @@ def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
     waits as a review, a builder's as a build."""
     import test_fly_runner
 
-    seen: list[tuple[str, bool]] = []
+    seen: list[tuple[str, bool, int, float | None]] = []
 
     class Recording(fly_runner._CrossProcessLoginLock):
-        async def acquire(self, timeout=None, *, review=False):
-            seen.append((self.provider, review))
+        async def acquire(self, timeout=None, *, review=False, age_after=None):
+            seen.append((self.provider, review, timeout, age_after))
             raise asyncio.TimeoutError  # stop before any Fly call
 
     fake = test_fly_runner._codex_fake(monkeypatch)
-    executor, _, _ = test_fly_runner.make_executor(fake)
+    executor, minted, _ = test_fly_runner.make_executor(
+        fake, queue_max_wait_seconds=1, build_queue_max_wait_seconds=2)
     monkeypatch.setattr(fly_runner, "_login_lock",
                         lambda provider, lock_dir: Recording(provider, lock_dir))
     for role in ("falco", "cicada"):
@@ -283,7 +424,24 @@ def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
         job.role = role
         with pytest.raises(fly_runner.FlyRefusal):
             asyncio.run(asyncio.wait_for(executor.run(job), BOUND))
-    assert seen == [("codex", True), ("codex", False)]
+    job = test_fly_runner._codex_job()
+    job.role = "cicada"
+    job.delivery = {"branch": "test-branch", "base_branch": "main"}
+    with pytest.raises(fly_runner.FlyRefusal):
+        asyncio.run(asyncio.wait_for(executor.run(job), BOUND))
+    assert seen == [("codex", True, 1, None), ("codex", False, 1, None),
+                    ("codex", False, 2, fly_runner.LOGIN_BUILD_AGE_SECONDS)]
+    assert minted == []  # the queue wait ends before delivery token minting
+
+
+def test_watchdog_outlasts_the_build_queue(fly_env):
+    from task_watchdog import stall_seconds
+
+    env = {"APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
+           "APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "3600",
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "1200",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "21600"}
+    assert stall_seconds(env) > 21600 + 1800
 
 
 

@@ -4463,9 +4463,11 @@ def test_the_watchdog_never_crashes_on_an_invalid_queue_wait():
 
     base = {"APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "60",
             "APIS_FLY_RUNNER_CLASSES": "carry_forward_check"}  # fmt: skip
-    valid = stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "900"})
+    valid = stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "900",
+                           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "900"})
     for bad in ("NaN", "-5", "abc", "1e9", ""):
-        assert stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": bad}) == valid - 900 - 300 - 120
+        assert stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": bad,
+                              "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "900"}) == valid - 900 - 300 - 120
 
 
 # ── Ledger values arriving from disk ─────────────────────────────────────────

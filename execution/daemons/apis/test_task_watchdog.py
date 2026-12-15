@@ -172,8 +172,9 @@ def test_stall_outlasts_a_fly_queue_wait_plus_the_run():
     base = {"APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "3600"}
     assert stall_seconds(base) == 3600
     fly = {**base, "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
-           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "1800"}  # fmt: skip
-    assert stall_seconds(fly) == 1800 + 600 + 1800 + 300 + 120
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "1800",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "21600"}  # fmt: skip
+    assert stall_seconds(fly) == 21600 + 600 + 1800 + 300 + 120
     assert stall_seconds(fly) > 1800 + 1800 + 300 + 120  # queue + run + delivery + grace
 
 

@@ -153,6 +153,16 @@ belongs only on its Fly login volume as a mode-0600 file at
 `/data/claude/oauth_token`; it must not be copied into the dispatcher's env file.
 No metered API-key fallback is implied by a missing or failed login.
 
+Lens reviews and other jobs may wait up to `APIS_FLY_QUEUE_MAX_WAIT_SECONDS`
+(default 1800 seconds). A delivering build may wait up to the larger of that
+limit and `APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS` (default 21600 seconds).
+Both settings require a plain decimal value from 1 to 86400 seconds. Waiting
+reviews take priority over young builds across processes. After 1800 seconds,
+a waiting build takes the review-priority marker exclusively, so reviews that
+arrive later wait behind it. The marker is released on acquisition, timeout,
+cancellation or process exit. Delivery tokens are minted only after the queue
+wait ends.
+
 The login volume is the declared persistent exception. Job scratch and the
 child's temporary home are separate from that login state. The lifecycle must
 confirm the machine stopped and job material was cleared before another job
@@ -259,7 +269,7 @@ invalid limit: every launch is refused before a token is minted or a machine
 requested, with no local fallback, and the error names the setting, never the
 value. A delivering job must still end within its one-hour GitHub token, so a
 45-minute timeout fits and a 60-minute one is refused before the token is
-minted. The task watchdog waits out the queue wait, the longer of the two
+minted. The task watchdog waits out the longest possible build queue wait, the longer of the two
 timeouts, the delivery reserve and the Apis grace before it treats a Fly run as
 stalled.
 
