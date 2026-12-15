@@ -18,6 +18,9 @@ proxy admits only `retrieve_entities` and `retrieve_entity_by_identifier`
 calls with an `entity_type` in that array. It refuses every other tool call.
 An absent, empty, wildcard or malformed array grants no scoped reads. A task
 that names types but whose role is not eligible is refused before launch.
+The existing no-network Claude class also requires named types now. Without
+them its built command stays identical, but the runner starts no Neotoma
+proxy and supplies no static bearer to the child.
 
 The role's private JWK must contain an ISO 8601 `created_at` timestamp with a
 timezone. The default maximum age is 30 days. The dispatcher setting

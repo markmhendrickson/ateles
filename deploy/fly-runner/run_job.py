@@ -403,8 +403,10 @@ def load_job(job_dir: Path) -> Job:
     entity_types = spec.get("neotoma_entity_types", [])
     if (not isinstance(entity_types, list) or
             any(not isinstance(t, str) or re.fullmatch(r"[a-z][a-z0-9_]*", t) is None
-                for t in entity_types)):
+                or t in {"all", "any", "none"} for t in entity_types)):
         raise JobError("neotoma_entity_types must be exact names")
+    if neotoma_mcp == "proxy" and (not entity_types or spec.get("provider") != "claude"):
+        raise JobError("the Neotoma proxy requires named types and Claude without a shell")
     if entity_types and (neotoma_mcp != "proxy" or spec.get("neotoma_web_off") is not True
                          or not isinstance(tool_allowlist, list)
                          or set(tool_allowlist) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
@@ -1116,7 +1118,9 @@ def build_record(
             "neotoma_entity_types": list(job.neotoma_entity_types),
             "neotoma_web_off": job.neotoma_web_off,
             "neotoma_key_age_days": job.neotoma_key_age_days,
-            "neotoma_read_counts": dict(getattr(proxy, "read_counts", {})) if proxy is not None else {},
+            "neotoma_read_counts": (
+                proxy.snapshot_read_counts() if hasattr(proxy, "snapshot_read_counts")
+                else dict(getattr(proxy, "read_counts", {})) if proxy is not None else {}),
         })
     if delivery is not None:
         # Only a delivering job's record carries these; every other record
@@ -1201,6 +1205,8 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
     # The proxy admits only the child's uid, so that uid must be a separate,
     # unprivileged identity: root, or this process's own uid, could read the
     # role's key and talk to the proxy as if it were the runner.
+    if not job.neotoma_entity_types or job.provider != "claude":
+        return None, None, "the Neotoma proxy requires named types and Claude without a shell"
     if ident is None or ident[0] == 0 or ident[0] == _parent_euid():
         return None, None, "the Neotoma proxy needs a separate child uid"
     if job.provider != "claude" and job.neotoma_tool_allowlist is None:

@@ -2453,7 +2453,7 @@ def neotoma_key_age_days(jwk: dict, *, now: datetime | None = None) -> float | N
     return age if age >= 0 else None
 
 
-def file_neotoma_rotation_task(role: str) -> bool:
+def file_neotoma_rotation_task(role: str, created_at: str) -> bool:
     """Use the existing task writer; a repeated refusal gets one task."""
     try:
         from a2a_executor import create_neotoma_task
@@ -2464,7 +2464,7 @@ def file_neotoma_rotation_task(role: str) -> bool:
             "its maximum age. Follow the staged key rotation procedure and verify the new "
             "key before retiring the old one.",
             ["neotoma", "key-rotation"],
-            idempotency_key=f"fly-neotoma-key-rotation-{role}",
+            idempotency_key=f"fly-neotoma-key-rotation-{role}-{datetime.fromisoformat(created_at).date()}",
         ))
     except Exception:  # noqa: BLE001 — refusal still holds if task filing fails
         return False
@@ -3017,6 +3017,17 @@ def build_job(
         )
     named_types = named_neotoma_entity_types(neotoma_entity_types)
     tools_allowed = cloud_neotoma_tools_allowed(provider, role_tools)
+    scoped_no_network_names = tuple(
+        name for name in SCOPED_NEOTOMA_READ_TOOLS
+        if isinstance(role_tools, (list, tuple)) and (
+            f"{_CLOUD_NEOTOMA_PREFIX}*" in role_tools
+            or f"{_CLOUD_NEOTOMA_PREFIX}{name}" in role_tools)
+    )
+    scoped_no_network = bool(
+        named_types and tools_allowed and jwk_text and neotoma_tools_granted
+        and not owns_pending_gate and mcp_config_slot(cmd, mcp_config_path) is not None
+        and scoped_no_network_names
+    )
     # Web search with Neotoma reads (off unless the operator switched it on):
     # through the signing proxy only, where the role was granted Neotoma tools
     # and the command has a slot. Only the read subset ships.
@@ -3031,29 +3042,25 @@ def build_job(
     if named_types and not jwk_text:
         raise FlyIneligible("scoped Neotoma reads need the role signing key",
                             never_local=True)
-    if named_types and not web_reads:
+    if named_types and not (web_reads or scoped_no_network):
         raise FlyIneligible("this role cannot run scoped Neotoma reads on Fly",
                             never_local=True)
     key_age_days = None
-    if web_reads:
+    if web_reads or scoped_no_network:
         key_age_days = neotoma_key_age_days(jwk)
         if key_age_days is None:
             raise FlyConfigInvalid("Neotoma signing key has no valid creation time")
         if key_age_days > neotoma_key_max_age_days():
-            if not file_neotoma_rotation_task(role):
+            if not file_neotoma_rotation_task(role, jwk["created_at"]):
                 log.error("Neotoma key rotation task could not be filed for role %s", role)
             raise FlyConfigInvalid("Neotoma signing key is past its maximum age; rotation required")
     tools_allowed = tools_allowed or web_reads
-    give_neotoma_tools = tools_allowed and not owns_pending_gate
-    # With no tools to give, the role's static token stays home. A seated run
-    # of an allowed role keeps it only when there is no key to sign the
-    # runner's own record with. A web-with-reads job never carries it.
-    if not tools_allowed or web_reads or (owns_pending_gate and jwk_text):
-        own_token = ""
+    give_neotoma_tools = web_reads or scoped_no_network
+    # The scoped proxy signs with the key. An unscoped job must not fall back
+    # to a bearer MCP connection when the runner prepares its child.
+    own_token = ""
     if jwk_text:
         secrets[AAUTH_JWK_JOB_NAME] = jwk_text
-    if own_token:
-        secrets[token_name] = own_token
 
     child_names: list[str] = []
     if provider == "claude" and provider in LOGIN_PROVIDERS:
@@ -3135,7 +3142,7 @@ def build_job(
     # given them is Claude, confined; every other child gets none.
     if web_reads:
         argv = confined_scoped_read_argv(argv, role_tools, web_read_names)
-    elif give_neotoma_tools:
+    elif tools_allowed:
         argv = confined_claude_argv(argv, role_tools)
     else:
         argv = without_ambient_mcp_config(provider, without_neotoma_mcp(provider, argv))
@@ -3151,10 +3158,11 @@ def build_job(
     # runner's signing proxy. Only when the argv still has an MCP config slot
     # (it was removed above from a job that gets no Neotoma tools).
     neotoma_mcp = ""
-    if (jwk_text and neotoma_tools_granted and provider in FLY_NEOTOMA_PROXY_PROVIDERS
+    if (give_neotoma_tools and jwk_text and neotoma_tools_granted
+            and provider in FLY_NEOTOMA_PROXY_PROVIDERS
             and MCP_CONFIG_PLACEHOLDER in argv):
         neotoma_mcp = "proxy"
-    if not tools_allowed and not jwk_text:
+    if not give_neotoma_tools and not jwk_text:
         # Judged last, so any other reason keeps its own handling. This one is
         # a refusal: the rule never turns a Fly run into a local one.
         raise FlyConfigInvalid(
@@ -3180,9 +3188,10 @@ def build_job(
             neotoma_mcp or (own_token and MCP_CONFIG_PLACEHOLDER in argv)),
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
-                               ) if codex_proxy else (web_read_names if web_reads else None),
-        neotoma_entity_types=named_types if web_reads else (),
-        neotoma_web_off=web_reads,
+                               ) if codex_proxy else (
+            web_read_names if web_reads else scoped_no_network_names if scoped_no_network else None),
+        neotoma_entity_types=named_types if give_neotoma_tools else (),
+        neotoma_web_off=give_neotoma_tools,
         neotoma_key_age_days=key_age_days,
         probe_env_names=probe,
         system_prompt=system_prompt,

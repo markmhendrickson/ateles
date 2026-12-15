@@ -374,6 +374,10 @@ class NeotomaSigningProxy:
             self._thread.join(timeout=5)
             self._thread = None
 
+    def snapshot_read_counts(self) -> dict[str, int]:
+        with self._counts_lock:
+            return dict(self.read_counts)
+
 
 class _ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -486,6 +490,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             or not isinstance(entity_type, str)
                             or entity_type not in self.proxy.allowed_entity_types):
                         return self._reject_rpc(method, path, request.get("id"), len(body))
+                    with self.proxy._counts_lock:
+                        self.proxy.read_counts[entity_type] = (
+                            self.proxy.read_counts.get(entity_type, 0) + 1)
 
         headers = {}
         for name in FORWARDED_REQUEST_HEADERS:
@@ -517,9 +524,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._relay(resp, method, path, len(body))
         finally:
             conn.close()
-        if method == "POST" and self.proxy.allowed_entity_types is not None and rpc_method == "tools/call":
-            with self.proxy._counts_lock:
-                self.proxy.read_counts[entity_type] = self.proxy.read_counts.get(entity_type, 0) + 1
 
     def _relay(self, resp: http.client.HTTPResponse, method: str, path: str, bytes_in: int) -> None:
         status = resp.status

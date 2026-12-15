@@ -569,7 +569,10 @@ def proxy_job(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     job_dir = tmp_path / "job"
     _write_job(job_dir, secrets={"NEOTOMA_AAUTH_PRIVATE_JWK": json.dumps(_test_jwk())},
-               spec={"neotoma_mcp": "proxy"}, argv=list(_PROXY_ARGV))  # fmt: skip
+               spec={"neotoma_mcp": "proxy", "neotoma_entity_types": ["task"],
+                     "neotoma_web_off": True, "neotoma_key_age_days": 2.0,
+                     "neotoma_tool_allowlist": ["retrieve_entities"]},
+               argv=list(_PROXY_ARGV))  # fmt: skip
     return job_dir
 
 
@@ -713,26 +716,16 @@ def _assert_role_signed(request: dict, jwk: dict, authority: str) -> None:
 
 
 class TestNeotomaProxyJob:
-    @pytest.mark.parametrize("grant,expected", [
-        (["retrieve_entities", "store"], ("retrieve_entities", "store")),
-        ("tools_only", None),
-        ("all", None),
+    @pytest.mark.parametrize("grant", [
+        ["retrieve_entities", "store"], "tools_only", "all",
     ])
-    def test_job_grant_is_carried_to_proxy_constructor(self, tmp_path, monkeypatch, grant, expected):
+    def test_codex_proxy_job_is_refused_even_with_a_grant(self, tmp_path, grant):
         job_dir = tmp_path / "job"
         spec = {"neotoma_mcp": "proxy", "provider": "codex"}
         spec["neotoma_tool_allowlist"] = grant
         _write_job(job_dir, secrets={"NEOTOMA_AAUTH_PRIVATE_JWK": "synthetic-key"}, spec=spec)
-        job = run_job.load_job(job_dir)
-        module = _FakeProxyModule()
-        _use_proxy(monkeypatch, module)
-        monkeypatch.setattr(run_job, "_role_signer", lambda job: type(
-            "Signer", (), {"sign_headers": lambda self, **kw: {}})())
-        proxy, port, problem = run_job.start_neotoma_proxy(job, _CHILD_IDENT)
-        assert problem == "" and port == module.port and proxy is not None
-        assert module.allowed_tools == [expected]
-        assert module.allow_all_tools == [grant in ("all", "tools_only")]
-        proxy.stop()
+        with pytest.raises(run_job.JobError, match="requires named types and Claude"):
+            run_job.load_job(job_dir)
 
     def test_codex_proxy_job_without_grant_is_refused_before_proxy_start(self, tmp_path, monkeypatch):
         job_dir = tmp_path / "job"
@@ -744,7 +737,7 @@ class TestNeotomaProxyJob:
             run_job.load_job(job_dir)
         assert starts == []
 
-    def test_claude_proxy_job_without_grant_keeps_whole_server_access(self, proxy_job, monkeypatch):
+    def test_claude_proxy_job_keeps_only_scoped_read_grant(self, proxy_job, monkeypatch):
         job = run_job.load_job(proxy_job)
         module = _FakeProxyModule()
         _use_proxy(monkeypatch, module)
@@ -752,8 +745,8 @@ class TestNeotomaProxyJob:
             "Signer", (), {"sign_headers": lambda self, **kw: {}})())
         proxy, port, problem = run_job.start_neotoma_proxy(job, _CHILD_IDENT)
         assert problem == "" and port == module.port and proxy is not None
-        assert module.allowed_tools == [None]
-        assert module.allow_all_tools == [True]
+        assert module.allowed_tools == [("retrieve_entities",)]
+        assert module.allow_all_tools == [False]
         proxy.stop()
 
     def test_proxy_is_given_the_jobs_run_id(self, proxy_job, monkeypatch):
@@ -800,7 +793,9 @@ class TestNeotomaProxyJob:
         jwk = _test_jwk()
         job_dir = tmp_path / "job"
         _write_job(job_dir, secrets={"NEOTOMA_AAUTH_PRIVATE_JWK": json.dumps(jwk)},
-                   spec={"neotoma_mcp": "proxy",
+                   spec={"neotoma_mcp": "proxy", "neotoma_entity_types": ["task"],
+                         "neotoma_web_off": True, "neotoma_key_age_days": 2.0,
+                         "neotoma_tool_allowlist": ["retrieve_entities"],
                          "neotoma_base_url": f"https://127.0.0.1:{upstream_port}"},
                    argv=list(_PROXY_ARGV))  # fmt: skip
         # The real proxy module; the test's own uid is the allowed peer.
@@ -860,6 +855,18 @@ class TestNeotomaProxyJob:
         _write_job(job_dir, secrets={"LANIUS_NEOTOMA_TOKEN": "own-token-123"},
                    spec={"neotoma_mcp": "proxy"})  # fmt: skip
         with pytest.raises(run_job.JobError, match="AAuth key"):
+            run_job.load_job(job_dir)
+
+    @pytest.mark.parametrize("names", [None, [], ["all"], ["*"]])
+    def test_proxy_without_exact_named_types_is_refused(self, tmp_path, names):
+        job_dir = tmp_path / "job"
+        spec = {"neotoma_mcp": "proxy", "neotoma_tool_allowlist": ["retrieve_entities"],
+                "neotoma_web_off": True, "neotoma_key_age_days": 2.0}
+        if names is not None:
+            spec["neotoma_entity_types"] = names
+        _write_job(job_dir, secrets={"NEOTOMA_AAUTH_PRIVATE_JWK": json.dumps(_test_jwk())},
+                   spec=spec)
+        with pytest.raises(run_job.JobError, match="named types|exact names"):
             run_job.load_job(job_dir)
 
     def test_healthy_proxy_is_the_clis_mcp_server_with_no_credential(
@@ -999,25 +1006,21 @@ class TestNeotomaProxyJob:
                    argv=list(self._CODEX_ARGV))  # fmt: skip
         home = tmp_path / "home"
         home.mkdir()
-        return run_job.load_job(job_dir), home
+        return job_dir, home
 
-    def test_a_codex_proxy_job_gets_the_loopback_proxy_as_a_config_override(self, tmp_path):
+    def test_a_codex_proxy_job_is_refused_before_any_config_override(self, tmp_path):
         pytest.importorskip("cryptography")
-        job, home = self._codex_proxy_job(tmp_path)
-        argv, env = run_job.prepare_child(job, home, {"PATH": "/usr/bin"},
-                                          neotoma_proxy_port=48123)  # fmt: skip
-        assert argv == ["codex", "exec",
-                        "-c", 'mcp_servers.mcpsrv_neotoma.url="http://127.0.0.1:48123/mcp"',
-                        *self._CODEX_ARGV[4:]]  # fmt: skip
-        assert not any("Bearer" in a or "bearer" in a for a in argv)
-        assert not any("Bearer" in str(v) for v in env.values())
+        job_dir, home = self._codex_proxy_job(tmp_path)
+        with pytest.raises(run_job.JobError, match="requires named types and Claude"):
+            run_job.load_job(job_dir)
+        assert list(home.iterdir()) == []
 
-    def test_a_codex_proxy_job_with_no_running_proxy_gets_no_neotoma_server(self, tmp_path):
+    def test_a_codex_proxy_job_is_refused_even_when_no_proxy_runs(self, tmp_path):
         pytest.importorskip("cryptography")
-        job, home = self._codex_proxy_job(tmp_path)
-        argv, _ = run_job.prepare_child(job, home, {"PATH": "/usr/bin"},
-                                        neotoma_proxy_port=None)  # fmt: skip
-        assert argv == ["codex", "exec", "--ephemeral", "-"]
+        job_dir, home = self._codex_proxy_job(tmp_path)
+        with pytest.raises(run_job.JobError, match="requires named types and Claude"):
+            run_job.load_job(job_dir)
+        assert list(home.iterdir()) == []
 
     def test_the_legacy_token_job_still_gets_its_bearer_config(self, tmp_path):
         job_dir = tmp_path / "job"

@@ -378,6 +378,7 @@ def _valid_role_jwk() -> dict[str, str]:
         "y": encoded("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
         "d": encoded("00" * 31 + "01"),
         "sub": "lanius@ateles-swarm",
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -453,6 +454,9 @@ def _no_network_role(monkeypatch):
 
 def _job(provider="claude", **kw):
     kw.setdefault("role_tools", NO_NETWORK_ROLE_TOOLS)
+    if (provider == "claude" and kw.get("neotoma_tools_granted")
+            and not kw.get("owns_pending_gate")):
+        kw.setdefault("neotoma_entity_types", ["task"])
     return fly_runner.build_job(
         provider=provider,
         role="lanius",
@@ -808,11 +812,11 @@ def test_own_token_on_a_provider_other_than_claude_is_never_shipped(fly_env, mon
             fly_runner.build_job(**kw, neotoma_tools_granted=granted)
 
 
-def test_legacy_own_token_on_claude_with_tools_builds_without_asking(fly_env, monkeypatch):
+def test_legacy_own_token_cannot_back_a_scoped_read(fly_env, monkeypatch):
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
     monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
-    job = _job(neotoma_tools_granted=True)
-    assert job.neotoma_token_name == "LANIUS_NEOTOMA_TOKEN" and job.neotoma_mcp == ""
+    with pytest.raises(fly_runner.FlyIneligible, match="role signing key"):
+        _job(neotoma_tools_granted=True)
     assert _session(fly_env).requests == []
 
 
@@ -889,25 +893,24 @@ def _bare_claude_job(**kw):
 
 def test_granted_claude_job_without_mcp_config_is_ineligible(fly_env):
     with pytest.raises(fly_runner.FlyIneligible,
-                       match="its MCP config could not be provided"):
-        _bare_claude_job(neotoma_tools_granted=True)
+                       match="cannot run scoped Neotoma reads"):
+        _bare_claude_job(neotoma_tools_granted=True, neotoma_entity_types=["task"])
     # A path that the argv does not carry is no slot either.
     with pytest.raises(fly_runner.FlyIneligible,
-                       match="its MCP config could not be provided"):
+                       match="cannot run scoped Neotoma reads"):
         fly_runner.build_job(
             provider="claude", role="lanius", cmd=["/opt/homebrew/bin/claude", "--print"],
             stdin=b"t", timeout=60, repository="owner/repo", github_requested=True,
             mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
-            role_tools=NO_NETWORK_ROLE_TOOLS)
+            role_tools=NO_NETWORK_ROLE_TOOLS, neotoma_entity_types=["task"])
     assert _session(fly_env).requests == []  # refused before asking Neotoma
 
 
 def test_legacy_own_token_claude_job_without_mcp_config_is_ineligible(fly_env, monkeypatch):
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
     monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
-    with pytest.raises(fly_runner.FlyIneligible,
-                       match="its MCP config could not be provided"):
-        _bare_claude_job(neotoma_tools_granted=True)
+    with pytest.raises(fly_runner.FlyIneligible, match="role signing key"):
+        _bare_claude_job(neotoma_tools_granted=True, neotoma_entity_types=["task"])
 
 
 def test_mcp_config_path_outside_its_flag_is_no_slot(fly_env):
@@ -920,12 +923,12 @@ def test_mcp_config_path_outside_its_flag_is_no_slot(fly_env):
         ["/opt/homebrew/bin/claude", "/tmp/apis_mcp_x.json", "--mcp-config"],
     ):
         with pytest.raises(fly_runner.FlyIneligible,
-                           match="its MCP config could not be provided"):
+                           match="cannot run scoped Neotoma reads"):
             fly_runner.build_job(
                 provider="claude", role="lanius", cmd=cmd, stdin=b"t", timeout=60,
                 repository="owner/repo", github_requested=True,
                 mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
-                role_tools=NO_NETWORK_ROLE_TOOLS)
+                role_tools=NO_NETWORK_ROLE_TOOLS, neotoma_entity_types=["task"])
     assert _session(fly_env).requests == []
 
 
@@ -936,7 +939,7 @@ def test_mcp_config_flag_with_its_path_is_a_slot(fly_env):
              "--mcp-config", "/tmp/apis_mcp_x.json", "--print"],
         stdin=b"t", timeout=60, repository="owner/repo", github_requested=True,
         mcp_config_path="/tmp/apis_mcp_x.json", neotoma_tools_granted=True,
-        role_tools=NO_NETWORK_ROLE_TOOLS)
+        role_tools=NO_NETWORK_ROLE_TOOLS, neotoma_entity_types=["task"])
     assert job.neotoma_mcp == "proxy"
     i = job.argv.index("--mcp-config")
     assert job.argv[i + 1] == fly_runner.MCP_CONFIG_PLACEHOLDER
@@ -1253,12 +1256,12 @@ def test_generated_p256_role_key_is_accepted(fly_env):
     assert _job().neotoma_jwk_name == fly_runner.AAUTH_JWK_JOB_NAME
 
 
-def test_own_token_is_shipped_by_name(fly_env, monkeypatch):
+def test_own_token_is_not_shipped_without_named_types(fly_env, monkeypatch):
     monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
     job = _job()
-    assert job.neotoma_token_name == "LANIUS_NEOTOMA_TOKEN"
-    assert job.secrets["LANIUS_NEOTOMA_TOKEN"] == "lanius-own-token-0009"
-    assert "LANIUS_NEOTOMA_TOKEN" not in job.probe_env_names
+    assert job.neotoma_token_name == ""
+    assert "LANIUS_NEOTOMA_TOKEN" not in job.secrets
+    assert "LANIUS_NEOTOMA_TOKEN" in job.probe_env_names
     assert fly_runner.AAUTH_JWK_JOB_NAME in job.secrets
     assert "LANIUS_NEOTOMA_TOKEN" not in job.child_credential_names
 
@@ -1685,15 +1688,14 @@ def test_seam_forced_fly_returns_the_machine_result(fly_env, seam, monkeypatch):
         result = _once(runner="fly", repository="owner/repo",
                        github_token="")  # fmt: skip
     assert result.ok, result.error
-    # A key-only Claude role reaches Neotoma through the runner's signing
-    # proxy, so no tool-loss note is appended.
-    assert result.stdout == "GATE_INHERITANCE: clear\n"
+    # No types named means the child receives no Neotoma read tools.
+    assert fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE in result.stdout
     assert spawned == []
     assert minted == ["owner/repo"] and revoked == [MINTED]
     files = _files(json.loads(fake.calls("POST", "/machines")[0].content))
     argv = json.loads(files["/run/job/argv.json"])
     assert argv[0] == "claude" and fly_runner.MCP_CONFIG_PLACEHOLDER in argv
-    assert json.loads(files["/run/job/job.json"])["neotoma_mcp"] == "proxy"
+    assert "neotoma_mcp" not in json.loads(files["/run/job/job.json"])
     assert SHARED_BEARER not in _all_request_text(fake)
 
 
@@ -1711,10 +1713,11 @@ def test_seam_mcp_config_write_failure_refuses_fly_instead_of_running_toolless(
     _no_network_role(monkeypatch)
     monkeypatch.setattr(fly_runner, "get_executor", lambda: pytest.fail("Fly reached"))
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
-        result = _once(runner="fly", repository="owner/repo", github_token="")
+        result = _once(runner="fly", repository="owner/repo", github_token="",
+                       fly_neotoma_entity_types=["task"])
     assert not result.ok and spawned == []
     assert result.error.startswith("fly runner refused: not eligible for Fly: ")
-    assert "its MCP config could not be provided" in result.error
+    assert "cannot run scoped Neotoma reads" in result.error
     assert _session(fly_env).requests == []
 
 
@@ -1725,17 +1728,17 @@ def test_seam_key_only_job_without_the_proxy_is_refused_not_run_toolless(
     monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset())
     monkeypatch.setattr(fly_runner, "get_executor", lambda: pytest.fail("Fly reached"))
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
-        result = _once(runner="fly", repository="owner/repo", github_token="")
+        result = _once(runner="fly", repository="owner/repo", github_token="",
+                       fly_neotoma_entity_types=["task"])
     assert not result.ok and spawned == []
-    assert result.error == ("fly runner refused: not eligible for Fly: the Fly runner "
-                            "cannot yet give a claude job its Neotoma tools")
+    assert "cannot yet give a claude job its Neotoma tools" in result.error
     assert fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE not in result.stdout
 
 
 @pytest.mark.parametrize("own_token,tools_granted,seated,disclosed", [
     (False, True, True, True),  # a seated run gets no Neotoma tools on Fly
-    (False, True, False, False),  # the signing proxy gives them
-    (True, True, False, False),
+    (False, True, False, True),  # no types named, so no proxy
+    (True, True, False, True),
     (False, False, False, True),  # a role with a shell gets none
 ])
 def test_key_only_neotoma_tool_loss_is_disclosed_in_result_and_log(
