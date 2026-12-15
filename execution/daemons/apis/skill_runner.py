@@ -4665,11 +4665,6 @@ async def _run_skill_once(
                     finally:
                         # The delivery token is minted inside run(): remember it whatever the outcome.
                         _remember_fly_job_secrets(_fly_job)
-                    # Only once the run actually happened on Fly: a token mint
-                    # or other refusal inside run() raises before this, and
-                    # that run then goes home with its normal tools.
-                    if _fly_job.neotoma_tools_unavailable:
-                        _report_fly_capability(fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE)
                 except fly_runner.FlyPaused as exc:
                     return _fly_paused_result(exc.state, _fly_job.run_id)
                 except fly_runner.FlyRefusal as exc:
@@ -4992,6 +4987,7 @@ async def _run_skill_once(
             _stdout_text = f"{_stdout_text.rstrip()}\n\n[{_note}]\n"
             _fly_note += f" {_note}"
             log.warning("[apis] %s: %s", skill, _note)
+            print(_note, file=sys.stderr, flush=True)
 
         result = SkillResult(
             skill=skill,
