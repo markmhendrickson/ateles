@@ -632,6 +632,30 @@ def test_the_header_form_of_the_token_is_a_job_secret(world):
     assert run_job.DELIVERY_TOKEN_NAME not in job.child_credential_names
 
 
+def test_read_token_reaches_gh_and_is_scrubbed_from_record(world):
+    read_token = "ghs_scoped_read_token_for_test_9001"
+    job_dir = _job(
+        world["tmp"], delivery=None,
+        secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN,
+                 "GITHUB_TOKEN": read_token, "GH_TOKEN": read_token},
+    )
+    spec_path = job_dir / "job.json"
+    spec = json.loads(spec_path.read_text())
+    spec["child_credential_names"] = ["GITHUB_TOKEN", "GH_TOKEN"]
+    spec_path.write_text(json.dumps(spec))
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        assert env["GH_TOKEN"] == read_token
+        assert env["GITHUB_TOKEN"] == read_token
+        assert env["GH_TOKEN"] != os.environ.get("GH_TOKEN")
+        return 0, read_token.encode(), read_token.encode(), False
+
+    rc, record = _run(job_dir, runner)
+    assert rc == 0
+    assert read_token not in json.dumps(record)
+    assert "[redacted:GH_TOKEN]" in json.dumps(record) or "[redacted:GITHUB_TOKEN]" in json.dumps(record)
+
+
 def test_failed_cleanup_diagnostics_are_bound_to_the_real_entrypoint_and_value_free(world, monkeypatch):
     real_remove = rd.shutil.rmtree
 

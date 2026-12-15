@@ -1980,6 +1980,7 @@ def test_dispatch_role_runner_flag_reaches_run_skill(monkeypatch, tmp_path):
     assert rc == 0
     assert seen["runner"] == "fly" and seen["repository"] == "owner/repo"
     assert seen["github_token"] == "" and seen["include_github_contract"] is False
+    assert seen["github_read_only"] is True
 
     # Read-only GitHub needs a repository; a delivery is not available here.
     rc = dispatch_role.main(["--role", "lanius", "--task", "t", "--runner", "fly",
@@ -5444,6 +5445,19 @@ def test_a_seated_read_only_codex_run_is_built_and_an_mcp_override_is_refused(
     for bad in (["-c", 'mcp_servers.x.url="https://e"'], ['--config=mcp_servers.x.url="u"']):
         with pytest.raises(fly_runner.FlyIneligible, match="MCP server"):
             _seated("codex", [*cmd, *bad], github_read_only=True)
+
+
+def test_fly_read_only_codex_keeps_the_network_config(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    cmd, _ = skill_runner._provider_command(
+        "codex", "/x/codex", "system", "work", cwd=None,
+        network=skill_runner._dispatch_network_enabled(
+            include_github_contract=False, github_read_only=True,
+            runner="fly", github_token=""),
+    )
+    job = _seated("codex", cmd, github_read_only=True)
+    assert job.argv[:3] == ["codex", "exec", "--ignore-user-config"]
+    assert "sandbox_workspace_write.network_access=true" in job.argv
 
 
 def test_a_seated_read_only_codex_lens_for_a_neotoma_granted_role_stays_toolless(

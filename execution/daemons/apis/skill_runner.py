@@ -3022,6 +3022,16 @@ def _delivery_failure_reason(*texts: str) -> str | None:
 INFERENCE_ONLY_PROVIDER = "claude"
 
 
+def _dispatch_network_enabled(
+    *, include_github_contract: bool, github_read_only: bool,
+    runner: str | None, github_token: str | None = None,
+) -> bool:
+    """Grant Codex network only to explicit GitHub delivery or Fly read jobs."""
+    return include_github_contract or (
+        runner == "fly" and github_read_only and github_token is not None
+    )
+
+
 def _provider_command(
     provider: str,
     binary: str,
@@ -3943,7 +3953,12 @@ async def _run_skill_once(
             system_prompt,
             prompt,
             cwd=cwd,
-            network=include_github_contract,
+            network=_dispatch_network_enabled(
+                include_github_contract=include_github_contract,
+                github_read_only=github_read_only,
+                runner=runner,
+                github_token=github_token,
+            ),
             codex_outer_sandboxed=codex_outer_sandboxed,
             model=resolved_model,
         )

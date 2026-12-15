@@ -278,6 +278,7 @@ async def dispatch(
     local_review: bool = False,
     work_class: str | None = None,
     github_delivery: bool = False,
+    github_read_only: bool = False,
     github_token: str | None = None,
     action_class: str | None = None,
     model: str | None = None,
@@ -353,8 +354,10 @@ async def dispatch(
     injects the delivery contract and enables Codex network for this dispatch.
     Such a run must also supply ``github_token`` explicitly; the shared runner
     refuses omitted or empty bindings instead of inheriting the daemon's ambient
-    GitHub identity. The default stays False so read-only and filesystem-only
-    work remains under the sandbox's network denial.
+    GitHub identity. The default stays False so filesystem-only work remains
+    under the sandbox's network denial.
+    ``github_read_only`` requests a scoped, read-class credential on Fly and
+    enables Codex network for that job without adding the delivery contract.
 
     ``action_class``/``model`` (operator ruling 2026-09-29, model_tiering.py):
     forwarded unchanged to ``run_skill``. ``action_class`` resolves a tier from
@@ -407,6 +410,7 @@ async def dispatch(
         work_class=work_class,
         github_token=github_token,
         include_github_contract=github_delivery,
+        github_read_only=github_read_only,
         action_class=action_class,
         escalation_signals=escalation_signals,
         model=model,
@@ -1172,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                 task_entity_id=args.task_entity_id,
                 work_class=args.work_class,
                 github_delivery=args.github_delivery,
+                github_read_only=args.github_read,
                 github_token=github_token,
                 action_class=args.action_class,
                 escalation_signals=_signals_from_args(args),
