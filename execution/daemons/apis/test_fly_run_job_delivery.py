@@ -132,7 +132,7 @@ def _pr(number):
 
 
 def _job(tmp_path, *, delivery=DELIVERY, secrets=None, argv=None, stdin=None, timeout=600,
-         origin_cap_bytes=None):
+         origin_cap_bytes=None, task_entity_id=None):
     job_dir = tmp_path / "job"
     (job_dir / "secrets").mkdir(parents=True)
     secrets = {"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN, run_job.DELIVERY_TOKEN_NAME: TOKEN} \
@@ -147,6 +147,8 @@ def _job(tmp_path, *, delivery=DELIVERY, secrets=None, argv=None, stdin=None, ti
         spec["delivery"] = delivery
     if origin_cap_bytes is not None:
         spec["origin_cap_bytes"] = origin_cap_bytes
+    if task_entity_id is not None:
+        spec["task_entity_id"] = task_entity_id
     (job_dir / "job.json").write_text(json.dumps(spec))
     if argv is None:
         argv = ["codex", "exec", "--cd", run_job.WORKSPACE_PLACEHOLDER, "-"] if delivery \
@@ -249,6 +251,38 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     assert b"@@ATELES_JOB_PR_FILE@@" not in seen["stdin"]
     assert TOKEN not in json.dumps(seen["env"]) and HEADER not in json.dumps(seen["env"])
     _no_secret_anywhere(record, world)
+
+
+def test_a_new_build_pull_request_links_the_task_carrying_its_spec(world):
+    """Spec before build (operator ruling 15 Dec 2026): the opened pull
+    request's description links the task whose description is its spec."""
+    rc, record = _run(_job(world["tmp"], task_entity_id="ent_75c64aed3cd038aefe91ee30"),
+                      _agent(world))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    body = world["api"]["calls"][1][3]["body"]
+    assert body.startswith("What changed.\n\n")
+    assert body.rstrip().endswith(
+        "Spec: this pull request builds task `ent_75c64aed3cd038aefe91ee30`; its description "
+        "carries the light spec (goal, out of scope, how we know it works).")
+
+
+def test_the_spec_link_is_not_repeated_when_the_body_already_names_the_task():
+    body = "What changed. Spec: task ent_abc."
+    assert run_job.with_spec_link(body, "ent_abc") == body
+    assert run_job.with_spec_link(body, "") == body
+    assert run_job.with_spec_link("", "ent_abc").startswith("Spec: this pull request builds task")
+
+
+@pytest.mark.parametrize("task_id", ["not-a-task", "ent_x\nCloses #1", 7])
+def test_a_malformed_task_id_refuses_the_job(world, task_id):
+    with pytest.raises(run_job.JobError):
+        run_job.load_job(_job(world["tmp"], task_entity_id=task_id))
+
+
+def test_a_task_id_without_a_new_pull_request_delivery_refuses_the_job(world):
+    with pytest.raises(run_job.JobError):
+        run_job.load_job(_job(world["tmp"], delivery=None, task_entity_id="ent_abc",
+                              secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}))
 
 
 def test_codex_grants_are_filled_with_the_checkout_git_dir_and_the_pr_text_dir(world):
