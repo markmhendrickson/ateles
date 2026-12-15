@@ -2551,7 +2551,14 @@ def test_fly_usage_event_is_recorded_per_login_without_changing_mac(fly_env, cap
     assert "token" not in saved and CANARY not in saved
 
 
-@pytest.mark.parametrize("output", ["", '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":"bad"}}}}'])
+@pytest.mark.parametrize("output", [
+    "",
+    '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":"bad"}}}}',
+    json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+        "five_hour": {"utilization": 0.4, "resetsAt": int(time.time() + 3600)},
+        "seven_day": {"utilization": "bad"},
+    }}}),
+])
 def test_fly_missing_or_malformed_usage_does_not_record_or_fail(fly_env, output):
     import harness_router
 

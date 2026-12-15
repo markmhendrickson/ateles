@@ -3589,7 +3589,8 @@ class FlyHandle:
 def _fly_usage_windows(provider: str, stdout: str) -> list[dict[str, object]]:
     """Extract only numeric plan windows already present in a job's output."""
     if provider == "claude":
-        return usage_probe.parse_rate_limit_windows(stdout)
+        windows, unreadable = usage_probe.parse_rate_limit_windows(stdout, with_status=True)
+        return [] if unreadable else windows
     if provider != "codex":
         return []
     windows: list[dict[str, object]] = []
