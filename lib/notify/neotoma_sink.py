@@ -17,7 +17,8 @@ Mode (env ``ATELES_NOTIFY_NEOTOMA_SINK``, read on every call):
 Mapping onto the existing ``escalation`` type (declared fields only):
     title         "[<daemon>/<level>] <first line of the alert>", one line,
                   capped; " (#N)" is appended from the second generation on
-    body          fixed "untrusted" marker line + the scrubbed message (data)
+    body          plain summary and swarm-handling lines, then the fixed
+                  "untrusted" marker line and scrubbed message (data)
     severity      critical->critical, blocker->error,
                   operator_decision->warning, warn->warning, info->info
                   (warning is shared: filter on the ``level:`` tag to tell
@@ -27,10 +28,13 @@ Mapping onto the existing ``escalation`` type (declared fields only):
                   adds the tag ``resolution:expired``: resolved, NOT confirmed
                   fixed. A normal ``clear_dedupe`` close has no such tag.
     source_agent  "<daemon>@ateles-swarm"
-    tags          "notify", "level:<level>", "daemon:<name>", "shape:<hash>"
-The inbox filter is: entity_type escalation, tag ``notify``, status ``open``,
-plus the ``level:`` tag. Any other reader of open escalations must also
-filter on tag ``notify``: these are daemon alerts, not operator escalations.
+    tags          "notify", "level:<level>", "daemon:<name>", "shape:<hash>",
+                  "route:operator" or "route:report", plus "urgent" for critical
+Desk queries: entity_type ``escalation``, tag ``notify``, status ``open``;
+then tag ``route:operator`` for decision cards or ``route:report`` for report
+notes. The faster-path query adds tag ``urgent``. After relaying, the desk
+sets status ``acknowledged`` and ``acknowledged_at``. Other readers must also
+filter on tag ``notify`` to distinguish daemon alerts from other escalations.
 
 Identity, dedupe and readability. The title is the entity's canonical
 identity (``canonical_name_fields == ["title"]``), so it must be stable per
@@ -40,9 +44,9 @@ readable text of the FIRST occurrence of a shape is remembered in the
 per-daemon state file and reused as the title for every later occurrence,
 across restarts, so "PR 1723 blocked" stays readable while "PR 1724
 blocked" collapses into it. The ``shape:`` tag carries the stable hash. A
-recurrence after the entity is no longer open (we resolved it, or a human
-changed its status, which an ``on``-mode GET detects) starts a new
-generation with its own title suffix and entity, so a hand-resolved alert is
+recurrence after the entity is resolved, or after the dedupe window has
+elapsed following acknowledgment, starts a new generation with its own
+title suffix and entity, so a hand-resolved alert is
 never silently reopened and a replaying server cannot swallow it (every
 write carries a unique idempotency key).
 
@@ -130,6 +134,16 @@ SEVERITY = {
     "warn": "warning",
     "info": "info",
 }
+
+OPERATOR_LEVELS = {"critical", "blocker", "operator_decision"}
+
+
+def alert_tags(daemon: str, level: str, skey: str) -> list[str]:
+    tags = ["notify", f"level:{level}", f"daemon:{daemon}", f"shape:{_shape(skey)}"]
+    tags.append("route:operator" if level in OPERATOR_LEVELS else "route:report")
+    if level == "critical":
+        tags.append("urgent")
+    return tags
 
 _ENT_RE = re.compile(r"\bent_[0-9a-f]{6,}")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
@@ -236,7 +250,8 @@ def _shape(skey: str) -> str:
 
 
 def build_entity(*, daemon: str, level: str, title: str, message: str, skey: str, suppressed: int = 0) -> dict[str, Any]:
-    body = f"{UNTRUSTED_MARKER}\n{scrub(message)[:BODY_MAX]}"
+    summary = readable_text(message)
+    body = f"summary: {summary}\nswarm handling: none recorded\n{UNTRUSTED_MARKER}\n{scrub(message)[:BODY_MAX]}"
     if suppressed:
         body += f"\n[notify-sink] {suppressed} similar alert(s) suppressed since the previous write"
     return {
@@ -246,7 +261,7 @@ def build_entity(*, daemon: str, level: str, title: str, message: str, skey: str
         "severity": SEVERITY[level],
         "source_agent": f"{daemon}@ateles-swarm",
         "status": "open",
-        "tags": ["notify", f"level:{level}", f"daemon:{daemon}", f"shape:{_shape(skey)}"],
+        "tags": alert_tags(daemon, level, skey),
     }
 
 
@@ -460,8 +475,15 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
         now = time.time()
         rec = None
         with _state(m, daemon) as st:
+            # A caller may change an alert's priority without changing its
+            # condition key. Keep the existing entity and update its tags.
+            if skey not in st["entries"] and not derived:
+                skey = next((old for old, entry in st["entries"].items()
+                             if entry.get("key") == key and entry.get("status") == "open"), skey)
             e = st["entries"].get(skey)
-            if e and e.get("status") == "open" and now - e.get("last_write", 0) < _env_seconds(WINDOW_ENV, DEFAULT_WINDOW_SECONDS):
+            within_window = bool(e and now - e.get("last_write", 0) < _env_seconds(WINDOW_ENV, DEFAULT_WINDOW_SECONDS))
+            level_changed = bool(e and e.get("level") != level)
+            if e and e.get("status") == "open" and within_window and not level_changed:
                 e["last_seen"] = now
                 e["suppressed"] = e.get("suppressed", 0) + 1
             else:
@@ -488,7 +510,8 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
                     elif e.get("status") != "open":
                         e["gen"] = e.get("gen", 1) + 1  # recurrence after resolution: new generation
                         e["entity_id"] = None
-                    title = build_title(daemon, level, e["text"], e["gen"], title_shape(skey))
+                    title = (e["title"] if e.get("status") == "open" and e.get("title")
+                             else build_title(daemon, level, e["text"], e["gen"], title_shape(skey)))
                     rec = {
                         "kind": "store",
                         "ts": datetime.now(timezone.utc).isoformat(),
@@ -498,11 +521,14 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
                         "level": level,
                         "gen": e["gen"],
                         "check_id": e.get("entity_id"),
+                        "within_window": within_window,
+                        "level_changed": level_changed,
                         "entity": build_entity(
                             daemon=daemon, level=level, title=title, message=message, skey=skey, suppressed=e.get("suppressed", 0)
                         ),
                     }
-                    e.update(status="open", title=title, last_write=now, last_seen=now, suppressed=0)
+                    e.update(status="open", level=level, skey=skey, title=title,
+                             last_write=now, last_seen=now, suppressed=0)
                     st["entries"][skey] = e
         if rec is not None and m == "shadow":
             _append("shadow", rec)
@@ -570,6 +596,7 @@ def migrate_key(old_key: str, new_key: str) -> bool:
                     if canonical_skey in st["entries"] and canonical_skey != skey:
                         return False
                     entry["key"] = new
+                    entry["skey"] = canonical_skey
                     st["entries"][canonical_skey] = st["entries"].pop(skey)
         return True
     except Exception as exc:  # noqa: BLE001
@@ -584,8 +611,8 @@ def _resolve_job(daemon: str, e: dict[str, Any], why: str) -> dict[str, Any]:
         # the entity (declared field `tags`; escalation has no resolution field)
         # so the inbox never reads it as "fixed". The inbox filter is unchanged.
         level = e.get("level")
-        skey = f"{level}\0{e.get('key')}"
-        tags = ["notify", f"level:{level}", f"daemon:{daemon}", f"shape:{_shape(skey)}", EXPIRED_TAG]
+        skey = e.get("skey") or f"{level}\0{e.get('key')}"
+        tags = alert_tags(daemon, level, skey) + [EXPIRED_TAG]
     return {
         "tags": tags,
         "kind": "resolve",
@@ -711,12 +738,22 @@ def _do_store(base: str, token: str, rec: dict[str, Any]) -> None:
     ent = dict(rec["entity"])
     gen = rec["gen"]
     if rec.get("check_id"):
-        # Same generation, window elapsed: make sure a human has not closed it.
-        try:
-            status = _snapshot_status(_http_get(f"{base}/entities/{rec['check_id']}", token))
-        except Exception:  # noqa: BLE001 — unknown means assume still open
-            status = None
-        if status is not None and status != "open":
+        # A priority change needs a fresh read even inside the window. An
+        # unknown read must not overwrite an acknowledgment or resolution.
+        status = _snapshot_status(_http_get(f"{base}/entities/{rec['check_id']}", token))
+        if status not in ("open", "acknowledged", "resolved", "dismissed"):
+            raise ValueError("alert status unreadable")
+        if status == "acknowledged" and rec.get("within_window"):
+            if rec.get("level_changed"):
+                for field in ("tags", "severity", "body"):
+                    _http_post(
+                        f"{base}/correct", token,
+                        {"entity_id": rec["check_id"], "entity_type": "escalation",
+                         "field": field, "value": ent[field],
+                         "idempotency_key": _idem(f"update-{field}", ent["title"], gen)},
+                    )
+            return
+        if status != "open":
             gen += 1
             with _state("on", rec["daemon"]) as st:
                 e = st["entries"].get(rec["skey"])

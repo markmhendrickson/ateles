@@ -102,6 +102,94 @@ def on(monkeypatch):
 # ── mapping ──────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("level,route", [
+    ("critical", "route:operator"), ("blocker", "route:operator"),
+    ("operator_decision", "route:operator"), ("warn", "route:report"),
+    ("info", "route:report"),
+])
+def test_desk_route_and_urgent_tags(on, level, route):
+    sink.record(message="disk low", level=level, handler="apis", dedupe_key="k")
+    sink.flush()
+    tags = on.stores()[0]["entities"][0]["tags"]
+    assert route in tags
+    assert ("urgent" in tags) is (level == "critical")
+
+
+def test_plain_summary_and_swarm_handling_are_scrubbed(on):
+    token = "ghp_" + "q" * 30
+    sink.record(message=f"disk low {token}\nsecond line", level="warn", handler="apis")
+    sink.flush()
+    body = on.stores()[0]["entities"][0]["body"]
+    assert body.startswith("summary: disk low [redacted]\nswarm handling: none recorded\n")
+    assert sink.UNTRUSTED_MARKER in body
+    assert token not in body
+
+
+def test_acknowledged_recurrence_in_window_is_not_reopened(on, monkeypatch):
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    assert len(on.stores()) == 1
+    assert not on.corrections()
+
+
+def test_acknowledged_recurrence_after_window_starts_new_generation(on, monkeypatch):
+    monkeypatch.setenv(sink.WINDOW_ENV, "0.05")
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    time.sleep(0.1)
+    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    assert [p["entities"][0]["title"] for p in on.stores()] == [
+        T("apis", "warn", "disk low", "k"), T("apis", "warn", "disk low", "k", 2)
+    ]
+
+
+def test_level_change_updates_route_on_existing_entity(on):
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+    assert len(on.stores()) == 2
+    updated = on.stores()[1]["entities"][0]
+    assert updated["title"] == on.stores()[0]["entities"][0]["title"]
+    assert "route:operator" in updated["tags"] and "urgent" in updated["tags"]
+    assert "route:report" not in updated["tags"]
+
+
+def test_level_change_preserves_acknowledgment(on, monkeypatch):
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
+    sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+    assert len(on.stores()) == 1
+    fields = {p["field"]: p["value"] for p in on.corrections()}
+    assert "route:operator" in fields["tags"] and "urgent" in fields["tags"]
+    assert "status" not in fields
+
+
+def test_clear_closes_acknowledged_record(on, monkeypatch):
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
+    assert sink.resolve("k")
+    sink.flush()
+    assert [(p["field"], p["value"]) for p in on.corrections()][0] == ("status", "resolved")
+
+
+def test_unreachable_neotoma_does_not_change_send_result(on, monkeypatch):
+    monkeypatch.setattr(sink, "_http_post", FakeHttp(fail=OSError("unreachable")))
+    n = Notifier(rubric=NO_SILENCE)
+    monkeypatch.setattr(n, "_deliver", lambda *args, **kwargs: True)
+    assert n.send("disk low", priority=Priority.WARN, handler="apis", dedupe_key="k") is True
+    sink.flush()
+    assert _read("spool")[0]["spool_reason"] == "write-failed"
+
+
 @pytest.mark.parametrize(
     "level,severity",
     [("critical", "critical"), ("blocker", "error"), ("operator_decision", "warning"), ("warn", "warning"), ("info", "info")],
@@ -116,7 +204,7 @@ def test_level_maps_to_severity_and_tags(on, level, severity):
     assert ent["status"] == "open"
     assert ent["source_agent"] == "apis@ateles-swarm"
     assert ent["title"] == T("apis", level, "disk low", "k")
-    assert ent["body"] == f"{sink.UNTRUSTED_MARKER}\ndisk low"
+    assert ent["body"] == f"summary: disk low\nswarm handling: none recorded\n{sink.UNTRUSTED_MARKER}\ndisk low"
     assert ent["tags"][:3] == ["notify", f"level:{level}", "daemon:apis"]
     assert ent["tags"][3].startswith("shape:")
     assert set(ent) == {"entity_type", "title", "body", "severity", "source_agent", "status", "tags"}
@@ -496,11 +584,12 @@ def test_hostile_multiline_message_cannot_shape_title_tags_or_fields(on):
     assert not any(c in ent["title"] for c in " \u0085")
     assert len(ent["title"]) <= sink.TITLE_MAX
     assert ent["tags"][:3] == ["notify", "level:blocker", "daemon:apis"]
-    assert len(ent["tags"]) == 4 and ent["tags"][3].startswith("shape:")
+    assert len(ent["tags"]) == 5 and ent["tags"][3].startswith("shape:")
     assert ent["status"] == "open" and ent["severity"] == "error"
     assert ent["source_agent"] == "apis@ateles-swarm"
-    assert "PR title\n" in ent["body"] and ent["body"].startswith(sink.UNTRUSTED_MARKER)
-    assert len(ent["body"]) <= len(sink.UNTRUSTED_MARKER) + 1 + sink.BODY_MAX
+    assert "PR title\n" in ent["body"] and ent["body"].startswith("summary: PR title\n")
+    assert sink.UNTRUSTED_MARKER in ent["body"]
+    assert len(ent["body"]) <= len("summary: ") + sink.TEXT_MAX + len("\nswarm handling: none recorded\n") + len(sink.UNTRUSTED_MARKER) + 1 + sink.BODY_MAX
 
 
 def test_hostile_handler_and_key_are_sanitized(on):
