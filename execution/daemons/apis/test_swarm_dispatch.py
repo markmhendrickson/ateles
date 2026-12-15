@@ -14448,3 +14448,46 @@ class TestRerunWhateverTheApprovalToolWillNotCarry:
         tool_carried = {o.lens for o in outcomes if o.passed}
         assert set(sel.carried) == tool_carried
         assert sel.rerun == frozenset(_CARRY_FIVE) - tool_carried
+
+
+def test_panel_brief_includes_shared_ci_and_review_time_rule():
+    from lens_ci_brief import format_ci_evidence, REVIEW_TIME_RULE
+    t = SwarmTrigger(kind="pr_synchronize", repository="owner/repo", number=87,
+                     title="A pull request", body="", author="author",
+                     html_url="https://github.com/owner/repo/pull/87",
+                     delivery_id="x", action="synchronize", head_sha="b" * 40)
+    evidence = format_ci_evidence("b" * 40, "b" * 40, [], [
+        {"name": "build", "conclusion": "failure", "status": "completed", "id": 9}])
+    prompt = SwarmDispatcher._panelist_prompt(t, _sample_lens(), "",
+                                               ci_evidence=evidence)
+    assert REVIEW_TIME_RULE in prompt
+    assert evidence in prompt
+
+
+@pytest.mark.parametrize("conclusion,status", [
+    ("success", "completed"), ("failure", "completed"),
+    (None, "in_progress"),
+])
+def test_ci_formatter_preserves_green_red_pending(conclusion, status):
+    from lens_ci_brief import format_ci_evidence
+    text = format_ci_evidence("a" * 40, "a" * 40, [], [
+        {"name": "build", "conclusion": conclusion, "status": status, "id": 5}])
+    assert f'conclusion="{conclusion}"' in text if conclusion else 'conclusion=""' in text
+    assert f'status="{status}"' in text
+
+
+def test_ci_formatter_unreadable_and_moved_head_fail_closed():
+    from lens_ci_brief import format_ci_evidence
+    assert "UNREADABLE" in format_ci_evidence("a" * 40, "", None, None)
+    assert "HEAD MOVED" in format_ci_evidence("a" * 40, "b" * 40, [], [])
+    assert "UNREADABLE" in format_ci_evidence("a" * 40, "a" * 40, [], [], problem="403")
+
+
+def test_combined_panel_brief_has_shared_ci_and_review_time_rule():
+    from lens_ci_brief import REVIEW_TIME_RULE
+    t = _trigger()
+    head = "a" * 40
+    prompt = SwarmDispatcher(_StubNotifier(), _config())._combined_prompt(
+        t, [_sample_lens()], {}, head, ci_evidence="CI evidence UNREADABLE")
+    assert REVIEW_TIME_RULE in prompt
+    assert "CI evidence UNREADABLE" in prompt

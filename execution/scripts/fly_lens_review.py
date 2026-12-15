@@ -105,6 +105,8 @@ LENS_PROMPT_REF = "main"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 APIS_DIR = SCRIPT_DIR.parent / "daemons" / "apis"
+sys.path.insert(0, str(APIS_DIR))
+from lens_ci_brief import format_ci_evidence, REVIEW_TIME_RULE, MAX_ROWS  # noqa: E402
 DEFAULT_DISPATCH = SCRIPT_DIR.parent / "daemons" / "apis" / "dispatch_role.py"
 DEFAULT_POST = SCRIPT_DIR / "post_lens_verdict.py"
 
@@ -179,6 +181,44 @@ def resolve_head(repo: str, pr: int) -> str:
             f"(rc={proc.returncode}): {(proc.stderr or '').strip()[:200]}"
         )
     return sha
+
+
+def read_ci_evidence(repo: str, pr: int, head: str,
+                     head_resolver: Callable[[str, int], str] = resolve_head) -> str:
+    """Use the dispatcher's GitHub login; retain an explicit unreadable outcome."""
+    statuses = runs = None
+    observed = ""
+    problem = "unreadable"
+    try:
+        def rows(path: str, key: str | None) -> list[dict]:
+            result = []
+            for page in range(1, 3):
+                proc = subprocess.run(
+                    ["gh", "api", f"repos/{repo}/commits/{head}/{path}"
+                     f"?per_page={MAX_ROWS}&page={page}"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if proc.returncode:
+                    raise ValueError("CI read failed")
+                payload = json.loads(proc.stdout)
+                batch = payload.get(key) if key else payload
+                if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
+                    raise ValueError("malformed CI rows")
+                result.extend(batch)
+                if len(result) > MAX_ROWS:
+                    raise ValueError("too many CI rows")
+                if len(batch) < MAX_ROWS:
+                    if key and payload.get("total_count", len(result)) > len(result):
+                        raise ValueError("partial CI rows")
+                    return result
+            raise ValueError("CI pagination exceeded")
+        statuses = rows("statuses", None)
+        runs = rows("check-runs", "check_runs")
+        observed = head_resolver(repo, pr)
+        problem = ""
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired, RuntimeError):
+        pass
+    return format_ci_evidence(head, observed, statuses, runs, problem=problem)
 
 
 def resolve_changed_files(repo: str, pr: int) -> list[str]:
@@ -335,7 +375,8 @@ def _lens_definition(role: str, prompt: str | None | bool, nonce: str) -> tuple[
 
 
 def compose_brief(*, repo: str, pr: int, head: str, lens: str, role: str,
-                  extra: str = "", prompt: str | None | bool = False) -> str:
+                  extra: str = "", prompt: str | None | bool = False,
+                  ci_evidence: str = "") -> str:
     definition, appendix = _lens_definition(role, prompt, secrets.token_hex(8))
     brief = f"""# Lens review brief: {repo} PR #{pr} (head {head})
 
@@ -353,6 +394,8 @@ the parent session posts your verdict.
   longer `{head}` when you start, say so in one line and review `{head}` anyway.
 
 ## Rules
+- {REVIEW_TIME_RULE}
+- {ci_evidence or format_ci_evidence(head, '', None, None)}
 - Read-only. Never `git stash`, never `--no-verify`, never commit or push,
   never read credential files. No writes of any kind to GitHub or Neotoma.
 - Report EVERY finding of a class at once, not one variant.
@@ -562,12 +605,14 @@ def run_lens(*, lens: str, repo: str, pr: int, head: str, task_entity_id: str,
              out_dir: Path, extra: str, python: str, dispatch_script: Path,
              dispatch: Callable[..., dict[str, Any]] = dispatch_once,
              clock: Callable[[], float] = time.monotonic,
-             prompt: str | None | bool = False) -> dict[str, Any]:
+             prompt: str | None | bool = False,
+             ci_evidence: str = "") -> dict[str, Any]:
     """Run one lens to a delivered verdict or raise FallBack. Returns its record."""
     role = LENS_ROLES[lens]
     task_file = out_dir / f"{lens}.brief.md"
     task_file.write_text(compose_brief(repo=repo, pr=pr, head=head, lens=lens,
-                                       role=role, extra=extra, prompt=prompt))
+                                       role=role, extra=extra, prompt=prompt,
+                                       ci_evidence=ci_evidence))
     record: dict[str, Any] = {"lens": lens, "role": role, "reviewed_head": head,
                               "attempts": []}
     t_lens = clock()
@@ -576,7 +621,7 @@ def run_lens(*, lens: str, repo: str, pr: int, head: str, task_entity_id: str,
         if attempt > 1 and last_reason.startswith("public block:"):
             task_file.write_text(compose_brief(repo=repo, pr=pr, head=head,
                                                lens=lens, role=role, extra=extra,
-                                               prompt=prompt)
+                                               prompt=prompt, ci_evidence=ci_evidence)
                                  + "\n## Format correction\n"
                                  + PUBLIC_VERDICT_FORMAT_REMINDER + "\n")
         t0 = clock()
@@ -771,6 +816,8 @@ def main(argv: list[str] | None = None, *,
         "task_entity_id": args.task_entity_id, "posted": False, "complete": False,
         "lenses": [],
     }
+    ci_evidence = read_ci_evidence(args.repo, args.pr, head,
+                                  head_resolver=head_resolver)
 
     def save() -> None:
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -813,7 +860,8 @@ def main(argv: list[str] | None = None, *,
                     lens=lens, repo=args.repo, pr=args.pr, head=head,
                     task_entity_id=args.task_entity_id, out_dir=out_dir, extra=extra,
                     python=sys.executable, dispatch_script=Path(args.dispatch_script),
-                    dispatch=dispatch, prompt=prompts.get(LENS_ROLES[lens]))
+                    dispatch=dispatch, prompt=prompts.get(LENS_ROLES[lens]),
+                    ci_evidence=ci_evidence)
             except FallBack as exc:
                 # A refusal because Fly paused while this lens (even the last
                 # or only one) was dispatching is not a fallback: the lens is
