@@ -2355,10 +2355,9 @@ def mcp_config_slot(argv: list[str], mcp_config_path: str | None) -> int | None:
 
 # Providers whose CLI reaches Neotoma on Fly through the runner's loopback
 # signing proxy when the role ships its AAuth key (no static bearer is ever
-# minted for it). Claude takes it through ``--mcp-config``, Codex through
-# ``-c mcp_servers...`` overrides. Cursor stays refused: it cannot deny a
-# single MCP tool.
-FLY_NEOTOMA_PROXY_PROVIDERS = frozenset({"claude", "codex"})
+# minted for it). Claude takes it through ``--mcp-config``. Codex has a shell
+# and Cursor cannot deny a single MCP tool, so neither qualifies.
+FLY_NEOTOMA_PROXY_PROVIDERS = frozenset({"claude"})
 # Codex's Neotoma MCP server id (skill_runner.CODEX_NEOTOMA_SERVER_ID; a test
 # asserts equality) and the override key run_job.py fills with the proxy URL.
 CODEX_NEOTOMA_SERVER = "mcpsrv_neotoma"
@@ -3044,9 +3043,8 @@ def build_job(
     if named_types and not (web_reads or scoped_no_network):
         raise FlyIneligible("this role cannot run scoped Neotoma reads on Fly",
                             never_local=True)
-    key_age_days = None
+    key_age_days = neotoma_key_age_days(jwk) if jwk_text else None
     if web_reads or scoped_no_network:
-        key_age_days = neotoma_key_age_days(jwk)
         if key_age_days is None:
             raise FlyConfigInvalid("Neotoma signing key has no valid creation time")
         if key_age_days > neotoma_key_max_age_days():
@@ -3267,10 +3265,9 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
            if job.neotoma_mcp == "proxy" and (
                job.provider == "codex" or isinstance(job.neotoma_tool_allowlist, tuple))
            else {}),
-        **({"neotoma_entity_types": job.neotoma_entity_types,
-            "neotoma_web_off": job.neotoma_web_off,
-            "neotoma_key_age_days": job.neotoma_key_age_days}
-           if job.neotoma_entity_types else {}),
+        "neotoma_entity_types": job.neotoma_entity_types,
+        "neotoma_web_off": job.neotoma_web_off,
+        "neotoma_key_age_days": job.neotoma_key_age_days,
         **({"delivery": job.delivery} if job.delivery is not None else {}),
     }
     if job.provider == "claude" and job.login:

@@ -1048,6 +1048,16 @@ def _job_with_secret(secret: str):
     )  # fmt: skip
 
 
+def test_unscoped_run_audit_records_empty_scope_and_read_counts():
+    record = run_job.build_record(
+        _job_with_secret("synthetic"), exit_code=0, stdout=b"ok", stderr=b"",
+        wall_ms=1, probe={"ok": True}, timed_out=False)
+    assert record["neotoma_entity_types"] == []
+    assert record["neotoma_web_off"] is False
+    assert record["neotoma_key_age_days"] is None
+    assert record["neotoma_read_counts"] == {}
+
+
 def _fragments(secret: str, length: int = 8) -> list[str]:
     return [secret[i:i + length] for i in range(len(secret) - length + 1)]
 

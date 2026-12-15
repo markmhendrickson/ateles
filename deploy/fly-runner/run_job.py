@@ -1084,16 +1084,13 @@ def build_record(
         "probe_ok": bool(probe.get("ok")),
         "probe_report": json.dumps(probe, sort_keys=True),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "neotoma_entity_types": list(job.neotoma_entity_types),
+        "neotoma_web_off": job.neotoma_web_off,
+        "neotoma_key_age_days": job.neotoma_key_age_days,
+        "neotoma_read_counts": (
+            proxy.snapshot_read_counts() if hasattr(proxy, "snapshot_read_counts")
+            else dict(getattr(proxy, "read_counts", {})) if proxy is not None else {}),
     }
-    if job.neotoma_entity_types:
-        record.update({
-            "neotoma_entity_types": list(job.neotoma_entity_types),
-            "neotoma_web_off": job.neotoma_web_off,
-            "neotoma_key_age_days": job.neotoma_key_age_days,
-            "neotoma_read_counts": (
-                proxy.snapshot_read_counts() if hasattr(proxy, "snapshot_read_counts")
-                else dict(getattr(proxy, "read_counts", {})) if proxy is not None else {}),
-        })
     if delivery is not None:
         # Only a delivering job's record carries these; every other record
         # keeps its existing shape.

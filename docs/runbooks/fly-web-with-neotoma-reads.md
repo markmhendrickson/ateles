@@ -29,8 +29,8 @@ invalid, future or expired timestamps refuse the scoped dispatch. Expiry
 also files an idempotent rotation task through the existing task writer.
 Rotation remains a staged operator procedure; no scheduler is added.
 
-The run record carries the named types, web-off state, key age in days and
-the proxied read count by type. Scoped run stdout and stderr are omitted from
+Every run record carries the named types, web-off state, key age in days when
+known, and the proxied read count by type. Scoped run stdout and stderr are omitted from
 the stored record because they may contain private record text. Proxy logs
 use a fixed path label and omit record identifiers.
 
