@@ -182,6 +182,68 @@ def test_a_claim_never_applied_is_released_only_after_the_pending_window(fly_env
     assert MACHINE not in fake.leases
 
 
+def test_next_job_waits_for_pending_claim_then_launches(fly_env, monkeypatch):
+    fake, clock, executor, slow = _slow_claim(monkeypatch)
+    first = _fail_the_claim(executor)
+    held = executor.ledger.entry(first.run_id)
+    clock.now = held["claim_write_at"] + fly_runner.LOGIN_PENDING_WRITE_SECONDS - 5
+    waited = []
+
+    async def advance(seconds):
+        waited.append(seconds)
+        clock.now += seconds
+
+    executor._sleep = advance
+    slow.slow = False
+    second = _codex_job()
+    rc, _, _ = asyncio.run(executor.run(second))
+    assert rc == 0 and sum(waited) >= 5
+    assert executor.ledger.entry(first.run_id) is None
+    assert fake.calls("POST", "/start")
+
+
+def test_pending_claim_outlasting_queue_wait_refuses_with_retry_time(fly_env, monkeypatch):
+    fake, clock, executor, slow = _slow_claim(monkeypatch)
+    first = _fail_the_claim(executor)
+    held = executor.ledger.entry(first.run_id)
+    executor.config.queue_max_wait_seconds = 3
+    waited = []
+
+    async def advance(seconds):
+        waited.append(seconds)
+        clock.now += seconds
+
+    executor._sleep = advance
+    slow.slow = False
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor.run(_codex_job()))
+    assert exc.value.cooled_until
+    assert sum(waited) >= 3
+    assert executor.ledger.entry(first.run_id) is not None
+    assert not fake.calls("POST", "/start")
+
+
+def test_unconfirmed_machine_does_not_wait_or_receive_job(fly_env, monkeypatch):
+    fake, clock, executor, slow = _slow_claim(monkeypatch)
+    first = _fail_the_claim(executor)
+    fake.never_settles = True
+    fake.machines[MACHINE].update({"state": "replacing", "instance_id": "v2"})
+    clock.now += fly_runner.LOGIN_PENDING_WRITE_SECONDS * 2
+    waited = []
+
+    async def advance(seconds):
+        waited.append(seconds)
+        clock.now += seconds
+
+    executor._sleep = advance
+    slow.slow = False
+    with pytest.raises(fly_runner.FlyLaunchError, match="not confirmed stopped"):
+        asyncio.run(executor.run(_codex_job()))
+    assert executor.ledger.entry(first.run_id) is not None
+    assert not waited
+    assert not fake.calls("POST", "/start")
+
+
 def test_a_claim_applied_after_the_window_is_cleared_as_an_orphan(fly_env, monkeypatch):
     fake, clock, executor, slow = _slow_claim(monkeypatch)
     job = _fail_the_claim(executor)

@@ -3830,6 +3830,7 @@ class FlyExecutor:
             max_run = int(delivery_run_seconds(job.timeout))
         if job.login:
             lock = _login_lock(job.provider, self.config.ledger_path.parent)
+            queue_deadline = self._clock() + self.config.queue_max_wait_seconds
             try:
                 # FIFO within this process (asyncio.Lock wakes waiters in
                 # arrival order); another process's job is waited out on the
@@ -3879,7 +3880,7 @@ class FlyExecutor:
             deadline = started + max_run
             try:
                 if job.login:
-                    await self._reconcile_login(login_id, job.run_id)
+                    await self._reconcile_login(login_id, job, queue_deadline, pause)
                     # Cheap pre-check: an incomplete or busy machine is refused
                     # before even a lease is asked for.
                     pre = await self._read_login_machine(login_id, job)
@@ -4874,27 +4875,69 @@ class FlyExecutor:
             log.warning(f"[fly] could not confirm machine {machine_id} terminated: {exc}")
             return False
 
-    async def _reconcile_login(self, machine_id: str, own_run_id: str) -> None:
+    async def _pending_login_hold_until(self, machine_id: str, run_id: str) -> float | None:
+        """The end of a prior claim's bounded hold, only on a clean validated read."""
+        entry = self.ledger.entry(run_id)
+        if (entry is None or "claim_write_at" not in entry
+                or "claim_write_version" not in entry):
+            return None
+        until = entry["claim_write_at"] + LOGIN_PENDING_WRITE_SECONDS
+        if until <= self._clock():
+            return None
+        try:
+            machine = await self.client.get(machine_id)
+            lease = await self.client.get_lease(machine_id)
+        except (FlyApiError, httpx.HTTPError):
+            return None
+        if (machine is None or machine["state"] != "stopped"
+                or machine["instance_id"] != entry["claim_write_version"]
+                or _has_job_config(machine["config"])
+                or lease is None or not entry.get("lease_nonce")
+                or lease["description"] != _lease_description(run_id)):
+            return None
+        return until
+
+    async def _reconcile_login(self, machine_id: str, job: FlyJob,
+                               queue_deadline: float,
+                               pause: Callable[[float], Any]) -> None:
         """Before a login machine takes a new job, account for every other
         reservation on it. One held by a live run (here or in another process)
         means the machine is busy: refuse with a retry time. One that is
         provably abandoned is settled; if that cannot be confirmed, refuse.
         Nothing has been sent to the machine yet in either case."""
-        now = self._clock()
-        owners = self.ledger.snapshot(now)["owners"]
-        others = {
-            rid: e for rid, e in self.ledger.find_by_machine(machine_id).items()
-            if rid != own_run_id
-        }  # fmt: skip
-        # A live run anywhere means busy: say so first, touching nothing.
-        if any(not self._reapable(rid, e, now, owners) for rid, e in others.items()):
-            raise FlyRefusal(
-                "login machine is busy with another dispatcher's run",
-                _render_wall(now + 300),
-            )
-        for run_id in others:
-            if not await self._settle_locked(run_id):  # admission is held
-                raise FlyApiError(409, "login machine from a previous job is not confirmed stopped")
+        while True:
+            self._refuse_if_halted(job)
+            now = self._clock()
+            owners = self.ledger.snapshot(now)["owners"]
+            others = {
+                rid: e for rid, e in self.ledger.find_by_machine(machine_id).items()
+                if rid != job.run_id
+            }  # fmt: skip
+            # A live run anywhere means busy: say so first, touching nothing.
+            if any(not self._reapable(rid, e, now, owners) for rid, e in others.items()):
+                raise FlyRefusal(
+                    "login machine is busy with another dispatcher's run",
+                    _render_wall(now + 300),
+                )
+            for run_id in others:
+                if await self._settle_locked(run_id):  # admission is held
+                    continue
+                until = await self._pending_login_hold_until(machine_id, run_id)
+                if until is None:
+                    raise FlyApiError(409, "login machine from a previous job is not confirmed stopped")
+                remaining = queue_deadline - self._clock()
+                if remaining <= 0:
+                    raise FlyRefusal(
+                        "login machine pending claim outlasted the queue wait",
+                        _render_wall(until),
+                    )
+                pending = until - self._clock()
+                if pending <= 0:
+                    break  # the window ended during the reads; reconcile again
+                await pause(min(LOGIN_LOCK_POLL_SECONDS, remaining, pending))
+                break  # re-read the ledger and machine after releasing admission
+            else:
+                return
 
     async def _wait_until_done(self, handle: FlyHandle) -> str:
         while True:
