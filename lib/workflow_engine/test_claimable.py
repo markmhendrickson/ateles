@@ -1,0 +1,109 @@
+"""Read-only claimable step projection for the declared feature workflow."""
+
+import copy
+import json
+
+from lib.workflow_engine.claimable import open_claimable_work, read_claimable_work
+
+
+FEATURE_GATES = [
+    (1, "pm", "pavo"),
+    (2, "ux", "accipiter"),
+    (2, "arch", "waxwing"),
+    (3, "impl", "cicada"),
+    (4, "pr_review", "vanellus"),
+    (5, "qa", "glareola"),
+    (5, "legal", "buteo"),
+    (6, "acceptance", "operator"),
+    (7, "merge", "steward"),
+]
+
+
+def declaration():
+    return {
+        "project": "ateles",
+        "workflow_type": "feature",
+        "status": "active",
+        "gates": [
+            {"phase": phase, "gate_name": name, "owner_agent": owner, "required": True}
+            for phase, name, owner in FEATURE_GATES
+        ],
+    }
+
+
+def task(*signed):
+    return {"project": "ateles", "gate_status": {name: "signed_off" for name in signed}}
+
+
+def test_each_feature_step_opens_for_its_declared_owner():
+    workflow = declaration()
+    for phase in sorted({p for p, _, _ in FEATURE_GATES}):
+        done = [name for p, name, _ in FEATURE_GATES if p < phase]
+        result = open_claimable_work(workflow, task(*done))
+        expected = [(name, owner) for p, name, owner in FEATURE_GATES if p == phase]
+        assert [(step.name, step.owner) for step in result.steps] == expected
+        assert result.reason is None
+    assert open_claimable_work(workflow, task(*(n for _, n, _ in FEATURE_GATES))).steps == ()
+
+
+def test_parallel_join_waits_for_both_design_verdicts():
+    result = open_claimable_work(declaration(), task("pm", "ux"))
+    assert [(step.name, step.owner) for step in result.steps] == [("arch", "waxwing")]
+
+
+def test_unmet_precondition_holds_the_step():
+    workflow = declaration()
+    workflow["gates"][3]["precondition"] = {"entity_type": "pull_request"}
+    result = open_claimable_work(workflow, task("pm", "ux", "arch"), preconditions={"impl": False})
+    assert result.steps == ()
+    assert "precondition" in result.reason
+
+
+def test_unmet_peer_does_not_open_but_ready_peer_does():
+    workflow = declaration()
+    workflow["gates"][6]["precondition"] = {"entity_type": "legal_review"}
+    done = [name for phase, name, _ in FEATURE_GATES if phase < 5]
+    result = open_claimable_work(workflow, task(*done), preconditions={"legal": False})
+    assert [(step.name, step.owner) for step in result.steps] == [("qa", "glareola")]
+
+
+def test_new_declared_step_opens_without_a_code_sequence_change():
+    workflow = declaration()
+    workflow["gates"].insert(3, {"phase": 3, "gate_name": "new_review", "owner_agent": "new_role"})
+    for gate in workflow["gates"][4:]:
+        gate["phase"] += 1
+    result = open_claimable_work(workflow, task("pm", "ux", "arch"))
+    assert [(step.name, step.owner) for step in result.steps] == [("new_review", "new_role")]
+
+
+def test_undeclared_and_malformed_workflows_refuse_plainly():
+    assert "undeclared" in open_claimable_work(None, task()).reason
+    broken = declaration()
+    broken["gates"] = "not json"
+    assert "malformed" in open_claimable_work(broken, task()).reason
+    broken = declaration()
+    broken["gates"][1]["owner_agent"] = ""
+    assert "malformed" in open_claimable_work(broken, task()).reason
+
+
+def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
+    workflow = declaration()
+    workflow["gates"] = json.dumps(workflow["gates"])
+    calls = []
+
+    def query(entity_type, project):
+        calls.append((entity_type, project))
+        return {"entities": [{"entity_id": "ent_wf", "snapshot": workflow}], "total": 1, "offset": 0}
+
+    original = copy.deepcopy(workflow)
+    result = read_claimable_work(query, "ateles", "feature", task("pm", "ux", "arch"))
+    assert calls == [("workflow_definition", "ateles")]
+    assert [(s.name, s.owner) for s in result.steps] == [("impl", "cicada")]
+    assert workflow == original
+
+
+def test_reader_refuses_ambiguous_or_unreadable_declaration():
+    row = {"entity_id": "ent_wf", "snapshot": declaration()}
+    assert "ambiguous" in read_claimable_work(lambda *_: {"entities": [row, row], "total": 2, "offset": 0}, "ateles", "feature", task()).reason
+    assert "unreadable" in read_claimable_work(lambda *_: None, "ateles", "feature", task()).reason
+    assert "unreadable" in read_claimable_work(lambda *_: {"entities": [row], "total": 2, "offset": 0}, "ateles", "feature", task()).reason

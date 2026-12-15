@@ -1,0 +1,142 @@
+"""Read-only projection of claimable steps from stored workflow definitions.
+
+This entry point does not write a lease, checkpoint, verdict, or task status.
+It reads the current declaration on every call; the dispatcher may use this
+shape later without adding a second step sequence to code.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ClaimableStep:
+    name: str
+    owner: str
+
+
+@dataclass(frozen=True)
+class ClaimableWork:
+    steps: tuple[ClaimableStep, ...] = ()
+    reason: str | None = None
+
+
+def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, list) or not raw:
+        return None
+    if not all(isinstance(gate, Mapping) for gate in raw):
+        return None
+    return raw
+
+
+def open_claimable_work(
+    workflow: Mapping[str, Any] | None,
+    task: Mapping[str, Any],
+    *,
+    preconditions: Mapping[str, bool] | None = None,
+) -> ClaimableWork:
+    """Project the earliest unfinished phase; its peers may open together.
+
+    ``preconditions`` contains results already read by the caller. Missing,
+    unreadable, or false results hold the step. No read is performed during
+    this pure projection. Phase and owner come only from the declaration.
+    """
+    if workflow is None:
+        return ClaimableWork(reason="undeclared workflow")
+    if not isinstance(workflow, Mapping):
+        return ClaimableWork(reason="malformed workflow: invalid record")
+    project = workflow.get("project")
+    if not isinstance(project, str) or not project or task.get("project") != project:
+        return ClaimableWork(reason="malformed workflow: declaration scope mismatch")
+    if workflow.get("status") != "active":
+        return ClaimableWork(reason="undeclared workflow: no active declaration")
+    gates = _gates(workflow.get("gates"))
+    if gates is None:
+        return ClaimableWork(reason="malformed workflow: gates must be a nonempty list")
+    names: set[str] = set()
+    for gate in gates:
+        name, owner, phase = gate.get("gate_name"), gate.get("owner_agent"), gate.get("phase")
+        if (
+            not isinstance(name, str) or not name or name in names
+            or not isinstance(owner, str) or not owner
+            or type(phase) is not int or phase < 1
+            or (gate.get("precondition") is not None and not isinstance(gate["precondition"], Mapping))
+        ):
+            return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
+        names.add(name)
+    statuses = task.get("gate_status", {})
+    if not isinstance(statuses, Mapping):
+        return ClaimableWork(reason="malformed task: gate_status is unreadable")
+    for name, status in statuses.items():
+        if name not in names or status not in ("pending", "signed_off", "skipped"):
+            return ClaimableWork(reason="malformed task: undeclared gate or status")
+    completed = {name for name, status in statuses.items() if status in ("signed_off", "skipped")}
+    for phase in sorted({gate["phase"] for gate in gates}):
+        pending = [gate for gate in gates if gate["phase"] == phase and gate["gate_name"] not in completed]
+        if not pending:
+            continue
+        ready = [
+            gate for gate in pending
+            if gate.get("precondition") is None
+            or (preconditions or {}).get(gate["gate_name"]) is True
+        ]
+        if not ready:
+            return ClaimableWork(reason="unmet precondition for " + ", ".join(gate["gate_name"] for gate in pending))
+        return ClaimableWork(
+            steps=tuple(ClaimableStep(gate["gate_name"], gate["owner_agent"]) for gate in ready)
+        )
+    return ClaimableWork()
+
+
+def read_claimable_work(
+    query: Callable[[str, str], Mapping[str, Any] | None],
+    project: str,
+    workflow_type: str,
+    task: Mapping[str, Any],
+    *,
+    preconditions: Mapping[str, bool] | None = None,
+) -> ClaimableWork:
+    """Adapt a scoped record query to the pure projection.
+
+    ``query`` performs the existing workflow_definition record read and
+    returns its entities/query envelope. Incomplete pages are unknown. The
+    adapter checks scope again so a broad record query cannot select another
+    project's declaration.
+    """
+    if not project or not workflow_type:
+        return ClaimableWork(reason="undeclared workflow: missing lookup key")
+    try:
+        page = query("workflow_definition", project)
+    except Exception:
+        return ClaimableWork(reason="unreadable workflow definition")
+    if not isinstance(page, Mapping):
+        return ClaimableWork(reason="unreadable workflow definition")
+    rows = page.get("entities")
+    total, offset = page.get("total"), page.get("offset")
+    if (
+        not isinstance(rows, Sequence) or isinstance(rows, (str, bytes))
+        or type(total) is not int or type(offset) is not int
+        or offset != 0 or total != len(rows)
+    ):
+        return ClaimableWork(reason="unreadable workflow definition")
+    matches = []
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("snapshot"), Mapping):
+            return ClaimableWork(reason="unreadable workflow definition: malformed row")
+        snapshot = row["snapshot"]
+        if snapshot.get("project") == project and snapshot.get("workflow_type") == workflow_type and snapshot.get("status") == "active":
+            matches.append(snapshot)
+    if not matches:
+        return ClaimableWork(reason="undeclared workflow: no active declaration")
+    if len(matches) != 1:
+        return ClaimableWork(reason="ambiguous workflow: multiple active declarations")
+    return open_claimable_work(matches[0], task, preconditions=preconditions)
