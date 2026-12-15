@@ -162,7 +162,8 @@ def _lower(headers):
     return {k.lower(): v for k, v in headers.items()}
 
 
-def _in_memory_mcp_request(body, allowed_tools, *, http_method="POST", session_id=None, path="/mcp"):
+def _in_memory_mcp_request(body, allowed_tools, *, http_method="POST", session_id=None,
+                           path="/mcp", allowed_entity_types=None, read_counts=None):
     sign_calls, upstream_requests = [], []
 
     class Connection:
@@ -186,6 +187,7 @@ def _in_memory_mcp_request(body, allowed_tools, *, http_method="POST", session_i
     proxy = neotoma_proxy.NeotomaSigningProxy(
         UPSTREAM_BASE, sign, connect=Connection, allow_any_peer_for_tests=True,
         allowed_tools=allowed_tools, allow_all_tools=allowed_tools is None,
+        allowed_entity_types=allowed_entity_types,
     )
     handler = neotoma_proxy._ProxyHandler.__new__(neotoma_proxy._ProxyHandler)
     handler.proxy = proxy
@@ -202,6 +204,8 @@ def _in_memory_mcp_request(body, allowed_tools, *, http_method="POST", session_i
     handler.requestline = f"{http_method} {path} HTTP/1.1"
     handler.close_connection = False
     handler._handle()
+    if read_counts is not None:
+        read_counts.update(proxy.read_counts)
     response = http.client.HTTPResponse(_MemorySocket(handler.wfile.getvalue()))
     response.begin()
     return response.status, response.read(), sign_calls, upstream_requests
@@ -269,6 +273,27 @@ def test_granted_tool_is_signed_and_forwarded():
     assert sign_calls == [("POST", UPSTREAM_BASE + "/mcp", body, "application/json")]
     assert upstream_requests[0][2] == body
     assert upstream_requests[0][3]["signature"] == SIGNATURE["signature"]
+
+
+def test_scoped_proxy_refuses_unnamed_entity_type_before_signing():
+    body = (b'{"jsonrpc":"2.0","id":7,"method":"tools/call",'
+            b'"params":{"name":"retrieve_entities","arguments":{"entity_type":"private_note"}}}')
+    status, _, sign_calls, upstream_requests = _in_memory_mcp_request(
+        body, ("retrieve_entities",), allowed_entity_types=("task",))
+    assert status == 403
+    assert sign_calls == upstream_requests == []
+
+
+def test_scoped_proxy_counts_only_admitted_reads_without_record_text():
+    body = (b'{"jsonrpc":"2.0","id":7,"method":"tools/call",'
+            b'"params":{"name":"retrieve_entities","arguments":{"entity_type":"task",'
+            b'"search":"sensitive record text"}}}')
+    counts = {}
+    status, _, _, _ = _in_memory_mcp_request(
+        body, ("retrieve_entities",), allowed_entity_types=("task",), read_counts=counts)
+    assert status == 200
+    assert counts == {"task": 1}
+    assert "sensitive record text" not in str(counts)
 
 
 @pytest.mark.parametrize("body,request_id", [
@@ -622,10 +647,11 @@ def test_source_content_refusal_logs_no_body(caplog, upstream, proxy_port):
     resp.read()
     conn.close()
     deadline = time.time() + 5
-    while time.time() < deadline and not any(SOURCE_PATH in r.getMessage() for r in caplog.records):
+    while time.time() < deadline and not any("<other>" in r.getMessage() for r in caplog.records):
         time.sleep(0.01)
     lines = [r.getMessage() for r in caplog.records]
-    assert any(f"neotoma proxy GET {SOURCE_PATH} 403" in line for line in lines)
+    assert any("neotoma proxy GET <other> 403" in line for line in lines)
+    assert not any(SOURCE_ID in line for line in lines)
     assert not any("synthetic upload" in line for line in lines)
 
 

@@ -2266,6 +2266,9 @@ class FlyJob:
     # signing proxy (run_job.py signs each request with the role's key).
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    neotoma_entity_types: tuple[str, ...] = ()
+    neotoma_web_off: bool = False
+    neotoma_key_age_days: float | None = None
     probe_env_names: list[str] = field(default_factory=list)
     # Claude's system prompt, shipped as a job file instead of an argument.
     system_prompt: str = field(repr=False, default="")
@@ -2414,6 +2417,76 @@ CLOUD_NEOTOMA_READ_TOOLS = frozenset({
     "list_observations", "list_relationships", "get_relationship_snapshot",
     "list_relationship_types", "list_timeline_events", "list_recent_changes",
     "get_session_identity"})
+SCOPED_NEOTOMA_READ_TOOLS = ("retrieve_entities", "retrieve_entity_by_identifier")
+NEOTOMA_KEY_MAX_AGE_ENV = "APIS_FLY_NEOTOMA_KEY_MAX_AGE_DAYS"
+NEOTOMA_KEY_DEFAULT_MAX_AGE_DAYS = 30
+_NEOTOMA_ENTITY_TYPE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def named_neotoma_entity_types(value: Any) -> tuple[str, ...]:
+    """Accept only an explicit, nonempty list of distinct entity type names."""
+    if (not isinstance(value, (list, tuple)) or not value
+            or any(not isinstance(item, str) or _NEOTOMA_ENTITY_TYPE.fullmatch(item) is None
+                   or item in {"all", "any", "none"} for item in value)):
+        return ()
+    return tuple(dict.fromkeys(value))
+
+
+def neotoma_key_max_age_days() -> int:
+    raw = os.environ.get(NEOTOMA_KEY_MAX_AGE_ENV, str(NEOTOMA_KEY_DEFAULT_MAX_AGE_DAYS))
+    if not raw.isascii() or not raw.isdecimal() or not 7 <= int(raw) <= 90:
+        raise FlyConfigInvalid(f"{NEOTOMA_KEY_MAX_AGE_ENV} must be 7 to 90 days")
+    return int(raw)
+
+
+def neotoma_key_age_days(jwk: dict, *, now: datetime | None = None) -> float | None:
+    stamp = jwk.get("created_at")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        created = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if created.tzinfo is None or created.utcoffset() is None:
+        return None
+    age = ((now or datetime.now(timezone.utc)) - created).total_seconds() / 86400
+    return age if age >= 0 else None
+
+
+def file_neotoma_rotation_task(role: str) -> bool:
+    """Use the existing task writer; a repeated refusal gets one task."""
+    try:
+        from a2a_executor import create_neotoma_task
+
+        return bool(create_neotoma_task(
+            f"Rotate Neotoma signing key for {role}",
+            "A Fly Neotoma read dispatch was refused because the role signing key exceeded "
+            "its maximum age. Follow the staged key rotation procedure and verify the new "
+            "key before retiring the old one.",
+            ["neotoma", "key-rotation"],
+            idempotency_key=f"fly-neotoma-key-rotation-{role}",
+        ))
+    except Exception:  # noqa: BLE001 — refusal still holds if task filing fails
+        return False
+
+
+def confined_scoped_read_argv(argv: list[str], role_tools: list[str],
+                              read_names: tuple[str, ...]) -> list[str]:
+    """Confine a scoped reader to named MCP reads and local file reading."""
+    out, denied = _confined_base(argv)
+    out = [a for i, a in enumerate(out) if a != "--allowed-tools"
+           and not (i > 0 and out[i - 1] == "--allowed-tools")]
+    shipped = tuple(f"{_CLOUD_NEOTOMA_PREFIX}{name}" for name in read_names)
+    builtins = tuple(dict.fromkeys(t for t in role_tools if t in CLOUD_WEB_READ_BUILTINS))
+    return [
+        *out, "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+        "--tools", ",".join(builtins), "--allowed-tools", ",".join(shipped),
+        "--disallowed-tools", ",".join(dict.fromkeys(
+            [*denied, *CLOUD_CONFINED_DENIED_TOOLS, "Edit", "Write", "NotebookEdit",
+             "MultiEdit", *CLOUD_CONFINED_DENIED_PATHS])),
+    ]
+
+
 _CLOUD_NEOTOMA_PREFIX = f"mcp__{CODEX_NEOTOMA_SERVER}__"
 _CLOUD_NEOTOMA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -2836,6 +2909,7 @@ def build_job(
     neotoma_tools_granted: bool = False,
     neotoma_tool_grant: dict | None = None,
     role_tools: list[str] | None = None,
+    neotoma_entity_types: Any = None,
     github_delivery_contract: bool = False,
     github_read_only: bool = False,
     default_timeout: int | None = None,
@@ -2941,16 +3015,34 @@ def build_job(
             f"role {role!r} has no Neotoma identity of its own ({token_name} or an AAuth "
             "key); the shared daemon bearer never leaves the Mac"
         )
+    named_types = named_neotoma_entity_types(neotoma_entity_types)
     tools_allowed = cloud_neotoma_tools_allowed(provider, role_tools)
     # Web search with Neotoma reads (off unless the operator switched it on):
     # through the signing proxy only, where the role was granted Neotoma tools
     # and the command has a slot. Only the read subset ships.
     web_read_names: tuple[str, ...] = ()
-    if (not tools_allowed and cloud_web_neotoma_reads_enabled(role) and jwk_text
+    if (not tools_allowed and named_types and cloud_web_neotoma_reads_enabled(role) and jwk_text
             and neotoma_tools_granted and not owns_pending_gate
             and mcp_config_slot(cmd, mcp_config_path) is not None):
-        web_read_names = cloud_web_neotoma_read_names(provider, role_tools)
+        eligible_names = cloud_web_neotoma_read_names(provider, role_tools)
+        web_read_names = tuple(name for name in SCOPED_NEOTOMA_READ_TOOLS
+                               if name in eligible_names)
     web_reads = bool(web_read_names)
+    if named_types and not jwk_text:
+        raise FlyIneligible("scoped Neotoma reads need the role signing key",
+                            never_local=True)
+    if named_types and not web_reads:
+        raise FlyIneligible("this role cannot run scoped Neotoma reads on Fly",
+                            never_local=True)
+    key_age_days = None
+    if web_reads:
+        key_age_days = neotoma_key_age_days(jwk)
+        if key_age_days is None:
+            raise FlyConfigInvalid("Neotoma signing key has no valid creation time")
+        if key_age_days > neotoma_key_max_age_days():
+            if not file_neotoma_rotation_task(role):
+                log.error("Neotoma key rotation task could not be filed for role %s", role)
+            raise FlyConfigInvalid("Neotoma signing key is past its maximum age; rotation required")
     tools_allowed = tools_allowed or web_reads
     give_neotoma_tools = tools_allowed and not owns_pending_gate
     # With no tools to give, the role's static token stays home. A seated run
@@ -3042,7 +3134,7 @@ def build_job(
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
     if web_reads:
-        argv = confined_web_claude_argv(argv, role_tools)
+        argv = confined_scoped_read_argv(argv, role_tools, web_read_names)
     elif give_neotoma_tools:
         argv = confined_claude_argv(argv, role_tools)
     else:
@@ -3089,6 +3181,9 @@ def build_job(
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
                                ) if codex_proxy else (web_read_names if web_reads else None),
+        neotoma_entity_types=named_types if web_reads else (),
+        neotoma_web_off=web_reads,
+        neotoma_key_age_days=key_age_days,
         probe_env_names=probe,
         system_prompt=system_prompt,
         delivery=delivery,
@@ -3164,6 +3259,10 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
            if job.neotoma_mcp == "proxy" and (
                job.provider == "codex" or isinstance(job.neotoma_tool_allowlist, tuple))
            else {}),
+        **({"neotoma_entity_types": job.neotoma_entity_types,
+            "neotoma_web_off": job.neotoma_web_off,
+            "neotoma_key_age_days": job.neotoma_key_age_days}
+           if job.neotoma_entity_types else {}),
         **({"delivery": job.delivery} if job.delivery is not None else {}),
     }
     if job.provider == "claude" and job.login:

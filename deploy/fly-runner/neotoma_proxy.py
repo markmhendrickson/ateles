@@ -38,6 +38,11 @@ from urllib.parse import urlsplit
 
 log = logging.getLogger("neotoma_proxy")
 
+
+def _log_path(path: str) -> str:
+    # A rejected URL may itself contain a record id or untrusted text.
+    return "/mcp" if path == "/mcp" else "<other>"
+
 MCP_PATH = "/mcp"
 # The one non-MCP route: the bytes of one uploaded source. No MCP tool returns
 # a file's bytes, so a job that must read an upload fetches this instead. The
@@ -313,6 +318,7 @@ class NeotomaSigningProxy:
         connect: Optional[Callable[[], http.client.HTTPConnection]] = None,
         allowed_peer_uid: Optional[int] = None,
         allowed_tools: Optional[Sequence[str]] = None,
+        allowed_entity_types: Optional[Sequence[str]] = None,
         allow_all_tools: bool = False,
         allow_any_peer_for_tests: bool = False,
         run_id: Optional[str] = None,
@@ -329,6 +335,10 @@ class NeotomaSigningProxy:
         self.allowed_peer_uid = allowed_peer_uid
         # None means every TOOL name; request-method checks still bind.
         self.allowed_tools = None if allow_all_tools else frozenset(allowed_tools)
+        self.allowed_entity_types = (None if allowed_entity_types is None
+                                     else frozenset(allowed_entity_types))
+        self.read_counts: dict[str, int] = {}
+        self._counts_lock = threading.Lock()
         if connect is None:
             host, port = parts.hostname, parts.port
 
@@ -469,6 +479,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if (not isinstance(name, str) or (self.proxy.allowed_tools is not None
                                                     and name not in self.proxy.allowed_tools)):
                     return self._reject_rpc(method, path, request.get("id"), len(body))
+                if self.proxy.allowed_entity_types is not None:
+                    arguments = params.get("arguments")
+                    entity_type = arguments.get("entity_type") if isinstance(arguments, dict) else None
+                    if (name not in {"retrieve_entities", "retrieve_entity_by_identifier"}
+                            or not isinstance(entity_type, str)
+                            or entity_type not in self.proxy.allowed_entity_types):
+                        return self._reject_rpc(method, path, request.get("id"), len(body))
 
         headers = {}
         for name in FORWARDED_REQUEST_HEADERS:
@@ -493,13 +510,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             if conn is not None:
                 conn.close()
-            log.warning("neotoma proxy %s %s upstream unreachable", method, path)
+            log.warning("neotoma proxy %s %s upstream unreachable", method, _log_path(path))
             return self._reject(502, method, path, bytes_in=len(body))
 
         try:
             self._relay(resp, method, path, len(body))
         finally:
             conn.close()
+        if method == "POST" and self.proxy.allowed_entity_types is not None and rpc_method == "tools/call":
+            with self.proxy._counts_lock:
+                self.proxy.read_counts[entity_type] = self.proxy.read_counts.get(entity_type, 0) + 1
 
     def _relay(self, resp: http.client.HTTPResponse, method: str, path: str, bytes_in: int) -> None:
         status = resp.status
@@ -511,7 +531,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if status in (204, 304) or 100 <= status < 200:
             self.send_header("Content-Length", "0")
             self.end_headers()
-            log.info("neotoma proxy %s %s %d in=%d out=0", method, path, status, bytes_in)
+            log.info("neotoma proxy %s %s %d in=%d out=0", method, _log_path(path), status, bytes_in)
             return
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
@@ -526,7 +546,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     # The upstream failed mid-stream; the client cannot be told
                     # with a status any more, so end the connection unterminated.
                     self.close_connection = True
-                    log.warning("neotoma proxy %s %s upstream stream broke after %d bytes", method, path, bytes_out)
+                    log.warning("neotoma proxy %s %s upstream stream broke after %d bytes", method, _log_path(path), bytes_out)
                     return
                 if not chunk:
                     if resp.length is not None and resp.length > 0:
@@ -546,9 +566,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-            log.info("neotoma proxy %s %s client went away after %d bytes", method, path, bytes_out)
+            log.info("neotoma proxy %s %s client went away after %d bytes", method, _log_path(path), bytes_out)
             return
-        log.info("neotoma proxy %s %s %d in=%d out=%d", method, path, status, bytes_in, bytes_out)
+        log.info("neotoma proxy %s %s %d in=%d out=%d", method, _log_path(path), status, bytes_in, bytes_out)
 
     def _reject_rpc(self, method: str, path: str, request_id, bytes_in: int) -> None:
         # The id is echoed back only when it is a valid JSON-RPC id that serializes
@@ -572,7 +592,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
-        log.info("neotoma proxy %s %s 403 in=%d out=%d", method, path, bytes_in, len(payload))
+        log.info("neotoma proxy %s %s 403 in=%d out=%d", method, _log_path(path), bytes_in, len(payload))
 
     def _reject(
         self,
@@ -591,4 +611,4 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
-        log.info("neotoma proxy %s %s %d in=%d out=0", method, path, status, bytes_in)
+        log.info("neotoma proxy %s %s %d in=%d out=0", method, _log_path(path), status, bytes_in)

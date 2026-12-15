@@ -27,6 +27,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -215,6 +216,10 @@ def _build(provider="claude", *, cmd=None, role="lanius", **kw):
                "cursor": ["/x/cursor-agent", "--print", "--approve-mcps"]}[provider]  # fmt: skip
     kw.setdefault("neotoma_tools_granted", True)
     kw.setdefault("neotoma_tool_grant", {"mcpsrv_neotoma": None})
+    if (role in fly_runner.cloud_web_neotoma_reads_roles()
+            and fly_runner.cloud_web_neotoma_read_names(provider, kw.get("role_tools"))
+            and kw.get("neotoma_tools_granted") and not kw.get("owns_pending_gate")):
+        kw.setdefault("neotoma_entity_types", ["task"])
     return fly_runner.build_job(
         provider=provider, role=role, cmd=cmd, stdin=b"the task", timeout=60,
         repository="owner/repo", github_requested=True,
@@ -794,13 +799,17 @@ def test_the_note_does_not_change_what_a_report_line_parser_reads(fly_env, seam,
 NEO = "mcp__mcpsrv_neotoma__"
 WEB_READ = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities", NEO + "list_entity_types"]
 SWITCH = fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV
-READ_NAMES = ("retrieve_entities", "list_entity_types")
+READ_NAMES = ("retrieve_entities",)
 
 
 @pytest.fixture
-def web_reads_on(monkeypatch):
+def web_reads_on(monkeypatch, fly_env):
     """The role the generic builds use (``lanius``) is named."""
     monkeypatch.setenv(SWITCH, "lanius")
+    key_path = fly_env / "keys" / "lanius.jwk.json"
+    key = json.loads(key_path.read_text())
+    key["created_at"] = datetime.now(timezone.utc).isoformat()
+    key_path.write_text(json.dumps(key))
 
 
 @pytest.fixture(autouse=True)
@@ -812,6 +821,7 @@ def _build_as(fly_env, role, tools, **kw):
     """A build for another role, with that role's key file in place."""
     key = _valid_role_jwk()
     key["sub"] = f"{role}@ateles-swarm"
+    key["created_at"] = datetime.now(timezone.utc).isoformat()
     (fly_env / "keys" / f"{role}.jwk.json").write_text(json.dumps(key))
     return _build(role=role, role_tools=tools, **kw)
 
@@ -866,6 +876,50 @@ def test_a_named_role_gets_the_proxy_with_only_its_reads(logins, web_reads_on):
     assert all(OWN_TOKEN not in v for v in _files(job).values())
 
 
+@pytest.mark.parametrize("names", [None, [], ["*"], ["all"], "task", ["task", 7]])
+def test_missing_or_malformed_scope_ships_no_neotoma_tools(logins, web_reads_on, names):
+    _assert_no_neotoma_tools(_build(role_tools=WEB_READ, neotoma_entity_types=names))
+
+
+def test_scoped_key_past_maximum_refuses_and_files_rotation_task(
+        logins, web_reads_on, monkeypatch):
+    path = logins / "keys" / "lanius.jwk.json"
+    key = json.loads(path.read_text())
+    key["created_at"] = "2020-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(key))
+    filed = []
+    monkeypatch.setattr(fly_runner, "file_neotoma_rotation_task", lambda role: filed.append(role) or True)
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="past its maximum age"):
+        _build(role_tools=WEB_READ)
+    assert filed == ["lanius"]
+
+
+def test_scoped_key_under_maximum_runs(logins, web_reads_on):
+    job = _build(role_tools=WEB_READ)
+    assert job.neotoma_key_age_days is not None
+    assert job.neotoma_key_age_days < fly_runner.neotoma_key_max_age_days()
+    assert job.neotoma_web_off is True
+
+
+def test_scoped_run_audit_contains_counts_but_no_private_text():
+    run_job = _load_run_job()
+    job = SimpleNamespace(
+        run_id="run-1", role="lanius", provider="claude", repository="owner/repo",
+        machine_id="machine-1", secrets={"KEY": "secret key text"},
+        neotoma_entity_types=("task",), neotoma_web_off=True,
+        neotoma_key_age_days=2.0,
+    )
+    record = run_job.build_record(
+        job, exit_code=0, stdout=b"private record text secret key text",
+        stderr=b"private record id", wall_ms=2, probe={"ok": True}, timed_out=False,
+        proxy=SimpleNamespace(read_counts={"task": 3}),
+    )
+    serialized = json.dumps(record)
+    assert record["neotoma_read_counts"] == {"task": 3}
+    assert record["neotoma_web_off"] is True
+    assert "private record" not in serialized and "secret key text" not in serialized
+
+
 def _assert_web_confined(job, builtins: list[str], allowed: list[str]):
     assert fly_runner.MCP_CONFIG_PLACEHOLDER in job.argv
     assert job.argv.count("--strict-mcp-config") == 1
@@ -874,21 +928,21 @@ def _assert_web_confined(job, builtins: list[str], allowed: list[str]):
     assert _value(job.argv, "--tools") == ",".join(builtins)
     assert _value(job.argv, "--allowed-tools") == ",".join(allowed)
     denied = set(_value(job.argv, "--disallowed-tools").split(","))
-    assert (MUST_BE_DENIED - {"WebFetch", "WebSearch"}) <= denied
+    assert MUST_BE_DENIED <= denied
     assert {"Edit", "Write", "NotebookEdit", "MultiEdit"} <= denied
     assert MUST_BE_UNREADABLE <= denied
-    assert not {"WebFetch", "WebSearch"} & denied
+    assert {"WebFetch", "WebSearch"} <= denied
 
 
-def test_the_child_holds_only_the_reads_and_the_web(logins, web_reads_on):
-    _assert_web_confined(_build(role_tools=WEB_READ), ["Read", "WebSearch", "WebFetch"], WEB_READ)
+def test_the_child_holds_only_scoped_reads_without_web(logins, web_reads_on):
+    _assert_web_confined(_build(role_tools=WEB_READ), ["Read"], [NEO + "retrieve_entities"])
 
 
 def test_a_wider_preapproval_in_the_command_does_not_survive(logins, web_reads_on):
     cmd = _claude_cmd("--allowed-tools", "Bash,Write,mcp__mcpsrv_neotoma__*",
                       "--disallowed-tools", NEO + "correct")  # fmt: skip
     job = _build(cmd=cmd, role_tools=WEB_READ)
-    _assert_web_confined(job, ["Read", "WebSearch", "WebFetch"], WEB_READ)
+    _assert_web_confined(job, ["Read"], [NEO + "retrieve_entities"])
     assert _value(job.argv, "--disallowed-tools").split(",")[0] == NEO + "correct"
 
 
@@ -971,7 +1025,7 @@ def _assert_ships_no_write(job, builtins: list[str], reads: tuple[str, ...]):
 def test_a_write_in_the_list_is_stripped_and_never_reaches_argv_or_allowlist(
         logins, web_reads_on, name):  # fmt: skip
     job = _build(role_tools=[*WEB_READ, NEO + name])
-    _assert_ships_no_write(job, ["Read", "WebSearch", "WebFetch"], READ_NAMES)
+    _assert_ships_no_write(job, ["Read"], READ_NAMES)
     same = _build(role_tools=WEB_READ)
     assert _value(job.argv, "--allowed-tools") == _value(same.argv, "--allowed-tools")
 
@@ -1024,16 +1078,15 @@ def test_each_web_role_without_a_shell_qualifies_when_named_and_ships_no_write(
     monkeypatch.setenv(SWITCH, role)
     tools = WEB_NO_SHELL[role]
     job = _build_as(logins, role, tools)
-    reads = tuple(dict.fromkeys(
-        t.removeprefix(NEO) for t in tools if t in _READS))
+    reads = tuple(n for n in fly_runner.SCOPED_NEOTOMA_READ_TOOLS if NEO + n in tools)
     assert job.neotoma_mcp == "proxy"
-    builtins = [t for t in tools if t in ("Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch")]
+    builtins = [t for t in tools if t in ("Read", "Grep", "Glob", "LS")]
     _assert_ships_no_write(job, builtins, reads)
     # A lens review role still has what it needs to read and browse, and the
     # command still carries its confinement.
     shipped = set(_value(job.argv, "--tools").split(","))
-    assert {"Read", "WebSearch", "WebFetch"} <= shipped
-    assert shipped <= {"Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"}
+    assert {"WebSearch", "WebFetch"}.isdisjoint(shipped)
+    assert shipped <= {"Read", "Grep", "Glob", "LS"}
     assert MUST_BE_UNREADABLE <= set(_value(job.argv, "--disallowed-tools").split(","))
 
 
@@ -1064,7 +1117,7 @@ def test_a_provider_with_a_shell_gets_nothing_from_the_switch(logins, web_reads_
 
 def test_the_class_needs_the_roles_identity_file(logins, web_reads_on, monkeypatch):
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
-    with pytest.raises(fly_runner.FlyConfigInvalid, match="no AAuth key"):
+    with pytest.raises(fly_runner.FlyIneligible, match="need the role signing key"):
         _build(role_tools=WEB_READ)
 
 

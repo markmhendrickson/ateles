@@ -1085,6 +1085,7 @@ async def _spawn_harness_skill(
             agent_session_id=run_agent_session_id or "",
             notifier=notifier,
             action_class=action_class,
+            fly_neotoma_entity_types=snapshot.get("fly_neotoma_entity_types"),
             **delivery,
             **pinned,
         )

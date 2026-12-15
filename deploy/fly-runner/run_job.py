@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -240,6 +241,9 @@ class Job:
     delivery: "DeliverySpec | None" = None
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    neotoma_entity_types: tuple[str, ...] = ()
+    neotoma_web_off: bool = False
+    neotoma_key_age_days: float | None = None
 
 
 @dataclass(frozen=True)
@@ -396,6 +400,19 @@ def load_job(job_dir: Path) -> Job:
                 and all(isinstance(name, str) for name in tool_allowlist))
     ):
         raise JobError("neotoma_tool_allowlist must be a list of names or tools_only for a proxy job")
+    entity_types = spec.get("neotoma_entity_types", [])
+    if (not isinstance(entity_types, list) or
+            any(not isinstance(t, str) or re.fullmatch(r"[a-z][a-z0-9_]*", t) is None
+                for t in entity_types)):
+        raise JobError("neotoma_entity_types must be exact names")
+    if entity_types and (neotoma_mcp != "proxy" or spec.get("neotoma_web_off") is not True
+                         or not isinstance(tool_allowlist, list)
+                         or set(tool_allowlist) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
+        raise JobError("scoped Neotoma reads require a confined proxy grant")
+    key_age = spec.get("neotoma_key_age_days")
+    if entity_types and (isinstance(key_age, bool) or not isinstance(key_age, (int, float))
+                         or not math.isfinite(key_age) or key_age < 0):
+        raise JobError("scoped Neotoma reads require a valid key age")
     if "timeout_seconds" not in spec:
         raise JobError("timeout_seconds is missing")
     timeout_seconds = spec["timeout_seconds"]
@@ -456,6 +473,9 @@ def load_job(job_dir: Path) -> Job:
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(tuple(tool_allowlist) if isinstance(tool_allowlist, list)
                                 else tool_allowlist),
+        neotoma_entity_types=tuple(entity_types),
+        neotoma_web_off=bool(spec.get("neotoma_web_off", False)),
+        neotoma_key_age_days=spec.get("neotoma_key_age_days"),
     )
 
 
@@ -1066,10 +1086,13 @@ def build_record(
     timed_out: bool,
     refused: str = "",
     delivery: DeliveryRun | None = None,
+    proxy=None,
 ) -> dict:
     # Sanitize job output before recording it, and only then cap it.
     out_text, truncated = sanitize_and_cap(stdout, STDOUT_CAP_BYTES, job.secrets)
     err_text, _ = sanitize_and_cap(stderr, STDERR_TAIL_BYTES, job.secrets)
+    if job.neotoma_entity_types:
+        out_text, err_text, truncated = "[private output omitted]", "[private output omitted]", False
     record = {
         "entity_type": RESULT_ENTITY_TYPE,
         "run_id": job.run_id,
@@ -1088,6 +1111,13 @@ def build_record(
         "probe_report": json.dumps(probe, sort_keys=True),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if job.neotoma_entity_types:
+        record.update({
+            "neotoma_entity_types": list(job.neotoma_entity_types),
+            "neotoma_web_off": job.neotoma_web_off,
+            "neotoma_key_age_days": job.neotoma_key_age_days,
+            "neotoma_read_counts": dict(getattr(proxy, "read_counts", {})) if proxy is not None else {},
+        })
     if delivery is not None:
         # Only a delivering job's record carries these; every other record
         # keeps its existing shape.
@@ -1190,6 +1220,7 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
         proxy = module.NeotomaSigningProxy(
             job.neotoma_base_url, sign, allowed_peer_uid=ident[0],
             allowed_tools=grant if isinstance(grant, tuple) else None,
+            allowed_entity_types=job.neotoma_entity_types if job.neotoma_entity_types else None,
             allow_all_tools=grant is None or grant in ("all", "tools_only"),
             run_id=job.run_id,
         )
@@ -1463,6 +1494,7 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             timed_out=timed_out,
             refused=refused,
             delivery=delivery,
+            proxy=proxy,
         )
         try:
             auth = auth_headers_for(job)
