@@ -200,6 +200,22 @@ def _provider_view(
     return row
 
 
+def _fly_views() -> dict[str, dict[str, object]]:
+    now = time.time()
+    views = {}
+    for key, entry in harness_router.fly_usage_entries().items():
+        observed = harness_router._wall_from_iso(entry["observed_at"])
+        if observed is None:
+            continue
+        views[key] = {
+            "machine_id": entry["machine_id"],
+            "observed_at": entry["observed_at"],
+            "age_seconds": max(0, int(now - observed)),
+            "windows": entry["windows"],
+        }
+    return views
+
+
 def _refresh_providers() -> int:
     """Refresh every configured provider from its native subscription CLI."""
     app_codex = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
@@ -360,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
             {
                 provider: _provider_view(provider, resolution[provider], values)
                 for provider in harness_router.configured_providers()
-            },
+            } | (_fly_views() if args.command == "show" else {}),
             indent=2,
         )
     )

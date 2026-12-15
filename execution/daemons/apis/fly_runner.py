@@ -65,6 +65,8 @@ import httpx
 import fly_pause
 import model_tiering
 import review_panel
+import harness_router
+import usage_probe
 
 log = logging.getLogger("apis.fly_runner")
 
@@ -3584,6 +3586,32 @@ class FlyHandle:
     deadline: float
 
 
+def _fly_usage_windows(provider: str, stdout: str) -> list[dict[str, object]]:
+    """Extract only numeric plan windows already present in a job's output."""
+    if provider == "claude":
+        return usage_probe.parse_rate_limit_windows(stdout)
+    if provider != "codex":
+        return []
+    windows: list[dict[str, object]] = []
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        # A Codex app-server rate-limit reply can appear in the output, but
+        # ordinary codex exec --json does not emit one.
+        candidate = event.get("result") if isinstance(event.get("result"), dict) else event
+        if "rateLimits" in candidate or "rateLimitsByLimitId" in candidate:
+            windows, problem = usage_probe.parse_codex_rate_limits(candidate)
+            if problem:
+                windows = []
+    return windows
+
+
 class FlyExecutor:
     """Runs one job on Fly. ``run()`` is the only entry point a dispatcher
     uses, and it owns the job's whole lifetime.
@@ -4587,6 +4615,15 @@ class FlyExecutor:
             log.error(f"[fly] run={job.run_id} credential probe failed: {record['refused']}")
         stdout = redact_nonces(record["stdout"])
         stderr = redact_nonces(record["stderr_tail"])
+        # Usage is optional evidence from the CLI stream. A missing event or a
+        # failed snapshot write must not change the job's result.
+        if job.machine_id and job.provider in {"claude", "codex"}:
+            try:
+                windows = _fly_usage_windows(job.provider, stdout)
+                if windows:
+                    harness_router.record_fly_usage(job.provider, job.machine_id, windows)
+            except Exception as exc:
+                log.warning("[fly] usage observation skipped: %s", type(exc).__name__)
         if record["stdout_truncated"]:
             # Never silent: the caller's stdout says so on its first line (a
             # verdict parsed from the LAST line is unaffected), stderr says

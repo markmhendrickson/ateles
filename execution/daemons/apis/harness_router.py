@@ -908,6 +908,36 @@ def record_usage(
     )
 
 
+def record_fly_usage(provider: str, machine_id: str,
+                     windows: Iterable[Mapping[str, object]]) -> None:
+    """Keep one login machine's reported windows beside, outside Mac routing."""
+    if provider not in {"claude", "codex"}:
+        raise ValueError("unsupported Fly usage provider")
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", machine_id) is None:
+        raise ValueError("invalid Fly login machine id")
+    rendered = [normalize_usage_window(window) for window in windows]
+    if not rendered or any(window is None for window in rendered):
+        raise ValueError("invalid Fly usage windows")
+    if any(re.fullmatch(r"(?:five_hour|weekly_all|seven_day_[a-z]{1,12}|window_[0-9]{1,6}m)",
+                        str(window["name"])) is None for window in rendered):
+        raise ValueError("unrecognized Fly usage window name")
+    _write_usage_entry(f"fly:{provider}:{machine_id}", {
+        "observed_at": _iso_from_wall(time.time()),
+        "machine_id": machine_id,
+        "windows": rendered,
+    })
+
+
+def fly_usage_entries() -> dict[str, dict[str, object]]:
+    """Validated Fly entries, named by provider and login machine."""
+    return {
+        key: entry for key, entry in _read_usage_object().items()
+        if re.fullmatch(r"fly:(claude|codex):[A-Za-z0-9_-]{1,64}", key)
+        and entry.get("machine_id") == key.rsplit(":", 1)[-1]
+        and isinstance(entry.get("windows"), list) and entry["windows"]
+    }
+
+
 def record_exhausted(
     provider: str, until: float, *, observed_at: float | None = None
 ) -> None:

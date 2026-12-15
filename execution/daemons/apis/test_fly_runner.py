@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +30,7 @@ import pytest
 
 _DAEMON_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _DAEMON_DIR.parent.parent.parent
-for _p in (str(_REPO_ROOT), str(_DAEMON_DIR)):
+for _p in (str(_REPO_ROOT), str(_DAEMON_DIR), str(_REPO_ROOT / "execution" / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -2520,6 +2521,79 @@ def test_complete_output_is_not_flagged(fly_env):
     job = _job()
     rc, out, err = asyncio.run(executor.run(job))
     assert out == b"all\n" and job.stdout_truncated is False
+
+
+def test_fly_usage_event_is_recorded_per_login_without_changing_mac(fly_env, capsys):
+    import harness_router
+    import harness_usage
+
+    reset = int(time.time() + 3600)
+    harness_router.record_usage("claude", [{"name": "weekly_all", "used_percent": 9}])
+    before = harness_router.configured_headroom()["claude"]
+    event = {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+        "five_hour": {"utilization": 0.42, "resetsAt": reset},
+    }}, "account_email": "private@example.test", "token": CANARY}
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.machine_id = "login-a"
+    record = complete_record(job.run_id, stdout=json.dumps(event))
+    assert executor._result_from_record(job, record)[0] == 0
+    assert harness_usage.main(["show"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    fly = shown["fly:claude:login-a"]
+    assert fly["machine_id"] == "login-a"
+    assert fly["windows"][0]["used_percent"] == 42
+    assert fly["age_seconds"] < 60
+    assert shown["claude"]["headroom"] == before
+    assert harness_router.configured_headroom()["claude"] == before
+    saved = harness_router._usage_path().read_text()
+    assert "account_email" not in saved and "private@example.test" not in saved
+    assert "token" not in saved and CANARY not in saved
+
+
+@pytest.mark.parametrize("output", ["", '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":"bad"}}}}'])
+def test_fly_missing_or_malformed_usage_does_not_record_or_fail(fly_env, output):
+    import harness_router
+
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.machine_id = "login-a"
+    assert executor._result_from_record(job, complete_record(job.run_id, stdout=output))[0] == 0
+    assert not harness_router._usage_path().exists()
+
+
+def test_fly_codex_plan_windows_are_machine_scoped(fly_env):
+    import harness_router
+
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.provider = "codex"
+    job.machine_id = "codex-login"
+    event = {"result": {"rateLimits": {"primary": {
+        "usedPercent": 31, "windowDurationMins": 10080,
+        "resetsAt": int(time.time() + 86400),
+    }}}}
+    assert executor._result_from_record(
+        job, complete_record(job.run_id, stdout=json.dumps(event))
+    )[0] == 0
+    entry = harness_router.fly_usage_entries()["fly:codex:codex-login"]
+    assert entry["windows"][0]["name"] == "weekly_all"
+    assert entry["windows"][0]["used_percent"] == 31
+
+
+def test_fly_usage_snapshot_write_failure_does_not_fail_job(fly_env, monkeypatch):
+    import harness_router
+
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.machine_id = "login-a"
+    monkeypatch.setattr(harness_router, "record_fly_usage", lambda *_: (_ for _ in ()).throw(OSError()))
+    event = {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+        "five_hour": {"utilization": 0.42, "resetsAt": int(time.time() + 3600)},
+    }}}
+    assert executor._result_from_record(
+        job, complete_record(job.run_id, stdout=json.dumps(event))
+    )[0] == 0
 
 
 def test_seam_surfaces_truncation_on_the_result_and_harness_event(fly_env, seam, monkeypatch):
