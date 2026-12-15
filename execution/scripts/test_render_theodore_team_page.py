@@ -187,12 +187,19 @@ def test_unknown_or_missing_state_is_excluded(tmp_path, tags, reason):
 
 
 def test_empty_summary_and_bad_date_are_excluded(tmp_path):
-    fake = FakeNeotoma({tid(1): task("   "), tid(2): task("Informe", due="pronto")})
+    fake = FakeNeotoma(
+        {
+            tid(1): task("   "),
+            tid(2): task("Informe", due="pronto"),
+            tid(3): task("Informe", due="2026-02-31"),
+        }
+    )
     stdout_body(fake, tmp_path)
     report = json.loads((tmp_path / "report.json").read_text())
     assert report["excluded_from_team_page"] == [
         {"entity_id": tid(1), "reason": "empty_summary"},
         {"entity_id": tid(2), "reason": "invalid_due_date"},
+        {"entity_id": tid(3), "reason": "invalid_due_date"},
     ]
 
 

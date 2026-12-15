@@ -47,6 +47,7 @@ There is no scheduler: it runs when asked. Stdlib plus the shared
 from __future__ import annotations
 
 import argparse
+import datetime
 import difflib
 import hashlib
 import html
@@ -248,7 +249,9 @@ def _date_parts(value: str) -> tuple[int, int, int] | None:
     if not match:
         return None
     year, month, day = (int(g) for g in match.groups())
-    if not (1 <= month <= 12 and 1 <= day <= 31):
+    try:
+        datetime.date(year, month, day)
+    except ValueError:
         return None
     return year, month, day
 
