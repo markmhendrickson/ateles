@@ -195,6 +195,7 @@ def test_next_job_waits_for_pending_claim_then_launches(fly_env, monkeypatch):
     first = _fail_the_claim(executor)
     held = executor.ledger.entry(first.run_id)
     clock.now = held["claim_write_at"] + fly_runner.LOGIN_PENDING_WRITE_SECONDS - 5
+    hold_end = held["claim_write_at"] + fly_runner.LOGIN_PENDING_WRITE_SECONDS
     waited = []
 
     async def advance(seconds):
@@ -204,8 +205,26 @@ def test_next_job_waits_for_pending_claim_then_launches(fly_env, monkeypatch):
     executor._sleep = advance
     slow.slow = False
     second = _codex_job()
-    rc, _, _ = asyncio.run(executor.run(second))
+    reserved_at = []
+    lease_deadlines = []
+    reserve = executor.ledger.reserve
+    acquire = executor._acquire_lease
+
+    def capture_reserve(*args, **kwargs):
+        reserved_at.append(kwargs["now"])
+        return reserve(*args, **kwargs)
+
+    async def capture_lease(machine_id, job, deadline):
+        lease_deadlines.append(deadline)
+        return await acquire(machine_id, job, deadline)
+
+    monkeypatch.setattr(executor.ledger, "reserve", capture_reserve)
+    monkeypatch.setattr(executor, "_acquire_lease", capture_lease)
+    rc, _, _ = asyncio.run(asyncio.wait_for(executor.run(second), timeout=2))
     assert rc == 0 and sum(waited) >= 5
+    assert reserved_at == [hold_end]
+    assert lease_deadlines == [hold_end + second.timeout +
+                               fly_runner.APIS_DEADLINE_GRACE_SECONDS]
     assert executor.ledger.entry(first.run_id) is None
     assert fake.calls("POST", "/start")
 

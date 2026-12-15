@@ -3661,10 +3661,10 @@ class FlyExecutor:
         waits behind another process).
 
         Yields ``pause(seconds)``: let go of both locks, sleep, then take
-        them again. Only a caller that still excludes other work on its
-        machine by other means (a live run holding its login lock, lease and
-        reservation) may pause; everything it read before must be read again
-        afterwards. If the pause is cancelled the locks stay released."""
+        them again. A caller may pause while its login lock excludes other
+        launches on that machine, or while a live run holds its login lock,
+        lease and reservation. It must re-read admission state afterwards;
+        cancellation leaves the admission locks released."""
         hold = _AdmissionHold(
             self._admission_lock(),
             self.ledger.path.with_name(self.ledger.path.name + ".admission.lock"),
@@ -3828,6 +3828,7 @@ class FlyExecutor:
         if job.delivery is not None:
             # The deadline the token's life was checked against (#1469).
             max_run = int(delivery_run_seconds(job.timeout))
+        login_id = self.config.login_machines[job.provider] if job.login else ""
         if job.login:
             lock = _login_lock(job.provider, self.config.ledger_path.parent)
             queue_deadline = self._clock() + self.config.queue_max_wait_seconds
@@ -3847,7 +3848,17 @@ class FlyExecutor:
                     _render_wall(self._clock() + 300),
                 ) from None
             launch.lock = lock
-        # After the queue wait, before any token is minted.
+        # A previous claim can remain pending for most of the queue window.
+        # Reconcile before minting or reserving so that wait consumes none of
+        # this job's run budget. The login lock excludes competing launches;
+        # reconciliation re-reads the ledger after each admission pause.
+        if job.login:
+            async with self._admission() as pause:
+                try:
+                    await self._reconcile_login(login_id, job, queue_deadline, pause)
+                except (FlyApiError, httpx.HTTPError) as exc:
+                    raise FlyLaunchError(str(exc) or type(exc).__name__) from None
+        # After the queue and reconciliation waits, before any token is minted.
         self._refuse_if_halted(job)
         if job.delivery is not None:
             # A refused or mismatched mint raises FlyIneligible here, before
@@ -3869,8 +3880,6 @@ class FlyExecutor:
                     job.child_credential_names.append(name)
         async with self._admission() as pause:
             self._refuse_if_halted(job)  # before the reservation
-            # build_job refused a login provider with no machine configured.
-            login_id = self.config.login_machines[job.provider] if job.login else ""
             self.ledger.reserve(self.config, run_id=job.run_id, owner=self.instance_id,
                                 max_run_seconds=max_run, login=job.login, machine_id=login_id,
                                 now=self._clock())  # fmt: skip
@@ -3880,7 +3889,6 @@ class FlyExecutor:
             deadline = started + max_run
             try:
                 if job.login:
-                    await self._reconcile_login(login_id, job, queue_deadline, pause)
                     # Cheap pre-check: an incomplete or busy machine is refused
                     # before even a lease is asked for.
                     pre = await self._read_login_machine(login_id, job)
