@@ -310,6 +310,7 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     CHECKPOINT_SUPERSEDED,
     supersede_checkpoint,
 )
+from lib.daemon_runtime.build_spec import check_build_spec  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import (  # noqa: E402
     TaskStatus,
     complete_task_with_result,
@@ -2932,6 +2933,7 @@ async def _dispatch_task(
     detach_after_accept: bool = False,
     _approved_correction_lifecycle: _ApprovedCorrectionLifecycle | None = None,
     release_key: str = "",
+    entity_created_at: str = "",
 ) -> bool | None:
     """
     Route a task to the appropriate T4 skill and spawn it via a bundled-plan CLI.
@@ -2962,6 +2964,10 @@ async def _dispatch_task(
             re-held and released again through a NEW checkpoint really writes
             instead of replaying the first release's idempotency key, while a
             replay of the SAME checkpoint stays idempotent.
+        entity_created_at: The entity's creation stamp when the caller read it
+            beside the snapshot (the created event's hydrating read). Used only
+            to exempt build tasks filed before the light-spec rule; "" means
+            unknown, and an unknown date does not exempt.
     """
     title = snapshot.get("title", "(untitled)")
     current_status = snapshot.get("status")
@@ -3396,6 +3402,40 @@ async def _dispatch_task(
             "and the task was not deferred — not routing"
         )
         return
+
+    # ── Spec before build: a build task carries a light spec ─────────────────
+    # Operator ruling, 15 Dec 2026. A build (action_type open_or_merge_pr) whose
+    # description lacks a goal, an out-of-scope line and how we will know it
+    # works is not dispatched. Before every status write, so the task stays
+    # exactly as filed (not failed, not blocked); one notice per task names the
+    # missing part, deduped through the notifier's persisted journal so a
+    # redelivery or a restart does not repeat it. `check_build_spec` is pure, so
+    # an update path can call it again once the task is corrected. An approved
+    # release (`gate_override`), a deferred task's re-dispatch
+    # (`build_released`, judged before it was deferred), a correction round and
+    # a task already in the lifecycle are not new builds and are not re-judged.
+    if (
+        not gate_override
+        and trigger != "build_released"
+        and _never_started(current_status)
+        and snapshot.get("task_type") != "existing_pr_correction"
+    ):
+        verdict = check_build_spec(snapshot, _infer_action_type(skill, snapshot),
+                                   created_at=entity_created_at)
+        if not verdict.ok:
+            log.info(
+                f"[{DAEMON_NAME}] task {entity_id!r} is a build without a light "
+                f"spec (missing {', '.join(verdict.missing)}, trigger={trigger}) "
+                "— leaving it as filed, not dispatching"
+            )
+            notifier.send(
+                f"Build task not dispatched — no light spec: {title[:70]}\n"
+                f"  {verdict.reason}\n  task={entity_id}",
+                priority=Priority.WARN,
+                handler=DAEMON_NAME,
+                dedupe_key=f"{DAEMON_NAME}:build-spec-missing:{entity_id}",
+            )
+            return
 
     job = _activity.started(f"routing task {entity_id} → {skill}: {title[:60]}")
 
@@ -6603,6 +6643,7 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier) -> None:
             notifier=notifier,
             snapshot_hydrated=event.hydrated,
             detach_after_accept=True,
+            entity_created_at=getattr(event, "created_at", "") or "",
         )
 
     elif action == "updated":

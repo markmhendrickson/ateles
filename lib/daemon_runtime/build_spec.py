@@ -103,10 +103,13 @@ def required_from(env: dict | None = None) -> date | None:
         return None
 
 
-def created_on(snapshot: dict) -> date | None:
-    """The UTC date the task was created, or None when no stamp is readable."""
-    for name in _CREATED_FIELDS:
-        value = snapshot.get(name)
+def created_on(snapshot: dict, created_at: object = "") -> date | None:
+    """The UTC date the task was created, or None when no stamp is readable.
+
+    ``created_at`` is the entity's own stamp when the caller read it beside the
+    snapshot (Neotoma returns it at the top level, not inside the snapshot); it
+    wins over any creation field the snapshot itself carries."""
+    for value in (created_at, *(snapshot.get(name) for name in _CREATED_FIELDS)):
         if isinstance(value, bool) or value in (None, ""):
             continue
         try:
@@ -155,7 +158,8 @@ _FROM_ENV = object()
 
 
 def check_build_spec(
-    snapshot: dict, action_type: str | None, *, required_from_date: "date | None | object" = _FROM_ENV,
+    snapshot: dict, action_type: str | None, *, created_at: object = "",
+    required_from_date: "date | None | object" = _FROM_ENV,
 ) -> BuildSpecVerdict:
     """Whether a task may be dispatched as far as the light spec is concerned.
 
@@ -168,7 +172,7 @@ def check_build_spec(
     if str(action_type or "").strip().lower() != BUILD_ACTION_TYPE:
         return BuildSpecVerdict(ok=True, applies=False)
     start = required_from() if required_from_date is _FROM_ENV else required_from_date
-    created = created_on(snapshot)
+    created = created_on(snapshot, created_at)
     if start is not None and created is not None and created < start:
         return BuildSpecVerdict(ok=True, applies=False)
 

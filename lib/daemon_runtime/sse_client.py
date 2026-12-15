@@ -87,6 +87,10 @@ class NeotomaEvent:
     # not treat the two alike. See ateles no-owner loop: a 502 during hydration
     # left snapshot={} and Apis escalated a fully-tagged task as unroutable.
     hydrated: bool = False
+    # The entity's own creation stamp from the hydrating read (top-level
+    # ``created_at``, beside ``snapshot``), or "" when the read gave none. Kept
+    # off ``snapshot`` so the snapshot stays exactly what Neotoma computed.
+    created_at: str = ""
 
     @classmethod
     def from_raw(cls, data: dict) -> NeotomaEvent:
@@ -148,6 +152,8 @@ async def hydrate_snapshot(event: NeotomaEvent) -> NeotomaEvent:
         # the top-level "snapshot" key (title, tags, assigned_to, ...).
         snapshot = data.get("snapshot")
         event.snapshot = snapshot if isinstance(snapshot, dict) else {}
+        created_at = data.get("created_at")
+        event.created_at = created_at if isinstance(created_at, str) else ""
         # The read succeeded, so the snapshot — even an empty one — is what
         # Neotoma holds. Only now may a caller route on its absence of fields.
         event.hydrated = True
