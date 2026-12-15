@@ -2140,7 +2140,7 @@ async def test_missing_task_does_not_claim_release(monkeypatch, release_store):
 
 
 @pytest.mark.asyncio
-async def test_task_without_route_blocks_without_claiming_release(
+async def test_task_without_route_keeps_existing_hold_without_reporting_release(
     monkeypatch, release_store
 ):
     records, brief_id, task_id = release_store
@@ -2177,7 +2177,10 @@ async def test_task_without_route_blocks_without_claiming_release(
 
     result = await _resolve(brief_id, "approve")
 
-    assert records[task_id]["snapshot"]["status"] == "blocked"
+    # This task was already held before approval. The no-owner path may block
+    # newly filed tasks, but must preserve a hold and its existing reason.
+    assert records[task_id]["snapshot"]["status"] == "awaiting_approval"
+    assert records[task_id]["snapshot"]["blocked_reason"] == "waiting for operator approval"
     assert records[brief_id]["snapshot"]["resolved_dispatched"] is True
     assert "re-dispatched" not in result["action_taken"]
 

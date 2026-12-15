@@ -28,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apis  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
+_REAL_STATUS_REREAD = apis._task_status_still
+
 
 class _Notifier:
     """Captures sends so the test can count PAGES, not log lines."""
@@ -493,6 +495,7 @@ def test_unroutable_task_preserves_existing_status_and_reason(_world, status):
 
 
 def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
         "status": "pending", "blocked_reason": "reason added during dispatch",
     })
@@ -503,6 +506,7 @@ def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monke
 
 @pytest.mark.parametrize("assignee", ["Platform lead", "operator"])
 def test_unroutable_task_does_not_block_new_owner(_world, monkeypatch, assignee):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
         "status": "pending", "assigned_to": assignee, "tags": [],
     })
