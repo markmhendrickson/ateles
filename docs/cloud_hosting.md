@@ -247,6 +247,13 @@ unreadable ledger state refuses admission. The ledger is an estimate for this
 dispatcher, not a provider invoice or proof that a billing alert exists.
 A provider billing alert is a separate backstop, not the admission mechanism.
 
+Delivering builds may wait for a login machine for up to the larger of
+`APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS` (default 21600 seconds, range 1–86400)
+and `APIS_FLY_QUEUE_MAX_WAIT_SECONDS` (default 1800 seconds). Lens reviews
+and other jobs retain the ordinary queue limit. Invalid values disable Fly
+admission before a delivery token is minted. The task watchdog covers the
+longer queue wait before treating an in-flight build as stalled.
+
 Fly jobs may have their own execution timeout, `APIS_FLY_DISPATCH_TIMEOUT`
 (seconds), without widening `APIS_DISPATCH_TIMEOUT`, which every local run
 keeps. Unset, a Fly job uses the shared timeout exactly as before. Set, a Fly

@@ -128,6 +128,7 @@ DEFAULT_MONTHLY_BUDGET_USD = 20.0
 DEFAULT_MAX_MACHINES_PER_DAY = 50
 DEFAULT_MAX_CONCURRENT = 3
 DEFAULT_QUEUE_MAX_WAIT_SECONDS = 1800
+DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS = 21600
 # The longest dispatch timeout a Fly job may carry.
 MAX_JOB_TIMEOUT_SECONDS = 6 * 3600
 # The largest number any accounting record may hold (dollars, timestamps,
@@ -479,6 +480,8 @@ LIMITS: tuple[Limit, ...] = (
     Limit("APIS_FLY_MAX_CONCURRENT", "max_concurrent", int, 1, 50, DEFAULT_MAX_CONCURRENT),
     Limit("APIS_FLY_QUEUE_MAX_WAIT_SECONDS", "queue_max_wait_seconds", int, 1, 86400,
           DEFAULT_QUEUE_MAX_WAIT_SECONDS),
+    Limit("APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS", "build_queue_max_wait_seconds", int, 1,
+          86400, DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS),
     Limit("APIS_FLY_RATE_PER_HOUR_USD", "rate_per_second_usd", float, 0.0001, 100.0,
           DEFAULT_RATE_PER_HOUR_USD, scale=3600),
     Limit("APIS_FLY_STORAGE_GB_MONTH_USD", "storage_gb_month_usd", float, 0.001, 10.0,
@@ -684,6 +687,7 @@ class FlyConfig:
     ledger_path: Path = Path.home() / ".config" / "ateles" / "fly-runner-ledger.json"
     login_machines: dict[str, str] = field(default_factory=dict)
     queue_max_wait_seconds: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS
+    build_queue_max_wait_seconds: int = DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS
     local_fallback: bool = True
     github_app_prefix: str = "ATELES_REVIEWER_APP"
     extra_probe_env_names: tuple[str, ...] = ()
@@ -3830,6 +3834,9 @@ class FlyExecutor:
             max_run = int(delivery_run_seconds(job.timeout))
         if job.login:
             lock = _login_lock(job.provider, self.config.ledger_path.parent)
+            queue_wait = self.config.queue_max_wait_seconds
+            if job.delivery is not None:
+                queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
             try:
                 # FIFO within this process (asyncio.Lock wakes waiters in
                 # arrival order); another process's job is waited out on the
@@ -3837,12 +3844,12 @@ class FlyExecutor:
                 # every process (a build that stands aside for a review queued
                 # in THIS process rejoins the back of this process's queue).
                 # Queue time does not count against the dispatch timeout.
-                await lock.acquire(timeout=self.config.queue_max_wait_seconds,
+                await lock.acquire(timeout=queue_wait,
                                    review=is_lens_review_role(job.role))
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
-                    f"{self.config.queue_max_wait_seconds}s",
+                    f"{queue_wait}s",
                     _render_wall(self._clock() + 300),
                 ) from None
             launch.lock = lock
