@@ -41,6 +41,8 @@ ALLOWLIST: dict[str, str] = {
     "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('deliveries', {})":
         'an older pre-delivery ledger has no bindings; present malformed bindings fail closed',
 
+    'execution/daemons/apis/fly_runner.py:FlyExecutor._pending_login_hold_until:return None':
+        'None is "no validated pending claim to wait out": its caller then refuses with 409, so it fails closed',
     'execution/daemons/apis/fly_runner.py:FlyExecutor._lease_for_cleanup:return None':
         'None is "no usable lease": the machine is left alone and the reservation kept',
     'execution/daemons/apis/fly_runner.py:FlyExecutor._settle_from_github:return None':
