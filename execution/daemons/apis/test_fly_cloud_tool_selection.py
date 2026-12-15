@@ -897,6 +897,13 @@ def test_a_role_not_named_is_unchanged(logins, monkeypatch, value):
     _assert_no_neotoma_tools(_build(role_tools=WEB_READ))
 
 
+def test_unlisted_role_keeps_byte_identical_built_command(logins, monkeypatch):
+    monkeypatch.delenv(SWITCH, raising=False)
+    before = _build(role_tools=WEB_READ).argv
+    monkeypatch.setenv(SWITCH, "someone-else")
+    assert _build(role_tools=WEB_READ).argv == before
+
+
 def test_a_named_role_gets_the_proxy_with_only_its_reads(logins, web_reads_on):
     job = _build(role_tools=WEB_READ)
     assert job.neotoma_mcp == "proxy"

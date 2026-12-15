@@ -2395,11 +2395,10 @@ def cloud_neotoma_tools_allowed(provider: str, role_tools: Any) -> bool:
         for tool in role_tools)
 
 
-# Operator ruling 2026-12-10: a Fly job may hold Neotoma read tools beside web
-# search. The variable below is a comma-separated list of exact, lowercase role
-# names (read at each build); only a named role can get the class. Unset,
-# empty, or any malformed entry (a wildcard, "all", "1", a space, an empty
-# item) means no role. A role with a shell never gets Neotoma tools, named or not.
+# Operator ruling 2026-12-15: a web-capable role may get scoped Neotoma reads
+# only with web disabled for that job. This historical variable names the
+# eligible roles; it does not turn the feature on by itself. Unset, empty, or
+# malformed values name no role. A role with a shell never qualifies.
 CLOUD_WEB_NEOTOMA_READS_ENV = "APIS_FLY_CLOUD_WEB_NEOTOMA_READS"
 _CLOUD_WEB_READS_ROLE = re.compile(r"[a-z][a-z0-9_-]*")
 # Words that read as an on/off or catch-all setting, never a role name.
@@ -2509,8 +2508,9 @@ def cloud_web_neotoma_reads_enabled(role: str) -> bool:
 
 
 def cloud_web_neotoma_shipped_tools(provider: str, role_tools: Any) -> tuple[str, ...]:
-    """The tool rules a web-with-reads job ships (no repeats, role order), or
-    ``()`` when the role does not qualify.
+    """The historical web-with-reads eligibility list (no repeats, role order),
+    or ``()`` when the role does not qualify. The scoped job ships only the
+    type-bearing Neotoma subset and file readers; it omits web tools.
 
     Shipped: bare ``Read``/``Grep``/``Glob``/``LS``, bare ``WebSearch``/
     ``WebFetch``, and each of the role's Neotoma tools named in
@@ -3028,9 +3028,8 @@ def build_job(
         and not owns_pending_gate and mcp_config_slot(cmd, mcp_config_path) is not None
         and scoped_no_network_names
     )
-    # Web search with Neotoma reads (off unless the operator switched it on):
-    # through the signing proxy only, where the role was granted Neotoma tools
-    # and the command has a slot. Only the read subset ships.
+    # A web-capable role may use the scoped signing proxy only when explicitly
+    # named in the environment. Its web tools are removed from the child.
     web_read_names: tuple[str, ...] = ()
     if (not tools_allowed and named_types and cloud_web_neotoma_reads_enabled(role) and jwk_text
             and neotoma_tools_granted and not owns_pending_gate
@@ -3074,10 +3073,8 @@ def build_job(
     base_url = os.environ.get("NEOTOMA_BASE_URL", "").strip().rstrip("/")
     if not base_url.startswith("https://"):
         raise FlyIneligible("NEOTOMA_BASE_URL must be an https URL for a Fly run")
-    # A role that is to be given its Neotoma tools goes to Fly only when they
-    # can be given there: through the signing proxy with a key Neotoma admits,
-    # or the legacy own token on Claude. A job that gets none (seated, or see
-    # `cloud_neotoma_tools_allowed`) is never ineligible for lack of them.
+    # A role given Neotoma reads uses only the signing proxy with an admitted
+    # key. Jobs with no named types retain no child Neotoma connection.
     if neotoma_tools_granted and not owns_pending_gate:
         if give_neotoma_tools:
             # Both paths give the tools through the CLI's MCP config slot,

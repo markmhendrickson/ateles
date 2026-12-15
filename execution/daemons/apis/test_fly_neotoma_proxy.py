@@ -275,11 +275,12 @@ def test_granted_tool_is_signed_and_forwarded():
     assert upstream_requests[0][3]["signature"] == SIGNATURE["signature"]
 
 
-def test_scoped_proxy_refuses_unnamed_entity_type_before_signing():
-    body = (b'{"jsonrpc":"2.0","id":7,"method":"tools/call",'
-            b'"params":{"name":"retrieve_entities","arguments":{"entity_type":"private_note"}}}')
+@pytest.mark.parametrize("name", ["retrieve_entities", "retrieve_entity_by_identifier"])
+def test_scoped_proxy_refuses_unnamed_entity_type_before_signing(name):
+    body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                       "params": {"name": name, "arguments": {"entity_type": "private_note"}}}).encode()
     status, _, sign_calls, upstream_requests = _in_memory_mcp_request(
-        body, ("retrieve_entities",), allowed_entity_types=("task",))
+        body, (name,), allowed_entity_types=("task",))
     assert status == 403
     assert sign_calls == upstream_requests == []
 
