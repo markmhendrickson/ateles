@@ -493,6 +493,63 @@ def _audit():
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+@pytest.mark.parametrize("case, allowed", [
+    ("forward", True), ("rewrite", False), ("foreign", False),
+    ("github", False), ("closed", False), ("base", False),
+    ("in_flight", False),
+])
+def test_stale_correction_requires_verified_forward_history(monkeypatch, case, allowed):
+    """The observable dispatch and audit, not just a qualifying predicate."""
+    _seed(commit=_PUSHED)
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr",
+                        lambda **kw: None)
+    monkeypatch.setattr(delivery, "_live_forward_evidence", lambda *a, **k: (
+        {"ancestry": "ahead", "authors": "allowed", "paths": "safe",
+         "pr": "open_same_branch_base", "task_head": "live_head", "jobs": "none"}
+        if case == "forward" else None))
+    launched, refused = _dispatch(_plan(_OTHER))
+    assert bool(launched) is allowed
+    assert bool(refused) is not allowed
+    if allowed:
+        (event,) = _audit()
+        assert event["verified_conditions"]["ancestry"] == "ahead"
+    else:
+        assert _audit() == []
+
+
+@pytest.mark.parametrize("case, allowed", [
+    ("forward", True), ("rewrite", False), ("foreign", False),
+    ("github", False), ("closed", False), ("base", False),
+    ("in_flight", False),
+])
+def test_live_forward_evidence_fails_closed(monkeypatch, case, allowed):
+    import lib.daemon_runtime.artifact_resolver as resolver
+
+    def pr(**kwargs):
+        return "closed or changed" if case in {"closed", "base"} else None
+
+    monkeypatch.setattr(resolver, "read_back_delivered_pr", pr)
+
+    def github(_repo, path, _token):
+        if "/compare/" in path:
+            return {"status": "diverged" if case == "rewrite" else "ahead",
+                    "behind_by": 1 if case == "rewrite" else 0,
+                    "ahead_by": 1,
+                    "commits": [{"sha": _OTHER,
+                                 "author": {"login": "stranger" if case == "foreign"
+                                            else "owner"}}]}
+        return {"files": [{"filename": ".github/workflows/check.yml" if case == "github"
+                            else "README.md"}]}
+
+    monkeypatch.setattr(delivery, "_github_json", github)
+    if case == "in_flight":
+        monkeypatch.setattr(delivery, "_delivery_ledger", lambda: type("Ledger", (), {
+            "snapshot": lambda self: {"in_flight": {"other": {"owner": "owner"}}}})())
+    entry = {"commit": _PUSHED}
+    result = delivery._live_forward_evidence(_plan(_OTHER), entry, lambda _: "inert-token")
+    assert (result is not None) is allowed
+
+
 @pytest.mark.parametrize("status", ["updated", "pr_failed"])
 def test_settled_correction_on_the_pushed_commit_is_superseded_and_audited(status):
     _seed(status=status)

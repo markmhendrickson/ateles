@@ -1434,7 +1434,9 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
             return SkillResult(skill, False, None, "", "", error=reason,
                                fly_delivery_status="unknown")  # fmt: skip
 
-        result = await build_delivery.run_fly_delivery(plan, launch, refused)
+        result = await build_delivery.run_fly_delivery(
+            plan, launch, refused,
+            token_provider=(lambda repo: _token_for_agent_on_repo(skill, repo)) if target else None)
         # A correction is dispatched to one provider at a time. When Fly refused
         # that provider before anything launched, for a reason that is the
         # provider alone, and this attempt's own prelaunch receipt was proven
@@ -1461,7 +1463,9 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
             log.warning(f"[{DAEMON_NAME}] {skill} task {entity_id}: Fly cannot run "
                         f"{result.provider} for this correction ({result.error}); "
                         f"trying {result.fly_next_providers[0]} on Fly")
-            result = await build_delivery.run_fly_delivery(plan, launch, refused)
+            result = await build_delivery.run_fly_delivery(
+                plan, launch, refused,
+                token_provider=(lambda repo: _token_for_agent_on_repo(skill, repo)) if target else None)
             if result is not None:
                 result.attempted_providers = (
                     *refused_providers,

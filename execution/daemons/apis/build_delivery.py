@@ -47,6 +47,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -1011,7 +1012,8 @@ def _delivery_ledger():
 # The supported operator action that clears one delivery receipt (dry run by
 # default; see fly_delivery_receipt.py). The only automatic replacement is
 # ``_supersede_settled_correction``: a settled existing-PR correction whose
-# pushed commit is the exact head the next correction was declared against.
+# pushed commit is the exact head the next correction was declared against,
+# or its stale commit has a fresh, audited forward-only remote proof.
 FLY_RECEIPT_COMMAND = "python3 execution/daemons/apis/fly_delivery_receipt.py"
 
 # Existing-PR correction outcomes whose recorded commit is a push the runner
@@ -1080,6 +1082,114 @@ def supersedable_correction(plan: "FlyDeliveryPlan", stored: str, entry: dict) -
             and str(admitted.get("pr_number")) == str(target.number)
             and admitted.get("branch") == target.branch
             and admitted.get("base_branch") == target.base_branch)
+
+
+def _stale_correction_candidate(plan: FlyDeliveryPlan, stored: str, entry: dict) -> bool:
+    """Only a settled correction of this PR can seek a live forward proof."""
+    target, admitted = plan.target, entry.get("existing_pr")
+    commit = entry.get("commit")
+    return bool(target and canonical_key(stored) == canonical_key(plan.key)
+                and isinstance(entry.get("status"), str)
+                and entry["status"] in SUPERSEDABLE_CORRECTION_STATUSES
+                and entry.get("kind") != "lens" and isinstance(admitted, dict)
+                and isinstance(commit, str) and _FULL_SHA_RE.fullmatch(commit)
+                and isinstance(target.head_sha, str) and _FULL_SHA_RE.fullmatch(target.head_sha)
+                and commit != target.head_sha and commit != admitted.get("head_sha")
+                and str(admitted.get("pr_number")) == str(target.number)
+                and admitted.get("branch") == target.branch == entry.get("branch")
+                and admitted.get("base_branch") == target.base_branch)
+
+
+def _github_json(repo: str, path: str, token: str) -> object:
+    """One remote GitHub read; no credential or provider output enters an error."""
+    proc = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+                          timeout=30, check=False,
+                          env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token})
+    if proc.returncode:
+        raise ValueError("GitHub history could not be read")
+    return json.loads(proc.stdout)
+
+
+def _live_forward_evidence(plan: FlyDeliveryPlan, entry: dict, token_provider) -> dict | None:
+    """Prove the old commit is in the live PR's forward-only remote history."""
+    target = plan.target
+    if target is None or token_provider is None:
+        return None
+    try:
+        token = token_provider(plan.repository)
+        if not isinstance(token, str) or not token:
+            return None
+        from lib.daemon_runtime.artifact_resolver import read_back_delivered_pr
+        if read_back_delivered_pr(repo=plan.repository, number=target.number,
+                                  base=target.base_branch, branch=target.branch,
+                                  commit=target.head_sha, attempts=1, require_open=True,
+                                  token_provider=lambda _: token):
+            return None
+        old, head = entry["commit"], target.head_sha
+        prefix = f"repos/{plan.repository}"
+        commits = []
+        for page in range(1, 12):
+            result = _github_json(plan.repository,
+                f"{prefix}/compare/{old}...{head}?per_page=100&page={page}", token)
+            if not isinstance(result, dict) or result.get("status") != "ahead" or result.get("behind_by") != 0:
+                return None
+            rows, total = result.get("commits"), result.get("ahead_by")
+            if not isinstance(rows, list) or not isinstance(total, int) or total < 1 or total > 1000:
+                return None
+            commits.extend(rows)
+            if len(commits) >= total:
+                if len(commits) != total:
+                    return None
+                break
+        else:
+            return None
+        import swarm_dispatch
+        owner = plan.repository.split("/", 1)[0].casefold()
+        allowed = {owner, "ateles-agent", *(s.casefold() for s in swarm_dispatch.AGENT_GITHUB_LOGIN.values())}
+        for row in commits:
+            if not isinstance(row, dict) or not isinstance(row.get("sha"), str):
+                return None
+            author = row.get("author")
+            if not isinstance(author, dict) or str(author.get("login", "")).casefold() not in allowed:
+                return None
+            sha = row["sha"]
+            if not _FULL_SHA_RE.fullmatch(sha):
+                return None
+            for page in range(1, 32):
+                detail = _github_json(plan.repository,
+                    f"{prefix}/commits/{sha}?per_page=100&page={page}", token)
+                files = detail.get("files") if isinstance(detail, dict) else None
+                if not isinstance(files, list):
+                    return None
+                for file in files:
+                    name = file.get("filename") if isinstance(file, dict) else None
+                    previous = file.get("previous_filename") if isinstance(file, dict) else None
+                    if (not isinstance(name, str) or _protected_supersession_path(name)
+                            or (previous is not None and (not isinstance(previous, str)
+                                                          or _protected_supersession_path(previous)))):
+                        return None
+                if len(files) < 100:
+                    break
+            else:
+                return None
+        if _delivery_ledger().snapshot().get("in_flight"):
+            return None
+        return {"ancestry": "ahead", "authors": "allowed", "paths": "safe",
+                "pr": "open_same_branch_base", "task_head": "live_head", "jobs": "none"}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        return None
+
+
+def _protected_supersession_path(name: str) -> bool:
+    parts = name.split("/")
+    if name.startswith(".github/"):
+        return True
+    return any(part in {"review_panel.py", "swarm_dispatch.py", "apis.py",
+                        "gate_sign_off.py", "approval.py", "lens_authors.py",
+                        "github_app_token.py", "build_delivery.py", "fly_runner.py",
+                        "fly_delivery_receipt.py"}
+               or "approval" in part or "review" in part or "gate" in part
+               for part in parts)
 
 
 def _undelivered_correction_settled(target: "ExistingPRTarget", entry: dict, admitted: dict) -> bool:
@@ -1520,8 +1630,8 @@ def fly_delivery_recovery(key: str, *, existing_pr: bool = False) -> str:
         + ("4. Only after fresh current task/target/checkpoint and target-policy qualification may a permitted existing-PR dispatch proceed. Clearing does not renew exhausted/noop attempts.\n"
          if existing_pr else "4. Only then re-dispatch.\n")
         + ("Until the receipt is cleared, any re-dispatch is refused (except a further "
-           "correction declared against the exact commit a settled updated or pr_failed "
-           "run recorded, once that commit is the PR's live head) and nothing falls back "
+           "correction on a settled receipt's exact admitted head or one with a verified "
+           "safe forward move of the live PR head) and nothing falls back "
            "to the local path." if existing_pr else
            "Until the receipt is cleared, any re-dispatch is refused and nothing falls back "
            "to the local path.")
@@ -1580,7 +1690,8 @@ def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=Non
         return reason
     probe = FlyDeliveryPlan(repository="", branch=target.branch, base_branch=target.base_branch,
                             key=receipt_key, issue_number=None, target=target)
-    if len(matches) == 1 and supersedable_correction(probe, *matches[0]):
+    if len(matches) == 1 and (supersedable_correction(probe, *matches[0])
+                              or _stale_correction_candidate(probe, *matches[0])):
         return ""
     return reason
 
@@ -1616,7 +1727,7 @@ def _reservation_entry(plan: FlyDeliveryPlan, token: str) -> dict:
                 **({"associated_keys": [canonical_key(plan.source_key)]} if plan.source_key else {})} if plan.target else {})}
 
 
-def _supersede_settled_correction(plan: FlyDeliveryPlan) -> str | None:
+def _supersede_settled_correction(plan: FlyDeliveryPlan, token_provider=None) -> str | None:
     """Replace a settled existing-PR correction receipt with this dispatch's
     reservation when ``supersedable_correction`` holds, and return the new
     token. None: the receipt does not qualify (the caller refuses as before).
@@ -1639,13 +1750,41 @@ def _supersede_settled_correction(plan: FlyDeliveryPlan) -> str | None:
         found = _stored_receipt(key, ledger.delivery_receipts())
     except fly_runner.FlyLedgerError as exc:
         raise ValueError(str(exc)) from None
-    if found is None or not supersedable_correction(plan, *found):
+    if found is None:
         return None
     stored, expected = found
+    exact = supersedable_correction(plan, stored, expected)
+    stale = _stale_correction_candidate(plan, stored, expected)
+    if not exact and not stale:
+        return None
+    verified = _live_forward_evidence(plan, expected, token_provider) if stale else None
+    if stale and verified is None:
+        return None
     token = _new_token()
     entry = _reservation_entry(plan, token)
 
     def audit() -> None:
+        if stale:
+            from lib.daemon_runtime.artifact_resolver import read_back_delivered_pr
+            if read_back_delivered_pr(repo=plan.repository, number=plan.target.number,
+                                      base=plan.target.base_branch, branch=plan.target.branch,
+                                      commit=plan.target.head_sha, attempts=1, require_open=True,
+                                      token_provider=token_provider):
+                raise ValueError("the live PR moved before receipt replacement")
+            audit_file = fly_delivery_receipt.audit_path(ledger)
+            if audit_file.exists():
+                for line in audit_file.read_text().splitlines():
+                    prior = json.loads(line)
+                    if not isinstance(prior, dict):
+                        raise ValueError("the supersession audit is malformed")
+                    if (prior.get("action") == "supersede_delivery_receipt"
+                            and prior.get("key") == stored
+                            and prior.get("run_id") == expected.get("run_id")
+                            and prior.get("commit") == expected.get("commit")
+                            and isinstance(prior.get("superseded_by"), dict)
+                            and prior["superseded_by"].get("head_sha") == plan.target.head_sha):
+                        raise ValueError("this receipt was already superseded for the live head")
+            verified["previous_supersession"] = "none_for_receipt_and_head"
         fly_delivery_receipt._append_audit(ledger, {
             "by": "apis", "action": "supersede_delivery_receipt", "stage": "superseding",
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1656,10 +1795,13 @@ def _supersede_settled_correction(plan: FlyDeliveryPlan) -> str | None:
             # The removed receipt was a correction: its key names the correction
             # task, never the parent, so readers skip this line's source_task.
             **({"correction": True} if isinstance(expected.get("existing_pr"), dict) else {}),
-            "superseded_by": {"key": key, "head_sha": plan.target.head_sha}})
+            "superseded_by": {"key": key, "head_sha": plan.target.head_sha},
+            "verified_conditions": verified if verified is not None else {
+                "receipt_commit": "admitted_live_head"}})
 
     try:
-        won = ledger.supersede_delivery(stored, expected, key, entry, before=audit)
+        won = ledger.supersede_delivery(stored, expected, key, entry, before=audit,
+                                        require_no_in_flight=stale)
     except fly_runner.FlyLedgerError as exc:
         raise ValueError(str(exc)) from None
     return token if won else ""
@@ -1689,7 +1831,7 @@ def _release_delivery(plan: FlyDeliveryPlan, token: str) -> bool:
     return _delivery_ledger().release_delivery(canonical_key(plan.key), token)
 
 
-async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
+async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked, *, token_provider=None):
     """Run *launch* (the builder's ``run_skill`` call with the delivery spec)
     under the durable record. Returns the dispatch's SkillResult, ``blocked(
     reason)`` when a delivery for this key is already recorded, or None when
@@ -1702,14 +1844,13 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
     cleared and another dispatch reserved the key) changes nothing, and never
     falls back to the local path.
 
-    One recorded receipt does not refuse: a settled correction of the same
-    existing PR whose pushed commit is exactly this correction's admitted head
-    (``supersedable_correction``) is replaced by this dispatch's reservation,
-    with the old receipt's identity audited first."""
+    A settled correction of the same PR may be replaced when its pushed commit
+    is the admitted head, or when live remote history proves a safe forward move.
+    The old receipt's identity and the checked conditions are audited first."""
     reason = fly_delivery_blocker(plan.key)
     if reason:
         try:
-            token = _supersede_settled_correction(plan)
+            token = await asyncio.to_thread(_supersede_settled_correction, plan, token_provider)
         except (OSError, ValueError):
             return blocked("the settled correction receipt could not be replaced with certainty; "
                            "not launching. " + reason)
