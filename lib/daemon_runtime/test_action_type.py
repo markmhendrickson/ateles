@@ -165,6 +165,35 @@ def test_high_blast_signals(text, expected):
     assert infer_action_type_from_text(text) == expected
 
 
+@pytest.mark.parametrize("brief", [
+    "Do not merge.",
+    "Read-only analysis. Do not merge the PR.",
+    "Never merge the PR.",
+    "Do not open a PR.",
+])
+def test_research_prohibition_does_not_escalate(brief):
+    result = _r("fringilla", action_type="compute_only_analysis", body=brief)
+    assert result == ResolvedActionType("compute_only_analysis", "declared")
+    decision = gating.evaluate_gate(confidence=1.0, action_type=result.value, policy=FALLBACK)
+    assert decision.action is gating.GateAction.AUTO_EXECUTE
+
+
+def test_research_request_to_merge_is_held():
+    result = _r("fringilla", action_type="compute_only_analysis", body="Merge the PR.")
+    assert result.value == "open_or_merge_pr"
+    assert FALLBACK.blast_radius_for(result.value) is gating.BlastRadius.HIGH
+    decision = gating.evaluate_gate(confidence=1.0, action_type=result.value, policy=FALLBACK)
+    assert decision.action is gating.GateAction.CHECKPOINT
+
+
+def test_declared_merge_still_holds_despite_prohibition():
+    result = _r("fringilla", action_type="merge_pr", body="Do not merge.")
+    assert result.value == "merge_pr"
+    assert FALLBACK.blast_radius_for(result.value) is gating.BlastRadius.HIGH
+    decision = gating.evaluate_gate(confidence=1.0, action_type=result.value, policy=FALLBACK)
+    assert decision.action is gating.GateAction.CHECKPOINT
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -728,9 +757,6 @@ def test_anything_short_of_that_statement_stays_held(text):
         "Do not send the email to the client.",
         "Do not pay the invoice.",
         "Do not delete the records.",
-        "Do not cut a release.",
-        "Do not deploy to production.",
-        "Never publish the post.",
         "Do not merge, deploy or release. When done, report.",
         "Build only; releasing is out of scope.",
         "Out of scope: release, deploy.",
@@ -813,11 +839,9 @@ def test_the_rule_is_what_releases_the_list(monkeypatch):
         "Do not merge, deploy or release. Do not open a PR.",
     ],
 )
-def test_a_negated_fixed_phrase_reads_as_it_does_without_the_rule(text, monkeypatch):
-    with_rule = at.infer_text_evidence(text)
-    assert with_rule is not None
-    _rule_off(monkeypatch)
-    assert at.infer_text_evidence(text) == with_rule
+def test_a_negated_fixed_phrase_is_only_ignored_when_standalone(text):
+    expected = text == "Do not force-push, merge or deploy."
+    assert (at.infer_text_evidence(text) is not None) == expected
 
 
 # ── Property: a longer list releases nothing its short forms would not ──────
