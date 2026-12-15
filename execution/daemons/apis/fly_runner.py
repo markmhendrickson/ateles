@@ -2434,7 +2434,7 @@ def cloud_web_neotoma_reads_roles() -> frozenset[str]:
 
 def browser_roles() -> frozenset[str]:
     """Explicit roles that may receive an isolated read-only browser."""
-    raw = os.environ.get(FLY_BROWSER_ROLES_ENV, "")
+    raw = os.environ.get(FLY_BROWSER_ROLES_ENV)
     if not raw:
         return frozenset()
     names = raw.split(",")

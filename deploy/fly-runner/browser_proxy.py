@@ -67,7 +67,10 @@ class BrowserPolicy:
             raise BrowserDenied("browser DNS lookup returned no addresses")
         addresses = []
         for family, kind, proto, _, addr in rows:
-            ip = ipaddress.ip_address(addr[0])
+            try:
+                ip = ipaddress.ip_address(addr[0])
+            except (ValueError, IndexError, TypeError):
+                raise BrowserDenied("browser DNS answer was malformed") from None
             if not ip.is_global:
                 raise BrowserDenied("browser DNS resolved to a non-public address")
             addresses.append((family, kind, proto, addr))

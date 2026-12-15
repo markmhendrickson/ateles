@@ -10,9 +10,10 @@ admit nobody. The individual dispatch must also pass `browser` with
 job. A browser request is admitted only for a Fly read-only job without a
 repository delivery. A rejected request never falls back to a local job.
 
-The default is `origins: []`: the agent serves the checked-out repository on
-`127.0.0.1:<loopback_port>` and measures that page. It can start the repository's
-existing build or dev server in the foreground of its job and connect using
+The default is `origins: []`: the read-only agent clones its repository with
+its existing read-class GitHub access, builds or serves those files on
+`127.0.0.1:<loopback_port>`, and measures that page. It can start the repository's
+existing build or dev server within its job and connect using
 Playwright's Python `chromium.connect_over_cdp(os.environ["ATELES_BROWSER_CDP_URL"])`.
 The runner creates a fresh browser profile and supplies no cookies or browser
 credentials. `ATELES_BROWSER_CDP_URL` appears only in an enabled job. The
@@ -64,7 +65,8 @@ only and must not expose the runner's control endpoints.
 The runner refuses the CLI when the browser contract is malformed, the UID or
 firewall is unavailable, the proxy fails, Chromium fails to start, or the CDP
 endpoint does not become ready. Failure does not silently launch an unguarded
-browser. DNS errors and any non-public result refuse the request. A redirect
+browser. Chromium's sandbox is not disabled; if it cannot start in the Fly
+guest, the job is refused. DNS errors and any non-public result refuse the request. A redirect
 is checked as a new request. Process exit kills Chromium, closes the proxy,
 removes the per-job firewall rules, and deletes the profile. Fly Machines are
 one-shot; an interrupted cleanup ends with machine termination. The image

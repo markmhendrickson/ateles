@@ -107,6 +107,23 @@ def test_named_host_resolving_to_metadata_is_refused(monkeypatch):
         proxy.BrowserPolicy(("preview.example",), 8765).resolve("preview.example")
 
 
+def test_proxy_start_failure_refuses_browser(monkeypatch):
+    import os
+    import pwd
+    from types import SimpleNamespace
+
+    proxy = _browser_module()
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=10002, pw_gid=10002))
+
+    def unavailable(_policy):
+        raise OSError("socket unavailable")
+
+    monkeypatch.setattr(proxy, "_Server", unavailable)
+    with pytest.raises(proxy.BrowserDenied, match="isolation could not"):
+        proxy.BrowserSession(proxy.BrowserPolicy((), 8765)).start()
+
+
 def test_proxy_serves_loopback_and_refuses_redirect_target():
     proxy = _browser_module()
 
@@ -150,5 +167,5 @@ def test_proxy_serves_loopback_and_refuses_redirect_target():
 def test_browser_is_baked_into_image_not_installed_by_runner():
     docker = (ROOT / "deploy" / "fly-runner" / "Dockerfile").read_text()
     runner = (ROOT / "deploy" / "fly-runner" / "run_job.py").read_text()
-    assert "playwright==" in docker and "playwright install chromium" in docker
+    assert "playwright==" in docker and "playwright install --with-deps chromium" in docker
     assert "playwright install" not in runner
