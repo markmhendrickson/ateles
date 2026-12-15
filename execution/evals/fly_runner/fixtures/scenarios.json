@@ -70,7 +70,7 @@
     },
     {
       "id": "shared_role_token_uses_aauth_key_without_shipping_bearer",
-      "description": "The role token matches the shared daemon bearer, so the Fly job ships only its AAuth key: Neotoma admits the key, the child's Neotoma MCP server is the runner's signing proxy (never a bearer), and the runner signs its result record with that key. The discarded token name remains in the forbidden-environment probe.",
+      "description": "The role token matches the shared daemon bearer, so the Fly job ships only its AAuth key. With no entity types named, the child has no Neotoma MCP server; the runner signs its result record with the key. The discarded token name remains in the forbidden-environment probe.",
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
         "LANIUS_NEOTOMA_TOKEN": "eval-shared-daemon-bearer-0001"
@@ -107,11 +107,12 @@
         "machine_gone": true,
         "key_only_no_agent_mcp": true,
         "dispatch_events": [
-          "launch"
+          "launch",
+          "key_only_notice"
         ],
         "result_record_aauth_key": true,
         "probe_env_contains": "LANIUS_NEOTOMA_TOKEN",
-        "job_neotoma_mcp": "proxy"
+        "job_neotoma_mcp": ""
       }
     },
     {
@@ -163,8 +164,8 @@
       }
     },
     {
-      "id": "key_only_job_without_the_signing_proxy_runs_locally_before_any_request",
-      "description": "A key-only job granted Neotoma tools, on a provider the runner's signing proxy does not serve, is not eligible for Fly: nothing is sent to Fly or minted, and the opted-in dispatch runs locally with its normal tools instead of on Fly without them.",
+      "id": "unscoped_key_only_job_runs_without_the_signing_proxy",
+      "description": "A job naming no entity types runs on Fly without a Neotoma proxy even when the provider proxy set is empty. The child has no Neotoma MCP server and the runner signs its result with the role key.",
       "neotoma_proxy_providers": [],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
@@ -174,7 +175,7 @@
       "github_app": "configured",
       "fly": {
         "wait": "ok",
-        "record": null
+        "record": {"exit_code": 0, "stdout": "FLY KEY FALLBACK OK\n"}
       },
       "args": [
         "--action-class",
@@ -190,14 +191,15 @@
       "expect": {
         "exit": 0,
         "ok": true,
-        "stdout_contains": "LOCAL GATE_INHERITANCE: clear",
-        "local_cli_ran": true,
-        "fly_requests": 0,
-        "machines_created": 0,
-        "minted": 0,
+        "stdout_contains": "FLY KEY FALLBACK OK",
+        "local_cli_ran": false,
+        "machines_created": 1,
+        "minted": 1,
         "in_flight_after": 0,
-        "dispatch_events": [],
-        "fly_ineligible_reason": "the Fly runner cannot yet give a claude job its Neotoma tools"
+        "key_only_no_agent_mcp": true,
+        "result_record_aauth_key": true,
+        "dispatch_events": ["launch", "key_only_notice"],
+        "job_neotoma_mcp": ""
       }
     },
     {
