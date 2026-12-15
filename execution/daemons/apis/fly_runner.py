@@ -4133,14 +4133,28 @@ class FlyExecutor:
         if after is not None:
             # Records an update that landed or can no longer apply.
             pending = self._claim_write_may_apply(job.run_id, after)
-        if after is None or after["state"] in LOGIN_SETTLING_STATES:
-            raise FlyApiError(409, "login machine did not settle to stopped after the write")
-        if after["state"] == "stopped":
-            if _config_run_id(after["config"]) == job.run_id:
+        if after is None:
+            raise FlyApiError(409, "login machine disappeared after the claim write")
+        state = after["state"]
+        owner = _config_run_id(after["config"])
+        if state in LOGIN_SETTLING_STATES:
+            other = (f"; config belongs to different run {owner}"
+                     if owner and owner != job.run_id else "")
+            raise FlyApiError(409, f"login machine did not settle to stopped "
+                                   f"(state {state}) after the claim write{other}")  # fmt: skip
+        if state == "stopped":
+            if owner == job.run_id:
                 return None
             if not _has_job_config(after["config"]):
                 return LOGIN_CLAIM_NOT_APPLIED if pending else LOGIN_CLAIM_REVERTED
-        raise FlyApiError(409, "login machine config is not this run's after the write")
+        if owner and owner != job.run_id:
+            detail = f"config belongs to different run {owner}"
+        elif not owner and _has_job_config(after["config"]):
+            detail = "config carries an unattributed job"
+        else:
+            detail = "config is not this run's stopped job"
+        raise FlyApiError(409, f"login machine is in state {state} after the claim write; "
+                               f"{detail}")
 
     def _claim_write_may_apply(self, run_id: str, machine: dict) -> bool:
         """Whether Fly may STILL apply *run_id*'s claim update, judged from

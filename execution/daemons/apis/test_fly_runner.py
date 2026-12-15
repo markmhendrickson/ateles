@@ -5865,8 +5865,35 @@ def test_cancelled_during_claim_wait_leaves_admission_free(fly_env, claude_login
 # Fly answers the update with a 200, the machine goes to "replacing", and the
 # revert leaves it stopped with no job. Red, seen with ``fly_runner.py`` as it
 # was on main: ``test_a_reverted_claim_is_retried_and_then_starts`` failed with
-# "Fly API HTTP 409: login machine config is not this run's after the write"
+# a 409 after the first claim, before a retry could start.
 # after one claim.
+
+
+@pytest.mark.parametrize("state", ["stopped", "started"])
+def test_accepted_claim_replaced_by_another_run_reports_state_and_owner(
+        fly_env, claude_login, state):  # fmt: skip
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0})
+    real_handler = fake.handler
+    claims = []
+
+    def handler(request):
+        response = real_handler(request)
+        if (request.method == "POST" and request.url.path.endswith("/machines/m-claude")
+                and json.loads(request.content)["config"].get("files")):  # fmt: skip
+            claims.append(request)
+            fake.machines["m-claude"]["config"] = _job_config("other-run")
+            fake.machines["m-claude"]["state"] = state
+        return response
+
+    executor.client = fly_runner.FlyMachinesClient(
+        executor.config, transport=httpx.MockTransport(handler))
+    with pytest.raises(fly_runner.FlyLaunchError) as exc:
+        asyncio.run(executor.run(_job()))
+    assert f"state {state}" in str(exc.value)
+    assert "config belongs to different run other-run" in str(exc.value)
+    assert len(claims) == 1 and not fake.calls("POST", "/start")
+    assert fly_runner._config_run_id(fake.machines["m-claude"]["config"]) == "other-run"
 
 
 def _accepted_then_reverted(fake, machine_id, *, moves_version=True) -> httpx.Response:
