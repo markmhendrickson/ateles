@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import render_theodore_team_page as page  # noqa: E402
+import render_theodore_team_page as page
 
 PLAN = "ent_" + "a" * 24
 SHARED = "ent_" + "b" * 24
@@ -46,7 +46,9 @@ class FakeNeotoma:
         self.versions: dict[str, int] = {}
         for entity_id, fields in tasks.items():
             self.entities[entity_id] = {
-                "entity_id": entity_id, "entity_type": "task", "snapshot": SpyDict(fields)
+                "entity_id": entity_id,
+                "entity_type": "task",
+                "snapshot": SpyDict(fields),
             }
             self.rels.append(self._rel(entity_id, PLAN, "PART_OF"))
         for entity_id, record in (pages or {}).items():
@@ -56,7 +58,12 @@ class FakeNeotoma:
 
     @staticmethod
     def _rel(source, target, kind):
-        return {"source_entity_id": source, "target_entity_id": target, "relationship_type": kind, "is_live": 1}
+        return {
+            "source_entity_id": source,
+            "target_entity_id": target,
+            "relationship_type": kind,
+            "is_live": 1,
+        }
 
     def __call__(self, method, path, body=None, **_):
         if method == "GET" and path.endswith("/relationships"):
@@ -74,19 +81,33 @@ class FakeNeotoma:
             new_id = f"ent_{self.counter:024x}"
             fields = dict(body["entities"][0])
             etype = fields.pop("entity_type")
-            self.entities[new_id] = {"entity_id": new_id, "entity_type": etype, "snapshot": fields}
+            self.entities[new_id] = {
+                "entity_id": new_id,
+                "entity_type": etype,
+                "snapshot": fields,
+            }
             for rel in body["relationships"]:
-                self.rels.append(self._rel(new_id, rel["target_entity_id"], rel["relationship_type"]))
+                self.rels.append(
+                    self._rel(new_id, rel["target_entity_id"], rel["relationship_type"])
+                )
             return {"entities": [{"entity_id": new_id, "entity_type": etype}]}
         if path == "/correct":
             self.entities[body["entity_id"]]["snapshot"][body["field"]] = body["value"]
-            self.versions[body["entity_id"]] = self.versions.get(body["entity_id"], 1) + 1
+            self.versions[body["entity_id"]] = (
+                self.versions.get(body["entity_id"], 1) + 1
+            )
             return {"success": True}
         raise AssertionError(f"unexpected {method} {path}")
 
 
 def args(**kw):
-    base = dict(plan=PLAN, shared_page=SHARED, check=False, stdout=False, private_report=None)
+    base = {
+        "plan": PLAN,
+        "shared_page": SHARED,
+        "check": False,
+        "stdout": False,
+        "private_report": None,
+    }
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -108,10 +129,12 @@ def stdout_body(fake, tmp_path=None):
 
 
 def test_untagged_task_never_appears(tmp_path):
-    fake = FakeNeotoma({
-        tid(1): task("Agenda compartida lista", tags=["team-state:disponible"]),
-        tid(2): task("Plantillas de informe"),
-    })
+    fake = FakeNeotoma(
+        {
+            tid(1): task("Agenda compartida lista", tags=["team-state:disponible"]),
+            tid(2): task("Plantillas de informe"),
+        }
+    )
     body = stdout_body(fake, tmp_path)
     assert "Agenda compartida lista" not in body
     assert "Plantillas de informe" in body
@@ -147,7 +170,10 @@ def test_private_looking_summary_is_excluded_and_reported(tmp_path, summary, kin
     [
         (["team-page", "team-state:casi-listo"], "unknown_state"),
         (["team-page"], "missing_state"),
-        (["team-page", "team-state:disponible", "team-state:en-pruebas"], "multiple_states"),
+        (
+            ["team-page", "team-state:disponible", "team-state:en-pruebas"],
+            "multiple_states",
+        ),
     ],
 )
 def test_unknown_or_missing_state_is_excluded(tmp_path, tags, reason):
@@ -155,7 +181,9 @@ def test_unknown_or_missing_state_is_excluded(tmp_path, tags, reason):
     body = stdout_body(fake, tmp_path)
     assert "Informe semanal" not in body
     report = json.loads((tmp_path / "report.json").read_text())
-    assert report["excluded_from_team_page"] == [{"entity_id": tid(1), "reason": reason}]
+    assert report["excluded_from_team_page"] == [
+        {"entity_id": tid(1), "reason": reason}
+    ]
 
 
 def test_empty_summary_and_bad_date_are_excluded(tmp_path):
@@ -170,14 +198,20 @@ def test_empty_summary_and_bad_date_are_excluded(tmp_path):
 
 def test_only_declared_fields_are_read(tmp_path, capsys):
     forbidden = {
-        "description": NOTES_MARKER, "notes": NOTES_MARKER, "blocked_reason": NOTES_MARKER,
-        "result": NOTES_MARKER, "owner": NOTES_MARKER, "assigned_to": NOTES_MARKER,
+        "description": NOTES_MARKER,
+        "notes": NOTES_MARKER,
+        "blocked_reason": NOTES_MARKER,
+        "result": NOTES_MARKER,
+        "owner": NOTES_MARKER,
+        "assigned_to": NOTES_MARKER,
         "repository": NOTES_MARKER,
     }
-    fake = FakeNeotoma({
-        tid(1): task("Plantillas de informe", **forbidden),
-        tid(2): task("Revisar https://x.invalid", **forbidden),  # excluded path too
-    })
+    fake = FakeNeotoma(
+        {
+            tid(1): task("Plantillas de informe", **forbidden),
+            tid(2): task("Revisar https://x.invalid", **forbidden),  # excluded path too
+        }
+    )
     out = io.StringIO()
     assert page.run(args(), fake, out) == 0
     for entity_id in (tid(1), tid(2)):
@@ -200,7 +234,13 @@ def test_output_is_deterministic_and_ordered():
     first = stdout_body(FakeNeotoma(tasks))
     reversed_tasks = dict(reversed(list(tasks.items())))
     assert stdout_body(FakeNeotoma(reversed_tasks)) == first
-    order = ["Gamma disponible", "Alfa disponible", "Beta en pruebas", "Zeta pendiente", "Delta planificado"]
+    order = [
+        "Gamma disponible",
+        "Alfa disponible",
+        "Beta en pruebas",
+        "Zeta pendiente",
+        "Delta planificado",
+    ]
     positions = [first.index(s) for s in order]
     assert positions == sorted(positions)
     assert "Fecha: 10 de diciembre de 2026" in first
@@ -232,7 +272,10 @@ def test_creates_draft_then_updates_idempotently_and_reads_back():
     out = io.StringIO()
     assert page.run(args(), fake, out) == 0
     assert json.loads(out.getvalue()) == {
-        "draft_page": draft_id, "action": "updated", "items_shown": 1, "items_excluded": 0
+        "draft_page": draft_id,
+        "action": "updated",
+        "items_shown": 1,
+        "items_excluded": 0,
     }
     assert "nuevas" in fake.entities[draft_id]["snapshot"]["html_body"]
     # still exactly one draft, and one create
@@ -240,7 +283,13 @@ def test_creates_draft_then_updates_idempotently_and_reads_back():
 
 
 def _shared_page(**snap):
-    return {SHARED: {"entity_id": SHARED, "entity_type": "rendered_page", "snapshot": {"html_body": "<p>x</p>", **snap}}}
+    return {
+        SHARED: {
+            "entity_id": SHARED,
+            "entity_type": "rendered_page",
+            "snapshot": {"html_body": "<p>x</p>", **snap},
+        }
+    }
 
 
 def test_shared_page_is_never_written():
@@ -254,7 +303,9 @@ def test_shared_page_is_never_written():
 
     # Even if the shared page carried the draft marker, it is refused.
     fake = FakeNeotoma(
-        {tid(1): task("Plantillas de informe")}, [rel], _shared_page(draft_key=page.DRAFT_KEY)
+        {tid(1): task("Plantillas de informe")},
+        [rel],
+        _shared_page(draft_key=page.DRAFT_KEY),
     )
     with pytest.raises(page.RenderError, match="shared_page"):
         page.run(args(), fake, io.StringIO())

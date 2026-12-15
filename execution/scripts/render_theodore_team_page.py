@@ -53,8 +53,9 @@ import html
 import json
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -87,19 +88,46 @@ PAGE_TITLE = "Theodore: estado para el equipo (borrador)"
 ENTITY_ID_RE = re.compile(r"^ent_[0-9a-f]{24}$")
 DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|T)")
 MONTHS = (
-    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
-    "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
 )
 
 # Private-content check on the summary. A match leaves the task off the page.
 PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("id", re.compile(r"\bent_[0-9a-z]{4,}", re.I)),
-    ("id", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)),
+    ("id", re.compile(r"\bent_[0-9a-z]{4,}", re.IGNORECASE)),
+    (
+        "id",
+        re.compile(
+            r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+            re.IGNORECASE,
+        ),
+    ),
     ("id", re.compile(r"#\d+")),
-    ("id", re.compile(r"\b(?:task|tarea|issue|pr)[ _-]?\d{2,}\b", re.I)),
-    ("url", re.compile(r"https?://|www\.|\b[\w-]+\.(?:com|net|org|io|dev|app|es|ai|sh)\b", re.I)),
+    ("id", re.compile(r"\b(?:task|tarea|issue|pr)[ _-]?\d{2,}\b", re.IGNORECASE)),
+    (
+        "url",
+        re.compile(
+            r"https?://|www\.|\b[\w-]+\.(?:com|net|org|io|dev|app|es|ai|sh)\b",
+            re.IGNORECASE,
+        ),
+    ),
     ("email", re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")),
-    ("token", re.compile(r"\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abpr])[-_][\w-]{6,}", re.I)),
+    (
+        "token",
+        re.compile(
+            r"\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abpr])[-_][\w-]{6,}", re.IGNORECASE
+        ),
+    ),
     ("token", re.compile(r"[A-Za-z0-9_\-+/=]{24,}")),
     (
         "provider_or_budget",
@@ -108,7 +136,7 @@ PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"aws|gcp|azure|api|tokens?|cuotas?|quotas?|budgets?|presupuestos?|"
             r"costes?|costos?|proveedor(?:es)?|providers?|usd|eur|euros?|"
             r"d[oó]lar(?:es)?|factura(?:ci[oó]n)?|billing)\b",
-            re.I,
+            re.IGNORECASE,
         ),
     ),
     ("provider_or_budget", re.compile(r"[$€£]")),
@@ -154,7 +182,11 @@ def _relationships(request: JsonRequest, entity_id: str) -> list[dict]:
     if any(not isinstance(r, dict) for r in rels):
         raise RenderError("relationships_malformed")
     outgoing, incoming = data.get("outgoing"), data.get("incoming")
-    full_arrays = isinstance(outgoing, list) and isinstance(incoming, list) and outgoing + incoming == rels
+    full_arrays = (
+        isinstance(outgoing, list)
+        and isinstance(incoming, list)
+        and outgoing + incoming == rels
+    )
     total = data.get("total")
     counted = type(total) is int and total == len(rels)
     incomplete = (
@@ -230,7 +262,11 @@ def classify(task: dict) -> tuple[dict | None, dict | None]:
     def exclude(reason: str) -> tuple[None, dict]:
         return None, {"entity_id": task["entity_id"], "reason": reason}
 
-    states = [t[len(STATE_TAG_PREFIX):] for t in tags if isinstance(t, str) and t.startswith(STATE_TAG_PREFIX)]
+    states = [
+        t[len(STATE_TAG_PREFIX) :]
+        for t in tags
+        if isinstance(t, str) and t.startswith(STATE_TAG_PREFIX)
+    ]
     if not states:
         return exclude("missing_state")
     if len(set(states)) != 1:
@@ -255,7 +291,12 @@ def classify(task: dict) -> tuple[dict | None, dict | None]:
         parts = _date_parts(due) if isinstance(due, str) else None
         if parts is None:
             return exclude("invalid_due_date")
-    return {"entity_id": task["entity_id"], "state": state, "summary": summary, "date": parts}, None
+    return {
+        "entity_id": task["entity_id"],
+        "state": state,
+        "summary": summary,
+        "date": parts,
+    }, None
 
 
 def select(tasks: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -294,9 +335,11 @@ def render(shown: list[dict]) -> str:
     """Deterministic HTML body (no <html>/<head>/<body> wrappers)."""
     out = [
         "<h1>Theodore: estado para el equipo</h1>",
-        "<p>Página de solo lectura. Resume qué se puede usar ya, qué se está "
-        "probando, qué está pendiente de decisión y qué está en preparación. "
-        "Lo que aún no está decidido se indica como tal: no lo deis por cerrado.</p>",
+        (
+            "<p>Página de solo lectura. Resume qué se puede usar ya, qué se está "
+            "probando, qué está pendiente de decisión y qué está en preparación. "
+            "Lo que aún no está decidido se indica como tal: no lo deis por cerrado.</p>"
+        ),
     ]
     if not shown:
         out.append("<p>De momento no hay novedades publicadas para el equipo.</p>")
@@ -364,7 +407,11 @@ def _readback(request: JsonRequest, entity_id: str, body: str) -> dict:
 
 
 def write_draft(
-    request: JsonRequest, plan_id: str, shared_page_id: str, draft: dict | None, body: str
+    request: JsonRequest,
+    plan_id: str,
+    shared_page_id: str,
+    draft: dict | None,
+    body: str,
 ) -> tuple[str, str]:
     """Create or update the draft; return (entity_id, action)."""
     digest = hashlib.sha256(body.encode()).hexdigest()[:16]
@@ -386,7 +433,11 @@ def write_draft(
                     }
                 ],
                 "relationships": [
-                    {"source_index": 0, "target_entity_id": plan_id, "relationship_type": "REFERS_TO"}
+                    {
+                        "source_index": 0,
+                        "target_entity_id": plan_id,
+                        "relationship_type": "REFERS_TO",
+                    }
                 ],
             },
         )
@@ -429,7 +480,10 @@ def write_draft(
 
 
 def _report(excluded: list[dict], path: str | None) -> None:
-    text = json.dumps({"excluded_from_team_page": excluded}, ensure_ascii=False, indent=2) + "\n"
+    text = (
+        json.dumps({"excluded_from_team_page": excluded}, ensure_ascii=False, indent=2)
+        + "\n"
+    )
     if path:
         Path(path).write_text(text, encoding="utf-8")
     elif excluded:
@@ -456,28 +510,53 @@ def run(args: argparse.Namespace, request: JsonRequest, out=sys.stdout) -> int:
         if current == body:
             out.write("unchanged\n")
             return 0
-        out.write("would create the draft page\n" if draft is None else "would update the draft page\n")
+        out.write(
+            "would create the draft page\n"
+            if draft is None
+            else "would update the draft page\n"
+        )
         out.writelines(
             difflib.unified_diff(
                 (current or "").splitlines(keepends=True),
                 body.splitlines(keepends=True),
-                "current", "rendered",
+                "current",
+                "rendered",
             )
         )
         return 1
     entity_id, action = write_draft(request, args.plan, args.shared_page, draft, body)
-    out.write(json.dumps({"draft_page": entity_id, "action": action, "items_shown": len(shown), "items_excluded": len(excluded)}) + "\n")
+    out.write(
+        json.dumps(
+            {
+                "draft_page": entity_id,
+                "action": action,
+                "items_shown": len(shown),
+                "items_excluded": len(excluded),
+            }
+        )
+        + "\n"
+    )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render the Theodore team page draft.")
     parser.add_argument("--plan", required=True, help="the Theodore plan entity id")
-    parser.add_argument("--shared-page", required=True, help="the shared team page entity id (never written)")
+    parser.add_argument(
+        "--shared-page",
+        required=True,
+        help="the shared team page entity id (never written)",
+    )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="print what would change; write nothing")
-    mode.add_argument("--stdout", action="store_true", help="print the rendered body; write nothing")
-    parser.add_argument("--private-report", help="write the excluded-task report here instead of stderr")
+    mode.add_argument(
+        "--check", action="store_true", help="print what would change; write nothing"
+    )
+    mode.add_argument(
+        "--stdout", action="store_true", help="print the rendered body; write nothing"
+    )
+    parser.add_argument(
+        "--private-report", help="write the excluded-task report here instead of stderr"
+    )
     args = parser.parse_args(argv)
     from lib.capabilities import neotoma_http
 
@@ -486,8 +565,14 @@ def main(argv: list[str] | None = None) -> int:
     except RenderError as exc:
         sys.stderr.write(f"render_theodore_team_page: {exc}; nothing written\n")
         return 2
-    except (neotoma_http.NeotomaConfigError, neotoma_http.NeotomaRequestError, OSError) as exc:
-        sys.stderr.write(f"render_theodore_team_page: {type(exc).__name__}; outcome unknown, re-run --check\n")
+    except (
+        neotoma_http.NeotomaConfigError,
+        neotoma_http.NeotomaRequestError,
+        OSError,
+    ) as exc:
+        sys.stderr.write(
+            f"render_theodore_team_page: {type(exc).__name__}; outcome unknown, re-run --check\n"
+        )
         return 2
 
 
