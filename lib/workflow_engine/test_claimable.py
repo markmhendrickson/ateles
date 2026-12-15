@@ -93,7 +93,11 @@ def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
 
     def query(entity_type, project):
         calls.append((entity_type, project))
-        return {"entities": [{"entity_id": "ent_wf", "snapshot": workflow}], "total": 1, "offset": 0}
+        return {
+            "entities": [{"entity_id": "ent_wf", "snapshot": workflow}],
+            "total": 1,
+            "offset": 0,
+        }
 
     original = copy.deepcopy(workflow)
     result = read_claimable_work(query, "ateles", "feature", task("pm", "ux", "arch"))
@@ -104,6 +108,21 @@ def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
 
 def test_reader_refuses_ambiguous_or_unreadable_declaration():
     row = {"entity_id": "ent_wf", "snapshot": declaration()}
-    assert "ambiguous" in read_claimable_work(lambda *_: {"entities": [row, row], "total": 2, "offset": 0}, "ateles", "feature", task()).reason
+    double_page = {"entities": [row, row], "total": 2, "offset": 0}
+    assert "ambiguous" in read_claimable_work(
+        lambda *_: double_page, "ateles", "feature", task()
+    ).reason
     assert "unreadable" in read_claimable_work(lambda *_: None, "ateles", "feature", task()).reason
-    assert "unreadable" in read_claimable_work(lambda *_: {"entities": [row], "total": 2, "offset": 0}, "ateles", "feature", task()).reason
+    partial_page = {"entities": [row], "total": 2, "offset": 0}
+    assert "unreadable" in read_claimable_work(
+        lambda *_: partial_page, "ateles", "feature", task()
+    ).reason
+
+
+def test_reader_does_not_take_a_workflow_from_another_scope():
+    other = declaration()
+    other["project"] = "other"
+    page = {"entities": [{"entity_id": "ent_other", "snapshot": other}], "total": 1, "offset": 0}
+    result = read_claimable_work(lambda *_: page, "ateles", "feature", task())
+    assert result.steps == ()
+    assert "undeclared" in result.reason

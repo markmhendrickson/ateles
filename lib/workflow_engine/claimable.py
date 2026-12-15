@@ -69,7 +69,10 @@ def open_claimable_work(
             not isinstance(name, str) or not name or name in names
             or not isinstance(owner, str) or not owner
             or type(phase) is not int or phase < 1
-            or (gate.get("precondition") is not None and not isinstance(gate["precondition"], Mapping))
+            or (
+                gate.get("precondition") is not None
+                and not isinstance(gate["precondition"], Mapping)
+            )
         ):
             return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
         names.add(name)
@@ -81,7 +84,10 @@ def open_claimable_work(
             return ClaimableWork(reason="malformed task: undeclared gate or status")
     completed = {name for name, status in statuses.items() if status in ("signed_off", "skipped")}
     for phase in sorted({gate["phase"] for gate in gates}):
-        pending = [gate for gate in gates if gate["phase"] == phase and gate["gate_name"] not in completed]
+        pending = [
+            gate for gate in gates
+            if gate["phase"] == phase and gate["gate_name"] not in completed
+        ]
         if not pending:
             continue
         ready = [
@@ -90,7 +96,8 @@ def open_claimable_work(
             or (preconditions or {}).get(gate["gate_name"]) is True
         ]
         if not ready:
-            return ClaimableWork(reason="unmet precondition for " + ", ".join(gate["gate_name"] for gate in pending))
+            names = ", ".join(gate["gate_name"] for gate in pending)
+            return ClaimableWork(reason=f"unmet precondition for {names}")
         return ClaimableWork(
             steps=tuple(ClaimableStep(gate["gate_name"], gate["owner_agent"]) for gate in ready)
         )
@@ -133,7 +140,11 @@ def read_claimable_work(
         if not isinstance(row, Mapping) or not isinstance(row.get("snapshot"), Mapping):
             return ClaimableWork(reason="unreadable workflow definition: malformed row")
         snapshot = row["snapshot"]
-        if snapshot.get("project") == project and snapshot.get("workflow_type") == workflow_type and snapshot.get("status") == "active":
+        if (
+            snapshot.get("project") == project
+            and snapshot.get("workflow_type") == workflow_type
+            and snapshot.get("status") == "active"
+        ):
             matches.append(snapshot)
     if not matches:
         return ClaimableWork(reason="undeclared workflow: no active declaration")
