@@ -242,12 +242,25 @@ class BrowserSession:
             active = self.profile / "DevToolsActivePort"
             for _ in range(50):
                 if active.is_file():
-                    lines = active.read_text().splitlines()
-                    if lines and lines[0].isdecimal():
-                        if int(lines[0]) == self.policy.loopback_port:
+                    try:
+                        lines = active.read_text().splitlines()
+                    except OSError:
+                        lines = []
+                    if lines and lines[0].isdecimal() and 1 <= int(lines[0]) <= 65535:
+                        cdp_port = int(lines[0])
+                        if cdp_port == self.policy.loopback_port:
                             raise BrowserDenied("browser port is a control endpoint")
-                        self.cdp_url = f"http://127.0.0.1:{lines[0]}"
-                        return self.cdp_url
+                        try:
+                            check = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=1)
+                            check.request("GET", "/json/version")
+                            response = check.getresponse()
+                            response.read(4096)
+                            check.close()
+                            if response.status == 200:
+                                self.cdp_url = f"http://127.0.0.1:{cdp_port}"
+                                return self.cdp_url
+                        except (OSError, http.client.HTTPException):
+                            pass
                 if self.process.poll() is not None:
                     break
                 time.sleep(0.1)

@@ -64,7 +64,7 @@ only and must not expose the runner's control endpoints.
 
 The runner refuses the CLI when the browser contract is malformed, the UID or
 firewall is unavailable, the proxy fails, Chromium fails to start, or the CDP
-endpoint does not become ready. Failure does not silently launch an unguarded
+endpoint does not answer its readiness request. Failure does not silently launch an unguarded
 browser. Chromium's sandbox is not disabled; if it cannot start in the Fly
 guest, the job is refused. DNS errors and any non-public result refuse the request. A redirect
 is checked as a new request. Process exit kills Chromium, closes the proxy,
