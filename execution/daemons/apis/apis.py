@@ -723,6 +723,131 @@ _unroutable = shared_ledger()
 _CREATED_SEEN_MAX = 2000
 _created_seen: dict[str, float] = {}
 
+# Last readable routing view and unclaimed candidates. These only select work
+# for re-evaluation; the task status and Fly ledger remain the dispatch guards.
+_task_routing_views: dict[str, dict] = {}
+_unclaimed_candidates: dict[str, tuple[float, dict, str]] = {}
+_updated_dispatch_claims: set[str] = set()
+_ROUTING_FIELDS = frozenset({
+    "assigned_to", "owner", "action_type", "repository", "repo", "tags", "status",
+    "github_repo", "dispatch_repo", "task_type", "delivery", "delivery_channel",
+})
+
+
+def _unclaimed_notice_seconds(environ=None) -> int:
+    env = os.environ if environ is None else environ
+    try:
+        minutes = int(env.get("APIS_UNCLAIMED_NOTICE_MINUTES", "15"))
+    except (TypeError, ValueError):
+        minutes = 15
+    return min(120, max(5, minutes)) * 60
+
+
+def _update_is_unclaimed(snapshot: dict) -> bool:
+    status = snapshot.get("status")
+    return (_never_started(status)
+            or (normalize_status(status) == TaskStatus.BLOCKED.value
+                and str(snapshot.get("blocked_reason") or "").startswith("no route/owner")))
+
+
+def _track_unclaimed_candidate(entity_id: str, snapshot: dict) -> None:
+    if (_never_started(snapshot.get("status"))
+            and snapshot.get("action_type")):
+        try:
+            skill = _resolve_skill(
+                _routing_tags(snapshot),
+                assigned_to=_canonical_assignee(snapshot.get("assigned_to")),
+                owner=snapshot.get("owner"),
+            )
+        except OperatorIdentityUnavailable:
+            skill = None
+        if skill and skill not in (_HUMAN_OWNED, _SESSION_OWNED) and (
+            _deciding_assignee(snapshot.get("assigned_to"))
+            or any(tag in _DOMAIN_ROUTES for tag in _stored_tags(snapshot))
+        ):
+            _unclaimed_candidates.setdefault(
+                entity_id, (time.time(), snapshot,
+                            "routing and delivery fields are present but no worker claimed or held it"),
+            )
+            return
+    _unclaimed_candidates.pop(entity_id, None)
+
+
+def _task_has_prior_delivery(snapshot: dict, entity_id: str) -> bool | None:
+    """True for any receipt or reservation, including one already settled."""
+    import fly_runner
+
+    try:
+        doc = build_delivery._delivery_ledger().snapshot()
+    except (OSError, fly_runner.FlyLedgerError):
+        return None
+    task_id = str(entity_id).strip()
+    key = _fly_receipt_key(snapshot, entity_id)
+    for stored, receipt in doc.get("deliveries", {}).items():
+        if not isinstance(receipt, dict):
+            return None
+        if (str(receipt.get("task_id") or "").strip() == task_id
+                or str(stored).endswith(f"#task:{task_id}")
+                or (key and build_delivery.canonical_key(stored)
+                    == build_delivery.canonical_key(key))):
+            return True
+    return False
+
+
+def _notice_unclaimed(notifier: Notifier, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    for entity_id, (first_seen, snapshot, reason) in list(_unclaimed_candidates.items()):
+        if now - first_seen < _unclaimed_notice_seconds():
+            continue
+        try:
+            fresh = fetch_task_snapshot(entity_id)
+        except Exception as exc:  # noqa: BLE001 — no notice on an unknown task state
+            log.warning("[%s] unclaimed notice read failed for %s: %s",
+                        DAEMON_NAME, entity_id, type(exc).__name__)
+            continue
+        if not isinstance(fresh, dict):
+            continue
+        if not _never_started(fresh.get("status")):
+            _unclaimed_candidates.pop(entity_id, None)
+            continue
+        try:
+            owner_skill = _resolve_skill(
+                _routing_tags(fresh),
+                assigned_to=_canonical_assignee(fresh.get("assigned_to")),
+                owner=fresh.get("owner"),
+            )
+        except OperatorIdentityUnavailable:
+            continue
+        if (not fresh.get("action_type") or not owner_skill
+                or owner_skill in (_HUMAN_OWNED, _SESSION_OWNED)):
+            _unclaimed_candidates.pop(entity_id, None)
+            continue
+        if _task_has_prior_delivery(fresh, entity_id) is not False:
+            _unclaimed_candidates.pop(entity_id, None)
+            continue
+        try:
+            checkpoints = checkpoints_for_task(entity_id, strict=True)
+        except Exception as exc:  # noqa: BLE001 — unknown hold state refuses notice
+            log.warning("[%s] unclaimed checkpoint read failed for %s: %s",
+                        DAEMON_NAME, entity_id, type(exc).__name__)
+            continue
+        if checkpoints is None or any(
+            _malformed_checkpoint_row(row, entity_id)
+            or (_record_snapshot(row) or {}).get("status")
+            in {CHECKPOINT_AWAITING_OPERATOR, CHECKPOINT_REQUIRES_FRESH_APPROVAL}
+            for row in checkpoints
+        ):
+            continue
+        sent = notifier.send(
+            f"Task unclaimed: {str(snapshot.get('title') or '(untitled)')[:80]}\n"
+            f"  task={entity_id}; reason={reason}",
+            priority=Priority.INFO, handler=DAEMON_NAME,
+            dedupe_key=f"{DAEMON_NAME}:unclaimed:{entity_id}",
+            retryable=True,
+        )
+        if sent:
+            _unclaimed_candidates.pop(entity_id, None)
+
 
 # entity_id -> (timestamp, announced_with_a_readable_snapshot?)
 _announced: dict[str, tuple] = {}
@@ -6519,7 +6644,7 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier) -> None:
     Handle a Neotoma SSE task event.
 
       task.created   → dispatch to domain handler
-      task.updated   → check status transitions; notify on due-date changes
+      task.updated   → re-evaluate newly supplied routing; notify on due-date changes
       task.due_today → remind operator; auto-execute if APIS_AUTO_EXECUTE=1
     """
     # SSE events carry only metadata; fetch the entity snapshot so routing
@@ -6548,6 +6673,11 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier) -> None:
 
     title = snapshot.get("title", "(untitled)")
     status = snapshot.get("status", "")
+    prior_view = _task_routing_views.get(entity_id)
+    if event.hydrated:
+        _task_routing_views[entity_id] = {
+            name: snapshot.get(name) for name in _ROUTING_FIELDS
+        }
 
     # dispatch_task itself refuses a task whose Fly run is in flight. This
     # earlier check stays for task.created only, because it also keeps a replay
@@ -6604,18 +6734,68 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier) -> None:
             snapshot_hydrated=event.hydrated,
             detach_after_accept=True,
         )
+        if event.hydrated:
+            _track_unclaimed_candidate(entity_id, snapshot)
 
     elif action == "updated":
-        # Tasks dispatch on creation (and on due_today when AUTO_EXECUTE is set);
-        # status transitions are logged for observability only to avoid
-        # re-dispatching work already routed at creation.
         if status in ("approved", "ready"):
             log.info(f"[{DAEMON_NAME}] Task {entity_id} moved to status={status!r}")
-        # Watch for due-date changes (raw payload may include a changed_fields list)
-        changed = event.raw.get("changed_fields") or []
+        changed = event.raw.get("changed_fields")
+        if not isinstance(changed, list):
+            changed = (
+                [name for name in _ROUTING_FIELDS
+                 if prior_view is None or prior_view.get(name) != snapshot.get(name)]
+                if event.hydrated else []
+            )
         if "due_date" in changed:
             new_due = snapshot.get("due_date", "")
             log.info(f"[{DAEMON_NAME}] Task {entity_id} due_date changed → {new_due}")
+        if (event.hydrated and _ROUTING_FIELDS.intersection(changed)
+                and _update_is_unclaimed(snapshot)
+                and entity_id not in _updated_dispatch_claims
+                and entity_id not in _tasks_in_dispatch
+                and entity_id not in _detached_runs_in_progress):
+            try:
+                skill = _resolve_skill(
+                    _routing_tags(snapshot),
+                    assigned_to=_canonical_assignee(snapshot.get("assigned_to")),
+                    owner=snapshot.get("owner"),
+                )
+            except OperatorIdentityUnavailable:
+                skill = None
+            if (skill and skill not in (_HUMAN_OWNED, _SESSION_OWNED)
+                    and (_deciding_assignee(snapshot.get("assigned_to"))
+                         or any(tag in _DOMAIN_ROUTES for tag in _stored_tags(snapshot)))):
+                receipt = _task_has_prior_delivery(snapshot, entity_id)
+                # Unknown ledger state and any previous receipt refuse a replay.
+                if receipt is False:
+                    checkpoints = await asyncio.to_thread(
+                        checkpoints_for_task, entity_id, strict=True,
+                    )
+                    if (checkpoints is not None
+                            and not any(
+                                _malformed_checkpoint_row(row, entity_id)
+                                or (_record_snapshot(row) or {}).get("status")
+                                in {CHECKPOINT_AWAITING_OPERATOR,
+                                    CHECKPOINT_REQUIRES_FRESH_APPROVAL}
+                                for row in checkpoints
+                            )):
+                        _updated_dispatch_claims.add(entity_id)
+                        try:
+                            await dispatch_task(
+                                entity_id, snapshot, trigger="updated", notifier=notifier,
+                                snapshot_hydrated=True, detach_after_accept=True,
+                            )
+                        except BaseException:
+                            _updated_dispatch_claims.discard(entity_id)
+                            raise
+
+        # A complete-looking route that remains filed is visible after the
+        # bounded grace period. The notifier's durable dedupe owns once-only
+        # delivery across daemon restarts.
+        if event.hydrated:
+            _track_unclaimed_candidate(entity_id, snapshot)
+        _notice_unclaimed(notifier)
 
     elif action == "due_today":
         notifier.send(
@@ -7175,6 +7355,7 @@ async def main() -> None:
         while True:
             await asyncio.sleep(30)
             try:
+                await asyncio.to_thread(_notice_unclaimed, notifier)
                 report = _unroutable.drain()
                 if report:
                     notifier.send(
