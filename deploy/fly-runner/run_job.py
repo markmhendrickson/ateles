@@ -344,6 +344,8 @@ def load_job(job_dir: Path) -> Job:
     if not isinstance(spec, dict) or not isinstance(argv, list) or not argv:
         raise JobError("job.json must be an object and argv.json a non-empty list")
     browser = spec.get("browser")
+    if "browser" in spec and browser is None:
+        raise JobError("browser job contract is unsafe")
     if browser is not None:
         if (not isinstance(browser, dict)
                 or set(browser) != {"origins", "loopback_port", "public_data"}

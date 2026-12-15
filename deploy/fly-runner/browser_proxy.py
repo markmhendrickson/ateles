@@ -265,7 +265,7 @@ class BrowserSession:
                     break
                 time.sleep(0.1)
             raise BrowserDenied("browser did not start")
-        except (OSError, KeyError, subprocess.CalledProcessError) as exc:
+        except (OSError, KeyError, subprocess.SubprocessError):
             self.stop()
             raise BrowserDenied("browser isolation could not be established") from None
         except BrowserDenied:

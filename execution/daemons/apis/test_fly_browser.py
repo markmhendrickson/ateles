@@ -69,6 +69,14 @@ def test_runner_rejects_malformed_browser_before_credentials(tmp_path):
         runner.load_job(tmp_path)
 
 
+def test_runner_rejects_null_browser_instead_of_running_unprotected(tmp_path):
+    runner = _runner_module()
+    (tmp_path / "job.json").write_text('{"browser": null}')
+    (tmp_path / "argv.json").write_text('["claude"]')
+    with pytest.raises(runner.JobError, match="browser job contract"):
+        runner.load_job(tmp_path)
+
+
 def test_proxy_refuses_disallowed_and_redirect_target():
     proxy = _browser_module()
     allowed = proxy.BrowserPolicy(("preview.example",), 8765)
