@@ -1749,9 +1749,39 @@ def test_key_only_neotoma_tool_loss_is_disclosed_in_result_and_log(
     assert note not in launch[1]
     assert not any(note in message for message in launch[2])
     assert (note in capsys.readouterr().err) is disclosed
-    assert (any(event[0] == "notify" and event[1] == note for event in events)) is disclosed
-    if disclosed:
-        assert [event[0] for event in events] == ["launch", "notify"]
+    assert not any(event[0] == "notify" and event[1] == note for event in events)
+    assert [event[0] for event in events] == ["launch"]
+
+
+def test_key_only_note_reaches_result_without_operator_notification(
+        fly_env, seam, monkeypatch, caplog):
+    _, fake_exec = seam
+    _no_network_role(monkeypatch)
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(
+            entity_id="e", name=role, prompt_markdown="You are lanius.",
+            tool_allowlist="Bash", aauth_sub=f"{role}@ateles-swarm",
+        ),
+    )
+    executor, _, _ = make_executor(FakeFly(), record={"exit_code": 0, "stdout": "task result\n"})
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    notices = []
+
+    class Notifier:
+        def send(self, message, **kwargs):
+            notices.append(message)
+
+    with caplog.at_level(logging.WARNING), \
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(runner="fly", repository="owner/repo", github_token="",
+                       notifier=Notifier())
+
+    note = fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE
+    assert result.ok
+    assert f"[{note}]" in result.stdout
+    assert note in caplog.text
+    assert notices == []
 
 
 def test_seam_cap_refusal_returns_cooled_until(fly_env, seam, monkeypatch):

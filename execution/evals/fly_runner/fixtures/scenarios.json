@@ -154,8 +154,7 @@
         "machine_gone": true,
         "key_only_no_agent_mcp": true,
         "dispatch_events": [
-          "launch",
-          "key_only_notice"
+          "launch"
         ],
         "result_record_aauth_key": true,
         "probe_env_contains": "LANIUS_NEOTOMA_TOKEN",
