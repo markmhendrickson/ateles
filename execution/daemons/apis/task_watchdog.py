@@ -74,8 +74,9 @@ NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
 def stall_seconds(env=None) -> int:
     """How long an in-flight task may sit before the watchdog re-dispatches
     it. It must outlast one whole dispatch. With the Fly executor enabled
-    that includes a login-machine queue wait (APIS_FLY_QUEUE_MAX_WAIT_SECONDS,
-    not counted against the dispatch timeout), the Fly-only timeout
+    that includes the longer of APIS_FLY_QUEUE_MAX_WAIT_SECONDS and
+    APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS (not counted against the dispatch
+    timeout), the Fly-only timeout
     (APIS_FLY_DISPATCH_TIMEOUT) when it is longer than the local one, the
     delivery reserve and the Apis deadline grace, or the watchdog would
     re-dispatch a run that is still in flight."""
@@ -97,8 +98,9 @@ def stall_seconds(env=None) -> int:
         )
 
         queue = next(lim for lim in LIMITS if lim.attr == "queue_max_wait_seconds")
+        build_queue = next(lim for lim in LIMITS if lim.attr == "build_queue_max_wait_seconds")
         try:
-            wait = int(parse_setting(queue, env))
+            wait = max(int(parse_setting(queue, env)), int(parse_setting(build_queue, env)))
             fly_timeout = parse_optional_setting(FLY_DISPATCH_TIMEOUT, env)
         except FlyConfigInvalid:
             pass

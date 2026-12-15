@@ -172,9 +172,22 @@ def test_stall_outlasts_a_fly_queue_wait_plus_the_run():
     base = {"APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "3600"}
     assert stall_seconds(base) == 3600
     fly = {**base, "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
-           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "1800"}  # fmt: skip
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "1800",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "1800"}  # fmt: skip
     assert stall_seconds(fly) == 1800 + 600 + 1800 + 300 + 120
     assert stall_seconds(fly) > 1800 + 1800 + 300 + 120  # queue + run + delivery + grace
+
+
+def test_stall_covers_the_longer_delivery_queue_wait():
+    from task_watchdog import stall_seconds
+
+    env = {"APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "60",
+           "APIS_FLY_RUNNER_CLASSES": "open_or_merge_pr",
+           "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "900",
+           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "7200"}
+    assert stall_seconds(env) == 7200 + 1800 + 300 + 120 + 600
+    env["APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS"] = "bad"
+    assert stall_seconds(env) == 2400
 
 
 # ── Fly run in flight: the watchdog writes nothing ───────────────────────────

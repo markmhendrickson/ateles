@@ -1448,6 +1448,42 @@ def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     assert exc.value.cooled_until
 
 
+@pytest.mark.parametrize("delivering,ordinary,build,expected", [
+    (True, 1, 5, 5), (True, 5, 1, 5), (False, 1, 5, 1),
+    (True, 1, 2, 2),
+])
+def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, monkeypatch,
+                                                         delivering, ordinary, build, expected):
+    executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=ordinary,
+                                    build_queue_max_wait_seconds=build)
+    job = _job()
+    if delivering:
+        job.delivery = object()  # only the queue selection is exercised
+    else:
+        job.role = next(iter(fly_runner.LENS_REVIEW_ROLES))
+
+    class QueuePassed(Exception):
+        pass
+
+    class WaitingLock:
+        async def acquire(self, *, timeout, review):
+            assert review is (not delivering)
+            assert timeout == expected
+            if timeout < 3:  # machine becomes free after the ordinary limit
+                raise asyncio.TimeoutError
+            raise QueuePassed
+
+    monkeypatch.setattr(fly_runner, "_login_lock", lambda *args: WaitingLock())
+    if expected >= 3:
+        with pytest.raises(QueuePassed):
+            asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda token: None),
+                                         fly_runner._LaunchState()))
+    else:
+        with pytest.raises(fly_runner.FlyRefusal, match=f"longer than {expected}s"):
+            asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda token: None),
+                                         fly_runner._LaunchState()))
+
+
 def test_login_lock_queues_across_processes(tmp_path):
     """Two lock instances on one lock directory model two processes (flock
     conflicts between separate open file descriptions, even in one process):
@@ -4463,9 +4499,23 @@ def test_the_watchdog_never_crashes_on_an_invalid_queue_wait():
 
     base = {"APIS_DISPATCH_TIMEOUT": "1800", "APIS_STALL_SECONDS": "60",
             "APIS_FLY_RUNNER_CLASSES": "carry_forward_check"}  # fmt: skip
-    valid = stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "900"})
+    valid = stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": "900",
+                           "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "900"})
     for bad in ("NaN", "-5", "abc", "1e9", ""):
-        assert stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": bad}) == valid - 900 - 300 - 120
+        assert stall_seconds({**base, "APIS_FLY_QUEUE_MAX_WAIT_SECONDS": bad,
+                              "APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS": "900"}) == valid - 900 - 300 - 120
+
+
+def test_invalid_build_queue_limit_refuses_before_delivery_token(fly_env, monkeypatch):
+    from test_fly_dispatch_timeout import _delivery_job
+    job = _delivery_job()
+    monkeypatch.setenv("APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS", "0")
+    fake = FakeFly()
+    executor, minted, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyConfigInvalid,
+                       match="APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS"):
+        asyncio.run(executor.run(job))
+    assert minted == [] and fake.requests == []
 
 
 # ── Ledger values arriving from disk ─────────────────────────────────────────
