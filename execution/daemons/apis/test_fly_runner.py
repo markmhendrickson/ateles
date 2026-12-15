@@ -5391,6 +5391,41 @@ def test_codex_delivery_grants_the_checkout_git_dir_and_the_pr_text_dir():
     assert not any("network" in a for a in argv)
 
 
+def test_prospective_codex_read_command_keeps_shell_confined_after_proxy_grant():
+    # Exercise the same provider command and Fly rewrite used by a job, without
+    # enabling the presently closed Codex Neotoma admission gate.
+    command, _ = skill_runner._provider_command(
+        "codex", "/x/codex", "system", "task", cwd="/run/job/checkout",
+        codex_confined_read=True)
+    for role_tools in (("retrieve_entities",),
+                       ("retrieve_entities", "sandbox_workspace_write.network_access=true",
+                        "--add-dir=/tmp")):
+        argv = fly_runner.runner_argv(
+            "codex", command, None, codex_neotoma_proxy=True,
+            codex_enabled_tools=role_tools)
+        assert argv[:2] == ["codex", "exec"]
+        assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+        assert "--ignore-user-config" in argv
+        assert "--add-dir" not in argv
+        expected = {
+            "approval_policy": "never",
+            "sandbox_workspace_write.network_access": False,
+            "sandbox_workspace_write.writable_roots": [],
+            "sandbox_workspace_write.exclude_slash_tmp": True,
+            "sandbox_workspace_write.exclude_tmpdir_env_var": True,
+        }
+        assert all(_codex_overrides(argv).get(key) == value for key, value in expected.items())
+        assert not any(a == "sandbox_workspace_write.network_access=true" for a in argv)
+
+
+def test_prospective_codex_read_command_rejects_broader_launch_modes():
+    for options in ({"network": True}, {"codex_outer_sandboxed": True}):
+        with pytest.raises(ValueError, match="confined Codex read job"):
+            skill_runner._provider_command(
+                "codex", "/x/codex", "system", "task", cwd="/run/job/checkout",
+                codex_confined_read=True, **options)
+
+
 def test_cursor_and_claude_workspace_flags_are_unchanged():
     assert fly_runner.with_workspace("cursor", ["agent", "-p"]) == [
         "agent", "-p", "--workspace", fly_runner.WORKSPACE_PLACEHOLDER]
