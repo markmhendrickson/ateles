@@ -272,6 +272,7 @@ from lib.daemon_runtime.action_type import (  # noqa: E402
     SOURCE_AGENT_PRIOR,
     ResolvedActionType,
     infer_action_type_from_text,
+    infer_dispatch_action_type,
     resolve_gate_action_type,
 )
 from lib.daemon_runtime.gating import (  # noqa: E402
@@ -495,12 +496,7 @@ def _infer_action_type(skill: str | None, snapshot: dict) -> str | None:
     value whose entire purpose is to stop dispatch, and it is not in any
     policy's action-type sets.
     """
-    explicit = (snapshot.get("action_type") or "").strip().lower()
-    if explicit:
-        return explicit
-    if skill:
-        return _AGENT_ACTION_TYPE.get(skill.lower())
-    return None
+    return infer_dispatch_action_type(skill, snapshot)
 
 
 def _resolve_gate_action_type(

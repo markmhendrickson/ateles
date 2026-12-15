@@ -219,6 +219,7 @@ import model_tiering  # noqa: E402
 import mechanical_first  # noqa: E402
 import build_delivery  # noqa: E402
 import fly_runner  # noqa: E402
+from lib.daemon_runtime.action_type import infer_dispatch_action_type  # noqa: E402
 from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: E402
 from skill_runner import (  # noqa: E402
     ATELES_REPO,
@@ -383,7 +384,7 @@ async def dispatch(
         except Exception:  # noqa: BLE001 — an unknown task cannot authorize a build
             snapshot = None
         if snapshot is None or build_delivery.is_delivery_dispatch(
-            role, snapshot.get("action_type")
+            role, infer_dispatch_action_type(role, snapshot)
         ):
             reason = (
                 FLY_BUILD_TASK_REFUSAL if snapshot is not None

@@ -5,10 +5,8 @@ would handle it (ateles#682).
 
 What this module does — and, deliberately, does not do
 ------------------------------------------------------
-It resolves one value for the GATE and the MCP ``route_task`` preview. It is
-NOT used for model-tier selection or for the build-delivery grant: those keep
-``apis._infer_action_type`` exactly as it was, because they key on the agent's
-class and must not move when the gate's reading of a task's text does.
+It also resolves the declared-or-prior action used for model-tier selection
+and the build-delivery grant. That resolution does not inspect task text.
 
 Resolution order (``resolve_gate_action_type``):
 
@@ -130,6 +128,21 @@ AGENT_ACTION_TYPE_PRIOR: dict[str, str] = {
     "fringilla": "compute_only_analysis",
     "corvus": "send_external_comms",
 }
+
+
+def infer_dispatch_action_type(skill: str | None, snapshot: dict) -> str | None:
+    """Resolve a dispatch action from the declared value or per-agent prior.
+
+    Keep this independent of gate text escalation: delivery grants and model
+    tiers use the agent's action class when no value is declared.
+    """
+    explicit = (snapshot.get("action_type") or "").strip().lower()
+    if explicit:
+        return explicit
+    if skill:
+        return AGENT_ACTION_TYPE_PRIOR.get(skill.lower())
+    return None
+
 
 SOURCE_DECLARED = "declared"
 SOURCE_DECLARED_ESCALATED = "declared_escalated"

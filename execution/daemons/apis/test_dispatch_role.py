@@ -210,6 +210,24 @@ def test_fly_builder_refuses_unreadable_task_without_dispatch(monkeypatch) -> No
     assert "task could not be read" in result.error
 
 
+@pytest.mark.parametrize(
+    "snapshot", [{}, {"action_type": None}, {"action_type": ""}, {"action_type": "   "}]
+)
+def test_fly_builder_refuses_task_with_implicit_delivery_action(
+    monkeypatch, snapshot
+) -> None:
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("run_skill called for a delivery task")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", unexpected)
+    monkeypatch.setattr(dispatch_role, "fetch_task_snapshot", lambda _id: snapshot)
+    result = asyncio.run(
+        dispatch_role.dispatch("cicada", "work", task_entity_id="ent_task", runner="fly")
+    )
+    assert not result.ok
+    assert "release" in result.error and "checkpoint" in result.error
+
+
 def test_dispatch_forwards_role_provider_and_cwd(monkeypatch) -> None:
     """The role name must be passed as BOTH skill and role: skill_runner reads
     <skill>/SKILL.md and loads the <role> agent_definition, and in this codebase
