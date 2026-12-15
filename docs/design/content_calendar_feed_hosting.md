@@ -52,7 +52,9 @@ Two facts about the package drive this design:
   the token store.
 - `auto_stop_machines = "stop"`, `auto_start_machines = true`. A cold start
   adds a few seconds to a poll that calendar clients make hours apart.
-- `force_https = true`. HTTP is never served.
+- `force_https = true`, so plain HTTP only redirects. A redirect does not
+  protect a token already sent over plain HTTP, so every issued URL is written
+  `https://`, and the issuing command refuses to print any other scheme.
 - Smallest shared VM. The work per request is two bounded reads and one
   render.
 - A per-instance config file (for example `apps/content-calendar-feed/fly.content-calendar-feed.toml`)
@@ -86,8 +88,8 @@ build stops and puts it to the operator before any link is issued.
 **Where it runs: in the same process as the feed, on the same machine.** No
 second app, no second public endpoint. The recommended form replaces the
 package's two HTTP readers with in-process readers that return exactly the
-shape the HTTP readers return today — a list of items plus an explicit
-`complete` flag — so the feed's renderer and its tests are unchanged and only
+result the HTTP readers return today (the items plus the explicit
+completeness value they read from each page), so the feed's renderer and its tests are unchanged and only
 the reader layer is swapped. If keeping the HTTP readers unchanged is preferred,
 the same adapter code may instead be served on `127.0.0.1` inside the machine,
 and the readers point at that loopback base URL; it is never bound to the public
