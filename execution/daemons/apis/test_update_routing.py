@@ -5,7 +5,14 @@ from __future__ import annotations
 import asyncio
 
 import apis
+import pytest
 from lib.daemon_runtime.sse_client import NeotomaEvent
+from unroutable_ledger import UnroutableLedger
+
+
+@pytest.fixture(autouse=True)
+def isolated_ledger(monkeypatch, tmp_path):
+    monkeypatch.setattr(apis, "_unroutable", UnroutableLedger(path=tmp_path / "ledger.json"))
 
 
 class _Notifier:
@@ -84,7 +91,7 @@ def test_fallback_change_detection_and_nonclaimable_states(monkeypatch):
     for snapshot in (
         {**routed, "status": "executing"},
         {**routed, "status": "awaiting_approval"},
-        {**routed, "assigned_to": "session:example"},
+        {**routed, "assigned_to": "Codex session billing"},
     ):
         monkeypatch.setattr(apis, "_updated_dispatch_claims", set())
         asyncio.run(apis.handle_event(_event("updated", snapshot, ["assigned_to"]), notifier))
@@ -110,3 +117,43 @@ def test_unclaimed_notice_is_bounded_and_uses_stable_dedupe(monkeypatch):
     apis._notice_unclaimed(notifier, now=2000.0)
     assert len(notifier.sent) == 1
     assert notifier.sent[0][1]["dedupe_key"] == "apis:unclaimed:ent_update_route"
+
+
+def test_prior_receipt_and_live_checkpoint_refuse_update_dispatch(monkeypatch):
+    calls = []
+
+    async def dispatch(_entity_id, _snapshot, **kwargs):
+        calls.append(kwargs["trigger"])
+
+    async def hydrate(_event):
+        pass
+
+    monkeypatch.setattr(apis, "hydrate_snapshot", hydrate)
+    monkeypatch.setattr(apis, "dispatch_task", dispatch)
+    monkeypatch.setattr(apis, "_task_routing_views", {})
+    monkeypatch.setattr(apis, "_updated_dispatch_claims", set())
+    monkeypatch.setattr(apis, "_unclaimed_candidates", {})
+    snapshot = {"title": "Fix issue", "status": "pending", "assigned_to": "cicada",
+                "action_type": "open_or_merge_pr"}
+    monkeypatch.setattr(apis, "_task_has_prior_delivery", lambda *_: True)
+    asyncio.run(apis.handle_event(_event("updated", snapshot, ["assigned_to"]), _Notifier()))
+    assert calls == []
+
+    monkeypatch.setattr(apis, "_task_has_prior_delivery", lambda *_: False)
+    monkeypatch.setattr(apis, "checkpoints_for_task", lambda *_a, **_k: [{
+        "entity_id": "ent_hold", "snapshot": {
+            "task_entity_id": "ent_update_route", "status": apis.CHECKPOINT_AWAITING_OPERATOR,
+        },
+    }])
+    asyncio.run(apis.handle_event(_event("updated", snapshot, ["assigned_to"]), _Notifier()))
+    assert calls == []
+
+
+def test_unclaimed_candidate_survives_ledger_restart(tmp_path):
+    path = tmp_path / "ledger.json"
+    first = UnroutableLedger(path=path)
+    assert first.track_unclaimed("ent_update_route", 100.0) == 100.0
+    second = UnroutableLedger(path=path)
+    assert second.track_unclaimed("ent_update_route", 200.0) == 100.0
+    second.clear_unclaimed("ent_update_route")
+    assert UnroutableLedger(path=path).unclaimed_candidates() == {}

@@ -765,12 +765,14 @@ def _track_unclaimed_candidate(entity_id: str, snapshot: dict) -> None:
             _deciding_assignee(snapshot.get("assigned_to"))
             or any(tag in _DOMAIN_ROUTES for tag in _stored_tags(snapshot))
         ):
+            first_seen = _unroutable.track_unclaimed(entity_id, time.time())
             _unclaimed_candidates.setdefault(
-                entity_id, (time.time(), snapshot,
+                entity_id, (first_seen, snapshot,
                             "routing and delivery fields are present but no worker claimed or held it"),
             )
             return
     _unclaimed_candidates.pop(entity_id, None)
+    _unroutable.clear_unclaimed(entity_id)
 
 
 def _task_has_prior_delivery(snapshot: dict, entity_id: str) -> bool | None:
@@ -786,9 +788,10 @@ def _task_has_prior_delivery(snapshot: dict, entity_id: str) -> bool | None:
     for stored, receipt in doc.get("deliveries", {}).items():
         if not isinstance(receipt, dict):
             return None
-        if (str(receipt.get("task_id") or "").strip() == task_id
+        receipt_task = str(receipt.get("task_id") or "").strip()
+        if (receipt_task == task_id
                 or str(stored).endswith(f"#task:{task_id}")
-                or (key and build_delivery.canonical_key(stored)
+                or (not receipt_task and key and build_delivery.canonical_key(stored)
                     == build_delivery.canonical_key(key))):
             return True
     return False
@@ -796,6 +799,10 @@ def _task_has_prior_delivery(snapshot: dict, entity_id: str) -> bool | None:
 
 def _notice_unclaimed(notifier: Notifier, now: float | None = None) -> None:
     now = time.time() if now is None else now
+    for entity_id, first_seen in _unroutable.unclaimed_candidates().items():
+        _unclaimed_candidates.setdefault(
+            entity_id, (first_seen, {}, "routing and delivery fields are present but no worker claimed or held it"),
+        )
     for entity_id, (first_seen, snapshot, reason) in list(_unclaimed_candidates.items()):
         if now - first_seen < _unclaimed_notice_seconds():
             continue
@@ -809,6 +816,7 @@ def _notice_unclaimed(notifier: Notifier, now: float | None = None) -> None:
             continue
         if not _never_started(fresh.get("status")):
             _unclaimed_candidates.pop(entity_id, None)
+            _unroutable.clear_unclaimed(entity_id)
             continue
         try:
             owner_skill = _resolve_skill(
@@ -821,9 +829,11 @@ def _notice_unclaimed(notifier: Notifier, now: float | None = None) -> None:
         if (not fresh.get("action_type") or not owner_skill
                 or owner_skill in (_HUMAN_OWNED, _SESSION_OWNED)):
             _unclaimed_candidates.pop(entity_id, None)
+            _unroutable.clear_unclaimed(entity_id)
             continue
         if _task_has_prior_delivery(fresh, entity_id) is not False:
             _unclaimed_candidates.pop(entity_id, None)
+            _unroutable.clear_unclaimed(entity_id)
             continue
         try:
             checkpoints = checkpoints_for_task(entity_id, strict=True)
@@ -847,6 +857,7 @@ def _notice_unclaimed(notifier: Notifier, now: float | None = None) -> None:
         )
         if sent:
             _unclaimed_candidates.pop(entity_id, None)
+            _unroutable.clear_unclaimed(entity_id)
 
 
 # entity_id -> (timestamp, announced_with_a_readable_snapshot?)
