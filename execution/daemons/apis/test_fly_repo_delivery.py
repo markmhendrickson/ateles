@@ -1451,7 +1451,8 @@ def test_a_connection_failure_is_retried_once(pushed_world, monkeypatch):
 
 def _pr_payload(number=5, **over):
     payload = {"number": number, "html_url": f"https://github.com/{REPO}/pull/{number}",
-               "head": {"ref": BRANCH, "repo": {"full_name": REPO}}, "base": {"ref": "main"}}
+               "head": {"ref": BRANCH, "repo": {"full_name": REPO}}, "base": {"ref": "main"},
+               "draft": True}
     payload.update(over)
     return payload
 
@@ -1472,17 +1473,29 @@ def _open(title="T", body="B"):
                                 token=TOKEN, title=title, body=body)
 
 
-def test_a_missing_pull_request_is_opened_against_the_default_branch(monkeypatch):
+def test_a_missing_pull_request_is_opened_as_a_draft_against_the_default_branch(monkeypatch):
     calls = _with_api(monkeypatch, {"GET": (200, []), "POST": (201, _pr_payload())})
     pr = _open()
     assert pr == rd.PullRequest(number=5, url=f"https://github.com/{REPO}/pull/5", action="opened")
     assert calls[0][1] == f"/repos/{REPO}/pulls?head=owner%3A{BRANCH.replace('/', '%2F')}&state=open"
-    assert calls[1][2] == {"title": "T", "head": BRANCH, "base": "main", "body": "B"}
+    assert calls[1][2] == {"title": "T", "head": BRANCH, "base": "main", "body": "B",
+                           "draft": True}
+
+
+def test_a_create_response_without_confirmed_draft_is_not_reported_as_delivered(monkeypatch):
+    calls = _with_api(monkeypatch, {"GET": (200, []),
+                                  "POST": (201, _pr_payload(draft=False))})
+    with pytest.raises(rd.RepoWorkError) as exc:
+        _open()
+    assert exc.value.category == rd.PR_FAILED
+    assert calls[1][2]["draft"] is True
 
 
 def test_an_existing_pull_request_is_updated_only_with_new_text(monkeypatch):
-    calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9)]), "PATCH": (200, None)})
+    calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9, draft=False)]),
+                                  "PATCH": (200, None)})
     assert _open().action == "updated" and [c[0] for c in calls] == ["GET", "PATCH"]
+    assert calls[1][2] == {"title": "T", "body": "B"}
     calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9)])})
     assert _open(title="", body="").number == 9 and [c[0] for c in calls] == ["GET"]
 

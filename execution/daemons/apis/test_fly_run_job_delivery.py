@@ -120,7 +120,9 @@ def world(tmp_path, monkeypatch):
         if method == "GET":
             return 200, api["open"]
         number = 7 if method == "POST" else int(path.rsplit("/", 1)[1])
-        return (201 if method == "POST" else 200), _pr(number)
+        return (201 if method == "POST" else 200), {
+            **_pr(number), "draft": body.get("draft", False) if method == "POST" else False
+        }
 
     monkeypatch.setattr(rd, "_api", fake_api)
     return {"home": home, "remote": remote, "work_root": work_root, "api": api, "tmp": tmp_path, "cleanup_errors": cleanup_errors}
@@ -230,9 +232,13 @@ def test_a_job_without_a_delivery_is_unchanged(world):
 # ── Delivered ────────────────────────────────────────────────────────────────
 
 
-def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
+@pytest.mark.parametrize("brief", [
+    b"Do the task. Write the PR text to @@ATELES_JOB_PR_FILE@@.",
+    b"Do the task. Open a draft PR. Write the PR text to @@ATELES_JOB_PR_FILE@@.",
+])
+def test_a_delivery_pushes_the_branch_and_opens_a_draft_pull_request(world, brief):
     seen = {}
-    rc, record = _run(_job(world["tmp"]), _agent(world, commits=2, seen=seen))
+    rc, record = _run(_job(world["tmp"], stdin=brief), _agent(world, commits=2, seen=seen))
     assert rc == 0
     assert record["delivery_status"] == "opened" and record["delivery_reason"] == ""
     assert record["delivery_branch"] == BRANCH and record["pr_number"] == 7
@@ -243,7 +249,8 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     methods = [c[0] for c in world["api"]["calls"]]
     assert methods == ["GET", "POST"]
     post = world["api"]["calls"][1][3]
-    assert post == {"title": "Fix the gate", "head": BRANCH, "base": "main", "body": "What changed."}
+    assert post == {"title": "Fix the gate", "head": BRANCH, "base": "main",
+                    "body": "What changed.", "draft": True}
     # The CLI ran in its checkout, was told it, and never held the token.
     assert seen["cwd"].endswith("/checkout") and seen["argv"][3] == seen["cwd"]
     assert b"@@ATELES_JOB_PR_FILE@@" not in seen["stdin"]
@@ -860,8 +867,11 @@ def existing_correction(world, monkeypatch, request):
     return spec, calls, state
 
 
-def test_existing_correction_preserves_wip_and_updates_only_the_admitted_pr(world, existing_correction):
-    spec, calls, _ = existing_correction
+@pytest.mark.parametrize("draft", [False, True])
+def test_existing_correction_preserves_wip_and_updates_only_the_admitted_pr(
+        world, existing_correction, draft):
+    spec, calls, state = existing_correction
+    state["draft"] = draft
     rc, record = _run(_job(world["tmp"], delivery=spec), _agent(world))
     assert rc == 0 and record["delivery_status"] == "updated"
     assert record["pr_number"] == 12
@@ -871,6 +881,7 @@ def test_existing_correction_preserves_wip_and_updates_only_the_admitted_pr(worl
     assert git(world["remote"], "show", f"{spec['branch']}:prior-wip.txt", home=world["home"]) == "preserved original work"
     assert git(world["remote"], "merge-base", spec["head_sha"], record["delivery_commit"], home=world["home"]) == spec["head_sha"]
     assert calls == [("GET", f"/repos/{REPO}"), ("GET", f"/repos/{REPO}/pulls/12")] * 3
+    assert state["draft"] is draft
     assert git(world["remote"], "for-each-ref", "--format=%(refname)", "refs/heads/cicada", home=world["home"]) == ""
 
 

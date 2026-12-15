@@ -1115,10 +1115,12 @@ def open_or_update_pr(*, repository: str, branch: str, default_branch: str, toke
         return PullRequest(number=existing.number, url=existing.url, action="updated")
     status, made = _api("POST", f"/repos/{repository}/pulls", token,
                         {"title": title or f"Changes on {branch}", "head": branch,
-                         "base": default_branch, "body": body})  # fmt: skip
+                         "base": default_branch, "body": body, "draft": True})  # fmt: skip
     created = _pr_from(made, repository, branch, default_branch) if status == 201 else None
     if created is None:
         raise RepoWorkError(PR_FAILED, "the pull request could not be opened", _status_word(status))
+    if made.get("draft") is not True:
+        raise RepoWorkError(PR_FAILED, "the opened pull request was not confirmed as a draft")
     return PullRequest(number=created.number, url=created.url, action="opened")
 
 
