@@ -408,7 +408,7 @@ def load_job(job_dir: Path) -> Job:
     if neotoma_mcp == "proxy" and (not entity_types or spec.get("provider") != "claude"):
         raise JobError("the Neotoma proxy requires named types and Claude without a shell")
     if entity_types and (neotoma_mcp != "proxy" or spec.get("neotoma_web_off") is not True
-                         or not isinstance(tool_allowlist, list)
+                         or not isinstance(tool_allowlist, list) or not tool_allowlist
                          or set(tool_allowlist) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
         raise JobError("scoped Neotoma reads require a confined proxy grant")
     key_age = spec.get("neotoma_key_age_days")
@@ -1178,8 +1178,10 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
         return None, None, "the Neotoma proxy requires named types and Claude without a shell"
     if ident is None or ident[0] == 0 or ident[0] == _parent_euid():
         return None, None, "the Neotoma proxy needs a separate child uid"
-    if job.provider != "claude" and job.neotoma_tool_allowlist is None:
-        return None, None, "a non-Claude Neotoma proxy job needs an explicit tool grant"
+    grant = job.neotoma_tool_allowlist
+    if (not isinstance(grant, tuple) or not grant
+            or set(grant) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
+        return None, None, "the Neotoma proxy needs an explicit scoped read grant"
     try:
         module = _neotoma_proxy()
         signer = _role_signer(job)
@@ -1191,12 +1193,11 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
 
     proxy = None
     try:
-        grant = job.neotoma_tool_allowlist
         proxy = module.NeotomaSigningProxy(
             job.neotoma_base_url, sign, allowed_peer_uid=ident[0],
-            allowed_tools=grant if isinstance(grant, tuple) else None,
-            allowed_entity_types=job.neotoma_entity_types if job.neotoma_entity_types else None,
-            allow_all_tools=grant is None or grant in ("all", "tools_only"),
+            allowed_tools=grant,
+            allowed_entity_types=job.neotoma_entity_types,
+            allow_all_tools=False,
             run_id=job.run_id,
         )
         port = proxy.start()

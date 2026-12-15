@@ -2432,7 +2432,7 @@ def named_neotoma_entity_types(value: Any) -> tuple[str, ...]:
 
 def neotoma_key_max_age_days() -> int:
     raw = os.environ.get(NEOTOMA_KEY_MAX_AGE_ENV, str(NEOTOMA_KEY_DEFAULT_MAX_AGE_DAYS))
-    if not raw.isascii() or not raw.isdecimal() or not 7 <= int(raw) <= 90:
+    if len(raw) > 2 or not raw.isascii() or not raw.isdecimal() or not 7 <= int(raw) <= 90:
         raise FlyConfigInvalid(f"{NEOTOMA_KEY_MAX_AGE_ENV} must be 7 to 90 days")
     return int(raw)
 

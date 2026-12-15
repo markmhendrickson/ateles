@@ -749,6 +749,14 @@ class TestNeotomaProxyJob:
         assert module.allow_all_tools == [False]
         proxy.stop()
 
+    def test_proxy_start_refuses_a_broadened_grant_after_job_load(self, proxy_job, monkeypatch):
+        job = run_job.load_job(proxy_job)
+        job.neotoma_tool_allowlist = "all"
+        monkeypatch.setattr(run_job, "_parent_euid", lambda: _CHILD_IDENT[0] + 1)
+        proxy, port, problem = run_job.start_neotoma_proxy(job, _CHILD_IDENT)
+        assert proxy is None and port is None
+        assert "explicit scoped read grant" in problem
+
     def test_proxy_is_given_the_jobs_run_id(self, proxy_job, monkeypatch):
         job = run_job.load_job(proxy_job)
         module = _FakeProxyModule()
