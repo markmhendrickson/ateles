@@ -217,6 +217,9 @@ from local_provider import (  # noqa: E402
 )
 import model_tiering  # noqa: E402
 import mechanical_first  # noqa: E402
+import build_delivery  # noqa: E402
+import fly_runner  # noqa: E402
+from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: E402
 from skill_runner import (  # noqa: E402
     ATELES_REPO,
     SkillResult,
@@ -251,6 +254,11 @@ FLY_DELIVERY_REFUSAL = (
     "pushes or opens a pull request needs a delivery plan and the PR-opener token, "
     "which only the Apis task path provides. Use the Apis task path, or run this "
     "delivery locally with --github-token-env"
+)
+FLY_BUILD_TASK_REFUSAL = (
+    "build not started: a build gets a checkout only when the dispatcher releases "
+    "the task's held checkpoint; release that checkpoint instead of starting "
+    "this Fly run by hand"
 )
 
 
@@ -367,6 +375,23 @@ async def dispatch(
         return SkillResult(
             role, False, None, "", "", error=FLY_DELIVERY_REFUSAL, provider=provider or ""
         )
+    if task_entity_id and fly_runner.wants_fly(runner, action_class) and (
+        build_delivery.is_delivery_dispatch(role, build_delivery.DELIVERY_ACTION_TYPE)
+    ):
+        try:
+            snapshot = fetch_task_snapshot(task_entity_id)
+        except Exception:  # noqa: BLE001 — an unknown task cannot authorize a build
+            snapshot = None
+        if snapshot is None or build_delivery.is_delivery_dispatch(
+            role, snapshot.get("action_type")
+        ):
+            reason = (
+                FLY_BUILD_TASK_REFUSAL if snapshot is not None
+                else "build not started: task could not be read; no Fly run was started"
+            )
+            return SkillResult(
+                role, False, None, "", "", error=reason, provider=provider or ""
+            )
     run_kwargs = dict(
         role=role,
         task_entity_id=task_entity_id,
