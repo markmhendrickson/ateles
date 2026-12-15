@@ -82,8 +82,8 @@ RUN apt-get update \
     && pip install --no-cache-dir "playwright==1.55.0" \
     && python -m playwright install --with-deps chromium \
     && useradd --uid 10002 --shell /usr/sbin/nologin browser \
-    && CHROME="$(find /opt/playwright/browsers -path '*/chrome-linux64/chrome' -type f -print -quit)" \
-    && test -n "$CHROME" \
+    && CHROME="$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" \
+    && test -x "$CHROME" \
     && ln -s "$CHROME" /opt/playwright/chrome \
     && chown -R browser:browser /opt/playwright/browsers \
     && find /opt/playwright/browsers -type d -exec chmod 700 {} + \
