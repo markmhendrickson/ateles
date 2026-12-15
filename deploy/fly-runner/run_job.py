@@ -1469,6 +1469,8 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                 browser_session = bp.BrowserSession(bp.BrowserPolicy(
                     bp.checked_hosts(job.browser["origins"]), job.browser["loopback_port"]))
                 try:
+                    if job.browser["loopback_port"] == proxy_port:
+                        raise bp.BrowserDenied("browser port is a control endpoint")
                     child_env["ATELES_BROWSER_CDP_URL"] = browser_session.start()
                 except bp.BrowserDenied:
                     refused = "browser isolation could not be established"

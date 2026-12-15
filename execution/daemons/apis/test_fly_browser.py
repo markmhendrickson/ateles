@@ -97,6 +97,12 @@ def test_loopback_only_has_one_served_port():
         policy.admit("127.0.0.1", 8766, "http")
 
 
+def test_ip_literal_cannot_be_an_origin():
+    proxy = _browser_module()
+    with pytest.raises(proxy.BrowserDenied):
+        proxy.BrowserPolicy(("8.8.8.8",), 8765)
+
+
 def test_named_host_resolving_to_metadata_is_refused(monkeypatch):
     import socket
 

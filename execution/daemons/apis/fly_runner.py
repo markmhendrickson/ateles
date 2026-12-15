@@ -2902,7 +2902,8 @@ def build_job(
         if (not isinstance(origins, list) or len(origins) > 16
                 or any(not isinstance(h, str) or re.fullmatch(
                     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", h) is None
-                    or h in {"localhost", "metadata", "metadata.google.internal"}
+                    or "." not in h or not any(c.isalpha() for c in h)
+                    or h in {"metadata.google.internal"} or h.endswith(".localhost")
                     for h in origins)
                 or type(port) is not int or not 1 <= port <= 65535
                 or type(browser["public_data"]) is not bool

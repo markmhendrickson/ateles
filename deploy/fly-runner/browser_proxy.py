@@ -35,7 +35,8 @@ def checked_hosts(hosts):
     if not isinstance(hosts, (list, tuple)) or len(hosts) > 16:
         raise BrowserDenied("browser origins must be a short list")
     if any(not isinstance(h, str) or not _HOST.fullmatch(h) or h in _METADATA
-           or h == "localhost" or h.endswith(".localhost") for h in hosts):
+           or "." not in h or not any(c.isalpha() for c in h)
+           or h.endswith(".localhost") for h in hosts):
         raise BrowserDenied("browser origin is not an exact DNS hostname")
     return tuple(dict.fromkeys(hosts))
 
@@ -243,6 +244,8 @@ class BrowserSession:
                 if active.is_file():
                     lines = active.read_text().splitlines()
                     if lines and lines[0].isdecimal():
+                        if int(lines[0]) == self.policy.loopback_port:
+                            raise BrowserDenied("browser port is a control endpoint")
                         self.cdp_url = f"http://127.0.0.1:{lines[0]}"
                         return self.cdp_url
                 if self.process.poll() is not None:
