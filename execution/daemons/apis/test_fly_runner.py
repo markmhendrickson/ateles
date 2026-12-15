@@ -541,6 +541,36 @@ def test_operator_delivery_notice_never_carries_the_agents_output():
     assert "cli=exited_nonzero:1" in text
 
 
+def test_empty_fly_run_has_inspectable_record_and_plain_recovery(tmp_path):
+    import build_delivery
+    import fly_delivery_receipt
+    result = skill_runner.SkillResult(
+        "cicada", False, 0, "Could not fetch the requested PR branch: network unreachable", "",
+        provider="codex", fly_delivery_status="no_changes", remote_run_id="fly-empty",
+        fly_delivery_branch="cicada/fix", fly_cli_exit_state="exited_zero",
+        fly_stop_commit_count=0, fly_stop_elapsed_ms=1200)
+    record = build_delivery.fly_run_record(result, "owner/repo#task:123")
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.reserve_delivery("owner/repo#task:123", {"status": "launching", "token": "test"})
+    assert ledger.settle_delivery("owner/repo#task:123", "test",
+                                  {"status": "no_changes", "token": "test", "run_record": record}) is True
+    receipt = ledger.delivery_receipts()["owner/repo#task:123"]
+    assert receipt["run_record"]["run_id"] == "fly-empty"
+    assert receipt["run_record"]["final_output_tail"].endswith("network unreachable")
+    assert "run id:    fly-empty" in fly_delivery_receipt.describe("owner/repo#task:123", receipt)
+    notice = build_delivery.fly_delivery_summary(result, "owner/repo#task:123")
+    assert "network" in notice.lower() and "fly_delivery_receipt.py list" in notice
+    assert "done" not in notice.lower()
+
+
+def test_committed_fly_run_has_no_empty_run_recovery():
+    import build_delivery
+    result = skill_runner.SkillResult(
+        "cicada", False, 0, "network unreachable", "", fly_delivery_status="updated",
+        remote_run_id="fly-committed", fly_stop_commit_count=1)
+    assert "likely" not in build_delivery.fly_delivery_summary(result)
+
+
 def _all_request_text(fake: FakeFly) -> str:
     return "\n".join(
         (r.content or b"").decode() + json.dumps(_decoded_files(r)) for r in fake.requests
