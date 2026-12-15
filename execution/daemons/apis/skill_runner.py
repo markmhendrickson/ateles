@@ -4987,6 +4987,7 @@ async def _run_skill_once(
             _stdout_text = f"{_stdout_text.rstrip()}\n\n[{_note}]\n"
             _fly_note += f" {_note}"
             log.warning("[apis] %s: %s", skill, _note)
+            print(_note, file=sys.stderr, flush=True)
 
         result = SkillResult(
             skill=skill,
