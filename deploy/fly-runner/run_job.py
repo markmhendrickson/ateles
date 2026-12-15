@@ -548,28 +548,6 @@ def read_token_file(path: Path) -> str:
     return token.decode("ascii")
 
 
-def write_mcp_config(home: Path, base_url: str, token: str) -> Path:
-    """The Claude child's Neotoma MCP config, as a mode-0600 file (never argv)."""
-    cfg_dir = home / ".ateles"
-    cfg_dir.mkdir(mode=0o700, exist_ok=True)
-    path = cfg_dir / "mcp.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "mcpServers": {
-                    "mcpsrv_neotoma": {
-                        "type": "http",
-                        "url": f"{base_url}/mcp",
-                        "headers": {"Authorization": f"Bearer {token}"},
-                    }
-                }
-            },
-            fh,
-        )
-    return path
-
-
 def write_proxy_mcp_config(home: Path, port: int) -> Path:
     """The Claude child's Neotoma MCP config naming the loopback signing proxy.
     It carries no credential: the proxy signs each request itself."""
@@ -614,16 +592,10 @@ def prepare_child(job: Job, home: Path, base_env,
         elif job.neotoma_mcp == "proxy":
             # No proxy is running: never fall back to the token below.
             argv = _drop_flag_with_value(argv, "--mcp-config", MCP_CONFIG_PLACEHOLDER)
-        elif job.neotoma_token_name:
-            cfg = write_mcp_config(
-                home, job.neotoma_base_url, job.secrets[job.neotoma_token_name]
-            )
-            argv = [str(cfg) if a == MCP_CONFIG_PLACEHOLDER else a for a in argv]
         else:
-            # An MCP session authenticates with one static bearer and cannot
-            # carry a per-request AAuth signature, so a role whose only
-            # identity is its signing key gets no Neotoma MCP server here.
-            # The shared daemon bearer is never a substitute.
+            # Without a scoped proxy, no MCP server reaches the child. A
+            # legacy role bearer may sign the runner's result but never
+            # supplies a direct MCP connection.
             argv = _drop_flag_with_value(argv, "--mcp-config", MCP_CONFIG_PLACEHOLDER)
     if SYSTEM_PROMPT_PLACEHOLDER in argv and job.system_prompt is not None:
         prompt_dir = home / ".ateles"

@@ -758,7 +758,7 @@ def test_the_runner_starts_no_proxy_without_named_types(
 # ── The dispatcher passes the role's list, and the result says what it had ──
 
 
-def _dispatch(tools, fly_env, seam, monkeypatch, stdout="result\n"):
+def _dispatch(tools, fly_env, seam, monkeypatch, stdout="result\n", entity_types=None):
     spawned, fake_exec = seam
     # A reservation is stamped with this process's start time, read with `ps`.
     monkeypatch.setattr(fly_runner, "process_start_token", lambda pid: "test-start")
@@ -782,7 +782,8 @@ def _dispatch(tools, fly_env, seam, monkeypatch, stdout="result\n"):
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = _once(action_class="carry_forward_check", model="m",
-                       repository="owner/repo", github_token="t-local")  # fmt: skip
+                       repository="owner/repo", github_token="t-local",
+                       fly_neotoma_entity_types=entity_types)  # fmt: skip
     assert result.ok and spawned == []  # it ran on Fly, never locally
     (job,) = launched
     return job, result
@@ -801,6 +802,17 @@ def test_a_dispatched_no_network_role_without_scope_has_no_proxy(fly_env, seam, 
     assert job.neotoma_mcp == ""
     _assert_confined(job, ["Read"])  # the dispatcher's own command, confined
     assert fly_runner.KEY_ONLY_NEOTOMA_TOOLS_NOTE in result.stdout
+
+
+def test_a_dispatched_no_network_role_with_scope_gets_only_named_reads(
+        fly_env, seam, monkeypatch):
+    job, result = _dispatch(["Read", NEO + "retrieve_entities"], fly_env, seam,
+                            monkeypatch, entity_types=["task"])
+    assert result.ok
+    assert job.neotoma_mcp == "proxy"
+    assert job.neotoma_entity_types == ("task",)
+    assert job.neotoma_tool_allowlist == ("retrieve_entities",)
+    assert "WebSearch" in _value(job.argv, "--disallowed-tools").split(",")
 
 
 def test_the_note_does_not_change_what_a_report_line_parser_reads(fly_env, seam, monkeypatch):
@@ -914,6 +926,17 @@ def test_scoped_key_past_maximum_refuses_and_files_rotation_task(
     with pytest.raises(fly_runner.FlyConfigInvalid, match="past its maximum age"):
         _build(role_tools=WEB_READ)
     assert filed == [("lanius", "2020-01-01T00:00:00+00:00")]
+
+
+def test_scoped_expired_key_still_refuses_when_rotation_task_write_fails(
+        logins, web_reads_on, monkeypatch):
+    path = logins / "keys" / "lanius.jwk.json"
+    key = json.loads(path.read_text())
+    key["created_at"] = "2020-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(key))
+    monkeypatch.setattr(fly_runner, "file_neotoma_rotation_task", lambda *a: False)
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="rotation task filing failed"):
+        _build(role_tools=WEB_READ)
 
 
 @pytest.mark.parametrize("maximum", ["6", "91", "all", "", "30.5"])

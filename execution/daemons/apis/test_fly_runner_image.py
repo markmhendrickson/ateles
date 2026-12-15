@@ -1022,7 +1022,7 @@ class TestNeotomaProxyJob:
             run_job.load_job(job_dir)
         assert list(home.iterdir()) == []
 
-    def test_the_legacy_token_job_still_gets_its_bearer_config(self, tmp_path):
+    def test_the_legacy_token_job_gets_no_direct_mcp_config(self, tmp_path):
         job_dir = tmp_path / "job"
         _write_job(job_dir, secrets={"LANIUS_NEOTOMA_TOKEN": "own-token-123"},
                    argv=list(_PROXY_ARGV))  # fmt: skip
@@ -1031,9 +1031,8 @@ class TestNeotomaProxyJob:
         home = tmp_path / "home"
         home.mkdir()
         argv, _ = run_job.prepare_child(job, home, {"PATH": "/usr/bin"})
-        cfg = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text())
-        server = cfg["mcpServers"]["mcpsrv_neotoma"]
-        assert server["headers"] == {"Authorization": "Bearer own-token-123"}
+        assert "--mcp-config" not in argv
+        assert not list(home.rglob("mcp.json"))
 
 
 # ── Sanitize job output before recording it (round 5) ────────────────────────

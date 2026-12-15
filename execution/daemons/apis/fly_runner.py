@@ -3053,6 +3053,8 @@ def build_job(
         if key_age_days > neotoma_key_max_age_days():
             if not file_neotoma_rotation_task(role, jwk["created_at"]):
                 log.error("Neotoma key rotation task could not be filed for role %s", role)
+                raise FlyConfigInvalid(
+                    "Neotoma signing key is past its maximum age; rotation task filing failed")
             raise FlyConfigInvalid("Neotoma signing key is past its maximum age; rotation required")
     tools_allowed = tools_allowed or web_reads
     give_neotoma_tools = web_reads or scoped_no_network
