@@ -858,6 +858,12 @@ class FlyDeliveryPlan:
                 "author_name": FLY_DELIVERY_AUTHOR[0], "author_email": FLY_DELIVERY_AUTHOR[1]}
         if self.target:
             spec.update(pr_number=str(self.target.number), head_sha=self.target.head_sha)
+        elif self.task_id:
+            # The new pull request links the task that carries its light spec
+            # (operator ruling 15 Dec 2026). The launcher lifts this into the
+            # job's top level (fly_runner.job_files), where the runner adds the
+            # link line to the description.
+            spec["task_entity_id"] = self.task_id
         return spec
 
 

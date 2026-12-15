@@ -142,6 +142,10 @@ DELIVERY_TOKEN_NAME = "ATELES_DELIVERY_GITHUB_TOKEN"
 # output is scrubbed of it too.
 DELIVERY_HEADER_SECRET_NAME = "ATELES_DELIVERY_GITHUB_AUTH_HEADER"
 DELIVERY_KEYS = frozenset({"branch", "base_branch", "author_name", "author_email"})
+# job.json "task_entity_id" (optional; fly_runner.DELIVERY_TASK_KEY): the task
+# whose description carries a new build PR's light spec. A new pull request's
+# description gets a line linking it (``with_spec_link``).
+TASK_ENTITY_ID_RE = re.compile(r"ent_[A-Za-z0-9_]{1,64}")
 # Time kept back from the CLI for export, import, push and the pull request
 # (fly_runner.DELIVERY_RESERVE_SECONDS on the Mac).
 DELIVERY_RESERVE_SECONDS = 300.0
@@ -240,6 +244,7 @@ class Job:
     delivery: "DeliverySpec | None" = None
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    task_entity_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -424,6 +429,11 @@ def load_job(job_dir: Path) -> Job:
             secrets[DELIVERY_TOKEN_NAME])[0][1]
     elif DELIVERY_TOKEN_NAME in secrets:
         raise JobError("a delivery token was shipped without a delivery")
+    task_entity_id = spec["task_entity_id"] if "task_entity_id" in spec else ""
+    if task_entity_id and (delivery is None or delivery.pr_number is not None
+                           or not isinstance(task_entity_id, str)
+                           or not TASK_ENTITY_ID_RE.fullmatch(task_entity_id)):
+        raise JobError("task_entity_id must be a task id on a new pull request delivery")
     # The workspace flag is a delivery's alone (Claude needs none: the runner
     # sets its working directory to the checkout).
     if delivery is None and any(p in argv for p in (WORKSPACE_PLACEHOLDER, GIT_DIR_PLACEHOLDER,
@@ -456,6 +466,7 @@ def load_job(job_dir: Path) -> Job:
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(tuple(tool_allowlist) if isinstance(tool_allowlist, list)
                                 else tool_allowlist),
+        task_entity_id=task_entity_id,
     )
 
 
@@ -1610,6 +1621,7 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
                 delivery.pr_description = _post_change_summary(rd, work, job, pr, imported.head, token)
             else:
                 title, body = _pr_text(rd, work, job.secrets)
+                body = with_spec_link(body, job.task_entity_id)
                 pr = rd.open_or_update_pr(repository=job.repository, branch=spec.branch,
                                           default_branch=spec.base_branch, token=token,
                                           title=title, body=body)  # fmt: skip
@@ -1637,6 +1649,17 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
         return
     delivery.status, delivery.reason = pr.action, ""
     delivery.pr_number, delivery.pr_url = pr.number, pr.url
+
+
+def with_spec_link(body: str, task_entity_id: str) -> str:
+    """*body* with a line linking the task that carries the build's light spec
+    (goal, out of scope, how we know it works). Unchanged when there is no
+    task id or the body already names it."""
+    if not task_entity_id or task_entity_id in body:
+        return body
+    line = (f"Spec: this pull request builds task `{task_entity_id}`; its description "
+            "carries the light spec (goal, out of scope, how we know it works).")
+    return f"{body.rstrip()}\n\n{line}\n" if body.strip() else f"{line}\n"
 
 
 def _pr_text(rd, work, secrets: dict[str, str]) -> tuple[str, str]:

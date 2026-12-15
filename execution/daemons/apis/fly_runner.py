@@ -621,6 +621,12 @@ PR_FILE_PLACEHOLDER = "@@ATELES_JOB_PR_FILE@@"
 GIT_DIR_PLACEHOLDER = "@@ATELES_JOB_GIT_DIR@@"
 PR_DIR_PLACEHOLDER = "@@ATELES_JOB_PR_DIR@@"
 DELIVERY_SPEC_KEYS = ("branch", "base_branch", "author_name", "author_email")
+# Optional on a new-PR delivery: the task whose description carries the build's
+# light spec. Sent to the runner as job.json's top-level "task_entity_id" (an
+# older runner image ignores an unknown top-level key, but refuses an unknown
+# delivery key), where it becomes a link line in the pull request description.
+DELIVERY_TASK_KEY = "task_entity_id"
+TASK_ENTITY_ID_RE = re.compile(r"ent_[A-Za-z0-9_]{1,64}")
 # The fly_runner_result fields a delivering job's record carries.
 DELIVERY_RESULT_FIELDS = ("delivery_status", "delivery_reason", "delivery_branch",
                           "delivery_commit", "pr_number", "pr_url")  # fmt: skip
@@ -3100,8 +3106,13 @@ def _check_delivery(delivery: Any, *, repository: str, stdin: bytes, github_requ
     """A delivery spec the job runner will accept, or ``FlyIneligible`` (the
     builder then runs locally, as today)."""
     keys = set(delivery) if isinstance(delivery, dict) else set()
-    if keys not in (set(DELIVERY_SPEC_KEYS), set(DELIVERY_SPEC_KEYS) | {"pr_number", "head_sha"}):
+    if keys not in (set(DELIVERY_SPEC_KEYS), set(DELIVERY_SPEC_KEYS) | {"pr_number", "head_sha"},
+                    set(DELIVERY_SPEC_KEYS) | {DELIVERY_TASK_KEY}):
         raise FlyIneligible("the delivery spec is malformed")
+    if DELIVERY_TASK_KEY in delivery and not (
+            isinstance(delivery[DELIVERY_TASK_KEY], str)
+            and TASK_ENTITY_ID_RE.fullmatch(delivery[DELIVERY_TASK_KEY])):
+        raise FlyIneligible("the delivery's task id is malformed")
     if not all(isinstance(delivery[k], str) and delivery[k] for k in keys):
         raise FlyIneligible("the delivery spec has an empty field")
     _delivery_repository(repository)
@@ -3164,7 +3175,10 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
            if job.neotoma_mcp == "proxy" and (
                job.provider == "codex" or isinstance(job.neotoma_tool_allowlist, tuple))
            else {}),
-        **({"delivery": job.delivery} if job.delivery is not None else {}),
+        **({"delivery": {k: v for k, v in job.delivery.items() if k != DELIVERY_TASK_KEY}}
+           if job.delivery is not None else {}),
+        **({DELIVERY_TASK_KEY: job.delivery[DELIVERY_TASK_KEY]}
+           if job.delivery is not None and DELIVERY_TASK_KEY in job.delivery else {}),
     }
     if job.provider == "claude" and job.login:
         spec["claude_token_file"] = CLAUDE_TOKEN_FILE
