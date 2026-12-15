@@ -73,6 +73,22 @@ RUN set -eux; \
 # The signer's two third-party dependencies, pinned.
 RUN pip install --no-cache-dir "cryptography==43.0.3" "PyJWT==2.9.0"
 
+# Browser build dependency. The Playwright package pins Chromium's revision;
+# every download and OS package installation happens during image build.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iptables \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir "playwright==1.55.0" \
+    && python -m playwright install --with-deps chromium \
+    && useradd --uid 10002 --shell /usr/sbin/nologin browser \
+    && CHROME="$(find /opt/playwright/browsers -path '*/chrome-linux64/chrome' -type f -print -quit)" \
+    && test -n "$CHROME" \
+    && ln -s "$CHROME" /opt/playwright/chrome \
+    && chown -R browser:browser /opt/playwright/browsers \
+    && find /opt/playwright/browsers -type d -exec chmod 700 {} + \
+    && find /opt/playwright/browsers -type f -exec chmod o-rwx,g-rwx {} +
+
 # The CLI runs as this unprivileged user; run_job.py (root) keeps the role's
 # signing key and Neotoma credential out of its reach. /data is the login
 # volume on the long-lived Codex and Cursor machines only.
@@ -88,6 +104,7 @@ COPY deploy/fly-runner/run_job.py /opt/ateles/run_job.py
 COPY deploy/fly-runner/repo_delivery.py /opt/ateles/repo_delivery.py
 # Signing forwarder for Neotoma MCP: started by a later change, not yet run.
 COPY deploy/fly-runner/neotoma_proxy.py /opt/ateles/neotoma_proxy.py
+COPY deploy/fly-runner/browser_proxy.py /opt/ateles/browser_proxy.py
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1

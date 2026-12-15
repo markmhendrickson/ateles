@@ -2266,6 +2266,7 @@ class FlyJob:
     # signing proxy (run_job.py signs each request with the role's key).
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    browser: dict | None = None
     probe_env_names: list[str] = field(default_factory=list)
     # Claude's system prompt, shipped as a job file instead of an argument.
     system_prompt: str = field(repr=False, default="")
@@ -2398,6 +2399,7 @@ def cloud_neotoma_tools_allowed(provider: str, role_tools: Any) -> bool:
 # empty, or any malformed entry (a wildcard, "all", "1", a space, an empty
 # item) means no role. A role with a shell never gets Neotoma tools, named or not.
 CLOUD_WEB_NEOTOMA_READS_ENV = "APIS_FLY_CLOUD_WEB_NEOTOMA_READS"
+FLY_BROWSER_ROLES_ENV = "APIS_FLY_BROWSER_ROLES"
 _CLOUD_WEB_READS_ROLE = re.compile(r"[a-z][a-z0-9_-]*")
 # Words that read as an on/off or catch-all setting, never a role name.
 _CLOUD_WEB_READS_RESERVED = frozenset({"all", "any", "none", "true", "false", "yes", "no", "on", "off"})
@@ -2426,6 +2428,18 @@ def cloud_web_neotoma_reads_roles() -> frozenset[str]:
         return frozenset()
     names = raw.split(",")
     if any(_CLOUD_WEB_READS_ROLE.fullmatch(n) is None or n in _CLOUD_WEB_READS_RESERVED for n in names):
+        return frozenset()
+    return frozenset(names)
+
+
+def browser_roles() -> frozenset[str]:
+    """Explicit roles that may receive an isolated read-only browser."""
+    raw = os.environ.get(FLY_BROWSER_ROLES_ENV, "")
+    if not raw:
+        return frozenset()
+    names = raw.split(",")
+    if any(_CLOUD_WEB_READS_ROLE.fullmatch(n) is None or n in _CLOUD_WEB_READS_RESERVED
+           for n in names):
         return frozenset()
     return frozenset(names)
 
@@ -2840,6 +2854,7 @@ def build_job(
     github_read_only: bool = False,
     default_timeout: int | None = None,
     policy_prompt: str = "",
+    browser: dict | None = None,
 ) -> FlyJob:
     """Check eligibility and assemble the job, minus the GitHub token (which
     is minted at launch). Raises ``FlyIneligible`` with the reason.
@@ -2878,6 +2893,22 @@ def build_job(
             f"the dispatch timeout is outside 1 to {MAX_JOB_TIMEOUT_SECONDS} seconds")
     if provider not in RUNNER_BINARIES:
         raise FlyIneligible(f"provider {provider!r} has no Fly runner", provider_specific=True)
+    if browser is not None:
+        if role not in browser_roles() or not github_read_only or delivery is not None:
+            raise FlyIneligible("browser dispatch needs an enabled read-only role")
+        if not isinstance(browser, dict) or set(browser) != {"origins", "loopback_port", "public_data"}:
+            raise FlyIneligible("browser dispatch contract is malformed")
+        origins, port = browser["origins"], browser["loopback_port"]
+        if (not isinstance(origins, list) or len(origins) > 16
+                or any(not isinstance(h, str) or re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", h) is None
+                    or h in {"localhost", "metadata", "metadata.google.internal"}
+                    for h in origins)
+                or type(port) is not int or not 1 <= port <= 65535
+                or type(browser["public_data"]) is not bool
+                or (origins and not browser["public_data"])):
+            raise FlyIneligible("browser origins or data classification are unsafe")
+        browser = dict(browser)
     for flag, why in (
         (local_review, "local_review runs stay on the Mac"),
         (inference_only, "inference_only runs stay on the Mac"),
@@ -3087,6 +3118,7 @@ def build_job(
         neotoma_tools_unavailable=not (
             neotoma_mcp or (own_token and MCP_CONFIG_PLACEHOLDER in argv)),
         neotoma_mcp=neotoma_mcp,
+        browser=browser,
         neotoma_tool_allowlist=(codex_tools if codex_tools is not None else "tools_only"
                                ) if codex_proxy else (web_read_names if web_reads else None),
         probe_env_names=probe,
@@ -3165,6 +3197,7 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
                job.provider == "codex" or isinstance(job.neotoma_tool_allowlist, tuple))
            else {}),
         **({"delivery": job.delivery} if job.delivery is not None else {}),
+        **({"browser": job.browser} if job.browser is not None else {}),
     }
     if job.provider == "claude" and job.login:
         spec["claude_token_file"] = CLAUDE_TOKEN_FILE

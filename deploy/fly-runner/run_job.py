@@ -240,6 +240,7 @@ class Job:
     delivery: "DeliverySpec | None" = None
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    browser: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +293,14 @@ def _repo_delivery():
     return repo_delivery
 
 
+def _browser_proxy():
+    if str(_HERE) not in sys.path:
+        sys.path.insert(0, str(_HERE))
+    import browser_proxy
+
+    return browser_proxy
+
+
 def _load_delivery(raw: Any, repository: str, secrets: dict[str, str],
                    child_names: tuple[str, ...]) -> DeliverySpec:  # fmt: skip
     """The job's delivery spec, or ``JobError`` naming what is wrong."""
@@ -334,6 +343,19 @@ def load_job(job_dir: Path) -> Job:
         raise JobError(f"job files unreadable: {type(exc).__name__}") from None
     if not isinstance(spec, dict) or not isinstance(argv, list) or not argv:
         raise JobError("job.json must be an object and argv.json a non-empty list")
+    browser = spec.get("browser")
+    if browser is not None:
+        if (not isinstance(browser, dict)
+                or set(browser) != {"origins", "loopback_port", "public_data"}
+                or type(browser["public_data"]) is not bool
+                or (browser["origins"] and not browser["public_data"])
+                or "delivery" in spec):
+            raise JobError("browser job contract is unsafe")
+        try:
+            bp = _browser_proxy()
+            bp.BrowserPolicy(bp.checked_hosts(browser["origins"]), browser["loopback_port"])
+        except (ImportError, TypeError, ValueError):
+            raise JobError("browser job contract is unsafe") from None
     if not all(isinstance(a, str) for a in argv):
         raise JobError("argv.json must hold strings only")
     # Before any credential is read: nothing else in an older job is trusted.
@@ -456,6 +478,7 @@ def load_job(job_dir: Path) -> Job:
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(tuple(tool_allowlist) if isinstance(tool_allowlist, list)
                                 else tool_allowlist),
+        browser=browser,
     )
 
 
@@ -1370,6 +1393,7 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
 
     home = ram_home(job.run_id)
     proxy = None
+    browser_session = None
     try:
         token_problem = ""
         if job.claude_token_file:
@@ -1440,6 +1464,18 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                 rc, out, err, timed_out = EXIT_TIMEOUT, b"", refused.encode(), True
                 if delivery is not None:
                     delivery.status, delivery.reason = "no_time", "no time was left for the CLI"
+            elif job.browser is not None:
+                bp = _browser_proxy()
+                browser_session = bp.BrowserSession(bp.BrowserPolicy(
+                    bp.checked_hosts(job.browser["origins"]), job.browser["loopback_port"]))
+                try:
+                    child_env["ATELES_BROWSER_CDP_URL"] = browser_session.start()
+                except bp.BrowserDenied:
+                    refused = "browser isolation could not be established"
+                    rc, out, err, timed_out = EXIT_JOB_INVALID, b"", refused.encode(), False
+                else:
+                    rc, out, err, timed_out = runner(
+                        argv, child_env, job.stdin, cli_budget, str(home), ident, deadline)
             elif delivery is not None:
                 rc, out, err, timed_out, refused = _run_delivering_job(
                     job, delivery, runner, argv, child_env, cli_budget, ident, deadline)
@@ -1485,6 +1521,8 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             return EXIT_RECORD_REFUSED
         return EXIT_RECORD_FAILED
     finally:
+        if browser_session is not None:
+            browser_session.stop()
         if proxy is not None:
             try:
                 proxy.stop()
