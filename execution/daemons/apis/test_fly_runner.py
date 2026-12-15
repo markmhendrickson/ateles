@@ -1452,9 +1452,8 @@ def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     (True, 1, 5, 5), (True, 5, 1, 5), (False, 1, 5, 1),
     (True, 1, 2, 2),
 ])
-def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, monkeypatch,
+def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, monkeypatch,
                                                          delivering, ordinary, build, expected):
-    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
     executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=ordinary,
                                     build_queue_max_wait_seconds=build)
     job = _job()
@@ -1472,12 +1471,9 @@ def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, monkeypatch,
             assert timeout == expected
             if timeout < 3:  # machine becomes free after the ordinary limit
                 raise asyncio.TimeoutError
-
-    def passed_queue(job):
-        raise QueuePassed
+            raise QueuePassed
 
     monkeypatch.setattr(fly_runner, "_login_lock", lambda *args: WaitingLock())
-    monkeypatch.setattr(executor, "_refuse_if_halted", passed_queue)
     if expected >= 3:
         with pytest.raises(QueuePassed):
             asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda token: None),
