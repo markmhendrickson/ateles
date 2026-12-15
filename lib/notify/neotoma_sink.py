@@ -477,9 +477,13 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
         with _state(m, daemon) as st:
             # A caller may change an alert's priority without changing its
             # condition key. Keep the existing entity and update its tags.
-            if skey not in st["entries"] and not derived:
-                skey = next((old for old, entry in st["entries"].items()
-                             if entry.get("key") == key and entry.get("status") == "open"), skey)
+            if skey not in st["entries"]:
+                matches = [(old, entry) for old, entry in st["entries"].items()
+                           if entry.get("key") == key]
+                if matches:
+                    skey = max(matches, key=lambda match: (
+                        match[1].get("status") == "open", match[1].get("last_seen", 0)
+                    ))[0]
             e = st["entries"].get(skey)
             within_window = bool(e and now - e.get("last_write", 0) < _env_seconds(WINDOW_ENV, DEFAULT_WINDOW_SECONDS))
             level_changed = bool(e and e.get("level") != level)
