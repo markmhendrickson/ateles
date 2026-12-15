@@ -877,6 +877,20 @@ class TestNeotomaProxyJob:
         with pytest.raises(run_job.JobError, match="named types|exact names"):
             run_job.load_job(job_dir)
 
+    @pytest.mark.parametrize("field,value", [
+        ("neotoma_web_off", "true"), ("neotoma_key_age_days", "secret record text"),
+    ])
+    def test_scoped_audit_fields_must_have_safe_types(self, tmp_path, field, value):
+        job_dir = tmp_path / "job"
+        spec = {"neotoma_mcp": "proxy", "neotoma_entity_types": ["task"],
+                "neotoma_web_off": True, "neotoma_key_age_days": 2.0,
+                "neotoma_tool_allowlist": ["retrieve_entities"]}
+        spec[field] = value
+        _write_job(job_dir, secrets={"NEOTOMA_AAUTH_PRIVATE_JWK": json.dumps(_test_jwk())},
+                   spec=spec)
+        with pytest.raises(run_job.JobError, match=field):
+            run_job.load_job(job_dir)
+
     def test_healthy_proxy_is_the_clis_mcp_server_with_no_credential(
             self, proxy_job, monkeypatch):
         module = _FakeProxyModule()

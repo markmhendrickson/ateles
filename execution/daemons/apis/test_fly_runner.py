@@ -56,6 +56,22 @@ def complete_record(run_id: str, **fields) -> dict:
     return record
 
 
+def test_scoped_run_requires_complete_safe_audit_before_accepting_result(fly_env):
+    job = _job(neotoma_tools_granted=True)
+    good = complete_record(
+        job.run_id, stdout="[private output omitted]", stderr_tail="[private output omitted]",
+        neotoma_entity_types=["task"], neotoma_web_off=True,
+        neotoma_key_age_days=job.neotoma_key_age_days, neotoma_read_counts={"task": 2})
+    assert fly_runner.FlyExecutor._result_from_record(None, job, good)[0] == 0
+    for bad in (
+            {**good, "neotoma_read_counts": {"private_note": 1}},
+            {**good, "neotoma_read_counts": {"task": -1}},
+            {**good, "neotoma_key_age_days": "unknown"},
+            {key: value for key, value in good.items() if key != "neotoma_read_counts"}):
+        with pytest.raises(fly_runner.FlyResultUnreadable, match="scoped Neotoma audit"):
+            fly_runner.FlyExecutor._result_from_record(None, job, bad)
+
+
 def _present(machine: dict) -> dict:
     """A machine as the Machines API answers for it: always with a version
     and a config object (the double fills them in) unless a test marks the

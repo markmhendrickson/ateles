@@ -401,19 +401,24 @@ def load_job(job_dir: Path) -> Job:
     ):
         raise JobError("neotoma_tool_allowlist must be a list of names or tools_only for a proxy job")
     entity_types = spec.get("neotoma_entity_types", [])
+    web_off = spec.get("neotoma_web_off", False)
+    if not isinstance(web_off, bool):
+        raise JobError("neotoma_web_off must be a boolean")
     if (not isinstance(entity_types, list) or
             any(not isinstance(t, str) or re.fullmatch(r"[a-z][a-z0-9_]*", t) is None
                 or t in {"all", "any", "none"} for t in entity_types)):
         raise JobError("neotoma_entity_types must be exact names")
     if neotoma_mcp == "proxy" and (not entity_types or spec.get("provider") != "claude"):
         raise JobError("the Neotoma proxy requires named types and Claude without a shell")
-    if entity_types and (neotoma_mcp != "proxy" or spec.get("neotoma_web_off") is not True
+    if entity_types and (neotoma_mcp != "proxy" or web_off is not True
                          or not isinstance(tool_allowlist, list) or not tool_allowlist
                          or set(tool_allowlist) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
         raise JobError("scoped Neotoma reads require a confined proxy grant")
     key_age = spec.get("neotoma_key_age_days")
-    if entity_types and (isinstance(key_age, bool) or not isinstance(key_age, (int, float))
-                         or not math.isfinite(key_age) or key_age < 0):
+    if key_age is not None and (isinstance(key_age, bool) or not isinstance(key_age, (int, float))
+                                or not math.isfinite(key_age) or key_age < 0):
+        raise JobError("neotoma_key_age_days must be a nonnegative number")
+    if entity_types and key_age is None:
         raise JobError("scoped Neotoma reads require a valid key age")
     if "timeout_seconds" not in spec:
         raise JobError("timeout_seconds is missing")
@@ -476,7 +481,7 @@ def load_job(job_dir: Path) -> Job:
         neotoma_tool_allowlist=(tuple(tool_allowlist) if isinstance(tool_allowlist, list)
                                 else tool_allowlist),
         neotoma_entity_types=tuple(entity_types),
-        neotoma_web_off=bool(spec.get("neotoma_web_off", False)),
+        neotoma_web_off=web_off,
         neotoma_key_age_days=spec.get("neotoma_key_age_days"),
     )
 

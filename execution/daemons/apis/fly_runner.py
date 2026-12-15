@@ -4677,6 +4677,20 @@ class FlyExecutor:
             raise FlyResultUnreadable(str(exc)) from None
         if record["run_id"] != job.run_id:
             raise FlyResultUnreadable("result record does not belong to this run")
+        if job.neotoma_entity_types:
+            counts = record.get("neotoma_read_counts")
+            recorded_age = record.get("neotoma_key_age_days")
+            if (record.get("neotoma_entity_types") != list(job.neotoma_entity_types)
+                    or record.get("neotoma_web_off") is not True
+                    or isinstance(recorded_age, bool)
+                    or not isinstance(recorded_age, (int, float))
+                    or not math.isfinite(recorded_age)
+                    or recorded_age != job.neotoma_key_age_days
+                    or not isinstance(counts, dict)
+                    or any(key not in job.neotoma_entity_types
+                           or isinstance(value, bool) or not isinstance(value, int) or value < 0
+                           for key, value in counts.items())):
+                raise FlyResultUnreadable("scoped Neotoma audit is unreadable")
         rc = record["exit_code"]
         if job.delivery is not None:
             got = delivery_result_from_record(record)
