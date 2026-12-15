@@ -1146,6 +1146,12 @@ def _live_forward_evidence(plan: FlyDeliveryPlan, entry: dict, token_provider) -
         import swarm_dispatch
         owner = plan.repository.split("/", 1)[0].casefold()
         allowed = {owner, "ateles-agent", *(s.casefold() for s in swarm_dispatch.AGENT_GITHUB_LOGIN.values())}
+        from lib import github_app_token
+        if github_app_token.app_configured():
+            try:
+                allowed.add(github_app_token.bot_login().casefold())
+            except github_app_token.AppTokenError:
+                pass  # an unreadable App identity authorizes no commit
         for row in commits:
             if not isinstance(row, dict) or not isinstance(row.get("sha"), str):
                 return None
