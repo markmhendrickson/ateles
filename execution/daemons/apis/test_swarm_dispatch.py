@@ -14452,10 +14452,7 @@ class TestRerunWhateverTheApprovalToolWillNotCarry:
 
 def test_panel_brief_includes_shared_ci_and_review_time_rule():
     from lens_ci_brief import format_ci_evidence, REVIEW_TIME_RULE
-    t = SwarmTrigger(kind="pr_synchronize", repository="owner/repo", number=87,
-                     title="A pull request", body="", author="author",
-                     html_url="https://github.com/owner/repo/pull/87",
-                     delivery_id="x", action="synchronize", head_sha="b" * 40)
+    t = _trigger()
     evidence = format_ci_evidence("b" * 40, "b" * 40, [], [
         {"name": "build", "conclusion": "failure", "status": "completed", "id": 9}])
     prompt = SwarmDispatcher._panelist_prompt(t, _sample_lens(), "",
