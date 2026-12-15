@@ -649,6 +649,65 @@ class TestReadonlyGitEndToEnd:
     @pytest.mark.parametrize(
         "command_tpl",
         [
+            "git -C {sibling} merge-base --is-ancestor HEAD HEAD",
+            "git -C {sibling} rev-parse refs/heads/merge",
+            "git -C {sibling} log -- merge",
+            "git -C {sibling} diff -- merge",
+        ],
+    )
+    def test_merge_in_readonly_git_is_allowed(
+        self, tmp_path, monkeypatch, capsys, command_tpl
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": command_tpl.format(sibling=sibling)},
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 0
+        assert out == ""
+
+    @pytest.mark.parametrize(
+        "subcommand", ["merge HEAD", "commit -m test", "push origin HEAD"]
+    )
+    def test_mutating_git_against_shared_clone_is_denied(
+        self, tmp_path, monkeypatch, capsys, subcommand
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": f"git -C {sibling} {subcommand}"},
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 2
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    def test_readonly_merge_does_not_hide_later_push(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": (
+                    f"git -C {sibling} log -- merge && "
+                    f"git -C {sibling} push origin HEAD"
+                )
+            },
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 2
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    @pytest.mark.parametrize(
+        "command_tpl",
+        [
             "git -C {sibling} log -- checkouts.md",
             "git -C {sibling} show origin/main:src/switcher.ts",
         ],

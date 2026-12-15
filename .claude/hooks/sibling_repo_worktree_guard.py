@@ -94,15 +94,24 @@ _GIT_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# NOTE: an earlier draft carried a _GIT_READONLY_HINT allow-list here as a
-# second line of defense against the mutation regex over-matching. The
-# segment-based check_bash rewrite made it dead code — it was defined but never
-# consulted — and a dead allow-list is worse than none: it reads as protection
-# that isn't wired in. Read-only safety now comes from splitting the command
-# into segments and matching the mutation regex per-segment, so a read-only
-# invocation whose TEXT merely contains a mutation word (e.g.
-# `git log --grep=res.et`) no longer trips the guard. Verified by the
-# readonly cases in tests/hooks/. Removed per the #245 review panel.
+# The mutation matcher scans the whole segment, so `merge` in a read-only
+# subcommand (`merge-base`) or its path/rev can look like `git merge`. Only
+# exempt an actual read-only invocation, with no nested shell invocation.
+_GIT_READONLY_RE = re.compile(
+    r"^git\s+(?:-C\s+\S+\s+|--git-dir[=\s]\S+\s+)*"
+    r"(?:merge-base|rev-parse|log|diff)(?=\s|$)"
+)
+
+
+def _is_readonly_git_invocation(segment: str) -> bool:
+    return bool(
+        _GIT_READONLY_RE.match(segment)
+        and not re.search(r"\$\(|`|\bgit\b.*\bgit\b", segment)
+    )
+
+# An earlier _GIT_READONLY_HINT was dead code and removed per the #245 review
+# panel. The narrow matcher above is consulted per segment in check_bash;
+# compound commands still inspect each later git invocation independently.
 
 # The remedy, and its counterpart: an actual `git ... worktree add` or
 # `git ... worktree remove` INVOCATION, not a bare substring match. A bare
@@ -378,6 +387,8 @@ def check_bash(command: str, ateles: Path):
         if m_cd:
             cd_state = _resolve_cand(m_cd.group(1))
         if _is_permitted_worktree_call(segment):
+            continue
+        if _is_readonly_git_invocation(segment):
             continue
         if not _GIT_MUTATION_RE.search(_scrub_arg_payloads(segment)):
             continue
