@@ -120,9 +120,9 @@ ALLOWED_CONTEXTS = (
 SELF_EXEMPT = {Path(__file__).resolve()}
 
 
-def live_roster() -> set[str]:
+def live_roster(agents_dir: Path | None = None) -> set[str]:
     """Agent names currently defined, from the generated docs/agents mirror."""
-    agents_dir = REPO_ROOT / "docs" / "agents"
+    agents_dir = agents_dir or REPO_ROOT / "docs" / "agents"
     if not agents_dir.is_dir():
         return set()
     return {

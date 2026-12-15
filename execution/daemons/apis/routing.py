@@ -17,6 +17,9 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable
+from pathlib import Path
+
+from scripts.linters.check_agent_roster import RETIRED_AGENTS, live_roster
 
 # Domain tags → T4 skill mappings. First matching tag wins in _resolve_skill.
 #
@@ -51,14 +54,41 @@ DOMAIN_ROUTES: dict[str, str] = {
     "comms": "cicada",  # comms tasks → issue worker
 }
 
-# An explicit task.assigned_to value always wins over tag inference. Maps an
-# agent name (as written in agent_definition.name / task.assigned_to) to the
-# skill Apis dispatches. Keep in sync with the active swarm roster.
-#
-# Derived from DOMAIN_ROUTES so an agent that owns a domain is, by construction,
-# also addressable by name — the two tables cannot drift apart (guarded by
-# test_routing.test_every_domain_owner_is_addressable_by_name).
-ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in DOMAIN_ROUTES.values()}
+def _assigned_to_routes(root: Path | None = None) -> dict[str, str]:
+    """Load named routes from the roster mirror and runnable skill files.
+
+    The mirror's frontmatter identifies the agent and its lifecycle. Reject
+    incomplete or explicitly non-dispatchable records rather than guessing.
+    """
+    root = root or Path(__file__).resolve().parents[3]
+    agents_dir = root / "docs" / "agents"
+    skills_dir = root / ".claude" / "skills"
+    routes = {}
+    for name in live_roster(agents_dir) - RETIRED_AGENTS.keys() - {"apis"}:
+        if not (skills_dir / name / "SKILL.md").is_file():
+            continue
+        try:
+            frontmatter = (agents_dir / f"{name}.md").read_text(
+                encoding="utf-8"
+            ).split("---", 2)[1]
+        except (OSError, UnicodeError, IndexError):
+            continue
+        fields = dict(
+            match.groups()
+            for line in frontmatter.splitlines()
+            if (match := re.fullmatch(r"(name|status|dispatchable):\s*(\S+)", line))
+        )
+        if (
+            fields.get("name") == name
+            and fields.get("status") in {"active", "planned"}
+            and fields.get("dispatchable", "true").lower() == "true"
+        ):
+            routes[name] = name
+    return routes
+
+
+# Explicit task.assigned_to values take precedence over domain inference.
+ASSIGNED_TO_ROUTES: dict[str, str] = _assigned_to_routes()
 
 # ── Negative-context guards ───────────────────────────────────────────────────
 #

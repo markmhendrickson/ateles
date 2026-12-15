@@ -282,8 +282,8 @@ def test_a2a_and_sse_assigned_to_three_way_agree():
     assigned_cases = [
         # human owner → park sentinel on both surfaces
         (["engineering"], "operator", routing.HUMAN_OWNED),
-        # roster agent without ASSIGNED_TO_ROUTES entry → None, not monedula
-        (["finance"], "pavo", None),
+        # A named roster agent keeps its assignment despite a finance tag.
+        (["finance"], "pavo", "pavo"),
         # no assignee → tag inference still agrees (finance → monedula)
         (["finance"], None, "monedula"),
     ]
