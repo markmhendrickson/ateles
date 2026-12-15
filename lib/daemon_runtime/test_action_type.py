@@ -27,6 +27,7 @@ from lib.daemon_runtime.action_type import (
     KNOWN_ACTION_TYPES,
     ResolvedActionType,
     infer_action_type_from_text,
+    infer_dispatch_action_type,
     normalize_action_type,
     resolve_gate_action_type,
 )
@@ -38,6 +39,19 @@ def _verdict_for(policy):
 
 FALLBACK = gating.ExecutionPolicy(entity_id="fallback", loaded=False)
 VERDICT = _verdict_for(FALLBACK)
+
+
+@pytest.mark.parametrize(
+    "snapshot", [{}, {"action_type": None}, {"action_type": ""}, {"action_type": "   "}]
+)
+def test_dispatch_action_type_uses_builder_prior_when_undeclared(snapshot):
+    assert infer_dispatch_action_type("cicada", snapshot) == "open_or_merge_pr"
+
+
+def test_dispatch_action_type_preserves_declared_override():
+    assert infer_dispatch_action_type(
+        "cicada", {"action_type": " Compute_Only_Analysis "}
+    ) == "compute_only_analysis"
 
 
 @pytest.mark.parametrize("text", ["Transfer €", "Transfer € now", "Transfer €50", "Transfer\u00a0€\u200b"])

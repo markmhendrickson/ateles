@@ -145,6 +145,89 @@ def test_unknown_role_exits_nonzero_without_dispatching(
     assert called is False
 
 
+def test_fly_builder_on_delivery_task_refuses_before_dispatch(monkeypatch, capsys) -> None:
+    calls = []
+
+    async def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SkillResult("cicada", True, 0, "", "")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", capture)
+    monkeypatch.setattr(dispatch_role, "_preflight", lambda *a, **k: None)
+    monkeypatch.setattr(dispatch_role, "_load_agent_def", lambda role: None)
+    monkeypatch.setattr(dispatch_role, "_headroom_note", lambda: "")
+    monkeypatch.setattr(
+        dispatch_role, "fetch_task_snapshot",
+        lambda _id: {"action_type": "open_or_merge_pr"},
+    )
+    rc = dispatch_role.main(
+        [
+            "--role", "cicada", "--task", "build", "--task-entity-id", "ent_task",
+            "--runner", "fly", "--repository", "owner/repo", "--json",
+        ]
+    )
+    assert rc == 1
+    assert calls == []
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["ok"] is False
+    assert "release" in envelope["reason"] and "checkpoint" in envelope["reason"]
+
+
+@pytest.mark.parametrize(
+    ("role", "action_type"),
+    [("vanellus", "open_or_merge_pr"), ("cicada", "compute_only_analysis")],
+)
+def test_fly_dispatch_preserves_non_build_paths(monkeypatch, role, action_type) -> None:
+    calls = []
+
+    async def capture(skill, prompt, **kwargs):
+        calls.append((skill, kwargs["runner"]))
+        return SkillResult(skill, True, 0, "", "")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", capture)
+    monkeypatch.setattr(
+        dispatch_role, "fetch_task_snapshot", lambda _id: {"action_type": action_type}
+    )
+    result = asyncio.run(
+        dispatch_role.dispatch(role, "work", task_entity_id="ent_task", runner="fly")
+    )
+    assert result.ok
+    assert calls == [(role, "fly")]
+
+
+def test_fly_builder_refuses_unreadable_task_without_dispatch(monkeypatch) -> None:
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("run_skill called for an unreadable task")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", unexpected)
+    monkeypatch.setattr(dispatch_role, "fetch_task_snapshot", lambda _id: None)
+    result = asyncio.run(
+        dispatch_role.dispatch(
+            "cicada", "work", task_entity_id="ent_task", runner="fly"
+        )
+    )
+    assert not result.ok
+    assert "task could not be read" in result.error
+
+
+@pytest.mark.parametrize(
+    "snapshot", [{}, {"action_type": None}, {"action_type": ""}, {"action_type": "   "}]
+)
+def test_fly_builder_refuses_task_with_implicit_delivery_action(
+    monkeypatch, snapshot
+) -> None:
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("run_skill called for a delivery task")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", unexpected)
+    monkeypatch.setattr(dispatch_role, "fetch_task_snapshot", lambda _id: snapshot)
+    result = asyncio.run(
+        dispatch_role.dispatch("cicada", "work", task_entity_id="ent_task", runner="fly")
+    )
+    assert not result.ok
+    assert "release" in result.error and "checkpoint" in result.error
+
+
 def test_dispatch_forwards_role_provider_and_cwd(monkeypatch) -> None:
     """The role name must be passed as BOTH skill and role: skill_runner reads
     <skill>/SKILL.md and loads the <role> agent_definition, and in this codebase
