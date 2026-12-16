@@ -23,9 +23,25 @@ module keeps that boundary for the repository itself:
   system, global or agent configuration. Before the branch is updated, root
   checks that the bundle names only the assigned branch, that its head
   descends from the base, that it adds no more than a fixed number of
-  commits, has no merges, adds no submodule, ``.gitmodules``, path that
-  escapes the repository or link that points outside it, and no oversized
-  object.
+  commits, has no merges (with the one exception below), adds no submodule,
+  ``.gitmodules``, path that escapes the repository or link that points
+  outside it, and no oversized object.
+
+One merge of the base branch, for a correction only
+---------------------------------------------------
+A correction to an existing pull request may need to merge the PR's base
+branch to resolve a conflict; a rebase is impossible, since the branch must
+stay a fast-forward of the admitted head. Exactly one shape is accepted: one
+merge, with exactly two parents, whose first parent descends from the
+admitted head and whose second parent is a commit root itself confirms, from
+GitHub's compare API, is reachable from the PR's base branch. The bundle must
+name that commit as a prerequisite (it carries none of the base branch's
+history); root fetches it alone, depth 1, after the confirmation, and checks
+the clone cap again. The merge result is checked against BOTH parents, so
+conflict resolutions and any edit made inside the merge are judged like any
+other change; commit and object limits count only what lies beyond the base
+and that commit. Every other merge shape, a merge on a new-PR job, and any
+case root cannot establish, is refused as before.
 
 Path names are raw bytes
 ------------------------
