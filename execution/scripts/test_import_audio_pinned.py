@@ -14,6 +14,14 @@ import import_audio_from_desktop as iad  # noqa: E402
 from lib.daemon_runtime.neotoma_store_guard import EXIT_STORE_DEFERRED  # noqa: E402
 from lib.daemon_runtime.pinned_testing import apply_pinned_env  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _memos_settled(monkeypatch):
+    """These synthetic memos are written moments before import; the
+    recording-in-progress guard (test_piculet_memo_settle.py) is not what this
+    file tests, so it is set to accept them."""
+    monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", "0")
+
 SUB = "piculet@ateles-swarm"
 
 

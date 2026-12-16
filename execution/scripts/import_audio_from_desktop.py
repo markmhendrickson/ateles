@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -215,7 +216,7 @@ class SourceChangedError(RuntimeError):
 def source_recently_modified(audio_file: Path, now: float | None = None) -> float | None:
     """Seconds since ``audio_file`` was modified when that is under the settle
     interval (it may still be recording), else None."""
-    now = datetime.now().timestamp() if now is None else now
+    now = time.time() if now is None else now
     try:
         age = now - audio_file.stat().st_mtime
     except OSError:

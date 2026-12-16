@@ -30,6 +30,14 @@ os.environ.setdefault("DATA_DIR", str(_SCRIPTS_DIR / "_test_data_dir"))
 import import_audio_from_desktop as iad  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _memos_settled(monkeypatch):
+    """These synthetic memos are written moments before import; the
+    recording-in-progress guard (test_piculet_memo_settle.py) is not what this
+    file tests, so it is set to accept them."""
+    monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", "0")
+
+
 def _results(*successes: bool) -> list[dict]:
     """Build a transcription_results list with the given success flags."""
     out = []

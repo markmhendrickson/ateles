@@ -619,6 +619,9 @@ def _drive_main(
         # A non-empty seen-set skips the first-run hydration from Neotoma.
         (state / "seen_files.json").write_text('["unrelated-old-memo.m4a"]')
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    # These tests pace deferral and backoff, not the recording-in-progress
+    # guard (covered by test_piculet_memo_settle.py): every memo is settled.
+    monkeypatch.setattr(watch, "settled_memos", lambda candidates, now: candidates)
 
     import lib.daemon_runtime.checkout_identity as checkout_identity
 
