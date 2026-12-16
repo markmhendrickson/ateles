@@ -1628,6 +1628,34 @@ def test_seam_opted_in_class_falls_back_locally_when_ineligible(fly_env, seam, m
     assert fly_runner.get_executor().ledger.snapshot()["local_fallbacks"] == 1
 
 
+def test_codex_read_network_follows_fly_route_and_local_fallback(fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "research")
+    captured = []
+
+    def refuse_job(**kwargs):
+        captured.append(kwargs["cmd"])
+        raise fly_runner.FlyIneligible("test refusal")
+
+    monkeypatch.setattr(fly_runner, "build_job", refuse_job)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        forced = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "research", provider="codex", role="lanius",
+            runner="fly", repository="owner/repo", github_token="",
+            github_read_only=True))
+        opted = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "research", provider="codex", role="lanius",
+            action_class="research", model="m", repository="owner/repo",
+            github_token="", github_read_only=True))
+
+    flag = "sandbox_workspace_write.network_access=true"
+    assert all(flag in cmd for cmd in captured), "both Fly call shapes need network"
+    assert len(captured) == 2
+    assert not forced.ok and spawned
+    assert opted.ok and flag not in spawned[0], "local fallback stays offline"
+
+
 def test_seam_read_only_gate_check_runs_on_fly_with_the_read_token(fly_env, seam, monkeypatch):
     # Lanius's gate check passes include_github_contract=True for its local
     # prompt contract. Without github_read_only that flag became a delivery

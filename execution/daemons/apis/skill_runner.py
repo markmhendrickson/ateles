@@ -3024,11 +3024,13 @@ INFERENCE_ONLY_PROVIDER = "claude"
 
 def _dispatch_network_enabled(
     *, include_github_contract: bool, github_read_only: bool,
-    runner: str | None, github_token: str | None = None,
+    runner: str | None, action_class: str | None = None,
+    github_token: str | None = None,
 ) -> bool:
-    """Grant Codex network only to explicit GitHub delivery or Fly read jobs."""
+    """Grant Codex network to GitHub delivery or a Fly-bound read job."""
     return include_github_contract or (
-        runner == "fly" and github_read_only and github_token is not None
+        fly_runner.wants_fly(runner, action_class)
+        and github_read_only and github_token is not None
     )
 
 
@@ -3956,7 +3958,8 @@ async def _run_skill_once(
             network=_dispatch_network_enabled(
                 include_github_contract=include_github_contract,
                 github_read_only=github_read_only,
-                runner=runner,
+                runner="fly" if fly_delivery is not None else runner,
+                action_class=action_class,
                 github_token=github_token,
             ),
             codex_outer_sandboxed=codex_outer_sandboxed,
@@ -4542,6 +4545,13 @@ async def _run_skill_once(
             f"[apis] {skill} running locally instead of on Fly ({reason}); "
             f"local fallback #{count} this ledger"
         )
+        if provider == "codex" and github_read_only and not include_github_contract:
+            # A Fly read grant must not follow the command onto the local path.
+            network_flag = ["-c", "sandbox_workspace_write.network_access=true"]
+            for index in range(len(cmd) - 1):
+                if cmd[index:index + 2] == network_flag:
+                    del cmd[index:index + 2]
+                    break
         return None
 
     if _fly_reason:

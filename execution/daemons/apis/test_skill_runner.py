@@ -4350,17 +4350,23 @@ class TestCodexSandboxGitRoots:
         )
         assert flag in on, "a delivery-bearing dispatch still gets network"
 
-    def test_fly_github_read_opens_only_its_codex_network(self, tmp_path) -> None:
+    def test_fly_github_read_opens_only_its_codex_network(self, tmp_path, monkeypatch) -> None:
         _, wt = self._worktree(tmp_path)
         flag = "sandbox_workspace_write.network_access=true"
-        for read, runner, expected in (
-            (True, "fly", True), (False, "fly", False), (True, "local", False),
+        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "research")
+        for read, runner, action_class, expected in (
+            (True, "fly", None, True),
+            (True, None, "research", True),
+            (False, None, "research", False),
+            (True, "local", "research", False),
+            (True, None, "other", False),
         ):
             cmd, _ = skill_runner._provider_command(
                 "codex", "/bin/codex", "system", "work", cwd=str(wt),
                 network=skill_runner._dispatch_network_enabled(
                     include_github_contract=False, github_read_only=read,
-                    runner=runner, github_token="" if read else None),
+                    runner=runner, action_class=action_class,
+                    github_token="" if read else None),
             )
             assert (flag in cmd) is expected
 
