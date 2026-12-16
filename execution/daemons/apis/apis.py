@@ -1210,9 +1210,18 @@ def _fly_run_refuses_dispatch(snapshot: dict, entity_id: str, trigger: str) -> b
     """True when a task must not be dispatched because a Fly run is in flight
     for it, or that is unknown (the ledger could not be read, or a live receipt
     records no task id). Logs why, naming such a receipt by its key only."""
+    why = _fly_run_refusal_reason(snapshot, entity_id)
+    if not why:
+        return False
+    log.warning(f"[{DAEMON_NAME}] {trigger} for {entity_id}: {why} — not routing")
+    return True
+
+
+def _fly_run_refusal_reason(snapshot: dict, entity_id: str) -> str:
+    """Why ``_fly_run_refuses_dispatch`` refuses this task, or "" when it does not."""
     in_flight, unowned_key = _fly_run_state(snapshot, entity_id)
     if in_flight is False:
-        return False
+        return ""
     if in_flight is None and unowned_key:
         why = (f"a live Fly receipt with no task id ({unowned_key!r}) could be this task's "
                "run, so whether a run is in flight for it is unknown")
@@ -1225,8 +1234,73 @@ def _fly_run_refuses_dispatch(snapshot: dict, entity_id: str, trigger: str) -> b
                "is is uncertain")
     else:
         why = "a Fly run is in flight for this task"
-    log.warning(f"[{DAEMON_NAME}] {trigger} for {entity_id}: {why} — not routing")
-    return True
+    return why
+
+
+def _fly_live_receipt_names_task(entity_id: str) -> bool | None:
+    """Whether a live Fly receipt records this task as its own (``task_id`` or a
+    ``#task:<id>`` key). None when the ledger cannot be read."""
+    import fly_runner
+
+    try:
+        doc = build_delivery._delivery_ledger().snapshot()
+    except (OSError, fly_runner.FlyLedgerError):
+        return None
+    task_id = str(entity_id).strip()
+    for stored, entry in doc.get("deliveries", {}).items():
+        if not isinstance(entry, dict):
+            continue
+        run_id = entry.get("run_id")
+        live = entry.get("status") == "launching" or bool(run_id and run_id in doc.get("in_flight", {}))
+        if live and task_id and (str(entry.get("task_id") or "").strip() == task_id
+                                 or str(stored).strip().endswith(f"#task:{task_id}")):
+            return True
+    return False
+
+
+def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier) -> None:
+    """An approved release that the Fly in-flight check refused must not leave
+    the task at ``awaiting_approval`` behind a checkpoint that is already
+    approved and consumed: nothing would ever release it again, and nothing on
+    the task says why (16 Dec 2026). Write it BLOCKED with the reason and how
+    to retry. Nothing is launched and no delivery receipt is reserved here.
+
+    Only a task still held at ``awaiting_approval`` is written, and never one
+    whose own run a live receipt names (that run is this task's, and its outcome
+    writes the task). The write is read back; a failed read-back is reported."""
+    if normalize_status(snapshot.get("status")) != TaskStatus.AWAITING_APPROVAL.value:
+        return
+    if _fly_live_receipt_names_task(entity_id) is True:
+        return
+    why = _fly_run_refusal_reason(snapshot, entity_id)
+    if not why:
+        return
+    reason = (
+        f"approved release not started: {why}. Nothing ran for this task and no "
+        "Fly delivery was reserved for it. To retry once that run has settled (or "
+        f"its receipt is cleared with {build_delivery.FLY_RECEIPT_COMMAND}): set this "
+        "task back to awaiting_approval, file a fresh checkpoint with "
+        f"python3 execution/daemons/apis/reissue_held_checkpoints.py --task {entity_id} "
+        "--apply, and approve it. A delivery already recorded for this task still "
+        "refuses the retry."
+    )
+    set_task_status(
+        entity_id, TaskStatus.BLOCKED, handler=DAEMON_NAME,
+        from_status=TaskStatus.AWAITING_APPROVAL.value, reason=reason,
+        key_suffix=f"{trigger}-fly-refused",
+    )
+    try:
+        saved = fetch_task_snapshot(entity_id) or {}
+        held = (normalize_status(saved.get("status")) == TaskStatus.BLOCKED.value
+                and saved.get("blocked_reason") == reason)
+    except Exception:  # noqa: BLE001 — an unread write is reported, never assumed
+        held = False
+    notifier.send(
+        f"{entity_id}: {reason}" if held else (
+            f"{entity_id}: {reason} The BLOCKED write could not be read back; the task "
+            "may still read awaiting_approval. Reconcile the record."),
+        priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+    )
 
 
 def _fly_receipt_names_other_task(snapshot: dict, entity_id: str) -> bool:
@@ -3042,6 +3116,8 @@ async def _dispatch_task(
     fly_defer_holder = None if gate_override else _fly_defer_holder(snapshot, entity_id)
     if fly_defer_holder is None and _fly_run_refuses_dispatch(
             snapshot, entity_id, f"dispatch (trigger={trigger})"):
+        if gate_override:
+            _hold_refused_release(entity_id, snapshot, trigger, notifier)
         return
 
     # A task the deferral mechanism marked is owned by its recovery sweep: nothing
