@@ -278,6 +278,7 @@ async def dispatch(
     local_review: bool = False,
     work_class: str | None = None,
     github_delivery: bool = False,
+    github_read: bool = False,
     github_token: str | None = None,
     action_class: str | None = None,
     model: str | None = None,
@@ -355,6 +356,10 @@ async def dispatch(
     refuses omitted or empty bindings instead of inheriting the daemon's ambient
     GitHub identity. The default stays False so read-only and filesystem-only
     work remains under the sandbox's network denial.
+    ``github_read`` (the --github-read path) forwards ``pr`` to ``run_skill``
+    as ``codex_review_pr``: only a Codex job on Fly holding the read-class
+    token may then get sandbox network, for an allowed author's same-repository
+    PR. Nothing else changes for it, and nothing changes for any other run.
 
     ``action_class``/``model`` (operator ruling 2026-09-29, model_tiering.py):
     forwarded unchanged to ``run_skill``. ``action_class`` resolves a tier from
@@ -417,6 +422,11 @@ async def dispatch(
     )
     if runner is not None:
         run_kwargs["runner"] = runner
+    if github_read:
+        # A read-only review: a Codex job on Fly may get sandbox network for
+        # this PR (skill_runner._codex_review_network). Every other run's
+        # arguments are left exactly as they were.
+        run_kwargs["codex_review_pr"] = pr
     if repository:
         run_kwargs["repository"] = repository
     if work_class == "rebase" and integration_base:
@@ -1172,6 +1182,7 @@ def main(argv: list[str] | None = None) -> int:
                 task_entity_id=args.task_entity_id,
                 work_class=args.work_class,
                 github_delivery=args.github_delivery,
+                github_read=args.github_read,
                 github_token=github_token,
                 action_class=args.action_class,
                 escalation_signals=_signals_from_args(args),
