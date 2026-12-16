@@ -497,11 +497,15 @@ _JSON_SIMPLE_ESCAPES = {"b": " ", "f": " ", "n": "\n", "r": "\n", "t": "\t"}
 # judges one: ``cd`` or ``pushd`` (``popd``, ``cd -`` and a ``pushd`` with no
 # directory or a ``+N`` only return to a directory already entered). The
 # command word may follow a quote or backtick, as in ``bash -lc 'cd x && ...'``;
-# group 2 is the rest of that simple command.
+# group 2 is the rest of that simple command, redirections included
+# (``2>&1``, ``&>/dev/null``), since they may come before the directory.
 _DIR_CHANGE = re.compile(
-    r"(?:^|[\s;&|(){}\"'`])(cd|pushd)(?=[\s;&|)}\"'`]|$)([^;&|)}\n]*)"
+    r"(?:^|[\s;&|(){}\"'`])(cd|pushd)(?=[\s;&|)}\"'`<>]|$)"
+    r"((?:[<>]&|&>|[^;&|)}\n])*)"
 )
 _STACK_ROTATION = re.compile(r"\+\d+")
+# A redirection word; with nothing after the operator, the next word is its target.
+_REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|<<|>&|<&|>|<)(.*)", re.DOTALL)
 # Keys that record a session's or a call's working directory.
 _CWD_KEYS = ("cwd", "workdir", "working_directory")
 # Each directory adds up to three forms (as written, normalized, links followed).
@@ -524,20 +528,36 @@ def _dir_change_target(command: str, rest: str) -> str | None:
 
     None when it only returns to a directory already entered (``-``, a
     ``pushd`` with no directory or a ``+N`` rotation) or names one that cannot
-    be read from the text (a backtick). Options are skipped, as the guard
-    skips them; a bare ``cd`` enters the home directory.
+    be read from the text (a backtick). Options and redirections are skipped,
+    as the guard, which parses them apart, skips them; a bare ``cd`` enters
+    the home directory.
     """
     try:
         words = shlex.split(rest)
     except ValueError:  # a quote closed outside this command, as in sh -c '...'
         words = [w.strip("\"'") for w in rest.split()]
-    operands = [w for w in words if w and (not w.startswith("-") or w == "-")]
+    operands = []
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+            continue
+        redirection = _REDIRECTION.fullmatch(word)
+        if redirection:
+            skip_next = not redirection.group(1)
+            continue
+        if word and (not word.startswith("-") or word == "-"):
+            operands.append(word)
     if not operands:
         return "~" if command == "cd" else None
     target = operands[0]
     if target == "-" or "`" in target or _STACK_ROTATION.fullmatch(target):
         return None
     return target
+
+
+class TooManyDirectories(Exception):
+    """A text enters more directories than MAX_BASES; the session is quarantined."""
 
 
 class CredentialMatcher:
@@ -647,15 +667,21 @@ class CredentialMatcher:
         """``bases`` plus every directory a ``cd`` or ``pushd`` in ``text`` enters.
 
         Order is not tracked, as in the guard: a later change widens the set
-        for earlier commands too, which can only add matches.
+        for earlier commands too, which can only add matches. A relative
+        target is joined to every directory so far, so each one can double
+        the set: past MAX_BASES new forms this raises TooManyDirectories
+        rather than drop any, as ``add_bases`` does for a session.
         """
         local = set(bases)
+        limit = len(local) + MAX_BASES
         # "pushd" holds no "cd", so each word is looked for on its own.
         if "cd" in text or "pushd" in text:
             for match in _DIR_CHANGE.finditer(text):
                 target = _dir_change_target(match.group(1), match.group(2))
                 if target is not None:
                     local.update(self._absolute_bases(target, tuple(local)))
+                    if len(local) > limit:
+                        raise TooManyDirectories()
         return local
 
     # -- tool calls -----------------------------------------------------------
@@ -1034,6 +1060,9 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
             close(complete)
         if result.lines and not parsed_any:
             result.status, result.kind = "quarantined", "unparsable"
+        return result
+    except TooManyDirectories:
+        result.status, result.kind = "quarantined", "too_many_working_directories"
         return result
     except (OversizedLine, DecompressError):
         result.status, result.kind = "quarantined", "unparsable"

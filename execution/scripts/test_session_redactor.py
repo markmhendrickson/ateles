@@ -1040,6 +1040,13 @@ _DIRECTORY_CHANGES = [
     "{ pushd ~/.config/sops; cat age/keys.txt; }",
     "if true; then pushd ~/.config/sops; fi\ncat age/keys.txt",
     "cat age/keys.txt; pushd ~/.config/sops",  # order is not tracked, as in the guard
+    # A redirection before the directory is not the directory.
+    "cd 2>/dev/null ~/.config/sops && cat age/keys.txt",
+    "cd 2> /dev/null ~/.config/sops && cat age/keys.txt",
+    "pushd >/dev/null ~/.config/sops; cat age/keys.txt",
+    "cd>/dev/null ~/.config/sops; cat age/keys.txt",
+    "pushd 2>&1 ~/.config/sops; cat age/keys.txt",
+    "pushd &>/dev/null ~/.config/sops; cat age/keys.txt",
 ]
 
 
@@ -1094,6 +1101,9 @@ def test_a_pushd_only_session_is_quarantined_end_to_end(tmp_path, monkeypatch):
         ("cd", ["~"]),
         ("cd && ls", ["~"]),
         ("cd; ls", ["~"]),
+        ("cd 2>/dev/null /srv/a", ["/srv/a"]),
+        ("cd > /dev/null", ["~"]),
+        ("pushd /srv/a 2>&1", ["/srv/a"]),
         ("popd", []),
         ("cd -", []),
         ("pushd", []),
@@ -1115,6 +1125,33 @@ def test_directory_changes_enter_what_the_guard_says_they_enter(
     for target in entered:
         expected.update(matcher._absolute_bases(target, (base,)))
     assert matcher._text_bases(text, {base}) == expected
+
+
+def test_a_chain_of_relative_directory_changes_quarantines_rather_than_grow(
+    tmp_path,
+):
+    """Each relative change doubles the directories; past the cap the session
+    is quarantined, quickly, and none is dropped."""
+    home = make_layout(tmp_path)
+    command = " && ".join(f"cd d{i}" for i in range(40)) + " && ls"
+    write(
+        home / ".claude" / "projects" / "proj" / "chain001-cd.jsonl",
+        [claude_tool_use("Bash", {"command": command})],
+    )
+    write(
+        home / ".claude" / "projects" / "proj" / "chain002-cut.jsonl",
+        [*benign_lines(), claude_tool_use("Bash", {"command": command})[:-3]],
+    )
+    report = run_unchanged(tmp_path, [home])
+    assert report["harnesses"]["claude"]["quarantine_kinds"] == {
+        "too_many_working_directories": 2
+    }
+    assert report["harnesses"]["claude"]["wall_time_s"] < 5
+    # A short chain stays under the cap and is judged as usual.
+    short = " && ".join(f"cd d{i}" for i in range(4)) + " && ls"
+    assert not _matcher().reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": short}))
+    )
 
 
 def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path):
