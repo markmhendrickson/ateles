@@ -345,7 +345,7 @@ def test_read_back_mismatch_fails_the_run(tmp_path):
 def test_concurrency_never_exceeds_two(tmp_path):
     neo = FakeNeotoma(delay=0.01)
     assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=60))), dry_run=False) == 0
-    assert neo.peak <= hi.MAX_CONCURRENCY
+    assert neo.peak <= 2
     assert neo.peak == 2  # the instrument can see concurrency at all
 
 
