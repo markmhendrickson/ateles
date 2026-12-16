@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for the daily Withings import into Neotoma. Render by substituting
+  <HOME> (install.sh does this through render_daemon_plist.py). Runs from the
+  deployment checkout, never the shared clone. Credentials are loaded
+  in-process from the materialized dotenv by lib.daemon_runtime; nothing here
+  carries a credential. Not installed until the Withings consent step is done.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ateles.health-import</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string><HOME>/ateles-rc-src/.venv/bin/python3</string>
+        <string><HOME>/ateles-rc-src/execution/daemons/health-import/health_import.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string><HOME>/ateles-rc-src</string>
+
+    <!-- Daily at 08:30 in the Mac's local time zone. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>8</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string><HOME>/Library/Logs/ateles/health-import.log</string>
+    <key>StandardErrorPath</key>
+    <string><HOME>/Library/Logs/ateles/health-import.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string><HOME></string>
+        <key>PATH</key>
+        <string><HOME>/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>
