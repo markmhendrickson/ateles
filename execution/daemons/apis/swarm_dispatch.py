@@ -7265,7 +7265,7 @@ class SwarmDispatcher:
                 escalation_signals=review_signals,
                 github_token=_token_for_agent_on_repo(lens.agent, repository),
                 include_github_contract=True,
-                # A review, not a delivery: Codex network only for an allowed author.
+                # A review, not a delivery: Codex network only on Fly, for an allowed author.
                 review_pr=_review_pr_ref(repository, number),
                 notifier=self.notifier,
                 cwd=worktree,
@@ -9381,7 +9381,7 @@ class SwarmDispatcher:
             self._lanius_pr_prompt(trigger, parent, parent_task),
             github_token=_lanius_token,
             include_github_contract=True,
-            # A review, not a delivery: Codex network only for an allowed author.
+            # A review, not a delivery: Codex network only on Fly, for an allowed author.
             review_pr=_review_pr_ref(trigger.repository, trigger.number),
             # Read-only on Fly: the check reads gates and never delivers.
             github_read_only=True,
@@ -9739,8 +9739,8 @@ class SwarmDispatcher:
                         lens.agent, trigger.repository
                     ),
                     include_github_contract=True,
-                    # A review, not a delivery: Codex network only for an
-                    # allowed author.
+                    # A review, not a delivery: Codex network only on Fly,
+                    # for an allowed author.
                     review_pr=_review_pr_ref(trigger.repository, trigger.number),
                     notifier=self.notifier,
                     cwd=qa_worktree,
@@ -10096,8 +10096,11 @@ class SwarmDispatcher:
             ),
             github_token=_token_for_agent_on_repo("vanellus", trigger.repository),
             include_github_contract=True,
-            # A review, not a delivery: Codex network only for an allowed author.
+            # A review, not a delivery: Codex network only on Fly, for an allowed author.
             review_pr=_review_pr_ref(trigger.repository, trigger.number),
+            # The PR's repository, which the Codex network decision needs:
+            # without it a review gets no network.
+            repository=trigger.repository,
             notifier=self.notifier,
             # Not a class the ruling names: left unmapped, so it runs at top.
             action_class=model_tiering.ACTION_PANEL_AGGREGATION,
@@ -11572,7 +11575,7 @@ class SwarmDispatcher:
                 + _no_neotoma_note_if_on_fly(lens),
                 github_token=_token_for_agent_on_repo(agent, trigger.repository),
                 include_github_contract=True,
-                # A review, not a delivery: Codex network only for an allowed author.
+                # A review, not a delivery: Codex network only on Fly, for an allowed author.
                 review_pr=_review_pr_ref(trigger.repository, trigger.number),
                 notifier=self.notifier,
                 owns_pending_gate=gate_owner_tool_deny(gate_by_lens[lens], live_gates),
@@ -16852,7 +16855,7 @@ class SwarmDispatcher:
                 ),
                 github_token=_token_for_agent_on_repo(first.agent, trigger.repository),
                 include_github_contract=True,
-                # A review, not a delivery: Codex network only for an allowed author.
+                # A review, not a delivery: Codex network only on Fly, for an allowed author.
                 review_pr=_review_pr_ref(trigger.repository, trigger.number),
                 notifier=self.notifier,
                 preferred_provider=resolve_lens_provider(

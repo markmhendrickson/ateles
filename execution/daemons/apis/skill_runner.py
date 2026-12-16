@@ -3140,11 +3140,11 @@ def _provider_command(
     raise ValueError(f"unsupported harness provider: {provider}")
 
 
-def _review_pr_metadata(repository: str, number: int, github_token: str | None) -> dict:
-    """Read one PR with the dispatch's binding or the existing reviewer App."""
+def _review_pr_metadata(repository: str, number: int) -> dict:
+    """Read one PR with the existing reviewer App, never a dispatch's own token."""
     from fly_runner import _github_request
 
-    token = github_token or _github_app_token.installation_token(repository)
+    token = _github_app_token.installation_token(repository)
     return _github_request("GET", f"/repos/{repository}/pulls/{number}", token)
 
 
@@ -3192,25 +3192,45 @@ def _review_pr_opener_login() -> str:
     return login.strip() if isinstance(login, str) else ""
 
 
-def _codex_review_network_decision(
-    *, repository: str, review_pr: object, github_token: str | None,
-    github_read_only: bool = True, action_class: str | None = None,
-    include_github_contract: bool = False,
-) -> tuple[bool, str]:
-    """Authorize network for one named, same-repository PR by a known author.
+def _codex_is_review(
+    *, review_pr: object, github_read_only: bool, action_class: str | None
+) -> bool:
+    """A pull request review, as opposed to a delivery or any other run.
 
-    A run carrying the GitHub contract is a delivery only when it names no
-    pull request; a review that carries the contract passes ``review_pr`` and
-    takes the same author and fork checks as a read-only lens review.
+    A run naming a pull request, a read-only run and a lens-review class all
+    count, so a call site that forgets one of them is still a review."""
+    return (
+        review_pr is not None
+        or github_read_only
+        or (action_class or "").startswith(model_tiering.LENS_REVIEW_PREFIX)
+    )
+
+
+def _codex_network_decision(
+    *, executor: str, job_token_read_class: bool, repository: object,
+    review_pr: object, github_read_only: bool = False,
+    action_class: str | None = None, include_github_contract: bool = False,
+) -> tuple[bool, str]:
+    """The one place a Codex run's network is decided.
+
+    A delivery (the GitHub contract, and not a review) keeps network as
+    before. A review gets network only on the Fly executor, whose job token
+    is the read-class token minted and checked there, for one named
+    same-repository pull request by an allowed author. A local review never
+    gets network, whatever token it was given: that token may be able to
+    write. Anything missing or unreadable leaves network off.
     """
-    if include_github_contract and review_pr is None:
-        return True, "GitHub delivery contract"
-    if not include_github_contract and (
-        not github_read_only or not action_class or not action_class.startswith(
-            model_tiering.LENS_REVIEW_PREFIX
-        )
+    if not _codex_is_review(
+        review_pr=review_pr, github_read_only=github_read_only,
+        action_class=action_class,
     ):
-        return False, "run is not a pull request review"
+        if include_github_contract:
+            return True, "GitHub delivery contract"
+        return False, "run is neither a delivery nor a pull request review"
+    if executor != "fly":
+        return False, "a Codex review gets network only on the Fly executor"
+    if not job_token_read_class:
+        return False, "the job's GitHub token is not the minted read class"
     operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
     if not operator:
         return False, "operator login is unconfigured"
@@ -3222,7 +3242,7 @@ def _codex_review_network_decision(
     if pr_number is None:
         return False, "one pull request was not named"
     try:
-        pr = _review_pr_metadata(repository, pr_number, github_token)
+        pr = _review_pr_metadata(repository, pr_number)
     except Exception:  # noqa: BLE001 — read and credential errors both deny
         return False, "pull request read failed"
     if not isinstance(pr, dict):
@@ -3578,10 +3598,11 @@ async def _run_skill_once(
     ``include_github_contract`` (Phase 1 / Layer A): when True, SWARM_GITHUB_CONTRACT
     is injected into the system prompt between the agent_definition and the SKILL.md,
     AND (ateles#590) this dispatch is network-enabled (see ``network=`` on the
-    ``_provider_command`` call below). A Codex run that also names ``review_pr``
-    is a pull request review, not a delivery: its network is granted only by
-    ``_codex_review_network_decision`` (allowed author, same repository, PR
-    read succeeded). Pass True from GitHub-trigger call sites in
+    ``_provider_command`` call below). A Codex run that names ``review_pr``, is
+    read-only or has a lens-review class is a pull request review, not a
+    delivery: its network is decided only by ``_codex_network_decision``, which
+    grants it only to a Fly job holding the minted read-class token (never to
+    a local run). Pass True from GitHub-trigger call sites in
     swarm_dispatch.py, or from a manual/programmatic dispatch (dispatch_role.py)
     whose task must commit, push, or open a pull request; leave as False (the
     default) for all other dispatches so the contract never appears in payment,
@@ -4059,24 +4080,23 @@ async def _run_skill_once(
         )
         stdin_payload = None
     else:
-        review_network = False
+        # The command a local run takes: a Codex review never has network here.
+        # A Fly job may get it below, once its read-class token is known.
+        codex_network = False
         if provider == "codex":
-            review_network, reason = await asyncio.to_thread(
-                _codex_review_network_decision,
-                repository=repository, review_pr=review_pr, github_token=github_token,
+            codex_network, _reason = _codex_network_decision(
+                executor="local", job_token_read_class=False,
+                repository=repository, review_pr=review_pr,
                 github_read_only=github_read_only, action_class=action_class,
                 include_github_contract=include_github_contract,
             )
-            if review_pr is not None or (github_read_only and not include_github_contract):
-                log.info("[apis] codex GitHub read network %s: %s",
-                         "enabled" if review_network else "disabled", reason)
         cmd, stdin_payload = _provider_command(
             provider,
             binary,
             system_prompt,
             prompt,
             cwd=cwd,
-            network=review_network if provider == "codex" else include_github_contract,
+            network=codex_network if provider == "codex" else include_github_contract,
             codex_outer_sandboxed=codex_outer_sandboxed,
             model=resolved_model,
         )
@@ -4586,6 +4606,26 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
+            if provider == "codex":
+                try:
+                    _fly_network, _reason = await asyncio.to_thread(
+                        _codex_network_decision,
+                        executor="fly",
+                        job_token_read_class=fly_runner.job_takes_read_token(_fly_job),
+                        repository=repository, review_pr=review_pr,
+                        github_read_only=github_read_only, action_class=action_class,
+                        include_github_contract=include_github_contract,
+                    )
+                    if _codex_is_review(review_pr=review_pr,
+                                        github_read_only=github_read_only,
+                                        action_class=action_class):
+                        log.info("[apis] codex review network on Fly %s: %s",
+                                 "enabled" if _fly_network else "disabled", _reason)
+                        if _fly_network:
+                            _fly_job.argv = fly_runner.with_codex_network(_fly_job.argv)
+                except Exception as exc:  # noqa: BLE001 — any failure leaves network off
+                    log.warning("[apis] codex review network on Fly disabled: decision "
+                                "failed (%s)", type(exc).__name__)
         except fly_runner.FlyIneligible as exc:
             _fly_reason = f"not eligible for Fly: {exc}"
             _fly_provider_specific = exc.provider_specific
