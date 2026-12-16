@@ -769,3 +769,276 @@ def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeyp
     report = sr.run([home], out)
     assert report["harnesses"]["codex"]["redacted"] == 1
     assert leaked(all_output_text(out)) == []
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: earlier copies, credential aliases, malformed tool calls,
+# run-together secret names.
+# ---------------------------------------------------------------------------
+
+
+def _copies(out: Path) -> list[Path]:
+    return sorted(p for p in out.rglob("*") if p.is_file() and "report-" not in p.name)
+
+
+def _claude_session(home: Path, name: str = "rerun001-copy.jsonl") -> Path:
+    return write(home / ".claude" / "projects" / "proj" / name, benign_lines())
+
+
+def _append(path: Path, line: str) -> None:
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+@pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
+@pytest.mark.parametrize(
+    "spoil",
+    ["slipped_secret", "credential_read", "unparsable", "error"],
+)
+def test_rerun_with_a_non_success_outcome_leaves_no_earlier_copy(
+    tmp_path, no_git, monkeypatch, spoil, counts_only
+):
+    home, out = make_layout(tmp_path)
+    session = _claude_session(home)
+    first = sr.run([home], out)
+    assert first["harnesses"]["claude"]["redacted"] == 1
+    assert len(_copies(out)) == 1
+    if spoil == "slipped_secret":
+        _append(session, claude_line(f"output: {slipped_secret()}"))
+    elif spoil == "credential_read":
+        _append(session, claude_tool_use("Read", {"file_path": "/x/.netrc"}))
+    elif spoil == "unparsable":
+        session.write_text("{not json\n", encoding="utf-8")
+    else:
+
+        def boom(obj, counts):
+            raise RuntimeError("synthetic")
+
+        monkeypatch.setattr(sr, "_walk_redact", boom)
+    second = sr.run([home], out, counts_only=counts_only)
+    bucket = second["harnesses"]["claude"]
+    assert (bucket["redacted"], bucket["quarantined"]) == (0, 1)
+    assert _copies(out) == []
+
+
+@pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
+def test_interrupted_session_leaves_no_earlier_copy(
+    tmp_path, no_git, monkeypatch, counts_only
+):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    sr.run([home], out)
+    assert len(_copies(out)) == 1
+
+    def interrupt(obj, counts):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sr, "_walk_redact", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        sr.run([home], out, counts_only=counts_only)
+    assert _copies(out) == []
+
+
+@pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
+def test_skipped_session_leaves_no_earlier_copy(
+    tmp_path, no_git, monkeypatch, counts_only
+):
+    home, out = make_layout(tmp_path)
+    fake = _fake_zstd(tmp_path, 0)
+    monkeypatch.setitem(sys.modules, "compression", None)
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
+    write(
+        home / ".codex" / "sessions" / "rollout-2026-12-16-ffff0001.jsonl.zst",
+        benign_lines(),
+    )
+    assert sr.run([home], out)["harnesses"]["codex"]["redacted"] == 1
+    assert len(_copies(out)) == 1
+    monkeypatch.setattr(sr.shutil, "which", lambda name: None)
+    report = sr.run([home], out, counts_only=counts_only)
+    assert report["harnesses"]["codex"]["skip_kinds"] == {"zstd_unavailable": 1}
+    assert _copies(out) == []
+
+
+def test_partial_copy_left_by_a_killed_run_is_removed(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    stale = out / "claude" / ".partial-killed.jsonl"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{}\n", encoding="utf-8")
+    sr.run([home], out, counts_only=True)
+    assert not stale.exists()
+
+
+def test_successful_rerun_replaces_the_earlier_copy(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    session = _claude_session(home)
+    sr.run([home], out)
+    _append(session, claude_line("one more ordinary line"))
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["redacted"] == 1
+    (copy,) = _copies(out)
+    assert len(copy.read_text(encoding="utf-8").splitlines()) == len(benign_lines()) + 1
+
+
+def _matcher() -> "sr.CredentialMatcher":
+    return sr.CredentialMatcher(sr.load_credential_globs(), sr.load_template_suffixes())
+
+
+def test_symlink_to_a_credential_file_is_a_credential_read(tmp_path):
+    secret_dir = tmp_path / "h" / ".config" / "sops" / "age"
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "keys.txt").write_text("", encoding="utf-8")
+    (tmp_path / "notes.txt").symlink_to(secret_dir / "keys.txt")
+    (tmp_path / "plain").symlink_to(secret_dir)
+    netrc = tmp_path / "h" / ".netrc"
+    netrc.write_text("", encoding="utf-8")
+    (tmp_path / "readme.md").symlink_to(netrc)
+    matcher = _matcher()
+    for alias in (
+        tmp_path / "notes.txt",
+        tmp_path / "plain" / "keys.txt",
+        tmp_path / "readme.md",
+    ):
+        assert matcher.reads_credential(
+            json.loads(claude_tool_use("Read", {"file_path": str(alias)}))
+        ), alias.name
+        assert matcher.reads_credential(
+            json.loads(codex_call(["bash", "-lc", f"cat '{alias}'"]))
+        ), alias.name
+
+
+def test_relative_home_and_variable_forms_are_credential_reads(tmp_path, monkeypatch):
+    home = tmp_path / "h"
+    (home / ".config" / "sops" / "age").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    matcher = _matcher()
+    commands = [
+        "cat $HOME/.config/sops/age/keys.txt",
+        "cat ${HOME}/.config/sops/age/keys.txt",
+        "cat ~/.config/sops/age/keys.txt",
+        "cd ~/.config/sops/age && cat keys.txt",
+        "cd $HOME/.config && cat sops/age/keys.txt",
+        "pushd ~/.config/neotoma; cat backup.bak",
+        "cat ./x/../.netrc",
+    ]
+    for command in commands:
+        assert matcher.reads_credential(
+            json.loads(claude_tool_use("Bash", {"command": command}))
+        ), commands.index(command)
+    # A bare name read from a session whose working directory is a credential
+    # directory: the cwd is on the transcript line itself.
+    line = json.loads(claude_tool_use("Bash", {"command": "cat keys.txt"}))
+    line["cwd"] = str(home / ".config" / "sops" / "age")
+    assert matcher.reads_credential(line, matcher.bases_from(line))
+    assert not matcher.reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": "cd /tmp/work && cat keys.txt"}))
+    )
+
+
+def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    cwd = json.loads(claude_line("ok"))
+    cwd["cwd"] = "/x/.config/sops/age"
+    write(
+        home / ".claude" / "projects" / "proj" / "cwd00001-bare.jsonl",
+        [
+            json.dumps(cwd),
+            claude_tool_use("Bash", {"command": "cat keys.txt"}),
+            *benign_lines(),
+        ],
+    )
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["quarantine_kinds"] == {
+        "credential_file_read": 1
+    }
+    assert _copies(out) == []
+
+
+_BROKEN_TOOL_CALLS = {
+    "truncated-read": claude_tool_use("Read", {"file_path": "/x/.netrc"})[:-3].encode(),
+    "truncated-codex": codex_call(["bash", "-lc", "cat ~/.config/neotoma/.env"])[
+        :-2
+    ].encode(),
+    "escaped-slashes": claude_tool_use("Bash", {"command": "cat /srv/app/prod.env"})
+    .replace("/", "\\/")[:-1]
+    .encode(),
+    "unicode-escapes": b'{"type":"tool_use","input":{"file_path":"\\u002fx\\u002f.netrc"',
+    "bad-utf8": b'{"type":"tool_use","input":{"file_path":"/x/.netrc"}} \xff',
+}
+
+
+@pytest.mark.parametrize("broken", _BROKEN_TOOL_CALLS.values(), ids=_BROKEN_TOOL_CALLS)
+def test_malformed_tool_call_naming_a_credential_quarantines(tmp_path, no_git, broken):
+    home, out = make_layout(tmp_path)
+    path = home / ".claude" / "projects" / "proj" / "broken01-tool.jsonl"
+    good = "\n".join(benign_lines()).encode() + b"\n"
+    path.write_bytes(good + broken + b"\n" + good)
+    report = sr.run([home], out)
+    bucket = report["harnesses"]["claude"]
+    assert bucket["lines_unparsable"] == 1
+    assert bucket["quarantined"] == 1
+    assert _copies(out) == []
+
+
+# Names built from pieces so no assignment-shaped literal sits in the source.
+_RUN_TOGETHER = [
+    "API" + "KEY",
+    "GITHUB" + "TOKEN",
+    "api" + "Key",
+    "my" + "Auth" + "Token",
+    "client" + "Secret",
+    "DB" + "PASSWORD",
+    "wallet" + "Passphrase",
+    "BACKUP" + "MNEMONIC" + "WORDS",
+    "wallet" + "Seed",
+    "ACCESS" + "KEY" + "ID",
+    "x" + "SECRET" + "y",
+]
+# Hex only: the high-entropy check exempts hex runs, so only the name catches it.
+HEX_VALUE = "c0ffee" + "0123456789abcdef" * 2
+
+
+def _hex_absent(text: str) -> bool:
+    return HEX_VALUE not in text and HEX_VALUE.upper() not in text
+
+
+@pytest.mark.parametrize("name", _RUN_TOGETHER)
+def test_run_together_and_camel_secret_names_are_redacted_in_text(name):
+    for text in (
+        f"{name}={HEX_VALUE}",
+        f"export {name}='{HEX_VALUE}' && run",
+        f'{name}: "{HEX_VALUE}"',
+        json.dumps({name: HEX_VALUE}),
+        f"{name}={HEX_VALUE.upper()}",
+    ):
+        out = sr.redact_text(text)
+        assert _hex_absent(out), _RUN_TOGETHER.index(name)
+        assert sr.second_pass(out) is None
+        # Pass two on its own catches the same name form.
+        assert sr.second_pass(text) == "residual_env_secret"
+
+
+@pytest.mark.parametrize("name", _RUN_TOGETHER)
+def test_run_together_and_camel_secret_names_are_redacted_when_structured(name):
+    counts = sr.Counter()
+    clean = sr._walk_redact({"env": {name: HEX_VALUE}}, counts)
+    assert _hex_absent(json.dumps(clean))
+    assert counts["env_secret"] == 1
+    assert sr._residual_secret_value({"env": {name: HEX_VALUE}})
+    assert not sr._residual_secret_value(clean)
+
+
+def test_run_together_secret_names_are_redacted_end_to_end(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    write(
+        home / ".claude" / "projects" / "proj" / "names001-run.jsonl",
+        [
+            *benign_lines(),
+            claude_tool_use("Deploy", {"env": {n: HEX_VALUE for n in _RUN_TOGETHER}}),
+            claude_line(" ".join(f"{n}={HEX_VALUE}" for n in _RUN_TOGETHER)),
+        ],
+    )
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["redacted"] == 1
+    assert _hex_absent(all_output_text(out))

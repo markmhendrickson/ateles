@@ -49,7 +49,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from bisect import bisect_right
 from collections import Counter
@@ -252,12 +251,14 @@ DETECTORS: tuple[Detector, ...] = (
     Detector(
         "env_secret",
         re.compile(
-            # Starts at the secret word (a whole segment of the name, so
-            # "monkey" and "keyboard" do not count): scanning from every
-            # possible name start was the slowest pattern by far.
-            r"(?i)(?:(?<=[_-])|(?<![A-Za-z0-9]))"
+            # Starts at the secret word wherever it sits in the name, so
+            # run-together and camel-case names ("APIKEY", "apiKey") count;
+            # so do "monkey" and "keyboard", the accepted over-redaction.
+            # Scanning from every possible name start was the slowest pattern
+            # by far, and the bounded name tail keeps each start cheap.
+            r"(?i)"
             + _SECRET_WORDS
-            + r"S?(?:[_-][A-Za-z0-9]+)*"
+            + r"[A-Za-z0-9_.-]{0,64}"
             r"[\"']?\s*[:=]\s*(?:\"("
             + _NOT_MARKER
             + r"[^\"\r\n]{4,})\"|'("
@@ -455,33 +456,136 @@ _TOOL_CALL_TYPES = {
 }
 _TOOL_INPUT_KEYS = ("input", "arguments", "args", "parameters", "params")
 _TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,]+")
+# A line that is not valid JSON still carries its escapes and punctuation.
+_RAW_TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,:\\{}\[\]]+")
+_JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|([\"\\/bfnrt]))")
+_JSON_SIMPLE_ESCAPES = {"b": " ", "f": " ", "n": "\n", "r": "\n", "t": "\t"}
+# A directory a later relative operand in the same text may be read from.
+_DIR_CHANGE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)\s+[\"']?([^\s;&|)\"']+)")
+# Keys that record a session's or a call's working directory.
+_CWD_KEYS = ("cwd", "workdir", "working_directory")
+MAX_BASES = 64
+_FORM_CACHE_LIMIT = 100_000
+
+
+def _unescape_json(text: str) -> str:
+    def sub(match: re.Match) -> str:
+        if match.group(1):
+            return chr(int(match.group(1), 16))
+        char = match.group(2)
+        return _JSON_SIMPLE_ESCAPES.get(char, char)
+
+    return _JSON_ESCAPE.sub(sub, text)
 
 
 class CredentialMatcher:
+    """Whether a tool call reads a credential file, judged as the guard does.
+
+    Each operand is matched in every form a reader would open, as
+    ``credential_read_guard._path_forms`` does: as written, with ``~`` and
+    ``$VAR`` expanded, lexically normalized, with symbolic links followed, and,
+    when relative, against every directory it may be read from: the working
+    directory the transcript records (``cwd``/``workdir``) and each
+    ``cd``/``pushd`` target in the same text. Any form that is a credential
+    path counts, so an innocuous link name cannot hide its target and a
+    template-looking name cannot launder one.
+    """
+
     def __init__(self, globs: tuple[str, ...], template_suffixes: tuple[str, ...]):
         self.globs = globs
         self.template_suffixes = tuple(s.lower() for s in template_suffixes)
         self.home = os.path.expanduser("~")
+        self._forms_cache: dict[str, tuple[str, ...]] = {}
 
-    def is_credential_path(self, token: str) -> bool:
-        if not token or len(token) > 4096:
-            return False
-        forms = {
-            token,
-            token.replace("~", self.home, 1) if token.startswith("~") else token,
-        }
-        if not token.startswith(("/", "~")):
+    # -- path forms -----------------------------------------------------------
+
+    def _expand(self, token: str) -> str:
+        if "$" in token:
+            token = token.replace("${HOME}", self.home).replace("$HOME", self.home)
+            token = os.path.expandvars(token)
+        return os.path.expanduser(token).replace("\\", "/")
+
+    def _own_forms(self, token: str) -> tuple[str, ...]:
+        cached = self._forms_cache.get(token)
+        if cached is not None:
+            return cached
+        expanded = self._expand(token)
+        forms = [token, expanded, os.path.normpath(expanded)]
+        try:
+            forms.append(os.path.realpath(expanded))
+        except (OSError, ValueError):
+            pass
+        if not expanded.startswith("/"):
             # A bare or relative name (read after a ``cd``) has no directory
             # in front of it for a glob like ``*/.claude.json`` to match.
-            forms.add("/" + token)
-        for form in forms:
-            norm = os.path.normpath(form).replace("\\", "/") if form else form
-            if norm.lower().endswith(self.template_suffixes) and self.template_suffixes:
-                continue
-            base = norm.rsplit("/", 1)[-1]
-            if any(fnmatch(norm, g) or fnmatch(base, g) for g in self.globs):
-                return True
-        return False
+            forms.append(os.path.normpath("/" + expanded))
+        result = tuple(dict.fromkeys(f.replace("\\", "/") for f in forms if f))
+        if len(self._forms_cache) >= _FORM_CACHE_LIMIT:
+            self._forms_cache.clear()
+        self._forms_cache[token] = result
+        return result
+
+    def _forms(self, token: str, bases) -> list[str]:
+        forms = list(self._own_forms(token))
+        expanded = self._expand(token)
+        if not expanded.startswith("/"):
+            for base in bases:
+                joined = os.path.normpath(os.path.join(base, expanded))
+                forms.extend(self._own_forms(joined))
+        return forms
+
+    def _matches(self, form: str) -> bool:
+        if self.template_suffixes and form.lower().endswith(self.template_suffixes):
+            return False
+        base = form.rsplit("/", 1)[-1]
+        return any(fnmatch(form, g) or fnmatch(base, g) for g in self.globs)
+
+    def is_credential_path(self, token: str, bases=()) -> bool:
+        if not token or len(token) > 4096 or "\x00" in token:
+            return False
+        return any(self._matches(form) for form in self._forms(token, bases))
+
+    # -- working directories --------------------------------------------------
+
+    def _absolute_bases(self, target: str, bases) -> list[str]:
+        expanded = self._expand(target)
+        if expanded.startswith("/"):
+            return list(self._own_forms(expanded))
+        return [os.path.normpath(os.path.join(b, expanded)) for b in bases] + [
+            os.path.normpath("/" + expanded)
+        ]
+
+    def bases_from(self, obj) -> set[str]:
+        """Working directories recorded anywhere in a parsed line."""
+        found: set[str] = set()
+        stack = [obj]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                for key, value in item.items():
+                    if key in _CWD_KEYS and isinstance(value, str) and value:
+                        found.update(self._absolute_bases(value, ()))
+                    elif isinstance(value, (dict, list)):
+                        stack.append(value)
+            elif isinstance(item, list):
+                stack.extend(v for v in item if isinstance(v, (dict, list)))
+        return found
+
+    def add_bases(self, bases: set[str], obj) -> None:
+        """Add a line's working directories to a session's, keeping it bounded."""
+        for base in self.bases_from(obj):
+            if len(bases) >= MAX_BASES:
+                bases.pop()
+            bases.add(base)
+
+    def _text_bases(self, text: str, bases) -> set[str]:
+        local = set(bases)
+        if "cd" in text:
+            for match in _DIR_CHANGE.finditer(text):
+                local.update(self._absolute_bases(match.group(1), tuple(local)))
+        return local
+
+    # -- tool calls -----------------------------------------------------------
 
     def _strings(self, value):
         if isinstance(value, str):
@@ -517,11 +621,43 @@ class CredentialMatcher:
             for item in obj:
                 yield from self._tool_inputs(item)
 
-    def reads_credential(self, obj) -> bool:
+    def _call_bases(self, tool_input, bases) -> set[str]:
+        """The session's directories plus any the call itself names (``workdir``)."""
+        local = set(bases)
+        if isinstance(tool_input, (dict, list)):
+            local.update(self.bases_from(tool_input))
+        for value in self._strings(tool_input):
+            stripped = value.strip()
+            if stripped[:1] == "{":
+                try:
+                    local.update(self.bases_from(json.loads(stripped)))
+                except (ValueError, RecursionError):
+                    pass
+        return local
+
+    def reads_credential(self, obj, bases=()) -> bool:
         for tool_input in self._tool_inputs(obj):
+            call_bases = self._call_bases(tool_input, bases)
             for text in self._strings(tool_input):
+                local = self._text_bases(text, call_bases)
                 for token in _TOKEN_SPLIT.split(text):
-                    if self.is_credential_path(token):
+                    if self.is_credential_path(token, local):
+                        return True
+        return False
+
+    def mentions_credential(self, raw: bytes, bases=()) -> bool:
+        """Whether a line that is not valid JSON names a credential path anywhere.
+
+        Its shape cannot show whether it is a tool call, so any mention counts:
+        a truncated call, one with escaped slashes or ``\\u`` escapes, and one
+        with bytes that are not UTF-8 all still name their path here.
+        """
+        text = raw.decode("utf-8", "replace")
+        for candidate in (text, _unescape_json(text)):
+            local = self._text_bases(candidate, bases)
+            for split in (_TOKEN_SPLIT, _RAW_TOKEN_SPLIT):
+                for token in split.split(candidate):
+                    if self.is_credential_path(token, local):
                         return True
         return False
 
@@ -651,7 +787,8 @@ def iter_lines(stream):
 # ---------------------------------------------------------------------------
 
 
-SECRET_KEY_RE = re.compile(r"(?i)(?:^|[_-])" + _SECRET_WORDS + r"S?(?:$|[_-])")
+# Anywhere in the key, as in the text pattern: "apiKey", "DBPASSWORD".
+SECRET_KEY_RE = re.compile(r"(?i)" + _SECRET_WORDS)
 
 
 def _secret_value(key, value) -> bool:
@@ -718,30 +855,64 @@ class SessionResult:
     stats: Counter = field(default_factory=Counter)
 
 
-def redact_session(
-    path: Path, out_path: Path | None, matcher: CredentialMatcher
-) -> SessionResult:
-    """Redact one transcript to ``out_path`` (None: count only, keep nothing).
+PARTIAL_PREFIX = ".partial-"
 
-    The copy is written to a temporary file beside its destination and moved
-    into place only when the whole session passed; on quarantine or any error
-    it is deleted, so a partial copy is never left behind.
+
+def _discard(path: Path | None) -> bool:
+    """Remove ``path`` if present; True when it is gone afterwards."""
+    if path is None:
+        return True
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    return not os.path.lexists(path)
+
+
+def redact_session(
+    path: Path,
+    out_path: Path | None,
+    matcher: CredentialMatcher,
+    *,
+    keep: bool = True,
+) -> SessionResult:
+    """Redact one transcript to ``out_path``, its destination in the output folder.
+
+    With ``keep`` False (a counts-only run) nothing is written, but the
+    destination is still owned: a copy there from an earlier run is removed
+    unless this session passes again.
+
+    On a full run any earlier copy is removed BEFORE the session is read, so
+    an interruption at any point, even a kill, leaves no copy behind. The new
+    copy is written to ``.partial-<name>`` beside its destination and moved
+    into place only when the whole session passed. Every other outcome
+    (quarantined, unparsable, skipped, error, interrupted) leaves neither the
+    partial nor an earlier copy; a copy that cannot be removed is flagged in
+    ``stats["stale_copy_left"]``.
     """
     result = SessionResult(status="redacted")
     tmp = None
     sink = None
+    finished = False  # set only on the one path that ends in a pass
+    if out_path is not None:
+        tmp = out_path.with_name(PARTIAL_PREFIX + out_path.name)
     try:
+        if out_path is not None and keep:
+            out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not (_discard(out_path) and _discard(tmp)):
+                result.stats["stale_copy_left"] = 1
+                result.status, result.kind = "quarantined", "stale_copy_not_removed"
+                return result
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            sink = os.fdopen(fd, "wb")
         try:
             stream, close = open_stream(path)
         except ZstdUnavailable:
             result.status, result.kind = "skipped", "zstd_unavailable"
             return result
-        if out_path is not None:
-            out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp = tempfile.mkstemp(
-                dir=out_path.parent, prefix=".partial-", suffix=".jsonl"
-            )
-            sink = os.fdopen(fd, "wb")
+        bases: set[str] = set()
         parsed_any = False
         complete = False
         try:
@@ -758,7 +929,8 @@ def redact_session(
                     result.lines_unparsable += 1
                 if obj is not None or raw.strip() == b"null":
                     parsed_any = True
-                    if matcher.reads_credential(obj):
+                    matcher.add_bases(bases, obj)
+                    if matcher.reads_credential(obj, bases):
                         result.status, result.kind = (
                             "quarantined",
                             "credential_file_read",
@@ -780,6 +952,14 @@ def redact_session(
                         "utf-8", "surrogatepass"
                     )
                 else:
+                    # Not parsable, so its shape cannot show whether it is a
+                    # tool call: any credential path in it quarantines.
+                    if matcher.mentions_credential(raw, bases):
+                        result.status, result.kind = (
+                            "quarantined",
+                            "credential_path_unparsable_line",
+                        )
+                        return result
                     text = redact_text(
                         raw.decode("utf-8", "replace").rstrip("\r\n"), result.redactions
                     )
@@ -801,9 +981,8 @@ def redact_session(
         if sink is not None:
             sink.close()
             sink = None
-            os.chmod(tmp, 0o600)
             os.replace(tmp, out_path)
-            tmp = None
+        finished = True
         return result
     except (OversizedLine, DecompressError):
         result.status, result.kind = "quarantined", "unparsable"
@@ -812,12 +991,19 @@ def redact_session(
         result.status, result.kind = "quarantined", f"error_{type(exc).__name__}"
         return result
     finally:
+        # Also runs on KeyboardInterrupt and SystemExit, which the handlers
+        # above do not catch: the result is then not "redacted" either way.
+        succeeded = finished and result.status == "redacted"
         if sink is not None:
             sink.close()
-        if tmp is not None and os.path.exists(tmp):
-            os.unlink(tmp)
-        if result.status != "redacted":
+        if not _discard(tmp):
+            result.stats["stale_copy_left"] = 1
+        if not succeeded:
             result.bytes_out = 0
+            if result.status == "redacted":
+                result.status, result.kind = "quarantined", "interrupted"
+            if not _discard(out_path):
+                result.stats["stale_copy_left"] = 1
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +1057,21 @@ def _empty_bucket() -> dict:
     }
 
 
+def sweep_partials(output: Path) -> int:
+    """Remove every ``.partial-*`` copy a killed run left; the count left behind."""
+    left = 0
+    if not output.is_dir():
+        return 0
+    for harness in HARNESSES:
+        folder = output / harness
+        if not folder.is_dir():
+            continue
+        for item in folder.iterdir():
+            if item.name.startswith(PARTIAL_PREFIX) and not _discard(item):
+                left += 1
+    return left
+
+
 def run(
     inputs: list[Path],
     output: Path,
@@ -886,21 +1087,27 @@ def run(
     if sample is not None:
         paths = random.Random(seed).sample(paths, min(sample, len(paths)))
     started = time.monotonic()
-    report: dict = {"harnesses": {}, "quarantined_sessions": [], "notices": []}
+    report: dict = {
+        "harnesses": {},
+        "quarantined_sessions": [],
+        "notices": [],
+        "stale_copies_left": sweep_partials(output),
+    }
     used_names: set[str] = set()
     for path in paths:
         harness = harness_of(path)
         bucket = report["harnesses"].setdefault(harness, _empty_bucket())
         sid = session_id(path)
-        out_path = None
-        if not counts_only:
-            name = sid
-            while name in used_names:
-                name += "x"
-            used_names.add(name)
-            out_path = output / harness / f"{name}.jsonl"
+        # The destination is named in both modes: a counts-only run writes
+        # nothing, but still removes an earlier copy of a session that no
+        # longer passes.
+        name = sid
+        while name in used_names:
+            name += "x"
+        used_names.add(name)
+        out_path = output / harness / f"{name}.jsonl"
         t0 = time.monotonic()
-        result = redact_session(path, out_path, matcher)
+        result = redact_session(path, out_path, matcher, keep=not counts_only)
         bucket["wall_time_s"] = round(bucket["wall_time_s"] + time.monotonic() - t0, 3)
         bucket["sessions_seen"] += 1
         bucket["bytes_in"] += result.bytes_in
@@ -908,6 +1115,7 @@ def run(
         bucket["lines"] += result.lines
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
+        report["stale_copies_left"] += result.stats["stale_copy_left"]
         for kind, n in result.redactions.items():
             bucket["redactions_by_kind"][kind] = (
                 bucket["redactions_by_kind"].get(kind, 0) + n
@@ -932,6 +1140,10 @@ def run(
     ):
         report["notices"].append(
             "zstd_unavailable: .zst transcripts were skipped; install the zstd binary or the zstandard module"
+        )
+    if report["stale_copies_left"]:
+        report["notices"].append(
+            "stale_copies_left: a copy of a session that did not pass could not be removed"
         )
     report["wall_time_s"] = round(time.monotonic() - started, 3)
     report["sample"] = sample
@@ -969,6 +1181,8 @@ def format_report(report: dict) -> str:
             )
     for q in report["quarantined_sessions"]:
         lines.append(f"quarantined: {q['kind']} {q['session_id']}")
+    if report.get("stale_copies_left"):
+        lines.append(f"stale_copies_left={report['stale_copies_left']}")
     lines.extend(f"notice: {n}" for n in report["notices"])
     lines.append(f"total wall_time_s={report['wall_time_s']}")
     return "\n".join(lines)
@@ -1017,7 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(format_report(report))
     print(f"report written: {target.name}")
-    return 0
+    return 1 if report["stale_copies_left"] else 0
 
 
 if __name__ == "__main__":
