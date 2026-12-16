@@ -418,6 +418,15 @@ def test_a_blob_already_in_the_base_reused_under_a_new_path_is_refused(world):
     refused(world, "file is larger than accepted", max_blob_bytes=1)
 
 
+def test_a_commit_that_deletes_a_file_is_still_delivered(world):
+    # A deleted entry has no content to size; it is skipped, not misread.
+    co = world["work"].checkout
+    git(co, "rm", "-q", "f0.txt", home=world["home"])
+    git(co, "commit", "-qm", "delete", home=world["home"])
+    head = git(co, "rev-parse", "HEAD", home=world["home"])
+    assert deliver(world, max_blob_bytes=1).head == head
+
+
 def test_a_mode_change_on_an_oversized_file_from_the_base_is_refused(world):
     co = world["work"].checkout
     git(co, "update-index", "--chmod=+x", "f0.txt", home=world["home"])
