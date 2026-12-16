@@ -134,7 +134,8 @@ class Detector:
 
 def _luhn_ok(text: str) -> bool:
     digits = [int(c) for c in text if c.isdigit()]
-    if not 13 <= len(digits) <= 19 or len(set(digits)) == 1:
+    # Card networks issue from 2-6; a leading 1 is most often a timestamp.
+    if not 13 <= len(digits) <= 19 or len(set(digits)) == 1 or digits[0] not in (2, 3, 4, 5, 6):
         return False
     total = 0
     for i, d in enumerate(reversed(digits)):
