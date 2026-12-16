@@ -19,8 +19,8 @@ Two independent passes run over every string in every line:
 
 Under a secret-like name (a name holding KEY, TOKEN, SECRET, PASSWORD, ...
 anywhere) any non-empty value counts as a secret whatever its length, string
-or number, both in structured data and in ``NAME=value`` text; booleans and
-null do not.
+or number, both in structured data (each such value inside a list or object
+stored there too) and in ``NAME=value`` text; booleans and null do not.
 
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
