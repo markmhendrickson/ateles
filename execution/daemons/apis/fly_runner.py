@@ -3586,31 +3586,31 @@ class FlyHandle:
     deadline: float
 
 
-def _fly_usage_windows(provider: str, stdout: str) -> list[dict[str, object]]:
-    """Extract only numeric plan windows already present in a job's output."""
+# The optional result-record field that carries a provider usage report. Only
+# the runner writes it, from a source outside the job's output; the job's own
+# stdout is never read for usage, since any text an agent prints lands there.
+USAGE_EVENT_FIELD = "usage_event"
+
+
+def _fly_usage_windows(provider: str, event: object) -> list[dict[str, object]]:
+    """Numeric plan windows from the runner's *event* field (provider shape).
+
+    Anything that is not a single, fully readable report gives no windows."""
+    if not isinstance(event, dict):
+        return []
     if provider == "claude":
-        windows, unreadable = usage_probe.parse_rate_limit_windows(stdout, with_status=True)
+        if event.get("type") != "rate_limit_event":
+            return []
+        windows, unreadable = usage_probe.parse_rate_limit_windows(
+            json.dumps(event), with_status=True)
         return [] if unreadable else windows
     if provider != "codex":
         return []
-    windows: list[dict[str, object]] = []
-    for line in stdout.splitlines():
-        if not line.lstrip().startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        # A Codex app-server rate-limit reply can appear in the output, but
-        # ordinary codex exec --json does not emit one.
-        candidate = event.get("result") if isinstance(event.get("result"), dict) else event
-        if "rateLimits" in candidate or "rateLimitsByLimitId" in candidate:
-            windows, problem = usage_probe.parse_codex_rate_limits(candidate)
-            if problem:
-                windows = []
-    return windows
+    candidate = event.get("result") if isinstance(event.get("result"), dict) else event
+    if "rateLimits" not in candidate and "rateLimitsByLimitId" not in candidate:
+        return []
+    windows, problem = usage_probe.parse_codex_rate_limits(candidate)
+    return [] if problem else windows
 
 
 class FlyExecutor:
@@ -4616,11 +4616,12 @@ class FlyExecutor:
             log.error(f"[fly] run={job.run_id} credential probe failed: {record['refused']}")
         stdout = redact_nonces(record["stdout"])
         stderr = redact_nonces(record["stderr_tail"])
-        # Usage is optional evidence from the CLI stream. A missing event or a
-        # failed snapshot write must not change the job's result.
+        # Usage is optional evidence from the runner's own record field, never
+        # from stdout. A missing event or a failed snapshot write must not
+        # change the job's result.
         if job.machine_id and job.provider in {"claude", "codex"}:
             try:
-                windows = _fly_usage_windows(job.provider, stdout)
+                windows = _fly_usage_windows(job.provider, record.get(USAGE_EVENT_FIELD))
                 if windows:
                     harness_router.record_fly_usage(job.provider, job.machine_id, windows)
             except Exception as exc:
