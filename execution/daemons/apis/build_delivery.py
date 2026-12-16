@@ -91,9 +91,25 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
 # reference in prose never supplies or overrides it: a worktree and a token follow
 # the repository, so a sentence in a task body must not be able to steer either.
 
-_REPO_ISSUE_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
-_ISSUE_URL_RE = re.compile(
-    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(\d+)"
+# Only a reference that is evidently THE issue the task delivers decides the
+# key. A task that merely cites a pull request or another issue ("see", "per",
+# "follow-up to", "PR 12") keeps its own task key, so two new-PR builds that
+# name the same PR are two deliveries, not one (16 Dec 2026). Two forms count:
+#   * an issue URL of the resolved repository (``github.com/o/r/issues/N``);
+#   * ``o/r#N`` right after a delivering verb: close(s/d), fix(es/ed),
+#     resolve(s/d), implement(s/ed), optionally followed by ":" and "issue".
+# A number the text also names as a pull request (a ``/pull/N`` URL, "PR N",
+# "pull request N") never counts: when in doubt the key is the task's own.
+_VERB_ISSUE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement(?:s|ed)?)\s*:?\s+"
+    r"(?:issue\s+)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b",
+    re.I,
+)
+_ISSUE_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)")
+_PULL_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+_PULL_WORD_RE = re.compile(
+    r"\b(?:PR|pull\s+request)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#?(\d+)\b",
+    re.I,
 )
 
 
@@ -112,9 +128,11 @@ def issue_key(
 
     ``repository`` is the dispatcher's resolved repository; without one there is
     no key. The number is the structured `issue_number` field, else ONE
-    unambiguous reference in the task's text that names THAT repository (a
-    reference to another repository is not this issue; two different numbers are
-    ambiguous).
+    unambiguous issue reference in the task's text that names THAT repository
+    in a counting form (see ``_VERB_ISSUE_RE``/``_ISSUE_URL_RE``). A reference
+    to another repository is not this issue, two different numbers are
+    ambiguous, and a number the text names as a pull request never counts.
+    None means the delivery key is the task's own (``fly_delivery_key``).
     """
     repo = (repository or "").strip().lower()
     if not repo:
@@ -127,12 +145,15 @@ def issue_key(
     )
     refs = {
         int(m.group(2))
-        for rx in (_REPO_ISSUE_RE, _ISSUE_URL_RE)
+        for rx in (_VERB_ISSUE_RE, _ISSUE_URL_RE)
         for m in rx.finditer(text)
         if m.group(1).lower() == repo
     }
+    pulls = {int(m.group(2)) for m in _PULL_URL_RE.finditer(text) if m.group(1).lower() == repo}
+    pulls |= {int(m.group(2)) for m in _PULL_WORD_RE.finditer(text)
+              if (m.group(1) or repo).lower() == repo}
+    refs -= pulls
     return (repo, next(iter(refs))) if len(refs) == 1 else None
-
 
 
 # An existing PR's head may be any well-formed branch of the same repository,
@@ -1040,6 +1061,18 @@ def _stored_receipt(key: str, receipts: dict) -> tuple[str, dict] | None:
     for stored, entry in receipts.items():
         if canonical_key(stored) == key or key in {canonical_key(k) for k in entry.get("associated_keys", [])}:
             return stored, entry
+    # A task-keyed lookup also finds the first delivery this task recorded under
+    # an issue key its text used to imply (before only issue forms counted,
+    # 16 Dec 2026): that receipt names the task in ``task_id``. Same repository
+    # only; review runs and corrections are never a task's first delivery.
+    repo, mark, task_id = key.partition(_TASK_KEY_MARK)
+    task_id = task_id.strip()
+    if mark and task_id:
+        for stored, entry in receipts.items():
+            if (isinstance(entry, dict) and str(entry.get("task_id") or "").strip() == task_id
+                    and canonical_key(stored).partition("#")[0] == repo
+                    and entry.get("kind") != "lens" and not isinstance(entry.get("existing_pr"), dict)):
+                return stored, entry
     return None
 
 
@@ -1539,12 +1572,17 @@ def fly_delivery_blocker(key: str) -> str:
 
     key = canonical_key(key)
     try:
-        entry = _receipt_for(key, _delivery_ledger().delivery_receipts())
+        found = _stored_receipt(key, _delivery_ledger().delivery_receipts())
     except (OSError, fly_runner.FlyLedgerError):
         return ("the Fly delivery ledger could not be read, so whether a delivery for "
                 f"{key} already ran is unknown; not starting another")
-    if entry is None:
+    if found is None:
         return ""
+    stored, entry = found
+    if _TASK_KEY_MARK in key and _TASK_KEY_MARK not in canonical_key(stored):
+        # Found by its task id under an older issue key: name the key the
+        # operator's clear command looks up.
+        key = canonical_key(stored)
     return ("Fly delivery refused: a delivery for this issue or task is already recorded.\n"
             + fly_delivery_facts(key, entry["status"], entry.get("branch"), entry.get("run_id"),
                                  entry.get("commit")) + "\n"
