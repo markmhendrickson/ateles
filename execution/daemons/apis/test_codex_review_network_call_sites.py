@@ -1,12 +1,16 @@
 """Which `run_skill` sites carrying the GitHub contract are pull request reviews.
 
 A site that passes ``include_github_contract=True`` used to open Codex network
-unconditionally. A review of a pull request now names it (``review_pr``), so
-`skill_runner._codex_review_network_decision` checks the author and the fork
-before granting network; a delivery names no pull request and is unchanged.
+unconditionally. A review of a pull request now names it (``review_pr``), and
+`skill_runner._codex_network_decision` grants network only to a Fly job holding
+the minted read-class token, for an allowed author of a same-repository PR; a
+local review never gets it, and a delivery names no pull request and is
+unchanged.
 
 Each test drives a real dispatch site, captures the kwargs it hands to
-`run_skill`, and feeds them to the real guard with a stubbed PR read.
+`run_skill`, and feeds them to the real choke point as a Fly read-class job,
+with a stubbed PR read. The repository is the captured one, never substituted:
+a site that does not pass it gets network off.
 """
 
 from __future__ import annotations
@@ -30,8 +34,10 @@ from test_tiering_call_sites import (  # noqa: F401 — fixtures used by name
 )
 
 
-def _network_for(kwargs: dict, author: str, monkeypatch) -> tuple[bool, str]:
-    """The guard's decision for one captured dispatch, with the PR by `author`."""
+def _network_for(kwargs: dict, author: str, monkeypatch, executor: str = "fly"
+                 ) -> tuple[bool, str]:
+    """The choke point's decision for one captured dispatch, run on `executor`
+    with the read-class job token, the PR authored by `author`."""
     monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
     monkeypatch.setattr(
         skill_runner._github_app_token, "identity_bot_login",
@@ -39,17 +45,18 @@ def _network_for(kwargs: dict, author: str, monkeypatch) -> tuple[bool, str]:
     )
     monkeypatch.setattr(
         skill_runner, "_review_pr_metadata",
-        lambda repo, number, token: {
+        lambda repo, number: {
             "number": number,
             "user": {"login": author},
             "head": {"repo": {"full_name": "owner/repo"}},
             "base": {"repo": {"full_name": "owner/repo"}},
         },
     )
-    return skill_runner._codex_review_network_decision(
-        repository="owner/repo",
+    return skill_runner._codex_network_decision(
+        executor=executor,
+        job_token_read_class=True,
+        repository=kwargs.get("repository"),
         review_pr=kwargs.get("review_pr"),
-        github_token=kwargs.get("github_token"),
         github_read_only=kwargs.get("github_read_only", False),
         action_class=kwargs.get("action_class"),
         include_github_contract=kwargs.get("include_github_contract", False),
@@ -72,11 +79,14 @@ def test_missing_lens_review_gets_network_only_for_an_allowed_author(
     falco = rec.only("falco")
     assert falco["include_github_contract"] is True
     assert falco["review_pr"] == "owner/repo#87"
+    assert falco["repository"] == "owner/repo"
     assert _network_for(falco, author, monkeypatch)[0] is allowed
+    assert _network_for(falco, author, monkeypatch, executor="local")[0] is False
 
 
 def test_every_pr_panel_dispatch_carrying_the_contract_names_its_pr(monkeypatch, world):
-    """Lanius's carry-forward check, every panel lens and Vanellus: all reviews."""
+    """Lanius's carry-forward check, every panel lens and Vanellus: all reviews,
+    each passing its repository itself."""
     rec = _run_handle_pr(monkeypatch, world)
     contract_runs = [
         (skill, kw) for skill, kw in rec.calls if kw.get("include_github_contract")
@@ -84,9 +94,27 @@ def test_every_pr_panel_dispatch_carrying_the_contract_names_its_pr(monkeypatch,
     assert {skill for skill, _ in contract_runs} >= {"lanius", "vanellus", "pavo"}
     for skill, kw in contract_runs:
         assert kw.get("review_pr") == "owner/repo#87", skill
+        assert kw.get("repository") == "owner/repo", skill
         assert _network_for(kw, "stranger", monkeypatch) == (
             False, "pull request author is not allowed"
         ), skill
+        assert _network_for(kw, "ateles-agent", monkeypatch) == (
+            True, "allowed same-repository pull request"
+        ), skill
+        assert _network_for(kw, "ateles-agent", monkeypatch, executor="local") == (
+            False, "a Codex review gets network only on the Fly executor"
+        ), skill
+
+
+def test_vanellus_panel_dispatch_passes_the_repository_with_the_pr(monkeypatch, world):
+    rec = _run_handle_pr(monkeypatch, world)
+    vanellus = rec.only("vanellus")
+    assert vanellus["repository"] == "owner/repo"
+    assert vanellus["review_pr"] == "owner/repo#87"
+    # Without the repository the same dispatch gets network off, never on.
+    forgot = {k: v for k, v in vanellus.items() if k != "repository"}
+    assert _network_for(forgot, "ateles-agent", monkeypatch) == (
+        False, "repository is missing or malformed")
 
 
 def test_fix_guidance_is_a_review_and_the_repair_a_delivery(monkeypatch, world):
@@ -100,8 +128,10 @@ def test_fix_guidance_is_a_review_and_the_repair_a_delivery(monkeypatch, world):
     rec = _run_route_findings(monkeypatch, UX_FINDING)
     guidance = rec.only("accipiter")
     assert guidance["review_pr"] == "owner/repo#87"
+    assert guidance["repository"] == "owner/repo"
     assert _network_for(guidance, "stranger", monkeypatch)[0] is False
     assert _network_for(guidance, "ateles-agent", monkeypatch)[0] is True
+    assert _network_for(guidance, "ateles-agent", monkeypatch, executor="local")[0] is False
     repair = rec.only("cicada")
     assert repair["include_github_contract"] is True
     assert repair.get("review_pr") is None
@@ -121,10 +151,14 @@ def test_build_delivery_keeps_network_unchanged(monkeypatch, world):
     monkeypatch.setattr(
         skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("no PR read")
     )
-    assert skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr=cicada.get("review_pr"),
-        github_token="writer", include_github_contract=True,
-    ) == (True, "GitHub delivery contract")
+    for executor in ("local", "fly"):
+        assert skill_runner._codex_network_decision(
+            executor=executor, job_token_read_class=False,
+            repository=cicada.get("repository"), review_pr=cicada.get("review_pr"),
+            github_read_only=cicada.get("github_read_only", False),
+            action_class=cicada.get("action_class"),
+            include_github_contract=True,
+        ) == (True, "GitHub delivery contract")
 
 
 def test_review_pr_ref_is_never_none():
