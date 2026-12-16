@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Count what redaction would find in agent session transcripts; write no copy.
+"""Count what redaction would find in agent session transcripts; write nothing.
 
 Stage 0 of session capture, in counts-only form. Reads Claude, Cursor or Codex
 JSONL transcripts (Codex also as ``.jsonl.zst``), streaming line by line, and
-runs redaction and its independent check in memory only, to count. It never
-writes a redacted copy, or any transcript content, to disk, not even a
-temporary file; it uploads nothing and never changes the original file. The
-one thing it writes is ``report.json``: counts and session ids, no matched
-text.
+runs redaction and its independent check in memory only, to count. It writes
+nothing to disk at all: no redacted copy, no report file, no folder, no
+temporary file. It uploads nothing and never changes the original file. The
+counts report is printed as JSON on standard output: counts and session ids,
+no matched text and no transcript paths.
 
 Two independent passes run over every string in every line:
 
@@ -26,25 +26,18 @@ A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
 copied, and each path is judged in every alias form the guard judges: ``~``
 and ``$VAR`` expanded, normalized, links followed, and relative to the
-recorded working directory or a ``cd`` target), when a line that is not valid
-JSON names a credential path anywhere, or when it cannot be parsed at all.
-
-Each run creates a new folder of its own and refuses any path that already
-exists, a symbolic link included. The report is written to a temporary name
-inside that folder, created exclusively without following links, and appears
-as ``report.json`` only after the write and close succeeded, by a hard link
-that refuses to replace an existing name. A run folder without
-``report.json`` is from a run that did not finish.
+recorded working directory or a ``cd``/``pushd`` target), when a line that is
+not valid JSON names a credential path anywhere, or when it cannot be parsed
+at all. Like the guard it mirrors, this matcher is a best-effort tripwire,
+not a boundary: since nothing is written or published, a credential path it
+misses changes only a count.
 
 Safety properties, each held by a test:
 
-* nothing printed or written to the report contains transcript text or a
-  session path; errors are reported by exception type only;
-* nothing but the report is written: no copy, no partial, no temporary file
-  holding transcript content;
+* nothing printed contains transcript text or a transcript path; errors are
+  reported by exception type only;
+* nothing is written: a run leaves the filesystem unchanged;
 * files are streamed line by line, so memory stays bounded for any file size;
-* the output folder may not be inside a git repository or an input folder,
-  and must not exist yet;
 * ``main`` refuses to run when a network module is already imported, and this
   module imports none.
 
@@ -65,6 +58,7 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -78,8 +72,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CREDENTIAL_GUARD = REPO_ROOT / ".claude" / "hooks" / "credential_read_guard.py"
 CREDENTIAL_TEMPLATES = REPO_ROOT / "lib" / "credential_templates.py"
-
-DEFAULT_ROOT = Path("~/.ateles-work/session-capture/counts")
 
 # A line longer than this is not parsed: the session is quarantined instead,
 # so one runaway line cannot take memory with it.
@@ -501,8 +493,15 @@ _TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,]+")
 _RAW_TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,:\\{}\[\]]+")
 _JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|([\"\\/bfnrt]))")
 _JSON_SIMPLE_ESCAPES = {"b": " ", "f": " ", "n": "\n", "r": "\n", "t": "\t"}
-# A directory a later relative operand in the same text may be read from.
-_DIR_CHANGE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)\s+[\"']?([^\s;&|)\"']+)")
+# A directory change, as ``credential_read_guard._track_directory_change``
+# judges one: ``cd`` or ``pushd`` (``popd``, ``cd -`` and a ``pushd`` with no
+# directory or a ``+N`` only return to a directory already entered). The
+# command word may follow a quote or backtick, as in ``bash -lc 'cd x && ...'``;
+# group 2 is the rest of that simple command.
+_DIR_CHANGE = re.compile(
+    r"(?:^|[\s;&|(){}\"'`])(cd|pushd)(?=[\s;&|)}\"'`]|$)([^;&|)}\n]*)"
+)
+_STACK_ROTATION = re.compile(r"\+\d+")
 # Keys that record a session's or a call's working directory.
 _CWD_KEYS = ("cwd", "workdir", "working_directory")
 # Each directory adds up to three forms (as written, normalized, links followed).
@@ -518,6 +517,27 @@ def _unescape_json(text: str) -> str:
         return _JSON_SIMPLE_ESCAPES.get(char, char)
 
     return _JSON_ESCAPE.sub(sub, text)
+
+
+def _dir_change_target(command: str, rest: str) -> str | None:
+    """The directory ``command`` (``cd`` or ``pushd``) enters, or None.
+
+    None when it only returns to a directory already entered (``-``, a
+    ``pushd`` with no directory or a ``+N`` rotation) or names one that cannot
+    be read from the text (a backtick). Options are skipped, as the guard
+    skips them; a bare ``cd`` enters the home directory.
+    """
+    try:
+        words = shlex.split(rest)
+    except ValueError:  # a quote closed outside this command, as in sh -c '...'
+        words = [w.strip("\"'") for w in rest.split()]
+    operands = [w for w in words if w and (not w.startswith("-") or w == "-")]
+    if not operands:
+        return "~" if command == "cd" else None
+    target = operands[0]
+    if target == "-" or "`" in target or _STACK_ROTATION.fullmatch(target):
+        return None
+    return target
 
 
 class CredentialMatcher:
@@ -624,10 +644,18 @@ class CredentialMatcher:
         return len(bases) <= MAX_BASES
 
     def _text_bases(self, text: str, bases) -> set[str]:
+        """``bases`` plus every directory a ``cd`` or ``pushd`` in ``text`` enters.
+
+        Order is not tracked, as in the guard: a later change widens the set
+        for earlier commands too, which can only add matches.
+        """
         local = set(bases)
-        if "cd" in text:
+        # "pushd" holds no "cd", so each word is looked for on its own.
+        if "cd" in text or "pushd" in text:
             for match in _DIR_CHANGE.finditer(text):
-                local.update(self._absolute_bases(match.group(1), tuple(local)))
+                target = _dir_change_target(match.group(1), match.group(2))
+                if target is not None:
+                    local.update(self._absolute_bases(target, tuple(local)))
         return local
 
     # -- tool calls -----------------------------------------------------------
@@ -1016,82 +1044,8 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
 
 
 # ---------------------------------------------------------------------------
-# The run folder: created by the run, written only with its report.
+# Process-level safety.
 # ---------------------------------------------------------------------------
-
-
-def inside_git_repo(path: Path) -> bool:
-    probe = path.expanduser().resolve()
-    for candidate in (probe, *probe.parents):
-        if (candidate / ".git").exists():
-            return True
-    return False
-
-
-def check_output_dir(output: Path, inputs: list[Path]) -> Path:
-    """Refuse an output folder the run would not create; the resolved path otherwise.
-
-    The folder must not exist yet, under any form: not a folder, not a file,
-    not a symbolic link (dangling or not). Checked before any input is read;
-    ``RunFolder.create`` makes the folder with a call that fails if the name
-    exists, so a name planted after this check stops the run.
-    """
-    expanded = output.expanduser()
-    if os.path.islink(expanded):
-        raise RedactorError("refusing to write output into a symbolic link")
-    if os.path.lexists(expanded):
-        raise RedactorError(
-            "refusing to write output into an existing path; "
-            "every run creates a new folder of its own"
-        )
-    resolved = expanded.resolve()
-    if inside_git_repo(resolved):
-        raise RedactorError("refusing to write output inside a git repository")
-    for item in inputs:
-        root = item.expanduser().resolve()
-        if root.is_dir() and (resolved == root or root in resolved.parents):
-            raise RedactorError("refusing to write output inside an input folder")
-    return resolved
-
-
-def default_output(root: Path | None = None) -> Path:
-    """A new timestamped run folder under the default root."""
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    base = (DEFAULT_ROOT if root is None else root).expanduser()
-    return base / f"run-{stamp}-{os.urandom(3).hex()}"
-
-
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-
-
-class RunFolder:
-    """The new folder a run writes its report into, held open by descriptor."""
-
-    def __init__(self, path: Path, fd: int):
-        self.path = path
-        self.fd = fd
-
-    @classmethod
-    def create(cls, path: Path) -> RunFolder:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            # Fails if the name exists in any form, a link included.
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            raise RedactorError(
-                "refusing to write output into an existing path; "
-                "every run creates a new folder of its own"
-            ) from None
-        try:
-            fd = os.open(path, _DIR_FLAGS)
-        except OSError:
-            raise RedactorError(
-                "refusing to write output: the folder could not be opened as a real directory"
-            ) from None
-        return cls(path, fd)
-
-    def close(self) -> None:
-        os.close(self.fd)
 
 
 def network_modules_loaded() -> list[str]:
@@ -1101,9 +1055,6 @@ def network_modules_loaded() -> list[str]:
 # ---------------------------------------------------------------------------
 # A run and its report.
 # ---------------------------------------------------------------------------
-
-REPORT_NAME = "report.json"
-REPORT_TEMP_PREFIX = ".report.json.tmp-"
 
 
 def _empty_bucket() -> dict:
@@ -1125,28 +1076,21 @@ def _empty_bucket() -> dict:
 
 def run(
     inputs: list[Path],
-    output: Path,
     *,
     sample: int | None = None,
     seed: int | None = None,
 ) -> dict:
-    """Count every transcript under ``inputs``; write the report to the new folder ``output``.
+    """Count every transcript under ``inputs`` and return the report.
 
-    Returns the report. ``report.json`` is the only file written, and only
-    once every session has been counted.
+    Writes nothing: no file, no folder, no temporary name. The caller prints
+    the report.
     """
     matcher = CredentialMatcher(load_credential_globs(), load_template_suffixes())
-    output = check_output_dir(output, inputs)
     paths = discover(inputs)
     if sample is not None:
         paths = random.Random(seed).sample(paths, min(sample, len(paths)))
-    folder = RunFolder.create(output)
-    try:
-        report = _process(paths, matcher)
-        report["sample"] = sample
-        write_report(report, folder)
-    finally:
-        folder.close()
+    report = _process(paths, matcher)
+    report["sample"] = sample
     return report
 
 
@@ -1194,98 +1138,10 @@ def _process(paths, matcher) -> dict:
     return report
 
 
-def _open_report(fd: int):
-    """The text file object the report is written through (a seam for tests)."""
-    return os.fdopen(fd, "w", encoding="utf-8")
-
-
-def _remove(dir_fd: int, name: str) -> None:
-    try:
-        os.unlink(name, dir_fd=dir_fd)
-    except FileNotFoundError:
-        pass
-
-
-def write_report(report: dict, folder: RunFolder) -> None:
-    """Write ``report.json`` so that it exists only once complete.
-
-    The report goes to a temporary name created exclusively without following
-    links. Only after the write and the close succeeded is it hard-linked to
-    ``report.json``, which refuses to replace any existing name, a planted
-    link included. Any failure removes the temporary name and raises, so no
-    ``report.json`` is left.
-    """
-    temp = REPORT_TEMP_PREFIX + os.urandom(6).hex()
-    fd = os.open(
-        temp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o600,
-        dir_fd=folder.fd,
-    )
-    try:
-        try:
-            handle = _open_report(fd)
-        except BaseException:
-            os.close(fd)
-            raise
-        try:
-            json.dump(report, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            try:
-                handle.close()
-            except Exception:  # noqa: BLE001, S110 - the write already failed
-                pass
-            raise
-        handle.close()
-        os.link(
-            temp,
-            REPORT_NAME,
-            src_dir_fd=folder.fd,
-            dst_dir_fd=folder.fd,
-            follow_symlinks=False,
-        )
-    finally:
-        _remove(folder.fd, temp)
-
-
-def format_report(report: dict) -> str:
-    lines = []
-    for harness in sorted(report["harnesses"]):
-        b = report["harnesses"][harness]
-        lines.append(
-            f"{harness}: seen={b['sessions_seen']} passed={b['passed']} quarantined={b['quarantined']} "
-            f"skipped={b['skipped']} bytes_in={b['bytes_in']} "
-            f"lines={b['lines']} lines_unparsable={b['lines_unparsable']} wall_time_s={b['wall_time_s']}"
-        )
-        if b["quarantine_kinds"]:
-            lines.append(
-                f"  quarantine_kinds={json.dumps(b['quarantine_kinds'], sort_keys=True)}"
-            )
-        if b["redactions_by_kind"]:
-            lines.append(
-                f"  redactions_by_kind={json.dumps(b['redactions_by_kind'], sort_keys=True)}"
-            )
-    for q in report["quarantined_sessions"]:
-        lines.append(f"quarantined: {q['kind']} {q['session_id']}")
-    lines.extend(f"notice: {n}" for n in report["notices"])
-    lines.append(f"total wall_time_s={report['wall_time_s']}")
-    return "\n".join(lines)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "inputs", nargs="+", type=Path, help="transcript files or folders of them"
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="a new folder for this run's report; must not exist "
-        f"(default: a new run-<time> folder under {DEFAULT_ROOT})",
     )
     parser.add_argument(
         "--sample", type=int, default=None, help="process N random sessions only"
@@ -1299,17 +1155,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    output = args.output if args.output is not None else default_output()
     try:
-        report = run(args.inputs, output, sample=args.sample, seed=args.seed)
+        report = run(args.inputs, sample=args.sample, seed=args.seed)
     except RedactorError as exc:
         print(f"refusing to run: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 - never echo a message that might hold text
         print(f"failed: {type(exc).__name__}", file=sys.stderr)
         return 1
-    print(format_report(report))
-    print(f"report written: {output.name}/{REPORT_NAME}")
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 
