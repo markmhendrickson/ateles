@@ -239,6 +239,31 @@ def _value_span(detector: Detector, match: re.Match) -> tuple[int, int] | None:
     return match.span(detector.group)
 
 
+def _hits(detector: Detector, text: str):
+    """(start, end) of each value ``detector`` finds, outside existing markers.
+
+    A value that begins inside a marker is clipped to start after it, so a
+    marker never becomes, or hides, a value: ``[REDACTED:x_token:1a2b3c4d]``
+    reads as a name and a value to the secret-assignment pattern otherwise.
+    """
+    markers = [m.span() for m in MARKER_RE.finditer(text)] if "[REDACTED:" in text else []
+    for match in detector.pattern.finditer(text):
+        span = _value_span(detector, match)
+        if span is None:
+            continue
+        start, end = span
+        for m_start, m_end in markers:
+            if m_start <= start < m_end:
+                start = m_end
+            if m_start < end <= m_end:
+                end = m_start
+        if end - start < 4:
+            continue
+        if detector.check is not None and not detector.check(text[start:end]):
+            continue
+        yield start, end
+
+
 def redact_text(text: str, counts: Counter | None = None) -> str:
     """Pass one over one string. Never logs or returns a matched value."""
     if not text or len(text) < 8:
@@ -246,16 +271,12 @@ def redact_text(text: str, counts: Counter | None = None) -> str:
     for detector in DETECTORS:
         pieces: list[str] = []
         last = 0
-        for match in detector.pattern.finditer(text):
-            span = _value_span(detector, match)
-            if span is None or span[0] < last:
+        for start, end in _hits(detector, text):
+            if start < last:
                 continue
-            value = text[span[0] : span[1]]
-            if detector.check is not None and not detector.check(value):
-                continue
-            pieces.append(text[last : span[0]])
-            pieces.append(marker(detector.kind, value))
-            last = span[1]
+            pieces.append(text[last:start])
+            pieces.append(marker(detector.kind, text[start:end]))
+            last = end
             if counts is not None:
                 counts[detector.kind] += 1
         if pieces:
@@ -301,15 +322,10 @@ def high_entropy_run(text: str, stats: Counter | None = None) -> bool:
 
 def second_pass(text: str, stats: Counter | None = None) -> str | None:
     """The quarantine kind if something survived pass one, else None."""
-    bare = MARKER_RE.sub(" ", text)
     for detector in DETECTORS:
-        for match in detector.pattern.finditer(bare):
-            span = _value_span(detector, match)
-            if span is None:
-                continue
-            if detector.check is None or detector.check(bare[span[0] : span[1]]):
-                return f"residual_{detector.kind}"
-    if high_entropy_run(bare, stats):
+        for _ in _hits(detector, text):
+            return f"residual_{detector.kind}"
+    if high_entropy_run(MARKER_RE.sub(" ", text), stats):
         return "high_entropy"
     return None
 
