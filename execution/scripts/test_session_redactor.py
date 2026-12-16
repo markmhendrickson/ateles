@@ -149,16 +149,15 @@ def benign_lines() -> list[str]:
     ]
 
 
-def make_layout(tmp_path: Path) -> tuple[Path, Path]:
-    """A fake home with one folder per harness, and an output folder outside it."""
+def make_layout(tmp_path: Path) -> Path:
+    """A fake home with one folder per harness."""
     home = tmp_path / "home"
     (home / ".claude" / "projects" / "proj").mkdir(parents=True)
     (home / ".cursor" / "projects" / "proj" / "agent-transcripts" / "a1").mkdir(
         parents=True
     )
     (home / ".codex" / "sessions").mkdir(parents=True)
-    out = tmp_path / "out"
-    return home, out
+    return home
 
 
 def write(path: Path, lines: list[str]) -> Path:
@@ -166,20 +165,23 @@ def write(path: Path, lines: list[str]) -> Path:
     return path
 
 
-def written(out: Path) -> list[str]:
-    """Every path a run left in its folder, relative to it, folders included."""
-    if not out.exists():
-        return []
-    return sorted(p.relative_to(out).as_posix() for p in out.rglob("*"))
+def snapshot(root: Path) -> list[tuple]:
+    """Every entry under ``root``: name, mode, size and mtime, links unfollowed."""
+    entries = []
+    for path in sorted(root.rglob("*")):
+        st = path.lstat()
+        entries.append(
+            (path.relative_to(root).as_posix(), st.st_mode, st.st_size, st.st_mtime_ns)
+        )
+    return entries
 
 
-def report_only(out: Path) -> bool:
-    """The run folder holds its report and nothing else."""
-    return written(out) == [sr.REPORT_NAME]
-
-
-def report_text(out: Path) -> str:
-    return (out / sr.REPORT_NAME).read_text(encoding="utf-8")
+def run_unchanged(root: Path, inputs: list[Path], **kwargs) -> dict:
+    """``sr.run``, asserting that it left everything under ``root`` as it was."""
+    before = snapshot(root)
+    report = sr.run(inputs, **kwargs)
+    assert snapshot(root) == before
+    return report
 
 
 def leaked(text: str) -> list[str]:
@@ -190,12 +192,6 @@ def leaked(text: str) -> list[str]:
         for name, value in CANARIES.items()
         if value in text or value.lower() in lowered
     ) + (["CANARY"] if "canary" in lowered else [])
-
-
-@pytest.fixture
-def no_git(monkeypatch):
-    """tmp_path may sit under a git checkout on a developer machine."""
-    monkeypatch.setattr(sr, "inside_git_repo", lambda path: False)
 
 
 # ---------------------------------------------------------------------------
@@ -285,25 +281,20 @@ def test_second_pass_rescans_output_with_pass_one_patterns():
     assert sr.second_pass(f"left behind: {token}") == "residual_stripe_key"
 
 
-def test_slipped_secret_quarantines_whole_session_and_writes_only_the_report(
-    tmp_path, no_git, capsys
-):
-    home, out = make_layout(tmp_path)
+def test_slipped_secret_quarantines_whole_session_and_writes_nothing(tmp_path, capsys):
+    home = make_layout(tmp_path)
     session = write(
         home / ".claude" / "projects" / "proj" / "11111111-aaaa.jsonl",
         [*benign_lines(), claude_line(f"output: {slipped_secret()}")],
     )
-    report = sr.run([home], out)
-    printed = sr.format_report(report)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert (bucket["quarantined"], bucket["passed"]) == (1, 0)
     assert bucket["quarantine_kinds"] == {"high_entropy": 1}
-    assert report_only(out)
     entry = report["quarantined_sessions"][0]
     assert set(entry) == {"harness", "session_id", "kind"}
     assert entry["session_id"].startswith("11111111-aaaa-")
-    assert f"quarantined: high_entropy {entry['session_id']}" in printed
-    assert leaked(printed + json.dumps(report) + capsys.readouterr().out) == []
+    assert leaked(json.dumps(report) + capsys.readouterr().out) == []
     assert str(session.parent) not in json.dumps(report)
 
 
@@ -323,17 +314,16 @@ def test_slipped_secret_quarantines_whole_session_and_writes_only_the_report(
     ],
     ids=["claude-read", "claude-bash", "codex-shell", "cursor-style"],
 )
-def test_credential_file_read_quarantines(tmp_path, no_git, line):
-    home, out = make_layout(tmp_path)
+def test_credential_file_read_quarantines(tmp_path, line):
+    home = make_layout(tmp_path)
     write(
         home / ".codex" / "sessions" / "rollout-2026-12-16-abcdef12.jsonl",
         [*benign_lines(), line],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["quarantine_kinds"] == {
         "credential_file_read": 1
     }
-    assert report_only(out)
 
 
 def test_template_and_tool_result_mentions_are_not_credential_reads():
@@ -369,20 +359,20 @@ def test_missing_credential_list_refuses_to_run(tmp_path):
     assert sr.load_template_suffixes(tmp_path / "absent.py") == ()
 
 
-def test_unparsable_session_is_quarantined(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_unparsable_session_is_quarantined(tmp_path):
+    home = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "garbage-0001.jsonl",
         ["{not json", "also not {"],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert bucket["quarantine_kinds"] == {"unparsable": 1}
     assert bucket["lines_unparsable"] == 2
 
 
-def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_malformed_lines_are_counted_not_fatal(tmp_path):
+    home = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "mixed-0001.jsonl",
         [
@@ -392,7 +382,7 @@ def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
         ],
     )
     write(home / ".claude" / "projects" / "proj" / "clean-0002.jsonl", benign_lines())
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert (bucket["sessions_seen"], bucket["passed"], bucket["quarantined"]) == (
         2,
@@ -401,8 +391,7 @@ def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
     )
     assert bucket["lines_unparsable"] == 1
     assert bucket["lines"] == 2 * len(benign_lines()) + 2
-    assert report_only(out)
-    assert leaked(report_text(out)) == []
+    assert leaked(json.dumps(report)) == []
 
 
 # ---------------------------------------------------------------------------
@@ -410,10 +399,8 @@ def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
 # ---------------------------------------------------------------------------
 
 
-def test_run_counts_each_harness_and_leaves_originals_untouched(
-    tmp_path, no_git, capsys
-):
-    home, out = make_layout(tmp_path)
+def test_run_counts_each_harness_and_leaves_originals_untouched(tmp_path, capsys):
+    home = make_layout(tmp_path)
     sessions = [
         write(
             home / ".claude" / "projects" / "proj" / "aaaa1111-claude.jsonl",
@@ -451,7 +438,7 @@ def test_run_counts_each_harness_and_leaves_originals_untouched(
         ),
     ]
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sessions}
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     for name in ("claude", "cursor", "codex"):
         bucket = report["harnesses"][name]
         assert (bucket["sessions_seen"], bucket["passed"], bucket["quarantined"]) == (
@@ -462,63 +449,41 @@ def test_run_counts_each_harness_and_leaves_originals_untouched(
         assert bucket["bytes_in"] > 0
         assert bucket["redactions_by_kind"]["github_token"] >= 1, name
     assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sessions} == before
-    # No copy and no harness folder: the report is the only thing written.
-    assert report_only(out)
-    assert oct((out / sr.REPORT_NAME).stat().st_mode & 0o777) == "0o600"
-    assert oct(out.stat().st_mode & 0o777) == "0o700"
-    text = report_text(out)
-    assert json.loads(text) == report
-    assert leaked(text + sr.format_report(report) + capsys.readouterr().out) == []
+    # No copy and no harness folder: run_unchanged saw nothing written.
+    text = json.dumps(report)
+    assert leaked(text + capsys.readouterr().out) == []
     assert str(tmp_path) not in text and "proj" not in text
 
 
-def test_sample_processes_only_n_sessions(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_sample_processes_only_n_sessions(tmp_path):
+    home = make_layout(tmp_path)
     for i in range(5):
         write(
             home / ".claude" / "projects" / "proj" / f"sess{i:04d}-sample.jsonl",
             benign_lines(),
         )
-    report = sr.run([home], out, sample=2, seed=7)
+    report = run_unchanged(tmp_path, [home], sample=2, seed=7)
     assert report["harnesses"]["claude"]["sessions_seen"] == 2
     assert report["harnesses"]["claude"]["passed"] == 2
-    assert report_only(out)
 
 
-def test_output_inside_git_repository_is_refused(tmp_path):
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    inputs = tmp_path / "in"
-    inputs.mkdir()
-    with pytest.raises(sr.RedactorError):
-        sr.run([inputs], repo / "nested" / "out")
-
-
-def test_output_inside_input_folder_is_refused(tmp_path, no_git):
-    home, _ = make_layout(tmp_path)
-    with pytest.raises(sr.RedactorError):
-        sr.run([home], home / "redacted")
-
-
-def test_zst_without_any_decompressor_is_skipped_and_announced(
-    tmp_path, no_git, monkeypatch
-):
-    home, out = make_layout(tmp_path)
+def test_zst_without_any_decompressor_is_skipped_and_announced(tmp_path, monkeypatch):
+    home = make_layout(tmp_path)
     (
         home / ".codex" / "sessions" / "rollout-2026-12-16-dddd4444.jsonl.zst"
     ).write_bytes(b"\x28\xb5\x2f\xfd")
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: None)
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["skip_kinds"] == {"zstd_unavailable": 1}
     assert any(n.startswith("zstd_unavailable") for n in report["notices"])
 
 
 def test_zst_streams_through_the_zstd_binary_with_an_argument_list(
-    tmp_path, no_git, monkeypatch
+    tmp_path, monkeypatch
 ):
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     fake = tmp_path / "bin" / "zstd"
     fake.parent.mkdir()
     # Stands in for zstd: checks the argument list, then emits the "decompressed" text.
@@ -534,10 +499,9 @@ def test_zst_streams_through_the_zstd_binary_with_an_argument_list(
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["passed"] == 1
     assert report["harnesses"]["codex"]["redactions_by_kind"]["github_token"] >= 1
-    assert report_only(out)
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +539,7 @@ def test_module_imports_no_network_library():
 def test_main_refuses_when_a_network_module_is_loaded(tmp_path):
     code = (
         "import sys, socket; sys.path.insert(0, sys.argv[1]); import session_redactor; "
-        "sys.exit(session_redactor.main([sys.argv[2], '--output', sys.argv[3]]))"
+        "sys.exit(session_redactor.main([sys.argv[2]]))"
     )
     result = subprocess.run(
         [
@@ -585,7 +549,6 @@ def test_main_refuses_when_a_network_module_is_loaded(tmp_path):
             code,
             str(SCRIPT.parent),
             str(tmp_path),
-            str(tmp_path / "o"),
         ],
         capture_output=True,
         text=True,
@@ -595,31 +558,35 @@ def test_main_refuses_when_a_network_module_is_loaded(tmp_path):
     )
     assert result.returncode == 2
     assert "network module loaded" in result.stderr
-    assert not (tmp_path / "o").exists()
+    assert result.stdout == ""
 
 
-def test_cli_prints_counts_only(tmp_path):
-    home, out = make_layout(tmp_path)
+def test_cli_prints_the_counts_report_as_json_only(tmp_path):
+    home = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "ffff6666-cli.jsonl",
         [*benign_lines(), claude_line(secret_text())],
     )
     result = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(home), "--output", str(out)],
+        [sys.executable, "-I", "-B", str(SCRIPT), str(home)],
         capture_output=True,
         text=True,
         env=_child_env(),
         timeout=120,
         check=False,
     )
-    if result.returncode == 2 and "git repository" in result.stderr:
-        pytest.skip("tmp_path is inside a git checkout on this machine")
     assert result.returncode == 0
-    assert "claude: seen=1 passed=1 quarantined=0" in result.stdout
+    report = json.loads(result.stdout)
+    bucket = report["harnesses"]["claude"]
+    assert (bucket["sessions_seen"], bucket["passed"], bucket["quarantined"]) == (
+        1,
+        1,
+        0,
+    )
+    assert bucket["redactions_by_kind"]["github_token"] >= 1
     assert leaked(result.stdout + result.stderr) == []
     assert str(tmp_path) not in result.stdout + result.stderr
-    assert report_only(out)
-    assert f"report written: out/{sr.REPORT_NAME}" in result.stdout
+    assert "proj" not in result.stdout + result.stderr
 
 
 # Printed by the child as its own peak, in bytes. Linux keeps ru_maxrss across
@@ -635,7 +602,7 @@ _PEAK_RSS = (
 
 def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     """A 100 MB transcript is processed with peak memory far below its size."""
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     big = home / ".claude" / "projects" / "proj" / "big00000-stream.jsonl"
     # Mostly ordinary prose, as in a real transcript, with secrets throughout.
     filler = "ordinary words about the build and the plan " * 80
@@ -653,14 +620,13 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
             written += len(block)
     code = (
         "import sys, resource; sys.path.insert(0, sys.argv[1]); import session_redactor as sr; "
-        "sr.inside_git_repo = lambda p: False; "
-        "r = sr.run([sr.Path(sys.argv[2])], sr.Path(sys.argv[3])); "
+        "r = sr.run([sr.Path(sys.argv[2])]); "
         "b = r['harnesses']['claude']; "
         + _PEAK_RSS
         + "print(b['passed'], b['bytes_in'], peak)"
     )
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(SCRIPT.parent), str(home), str(out)],
+        [sys.executable, "-I", "-c", code, str(SCRIPT.parent), str(home)],
         capture_output=True,
         text=True,
         env=_child_env(),
@@ -684,8 +650,8 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_secret_held_as_a_structured_key_value_is_redacted(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_secret_held_as_a_structured_key_value_is_redacted(tmp_path):
+    home = make_layout(tmp_path)
     secret = CANARIES["env_secret"]
     write(
         home / ".claude" / "projects" / "proj" / "kv000001-struct.jsonl",
@@ -694,10 +660,10 @@ def test_secret_held_as_a_structured_key_value_is_redacted(tmp_path, no_git):
             claude_tool_use("Deploy", {"env": {"DB_PASSWORD": secret, "region": "eu"}}),
         ],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["claude"]["passed"] == 1
     assert report["harnesses"]["claude"]["redactions_by_kind"]["env_secret"] == 1
-    assert leaked(report_text(out)) == []
+    assert leaked(json.dumps(report)) == []
     assert sr._residual_secret_value({"vars": {"API-KEY": "x" * 8}})
     assert not sr._residual_secret_value(
         {"vars": {"API-KEY": sr.marker("env_secret", "x" * 8)}}
@@ -721,8 +687,8 @@ def _fake_zstd(tmp_path: Path, exit_code: int) -> Path:
     return fake
 
 
-def test_zstd_failure_keeps_the_real_quarantine_reason(tmp_path, no_git, monkeypatch):
-    home, out = make_layout(tmp_path)
+def test_zstd_failure_keeps_the_real_quarantine_reason(tmp_path, monkeypatch):
+    home = make_layout(tmp_path)
     fake = _fake_zstd(tmp_path, 1)
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
@@ -733,14 +699,14 @@ def test_zstd_failure_keeps_the_real_quarantine_reason(tmp_path, no_git, monkeyp
         [codex_call(["cat", "/x/.env"]), *benign_lines()],
     )
     write(sessions / "rollout-2026-12-16-aaaa0002.jsonl.zst", benign_lines())
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["quarantine_kinds"] == {
         "credential_file_read": 1,
         "unparsable": 1,
     }
 
 
-def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeypatch):
+def test_zstandard_reader_without_readline_is_buffered(tmp_path, monkeypatch):
     import io
     import types
 
@@ -768,19 +734,18 @@ def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeyp
     )
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", fake)
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     write(
         home / ".codex" / "sessions" / "rollout-2026-12-16-bbbb0001.jsonl.zst",
         [claude_line(secret_text())],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["passed"] == 1
     assert report["harnesses"]["codex"]["redactions_by_kind"]["github_token"] >= 1
-    assert report_only(out)
 
 
 # ---------------------------------------------------------------------------
-# Counts only: the report is the one thing a run writes.
+# Counts only: a run writes nothing at all.
 # ---------------------------------------------------------------------------
 
 
@@ -796,62 +761,59 @@ def _append(path: Path, line: str) -> None:
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 
-def test_a_run_writes_nothing_but_its_report(tmp_path, no_git, monkeypatch):
+def test_a_run_opens_nothing_for_writing_and_makes_no_folder(tmp_path, monkeypatch):
     """Every write-mode open and every folder made during a run, recorded."""
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     session = _claude_session(home)
     _append(session, claude_line(secret_text()))
     _append(session, claude_tool_use("Deploy", {"env": {"DB_PASSWORD": 4321}}))
     opened: list[str] = []
     made: list[str] = []
-    real_os_open, real_open, real_mkdir = os.open, open, os.mkdir
-
-    fd_names: dict[int, str] = {}
+    real_os_open, real_open = os.open, open
 
     def os_open(path, flags, *args, **kwargs):
-        fd = real_os_open(path, flags, *args, **kwargs)
-        fd_names[fd] = os.fspath(path)
         if flags & _WRITE_FLAGS:
             opened.append(os.fspath(path))
-        return fd
+        return real_os_open(path, flags, *args, **kwargs)
 
     def py_open(file, mode="r", *args, **kwargs):
         if any(c in mode for c in "wax+"):
-            # A descriptor is named by the os.open that made it.
-            name = fd_names.get(file, "?") if isinstance(file, int) else file
-            opened.append(os.fspath(name))
+            opened.append("<fd>" if isinstance(file, int) else os.fspath(file))
         return real_open(file, mode, *args, **kwargs)
 
-    def mkdir(path, *args, **kwargs):
-        real_mkdir(path, *args, **kwargs)
-        made.append(os.fspath(path))  # only a folder actually made
+    def record(name):
+        def make(path, *args, **kwargs):
+            made.append(name)
+            raise AssertionError("a run made a folder")
+
+        return make
 
     monkeypatch.setattr(sr.os, "open", os_open)
-    monkeypatch.setattr(sr.os, "mkdir", mkdir)
+    monkeypatch.setattr(sr.os, "mkdir", record("mkdir"))
+    monkeypatch.setattr(sr.os, "makedirs", record("makedirs"))
+    monkeypatch.setattr(Path, "mkdir", record("Path.mkdir"))
     monkeypatch.setattr("builtins.open", py_open)
     monkeypatch.setattr(io, "open", py_open)
-    report = sr.run([home], out)
+    report = sr.run([home])
     monkeypatch.undo()
     bucket = report["harnesses"]["claude"]
     assert bucket["passed"] == 1
     # The secrets were found and counted, in memory ...
     assert bucket["redactions_by_kind"]["github_token"] >= 1
     assert bucket["redactions_by_kind"]["env_secret"] >= 2
-    # ... and the only file opened for writing was the report's temporary name.
-    assert len(set(opened)) == 1 and opened[0].startswith(sr.REPORT_TEMP_PREFIX)
-    assert made == [str(out)]
-    assert report_only(out)
-    assert leaked(report_text(out)) == []
+    # ... and nothing was opened for writing or created.
+    assert opened == [] and made == []
+    assert leaked(json.dumps(report)) == []
 
 
 @pytest.mark.parametrize(
     "spoil",
     ["slipped_secret", "credential_read", "unparsable", "error"],
 )
-def test_a_non_passing_session_is_counted_and_nothing_else_is_written(
-    tmp_path, no_git, monkeypatch, spoil
+def test_a_non_passing_session_is_counted_and_nothing_is_written(
+    tmp_path, monkeypatch, spoil
 ):
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     session = _claude_session(home)
     if spoil == "slipped_secret":
         _append(session, claude_line(f"output: {slipped_secret()}"))
@@ -865,28 +827,27 @@ def test_a_non_passing_session_is_counted_and_nothing_else_is_written(
             raise RuntimeError("synthetic")
 
         monkeypatch.setattr(sr, "_walk_redact", boom)
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
-    assert report_only(out)
 
 
-def test_interrupted_run_leaves_no_report(tmp_path, no_git, monkeypatch):
-    home, out = make_layout(tmp_path)
+def test_an_interrupted_run_leaves_the_filesystem_unchanged(tmp_path, monkeypatch):
+    home = make_layout(tmp_path)
     _claude_session(home)
+    before = snapshot(tmp_path)
 
     def interrupt(obj, counts):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(sr, "_walk_redact", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        sr.run([home], out)
-    # An unfinished run leaves an empty folder, which marks it unusable.
-    assert written(out) == []
+        sr.run([home])
+    assert snapshot(tmp_path) == before
 
 
-def test_skipped_session_is_counted(tmp_path, no_git, monkeypatch):
-    home, out = make_layout(tmp_path)
+def test_skipped_session_is_counted(tmp_path, monkeypatch):
+    home = make_layout(tmp_path)
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: None)
@@ -894,201 +855,43 @@ def test_skipped_session_is_counted(tmp_path, no_git, monkeypatch):
         home / ".codex" / "sessions" / "rollout-2026-12-16-ffff0001.jsonl.zst",
         benign_lines(),
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["skip_kinds"] == {"zstd_unavailable": 1}
-    assert report_only(out)
 
 
-# ---------------------------------------------------------------------------
-# report.json appears only once it is complete.
-# ---------------------------------------------------------------------------
+def test_the_cli_leaves_the_filesystem_unchanged(tmp_path):
+    """The whole command, in a child with its own home and working directory."""
+    home = make_layout(tmp_path)
+    session = _claude_session(home)
+    _append(session, claude_line(secret_text()))
+    other = _claude_session(home, "rerun002-slip.jsonl")
+    _append(other, claude_line(f"output: {slipped_secret()}"))
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    env = {**_child_env(), "HOME": str(fake_home), "TMPDIR": str(workdir)}
+    before = snapshot(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(SCRIPT), str(home)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=workdir,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-300:]
+    assert snapshot(tmp_path) == before
+    bucket = json.loads(result.stdout)["harnesses"]["claude"]
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 1)
 
 
-class _Failing:
-    """Wraps the real report file; fails at ``stage`` after doing the real work."""
-
-    def __init__(self, handle, stage: str):
-        self._handle = handle
-        self._stage = stage
-        self._writes = 0
-
-    def write(self, data):
-        self._writes += 1
-        if self._stage == "write" and self._writes == 1:
-            raise OSError("synthetic write failure")
-        if self._stage == "late-write" and self._writes == 3:
-            raise OSError("synthetic write failure")
-        return self._handle.write(data)
-
-    def flush(self):
-        self._handle.flush()
-        if self._stage == "flush":
-            raise OSError("synthetic flush failure")
-
-    def fileno(self):
-        return self._handle.fileno()
-
-    def close(self):
-        self._handle.close()
-        if self._stage == "close":
-            raise OSError("synthetic close failure")
-
-
-@pytest.mark.parametrize("stage", ["write", "late-write", "flush", "close"])
-def test_a_report_write_that_fails_leaves_no_report(
-    tmp_path, no_git, monkeypatch, stage
-):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    real = sr._open_report
-    monkeypatch.setattr(sr, "_open_report", lambda fd: _Failing(real(fd), stage))
-    with pytest.raises(OSError, match="synthetic"):
-        sr.run([home], out)
-    # Neither report.json nor the temporary name it was written under.
-    assert written(out) == []
-
-
-def test_a_report_fsync_that_fails_leaves_no_report(tmp_path, no_git, monkeypatch):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-
-    def fail(fd):
-        raise OSError("synthetic fsync failure")
-
-    monkeypatch.setattr(sr.os, "fsync", fail)
-    with pytest.raises(OSError, match="synthetic"):
-        sr.run([home], out)
-    assert written(out) == []
-
-
-def test_the_cli_fails_and_leaves_no_report_when_the_write_fails(
-    tmp_path, no_git, monkeypatch, capsys
-):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    real = sr._open_report
-    monkeypatch.setattr(sr, "_open_report", lambda fd: _Failing(real(fd), "write"))
-    monkeypatch.setattr(sr, "network_modules_loaded", list)  # conftest loads one
-    assert sr.main([str(home), "--output", str(out)]) == 1
-    assert "failed: OSError" in capsys.readouterr().err
-    assert written(out) == []
-
-
-def test_a_link_planted_at_the_report_name_is_never_written_through(
-    tmp_path, no_git, monkeypatch
-):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    target = tmp_path / "target.txt"
-    target.write_text("untouched", encoding="utf-8")
-    real = sr.RunFolder.create.__func__
-
-    def create(cls, path):
-        folder = real(cls, path)
-        (path / sr.REPORT_NAME).symlink_to(target)
-        return folder
-
-    monkeypatch.setattr(sr.RunFolder, "create", classmethod(create))
-    with pytest.raises(FileExistsError):
-        sr.run([home], out)
-    assert target.read_text(encoding="utf-8") == "untouched"
-    # Only the planted link is left: the temporary report was removed.
-    assert written(out) == [sr.REPORT_NAME]
-    assert (out / sr.REPORT_NAME).is_symlink()
-
-
-# ---------------------------------------------------------------------------
-# The output folder: new, created by the run, never a link.
-# ---------------------------------------------------------------------------
-
-
-def test_a_used_output_folder_is_refused_before_any_input_is_read(
-    tmp_path, no_git, monkeypatch
-):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    sr.run([home], out)
-    before = report_text(out)
-
-    def no_reading(inputs):
-        raise AssertionError("an input was read")
-
-    monkeypatch.setattr(sr, "discover", no_reading)
-    with pytest.raises(sr.RedactorError, match="existing path"):
-        sr.run([home], out)
-    assert report_text(out) == before
-
-
-@pytest.mark.parametrize(
-    "shape",
-    ["empty-dir", "link-to-empty-dir", "dangling-link", "file", "stray-file"],
-)
-def test_an_output_that_already_exists_is_refused(tmp_path, no_git, shape):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    if shape == "empty-dir":
-        out.mkdir()
-    elif shape == "link-to-empty-dir":
-        out.symlink_to(elsewhere, target_is_directory=True)
-    elif shape == "dangling-link":
-        out.symlink_to(tmp_path / "absent")
-    elif shape == "file":
-        out.write_text("x", encoding="utf-8")
-    else:
-        out.mkdir()
-        (out / ".hidden").write_text("x", encoding="utf-8")
-    with pytest.raises(sr.RedactorError):
-        sr.run([home], out)
-    assert list(elsewhere.iterdir()) == []
-    assert not (tmp_path / "absent").exists()
-    assert not (out / sr.REPORT_NAME).exists()
-
-
-@pytest.mark.parametrize("planted", ["folder", "link"])
-def test_a_name_planted_after_the_checks_stops_the_run(
-    tmp_path, no_git, monkeypatch, planted
-):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    real = sr.check_output_dir
-
-    def check(output, inputs):
-        resolved = real(output, inputs)
-        if planted == "folder":
-            resolved.mkdir()
-        else:
-            resolved.symlink_to(elsewhere, target_is_directory=True)
-        return resolved
-
-    monkeypatch.setattr(sr, "check_output_dir", check)
-    with pytest.raises(sr.RedactorError, match="existing path"):
-        sr.run([home], out)
-    assert list(elsewhere.iterdir()) == []
-    if planted == "folder":
-        assert written(out) == []
-
-
-def test_default_output_is_a_new_folder_per_run(tmp_path, no_git, monkeypatch):
-    home, _ = make_layout(tmp_path)
-    _claude_session(home)
-    root = tmp_path / "root"
-    monkeypatch.setattr(sr, "DEFAULT_ROOT", root)
-    monkeypatch.setattr(sr, "network_modules_loaded", list)  # conftest loads one
-    assert sr.main([str(home)]) == 0
-    assert sr.main([str(home)]) == 0
-    runs = sorted(root.iterdir())
-    assert len(runs) == 2 and all(p.name.startswith("run-") for p in runs)
-    assert all(oct(p.stat().st_mode & 0o777) == "0o700" for p in runs)
-    assert all(report_only(p) for p in runs)
-
-
-def test_the_cli_has_no_copy_options(tmp_path):
+@pytest.mark.parametrize("option", ["--output", "--counts-only", "--write"])
+def test_the_cli_has_no_output_or_copy_options(tmp_path, option):
     with pytest.raises(SystemExit):
-        sr.main([str(tmp_path), "--counts-only"])
+        sr.main([str(tmp_path), option, str(tmp_path / "o")])
+    assert not (tmp_path / "o").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1142,16 +945,17 @@ def test_a_list_or_tuple_of_credential_paths_is_accepted(tmp_path, value):
 
 
 def test_the_cli_refuses_when_the_credential_path_list_is_a_bare_string(
-    tmp_path, no_git, monkeypatch
+    tmp_path, monkeypatch
 ):
-    home, out = make_layout(tmp_path)
+    home = make_layout(tmp_path)
     _claude_session(home)
     guard = tmp_path / "guard.py"
     guard.write_text('CREDENTIAL_PATH_GLOBS = "~/.netrc"\n', encoding="utf-8")
     monkeypatch.setattr(sr.load_credential_globs, "__defaults__", (guard,))
     monkeypatch.setattr(sr, "network_modules_loaded", list)  # conftest loads one
-    assert sr.main([str(home), "--output", str(out)]) == 2
-    assert not out.exists()
+    before = snapshot(tmp_path)
+    assert sr.main([str(home)]) == 2
+    assert snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize(
@@ -1220,8 +1024,8 @@ def test_relative_home_and_variable_forms_are_credential_reads(tmp_path, monkeyp
     )
 
 
-def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path):
+    home = make_layout(tmp_path)
     cwd = json.loads(claude_line("ok"))
     cwd["cwd"] = "/x/.config/sops/age"
     write(
@@ -1232,11 +1036,10 @@ def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path, no_git)
             *benign_lines(),
         ],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["claude"]["quarantine_kinds"] == {
         "credential_file_read": 1
     }
-    assert report_only(out)
 
 
 _BROKEN_TOOL_CALLS = {
@@ -1253,20 +1056,19 @@ _BROKEN_TOOL_CALLS = {
 
 
 @pytest.mark.parametrize("broken", _BROKEN_TOOL_CALLS.values(), ids=_BROKEN_TOOL_CALLS)
-def test_malformed_tool_call_naming_a_credential_quarantines(tmp_path, no_git, broken):
-    home, out = make_layout(tmp_path)
+def test_malformed_tool_call_naming_a_credential_quarantines(tmp_path, broken):
+    home = make_layout(tmp_path)
     path = home / ".claude" / "projects" / "proj" / "broken01-tool.jsonl"
     good = "\n".join(benign_lines()).encode() + b"\n"
     path.write_bytes(good + broken + b"\n" + good)
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert bucket["lines_unparsable"] == 1
     assert bucket["quarantine_kinds"] == {"credential_path_unparsable_line": 1}
-    assert report_only(out)
 
 
-def test_an_early_working_directory_is_never_dropped(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_an_early_working_directory_is_never_dropped(tmp_path):
+    home = make_layout(tmp_path)
     first = json.loads(claude_line("start"))
     first["cwd"] = "/x/.config/sops/age"
     later = []
@@ -1282,25 +1084,24 @@ def test_an_early_working_directory_is_never_dropped(tmp_path, no_git):
             claude_tool_use("Bash", {"command": "cat keys.txt"}),
         ],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["claude"]["quarantine_kinds"] == {
         "credential_file_read": 1
     }
 
 
-def test_too_many_working_directories_quarantine_rather_than_forget(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_too_many_working_directories_quarantine_rather_than_forget(tmp_path):
+    home = make_layout(tmp_path)
     lines = []
     for i in range(sr.MAX_BASES + 1):
         line = json.loads(claude_line("moved"))
         line["cwd"] = f"/work/dir{i:04d}"
         lines.append(json.dumps(line))
     write(home / ".claude" / "projects" / "proj" / "cwd00003-over.jsonl", lines)
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["claude"]["quarantine_kinds"] == {
         "too_many_working_directories": 1
     }
-    assert report_only(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1373,8 +1174,8 @@ def test_a_long_name_full_of_secret_words_is_scanned_in_linear_time():
     assert time.monotonic() - started < 10
 
 
-def test_run_together_secret_names_are_counted_end_to_end(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_run_together_secret_names_are_counted_end_to_end(tmp_path):
+    home = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "names001-run.jsonl",
         [
@@ -1383,11 +1184,11 @@ def test_run_together_secret_names_are_counted_end_to_end(tmp_path, no_git):
             claude_line(" ".join(f"{n}={HEX_VALUE}" for n in _RUN_TOGETHER)),
         ],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert bucket["passed"] == 1
     assert bucket["redactions_by_kind"]["env_secret"] == 2 * len(_RUN_TOGETHER)
-    assert _hex_absent(report_text(out))
+    assert _hex_absent(json.dumps(report))
 
 
 # Short values, numbers included: the name, not the value, says it is a secret.
@@ -1461,8 +1262,8 @@ def test_booleans_null_and_empty_under_a_secret_name_are_not_counted_in_text(tex
     assert sr.second_pass(text) is None
 
 
-def test_short_and_numeric_secrets_are_counted_end_to_end(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_short_and_numeric_secrets_are_counted_end_to_end(tmp_path):
+    home = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "short001-values.jsonl",
         [
@@ -1480,11 +1281,10 @@ def test_short_and_numeric_secrets_are_counted_end_to_end(tmp_path, no_git):
             claude_line("then ran with TOKEN" + "=q and use_token" + "=false"),
         ],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     bucket = report["harnesses"]["claude"]
     assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
     assert bucket["redactions_by_kind"]["env_secret"] == 3
-    assert report_only(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1507,8 +1307,8 @@ def test_a_seed_phrase_after_a_secret_name_is_redacted_whole(lead):
     assert sr.second_pass(out) is None
 
 
-def test_a_codex_local_shell_call_reading_a_credential_quarantines(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_a_codex_local_shell_call_reading_a_credential_quarantines(tmp_path):
+    home = make_layout(tmp_path)
     call = {
         "type": "response_item",
         "payload": {
@@ -1521,11 +1321,10 @@ def test_a_codex_local_shell_call_reading_a_credential_quarantines(tmp_path, no_
         home / ".codex" / "sessions" / "rollout-2026-12-16-aaaa0003.jsonl",
         [*benign_lines(), json.dumps(call)],
     )
-    report = sr.run([home], out)
+    report = run_unchanged(tmp_path, [home])
     assert report["harnesses"]["codex"]["quarantine_kinds"] == {
         "credential_file_read": 1
     }
-    assert report_only(out)
 
 
 @pytest.mark.parametrize(
