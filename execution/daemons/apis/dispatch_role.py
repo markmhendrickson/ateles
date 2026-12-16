@@ -408,7 +408,7 @@ async def dispatch(
         work_class=work_class,
         github_token=github_token,
         include_github_contract=github_delivery,
-        github_read_only=github_read_only,
+        codex_github_read=github_read_only,
         review_pr=pr if github_read_only else None,
         action_class=action_class,
         escalation_signals=escalation_signals,

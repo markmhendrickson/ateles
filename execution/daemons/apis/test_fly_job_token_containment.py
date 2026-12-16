@@ -274,7 +274,7 @@ def test_the_read_flag_asks_for_the_read_class_token_and_nothing_stronger(skills
     assert seen["runner"] == "fly" and seen["repository"] == REPO
     assert seen["github_token"] == ""  # "requested": a read-class token is minted at launch
     assert seen["include_github_contract"] is False
-    assert seen["github_read_only"] is True
+    assert seen["codex_github_read"] is True
     assert seen["review_pr"] == f"{REPO}#17"
 
 
