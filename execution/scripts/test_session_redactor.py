@@ -511,3 +511,81 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     peak = _max_rss_bytes(max_rss)
     print(f"peak rss {peak // (1024 * 1024)} MiB for {bytes_in // (1024 * 1024)} MiB in")
     assert peak < 64 * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the pre-PR self-review.
+# ---------------------------------------------------------------------------
+
+
+def test_secret_held_as_a_structured_key_value_is_redacted(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    secret = CANARIES["env_secret"]
+    write(
+        home / ".claude" / "projects" / "proj" / "kv000001-struct.jsonl",
+        [*benign_lines(), claude_tool_use("Deploy", {"env": {"DB_PASSWORD": secret, "region": "eu"}})],
+    )
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["redacted"] == 1
+    assert leaked(all_output_text(out)) == []
+    assert sr._residual_secret_value({"vars": {"API-KEY": "x" * 8}})
+    assert not sr._residual_secret_value({"vars": {"API-KEY": sr.marker("env_secret", "x" * 8)}})
+
+
+def test_relative_credential_path_counts_as_a_read():
+    matcher = sr.CredentialMatcher(sr.load_credential_globs(), sr.load_template_suffixes())
+    assert matcher.reads_credential(json.loads(claude_tool_use("Bash", {"command": "cd ~ && cat .netrc"})))
+
+
+def _fake_zstd(tmp_path: Path, exit_code: int) -> Path:
+    fake = tmp_path / "bin" / "zstd"
+    fake.parent.mkdir(exist_ok=True)
+    fake.write_text(f'#!/bin/sh\ncat "$3"\nexit {exit_code}\n')
+    fake.chmod(0o755)
+    return fake
+
+
+def test_zstd_failure_keeps_the_real_quarantine_reason(tmp_path, no_git, monkeypatch):
+    home, out = make_layout(tmp_path)
+    fake = _fake_zstd(tmp_path, 1)
+    monkeypatch.setitem(sys.modules, "compression", None)
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
+    sessions = home / ".codex" / "sessions"
+    write(sessions / "rollout-2026-12-16-aaaa0001.jsonl.zst", [codex_call(["cat", "/x/.env"]), *benign_lines()])
+    write(sessions / "rollout-2026-12-16-aaaa0002.jsonl.zst", benign_lines())
+    report = sr.run([home], out)
+    assert report["harnesses"]["codex"]["quarantine_kinds"] == {"credential_file_read": 1, "unparsable": 1}
+
+
+def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeypatch):
+    import io
+    import types
+
+    class NoReadline(io.RawIOBase):
+        """Like zstandard's reader: bytes in, no line support."""
+
+        def __init__(self, raw):
+            self._raw = raw
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            data = self._raw.read(len(buffer))
+            buffer[: len(data)] = data
+            return len(data)
+
+        def readline(self, size=-1):
+            raise io.UnsupportedOperation("readline")
+
+    fake = types.SimpleNamespace(
+        ZstdDecompressor=lambda: types.SimpleNamespace(stream_reader=lambda raw: NoReadline(raw))
+    )
+    monkeypatch.setitem(sys.modules, "compression", None)
+    monkeypatch.setitem(sys.modules, "zstandard", fake)
+    home, out = make_layout(tmp_path)
+    write(home / ".codex" / "sessions" / "rollout-2026-12-16-bbbb0001.jsonl.zst", [claude_line(secret_text())])
+    report = sr.run([home], out)
+    assert report["harnesses"]["codex"]["redacted"] == 1
+    assert leaked(all_output_text(out)) == []

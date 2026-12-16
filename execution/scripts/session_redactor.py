@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import math
 import os
@@ -385,6 +386,10 @@ class CredentialMatcher:
         if not token or len(token) > 4096:
             return False
         forms = {token, token.replace("~", self.home, 1) if token.startswith("~") else token}
+        if not token.startswith(("/", "~")):
+            # A bare or relative name (read after a ``cd``) has no directory
+            # in front of it for a glob like ``*/.claude.json`` to match.
+            forms.add("/" + token)
         for form in forms:
             norm = os.path.normpath(form).replace("\\", "/") if form else form
             if norm.lower().endswith(self.template_suffixes) and self.template_suffixes:
@@ -488,16 +493,17 @@ def _zstd_stream(path: Path):
         from compression import zstd  # Python 3.14+
 
         stream = zstd.open(path, "rb")
-        return stream, stream.close
+        return stream, lambda complete: stream.close()
     except ImportError:
         pass
     try:
         import zstandard  # type: ignore[import-not-found]
 
         raw = open(path, "rb")
-        stream = zstandard.ZstdDecompressor().stream_reader(raw)
+        # The raw decompression reader has no readline; buffer it.
+        stream = io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(raw))
 
-        def close():
+        def close(complete):
             stream.close()
             raw.close()
 
@@ -511,10 +517,12 @@ def _zstd_stream(path: Path):
         [binary, "-dc", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
     )
 
-    def close():
+    def close(complete):
+        if not complete:  # stopped early: zstd's exit status says nothing
+            proc.kill()
         proc.stdout.close()
-        if proc.wait() != 0:
-            raise OSError("zstd exited non-zero")
+        if proc.wait() != 0 and complete:
+            raise DecompressError()
 
     return proc.stdout, close
 
@@ -523,10 +531,14 @@ def open_stream(path: Path):
     if path.name.endswith(".zst"):
         return _zstd_stream(path)
     stream = open(path, "rb")
-    return stream, stream.close
+    return stream, lambda complete: stream.close()
 
 
 class OversizedLine(Exception):
+    pass
+
+
+class DecompressError(Exception):
     pass
 
 
@@ -546,14 +558,42 @@ def iter_lines(stream):
 # ---------------------------------------------------------------------------
 
 
+SECRET_KEY_RE = re.compile(r"(?i)(?:^|[_-])" + _SECRET_WORDS + r"S?(?:$|[_-])")
+
+
+def _secret_value(key, value) -> bool:
+    """A string stored under a secret-like key, as in ``{"DB_PASSWORD": "..."}``."""
+    return isinstance(key, str) and isinstance(value, str) and len(value) >= 4 and bool(SECRET_KEY_RE.search(key))
+
+
 def _walk_redact(obj, counts: Counter):
     if isinstance(obj, str):
         return redact_text(obj, counts)
     if isinstance(obj, dict):
-        return {redact_text(k, counts): _walk_redact(v, counts) for k, v in obj.items()}
+        clean = {}
+        for key, value in obj.items():
+            if _secret_value(key, value) and not MARKER_RE.fullmatch(value):
+                counts["env_secret"] += 1
+                clean[redact_text(key, counts)] = marker("env_secret", value)
+            else:
+                clean[redact_text(key, counts)] = _walk_redact(value, counts)
+        return clean
     if isinstance(obj, list):
         return [_walk_redact(v, counts) for v in obj]
     return obj
+
+
+def _residual_secret_value(obj) -> bool:
+    """Pass two for structured data: a secret-like key holding anything but a marker."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if _secret_value(key, value) and not MARKER_RE.fullmatch(value):
+                return True
+            if _residual_secret_value(value):
+                return True
+    elif isinstance(obj, list):
+        return any(_residual_secret_value(v) for v in obj)
+    return False
 
 
 def _walk_strings(obj):
@@ -601,6 +641,7 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
             fd, tmp = tempfile.mkstemp(dir=out_path.parent, prefix=".partial-", suffix=".jsonl")
             sink = os.fdopen(fd, "wb")
         parsed_any = False
+        complete = False
         try:
             for raw in iter_lines(stream):
                 result.bytes_in += len(raw)
@@ -619,6 +660,9 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
                         result.status, result.kind = "quarantined", "credential_file_read"
                         return result
                     clean = _walk_redact(obj, result.redactions)
+                    if _residual_secret_value(clean):
+                        result.status, result.kind = "quarantined", "residual_env_secret"
+                        return result
                     for text in _walk_strings(clean):
                         kind = second_pass(text, result.stats)
                         if kind:
@@ -636,8 +680,9 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
                 result.bytes_out += len(out)
                 if sink is not None:
                     sink.write(out)
+            complete = True
         finally:
-            close()
+            close(complete)
         if result.lines and not parsed_any:
             result.status, result.kind = "quarantined", "unparsable"
             return result
@@ -648,7 +693,7 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
             os.replace(tmp, out_path)
             tmp = None
         return result
-    except OversizedLine:
+    except (OversizedLine, DecompressError):
         result.status, result.kind = "quarantined", "unparsable"
         return result
     except Exception as exc:  # noqa: BLE001 - one bad session never stops the run
