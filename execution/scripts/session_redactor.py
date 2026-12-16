@@ -23,16 +23,26 @@ normalized, links followed, and relative to the recorded working directory
 or a ``cd`` target), when a line that is not valid JSON names a credential
 path anywhere, or when it cannot be parsed at all.
 
+Each run is self-contained. It writes only into a run folder it creates (or
+an empty real directory it is given), and refuses any other: a folder that
+holds anything, or a symbolic link. Every subfolder is created by the run and
+every file (copies, partial copies, the report) is created exclusively
+without following links, relative to the open folder, so no earlier copy is
+reused and no planted link redirects a write. The report, ``report.json``,
+is written last; a folder without one is from a run that did not finish.
+A later stage must take copies from exactly one run folder.
+
 A session that does not pass, for whatever reason (quarantined, skipped,
-error, interrupted), leaves no copy at its destination, including one an
-earlier run wrote; a ``--counts-only`` run removes such earlier copies too.
+error, an error while closing its copy, interrupted), leaves no copy; a
+``--counts-only`` run writes no copy at all, only the report.
 
 Safety properties, each held by a test:
 
 * nothing printed or written to the report contains transcript text or a
   session path; errors are reported by exception type only;
 * files are streamed line by line, so memory stays bounded for any file size;
-* the output folder may not be inside a git repository or an input folder;
+* the output folder may not be inside a git repository or an input folder,
+  and must be new or an empty real directory;
 * ``main`` refuses to run when a network module is already imported, and this
   module imports none.
 
@@ -67,7 +77,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CREDENTIAL_GUARD = REPO_ROOT / ".claude" / "hooks" / "credential_read_guard.py"
 CREDENTIAL_TEMPLATES = REPO_ROOT / "lib" / "credential_templates.py"
 
-DEFAULT_OUTPUT = Path("~/.ateles-work/session-capture/redacted")
+DEFAULT_ROOT = Path("~/.ateles-work/session-capture/redacted")
 
 # A line longer than this is not parsed: the session is quarantined instead,
 # so one runaway line cannot take memory with it.
@@ -83,8 +93,6 @@ NETWORK_MODULES = (
     "requests",
     "httpx",
 )
-
-HARNESSES = ("claude", "cursor", "codex", "unknown")
 
 
 class RedactorError(Exception):
@@ -119,7 +127,13 @@ def load_credential_globs(path: Path = CREDENTIAL_GUARD) -> tuple[str, ...]:
         raise RedactorError(
             f"credential path list unreadable ({type(exc).__name__})"
         ) from None
-    if not globs or not all(isinstance(g, str) and g for g in globs):
+    # Only a list or tuple: a bare string would iterate as one-character
+    # globs, and a set or mapping is not the guard's shape either.
+    if (
+        not isinstance(globs, (list, tuple))
+        or not globs
+        or not all(isinstance(g, str) and g for g in globs)
+    ):
         raise RedactorError("credential path list is empty or malformed")
     return tuple(globs)
 
@@ -127,14 +141,17 @@ def load_credential_globs(path: Path = CREDENTIAL_GUARD) -> tuple[str, ...]:
 def load_template_suffixes(path: Path = CREDENTIAL_TEMPLATES) -> tuple[str, ...]:
     """Placeholder-template suffixes; on any failure none, the restrictive branch."""
     try:
-        suffixes = tuple(_literal_assignment(path, "PLACEHOLDER_TEMPLATE_SUFFIXES"))
+        suffixes = _literal_assignment(path, "PLACEHOLDER_TEMPLATE_SUFFIXES")
     except Exception:  # noqa: BLE001 - fail closed, like the guard itself
         return ()
-    return (
-        suffixes
-        if all(isinstance(s, str) and s.startswith(".") for s in suffixes)
-        else ()
-    )
+    # Each suffix exempts a path, so any doubt about the shape exempts none:
+    # a bare string would iterate as one-character suffixes, and a lone "."
+    # would exempt every path that ends in a dot.
+    if not isinstance(suffixes, (list, tuple)) or not all(
+        isinstance(s, str) and len(s) > 1 and s.startswith(".") for s in suffixes
+    ):
+        return ()
+    return tuple(suffixes)
 
 
 # ---------------------------------------------------------------------------
@@ -867,6 +884,7 @@ class SessionResult:
     bytes_out: int = 0
     lines: int = 0
     lines_unparsable: int = 0
+    partial_left: bool = False
     redactions: Counter = field(default_factory=Counter)
     stats: Counter = field(default_factory=Counter)
 
@@ -874,55 +892,70 @@ class SessionResult:
 PARTIAL_PREFIX = ".partial-"
 
 
-def _discard(path: Path | None) -> bool:
-    """Remove ``path`` if present; True when it is gone afterwards."""
-    if path is None:
-        return True
+def _open_sink(fd: int):
+    """The binary file object a copy is written through (a seam for tests)."""
+    return os.fdopen(fd, "wb")
+
+
+def _create_file(dir_fd: int, name: str) -> int:
+    """A new file in a run's own folder: never follows a link, never overwrites."""
+    return os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dir_fd,
+    )
+
+
+def _remove(dir_fd: int, name: str) -> bool:
+    """Remove ``name`` from the folder; True when it is gone afterwards."""
     try:
-        os.unlink(path)
+        os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
         pass
     except OSError:
         pass
-    return not os.path.lexists(path)
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+@dataclass(frozen=True)
+class Destination:
+    """Where one session's copy goes: a name inside a folder this run created."""
+
+    dir_fd: int
+    name: str
 
 
 def redact_session(
     path: Path,
-    out_path: Path | None,
+    dest: Destination | None,
     matcher: CredentialMatcher,
-    *,
-    keep: bool = True,
 ) -> SessionResult:
-    """Redact one transcript to ``out_path``, its destination in the output folder.
+    """Redact one transcript, writing its copy to ``dest`` when one is given.
 
-    With ``keep`` False (a counts-only run) nothing is written, but the
-    destination is still owned: a copy there from an earlier run is removed
-    unless this session passes again.
-
-    On a full run any earlier copy is removed BEFORE the session is read, so
-    an interruption at any point, even a kill, leaves no copy behind. The new
-    copy is written to ``.partial-<name>`` beside its destination and moved
-    into place only when the whole session passed. Every other outcome
-    (quarantined, unparsable, skipped, error, interrupted) leaves neither the
-    partial nor an earlier copy; a copy that cannot be removed is flagged in
-    ``stats["stale_copy_left"]``.
+    With no ``dest`` (a counts-only run) nothing is written at all. Otherwise
+    the copy is written to ``.partial-<name>`` in the run's own folder and
+    linked to ``<name>`` only after the whole session passed and the file
+    closed cleanly. Every other outcome, including an error raised while
+    flushing or closing the copy and an interruption, removes the partial and
+    reports the session as not redacted. A partial that cannot be removed is
+    flagged in ``partial_left`` and fails the run.
     """
     result = SessionResult(status="redacted")
-    tmp = None
+    partial = None
     sink = None
+    linked = False
     finished = False  # set only on the one path that ends in a pass
-    if out_path is not None:
-        tmp = out_path.with_name(PARTIAL_PREFIX + out_path.name)
     try:
-        if out_path is not None and keep:
-            out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if not (_discard(out_path) and _discard(tmp)):
-                result.stats["stale_copy_left"] = 1
-                result.status, result.kind = "quarantined", "stale_copy_not_removed"
-                return result
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            sink = os.fdopen(fd, "wb")
+        if dest is not None:
+            partial = PARTIAL_PREFIX + dest.name
+            sink = _open_sink(_create_file(dest.dir_fd, partial))
         try:
             stream, close = open_stream(path)
         except ZstdUnavailable:
@@ -1000,9 +1033,19 @@ def redact_session(
             result.status, result.kind = "quarantined", "unparsable"
             return result
         if sink is not None:
-            sink.close()
-            sink = None
-            os.replace(tmp, out_path)
+            # Dropped before closing, so a close that raises is not retried
+            # and the cleanup below still runs.
+            closing, sink = sink, None
+            closing.close()
+            # A hard link, unlike a rename, refuses to replace an existing name.
+            os.link(
+                partial,
+                dest.name,
+                src_dir_fd=dest.dir_fd,
+                dst_dir_fd=dest.dir_fd,
+                follow_symlinks=False,
+            )
+            linked = True
         finished = True
         return result
     except (OversizedLine, DecompressError):
@@ -1014,21 +1057,26 @@ def redact_session(
     finally:
         # Also runs on KeyboardInterrupt and SystemExit, which the handlers
         # above do not catch: the result is then not "redacted" either way.
-        succeeded = finished and result.status == "redacted"
-        if sink is not None:
-            sink.close()
-        if not _discard(tmp):
-            result.stats["stale_copy_left"] = 1
-        if not succeeded:
-            result.bytes_out = 0
-            if result.status == "redacted":
-                result.status, result.kind = "quarantined", "interrupted"
-            if not _discard(out_path):
-                result.stats["stale_copy_left"] = 1
+        try:
+            if sink is not None:
+                closing, sink = sink, None
+                closing.close()
+        except Exception:  # noqa: BLE001 - the partial is removed below regardless
+            finished = False
+        finally:
+            succeeded = finished and result.status == "redacted"
+            if partial is not None and not _remove(dest.dir_fd, partial):
+                result.partial_left = True
+            if not succeeded:
+                result.bytes_out = 0
+                if result.status == "redacted":
+                    result.status, result.kind = "quarantined", "interrupted"
+                if linked and not _remove(dest.dir_fd, dest.name):
+                    result.partial_left = True
 
 
 # ---------------------------------------------------------------------------
-# Output-location refusals.
+# The run folder: created by the run, written only by it.
 # ---------------------------------------------------------------------------
 
 
@@ -1041,14 +1089,98 @@ def inside_git_repo(path: Path) -> bool:
 
 
 def check_output_dir(output: Path, inputs: list[Path]) -> Path:
-    output = output.expanduser().resolve()
-    if inside_git_repo(output):
+    """Refuse an output folder the run cannot own; the resolved path otherwise.
+
+    The folder must not exist, or must be an empty real directory: never a
+    link, never a folder holding anything, so no earlier run's copy can be
+    mixed with this run's and no planted link can redirect a write. Checked
+    before any input is read; ``RunFolder.claim`` checks again on the folder
+    it actually opens.
+    """
+    expanded = output.expanduser()
+    if os.path.islink(expanded):
+        raise RedactorError("refusing to write output into a symbolic link")
+    if os.path.lexists(expanded):
+        if not expanded.is_dir():
+            raise RedactorError("refusing to write output: it exists and is not a folder")
+        if any(os.scandir(expanded)):
+            raise RedactorError(
+                "refusing to write output into a folder that is not empty; "
+                "every run needs a new or empty folder of its own"
+            )
+    resolved = expanded.resolve()
+    if inside_git_repo(resolved):
         raise RedactorError("refusing to write output inside a git repository")
     for item in inputs:
         root = item.expanduser().resolve()
-        if root.is_dir() and (output == root or root in output.parents):
+        if root.is_dir() and (resolved == root or root in resolved.parents):
             raise RedactorError("refusing to write output inside an input folder")
-    return output
+    return resolved
+
+
+def default_output(root: Path = DEFAULT_ROOT) -> Path:
+    """A new timestamped run folder under the default root."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return root.expanduser() / f"run-{stamp}-{os.urandom(3).hex()}"
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class RunFolder:
+    """The one folder a run writes into, held open by descriptor.
+
+    Every write is made relative to this descriptor: each harness subfolder is
+    created by this run (``mkdir`` that fails if the name exists) and opened
+    without following links, and each file is created exclusively without
+    following links. A name planted after the checks therefore makes the
+    write fail rather than land somewhere else.
+    """
+
+    def __init__(self, path: Path, fd: int):
+        self.path = path
+        self.fd = fd
+        self._subfolders: dict[str, int] = {}
+
+    @classmethod
+    def claim(cls, path: Path) -> "RunFolder":
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass  # an empty real directory is allowed; checked on the descriptor
+        try:
+            fd = os.open(path, _DIR_FLAGS)
+        except OSError:
+            raise RedactorError(
+                "refusing to write output: the folder could not be opened as a real directory"
+            ) from None
+        if os.listdir(fd):
+            os.close(fd)
+            raise RedactorError(
+                "refusing to write output into a folder that is not empty; "
+                "every run needs a new or empty folder of its own"
+            )
+        return cls(path, fd)
+
+    def subfolder(self, name: str) -> int:
+        fd = self._subfolders.get(name)
+        if fd is None:
+            try:
+                os.mkdir(name, 0o700, dir_fd=self.fd)
+                fd = os.open(name, _DIR_FLAGS, dir_fd=self.fd)
+            except OSError:
+                raise RedactorError(
+                    "the output folder changed during the run; stopping"
+                ) from None
+            self._subfolders[name] = fd
+        return fd
+
+    def close(self) -> None:
+        for fd in self._subfolders.values():
+            os.close(fd)
+        self._subfolders.clear()
+        os.close(self.fd)
 
 
 def network_modules_loaded() -> list[str]:
@@ -1058,6 +1190,8 @@ def network_modules_loaded() -> list[str]:
 # ---------------------------------------------------------------------------
 # A run and its report.
 # ---------------------------------------------------------------------------
+
+REPORT_NAME = "report.json"
 
 
 def _empty_bucket() -> dict:
@@ -1078,21 +1212,6 @@ def _empty_bucket() -> dict:
     }
 
 
-def sweep_partials(output: Path) -> int:
-    """Remove every ``.partial-*`` copy a killed run left; the count left behind."""
-    left = 0
-    if not output.is_dir():
-        return 0
-    for harness in HARNESSES:
-        folder = output / harness
-        if not folder.is_dir():
-            continue
-        for item in folder.iterdir():
-            if item.name.startswith(PARTIAL_PREFIX) and not _discard(item):
-                left += 1
-    return left
-
-
 def run(
     inputs: list[Path],
     output: Path,
@@ -1101,34 +1220,50 @@ def run(
     seed: int | None = None,
     counts_only: bool = False,
 ) -> dict:
-    """Redact every transcript under ``inputs``; return the counts-only report."""
+    """Redact every transcript under ``inputs`` into the new run folder ``output``.
+
+    The folder holds this run's copies (none with ``counts_only``) and its
+    counts-only report, ``report.json``, written last: a folder without one
+    is from a run that did not finish. Returns the report.
+    """
     matcher = CredentialMatcher(load_credential_globs(), load_template_suffixes())
     output = check_output_dir(output, inputs)
     paths = discover(inputs)
     if sample is not None:
         paths = random.Random(seed).sample(paths, min(sample, len(paths)))
+    folder = RunFolder.claim(output)
+    try:
+        report = _process(paths, folder, matcher, counts_only)
+        report["sample"] = sample
+        write_report(report, folder)
+    finally:
+        folder.close()
+    return report
+
+
+def _process(paths, folder: RunFolder, matcher, counts_only: bool) -> dict:
     started = time.monotonic()
     report: dict = {
         "harnesses": {},
         "quarantined_sessions": [],
         "notices": [],
-        "stale_copies_left": sweep_partials(output),
+        "partial_copies_left": 0,
+        "counts_only": counts_only,
     }
     used_names: set[str] = set()
     for path in paths:
         harness = harness_of(path)
         bucket = report["harnesses"].setdefault(harness, _empty_bucket())
         sid = session_id(path)
-        # The destination is named in both modes: a counts-only run writes
-        # nothing, but still removes an earlier copy of a session that no
-        # longer passes.
-        name = sid
-        while name in used_names:
-            name += "x"
-        used_names.add(name)
-        out_path = output / harness / f"{name}.jsonl"
+        dest = None
+        if not counts_only:
+            name = sid
+            while name in used_names:
+                name += "x"
+            used_names.add(name)
+            dest = Destination(folder.subfolder(harness), f"{name}.jsonl")
         t0 = time.monotonic()
-        result = redact_session(path, out_path, matcher, keep=not counts_only)
+        result = redact_session(path, dest, matcher)
         bucket["wall_time_s"] = round(bucket["wall_time_s"] + time.monotonic() - t0, 3)
         bucket["sessions_seen"] += 1
         bucket["bytes_in"] += result.bytes_in
@@ -1136,7 +1271,7 @@ def run(
         bucket["lines"] += result.lines
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
-        report["stale_copies_left"] += result.stats["stale_copy_left"]
+        report["partial_copies_left"] += int(result.partial_left)
         for kind, n in result.redactions.items():
             bucket["redactions_by_kind"][kind] = (
                 bucket["redactions_by_kind"].get(kind, 0) + n
@@ -1162,25 +1297,19 @@ def run(
         report["notices"].append(
             "zstd_unavailable: .zst transcripts were skipped; install the zstd binary or the zstandard module"
         )
-    if report["stale_copies_left"]:
+    if report["partial_copies_left"]:
         report["notices"].append(
-            "stale_copies_left: a copy of a session that did not pass could not be removed"
+            "partial_copies_left: a partial copy could not be removed; do not use this run folder"
         )
     report["wall_time_s"] = round(time.monotonic() - started, 3)
-    report["sample"] = sample
-    report["counts_only"] = counts_only
     return report
 
 
-def write_report(report: dict, output: Path) -> Path:
-    output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
-    target = output / f"report-{stamp}.json"
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def write_report(report: dict, folder: RunFolder) -> None:
+    fd = _create_file(folder.fd, REPORT_NAME)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
-    return target
 
 
 def format_report(report: dict) -> str:
@@ -1202,8 +1331,8 @@ def format_report(report: dict) -> str:
             )
     for q in report["quarantined_sessions"]:
         lines.append(f"quarantined: {q['kind']} {q['session_id']}")
-    if report.get("stale_copies_left"):
-        lines.append(f"stale_copies_left={report['stale_copies_left']}")
+    if report.get("partial_copies_left"):
+        lines.append(f"partial_copies_left={report['partial_copies_left']}")
     lines.extend(f"notice: {n}" for n in report["notices"])
     lines.append(f"total wall_time_s={report['wall_time_s']}")
     return "\n".join(lines)
@@ -1215,7 +1344,11 @@ def main(argv: list[str] | None = None) -> int:
         "inputs", nargs="+", type=Path, help="transcript files or folders of them"
     )
     parser.add_argument(
-        "--output", type=Path, default=DEFAULT_OUTPUT, help=f"default {DEFAULT_OUTPUT}"
+        "--output",
+        type=Path,
+        default=None,
+        help="a new or empty folder for this run only "
+        f"(default: a new run-<time> folder under {DEFAULT_ROOT})",
     )
     parser.add_argument(
         "--sample", type=int, default=None, help="process N random sessions only"
@@ -1234,16 +1367,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    output = args.output if args.output is not None else default_output()
     try:
         report = run(
             args.inputs,
-            args.output,
+            output,
             sample=args.sample,
             seed=args.seed,
             counts_only=args.counts_only,
         )
-        output = check_output_dir(args.output, args.inputs)
-        target = write_report(report, output)
     except RedactorError as exc:
         print(f"refusing to run: {exc}", file=sys.stderr)
         return 2
@@ -1251,8 +1383,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"failed: {type(exc).__name__}", file=sys.stderr)
         return 1
     print(format_report(report))
-    print(f"report written: {target.name}")
-    return 1 if report["stale_copies_left"] else 0
+    print(f"report written: {output.name}/{REPORT_NAME}")
+    return 1 if report["partial_copies_left"] else 0
 
 
 if __name__ == "__main__":
