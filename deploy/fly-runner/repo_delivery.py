@@ -941,7 +941,9 @@ def _base_merge_parent(origin: list[str], bundle: Path, base: str, source: _Base
     _require_time()
     status, payload = _api("GET", f"/repos/{source.repository}/compare/{second}..."
                            f"{urllib.parse.quote(branch, safe='')}?per_page=1", source.token)  # fmt: skip
-    merge_base = payload.get("merge_base_commit") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        raise refused
+    merge_base = payload.get("merge_base_commit")
     if (status != 200 or payload.get("status") not in ("ahead", "identical")
             or payload.get("behind_by") != 0 or not isinstance(merge_base, dict)
             or merge_base.get("sha") != second):

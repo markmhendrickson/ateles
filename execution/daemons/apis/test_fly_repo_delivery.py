@@ -1774,3 +1774,308 @@ def test_a_non_release_existing_pr_branch_remains_pushable(branch):
 def test_an_existing_pr_head_that_is_not_a_plain_branch_name_is_refused(branch):
     with pytest.raises(rd.RepoWorkError, match="builder pattern"):
         rd.check_branch(branch, existing=True)
+
+
+# ── A correction's one merge of the PR's base branch ─────────────────────────
+
+PR_BRANCH = "feature/conflicted-fix"
+
+
+@pytest.fixture
+def merge_world(tmp_path, monkeypatch, request):
+    """An open PR branch whose base branch (main) has moved on with a change
+    that conflicts with it; the job's origin holds only the PR head, depth 1.
+    GitHub's git and compare API are played by the local bare remote."""
+    home = tmp_path / "home"
+    home.mkdir()
+    src = tmp_path / "src"
+    git(tmp_path, "init", "-q", "-b", "main", str(src), home=home)
+    (src / "shared.txt").write_text("original\n")
+    git(src, "add", ".", home=home)
+    git(src, "commit", "-qm", "root", home=home)
+    git(src, "checkout", "-q", "-b", PR_BRANCH, home=home)
+    (src / "shared.txt").write_text("pr side\n")
+    if getattr(request, "param", None) == "pr_link":
+        os.symlink("/etc/passwd", src / "escape")  # already on the admitted PR head
+        git(src, "add", ".", home=home)
+    git(src, "commit", "-qam", "pr change", home=home)
+    git(src, "checkout", "-q", "main", home=home)
+    for i in range(3):
+        (src / f"main{i}.txt").write_text(f"main {i}\n")
+        git(src, "add", ".", home=home)
+        git(src, "commit", "-qm", f"main {i}", home=home)
+    (src / "shared.txt").write_text("main side\n")
+    git(src, "commit", "-qam", "main change", home=home)
+    git(src, "checkout", "-q", "-b", "elsewhere", home=home)
+    (src / "elsewhere.txt").write_text("not on main\n")
+    git(src, "add", ".", home=home)
+    git(src, "commit", "-qm", "elsewhere", home=home)
+    git(src, "checkout", "-q", "main", home=home)
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "-q", "--bare", str(src), str(remote), home=home)
+    head = git(remote, "rev-parse", PR_BRANCH, home=home)
+    monkeypatch.setattr(rd, "GITHUB_REMOTE", f"file://{remote}")
+    monkeypatch.setattr(rd, "GITHUB_REMOTE_TRANSPORT", "file")
+    calls = []
+
+    def compare(method, path, token, body=None):
+        calls.append(path)
+        prefix = f"/repos/{REPO}/compare/"
+        if method != "GET" or not path.startswith(prefix) or not path.endswith("?per_page=1"):
+            return 404, None
+        commit, _, branch = path[len(prefix):-len("?per_page=1")].partition("...")
+        done = subprocess.run(["git", "-C", str(remote), "merge-base", "--is-ancestor", commit,
+                               f"refs/heads/{branch}"], env=_env(home), capture_output=True)
+        if done.returncode != 0:
+            return 200, {"status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": "0" * 40}}
+        return 200, {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": commit}}
+
+    monkeypatch.setattr(rd, "_api", compare)
+    work = rd.prepare_work(tmp_path / "work-root", run_id="fly-test-0002")
+    base = rd.clone_origin(work, url=f"file://{remote}", base_branch=PR_BRANCH, token=TOKEN,
+                           allow="file", expected_head=head)
+    rd.make_checkout(work, branch=PR_BRANCH, base_branch=PR_BRANCH, repository=REPO, ident=None,
+                     author=AUTHOR, existing=True)
+    co = work.checkout
+    # What the agent does to merge: fetch GitHub's branches with full history.
+    git(co, "fetch", "-q", "--unshallow", f"file://{remote}",
+        "+refs/heads/*:refs/remotes/gh/*", home=home)
+    return {"home": home, "src": src, "remote": remote, "work": work, "base": base, "calls": calls,
+            "main": git(remote, "rev-parse", "main", home=home),
+            "elsewhere": git(remote, "rev-parse", "elsewhere", home=home)}
+
+
+def _merge(w, *others, resolve="resolved\n", extra=None, commit=True):
+    co, home = w["work"].checkout, w["home"]
+    subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", *others], cwd=co,
+                   env=_env(home), capture_output=True)  # a conflict exits 1; resolved below
+    (co / "shared.txt").write_text(resolve)
+    for name, data in (extra or {}).items():
+        (co / name).write_bytes(data)
+    git(co, "add", "-A", ".", home=home)
+    if commit:
+        git(co, "commit", "-qm", "merge base branch", home=home)
+    return git(co, "rev-parse", "HEAD", home=home)
+
+
+def _import_correction(w, **kw):
+    args = {"branch": PR_BRANCH, "base": w["base"], "existing": True, "repository": REPO,
+            "pr_base_branch": "main", "token": TOKEN, **kw}
+    return rd.import_agent_work(w["work"], **args)
+
+
+def _merge_refused(w, match, **kw):
+    with pytest.raises(rd.RepoWorkError, match=match) as exc:
+        _import_correction(w, **kw)
+    assert exc.value.category == rd.IMPORT_REFUSED
+    origin = ["git", "-C", str(w["work"].origin), "rev-parse", "--verify", "-q"]
+    head = subprocess.run([*origin, f"refs/heads/{PR_BRANCH}"], env=_env(w["home"]),
+                          capture_output=True).stdout.decode().strip()
+    assert head == w["base"]  # the admitted head is untouched
+    for ref in (rd.QUARANTINE_REF, rd.BASE_PARENT_REF):
+        assert subprocess.run([*origin, ref], env=_env(w["home"]), capture_output=True).returncode == 1
+
+
+def _plant(w, *refspecs):
+    out = w["work"].export / rd.BUNDLE_NAME
+    out.unlink(missing_ok=True)
+    git(w["work"].checkout, "bundle", "create", "-q", str(out), *refspecs, home=w["home"])
+
+
+def test_a_correction_merging_the_base_branch_with_a_conflict_resolution_is_delivered(merge_world):
+    w = merge_world
+    head = _merge(w, "gh/main")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    bundle = w["work"].export / rd.BUNDLE_NAME
+    # The bundle stops at the merged base-branch commit: main's history is not in it.
+    assert rd._bundle_prerequisites(bundle) == {w["base"], w["main"]}
+    imported = _import_correction(w)
+    assert imported.head == head and imported.commits == 1  # main's four commits are not the agent's
+    assert any(w["main"] in c for c in w["calls"])  # root asked GitHub itself
+    origin = w["work"].origin
+    # Only the merged commit was fetched (depth 1), not main's history.
+    older = subprocess.run(["git", "-C", str(origin), "cat-file", "-e", f"{w['main']}~1"],
+                           env=_env(w["home"]), capture_output=True)
+    assert older.returncode != 0
+    # And the delivered branch reaches GitHub as a fast-forward of the admitted head.
+    rd.push_branch(w["work"], repository=REPO, branch=PR_BRANCH, default_branch="main", head=head,
+                   token=TOKEN, expected_head=w["base"])
+    assert git(w["remote"], "rev-parse", PR_BRANCH, home=w["home"]) == head
+
+
+def test_commits_after_the_merge_are_still_delivered(merge_world):
+    w = merge_world
+    _merge(w, "gh/main")
+    (w["work"].checkout / "after.txt").write_text("after\n")
+    git(w["work"].checkout, "add", ".", home=w["home"])
+    git(w["work"].checkout, "commit", "-qm", "after", home=w["home"])
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    assert _import_correction(w).commits == 2
+
+
+def test_a_merge_of_the_base_branch_on_a_new_pr_job_is_still_refused(world, monkeypatch):
+    src, home, co = world["src"], world["home"], world["work"].checkout
+    (src / "later.txt").write_text("later\n")
+    git(src, "add", ".", home=home)
+    git(src, "commit", "-qm", "later on main", home=home)
+    git(src, "push", "-q", str(world["remote"]), "main", home=home)
+    later = git(src, "rev-parse", "HEAD", home=home)
+    calls = []
+    monkeypatch.setattr(rd, "_api", lambda *a, **k: calls.append(a) or (500, None))
+    agent_commit(world)
+    git(co, "fetch", "-q", f"file://{world['remote']}", "+refs/heads/main:refs/remotes/gh/main",
+        home=home)
+    git(co, "merge", "-q", "--no-ff", "-m", "merge main", "gh/main", home=home)
+    with pytest.raises(rd.RepoWorkError, match="the branch contains a merge commit"):
+        rd.export_agent_work(world["work"], branch=BRANCH, base=world["base"], ident=None)
+    plant_bundle(world, f"refs/heads/{BRANCH}", f"^{world['base']}", f"^{later}")
+    # Even handed the PR source, a new-PR job never takes the merge allowance.
+    with pytest.raises(rd.RepoWorkError) as exc:
+        rd.import_agent_work(world["work"], branch=BRANCH, base=world["base"], repository=REPO,
+                             pr_base_branch="main", token=TOKEN)
+    assert exc.value.category == rd.IMPORT_REFUSED
+    assert origin_ref(world) is None
+    assert calls == []  # it never asks GitHub about a merge
+
+
+def test_a_correction_without_the_pr_base_source_refuses_any_merge(merge_world):
+    w = merge_world
+    _merge(w, "gh/main")
+    rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, ".", token="")
+    assert w["calls"] == []
+
+
+def test_a_merged_commit_not_on_the_base_branch_is_refused(merge_world):
+    w = merge_world
+    _merge(w, "gh/elsewhere")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "not confirmed on the pull request's base branch")
+
+
+def test_a_merge_of_unrelated_history_is_refused(merge_world):
+    w = merge_world
+    co, home = w["work"].checkout, w["home"]
+    git(co, "checkout", "-q", "--orphan", "unrelated", home=home)
+    git(co, "rm", "-rqf", ".", home=home)
+    (co / "unrelated.txt").write_text("unrelated\n")
+    git(co, "add", ".", home=home)
+    git(co, "commit", "-qm", "unrelated root", home=home)
+    git(co, "checkout", "-q", PR_BRANCH, home=home)
+    git(co, "merge", "-q", "--allow-unrelated-histories", "--no-ff", "-m", "m", "unrelated", home=home)
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "not confirmed on the pull request's base branch")
+
+
+def test_an_octopus_merge_is_refused(merge_world):
+    w = merge_world
+    co, home = w["work"].checkout, w["home"]
+    git(co, "checkout", "-q", "-b", "side", w["base"], home=home)
+    (co / "side.txt").write_text("side\n")
+    git(co, "add", ".", home=home)
+    git(co, "commit", "-qm", "side", home=home)
+    git(co, "checkout", "-q", PR_BRANCH, home=home)
+    git(co, "merge", "-q", "--no-ff", "-m", "octopus", "side", "gh/main~1", home=home)
+    with pytest.raises(rd.RepoWorkError, match="other than one merge"):
+        rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _plant(w, f"refs/heads/{PR_BRANCH}", f"^{w['base']}", f"^{w['main']}~1")
+    _merge_refused(w, "other than one merge")
+
+
+def test_two_merges_are_refused(merge_world):
+    w = merge_world
+    co, home = w["work"].checkout, w["home"]
+    _merge(w, "gh/main~1", resolve="first\n")
+    second = _merge(w, "gh/main")
+    assert second
+    with pytest.raises(rd.RepoWorkError, match="other than one merge"):
+        rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _plant(w, f"refs/heads/{PR_BRANCH}", f"^{w['base']}", f"^{w['main']}")
+    _merge_refused(w, "merge")
+
+
+def test_a_bundle_that_carries_the_base_branch_history_is_refused(merge_world):
+    w = merge_world
+    _merge(w, "gh/main")
+    # Without ^main the bundle carries main's commits, and the merge's second
+    # parent travels inside it instead of being fetched by root.
+    _plant(w, f"refs/heads/{PR_BRANCH}", f"^{w['base']}")
+    _merge_refused(w, "merge")
+
+
+def test_a_protected_path_hidden_in_the_merge_commit_is_refused(merge_world):
+    w = merge_world
+    _merge(w, "gh/main", extra={".gitmodules": b'[submodule "x"]\n\tpath = x\n\turl = ../x\n'})
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a submodule definition is added")
+
+
+def test_a_link_out_of_the_repository_hidden_in_the_merge_commit_is_refused(merge_world):
+    w = merge_world
+    co = w["work"].checkout
+    subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", "gh/main"], cwd=co,
+                   env=_env(w["home"]), capture_output=True)
+    (co / "shared.txt").write_text("resolved\n")
+    os.symlink("/etc/passwd", co / "escape")
+    git(co, "add", "-A", ".", home=w["home"])
+    git(co, "commit", "-qm", "merge", home=w["home"])
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a link points outside the repository")
+
+
+@pytest.mark.parametrize("merge_world", ["pr_link"], indirect=True)
+def test_the_merge_result_is_checked_against_the_base_branch_parent(merge_world):
+    # The merge result holds a link unchanged from its first parent, so a check
+    # against the first parent alone sees nothing; against the base-branch
+    # parent it is content main does not have, and it is refused.
+    w = merge_world
+    git(w["work"].checkout, "merge", "-q", "--no-ff", "-m", "merge", "gh/main~1", home=w["home"])
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a link points outside the repository")
+
+
+def test_an_oversized_file_hidden_in_the_merge_commit_is_refused(merge_world):
+    w = merge_world
+    _merge(w, "gh/main", extra={"big.bin": b"x" * 5000})
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a file is larger than accepted", max_blob_bytes=4000)
+
+
+def test_an_oversized_conflict_resolution_is_refused(merge_world):
+    w = merge_world
+    _merge(w, "gh/main", resolve="y" * 5000)
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a file is larger than accepted", max_blob_bytes=4000)
+
+
+def test_the_merge_still_counts_toward_the_commit_cap(merge_world):
+    w = merge_world
+    _merge(w, "gh/main")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "more commits than accepted", max_commits=0)
+
+
+def test_the_merged_commit_still_counts_toward_the_clone_cap(merge_world, monkeypatch):
+    w = merge_world
+    _merge(w, "gh/main")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    monkeypatch.setattr(rd, "_size", lambda _path: 2000)
+    _merge_refused(w, "the clone is larger than the accepted size", max_origin_bytes=1000)
+
+
+@pytest.mark.parametrize("payload", [
+    (200, {"status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": "0" * 40}}),
+    (200, {"status": "behind", "behind_by": 0, "merge_base_commit": {"sha": "MAIN"}}),
+    (200, {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": "0" * 40}}),
+    (200, {"status": "ahead", "behind_by": 2, "merge_base_commit": {"sha": "MAIN"}}),
+    (200, None), (404, None), (0, None),
+])
+def test_an_unconfirmed_compare_answer_refuses(merge_world, monkeypatch, payload):
+    w = merge_world
+    _merge(w, "gh/main")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    status, body = payload
+    if isinstance(body, dict) and body["merge_base_commit"]["sha"] == "MAIN":
+        body = {**body, "merge_base_commit": {"sha": w["main"]}}
+    monkeypatch.setattr(rd, "_api", lambda *a, **k: (status, body))
+    _merge_refused(w, "not confirmed on the pull request's base branch")
