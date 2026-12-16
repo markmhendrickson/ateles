@@ -38,91 +38,134 @@ import skill_runner  # noqa: E402
 import harness_router  # noqa: E402
 
 
+def _pr_by(author, head="owner/repo", base="owner/repo"):
+    return lambda repo, number: {
+        "number": number,
+        "user": {"login": author},
+        "head": {"repo": {"full_name": head}},
+        "base": {"repo": {"full_name": base}},
+    }
+
+
+def _review_on_fly(**overrides):
+    """The choke point's decision for a read-only lens review on Fly."""
+    kwargs = dict(
+        executor="fly", job_token_read_class=True, repository="owner/repo",
+        review_pr="owner/repo#17", github_read_only=True,
+        action_class="lens_review:security",
+    )
+    kwargs.update(overrides)
+    return skill_runner._codex_network_decision(**kwargs)
+
+
+@pytest.fixture
+def review_env(monkeypatch):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(
+        skill_runner._github_app_token, "identity_bot_login",
+        lambda identity: "ateles-pr-opener[bot]",
+    )
+
+
 @pytest.mark.parametrize(
     ("author", "head", "base", "expected"),
     [
         ("operator-test", "owner/repo", "owner/repo", True),
         ("ateles-agent", "owner/repo", "owner/repo", True),
         ("neotoma-agent", "owner/repo", "owner/repo", True),
+        ("ateles-pr-opener[bot]", "owner/repo", "owner/repo", True),
         ("stranger", "owner/repo", "owner/repo", False),
         ("operator-test", "other/fork", "owner/repo", False),
         ("operator-test", None, "owner/repo", False),
+        ("operator-test", "other/repo", "other/repo", False),
     ],
 )
-def test_codex_review_network_pr_scope(monkeypatch, author, head, base, expected):
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
-    monkeypatch.setattr(
-        skill_runner._github_app_token, "identity_bot_login",
-        lambda identity: "ateles-pr-opener[bot]",
-    )
-    monkeypatch.setattr(
-        skill_runner, "_review_pr_metadata",
-        lambda repo, number, token: {
-            "number": number,
-            "user": {"login": author},
-            "head": {"repo": {"full_name": head}},
-            "base": {"repo": {"full_name": base}},
-        },
-    )
-    allowed, _ = skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    )
-    assert allowed is expected
+def test_codex_review_network_on_fly_pr_scope(review_env, monkeypatch, author, head,
+                                              base, expected):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by(author, head, base))
+    assert _review_on_fly()[0] is expected
+
+
+@pytest.mark.parametrize("author", ["operator-test", "ateles-agent", "stranger"])
+@pytest.mark.parametrize("token", [None, "", "ghp_write_capable_local_token"])
+def test_a_local_codex_review_never_gets_network_whatever_its_token(
+    review_env, monkeypatch, author, token
+):
+    """A local run's token may be write-capable: no PR read, network off."""
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    for read_class in (True, False):
+        assert _review_on_fly(executor="local", job_token_read_class=read_class) == (
+            False, "a Codex review gets network only on the Fly executor")
     cmd, _ = skill_runner._provider_command(
-        "codex", "codex", "system", "review", cwd=None, network=allowed
+        "codex", "codex", "system", "review", cwd=None,
+        network=_review_on_fly(executor="local")[0],
     )
-    assert ("sandbox_workspace_write.network_access=true" in cmd) is expected
+    assert "sandbox_workspace_write.network_access=true" not in cmd
+
+
+def test_a_fly_review_without_the_read_class_token_gets_no_network(review_env, monkeypatch):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    assert _review_on_fly(job_token_read_class=False) == (
+        False, "the job's GitHub token is not the minted read class")
+
+
+@pytest.mark.parametrize(
+    "forgotten",
+    [
+        dict(review_pr=None),
+        dict(repository=None),
+        dict(repository=""),
+        dict(review_pr="owner/repo#None"),
+        dict(review_pr=None, github_read_only=False),
+        dict(review_pr=None, action_class=None),
+    ],
+)
+def test_a_review_call_site_that_forgets_a_value_gets_network_off(
+    review_env, monkeypatch, forgotten
+):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    for contract in (False, True):
+        assert _review_on_fly(**forgotten, include_github_contract=contract)[0] is False
 
 
 def test_codex_review_network_missing_config_and_read_failure(monkeypatch):
     monkeypatch.delenv("APIS_OPERATOR_LOGIN", raising=False)
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
-    assert not skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    )[0]
+    assert _review_on_fly() == (False, "operator login is unconfigured")
     monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+
     def failed_read(*args):
         raise RuntimeError("failed read")
+
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", failed_read)
-    assert not skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    )[0]
-    assert not skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr=None, github_token="reader",
-        action_class="lens_review:security",
-    )[0]
+    assert _review_on_fly() == (False, "pull request read failed")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: {"number": 17})
+    assert _review_on_fly() == (False, "pull request read was incomplete")
+
+
+def test_the_pr_read_never_uses_the_dispatch_token(monkeypatch):
+    seen = []
+    monkeypatch.setattr(skill_runner._github_app_token, "installation_token",
+                        lambda repo: seen.append(repo) or "app-reader")
+    import fly_runner
+
+    monkeypatch.setattr(fly_runner, "_github_request",
+                        lambda method, path, token: {"path": path, "token": token})
+    assert skill_runner._review_pr_metadata("owner/repo", 17) == {
+        "path": "/repos/owner/repo/pulls/17", "token": "app-reader"}
+    assert seen == ["owner/repo"]
 
 
 @pytest.mark.parametrize(
     "repository",
-    [
-        "ownerrepo",
-        "owner/repo/extra",
-        "/repo",
-        "owner/",
-        "owner/re po",
-        "owner/repo\n",
-        "owner/" + "r" * 101,
-        "../repo",
-        None,
-    ],
+    ["ownerrepo", "owner/repo/extra", "/repo", "owner/", "owner/re po", "owner/repo\n",
+     "owner/" + "r" * 101, "../repo", None],
 )
-def test_codex_review_network_malformed_repository_stays_off(monkeypatch, repository):
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+def test_codex_review_network_malformed_repository_stays_off(review_env, monkeypatch,
+                                                             repository):
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
-    allowed, reason = skill_runner._codex_review_network_decision(
-        repository=repository, review_pr=f"{repository}#17", github_token="reader",
-        action_class="lens_review:security",
-    )
-    assert allowed is False
-    assert reason == "repository is missing or malformed"
-    cmd, _ = skill_runner._provider_command(
-        "codex", "codex", "system", "review", cwd=None, network=allowed
-    )
-    assert "sandbox_workspace_write.network_access=true" not in cmd
+    assert _review_on_fly(repository=repository, review_pr=f"{repository}#17") == (
+        False, "repository is missing or malformed")
 
 
 @pytest.mark.parametrize(
@@ -130,13 +173,10 @@ def test_codex_review_network_malformed_repository_stays_off(monkeypatch, reposi
     ["owner/repo", "owner/repo#", "owner/repo#0", "owner/repo#017", "owner/repo#1a",
      "other/repo#17", "owner/repo#17\n", "owner/repo#\u0661", "owner/repo#" + "9" * 19],
 )
-def test_codex_review_network_malformed_pr_reference_stays_off(monkeypatch, review_pr):
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+def test_codex_review_network_malformed_pr_reference_stays_off(review_env, monkeypatch,
+                                                               review_pr):
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
-    assert skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr=review_pr, github_token="reader",
-        action_class="lens_review:security",
-    ) == (False, "one pull request was not named")
+    assert _review_on_fly(review_pr=review_pr) == (False, "one pull request was not named")
 
 
 def test_codex_review_repository_parse_is_linear_on_adversarial_text():
@@ -145,46 +185,16 @@ def test_codex_review_repository_parse_is_linear_on_adversarial_text():
     assert skill_runner._is_review_repository("owner/" + "r" * 100)
 
 
-def test_codex_review_network_does_not_change_other_runs(monkeypatch):
+@pytest.mark.parametrize("executor", ["local", "fly"])
+def test_delivery_and_other_runs_keep_their_network(monkeypatch, executor):
+    """A delivery names no PR and is not read-only: network as before, on
+    either executor, with no PR read. Any other non-review run stays off."""
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
-    kwargs = dict(repository="owner/repo", review_pr="owner/repo#17", github_token="reader")
-    # A delivery names no pull request: network as before, with no PR read.
-    assert skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr=None, github_token="writer",
-        include_github_contract=True,
-    ) == (True, "GitHub delivery contract")
-    assert not skill_runner._codex_review_network_decision(
-        **kwargs, github_read_only=False, action_class="lens_review:security"
-    )[0]
-    assert not skill_runner._codex_review_network_decision(
-        **kwargs, github_read_only=True, action_class="carry_forward_check"
-    )[0]
-
-
-def _pr_by(author, head="owner/repo"):
-    return lambda repo, number, token: {
-        "number": number,
-        "user": {"login": author},
-        "head": {"repo": {"full_name": head}},
-        "base": {"repo": {"full_name": "owner/repo"}},
-    }
-
-
-def test_codex_review_network_allows_the_pr_opener_app(monkeypatch):
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
-    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("ateles-pr-opener[bot]"))
-    asked = []
-
-    def opener_login(identity):
-        asked.append(identity)
-        return "ateles-pr-opener[bot]"
-
-    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", opener_login)
-    assert skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    ) == (True, "allowed same-repository pull request")
-    assert asked == [skill_runner._github_app_token.PR_OPENER_IDENTITY]
+    common = dict(executor=executor, job_token_read_class=False, repository="owner/repo",
+                  review_pr=None)
+    assert skill_runner._codex_network_decision(
+        **common, include_github_contract=True) == (True, "GitHub delivery contract")
+    assert skill_runner._codex_network_decision(**common)[0] is False
 
 
 def test_codex_review_network_denies_the_pr_opener_when_unresolvable(monkeypatch):
@@ -195,64 +205,29 @@ def test_codex_review_network_denies_the_pr_opener_when_unresolvable(monkeypatch
         raise skill_runner._github_app_token.AppTokenError("no App configured")
 
     monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", unavailable)
-    assert skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    ) == (False, "pull request author is not allowed")
+    assert _review_on_fly() == (False, "pull request author is not allowed")
     # A blank resolved login admits nobody, never every author.
     monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", lambda i: " ")
-    assert not skill_runner._codex_review_network_decision(
-        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
-        action_class="lens_review:security",
-    )[0]
+    assert _review_on_fly()[0] is False
 
 
 @pytest.mark.parametrize(
-    ("author", "head", "expected"),
-    [
-        ("operator-test", "owner/repo", (True, "allowed same-repository pull request")),
-        ("ateles-agent", "owner/repo", (True, "allowed same-repository pull request")),
-        ("stranger", "owner/repo", (False, "pull request author is not allowed")),
-        ("operator-test", "other/fork",
-         (False, "pull request comes from a different repository")),
-    ],
+    ("read_only", "action_class"),
+    [(False, "panel_aggregation"), (True, "carry_forward_check"), (False, None),
+     (True, "lens_review:security")],
 )
-def test_codex_review_with_the_github_contract_takes_the_same_guard(
-    monkeypatch, author, head, expected
+def test_a_review_carrying_the_github_contract_takes_the_same_guard(
+    review_env, monkeypatch, read_only, action_class
 ):
-    """A review that carries the GitHub contract (Vanellus, Lanius, panel,
-    fix guidance) is not a delivery: it gets network only for an allowed
-    author of a same-repository PR, whatever its class or read-only flag."""
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
-    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by(author, head))
-    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", lambda i: "")
-    for read_only, action_class in [
-        (False, "panel_aggregation"), (True, "carry_forward_check"),
-        (False, None), (True, "lens_review:security"),
-    ]:
-        assert skill_runner._codex_review_network_decision(
-            repository="owner/repo", review_pr="owner/repo#17", github_token="t",
-            github_read_only=read_only, action_class=action_class,
-            include_github_contract=True,
-        ) == expected
-
-
-def test_codex_review_with_the_github_contract_denies_unknown_or_unreadable(monkeypatch):
-    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
-    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
-    contract = dict(repository="owner/repo", github_token="t", include_github_contract=True)
-    for unknown in ("owner/repo#None", "owner/repo#0", ""):
-        assert skill_runner._codex_review_network_decision(
-            **contract, review_pr=unknown
-        ) == (False, "one pull request was not named")
-
-    def failed_read(*args):
-        raise RuntimeError("failed read")
-
-    monkeypatch.setattr(skill_runner, "_review_pr_metadata", failed_read)
-    assert skill_runner._codex_review_network_decision(
-        **contract, review_pr="owner/repo#17"
-    ) == (False, "pull request read failed")
+    """Vanellus, Lanius, panel and fix guidance carry the contract but name
+    their PR: a review, decided by the same Fly-only rules."""
+    contract = dict(github_read_only=read_only, action_class=action_class,
+                    include_github_contract=True)
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("ateles-agent"))
+    assert _review_on_fly(**contract) == (True, "allowed same-repository pull request")
+    assert _review_on_fly(**contract, executor="local")[0] is False
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("stranger"))
+    assert _review_on_fly(**contract) == (False, "pull request author is not allowed")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
