@@ -480,8 +480,9 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     """A 100 MB transcript is processed with peak memory far below its size."""
     home, out = make_layout(tmp_path)
     big = home / ".claude" / "projects" / "proj" / "big00000-stream.jsonl"
-    filler = "ordinary words about the build and the tests " * 40
-    lines = [claude_line(filler + " " + secret_text()), *benign_lines()]
+    # Mostly ordinary prose, as in a real transcript, with secrets throughout.
+    filler = "ordinary words about the build and the plan " * 80
+    lines = [claude_line(filler + " " + secret_text()), *benign_lines(), *[claude_line(filler, "assistant")] * 30]
     block = ("\n".join(lines) + "\n").encode("utf-8")
     target = 100 * 1024 * 1024
     with open(big, "wb") as handle:
@@ -507,4 +508,6 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     redacted, bytes_in, max_rss = (int(x) for x in result.stdout.split())
     assert redacted == 1
     assert bytes_in >= target
-    assert _max_rss_bytes(max_rss) < 64 * 1024 * 1024
+    peak = _max_rss_bytes(max_rss)
+    print(f"peak rss {peak // (1024 * 1024)} MiB for {bytes_in // (1024 * 1024)} MiB in")
+    assert peak < 64 * 1024 * 1024
