@@ -3183,16 +3183,32 @@ def _review_pr_number(repository: str, review_pr: str) -> int | None:
     return int(digits)
 
 
+def _review_pr_opener_login() -> str:
+    """The swarm's PR-opener App login, or "" when it cannot be resolved."""
+    try:
+        login = _github_app_token.identity_bot_login(_github_app_token.PR_OPENER_IDENTITY)
+    except Exception:  # noqa: BLE001 — an unresolvable identity admits nobody
+        return ""
+    return login.strip() if isinstance(login, str) else ""
+
+
 def _codex_review_network_decision(
     *, repository: str, review_pr: object, github_token: str | None,
     github_read_only: bool = True, action_class: str | None = None,
     include_github_contract: bool = False,
 ) -> tuple[bool, str]:
-    """Authorize network for one named, same-repository PR by a known author."""
-    if include_github_contract:
+    """Authorize network for one named, same-repository PR by a known author.
+
+    A run carrying the GitHub contract is a delivery only when it names no
+    pull request; a review that carries the contract passes ``review_pr`` and
+    takes the same author and fork checks as a read-only lens review.
+    """
+    if include_github_contract and review_pr is None:
         return True, "GitHub delivery contract"
-    if not github_read_only or not action_class or not action_class.startswith(
-        model_tiering.LENS_REVIEW_PREFIX
+    if not include_github_contract and (
+        not github_read_only or not action_class or not action_class.startswith(
+            model_tiering.LENS_REVIEW_PREFIX
+        )
     ):
         return False, "run is not a pull request review"
     operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
@@ -3236,7 +3252,9 @@ def _codex_review_network_decision(
 
     allowed = {operator.lower(), *(name.lower() for name in AGENT_ACCOUNT_LOGINS)}
     if login.lower() not in allowed:
-        return False, "pull request author is not allowed"
+        opener = _review_pr_opener_login()
+        if not opener or login.lower() != opener.lower():
+            return False, "pull request author is not allowed"
     return True, "allowed same-repository pull request"
 
 
@@ -3560,7 +3578,10 @@ async def _run_skill_once(
     ``include_github_contract`` (Phase 1 / Layer A): when True, SWARM_GITHUB_CONTRACT
     is injected into the system prompt between the agent_definition and the SKILL.md,
     AND (ateles#590) this dispatch is network-enabled (see ``network=`` on the
-    ``_provider_command`` call below). Pass True from GitHub-trigger call sites in
+    ``_provider_command`` call below). A Codex run that also names ``review_pr``
+    is a pull request review, not a delivery: its network is granted only by
+    ``_codex_review_network_decision`` (allowed author, same repository, PR
+    read succeeded). Pass True from GitHub-trigger call sites in
     swarm_dispatch.py, or from a manual/programmatic dispatch (dispatch_role.py)
     whose task must commit, push, or open a pull request; leave as False (the
     default) for all other dispatches so the contract never appears in payment,
@@ -4046,7 +4067,7 @@ async def _run_skill_once(
                 github_read_only=github_read_only, action_class=action_class,
                 include_github_contract=include_github_contract,
             )
-            if github_read_only and not include_github_contract:
+            if review_pr is not None or (github_read_only and not include_github_contract):
                 log.info("[apis] codex GitHub read network %s: %s",
                          "enabled" if review_network else "disabled", reason)
         cmd, stdin_payload = _provider_command(
