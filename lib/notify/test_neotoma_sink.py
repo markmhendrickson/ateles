@@ -67,6 +67,8 @@ class FakeHttp:
         self.fixed_id = entity_id
         self.seen: dict[str, dict] = {}
         self.n = 0
+        self.entities: dict[str, dict] = {}  # what the server now holds
+        self.gets: list[str] = []
 
     def __call__(self, url, token, payload):
         self.calls.append((url, payload))
@@ -80,13 +82,33 @@ class FakeHttp:
         self.n += 1
         out = {"entities": [{"entity_id": self.fixed_id or f"ent_fake{self.n}"}]}
         self.seen[idem] = out
+        if url.endswith("/store"):
+            self.entities.setdefault(out["entities"][0]["entity_id"], {}).update(payload["entities"][0])
+        elif url.endswith("/correct"):
+            self.entities.setdefault(payload["entity_id"], {})[payload["field"]] = payload["value"]
         return out
+
+    def get(self, url, token):
+        """GET /entities/<id>: the server's current status for that entity."""
+        self.gets.append(url)
+        return {"snapshot": {"status": self.entities[url.rsplit("/", 1)[-1]]["status"]}}
+
+    def acknowledge(self, entity_id):
+        self.entities[entity_id]["status"] = "acknowledged"
 
     def stores(self):
         return [p for u, p in self.calls if u.endswith("/store")]
 
     def corrections(self):
         return [p for u, p in self.calls if u.endswith("/correct")]
+
+
+def desk_query(entities, route="route:operator"):
+    """The desk's filter from the module docstring: escalation, tag notify,
+    status open, then the route tag."""
+    return [e for e in entities.values()
+            if e.get("entity_type") == "escalation" and e.get("status") == "open"
+            and "notify" in e.get("tags", []) and route in e.get("tags", [])]
 
 
 @pytest.fixture
@@ -125,27 +147,95 @@ def test_plain_summary_and_swarm_handling_are_scrubbed(on):
     assert token not in body
 
 
+def _stored_rec(fake, **overrides):
+    """A store job for the alert already stored as ent_fake1 (key "k")."""
+    entity = sink.build_entity(daemon="apis", level="warn", title=T("apis", "warn", "disk low", "k"),
+                               message="disk low", skey="warn\0k")
+    rec = {"kind": "store", "ts": "2026-01-01T00:00:00+00:00", "key": "k", "skey": "warn\0k",
+           "daemon": "apis", "level": "warn", "prior_level": "warn", "gen": 1, "check_id": "ent_fake1",
+           "within_window": True, "level_changed": False, "entity": entity}
+    rec.update(overrides)
+    return rec
+
+
 def test_acknowledged_recurrence_in_window_is_not_reopened(on, monkeypatch):
     sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
     sink.flush()
-    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
-    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
-    sink.flush()
+    on.acknowledge("ent_fake1")
+    monkeypatch.setattr(sink, "_http_get", on.get)
+    # Driven directly: in record() local state suppresses a same-level repeat.
+    sink._do_store(*FAKE_CRED, _stored_rec(on))
+    assert on.gets == [f"{FAKE_CRED[0]}/entities/ent_fake1"]
     assert len(on.stores()) == 1
     assert not on.corrections()
+    assert on.entities["ent_fake1"]["status"] == "acknowledged"
 
 
 def test_acknowledged_recurrence_after_window_starts_new_generation(on, monkeypatch):
     monkeypatch.setenv(sink.WINDOW_ENV, "0.05")
     sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
     sink.flush()
+    on.acknowledge("ent_fake1")
+    monkeypatch.setattr(sink, "_http_get", on.get)
     time.sleep(0.1)
-    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
     sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
     sink.flush()
+    assert on.gets == [f"{FAKE_CRED[0]}/entities/ent_fake1"]
     assert [p["entities"][0]["title"] for p in on.stores()] == [
         T("apis", "warn", "disk low", "k"), T("apis", "warn", "disk low", "k", 2)
     ]
+    assert [e["title"] for e in desk_query(on.entities, "route:report")] == [T("apis", "warn", "disk low", "k", 2)]
+    assert on.entities["ent_fake1"]["status"] == "acknowledged"
+
+
+def test_acknowledged_escalation_in_window_reaches_the_desk(on, monkeypatch):
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    on.acknowledge("ent_fake1")
+    before = dict(on.entities["ent_fake1"])
+    monkeypatch.setattr(sink, "_http_get", on.get)
+    sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+    assert on.gets == [f"{FAKE_CRED[0]}/entities/ent_fake1"]
+    found = desk_query(on.entities)
+    assert [e["title"] for e in found] == [sink.build_title("apis", "critical", "disk low", 2, sink.title_shape("warn\0k"))]
+    assert "urgent" in found[0]["tags"] and found[0]["severity"] == "critical"
+    assert on.entities["ent_fake1"] == before  # the acknowledgment is kept as it was
+    assert not on.corrections()
+    # A clear closes the open generation the desk is now showing.
+    assert sink.resolve("k")
+    sink.flush()
+    assert not desk_query(on.entities)
+
+
+def test_unreadable_status_does_not_overwrite_or_correct(on, monkeypatch):
+    sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+
+    def unreachable(url, token):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(sink, "_http_get", unreachable)
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
+    sink.flush()
+    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "weird"}})
+    sink._enqueue({k: v for k, v in _read("spool")[0].items() if k != "spool_reason"})
+    sink.flush()
+    assert len(on.stores()) == 1
+    assert not on.corrections()
+    spooled = _read("spool")
+    assert len(spooled) == 2 and all(r["check_id"] == "ent_fake1" for r in spooled)
+    # Readable again, and acknowledged: only the lower level's tag, severity
+    # and body are corrected; nothing new is stored and the status is kept.
+    on.acknowledge("ent_fake1")
+    monkeypatch.setattr(sink, "_http_get", on.get)
+    sink._enqueue({k: v for k, v in spooled[-1].items() if k != "spool_reason"})
+    sink.flush()
+    assert len(on.stores()) == 1
+    assert [p["field"] for p in on.corrections()] == ["tags", "severity", "body"]
+    assert on.entities["ent_fake1"]["status"] == "acknowledged"
+    assert on.entities["ent_fake1"]["severity"] == "warning"
+    assert "route:report" in on.entities["ent_fake1"]["tags"]
 
 
 def test_level_change_updates_route_on_existing_entity(on):
@@ -161,24 +251,33 @@ def test_level_change_updates_route_on_existing_entity(on):
 
 
 def test_level_change_preserves_acknowledgment(on, monkeypatch):
-    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
-    sink.flush()
-    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
     sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+    on.acknowledge("ent_fake1")
+    monkeypatch.setattr(sink, "_http_get", on.get)
+    sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
     sink.flush()
     assert len(on.stores()) == 1
     fields = {p["field"]: p["value"] for p in on.corrections()}
-    assert "route:operator" in fields["tags"] and "urgent" in fields["tags"]
+    assert "route:report" in fields["tags"] and "urgent" not in fields["tags"]
     assert "status" not in fields
 
 
 def test_clear_closes_acknowledged_record(on, monkeypatch):
+    # Acknowledged, then lowered in the window: still one entity, which the
+    # clear must close (resolve itself needs no read).
+    sink.record(message="disk low", level="critical", handler="apis", dedupe_key="k")
+    sink.flush()
+    on.acknowledge("ent_fake1")
+    monkeypatch.setattr(sink, "_http_get", on.get)
     sink.record(message="disk low", level="warn", handler="apis", dedupe_key="k")
     sink.flush()
-    monkeypatch.setattr(sink, "_http_get", lambda url, token: {"snapshot": {"status": "acknowledged"}})
     assert sink.resolve("k")
     sink.flush()
-    assert [(p["field"], p["value"]) for p in on.corrections()][0] == ("status", "resolved")
+    assert len(on.stores()) == 1
+    closes = [(p["entity_id"], p["value"]) for p in on.corrections() if p["field"] == "status"]
+    assert closes == [("ent_fake1", "resolved")]
+    assert on.entities["ent_fake1"]["status"] == "resolved"
 
 
 def test_unreachable_neotoma_does_not_change_send_result(on, monkeypatch):

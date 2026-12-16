@@ -35,6 +35,11 @@ then tag ``route:operator`` for decision cards or ``route:report`` for report
 notes. The faster-path query adds tag ``urgent``. After relaying, the desk
 sets status ``acknowledged`` and ``acknowledged_at``. Other readers must also
 filter on tag ``notify`` to distinguish daemon alerts from other escalations.
+If an acknowledged alert is raised to a higher level inside the dedupe window,
+the sink leaves the acknowledged record unchanged and stores a new open
+generation with the new level's tags, so the desk queries find it. A lower
+level inside the window only corrects the acknowledged record's tags,
+severity and body; its status is not changed.
 
 Identity, dedupe and readability. The title is the entity's canonical
 identity (``canonical_name_fields == ["title"]``), so it must be stable per
@@ -44,8 +49,9 @@ readable text of the FIRST occurrence of a shape is remembered in the
 per-daemon state file and reused as the title for every later occurrence,
 across restarts, so "PR 1723 blocked" stays readable while "PR 1724
 blocked" collapses into it. The ``shape:`` tag carries the stable hash. A
-recurrence after the entity is resolved, or after the dedupe window has
-elapsed following acknowledgment, starts a new generation with its own
+recurrence after the entity is resolved, after the dedupe window has
+elapsed following acknowledgment, or at a higher level than the acknowledged
+one, starts a new generation with its own
 title suffix and entity, so a hand-resolved alert is
 never silently reopened and a replaying server cannot swallow it (every
 write carries a unique idempotency key).
@@ -523,6 +529,7 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
                         "skey": skey,
                         "daemon": daemon,
                         "level": level,
+                        "prior_level": e.get("level"),
                         "gen": e["gen"],
                         "check_id": e.get("entity_id"),
                         "within_window": within_window,
@@ -738,6 +745,15 @@ def _snapshot_status(data: Any) -> str | None:
     return status if isinstance(status, str) else None
 
 
+def _raised(rec: dict[str, Any]) -> bool:
+    """True when the alert's level went up. An unknown prior level counts as
+    raised, so the alert reaches the desk rather than staying acknowledged."""
+    if not rec.get("level_changed"):
+        return False
+    prior = LEVEL_RANK.get(rec.get("prior_level"))
+    return prior is None or LEVEL_RANK.get(rec.get("level"), 0) > prior
+
+
 def _do_store(base: str, token: str, rec: dict[str, Any]) -> None:
     ent = dict(rec["entity"])
     gen = rec["gen"]
@@ -747,7 +763,7 @@ def _do_store(base: str, token: str, rec: dict[str, Any]) -> None:
         status = _snapshot_status(_http_get(f"{base}/entities/{rec['check_id']}", token))
         if status not in ("open", "acknowledged", "resolved", "dismissed"):
             raise ValueError("alert status unreadable")
-        if status == "acknowledged" and rec.get("within_window"):
+        if status == "acknowledged" and rec.get("within_window") and not _raised(rec):
             if rec.get("level_changed"):
                 for field in ("tags", "severity", "body"):
                     _http_post(
@@ -757,6 +773,8 @@ def _do_store(base: str, token: str, rec: dict[str, Any]) -> None:
                          "idempotency_key": _idem(f"update-{field}", ent["title"], gen)},
                     )
             return
+        # Resolved, dismissed, acknowledged after the window, or acknowledged
+        # and now raised: keep that record and store a new open generation.
         if status != "open":
             gen += 1
             with _state("on", rec["daemon"]) as st:
