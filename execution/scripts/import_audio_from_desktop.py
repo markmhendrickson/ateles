@@ -189,6 +189,40 @@ def find_existing_staged_copy(audio_file: Path, destination_dir: Path) -> Path |
     return max(matches, key=lambda c: ("_voicememo_" not in c.name, c.name))
 
 
+# Exit code when every named Voice Memo was refused because it may still be
+# recording (modified within the settle interval, or changed during the copy)
+# and nothing was staged. A caller (piculet) retries it later.
+EXIT_SOURCE_UNSETTLED = 77
+
+DEFAULT_SOURCE_SETTLE_SECONDS = 120
+
+
+def source_settle_seconds() -> int:
+    """VOICE_MEMO_SETTLE_SECS (shared with piculet), default 120. Unparsable or
+    negative reads as the default, never as "no wait"."""
+    try:
+        value = int(os.environ.get("VOICE_MEMO_SETTLE_SECS", "").strip())
+    except ValueError:
+        return DEFAULT_SOURCE_SETTLE_SECONDS
+    return value if value >= 0 else DEFAULT_SOURCE_SETTLE_SECONDS
+
+
+class SourceChangedError(RuntimeError):
+    """The source's size or mtime changed while it was being copied: it is still
+    being written (a Voice Memo still recording). The partial copy is removed."""
+
+
+def source_recently_modified(audio_file: Path, now: float | None = None) -> float | None:
+    """Seconds since ``audio_file`` was modified when that is under the settle
+    interval (it may still be recording), else None."""
+    now = datetime.now().timestamp() if now is None else now
+    try:
+        age = now - audio_file.stat().st_mtime
+    except OSError:
+        return None
+    return age if age < source_settle_seconds() else None
+
+
 def import_audio_file(
     audio_file: Path, destination_dir: Path, copy: bool = False
 ) -> Path:
@@ -213,7 +247,19 @@ def import_audio_file(
     destination_path = destination_dir / new_name
 
     if copy:
+        before = audio_file.stat()
         shutil.copy2(str(audio_file), str(destination_path))
+        after = audio_file.stat()
+        try:
+            copied_size = destination_path.stat().st_size
+        except OSError:
+            copied_size = -1
+        if (
+            (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+            or copied_size != after.st_size
+        ):
+            destination_path.unlink(missing_ok=True)
+            raise SourceChangedError(audio_file.name)
     else:
         shutil.move(str(audio_file), str(destination_path))
 
@@ -628,6 +674,15 @@ def main():
         help="Language code for transcription (e.g., en, es). If not provided, auto-detect.",
     )
     parser.add_argument(
+        "--reimport-grown",
+        action="store_true",
+        help=(
+            "Re-import the named files even though they are already imported:"
+            " the source grew after import (it was copied while still"
+            " recording). Skips the already-imported lookup only."
+        ),
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -693,12 +748,38 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
         )
         print(f"  - {f.name}  [{label}]")
 
+    # A Voice Memo modified within the settle interval may still be recording:
+    # never copy it (2026-12-16: a memo copied 12 minutes into a 19-minute
+    # recording was transcribed truncated). Checked before the lookup so a
+    # recording in progress costs no Neotoma call.
+    voice_memos_dir = VOICE_MEMOS_PATH.resolve()
+    unsettled = 0
+    settled_pairs = []
+    for source_dir, audio_file in source_file_pairs:
+        age = source_recently_modified(audio_file) if source_dir == voice_memos_dir else None
+        if age is not None:
+            unsettled += 1
+            print(
+                f"  ⏳ Possibly still recording (modified {int(age)}s ago), not staged:"
+                f" {audio_file.name}"
+            )
+            continue
+        settled_pairs.append((source_dir, audio_file))
+    if unsettled and not settled_pairs:
+        print("\n✗ Every file may still be recording. Nothing was copied; retry later.")
+        sys.exit(EXIT_SOURCE_UNSETTLED)
+
     print("\nChecking for already-imported files...")
     skipped = 0
     lookup_unknown = 0
     lookup_reasons: dict[str, int] = {}
     to_import = []
-    for source_dir, audio_file in source_file_pairs:
+    reimport = getattr(args, "reimport_grown", False)
+    for source_dir, audio_file in settled_pairs:
+        if reimport:
+            print(f"  ↻ Re-importing (source grew after import): {audio_file.name}")
+            to_import.append((source_dir, audio_file))
+            continue
         status, reason = import_status(audio_file.name)
         if status == IMPORTED:
             print(f"  ↷ Already imported: {audio_file.name}")
@@ -738,6 +819,7 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
 
     # (source_dir, original_name, destination_path)
     moved_files: list[tuple[Path, str, Path]] = []
+    changed_during_copy = 0
     for source_dir, audio_file in to_import:
         try:
             is_voice_memo = source_dir == VOICE_MEMOS_PATH.resolve()
@@ -748,6 +830,12 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
             moved_files.append((source_dir, audio_file.name, destination))
             verb = "Copied" if copy else "Moved"
             print(f"  ✓ {verb}: {audio_file.name} → {destination.name}")
+        except SourceChangedError:
+            changed_during_copy += 1
+            print(
+                f"  ⏳ Source changed during the copy (still recording?); copy"
+                f" discarded, not staged: {audio_file.name}"
+            )
         except Exception as e:
             print(
                 f"  ✗ Failed to import {audio_file.name}: {_describe_error(e)}",
@@ -756,6 +844,8 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
 
     if not moved_files:
         print("\n✗ No files were imported successfully. Nothing was transcribed or stored.")
+        if changed_during_copy == len(to_import):
+            sys.exit(EXIT_SOURCE_UNSETTLED)
         sys.exit(1)
 
     print(f"\nTranscribing {len(moved_files)} file(s)...")

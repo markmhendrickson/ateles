@@ -711,6 +711,145 @@ def find_new_files(seen: set[str]) -> list[Path]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Recording-in-progress guard
+# ---------------------------------------------------------------------------
+#
+# Voice Memos writes a memo into Recordings while it is still recording, and
+# can go quiet on disk for a while mid-recording. On 2026-12-16 a memo was
+# imported 12 minutes into a 19-minute recording: the copy held 654 of 1,134
+# seconds and nothing flagged it. A memo is imported only once its size and
+# mtime have stayed unchanged across two polls at least the settle interval
+# apart AND its mtime is at least the settle interval old. Same approach as
+# Tyto's _is_settled (TYTO_RECORDING_SETTLE_SECS).
+
+DEFAULT_MEMO_SETTLE_SECONDS = 120
+
+
+def memo_settle_seconds() -> int:
+    """VOICE_MEMO_SETTLE_SECS, default 120. Unparsable or negative reads as the
+    default: the restrictive branch, never "import at once". The importer reads
+    the same variable, so the daemon and its child agree."""
+    try:
+        value = int(os.environ.get("VOICE_MEMO_SETTLE_SECS", "").strip())
+    except ValueError:
+        return DEFAULT_MEMO_SETTLE_SECONDS
+    return value if value >= 0 else DEFAULT_MEMO_SETTLE_SECONDS
+
+
+# memo filename -> ((mtime_ns, size), first poll time that signature was seen).
+# In memory only: a restart costs one more settle interval, never an early import.
+_memo_observations: dict[str, tuple[tuple[int, int], float]] = {}
+
+
+def memo_is_settled(path: Path, now: float, settle: int | None = None) -> bool:
+    """True once ``path`` has had the same size and mtime for ``settle`` seconds
+    of polling and was last modified at least ``settle`` seconds ago."""
+    settle = memo_settle_seconds() if settle is None else settle
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_size == 0:
+        return False
+    signature = (st.st_mtime_ns, st.st_size)
+    prev = _memo_observations.get(path.name)
+    if prev is None or prev[0] != signature:
+        _memo_observations[path.name] = (signature, now)
+        return False
+    return now - prev[1] >= settle and now - st.st_mtime >= settle
+
+
+def settled_memos(candidates: list[Path], now: float) -> list[Path]:
+    """The candidates safe to import now. The rest are skipped with one log line
+    and found again by a later poll (they are not seen, held or deferred)."""
+    present = {p.name for p in candidates}
+    for gone in [n for n in _memo_observations if n not in present]:
+        _memo_observations.pop(gone)
+    settle = memo_settle_seconds()
+    ready = [p for p in candidates if memo_is_settled(p, now, settle)]
+    waiting = [p.name for p in candidates if p not in ready]
+    if waiting:
+        log.info(
+            f"Not importing {len(waiting)} memo(s) that may still be recording "
+            f"(size/mtime not stable for {settle}s); a later poll retries: {waiting}"
+        )
+    return ready
+
+
+# Staged-copy names written by import_audio_from_desktop.py:
+# "<YYYY-mm-dd-HHMMSS>_<original>" (current) and the legacy
+# "<YYYYmmdd>_<HHMMSS>_voicememo_<original>".
+_STAGED_NAME_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}-\d{6}|\d{8}_\d{6}_voicememo)_(?P<original>.+)$"
+)
+
+# memo filename -> source size a grown-memo re-import was already run for, so a
+# re-import whose copy keeps failing is not relaunched every poll.
+_reimported_sizes: dict[str, int] = {}
+
+
+def find_grown_memos(seen: set[str]) -> list[Path]:
+    """Seen memos whose source is now larger than every staged copy of them.
+
+    Such a memo was imported while still recording (or before this guard
+    existed): its transcript is truncated. Only memos with a staged copy are
+    compared, so an old memo whose copy is gone is never backfilled. Returns
+    each one once per source size (see _reimported_sizes).
+    """
+    if not RECORDINGS_DIR.exists():
+        return []
+    sources = {
+        p.name: p
+        for p in RECORDINGS_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS and p.name in seen
+    }
+    imports_dir = _audio_imports_dir()
+    if not sources or not imports_dir.is_dir():
+        return []
+    staged: dict[str, int] = {}
+    for candidate in imports_dir.iterdir():
+        m = _STAGED_NAME_RE.match(candidate.name)
+        if not m or m.group("original") not in sources:
+            continue
+        try:
+            size = candidate.stat().st_size
+        except OSError:
+            continue
+        original = m.group("original")
+        staged[original] = max(size, staged.get(original, 0))
+    grown = []
+    for name, copy_size in sorted(staged.items()):
+        try:
+            source_size = sources[name].stat().st_size
+        except OSError:
+            continue
+        if source_size <= copy_size or _reimported_sizes.get(name) == source_size:
+            continue
+        log.warning(
+            f"Import of {name} is stale: the memo grew after import (source "
+            f"{source_size} bytes, imported copy {copy_size} bytes). Re-importing "
+            "it once, replacing the transcript."
+        )
+        grown.append(sources[name])
+    return grown
+
+
+def poll_voice_memos(seen: set[str], held: dict, deferred: dict, now: float) -> None:
+    """One Voice Memos poll: new memos and grown ones, each imported only once
+    the recording has settled."""
+    grown = find_grown_memos(seen)
+    candidates = find_new_files(seen) + grown
+    if not candidates:
+        _memo_observations.clear()
+        log.debug("No new Voice Memos.")
+        return
+    ready = settled_memos(candidates, now)
+    if ready:
+        reimport = {p.name for p in grown}
+        process_voice_memos(ready, seen, held, deferred, now, reimport=reimport)
+
+
 # import_audio_from_desktop.py exits with this when its already-imported lookup
 # failed for every file and nothing was staged (EXIT_LOOKUP_UNAVAILABLE there).
 IMPORT_EXIT_LOOKUP_UNAVAILABLE = 75
@@ -726,9 +865,14 @@ DEFERRED_REASON = "already-imported lookup unavailable"
 # Same treatment as 75: the memo stays unseen and unheld and is retried.
 IMPORT_EXIT_STORE_DEFERRED = EXIT_STORE_DEFERRED
 STORE_DEFERRED_REASON = "neotoma store unavailable"
+# The importer exits with this when the source changed during the copy or was
+# modified within the settle interval: the copy was discarded, nothing stored.
+IMPORT_EXIT_SOURCE_UNSETTLED = 77
+SOURCE_UNSETTLED_REASON = "memo still being recorded"
 _DEFER_REASONS = {
     IMPORT_EXIT_LOOKUP_UNAVAILABLE: DEFERRED_REASON,
     IMPORT_EXIT_STORE_DEFERRED: STORE_DEFERRED_REASON,
+    IMPORT_EXIT_SOURCE_UNSETTLED: SOURCE_UNSETTLED_REASON,
 }
 
 # At most this many new memos are imported per poll, newest first; the rest wait
@@ -739,16 +883,20 @@ DAEMON_IDENTITY = "piculet"
 IDENTITY_ALERT_KEY = "piculet:identity-refused"
 
 
-def build_import_command(new_files: list[Path]) -> list[str]:
+def build_import_command(new_files: list[Path], reimport: bool = False) -> list[str]:
     """The importer invocation for exactly the given memos.
 
     Passing each file with --file (rather than --source <Recordings>) is what
     keeps a run triggered by N new memos from rescanning the whole library and
-    re-staging every not-yet-stored recording in it.
+    re-staging every not-yet-stored recording in it. ``reimport`` re-imports a
+    memo that grew after it was imported (the importer skips its
+    already-imported lookup for these files).
     """
     cmd = [sys.executable, str(IMPORT_SCRIPT)]
     for f in new_files:
         cmd.extend(["--file", str(f)])
+    if reimport:
+        cmd.append("--reimport-grown")
     return cmd
 
 
@@ -764,7 +912,9 @@ def pinned_import_env() -> dict[str, str]:
     return pinned
 
 
-def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int | None:
+def run_import(
+    new_files: list[Path], env: dict[str, str] | None = None, reimport: bool = False
+) -> int | None:
     """Import exactly ``new_files``; the importer handles dedup, transcription
     and Neotoma storage. Returns the importer's exit code, or None when it
     could not be run to completion.
@@ -778,7 +928,7 @@ def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int 
         # --analyze was never a declared argument, so passing it made
         # argparse exit 2 on every run (ateles#747). Do not restore it.
         result = subprocess.run(
-            build_import_command(new_files),
+            build_import_command(new_files, reimport=reimport),
             timeout=7200,  # 2 hours max
             env=env if env is not None else pinned_import_env(),
             capture_output=True,
@@ -983,7 +1133,12 @@ def list_pending() -> int:
 
 
 def process_voice_memos(
-    new_files: list[Path], seen: set[str], held: dict, deferred: dict, now: float
+    new_files: list[Path],
+    seen: set[str],
+    held: dict,
+    deferred: dict,
+    now: float,
+    reimport: set[str] | None = None,
 ) -> None:
     """Import, gate and record the memos one poll found.
 
@@ -1047,8 +1202,12 @@ def process_voice_memos(
     imported: list[Path] = []
     deferred_now: list[Path] = []
     try:
+        reimport = reimport or set()
         for memo in due:
-            rc = run_import([memo], import_env)
+            if memo.name in reimport:
+                rc = run_import([memo], import_env, reimport=True)
+            else:
+                rc = run_import([memo], import_env)
             if rc in _DEFER_REASONS:
                 # Lookup unknown (75): nothing was staged. Store unconfirmed
                 # (76): the staged copy is reused on retry and the store is
@@ -1058,6 +1217,11 @@ def process_voice_memos(
             else:
                 deferred.pop(memo.name, None)
                 imported.append(memo)
+                if memo.name in reimport:
+                    try:
+                        _reimported_sizes[memo.name] = memo.stat().st_size
+                    except OSError:
+                        pass
         save_deferred(deferred)
         for memo in deferred_now:
             wait = int(deferred[memo.name]["next_attempt_at"] - now)
@@ -1554,11 +1718,7 @@ def main() -> None:
                     _telegram_clear(_key)
 
             # --- Voice Memos ---
-            new_files = find_new_files(seen)
-            if new_files:
-                process_voice_memos(new_files, seen, held, deferred, time.time())
-            else:
-                log.debug("No new Voice Memos.")
+            poll_voice_memos(seen, held, deferred, time.time())
 
             # --- Meeting recordings (mic-recorder) ---
             candidates = find_new_meeting_recordings(seen_meetings)
