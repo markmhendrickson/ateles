@@ -1229,7 +1229,13 @@ def process_voice_memos(
                 f"Deferred {memo.name}: {deferred[memo.name]['reason']}; "
                 f"attempt {deferred[memo.name]['attempts']}, next in {wait}s."
             )
-        if deferred_now:
+        # A memo still being recorded is expected, not an outage: it is
+        # logged above and retried, but raises no operator alert.
+        outage = [
+            m for m in deferred_now
+            if deferred[m.name]["reason"] != SOURCE_UNSETTLED_REASON
+        ]
+        if outage:
             _warn_import_deferred(len(deferred))
         elif imported:
             # The lookup answered again: a later outage alerts afresh

@@ -552,3 +552,62 @@ def test_import_failure_line_redacts_paths(monkeypatch, tmp_path, capsys) -> Non
     assert rc == 1
     assert f"Failed to import {memo.name}: PermissionError errno=13 (EACCES)" in err
     assert str(tmp_path) not in err
+
+
+# --------------------------------------------------------------------------
+# A Voice Memo still being recorded is never staged (2026-12-16: a memo copied
+# 12 minutes into a 19-minute recording was transcribed truncated).
+# --------------------------------------------------------------------------
+
+
+def test_recently_modified_voice_memo_is_not_staged_and_signals_retry(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", "120")
+    looked_up: list[str] = []
+    recordings, staging, transcribed = _wire_main(
+        monkeypatch, tmp_path, lambda name: looked_up.append(name) or iad.NOT_IMPORTED
+    )
+    memo = _make_library(recordings, 1, prefix="recording")[0]  # written just now
+    assert _run_main(monkeypatch, ["--file", str(memo)]) == iad.EXIT_SOURCE_UNSETTLED
+    assert _staged(staging) == []
+    assert transcribed == [] and looked_up == []
+
+
+def test_voice_memo_older_than_the_settle_interval_is_staged(monkeypatch, tmp_path) -> None:
+    import time as _time
+
+    monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", "120")
+    recordings, staging, transcribed = _wire_main(monkeypatch, tmp_path, iad.NOT_IMPORTED)
+    memo = _make_library(recordings, 1, prefix="done")[0]
+    old = _time.time() - 600
+    os.utime(memo, (old, old))
+    assert _run_main(monkeypatch, ["--no-analyze", "--file", str(memo)]) == 0
+    assert len(_staged(staging)) == 1 and len(transcribed) == 1
+
+
+def test_source_that_changes_during_the_copy_is_discarded(monkeypatch, tmp_path) -> None:
+    recordings, staging, transcribed = _wire_main(monkeypatch, tmp_path, iad.NOT_IMPORTED)
+    memo = _make_library(recordings, 1, prefix="growing")[0]
+    real_copy2 = shutil.copy2
+
+    def copy_while_recording(src, dst, *a, **k):
+        result = real_copy2(src, dst, *a, **k)
+        with open(src, "ab") as f:  # Voice Memos appends more audio
+            f.write(b"\1" * 64)
+        return result
+
+    monkeypatch.setattr(iad.shutil, "copy2", copy_while_recording)
+    assert _run_main(monkeypatch, ["--file", str(memo)]) == iad.EXIT_SOURCE_UNSETTLED
+    assert _staged(staging) == []  # the partial copy is gone
+    assert transcribed == []
+
+
+def test_reimport_grown_stages_a_memo_the_lookup_calls_imported(monkeypatch, tmp_path) -> None:
+    recordings, staging, transcribed = _wire_main(monkeypatch, tmp_path, iad.IMPORTED)
+    memo = _make_library(recordings, 1, prefix="grown")[0]
+    argv = ["--no-analyze", "--file", str(memo)]
+    assert _run_main(monkeypatch, argv) == 0
+    assert transcribed == []  # without the flag: already imported, skipped
+    assert _run_main(monkeypatch, [*argv, "--reimport-grown"]) == 0
+    assert len(_staged(staging)) == 1 and len(transcribed) == 1
