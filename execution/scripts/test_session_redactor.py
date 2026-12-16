@@ -1024,6 +1024,99 @@ def test_relative_home_and_variable_forms_are_credential_reads(tmp_path, monkeyp
     )
 
 
+# Each enters a directory that is not itself a credential path, so the read is
+# a credential read only if the directory change is followed. The forms are
+# those credential_read_guard._track_directory_change judges.
+_DIRECTORY_CHANGES = [
+    "pushd ~/.config/sops && cat age/keys.txt",
+    "pushd ~/.config >/dev/null; cat neotoma/backup.bak",
+    "cd ~/.config/sops && cat age/keys.txt",
+    "cd -P ~/.config/sops && cat age/keys.txt",
+    "pushd -- ~/.config/sops; cat age/keys.txt",
+    'cd "$HOME/.config/sops" && cat age/keys.txt',
+    "bash -lc 'pushd ~/.config/sops && cat age/keys.txt'",
+    'sh -c "cd ~/.config/sops; cat age/keys.txt"',
+    "(pushd ~/.config/sops; cat age/keys.txt)",
+    "{ pushd ~/.config/sops; cat age/keys.txt; }",
+    "if true; then pushd ~/.config/sops; fi\ncat age/keys.txt",
+    "cat age/keys.txt; pushd ~/.config/sops",  # order is not tracked, as in the guard
+]
+
+
+@pytest.mark.parametrize("command", _DIRECTORY_CHANGES)
+def test_a_relative_read_after_a_directory_change_is_a_credential_read(
+    tmp_path, monkeypatch, command
+):
+    home = tmp_path / "h"
+    (home / ".config" / "sops" / "age").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    matcher = _matcher()
+    assert matcher.reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": command}))
+    )
+    assert matcher.reads_credential(json.loads(codex_call(["bash", "-lc", command])))
+    # The same read from a directory that holds no credentials is not one.
+    harmless = command.replace("~/.config/sops", "/tmp/work").replace(
+        "~/.config", "/tmp/work"
+    )
+    harmless = harmless.replace("$HOME/.config/sops", "/tmp/work")
+    assert not matcher.reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": harmless}))
+    )
+
+
+def test_a_pushd_only_session_is_quarantined_end_to_end(tmp_path, monkeypatch):
+    """Both a well-formed call and a truncated (unparsable) one."""
+    fake = tmp_path / "h"
+    (fake / ".config" / "sops").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake))
+    home = make_layout(tmp_path)
+    command = "pushd ~/.config/sops && cat age/keys.txt"
+    whole = claude_tool_use("Bash", {"command": command})
+    write(home / ".claude" / "projects" / "proj" / "pushd001-whole.jsonl", [whole])
+    write(
+        home / ".claude" / "projects" / "proj" / "pushd002-cut.jsonl",
+        [*benign_lines(), whole[: whole.index(command) + len(command)]],
+    )
+    report = run_unchanged(tmp_path, [home])
+    assert report["harnesses"]["claude"]["quarantine_kinds"] == {
+        "credential_file_read": 1,
+        "credential_path_unparsable_line": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "entered"),
+    [
+        ("pushd /srv/a", ["/srv/a"]),
+        ("cd /srv/a", ["/srv/a"]),
+        ("cd -L /srv/a", ["/srv/a"]),
+        ("cd", ["~"]),
+        ("cd && ls", ["~"]),
+        ("cd; ls", ["~"]),
+        ("popd", []),
+        ("cd -", []),
+        ("pushd", []),
+        ("pushd +1", []),
+        ("pushd -n", []),
+        ("cd `pwd`/x", []),
+        ("abcd /srv/a", []),
+        ("echo pushdx /srv/a", []),
+        ("git log --format=%cd /srv/a", []),
+    ],
+)
+def test_directory_changes_enter_what_the_guard_says_they_enter(
+    tmp_path, monkeypatch, text, entered
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    matcher = _matcher()
+    base = "/w"
+    expected = {base}
+    for target in entered:
+        expected.update(matcher._absolute_bases(target, (base,)))
+    assert matcher._text_bases(text, {base}) == expected
+
+
 def test_session_cwd_makes_a_later_bare_read_a_credential_read(tmp_path):
     home = make_layout(tmp_path)
     cwd = json.loads(claude_line("ok"))
