@@ -1110,7 +1110,14 @@ def check_output_dir(output: Path, inputs: list[Path]) -> Path:
     if os.path.lexists(expanded):
         if not expanded.is_dir():
             raise RedactorError("refusing to write output: it exists and is not a folder")
-        if any(os.scandir(expanded)):
+        try:
+            with os.scandir(expanded) as entries:
+                holds_anything = any(entries)
+        except OSError:
+            raise RedactorError(
+                "refusing to write output: the folder could not be read"
+            ) from None
+        if holds_anything:
             raise RedactorError(
                 "refusing to write output into a folder that is not empty; "
                 "every run needs a new or empty folder of its own"
