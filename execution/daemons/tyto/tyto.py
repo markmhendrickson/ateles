@@ -306,9 +306,23 @@ MEETING_PIPELINES = (PIPELINE_PROCESS_MEETING, PIPELINE_ANALYZE_MEETING)
 _default_process_meeting_skill = str(
     _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
 )
+
+
+def _legacy_skill_env() -> str | None:
+    """TYTO_ANALYZE_MEETING_SKILL, unless it names analyze-meeting/SKILL.md.
+
+    That file is now a forwarding stub, so a host still configured with the
+    old variable pointing at it would feed the stub to the run as the
+    pipeline. Ignore that value and use the process-meeting default."""
+    value = os.environ.get("TYTO_ANALYZE_MEETING_SKILL")
+    if value and Path(value).parent.name == "analyze-meeting" and Path(value).name == "SKILL.md":
+        return None
+    return value
+
+
 PROCESS_MEETING_SKILL_PATH = Path(
     os.environ.get("TYTO_PROCESS_MEETING_SKILL")
-    or os.environ.get("TYTO_ANALYZE_MEETING_SKILL")
+    or _legacy_skill_env()
     or _default_process_meeting_skill
 )
 # Legacy alias retained so external callers referencing the old name keep working.

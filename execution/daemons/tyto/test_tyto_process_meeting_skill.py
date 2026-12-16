@@ -69,6 +69,15 @@ def test_legacy_analyze_meeting_env_wins_when_new_unset(tmp_path, monkeypatch):
     assert mod.PROCESS_MEETING_SKILL_PATH == legacy
 
 
+def test_legacy_env_pointing_at_the_stub_is_ignored(tmp_path, monkeypatch):
+    stub = tmp_path / "analyze-meeting" / "SKILL.md"
+    stub.parent.mkdir()
+    stub.write_text("# forwarding stub")
+    mod = _reload_tyto_with_env(monkeypatch, TYTO_ANALYZE_MEETING_SKILL=str(stub))
+    expected = mod._REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
+    assert mod.PROCESS_MEETING_SKILL_PATH == expected
+
+
 def test_analyze_alias_is_process_meeting_path(monkeypatch):
     mod = _reload_tyto_with_env(monkeypatch)
     assert mod.ANALYZE_MEETING_SKILL_PATH is mod.PROCESS_MEETING_SKILL_PATH
