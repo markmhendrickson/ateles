@@ -407,6 +407,25 @@ def test_an_oversized_file_is_refused(world):
     refused(world, "file is larger than accepted", max_blob_bytes=1000)
 
 
+def test_a_blob_already_in_the_base_reused_under_a_new_path_is_refused(world):
+    # The object is reachable from the base, so it is not new; the path the
+    # agent points at it is, and the file-size cap judges that content.
+    co = world["work"].checkout
+    (co / "copy.txt").write_bytes((co / "f0.txt").read_bytes())
+    git(co, "add", ".", home=world["home"])
+    git(co, "commit", "-qm", "copy", home=world["home"])
+    rd.export_agent_work(world["work"], branch=BRANCH, base=world["base"], ident=None)
+    refused(world, "file is larger than accepted", max_blob_bytes=1)
+
+
+def test_a_mode_change_on_an_oversized_file_from_the_base_is_refused(world):
+    co = world["work"].checkout
+    git(co, "update-index", "--chmod=+x", "f0.txt", home=world["home"])
+    git(co, "commit", "-qm", "chmod", home=world["home"])
+    rd.export_agent_work(world["work"], branch=BRANCH, base=world["base"], ident=None)
+    refused(world, "file is larger than accepted", max_blob_bytes=1)
+
+
 def test_an_oversized_bundle_is_refused_before_it_is_read(world):
     agent_commit(world, content="y" * 5000)
     rd.export_agent_work(world["work"], branch=BRANCH, base=world["base"], ident=None)
@@ -1779,6 +1798,7 @@ def test_an_existing_pr_head_that_is_not_a_plain_branch_name_is_refused(branch):
 # ── A correction's one merge of the PR's base branch ─────────────────────────
 
 PR_BRANCH = "feature/conflicted-fix"
+BIG = b"x" * 5000
 
 
 @pytest.fixture
@@ -1804,6 +1824,9 @@ def merge_world(tmp_path, monkeypatch, request):
         (src / f"main{i}.txt").write_text(f"main {i}\n")
         git(src, "add", ".", home=home)
         git(src, "commit", "-qm", f"main {i}", home=home)
+    if getattr(request, "param", None) == "big_on_main":
+        (src / "big.bin").write_bytes(BIG)  # oversized, already on the base branch
+        git(src, "add", ".", home=home)
     (src / "shared.txt").write_text("main side\n")
     git(src, "commit", "-qam", "main change", home=home)
     git(src, "checkout", "-q", "-b", "elsewhere", home=home)
@@ -2079,3 +2102,49 @@ def test_an_unconfirmed_compare_answer_refuses(merge_world, monkeypatch, payload
         body = {**body, "merge_base_commit": {"sha": w["main"]}}
     monkeypatch.setattr(rd, "_api", lambda *a, **k: (status, body))
     _merge_refused(w, "not confirmed on the pull request's base branch")
+
+
+def _commit_after_merge(w, name, data):
+    co = w["work"].checkout
+    (co / name).write_bytes(data)
+    git(co, "add", ".", home=w["home"])
+    git(co, "commit", "-qm", "after", home=w["home"])
+
+
+@pytest.mark.parametrize("merge_world", ["big_on_main"], indirect=True)
+@pytest.mark.parametrize("where", ["merge", "after"])
+def test_an_oversized_base_branch_blob_reused_under_a_new_path_is_refused(merge_world, where):
+    # The blob is reachable from the merged base-branch commit, so it is no new
+    # object; pointing a new path at it is still the agent's content.
+    w = merge_world
+    if where == "merge":
+        _merge(w, "gh/main", extra={"copy.bin": BIG})
+    else:
+        _merge(w, "gh/main")
+        _commit_after_merge(w, "copy.bin", BIG)
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a file is larger than accepted", max_blob_bytes=4000)
+
+
+@pytest.mark.parametrize("merge_world", ["big_on_main"], indirect=True)
+@pytest.mark.parametrize("where", ["merge", "after"])
+def test_an_existing_path_replaced_by_an_oversized_base_branch_blob_is_refused(merge_world, where):
+    w = merge_world
+    if where == "merge":
+        _merge(w, "gh/main", resolve=BIG.decode("ascii"))
+    else:
+        _merge(w, "gh/main")
+        _commit_after_merge(w, "shared.txt", BIG)
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    _merge_refused(w, "a file is larger than accepted", max_blob_bytes=4000)
+
+
+@pytest.mark.parametrize("merge_world", ["big_on_main"], indirect=True)
+def test_an_untouched_oversized_file_brought_in_by_the_merge_is_accepted(merge_world):
+    w = merge_world
+    head = _merge(w, "gh/main")
+    _commit_after_merge(w, "after.txt", b"after\n")
+    assert rd.export_agent_work(w["work"], branch=PR_BRANCH, base=w["base"], ident=None, existing=True)
+    imported = _import_correction(w, max_blob_bytes=4000)
+    assert imported.commits == 2
+    assert git(w["work"].origin, "rev-parse", f"{PR_BRANCH}~1", home=w["home"]) == head
