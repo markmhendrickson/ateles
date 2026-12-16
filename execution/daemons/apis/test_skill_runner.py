@@ -4353,12 +4353,12 @@ class TestCodexSandboxGitRoots:
     def test_fly_github_read_opens_only_its_codex_network(self, tmp_path, monkeypatch) -> None:
         _, wt = self._worktree(tmp_path)
         flag = "sandbox_workspace_write.network_access=true"
-        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "research")
+        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
         for read, runner, action_class, expected in (
             (True, "fly", None, True),
-            (True, None, "research", True),
-            (False, None, "research", False),
-            (True, "local", "research", False),
+            (True, None, "carry_forward_check", True),
+            (False, None, "carry_forward_check", False),
+            (True, "local", "carry_forward_check", False),
             (True, None, "other", False),
         ):
             cmd, _ = skill_runner._provider_command(
