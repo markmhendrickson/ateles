@@ -5524,6 +5524,93 @@ def test_build_job_accepts_a_seated_read_only_panel_lens(fly_env, seam, claude_l
     assert launched == [provider] and result.ok
 
 
+NETWORK = "sandbox_workspace_write.network_access=true"
+
+
+def _review_pr_by(monkeypatch, author):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login",
+                        lambda identity: "")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda repo, number: {
+        "number": number, "user": {"login": author},
+        "head": {"repo": {"full_name": "owner/repo"}},
+        "base": {"repo": {"full_name": "owner/repo"}},
+    })
+
+
+@pytest.mark.parametrize(("author", "review_pr", "network"), [
+    ("ateles-agent", "owner/repo#17", True),
+    ("stranger", "owner/repo#17", False),
+    ("ateles-agent", None, False),
+])
+def test_a_codex_review_on_fly_gets_network_only_on_its_read_class_job(
+        fly_env, seam, claude_login, monkeypatch, author, review_pr, network):  # fmt: skip
+    """The effect: the argv the Fly job launches with carries the network
+    override only for an allowed author's named same-repository PR."""
+    _, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    _review_pr_by(monkeypatch, author)
+    executor, _, _ = make_executor(FakeFly())
+    launched = []
+
+    async def run(job):
+        launched.append(job)
+        return 0, b"VERDICT\n", b""
+
+    monkeypatch.setattr(executor, "run", run)
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        kwargs, raised, result = _panel_lens_dispatch(
+            "codex", monkeypatch, review_pr=review_pr)
+    assert raised is None and result.ok and len(launched) == 1
+    job = launched[0]
+    assert fly_runner.job_takes_read_token(job)
+    # The local command it was built from never carried network.
+    assert NETWORK not in kwargs["cmd"]
+    assert (NETWORK in job.argv) is network
+
+
+def test_a_codex_review_that_falls_back_to_the_mac_never_gets_network(
+        fly_env, seam, claude_login, monkeypatch):  # fmt: skip
+    spawned, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    _review_pr_by(monkeypatch, "ateles-agent")
+
+    def decline(**kwargs):
+        raise fly_runner.FlyIneligible("declined for this test")
+
+    monkeypatch.setattr(fly_runner, "build_job", decline)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        kwargs, raised, _ = _panel_lens_dispatch(
+            "codex", monkeypatch, review_pr="owner/repo#17",
+            local_fallback_check=lambda p: None)
+    assert isinstance(raised, fly_runner.FlyIneligible)
+    assert NETWORK not in kwargs["cmd"]
+    assert all(NETWORK not in cmd for cmd in spawned)
+
+
+def test_job_takes_read_token_only_for_a_plain_github_job():
+    base = dict(run_id="r", role="lanius", provider="codex", repository="owner/repo",
+                argv=[], stdin=b"", timeout=60)
+    assert fly_runner.job_takes_read_token(fly_runner.FlyJob(**base, needs_github=True))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(**base, needs_github=False))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(
+        **base, needs_github=True, github_delivery_contract=True))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(
+        **base, needs_github=True, delivery={"branch": "b"}))
+
+
+def test_with_codex_network_inserts_once_after_the_workspace_sandbox():
+    argv = ["codex", "exec", "--sandbox", "workspace-write", "--ephemeral", "-"]
+    opened = fly_runner.with_codex_network(argv)
+    assert opened == ["codex", "exec", "--sandbox", "workspace-write", "-c", NETWORK,
+                      "--ephemeral", "-"]
+    assert fly_runner.with_codex_network(opened) == opened
+    for other in (["codex", "exec", "--sandbox", "danger-full-access", "-"],
+                  ["codex", "exec", "-"]):
+        assert fly_runner.with_codex_network(other) == other
+
+
 def test_a_seated_lens_whose_role_has_no_neotoma_identity_stays_off_fly(
         fly_env, seam, claude_login, monkeypatch):  # fmt: skip
     # Kept safety rule: the shared daemon bearer never leaves the Mac, so a
