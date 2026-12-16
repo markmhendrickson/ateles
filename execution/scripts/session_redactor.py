@@ -280,6 +280,15 @@ DETECTORS: tuple[Detector, ...] = (
         re.compile(r"(?i)\bbearer\s+(" + _NOT_MARKER + r"[A-Za-z0-9._~+/=-]{16,})"),
         1,
     ),
+    # Before the secret-name pattern, which would otherwise take the first
+    # word after "seed:" as a value and leave too few words for this one.
+    Detector(
+        "seed_phrase",
+        re.compile(
+            r"(?i)\b(?:seed|mnemonic|recovery)\b[^\n]{0,40}?[:=\"'\s]\s*((?-i:[a-z]{3,8})\b(?:[ ,]+(?-i:[a-z]{3,8})\b){11,})"
+        ),
+        1,
+    ),
     Detector(
         "env_secret",
         re.compile(
@@ -303,13 +312,6 @@ DETECTORS: tuple[Detector, ...] = (
         ),
         -1,
         min_len=1,
-    ),
-    Detector(
-        "seed_phrase",
-        re.compile(
-            r"(?i)\b(?:seed|mnemonic|recovery)\b[^\n]{0,40}?[:=\"'\s]\s*((?-i:[a-z]{3,8})\b(?:[ ,]+(?-i:[a-z]{3,8})\b){11,})"
-        ),
-        1,
     ),
     Detector(
         "iban",
@@ -490,8 +492,10 @@ _TOOL_CALL_TYPES = {
     "tool_call",
     "custom_tool_call",
     "server_tool_use",
+    "local_shell_call",
 }
-_TOOL_INPUT_KEYS = ("input", "arguments", "args", "parameters", "params")
+# "action" holds a Codex local_shell_call's command.
+_TOOL_INPUT_KEYS = ("input", "arguments", "args", "parameters", "params", "action")
 _TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,]+")
 # A line that is not valid JSON still carries its escapes and punctuation.
 _RAW_TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,:\\{}\[\]]+")
@@ -832,14 +836,12 @@ def iter_lines(stream):
 SECRET_KEY_RE = re.compile(r"(?i)" + _SECRET_WORDS)
 
 
-def _secret_value(key, value) -> bool:
-    """A value stored under a secret-like key, as in ``{"DB_PASSWORD": "..."}``.
+def _secret_name(key) -> bool:
+    return isinstance(key, str) and bool(SECRET_KEY_RE.search(key))
 
-    Any non-empty string and any number counts, whatever its length: the name
-    says what it is. Booleans, null and empty strings do not.
-    """
-    if not isinstance(key, str) or not SECRET_KEY_RE.search(key):
-        return False
+
+def _secret_scalar(value) -> bool:
+    """Any non-empty string or any number; never a boolean, null or a marker."""
     if isinstance(value, bool):
         return False
     if isinstance(value, str):
@@ -847,16 +849,45 @@ def _secret_value(key, value) -> bool:
     return isinstance(value, (int, float))
 
 
+def _redact_all(value, counts: Counter):
+    """Everything under a secret-like key: each scalar in it is a secret."""
+    if _secret_scalar(value):
+        counts["env_secret"] += 1
+        return marker("env_secret", str(value))
+    if isinstance(value, dict):
+        return {
+            redact_text(k, counts): _redact_all(v, counts) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_all(v, counts) for v in value]
+    return value
+
+
+def _holds_secret(value) -> bool:
+    if _secret_scalar(value):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_secret(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_holds_secret(v) for v in value)
+    return False
+
+
 def _walk_redact(obj, counts: Counter):
-    """Pass one over a parsed line, in memory: a copy with every hit replaced."""
+    """Pass one over a parsed line, in memory: a copy with every hit replaced.
+
+    Under a secret-like key (``{"DB_PASSWORD": ...}``) any non-empty value is
+    a secret whatever its length, string or number, and so is every such
+    value inside a list or object stored there. Booleans, null and empty
+    strings are not.
+    """
     if isinstance(obj, str):
         return redact_text(obj, counts)
     if isinstance(obj, dict):
         clean = {}
         for key, value in obj.items():
-            if _secret_value(key, value):
-                counts["env_secret"] += 1
-                clean[redact_text(key, counts)] = marker("env_secret", str(value))
+            if _secret_name(key):
+                clean[redact_text(key, counts)] = _redact_all(value, counts)
             else:
                 clean[redact_text(key, counts)] = _walk_redact(value, counts)
         return clean
@@ -866,10 +897,10 @@ def _walk_redact(obj, counts: Counter):
 
 
 def _residual_secret_value(obj) -> bool:
-    """Pass two for structured data: a secret-like key holding anything but a marker."""
+    """Pass two for structured data: a secret-like key holding anything but markers."""
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if _secret_value(key, value):
+            if _secret_name(key) and _holds_secret(value):
                 return True
             if _residual_secret_value(value):
                 return True

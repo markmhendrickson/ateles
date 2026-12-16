@@ -1485,3 +1485,72 @@ def test_short_and_numeric_secrets_are_counted_end_to_end(tmp_path, no_git):
     assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
     assert bucket["redactions_by_kind"]["env_secret"] == 3
     assert report_only(out)
+
+
+# ---------------------------------------------------------------------------
+# Pre-PR self-review: seed phrase after a name, Codex local shell calls,
+# lists and objects under a secret name.
+# ---------------------------------------------------------------------------
+
+_TWELVE_WORDS = " ".join(
+    ["canary", "ability", "able", "about", "above", "absent"]
+    + ["absorb", "abstract", "absurd", "abuse", "access", "accident"]
+)
+
+
+@pytest.mark.parametrize("lead", ["seed: ", "mnemonic=", "recovery phrase: "])
+def test_a_seed_phrase_after_a_secret_name_is_redacted_whole(lead):
+    counts = sr.Counter()
+    out = sr.redact_text(lead + _TWELVE_WORDS, counts)
+    assert counts["seed_phrase"] == 1
+    assert "canary" not in out and "accident" not in out
+    assert sr.second_pass(out) is None
+
+
+def test_a_codex_local_shell_call_reading_a_credential_quarantines(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    call = {
+        "type": "response_item",
+        "payload": {
+            "type": "local_shell_call",
+            "call_id": "c1",
+            "action": {"type": "exec", "command": ["bash", "-lc", "cat ~/.netrc"]},
+        },
+    }
+    write(
+        home / ".codex" / "sessions" / "rollout-2026-12-16-aaaa0003.jsonl",
+        [*benign_lines(), json.dumps(call)],
+    )
+    report = sr.run([home], out)
+    assert report["harnesses"]["codex"]["quarantine_kinds"] == {
+        "credential_file_read": 1
+    }
+    assert report_only(out)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (["abc123x"], 1),
+        (["a", 7], 2),
+        ({"primary": "q"}, 1),
+        ([{"v": 5}, "w"], 2),
+        ([True, "z"], 1),
+    ],
+    ids=["list", "mixed-list", "object", "nested", "bool-and-string"],
+)
+def test_every_value_in_a_list_or_object_under_a_secret_name_counts(value, expected):
+    raw = {"env": {"api" + "_keys": value}}
+    counts = sr.Counter()
+    clean = sr._walk_redact(raw, counts)
+    assert counts["env_secret"] == expected
+    assert sr._residual_secret_value(raw)
+    assert not sr._residual_secret_value(clean)
+
+
+def test_only_booleans_and_null_in_a_list_under_a_secret_name_are_not_counted():
+    raw = {"env": {"api" + "_keys": [True, None, "", []]}}
+    counts = sr.Counter()
+    assert sr._walk_redact(raw, counts) == raw
+    assert counts["env_secret"] == 0
+    assert not sr._residual_secret_value(raw)
