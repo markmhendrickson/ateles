@@ -50,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -194,7 +195,10 @@ DETECTORS: tuple[Detector, ...] = (
     Detector(
         "env_secret",
         re.compile(
-            r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9_-]*(?<![A-Za-z0-9])" + _SECRET_WORDS + r"(?:S)?(?:_[A-Za-z0-9]+)*"
+            # Starts at the secret word (a whole segment of the name, so
+            # "monkey" and "keyboard" do not count): scanning from every
+            # possible name start was the slowest pattern by far.
+            r"(?i)(?:(?<=[_-])|(?<![A-Za-z0-9]))" + _SECRET_WORDS + r"S?(?:[_-][A-Za-z0-9]+)*"
             r"[\"']?\s*[:=]\s*(?:\"(" + _NOT_MARKER + r"[^\"\r\n]{4,})\"|'(" + _NOT_MARKER + r"[^'\r\n]{4,})'"
             r"|(" + _NOT_MARKER + r"[^\s\"',;}{)]{4,}))"
         ),
@@ -203,7 +207,7 @@ DETECTORS: tuple[Detector, ...] = (
     Detector(
         "seed_phrase",
         re.compile(
-            r"(?i)\b(?:seed|mnemonic|recovery)\b[^\n]{0,40}?[:=\"'\s]\s*((?-i:[a-z]{3,8})(?:[ ,]+(?-i:[a-z]{3,8})){11,})"
+            r"(?i)\b(?:seed|mnemonic|recovery)\b[^\n]{0,40}?[:=\"'\s]\s*((?-i:[a-z]{3,8})\b(?:[ ,]+(?-i:[a-z]{3,8})\b){11,})"
         ),
         1,
     ),
@@ -222,7 +226,32 @@ DETECTORS: tuple[Detector, ...] = (
     ),
 )
 
-KINDS = tuple(d.kind for d in DETECTORS)
+# Lowercase substrings, one of which every match of that kind contains. A
+# string holding none of them skips the pattern: a speed filter only, since a
+# skipped pattern could not have matched. Kinds without hints always run.
+HINTS: dict[str, tuple[str, ...]] = {
+    "private_key": ("private key",),
+    "url_credentials": ("://",),
+    "jwt": ("eyj",),
+    "github_token": ("gh", "github_pat"),
+    "cloud_key": ("akia", "asia", "agpa", "aida", "aroa", "aiza"),
+    "slack_token": ("xox", "hooks.slack"),
+    "stripe_key": ("_live_", "_test_"),
+    "ai_api_key": ("sk-",),
+    "auth_header": ("authorization",),
+    "cookie_header": ("cookie",),
+    "bearer_token": ("bearer",),
+    "env_secret": ("key", "token", "secret", "pass", "mnemonic", "seed"),
+    "seed_phrase": ("seed", "mnemonic", "recovery"),
+}
+
+
+def _detectors_for(text: str):
+    lowered = text.lower()
+    for detector in DETECTORS:
+        hints = HINTS.get(detector.kind)
+        if hints is None or any(h in lowered for h in hints):
+            yield detector
 
 
 def marker(kind: str, value: str) -> str:
@@ -248,16 +277,22 @@ def _hits(detector: Detector, text: str):
     reads as a name and a value to the secret-assignment pattern otherwise.
     """
     markers = [m.span() for m in MARKER_RE.finditer(text)] if "[REDACTED:" in text else []
+    starts = [m[0] for m in markers]
     for match in detector.pattern.finditer(text):
         span = _value_span(detector, match)
         if span is None:
             continue
         start, end = span
-        for m_start, m_end in markers:
-            if m_start <= start < m_end:
-                start = m_end
-            if m_start < end <= m_end:
-                end = m_start
+        if markers:
+            k = bisect_right(starts, match.start()) - 1
+            if k >= 0 and match.start() < markers[k][1]:
+                continue  # the match begins inside a marker: marker text, not a value
+            i = bisect_right(starts, start) - 1
+            if i >= 0 and start < markers[i][1]:
+                start = markers[i][1]
+            j = bisect_right(starts, end - 1) - 1
+            if j >= 0 and end <= markers[j][1] and markers[j][0] < end:
+                end = markers[j][0]
         if end - start < 4:
             continue
         if detector.check is not None and not detector.check(text[start:end]):
@@ -269,7 +304,7 @@ def redact_text(text: str, counts: Counter | None = None) -> str:
     """Pass one over one string. Never logs or returns a matched value."""
     if not text or len(text) < 8:
         return text
-    for detector in DETECTORS:
+    for detector in list(_detectors_for(text)):
         pieces: list[str] = []
         last = 0
         for start, end in _hits(detector, text):
@@ -323,7 +358,7 @@ def high_entropy_run(text: str, stats: Counter | None = None) -> bool:
 
 def second_pass(text: str, stats: Counter | None = None) -> str | None:
     """The quarantine kind if something survived pass one, else None."""
-    for detector in DETECTORS:
+    for detector in _detectors_for(text):
         for _ in _hits(detector, text):
             return f"residual_{detector.kind}"
     if high_entropy_run(MARKER_RE.sub(" ", text), stats):
