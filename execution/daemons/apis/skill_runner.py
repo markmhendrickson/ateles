@@ -3140,6 +3140,71 @@ def _provider_command(
     raise ValueError(f"unsupported harness provider: {provider}")
 
 
+def _review_pr_metadata(repository: str, number: int, github_token: str | None) -> dict:
+    """Read one PR with the dispatch's binding or the existing reviewer App."""
+    from fly_runner import _github_request
+
+    token = github_token or _github_app_token.installation_token(repository)
+    return _github_request("GET", f"/repos/{repository}/pulls/{number}", token)
+
+
+def _codex_review_network_decision(
+    *, repository: str, review_pr: object, github_token: str | None,
+    github_read_only: bool = True, action_class: str | None = None,
+    include_github_contract: bool = False,
+) -> tuple[bool, str]:
+    """Authorize network for one named, same-repository PR by a known author."""
+    if include_github_contract:
+        return True, "GitHub delivery contract"
+    if not github_read_only or not action_class or not action_class.startswith(
+        model_tiering.LENS_REVIEW_PREFIX
+    ):
+        return False, "run is not a pull request review"
+    operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
+    if not operator:
+        return False, "operator login is unconfigured"
+    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        return False, "repository is missing or malformed"
+    if not isinstance(review_pr, str):
+        return False, "one pull request was not named"
+    match = re.fullmatch(re.escape(repository) + r"#([1-9][0-9]*)", review_pr)
+    if match is None:
+        return False, "one pull request was not named"
+    try:
+        pr = _review_pr_metadata(repository, int(match.group(1)), github_token)
+    except Exception:  # noqa: BLE001 — read and credential errors both deny
+        return False, "pull request read failed"
+    if not isinstance(pr, dict):
+        return False, "pull request read was incomplete"
+    if pr.get("number") != int(match.group(1)):
+        return False, "pull request read was incomplete"
+    author = pr.get("user")
+    head = pr.get("head")
+    base = pr.get("base")
+    if not all(isinstance(item, dict) for item in (author, head, base)):
+        return False, "pull request read was incomplete"
+    head_repo = head.get("repo")
+    base_repo = base.get("repo")
+    if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+        return False, "pull request read was incomplete"
+    head_name = head_repo.get("full_name")
+    base_name = base_repo.get("full_name")
+    login = author.get("login")
+    if not all(isinstance(value, str) and value for value in (head_name, base_name, login)):
+        return False, "pull request read was incomplete"
+    if head_name.lower() != base_name.lower() or base_name.lower() != repository.lower():
+        return False, "pull request comes from a different repository"
+    try:
+        from swarm_dispatch import AGENT_ACCOUNT_LOGINS
+    except Exception:  # noqa: BLE001 — missing bindings deny network
+        return False, "agent account bindings are unavailable"
+
+    allowed = {operator.lower(), *(name.lower() for name in AGENT_ACCOUNT_LOGINS)}
+    if login.lower() not in allowed:
+        return False, "pull request author is not allowed"
+    return True, "allowed same-repository pull request"
+
+
 def _requested_model(provider: str, cmd: list[str]) -> str | None:
     """Return the model this dispatch ASKED for, read off the built command.
 
@@ -3371,6 +3436,7 @@ async def _run_skill_once(
     github_token: str | None = None,
     include_github_contract: bool = False,
     github_read_only: bool = False,
+    review_pr: object = None,
     cwd: str | None = None,
     owns_pending_gate: bool = False,
     command_wrapper: list[str] | None = None,
@@ -3937,13 +4003,24 @@ async def _run_skill_once(
         )
         stdin_payload = None
     else:
+        review_network = False
+        if provider == "codex":
+            review_network, reason = await asyncio.to_thread(
+                _codex_review_network_decision,
+                repository=repository, review_pr=review_pr, github_token=github_token,
+                github_read_only=github_read_only, action_class=action_class,
+                include_github_contract=include_github_contract,
+            )
+            if github_read_only and not include_github_contract:
+                log.info("[apis] codex GitHub read network %s: %s",
+                         "enabled" if review_network else "disabled", reason)
         cmd, stdin_payload = _provider_command(
             provider,
             binary,
             system_prompt,
             prompt,
             cwd=cwd,
-            network=include_github_contract,
+            network=review_network if provider == "codex" else include_github_contract,
             codex_outer_sandboxed=codex_outer_sandboxed,
             model=resolved_model,
         )
@@ -5293,6 +5370,7 @@ async def run_skill(
     github_token: str | None = None,
     include_github_contract: bool = False,
     github_read_only: bool = False,
+    review_pr: object = None,
     cwd: str | None = None,
     provider: str | None = None,
     preferred_provider: str | None = None,
@@ -5567,6 +5645,7 @@ async def run_skill(
             github_token=github_token,
             include_github_contract=include_github_contract,
             github_read_only=github_read_only,
+            review_pr=review_pr,
             cwd=cwd,
             owns_pending_gate=deny_correct,
             command_wrapper=command_wrapper,

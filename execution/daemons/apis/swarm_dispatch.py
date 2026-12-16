@@ -428,9 +428,12 @@ def compose_gate_block_comment(
 #   • Exact machine-account names (lowercase comparison)
 #   • The <operator>-ateles-<agent> naming convention for per-agent accounts
 #   • GitHub Apps / Actions suffixes
-_BOT_EXACT_LOGINS: frozenset[str] = frozenset({
+AGENT_ACCOUNT_LOGINS: frozenset[str] = frozenset({
     "ateles-agent",
     "neotoma-agent",
+})
+_BOT_EXACT_LOGINS: frozenset[str] = frozenset({
+    *AGENT_ACCOUNT_LOGINS,
     "github-actions",
 })
 _BOT_SUFFIX = "[bot]"

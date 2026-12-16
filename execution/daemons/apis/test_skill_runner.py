@@ -38,6 +38,74 @@ import skill_runner  # noqa: E402
 import harness_router  # noqa: E402
 
 
+@pytest.mark.parametrize(
+    ("author", "head", "base", "expected"),
+    [
+        ("operator-test", "owner/repo", "owner/repo", True),
+        ("ateles-agent", "owner/repo", "owner/repo", True),
+        ("neotoma-agent", "owner/repo", "owner/repo", True),
+        ("stranger", "owner/repo", "owner/repo", False),
+        ("operator-test", "other/fork", "owner/repo", False),
+        ("operator-test", None, "owner/repo", False),
+    ],
+)
+def test_codex_review_network_pr_scope(monkeypatch, author, head, base, expected):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(
+        skill_runner, "_review_pr_metadata",
+        lambda repo, number, token: {
+            "number": number,
+            "user": {"login": author},
+            "head": {"repo": {"full_name": head}},
+            "base": {"repo": {"full_name": base}},
+        },
+    )
+    allowed, _ = skill_runner._codex_review_network_decision(
+        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
+        action_class="lens_review:security",
+    )
+    assert allowed is expected
+    cmd, _ = skill_runner._provider_command(
+        "codex", "codex", "system", "review", cwd=None, network=allowed
+    )
+    assert ("sandbox_workspace_write.network_access=true" in cmd) is expected
+
+
+def test_codex_review_network_missing_config_and_read_failure(monkeypatch):
+    monkeypatch.delenv("APIS_OPERATOR_LOGIN", raising=False)
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    assert not skill_runner._codex_review_network_decision(
+        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
+        action_class="lens_review:security",
+    )[0]
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    def failed_read(*args):
+        raise RuntimeError("failed read")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", failed_read)
+    assert not skill_runner._codex_review_network_decision(
+        repository="owner/repo", review_pr="owner/repo#17", github_token="reader",
+        action_class="lens_review:security",
+    )[0]
+    assert not skill_runner._codex_review_network_decision(
+        repository="owner/repo", review_pr=None, github_token="reader",
+        action_class="lens_review:security",
+    )[0]
+
+
+def test_codex_review_network_does_not_change_other_runs(monkeypatch):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    kwargs = dict(repository="owner/repo", review_pr="owner/repo#17", github_token="reader")
+    assert skill_runner._codex_review_network_decision(
+        **kwargs, include_github_contract=True
+    )[0]
+    assert not skill_runner._codex_review_network_decision(
+        **kwargs, github_read_only=False, action_class="lens_review:security"
+    )[0]
+    assert not skill_runner._codex_review_network_decision(
+        **kwargs, github_read_only=True, action_class="carry_forward_check"
+    )[0]
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 

@@ -268,11 +268,14 @@ def test_the_read_flag_asks_for_the_read_class_token_and_nothing_stronger(skills
     monkeypatch.setattr(dispatch_role, "_load_agent_def",
                         lambda role: AgentDefinition(name=role))
     rc = dispatch_role.main(["--role", "lanius", "--task", "t", "--runner", "fly",
-                             "--github-read", "--repository", REPO])  # fmt: skip
+                             "--github-read", "--repository", REPO,
+                             "--pr", f"{REPO}#17"])  # fmt: skip
     assert rc == 0
     assert seen["runner"] == "fly" and seen["repository"] == REPO
     assert seen["github_token"] == ""  # "requested": a read-class token is minted at launch
     assert seen["include_github_contract"] is False
+    assert seen["github_read_only"] is True
+    assert seen["review_pr"] == f"{REPO}#17"
 
 
 def test_the_read_flag_with_a_local_token_never_falls_back_to_an_empty_one(skills, monkeypatch):
