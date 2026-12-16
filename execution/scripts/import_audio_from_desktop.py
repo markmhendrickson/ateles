@@ -5,7 +5,7 @@ Import Audio Files from Desktop and Voice Memos
 Scans Desktop and macOS Voice Memos for audio files, copies/moves them to
 data/imports/, transcribes them, and emits ANALYZE_MEETING_TRIGGER lines for
 the calling agent. Structured analysis (action items, recap email drafts,
-proposed issues) is handled by the /analyze-meeting skill, auto-invoked by
+proposed issues) is handled by the /process-meeting skill, auto-invoked by
 /import-audio on each transcript.
 
 The local FluidAudio route compares two extracted 16 kHz channels before
@@ -440,6 +440,18 @@ def transcribe_file(
         return {"success": False, "error": error_msg}
 
 
+def meeting_skill_command() -> str:
+    """The slash command each ANALYZE_MEETING_TRIGGER line should run.
+
+    process-meeting by default; ATELES_MEETING_PIPELINE=analyze-meeting turns
+    it back to the legacy analyze-meeting pipeline (the same switch Tyto
+    reads). Any other value uses the default."""
+    pipeline = os.environ.get("ATELES_MEETING_PIPELINE", "").strip().lower()
+    if pipeline == "analyze-meeting":
+        return "/analyze-meeting --legacy"
+    return "/process-meeting"
+
+
 def summarize_run(
     imported_count: int,
     skipped: int,
@@ -522,7 +534,7 @@ def summarize_run(
 
     if ok and analyze_hint:
         lines.append(
-            "  Run /analyze-meeting on each ANALYZE_MEETING_TRIGGER line above"
+            f"  Run {meeting_skill_command()} on each ANALYZE_MEETING_TRIGGER line above"
             " for structured analysis (handled automatically when invoked via"
             " /import-audio)."
         )
@@ -615,7 +627,7 @@ def main():
         "--no-analyze",
         action="store_true",
         help=(
-            "Skip the post-transcribe /analyze-meeting hint lines. By default,"
+            "Skip the post-transcribe /process-meeting hint lines. By default,"
             " each successfully transcribed file emits"
             " 'ANALYZE_MEETING_TRIGGER: <transcript_path>' for the calling"
             " agent to fan out structured analysis."
@@ -773,7 +785,7 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
             {"file": audio_file, "transcription_result": result}
         )
 
-    # Emit analyze-meeting triggers for the calling agent unless suppressed.
+    # Emit process-meeting triggers for the calling agent unless suppressed.
     if not args.no_analyze:
         for item in transcription_results:
             audio_file = item["file"]

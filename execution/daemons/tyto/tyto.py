@@ -97,7 +97,14 @@ Environment variables:
   RECORD_MEETING_DIARIZE    Set to 1 for local FluidAudio diarization, 0 for plain local;
                             unset uses local FluidAudio for meeting captures.
   TYTO_ANALYZE_ENABLED      Set to 0 to disable post-transcription meeting analysis (default: 1)
-  TYTO_ANALYZE_MEETING_SKILL  Path to analyze-meeting/SKILL.md (auto-detected from repo root)
+  ATELES_MEETING_PIPELINE   Skill a new recording runs through: process-meeting
+                            (default) or analyze-meeting (legacy fallback, runs the
+                            preserved pre-process-meeting pipeline). Any other value
+                            logs an error and uses the default.
+  TYTO_PROCESS_MEETING_SKILL  Path to process-meeting/SKILL.md (auto-detected from repo root)
+                              (legacy alias: TYTO_ANALYZE_MEETING_SKILL)
+  TYTO_LEGACY_MEETING_SKILL   Path to the legacy analyze-meeting pipeline text
+                              (auto-detected: analyze-meeting/references/legacy_pipeline.md)
   TYTO_ANALYZE_NEOTOMA_SKILL  Path to analyze-neotoma-feedback/SKILL.md (auto-detected)
 """
 
@@ -286,13 +293,41 @@ TRANSCRIBE_SCRIPT = Path(
 # Set TYTO_ANALYZE_ENABLED=0 to disable post-transcription analysis.
 ANALYZE_ENABLED = os.environ.get("TYTO_ANALYZE_ENABLED", "1") != "0"
 
-# Path to the analyze-meeting skill SKILL.md (authoritative prompt)
-_default_analyze_meeting_skill = str(
-    _REPO_ROOT / ".claude" / "skills" / "analyze-meeting" / "SKILL.md"
+# Which skill a new recording runs through. process-meeting supersedes
+# analyze-meeting; setting ATELES_MEETING_PIPELINE=analyze-meeting turns the
+# default back to the legacy pipeline without a code change.
+PIPELINE_PROCESS_MEETING = "process-meeting"
+PIPELINE_ANALYZE_MEETING = "analyze-meeting"
+MEETING_PIPELINES = (PIPELINE_PROCESS_MEETING, PIPELINE_ANALYZE_MEETING)
+
+# Path to the process-meeting skill SKILL.md (authoritative prompt).
+# TYTO_ANALYZE_MEETING_SKILL is still honored as a legacy alias for
+# TYTO_PROCESS_MEETING_SKILL.
+_default_process_meeting_skill = str(
+    _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
 )
-ANALYZE_MEETING_SKILL_PATH = Path(
-    os.environ.get("TYTO_ANALYZE_MEETING_SKILL", _default_analyze_meeting_skill)
+PROCESS_MEETING_SKILL_PATH = Path(
+    os.environ.get("TYTO_PROCESS_MEETING_SKILL")
+    or os.environ.get("TYTO_ANALYZE_MEETING_SKILL")
+    or _default_process_meeting_skill
 )
+# Legacy alias retained so external callers referencing the old name keep working.
+ANALYZE_MEETING_SKILL_PATH = PROCESS_MEETING_SKILL_PATH
+# analyze-meeting/SKILL.md is now a forwarding stub; the full legacy pipeline
+# it used to hold is kept beside it for the ATELES_MEETING_PIPELINE fallback.
+_default_legacy_meeting_skill = str(
+    _REPO_ROOT / ".claude" / "skills" / "analyze-meeting" / "references"
+    / "legacy_pipeline.md"
+)
+LEGACY_MEETING_SKILL_PATH = Path(
+    os.environ.get("TYTO_LEGACY_MEETING_SKILL", _default_legacy_meeting_skill)
+)
+# process-meeting does more per recording than analyze-meeting did, so it gets
+# a longer subprocess budget. TimeoutExpired surfaces as a BLOCKER notice.
+ANALYSIS_TIMEOUT_SECS = {
+    PIPELINE_PROCESS_MEETING: 1800,
+    PIPELINE_ANALYZE_MEETING: 600,
+}
 _default_analyze_neotoma_skill = str(
     _REPO_ROOT / ".claude" / "skills" / "analyze-neotoma-feedback" / "SKILL.md"
 )
@@ -353,9 +388,31 @@ def _parse_recording_timestamp(remote_path: Path) -> datetime | None:
 ANALYSIS_BUILTINS = ("Read", "Grep", "Glob", "Write", "Bash")
 
 
-def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
+def meeting_pipeline() -> str:
+    """The skill a new recording runs through, from ATELES_MEETING_PIPELINE.
+
+    Unset means process-meeting. An unrecognized value is logged as an error
+    and falls back to process-meeting, the pipeline that drafts nothing
+    outbound, rather than to the one that can stage drafts."""
+    raw = os.environ.get("ATELES_MEETING_PIPELINE", "").strip().lower()
+    if not raw:
+        return PIPELINE_PROCESS_MEETING
+    if raw in MEETING_PIPELINES:
+        return raw
+    log.error(
+        f"[{DAEMON_NAME}] ATELES_MEETING_PIPELINE={raw!r} is not one of "
+        f"{MEETING_PIPELINES}; using {PIPELINE_PROCESS_MEETING}."
+    )
+    return PIPELINE_PROCESS_MEETING
+
+
+def _analysis_tools(
+    recording_dir: Path, pipeline: str = PIPELINE_PROCESS_MEETING
+) -> tuple[str, ...]:
     """Read the recording and the two checkouts, write the reports, look up the
-    calendar, stage a draft (no send rule), and read and write Neotoma records.
+    calendar, read and write Neotoma records, and -- for the legacy
+    analyze-meeting pipeline only -- stage a draft (no send rule).
+    process-meeting drafts nothing outbound, so it gets no Gmail grant.
 
     The shell rules mean the named commands plus the CLI's built-in read-only
     ones."""
@@ -369,7 +426,11 @@ def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
         f"Edit(/{recording_dir.resolve()}/**)",
         "Edit(./data/imports/**)",
         "Bash(gws calendar events list:*)",
-        "Bash(gws gmail users drafts create:*)",
+        *(
+            ("Bash(gws gmail users drafts create:*)",)
+            if pipeline == PIPELINE_ANALYZE_MEETING
+            else ()
+        ),
         *claude_launch.neotoma_tools(
             "retrieve_entities",
             "retrieve_entity_by_identifier",
@@ -389,8 +450,10 @@ def _run_analysis(
     notifier: Notifier,
 ) -> None:
     """
-    Invoke `claude --print` to run /analyze-meeting (and /analyze-neotoma-feedback
-    when the transcript is Neotoma-oriented) on the just-transcribed recording.
+    Invoke `claude --print` to run /process-meeting (or the legacy
+    /analyze-meeting pipeline when ATELES_MEETING_PIPELINE=analyze-meeting), and
+    /analyze-neotoma-feedback when the transcript is Neotoma-oriented, on the
+    just-transcribed recording.
 
     Passes:
     - Precise recording timestamp (parsed from filename) for calendar lookup.
@@ -407,9 +470,15 @@ def _run_analysis(
         )
         return
 
-    if not ANALYZE_MEETING_SKILL_PATH.exists():
+    pipeline = meeting_pipeline()
+    skill_path = (
+        PROCESS_MEETING_SKILL_PATH
+        if pipeline == PIPELINE_PROCESS_MEETING
+        else LEGACY_MEETING_SKILL_PATH
+    )
+    if not skill_path.exists():
         log.warning(
-            f"[{DAEMON_NAME}] analyze-meeting skill not found: {ANALYZE_MEETING_SKILL_PATH} "
+            f"[{DAEMON_NAME}] {pipeline} skill not found: {skill_path} "
             "— skipping analysis."
         )
         return
@@ -425,7 +494,7 @@ def _run_analysis(
     )
 
     # Build the prompt: skill content + neotoma skill + invocation context
-    skill_content = ANALYZE_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    skill_content = skill_path.read_text(encoding="utf-8")
 
     neotoma_skill_section = ""
     if ANALYZE_NEOTOMA_SKILL_PATH.exists():
@@ -441,14 +510,31 @@ def _run_analysis(
             + neotoma_content
         )
 
+    if pipeline == PIPELINE_PROCESS_MEETING:
+        step_noun, context_step = "phase", "Phase 4"
+        invocation_flags = " --no-research"
+        daemon_limits = """
+### 3. Tools available in this daemon run
+
+This run has no web search, web fetch, or subagent tools. Run the phases
+sequentially on the main thread, and run Phase 9 as `--no-research`: record
+each researchable question as a `research_inquiry` with `status: open` and
+name them in the report as unresearched, so a later interactive run can
+close them.
+"""
+    else:
+        step_noun, context_step = "step", "Step 1"
+        invocation_flags = " --legacy"
+        daemon_limits = ""
+
     # Additional Tyto-specific instructions injected ahead of the invocation.
     tyto_instructions = f"""
 ## Tyto pre-analysis instructions
 
 These instructions are injected by the Tyto daemon and MUST be followed before
-running the standard /analyze-meeting steps.
+running the standard /{pipeline} {step_noun}s.
 
-### 1. Back-to-back meeting detection (REQUIRED before Step 1)
+### 1. Back-to-back meeting detection (REQUIRED before {context_step})
 
 Before treating this as a single meeting, scan the full transcript for natural
 session boundaries: greetings ("hi", "hello", "good morning", "nice to meet you",
@@ -460,7 +546,7 @@ Rules:
   as a single meeting (standard flow).
 - If you detect **two or more distinct sessions** (e.g. farewell followed by a new
   greeting with different or partially overlapping participants) → treat each segment
-  as a **separate meeting**. Run the full /analyze-meeting pipeline independently for
+  as a **separate meeting**. Run the full /{pipeline} pipeline independently for
   each segment, producing one `meeting_analysis` entity per segment. Number them:
   "Meeting 1 of N", "Meeting 2 of N", etc.
 - For each segment, note approximate start/end timestamps from the transcript
@@ -469,11 +555,11 @@ Rules:
 - When in doubt (ambiguous boundary), prefer splitting. A false split costs one extra
   analysis; a missed split loses a meeting's follow-ups entirely.
 
-### 2. Google Calendar context (REQUIRED as part of Step 1)
+### 2. Google Calendar context (REQUIRED as part of {context_step})
 
 The recording file was created at: **{recording_ts_str}** (UTC).
 
-In Step 1 of /analyze-meeting, use `gws calendar events list --timezone Europe/Madrid`
+In {context_step} of /{pipeline}, use `gws calendar events list --timezone Europe/Madrid`
 to query events in a **±90-minute window** around this timestamp. Do this for EACH
 detected meeting segment (if multiple), using the segment's approximate start time.
 
@@ -482,11 +568,13 @@ For each matched calendar event:
 - Cross-reference attendees with speaker labels in the transcript to resolve real names
   for diarized [Speaker_0], [Speaker_1], etc. labels.
 - Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
-- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
+- Resolve attendee emails onto `contact` / `calendar_event` entities. Do not
+  stage participant Gmail drafts and do not draft participant-facing message
+  bodies here.
 
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.
-"""
+{daemon_limits}"""
 
     prompt = (
         f"{skill_content}"
@@ -495,7 +583,7 @@ If no calendar event matches within the ±90-minute window, note
         f"{tyto_instructions}"
         f"\n\n---\n\n"
         f"## Invocation\n\n"
-        f"/analyze-meeting {source_ref}\n\n"
+        f"/{pipeline}{invocation_flags} {source_ref}\n\n"
         f"Recording file: {remote_path}\n"
         f"Recording timestamp: {recording_ts_str} UTC\n"
         f"Transcription entity: {transcription_entity_id or '(not stored — use file path)'}\n"
@@ -509,7 +597,7 @@ If no calendar event matches within the ±90-minute window, note
     try:
         cmd, child_env = claude_launch.job_launch(
             claude_bin,
-            allowed=_analysis_tools(remote_path.parent),
+            allowed=_analysis_tools(remote_path.parent, pipeline),
             builtins=ANALYSIS_BUILTINS,
             pass_env=("MEETING_ANALYSIS_RECAP", "NEOTOMA_REPO_PATH"),
         )
@@ -527,7 +615,7 @@ If no calendar event matches within the ±90-minute window, note
         input=prompt,
         capture_output=True,
         text=True,
-        timeout=600,  # analysis can take a few minutes for long meetings
+        timeout=ANALYSIS_TIMEOUT_SECS[pipeline],
         env=child_env,
     )
 

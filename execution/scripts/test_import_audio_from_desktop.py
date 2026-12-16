@@ -544,3 +544,28 @@ def test_import_failure_line_redacts_paths(monkeypatch, tmp_path, capsys) -> Non
     assert rc == 1
     assert f"Failed to import {memo.name}: PermissionError errno=13 (EACCES)" in err
     assert str(tmp_path) not in err
+
+
+# --------------------------------------------------------------------------
+# The post-import hint names the meeting skill ATELES_MEETING_PIPELINE selects.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("switch", "command"),
+    [
+        (None, "/process-meeting"),
+        ("analyze-meeting", "/analyze-meeting --legacy"),
+        ("not-a-pipeline", "/process-meeting"),
+    ],
+)
+def test_hint_names_the_selected_meeting_skill(monkeypatch, switch, command) -> None:
+    if switch is None:
+        monkeypatch.delenv("ATELES_MEETING_PIPELINE", raising=False)
+    else:
+        monkeypatch.setenv("ATELES_MEETING_PIPELINE", switch)
+    _, lines = iad.summarize_run(
+        imported_count=1, skipped=0, results=_results(True), analyze_hint=True
+    )
+    hint = next(line for line in lines if "ANALYZE_MEETING_TRIGGER" in line)
+    assert f"Run {command} on each" in hint
