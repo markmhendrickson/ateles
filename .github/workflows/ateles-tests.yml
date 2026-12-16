@@ -139,15 +139,39 @@ jobs:
       # The Fly runner's repository delivery, run for real as root with the
       # agent as uid 10001, in a container from the runner image's base (the
       # same Python and git). Skipped in the step above, which is not root.
+      # The image is pulled in its own step: anonymous Docker Hub pulls failed
+      # with token errors and 429s, so the job never reached the tests. The
+      # same official image comes first from the AWS public mirror (no login),
+      # with spaced retries, then from Docker Hub. Both names are pinned to one
+      # index digest (checked identical on both registries 2026-12-16), so the
+      # fallback cannot change what the test runs in.
+      - name: Pull Fly runner container test image
+        env:
+          IMAGE_DIGEST: sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+        run: |
+          for name in public.ecr.aws/docker/library/python docker.io/library/python; do
+            ref="$name:3.12-slim-bookworm@$IMAGE_DIGEST"
+            for attempt in 1 2 3; do
+              if docker pull -q "$ref"; then
+                echo "FLY_RUNNER_TEST_IMAGE=$ref" >> "$GITHUB_ENV"
+                exit 0
+              fi
+              echo "::warning::pull of $ref failed (attempt $attempt)"
+              if [ "$attempt" -lt 3 ]; then sleep $((attempt * 15)); fi
+            done
+          done
+          echo "::error::could not pull the container test image from any registry"
+          exit 1
       - name: Run Fly runner repository-delivery container test
         run: |
-          docker run --rm \
+          test -n "$FLY_RUNNER_TEST_IMAGE"
+          docker run --rm --pull=never \
             -v "$PWD/deploy/fly-runner/repo_delivery.py:/r/deploy/fly-runner/repo_delivery.py:ro" \
             -v "$PWD/execution/daemons/apis/test_fly_repo_delivery_container.py:/r/execution/daemons/apis/test_fly_repo_delivery_container.py:ro" \
             -v "$PWD/execution/daemons/apis/test_fly_repo_delivery.py:/r/execution/daemons/apis/test_fly_repo_delivery.py:ro" \
             -v "$PWD/execution/daemons/apis/fly_cleanup_test_support.py:/r/execution/daemons/apis/fly_cleanup_test_support.py:ro" \
             -v "$PWD/execution/daemons/apis/test_fly_cleanup_assertion_output.py:/r/execution/daemons/apis/test_fly_cleanup_assertion_output.py:ro" \
-            -w /r python:3.12-slim-bookworm sh -c '
+            -w /r "$FLY_RUNNER_TEST_IMAGE" sh -c '
               set -e
               apt-get update -qq >/dev/null
               apt-get install -y -qq --no-install-recommends git >/dev/null
