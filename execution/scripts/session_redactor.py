@@ -464,14 +464,85 @@ def high_entropy_run(text: str, stats: Counter | None = None) -> bool:
     return False
 
 
-def second_pass(text: str, stats: Counter | None = None) -> str | None:
-    """The quarantine kind if something survived pass one, else None."""
+def second_pass(
+    text: str, stats: Counter | None = None, *, structural_id: bool = False
+) -> str | None:
+    """The quarantine kind if something survived pass one, else None.
+
+    A ``structural_id`` (see ``_structural_strings``) skips only the
+    high-entropy check: pass one's patterns still run on it.
+    """
     for detector in _detectors_for(text):
         for _ in _hits(detector, text):
             return f"residual_{detector.kind}"
+    if structural_id:
+        if stats is not None:
+            stats["structural_ids_exempted"] += 1
+        return None
     if high_entropy_run(MARKER_RE.sub(" ", text), stats):
         return "high_entropy"
     return None
+
+
+# Identifiers and opaque provider blobs the harness itself writes, by field
+# name, with the shape the whole value must have to be exempt from the
+# high-entropy check. Random by design, they would otherwise quarantine every
+# Claude and Codex session.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A short lowercase prefix and alphanumerics: req_011C..., msg_01...,
+# toolu_01..., call_..., rs_..., fc_...
+_PROVIDER_ID = re.compile(r"[a-z]{2,8}_[A-Za-z0-9]{8,64}")
+# Claude thinking signatures (base64) and Codex encrypted_content (base64url).
+_BASE64_BLOB = re.compile(r"(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}")
+
+
+def _id_shaped(value: str) -> bool:
+    return bool(_UUID.fullmatch(value) or _PROVIDER_ID.fullmatch(value))
+
+
+def _blob_shaped(value: str) -> bool:
+    return len(value) >= 32 and bool(_BASE64_BLOB.fullmatch(value))
+
+
+STRUCTURAL_ID_SHAPES = {
+    "id": _id_shaped,
+    "requestId": _id_shaped,
+    "tool_use_id": _id_shaped,
+    "toolUseID": _id_shaped,
+    "call_id": _id_shaped,
+    "signature": _blob_shaped,
+    "encrypted_content": _blob_shaped,
+}
+
+
+def _structural_containers(obj) -> list[dict]:
+    """The objects in a parsed line where the harness writes its own ids.
+
+    The line itself, Claude's ``message`` and each block of its ``content``
+    list (a tool_use's ``id``, a tool_result's ``tool_use_id``, a thinking
+    block's ``signature``), and Codex's ``payload``. Never anything below
+    them: tool input and output, and message text, are not structural.
+    """
+    if not isinstance(obj, dict):
+        return []
+    found = [obj]
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        found.append(payload)
+    message = obj.get("message")
+    if isinstance(message, dict):
+        found.append(message)
+        content = message.get("content")
+        if isinstance(content, list):
+            found.extend(block for block in content if isinstance(block, dict))
+    return found
+
+
+def _is_structural_id(key, value) -> bool:
+    if not isinstance(key, str) or not isinstance(value, str):
+        return False
+    shape = STRUCTURAL_ID_SHAPES.get(key)
+    return shape is not None and shape(value)
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +716,7 @@ class CredentialMatcher:
             item = stack.pop()
             if isinstance(item, dict):
                 for key, value in item.items():
-                    if key in _CWD_KEYS and isinstance(value, str) and value:
+                    if isinstance(key, str) and key in _CWD_KEYS and isinstance(value, str) and value:
                         found.update(self._absolute_bases(value, ()))
                     elif isinstance(value, (dict, list)):
                         stack.append(value)
@@ -704,7 +775,10 @@ class CredentialMatcher:
 
     def _tool_inputs(self, obj):
         if isinstance(obj, dict):
-            is_call = obj.get("type") in _TOOL_CALL_TYPES or (
+            # "type" can be a list or an object (a JSON schema fragment),
+            # which a set membership test would raise on.
+            kind = obj.get("type")
+            is_call = (isinstance(kind, str) and kind in _TOOL_CALL_TYPES) or (
                 "name" in obj
                 and any(k in obj for k in _TOOL_INPUT_KEYS)
                 and "content" not in obj
@@ -894,6 +968,22 @@ def _secret_name(key) -> bool:
     return isinstance(key, str) and bool(SECRET_KEY_RE.search(key))
 
 
+# A usage count: a name ending in "tokens" (input_tokens, cache_read_input_tokens,
+# outputTokens) holding no other secret word.
+_USAGE_COUNT_NAME = re.compile(r"(?i)[a-z0-9_]*tokens")
+
+
+def _usage_count(key, value) -> bool:
+    """A plain number under a token-usage name: a count, not a secret."""
+    return (
+        isinstance(key, str)
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and bool(_USAGE_COUNT_NAME.fullmatch(key))
+        and not SECRET_KEY_RE.search(key[: -len("tokens")])
+    )
+
+
 def _secret_scalar(value) -> bool:
     """Any non-empty string or any number; never a boolean, null or a marker."""
     if isinstance(value, bool):
@@ -910,7 +1000,8 @@ def _redact_all(value, counts: Counter):
         return marker("env_secret", str(value))
     if isinstance(value, dict):
         return {
-            redact_text(k, counts): _redact_all(v, counts) for k, v in value.items()
+            redact_text(k, counts): v if _usage_count(k, v) else _redact_all(v, counts)
+            for k, v in value.items()
         }
     if isinstance(value, list):
         return [_redact_all(v, counts) for v in value]
@@ -921,7 +1012,9 @@ def _holds_secret(value) -> bool:
     if _secret_scalar(value):
         return True
     if isinstance(value, dict):
-        return any(_holds_secret(v) for v in value.values())
+        return any(
+            _holds_secret(v) for k, v in value.items() if not _usage_count(k, v)
+        )
     if isinstance(value, list):
         return any(_holds_secret(v) for v in value)
     return False
@@ -940,7 +1033,9 @@ def _walk_redact(obj, counts: Counter):
     if isinstance(obj, dict):
         clean = {}
         for key, value in obj.items():
-            if _secret_name(key):
+            if _usage_count(key, value):
+                clean[redact_text(key, counts)] = value
+            elif _secret_name(key):
                 clean[redact_text(key, counts)] = _redact_all(value, counts)
             else:
                 clean[redact_text(key, counts)] = _walk_redact(value, counts)
@@ -954,6 +1049,8 @@ def _residual_secret_value(obj) -> bool:
     """Pass two for structured data: a secret-like key holding anything but markers."""
     if isinstance(obj, dict):
         for key, value in obj.items():
+            if _usage_count(key, value):
+                continue
             if _secret_name(key) and _holds_secret(value):
                 return True
             if _residual_secret_value(value):
@@ -973,6 +1070,31 @@ def _walk_strings(obj):
     elif isinstance(obj, list):
         for v in obj:
             yield from _walk_strings(v)
+
+
+def _structural_strings(obj):
+    """Every string in a parsed line, each with whether it is a structural id.
+
+    A value is a structural id only when its field name is in
+    ``STRUCTURAL_ID_SHAPES``, the whole value has that field's shape, and
+    its object is one of ``_structural_containers``.
+    """
+    structural = {id(c) for c in _structural_containers(obj)}
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item, False
+        elif isinstance(item, dict):
+            here = id(item) in structural
+            for k, v in item.items():
+                yield k, False
+                if here and _is_structural_id(k, v):
+                    yield v, True
+                else:
+                    stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
 
 
 @dataclass
@@ -1034,8 +1156,10 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
                             "residual_env_secret",
                         )
                         return result
-                    for text in _walk_strings(clean):
-                        kind = second_pass(text, result.stats)
+                    for text, structural_id in _structural_strings(clean):
+                        kind = second_pass(
+                            text, result.stats, structural_id=structural_id
+                        )
                         if kind:
                             result.status, result.kind = "quarantined", kind
                             return result
@@ -1099,6 +1223,7 @@ def _empty_bucket() -> dict:
         "lines_unparsable": 0,
         "redactions_by_kind": {},
         "hex_runs_exempted": 0,
+        "structural_ids_exempted": 0,
         "wall_time_s": 0.0,
     }
 
@@ -1138,6 +1263,7 @@ def _process(paths, matcher) -> dict:
         bucket["lines"] += result.lines
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
+        bucket["structural_ids_exempted"] += result.stats["structural_ids_exempted"]
         for kind, n in result.redactions.items():
             bucket["redactions_by_kind"][kind] = (
                 bucket["redactions_by_kind"].get(kind, 0) + n
