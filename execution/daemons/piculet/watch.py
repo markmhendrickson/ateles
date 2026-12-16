@@ -788,6 +788,13 @@ _STAGED_NAME_RE = re.compile(
 # re-import whose copy keeps failing is not relaunched every poll.
 _reimported_sizes: dict[str, int] = {}
 
+# A memo counts as grown only when the source is larger than its staged copy by
+# both margins. Truncation by a copy taken mid-recording loses minutes of audio;
+# a small metadata write Voice Memos may make to an old file must not trigger
+# a full re-transcription.
+GROWN_MIN_BYTES = 16 * 1024
+GROWN_MIN_RATIO = 1.05
+
 
 def find_grown_memos(seen: set[str]) -> list[Path]:
     """Seen memos whose source is now larger than every staged copy of them.
@@ -824,12 +831,16 @@ def find_grown_memos(seen: set[str]) -> list[Path]:
             source_size = sources[name].stat().st_size
         except OSError:
             continue
-        if source_size <= copy_size or _reimported_sizes.get(name) == source_size:
+        if (
+            source_size - copy_size < GROWN_MIN_BYTES
+            or source_size < copy_size * GROWN_MIN_RATIO
+            or _reimported_sizes.get(name) == source_size
+        ):
             continue
         log.warning(
             f"Import of {name} is stale: the memo grew after import (source "
             f"{source_size} bytes, imported copy {copy_size} bytes). Re-importing "
-            "it once, replacing the transcript."
+            "it once to store the full transcript."
         )
         grown.append(sources[name])
     return grown
@@ -839,15 +850,26 @@ def poll_voice_memos(seen: set[str], held: dict, deferred: dict, now: float) -> 
     """One Voice Memos poll: new memos and grown ones, each imported only once
     the recording has settled."""
     grown = find_grown_memos(seen)
-    candidates = find_new_files(seen) + grown
+    # A re-import that was deferred (lookup or store unavailable) already has
+    # its full-size copy staged, so find_grown_memos no longer reports it: it
+    # is retried from its deferred entry until it lands.
+    grown_names = {p.name for p in grown}
+    for name, entry in deferred.items():
+        path = RECORDINGS_DIR / name
+        if isinstance(entry, dict) and entry.get("reimport") and name not in grown_names and path.is_file():
+            grown.append(path)
+            grown_names.add(name)
+    candidates = find_new_files(seen) + [p for p in grown if p.name in seen]
     if not candidates:
         _memo_observations.clear()
         log.debug("No new Voice Memos.")
         return
     ready = settled_memos(candidates, now)
     if ready:
-        reimport = {p.name for p in grown}
-        process_voice_memos(ready, seen, held, deferred, now, reimport=reimport)
+        process_voice_memos(
+            ready, seen, held, deferred, now,
+            reimport=grown_names, present={p.name for p in candidates},
+        )
 
 
 # import_audio_from_desktop.py exits with this when its already-imported lookup
@@ -1139,6 +1161,7 @@ def process_voice_memos(
     deferred: dict,
     now: float,
     reimport: set[str] | None = None,
+    present: set[str] | None = None,
 ) -> None:
     """Import, gate and record the memos one poll found.
 
@@ -1150,7 +1173,9 @@ def process_voice_memos(
     "Importing …" is sent at most once per memo, when its first import is
     launched; a backed-off retry sends nothing new.
     """
-    present = {f.name for f in new_files}
+    # ``present`` is every memo this poll found, including ones skipped as
+    # still recording, so their retry state survives until they are ready.
+    present = {f.name for f in new_files} | (present or set())
     for gone in [name for name in deferred if name not in present]:
         deferred.pop(gone)  # removed from Recordings, or seen by another path
 
@@ -1213,6 +1238,8 @@ def process_voice_memos(
                 # (76): the staged copy is reused on retry and the store is
                 # idempotent. Either way: unseen, unheld, retried with backoff.
                 record_deferral(deferred, memo.name, now, _DEFER_REASONS[rc])
+                if memo.name in reimport:
+                    deferred[memo.name]["reimport"] = True
                 deferred_now.append(memo)
             else:
                 deferred.pop(memo.name, None)

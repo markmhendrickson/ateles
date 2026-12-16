@@ -148,8 +148,8 @@ def test_memo_that_grew_after_import_is_reimported_once(monkeypatch, tmp_path):
     d = Daemon(monkeypatch, tmp_path)
     # Already imported while still recording: the staged copy is short.
     d.seen.add(MEMO)
-    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 654)
-    d.record(MEMO, 1134, NOW - 3600)
+    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 654_000)
+    d.record(MEMO, 1_134_000, NOW - 3600)
     for _ in range(8):
         d.poll()
     assert d.runs == [(MEMO, True)]  # flagged and re-imported, exactly once
@@ -159,8 +159,8 @@ def test_memo_that_grew_after_import_is_reimported_once(monkeypatch, tmp_path):
 def test_reimport_whose_copy_fails_is_not_relaunched_every_poll(monkeypatch, tmp_path):
     d = Daemon(monkeypatch, tmp_path, rc_for=lambda name: 1)  # importer fails, no copy
     d.seen.add(MEMO)
-    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 654)
-    d.record(MEMO, 1134, NOW - 3600)
+    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 654_000)
+    d.record(MEMO, 1_134_000, NOW - 3600)
     for _ in range(8):
         d.poll()
     assert d.runs == [(MEMO, True)]
@@ -169,8 +169,8 @@ def test_reimport_whose_copy_fails_is_not_relaunched_every_poll(monkeypatch, tmp
 def test_imported_memo_of_unchanged_size_is_left_alone(monkeypatch, tmp_path):
     d = Daemon(monkeypatch, tmp_path)
     d.seen.add(MEMO)
-    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 1134)
-    d.record(MEMO, 1134, NOW - 3600)
+    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 1_134_000)
+    d.record(MEMO, 1_134_000, NOW - 3600)
     other = "20250101 101010-OLD00001.m4a"  # seen, no staged copy: no backfill
     d.seen.add(other)
     d.record(other, 9999, NOW - 86400)
@@ -195,3 +195,47 @@ def test_importer_refusing_an_unsettled_source_defers_the_memo(monkeypatch, tmp_
 def test_unparsable_settle_interval_falls_back_to_the_default(monkeypatch, raw):
     monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", raw)
     assert watch.memo_settle_seconds() == watch.DEFAULT_MEMO_SETTLE_SECONDS
+
+
+def test_small_growth_of_an_imported_memo_is_not_a_truncation(monkeypatch, tmp_path):
+    """A few KB appended to an old memo (metadata, not audio) re-imports nothing."""
+    d = Daemon(monkeypatch, tmp_path)
+    d.seen.add(MEMO)
+    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 1_134_000)
+    d.record(MEMO, 1_134_000 + 4096, NOW - 3600)
+    for _ in range(6):
+        d.poll()
+    assert d.runs == []
+
+
+def test_deferred_reimport_is_retried_until_it_lands(monkeypatch, tmp_path):
+    """Store deferred (76) after the full copy was staged: the grown check no
+    longer fires, so the retry comes from the deferred entry."""
+    outcomes = iter([watch.IMPORT_EXIT_STORE_DEFERRED, 0])
+    d = Daemon(monkeypatch, tmp_path, rc_for=lambda name: next(outcomes))
+    d.seen.add(MEMO)
+    (d.imports / f"2026-12-16-074600_{MEMO}").write_bytes(b"\1" * 654_000)
+    d.record(MEMO, 1_134_000, NOW - 3600)
+    for _ in range(3):
+        d.poll()
+    assert d.runs == [(MEMO, True)]
+    assert d.deferred[MEMO]["reimport"] is True
+    # The deferred run staged nothing in this fake; stage the full copy as the
+    # real importer would have, so only the deferred entry can drive the retry.
+    (d.imports / f"2026-12-16-074601_{MEMO}").write_bytes(b"\1" * 1_134_000)
+    for _ in range(4):
+        d.poll()
+    assert d.runs == [(MEMO, True), (MEMO, True)]
+    assert MEMO not in d.deferred
+
+
+def test_deferral_state_survives_while_the_memo_is_still_recording(monkeypatch, tmp_path):
+    d = Daemon(monkeypatch, tmp_path)
+    d.deferred[MEMO] = {"reason": "x", "attempts": 3, "next_attempt_at": NOW, "notified": True}
+    other = "20261215 090000-DONE0001.m4a"
+    d.record(other, 4000, NOW - 3600)
+    for i in range(3):
+        d.record(MEMO, 1000 + i, d.now)  # still recording
+        d.poll()
+    assert d.imported == [other]  # the settled memo ran, so pruning ran
+    assert d.deferred[MEMO]["attempts"] == 3
