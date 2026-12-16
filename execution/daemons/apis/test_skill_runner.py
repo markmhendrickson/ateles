@@ -92,6 +92,55 @@ def test_codex_review_network_missing_config_and_read_failure(monkeypatch):
     )[0]
 
 
+@pytest.mark.parametrize(
+    "repository",
+    [
+        "ownerrepo",
+        "owner/repo/extra",
+        "/repo",
+        "owner/",
+        "owner/re po",
+        "owner/repo\n",
+        "owner/" + "r" * 101,
+        "../repo",
+        None,
+    ],
+)
+def test_codex_review_network_malformed_repository_stays_off(monkeypatch, repository):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    allowed, reason = skill_runner._codex_review_network_decision(
+        repository=repository, review_pr=f"{repository}#17", github_token="reader",
+        action_class="lens_review:security",
+    )
+    assert allowed is False
+    assert reason == "repository is missing or malformed"
+    cmd, _ = skill_runner._provider_command(
+        "codex", "codex", "system", "review", cwd=None, network=allowed
+    )
+    assert "sandbox_workspace_write.network_access=true" not in cmd
+
+
+@pytest.mark.parametrize(
+    "review_pr",
+    ["owner/repo", "owner/repo#", "owner/repo#0", "owner/repo#017", "owner/repo#1a",
+     "other/repo#17", "owner/repo#17\n", "owner/repo#\u0661", "owner/repo#" + "9" * 19],
+)
+def test_codex_review_network_malformed_pr_reference_stays_off(monkeypatch, review_pr):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
+    assert skill_runner._codex_review_network_decision(
+        repository="owner/repo", review_pr=review_pr, github_token="reader",
+        action_class="lens_review:security",
+    ) == (False, "one pull request was not named")
+
+
+def test_codex_review_repository_parse_is_linear_on_adversarial_text():
+    assert not skill_runner._is_review_repository("a" * 32768)
+    assert not skill_runner._is_review_repository("a/" * 16384)
+    assert skill_runner._is_review_repository("owner/" + "r" * 100)
+
+
 def test_codex_review_network_does_not_change_other_runs(monkeypatch):
     monkeypatch.setattr(skill_runner, "_review_pr_metadata", lambda *a: pytest.fail("read"))
     kwargs = dict(repository="owner/repo", review_pr="owner/repo#17", github_token="reader")

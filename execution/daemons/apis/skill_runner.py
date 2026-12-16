@@ -3148,6 +3148,41 @@ def _review_pr_metadata(repository: str, number: int, github_token: str | None) 
     return _github_request("GET", f"/repos/{repository}/pulls/{number}", token)
 
 
+# `owner/name` only, checked by splitting rather than a backtracking regex so the
+# repository's regex-complexity sweep has nothing to flag. Each part is bounded
+# well above GitHub's own owner and name limits; anything else denies network.
+_REVIEW_REPOSITORY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+)
+_REVIEW_REPOSITORY_PART_MAX = 100
+
+
+def _is_review_repository(repository: object) -> bool:
+    """True only for a well-formed ``owner/name`` repository slug."""
+    if not isinstance(repository, str):
+        return False
+    parts = repository.split("/")
+    return len(parts) == 2 and all(
+        part not in {"", ".", ".."}
+        and len(part) <= _REVIEW_REPOSITORY_PART_MAX
+        and all(ch in _REVIEW_REPOSITORY_CHARS for ch in part)
+        for part in parts
+    )
+
+
+def _review_pr_number(repository: str, review_pr: str) -> int | None:
+    """The number in ``<repository>#<n>`` (n has no leading zero), else None."""
+    prefix = repository + "#"
+    if not review_pr.startswith(prefix):
+        return None
+    digits = review_pr[len(prefix):]
+    if not 0 < len(digits) <= 18 or digits[0] == "0":
+        return None
+    if not all(ch in "0123456789" for ch in digits):
+        return None
+    return int(digits)
+
+
 def _codex_review_network_decision(
     *, repository: str, review_pr: object, github_token: str | None,
     github_read_only: bool = True, action_class: str | None = None,
@@ -3163,20 +3198,20 @@ def _codex_review_network_decision(
     operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
     if not operator:
         return False, "operator login is unconfigured"
-    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+    if not _is_review_repository(repository):
         return False, "repository is missing or malformed"
     if not isinstance(review_pr, str):
         return False, "one pull request was not named"
-    match = re.fullmatch(re.escape(repository) + r"#([1-9][0-9]*)", review_pr)
-    if match is None:
+    pr_number = _review_pr_number(repository, review_pr)
+    if pr_number is None:
         return False, "one pull request was not named"
     try:
-        pr = _review_pr_metadata(repository, int(match.group(1)), github_token)
+        pr = _review_pr_metadata(repository, pr_number, github_token)
     except Exception:  # noqa: BLE001 — read and credential errors both deny
         return False, "pull request read failed"
     if not isinstance(pr, dict):
         return False, "pull request read was incomplete"
-    if pr.get("number") != int(match.group(1)):
+    if pr.get("number") != pr_number:
         return False, "pull request read was incomplete"
     author = pr.get("user")
     head = pr.get("head")
