@@ -11,9 +11,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
-from test_fly_lens_review import HEAD, Script, ok_env  # noqa: E402
+from test_fly_lens_review import HEAD, PR, Script, ok_env  # noqa: E402
 
 PROMPT = "CRITERIA ONE\nCRITERIA TWO: check every changed caller.\n"
+
+
+def _pr_reader(repo, pr, head, files=None):
+    return PR
 
 
 def brief(prompt=PROMPT, **kw):
@@ -111,7 +115,7 @@ def test_main_puts_the_resolved_prompt_in_the_brief_the_job_gets(tmp_path):
                  "--out-dir", str(tmp_path)],
                 dispatch=script, head_resolver=lambda r, p: HEAD,
                 prompt_resolver=lambda roles: {"pavo": PROMPT},
-                files_resolver=lambda r, p: ["README.md"])
+                files_resolver=lambda r, p: ["README.md"], pr_reader=_pr_reader)
     assert rc == 0
     given = Path(script.calls[0]["task_file"]).read_text()
     assert PROMPT.rstrip() in given
@@ -132,7 +136,7 @@ def test_a_lens_whose_prompt_cannot_be_read_is_not_dispatched_and_nothing_is_pos
                  "--out-dir", str(tmp_path), "--post"],
                 dispatch=script, head_resolver=lambda r, p: HEAD, poster=poster,
                 prompt_resolver=lambda roles: {"pavo": None},
-                files_resolver=lambda r, p: ["README.md"])
+                files_resolver=lambda r, p: ["README.md"], pr_reader=_pr_reader)
     out = capsys.readouterr()
     assert rc == 6
     assert script.calls == []
@@ -156,7 +160,7 @@ def test_only_the_lens_without_a_prompt_is_held_back(tmp_path):
                 dispatch=script, head_resolver=lambda r, p: HEAD, poster=poster,
                 prompt_resolver=lambda roles: {r: (None if r == "pavo" else PROMPT)
                                                for r in roles},
-                files_resolver=lambda r, p: ["README.md"])
+                files_resolver=lambda r, p: ["README.md"], pr_reader=_pr_reader)
     summary = json.loads((tmp_path / "summary.json").read_text())
     by_lens = {row["lens"]: row["status"] for row in summary["lenses"]}
     assert by_lens["pm"] == "not_run"

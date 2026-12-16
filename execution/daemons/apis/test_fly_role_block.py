@@ -788,6 +788,11 @@ def _no_real_github_for_lens_prompts(monkeypatch):
 
     monkeypatch.setattr(fly_lens_review, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
+    # The driver also reads the pull request into each brief with the real `gh`.
+    monkeypatch.setattr(
+        fly_lens_review, "read_pr_contents",
+        lambda repo, pr, head, files=None: fly_lens_review.PrContents(
+            title="T", body="B", files=("README.md",), diff="diff --git a/x b/x\n"))
 
 
 def _lens_driver():
