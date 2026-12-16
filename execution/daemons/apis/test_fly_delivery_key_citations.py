@@ -232,6 +232,7 @@ def test_refused_approved_release_is_blocked_with_why_and_retry(held):
     assert "approved release not started" in reason and "Fly run is in flight" in reason
     assert "reissue_held_checkpoints.py --task " + TASK in reason
     assert "no Fly delivery was reserved" in reason
+    assert writes[0][2]["key_suffix"] == "approved-fly-refused"
     # No second delivery: the ledger is exactly as it was.
     assert ledger.delivery_receipts() == before
     assert notifier.sent and "could not be read back" not in notifier.sent[0][0][0]
@@ -252,7 +253,19 @@ def test_unreadable_ledger_on_approved_release_is_blocked(held):
     asyncio.run(apis.dispatch_task(TASK, _task(), "approved", _Notifier(), gate_override=True))
     assert spawns == []
     assert [s for _, s, _ in writes] == [apis.TaskStatus.BLOCKED]
-    assert "could not be read" in writes[0][2]["reason"]
+    reason = writes[0][2]["reason"]
+    assert "could not be read" in reason and "unknown until the ledger reads" in reason
+    assert "no Fly delivery was reserved" not in reason
+
+
+def test_each_release_writes_its_own_refusal(held):
+    ledger, _, writes, _ = held
+    _other_tasks_live_run(ledger)
+    for checkpoint in ("ent_cp_1", "ent_cp_2"):
+        asyncio.run(apis.dispatch_task(TASK, _task(), "approved", _Notifier(),
+                                       gate_override=True, release_key=checkpoint))
+    assert [w[2]["key_suffix"] for w in writes] == [
+        "approved-ent_cp_1-fly-refused", "approved-ent_cp_2-fly-refused"]
 
 
 def test_the_tasks_own_live_run_is_left_untouched(held):

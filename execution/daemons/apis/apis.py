@@ -1258,7 +1258,8 @@ def _fly_live_receipt_names_task(entity_id: str) -> bool | None:
     return False
 
 
-def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier) -> None:
+def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier,
+                          release_key: str | None = None) -> None:
     """An approved release that the Fly in-flight check refused must not leave
     the task at ``awaiting_approval`` behind a checkpoint that is already
     approved and consumed: nothing would ever release it again, and nothing on
@@ -1270,14 +1271,20 @@ def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier
     writes the task). The write is read back; a failed read-back is reported."""
     if normalize_status(snapshot.get("status")) != TaskStatus.AWAITING_APPROVAL.value:
         return
-    if _fly_live_receipt_names_task(entity_id) is True:
+    own = _fly_live_receipt_names_task(entity_id)
+    if own is True:
         return
     why = _fly_run_refusal_reason(snapshot, entity_id)
     if not why:
         return
+    # With an unreadable ledger whether this task has a run cannot be told, so
+    # the reason does not claim that nothing ran.
+    known = ("Nothing was launched for this task by this release and no Fly delivery "
+             "was reserved for it." if own is False else
+             "This release launched nothing; whether any earlier Fly run of this task "
+             "exists is unknown until the ledger reads, and a retry is refused until then.")
     reason = (
-        f"approved release not started: {why}. Nothing ran for this task and no "
-        "Fly delivery was reserved for it. To retry once that run has settled (or "
+        f"approved release not started: {why}. {known} To retry once that run has settled (or "
         f"its receipt is cleared with {build_delivery.FLY_RECEIPT_COMMAND}): set this "
         "task back to awaiting_approval, file a fresh checkpoint with "
         f"python3 execution/daemons/apis/reissue_held_checkpoints.py --task {entity_id} "
@@ -1287,7 +1294,9 @@ def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier
     set_task_status(
         entity_id, TaskStatus.BLOCKED, handler=DAEMON_NAME,
         from_status=TaskStatus.AWAITING_APPROVAL.value, reason=reason,
-        key_suffix=f"{trigger}-fly-refused",
+        # Per release, as the dispatcher's own writes: a refusal of a later
+        # approval must not be dropped as a replay of this one.
+        key_suffix=f"{trigger}-{release_key}-fly-refused" if release_key else f"{trigger}-fly-refused",
     )
     try:
         saved = fetch_task_snapshot(entity_id) or {}
@@ -3117,7 +3126,7 @@ async def _dispatch_task(
     if fly_defer_holder is None and _fly_run_refuses_dispatch(
             snapshot, entity_id, f"dispatch (trigger={trigger})"):
         if gate_override:
-            _hold_refused_release(entity_id, snapshot, trigger, notifier)
+            _hold_refused_release(entity_id, snapshot, trigger, notifier, release_key)
         return
 
     # A task the deferral mechanism marked is owned by its recovery sweep: nothing
