@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import random
-import resource
 import subprocess
 import sys
 from pathlib import Path
@@ -23,7 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import session_redactor as sr  # noqa: E402
+import session_redactor as sr
 
 SCRIPT = Path(__file__).resolve().parent / "session_redactor.py"
 
@@ -57,7 +56,20 @@ CANARIES = {
 }
 
 SEED_PHRASE = "canary " + " ".join(
-    "abandon ability able about above absent absorb abstract absurd abuse access accident".split()[:11]
+    [
+        "abandon",
+        "ability",
+        "able",
+        "about",
+        "above",
+        "absent",
+        "absorb",
+        "abstract",
+        "absurd",
+        "abuse",
+        "access",
+        "accident",
+    ][:11]
 )
 
 
@@ -86,12 +98,24 @@ def secret_text() -> str:
 
 
 def claude_line(text: str, role: str = "user") -> str:
-    return json.dumps({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+    return json.dumps(
+        {
+            "type": role,
+            "message": {"role": role, "content": [{"type": "text", "text": text}]},
+        }
+    )
 
 
 def claude_tool_use(name: str, tool_input: dict) -> str:
     return json.dumps(
-        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": tool_input}]}}
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": name, "input": tool_input}
+                ]
+            },
+        }
     )
 
 
@@ -99,7 +123,11 @@ def codex_call(command: list[str]) -> str:
     return json.dumps(
         {
             "type": "response_item",
-            "payload": {"type": "function_call", "name": "shell", "arguments": json.dumps({"command": command})},
+            "payload": {
+                "type": "function_call",
+                "name": "shell",
+                "arguments": json.dumps({"command": command}),
+            },
         }
     )
 
@@ -114,7 +142,9 @@ def benign_lines() -> list[str]:
         ),
         claude_tool_use("Read", {"file_path": "/home/someone/repos/ateles/README.md"}),
         claude_tool_use("Bash", {"command": "cat .env.example && python -m pytest -x"}),
-        claude_line("The test_session_redactor_streams_large_file_under_memory_bound case passed in 12.5 seconds."),
+        claude_line(
+            "The test_session_redactor_streams_large_file_under_memory_bound case passed in 12.5 seconds."
+        ),
     ]
 
 
@@ -122,7 +152,9 @@ def make_layout(tmp_path: Path) -> tuple[Path, Path]:
     """A fake home with one folder per harness, and an output folder outside it."""
     home = tmp_path / "home"
     (home / ".claude" / "projects" / "proj").mkdir(parents=True)
-    (home / ".cursor" / "projects" / "proj" / "agent-transcripts" / "a1").mkdir(parents=True)
+    (home / ".cursor" / "projects" / "proj" / "agent-transcripts" / "a1").mkdir(
+        parents=True
+    )
     (home / ".codex" / "sessions").mkdir(parents=True)
     out = tmp_path / "out"
     return home, out
@@ -134,15 +166,19 @@ def write(path: Path, lines: list[str]) -> Path:
 
 
 def all_output_text(out: Path) -> str:
-    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(out.rglob("*")) if p.is_file())
+    return "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(out.rglob("*")) if p.is_file()
+    )
 
 
 def leaked(text: str) -> list[str]:
     """Names of canaries present in ``text`` (case-insensitive for the word)."""
     lowered = text.lower()
-    return sorted(name for name, value in CANARIES.items() if value in text or value.lower() in lowered) + (
-        ["CANARY"] if "canary" in lowered else []
-    )
+    return sorted(
+        name
+        for name, value in CANARIES.items()
+        if value in text or value.lower() in lowered
+    ) + (["CANARY"] if "canary" in lowered else [])
 
 
 @pytest.fixture
@@ -188,7 +224,10 @@ def test_same_value_gives_same_marker_and_different_values_differ():
     assert len(markers) == 3
     assert markers[0] == markers[1]
     assert markers[2] != markers[0]
-    assert markers[0] == f"[REDACTED:github_token:{hashlib.sha256(token.encode()).hexdigest()[:8]}]"
+    assert (
+        markers[0]
+        == f"[REDACTED:github_token:{hashlib.sha256(token.encode()).hexdigest()[:8]}]"
+    )
 
 
 def test_redaction_is_idempotent_on_its_own_output():
@@ -235,7 +274,9 @@ def test_second_pass_rescans_output_with_pass_one_patterns():
     assert sr.second_pass(f"left behind: {token}") == "residual_stripe_key"
 
 
-def test_slipped_secret_quarantines_whole_session_and_writes_nothing(tmp_path, no_git, capsys):
+def test_slipped_secret_quarantines_whole_session_and_writes_nothing(
+    tmp_path, no_git, capsys
+):
     home, out = make_layout(tmp_path)
     session = write(
         home / ".claude" / "projects" / "proj" / "11111111-aaaa.jsonl",
@@ -261,24 +302,43 @@ def test_slipped_secret_quarantines_whole_session_and_writes_nothing(tmp_path, n
         claude_tool_use("Read", {"file_path": "~/.config/neotoma/.env"}),
         claude_tool_use("Bash", {"command": "grep TOKEN /srv/app/prod.env | head"}),
         codex_call(["bash", "-lc", "cat ~/.netrc"]),
-        json.dumps({"type": "tool_call", "name": "read_file", "arguments": {"path": "/x/.config/sops/age/keys.txt"}}),
+        json.dumps(
+            {
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "/x/.config/sops/age/keys.txt"},
+            }
+        ),
     ],
     ids=["claude-read", "claude-bash", "codex-shell", "cursor-style"],
 )
 def test_credential_file_read_quarantines_without_output(tmp_path, no_git, line):
     home, out = make_layout(tmp_path)
-    write(home / ".codex" / "sessions" / "rollout-2026-12-16-abcdef12.jsonl", [*benign_lines(), line])
+    write(
+        home / ".codex" / "sessions" / "rollout-2026-12-16-abcdef12.jsonl",
+        [*benign_lines(), line],
+    )
     report = sr.run([home], out)
-    assert report["harnesses"]["codex"]["quarantine_kinds"] == {"credential_file_read": 1}
+    assert report["harnesses"]["codex"]["quarantine_kinds"] == {
+        "credential_file_read": 1
+    }
     assert [p for p in out.rglob("*") if p.is_file()] == []
 
 
 def test_template_and_tool_result_mentions_are_not_credential_reads():
-    matcher = sr.CredentialMatcher(sr.load_credential_globs(), sr.load_template_suffixes())
-    assert not matcher.reads_credential(json.loads(claude_tool_use("Bash", {"command": "cat .env.example"})))
+    matcher = sr.CredentialMatcher(
+        sr.load_credential_globs(), sr.load_template_suffixes()
+    )
+    assert not matcher.reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": "cat .env.example"}))
+    )
     # A path named in text or a tool RESULT is not a tool call reading it.
-    assert not matcher.reads_credential(json.loads(claude_line("never read ~/.config/neotoma/.env")))
-    assert matcher.reads_credential(json.loads(claude_tool_use("Read", {"file_path": "/a/b/.env"})))
+    assert not matcher.reads_credential(
+        json.loads(claude_line("never read ~/.config/neotoma/.env"))
+    )
+    assert matcher.reads_credential(
+        json.loads(claude_tool_use("Read", {"file_path": "/a/b/.env"}))
+    )
 
 
 def test_credential_globs_are_the_guards_own_list():
@@ -286,7 +346,8 @@ def test_credential_globs_are_the_guards_own_list():
     guard = next(
         ast.literal_eval(node.value)
         for node in tree.body
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "CREDENTIAL_PATH_GLOBS" for t in node.targets)
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", "") == "CREDENTIAL_PATH_GLOBS" for t in node.targets)
     )
     assert sr.load_credential_globs() == tuple(guard)
 
@@ -299,7 +360,10 @@ def test_missing_credential_list_refuses_to_run(tmp_path):
 
 def test_unparsable_session_is_quarantined(tmp_path, no_git):
     home, out = make_layout(tmp_path)
-    write(home / ".claude" / "projects" / "proj" / "garbage-0001.jsonl", ["{not json", "also not {"])
+    write(
+        home / ".claude" / "projects" / "proj" / "garbage-0001.jsonl",
+        ["{not json", "also not {"],
+    )
     report = sr.run([home], out)
     bucket = report["harnesses"]["claude"]
     assert bucket["quarantine_kinds"] == {"unparsable": 1}
@@ -310,12 +374,20 @@ def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
     home, out = make_layout(tmp_path)
     write(
         home / ".claude" / "projects" / "proj" / "mixed-0001.jsonl",
-        [*benign_lines(), '{"truncated": "line with ' + CANARIES["github_token"], claude_line(secret_text())],
+        [
+            *benign_lines(),
+            '{"truncated": "line with ' + CANARIES["github_token"],
+            claude_line(secret_text()),
+        ],
     )
     write(home / ".claude" / "projects" / "proj" / "clean-0002.jsonl", benign_lines())
     report = sr.run([home], out)
     bucket = report["harnesses"]["claude"]
-    assert (bucket["sessions_seen"], bucket["redacted"], bucket["quarantined"]) == (2, 2, 0)
+    assert (bucket["sessions_seen"], bucket["redacted"], bucket["quarantined"]) == (
+        2,
+        2,
+        0,
+    )
     assert bucket["lines_unparsable"] == 1
     text = all_output_text(out)
     assert leaked(text) == []
@@ -328,17 +400,44 @@ def test_malformed_lines_are_counted_not_fatal(tmp_path, no_git):
 # ---------------------------------------------------------------------------
 
 
-def test_run_redacts_each_harness_and_leaves_originals_untouched(tmp_path, no_git, capsys):
+def test_run_redacts_each_harness_and_leaves_originals_untouched(
+    tmp_path, no_git, capsys
+):
     home, out = make_layout(tmp_path)
     sessions = [
-        write(home / ".claude" / "projects" / "proj" / "aaaa1111-claude.jsonl", [*benign_lines(), claude_line(secret_text())]),
         write(
-            home / ".cursor" / "projects" / "proj" / "agent-transcripts" / "a1" / "bbbb2222-cursor.jsonl",
-            [json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": secret_text()}]}})],
+            home / ".claude" / "projects" / "proj" / "aaaa1111-claude.jsonl",
+            [*benign_lines(), claude_line(secret_text())],
+        ),
+        write(
+            home
+            / ".cursor"
+            / "projects"
+            / "proj"
+            / "agent-transcripts"
+            / "a1"
+            / "bbbb2222-cursor.jsonl",
+            [
+                json.dumps(
+                    {
+                        "role": "user",
+                        "message": {
+                            "content": [{"type": "text", "text": secret_text()}]
+                        },
+                    }
+                )
+            ],
         ),
         write(
             home / ".codex" / "sessions" / "rollout-2026-12-16-cccc3333.jsonl",
-            [json.dumps({"type": "response_item", "payload": {"type": "message", "content": secret_text()}})],
+            [
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {"type": "message", "content": secret_text()},
+                    }
+                )
+            ],
         ),
     ]
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sessions}
@@ -346,7 +445,11 @@ def test_run_redacts_each_harness_and_leaves_originals_untouched(tmp_path, no_gi
     target = sr.write_report(report, out)
     for name in ("claude", "cursor", "codex"):
         bucket = report["harnesses"][name]
-        assert (bucket["sessions_seen"], bucket["redacted"], bucket["quarantined"]) == (1, 1, 0), name
+        assert (bucket["sessions_seen"], bucket["redacted"], bucket["quarantined"]) == (
+            1,
+            1,
+            0,
+        ), name
         assert bucket["bytes_in"] > 0 and bucket["bytes_out"] > 0
     assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sessions} == before
     copies = sorted(p for p in out.rglob("*.jsonl"))
@@ -356,14 +459,22 @@ def test_run_redacts_each_harness_and_leaves_originals_untouched(tmp_path, no_gi
         for line in copy.read_text(encoding="utf-8").splitlines():
             json.loads(line)
     report_text = target.read_text(encoding="utf-8")
-    assert leaked(all_output_text(out) + sr.format_report(report) + capsys.readouterr().out) == []
+    assert (
+        leaked(
+            all_output_text(out) + sr.format_report(report) + capsys.readouterr().out
+        )
+        == []
+    )
     assert str(tmp_path) not in report_text and "proj" not in report_text
 
 
 def test_sample_processes_only_n_sessions(tmp_path, no_git):
     home, out = make_layout(tmp_path)
     for i in range(5):
-        write(home / ".claude" / "projects" / "proj" / f"sess{i:04d}-sample.jsonl", benign_lines())
+        write(
+            home / ".claude" / "projects" / "proj" / f"sess{i:04d}-sample.jsonl",
+            benign_lines(),
+        )
     report = sr.run([home], out, sample=2, seed=7, counts_only=True)
     assert report["harnesses"]["claude"]["sessions_seen"] == 2
     assert report["harnesses"]["claude"]["redacted"] == 2
@@ -385,9 +496,13 @@ def test_output_inside_input_folder_is_refused(tmp_path, no_git):
         sr.run([home], home / "redacted")
 
 
-def test_zst_without_any_decompressor_is_skipped_and_announced(tmp_path, no_git, monkeypatch):
+def test_zst_without_any_decompressor_is_skipped_and_announced(
+    tmp_path, no_git, monkeypatch
+):
     home, out = make_layout(tmp_path)
-    (home / ".codex" / "sessions" / "rollout-2026-12-16-dddd4444.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfd")
+    (
+        home / ".codex" / "sessions" / "rollout-2026-12-16-dddd4444.jsonl.zst"
+    ).write_bytes(b"\x28\xb5\x2f\xfd")
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: None)
@@ -396,15 +511,22 @@ def test_zst_without_any_decompressor_is_skipped_and_announced(tmp_path, no_git,
     assert any(n.startswith("zstd_unavailable") for n in report["notices"])
 
 
-def test_zst_streams_through_the_zstd_binary_with_an_argument_list(tmp_path, no_git, monkeypatch):
+def test_zst_streams_through_the_zstd_binary_with_an_argument_list(
+    tmp_path, no_git, monkeypatch
+):
     home, out = make_layout(tmp_path)
     fake = tmp_path / "bin" / "zstd"
     fake.parent.mkdir()
     # Stands in for zstd: checks the argument list, then emits the "decompressed" text.
-    fake.write_text('#!/bin/sh\n[ "$1" = -dc ] && [ "$2" = -- ] || exit 9\nexec cat "$3"\n')
+    fake.write_text(
+        '#!/bin/sh\n[ "$1" = -dc ] && [ "$2" = -- ] || exit 9\nexec cat "$3"\n'
+    )
     fake.chmod(0o755)
     session = home / ".codex" / "sessions" / "rollout-2026-12-16-eeee5555.jsonl.zst"
-    write(session, [json.dumps({"type": "response_item", "payload": {"content": secret_text()}})])
+    write(
+        session,
+        [json.dumps({"type": "response_item", "payload": {"content": secret_text()}})],
+    )
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
@@ -419,7 +541,11 @@ def test_zst_streams_through_the_zstd_binary_with_an_argument_list(tmp_path, no_
 
 
 def _child_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "SYSTEMROOT", "TMPDIR")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in ("PATH", "HOME", "LANG", "SYSTEMROOT", "TMPDIR")
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -430,7 +556,12 @@ def test_module_imports_no_network_library():
         f"print(','.join(m for m in {sr.NETWORK_MODULES!r} if m in sys.modules))"
     )
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(SCRIPT.parent)], capture_output=True, text=True, env=_child_env(), timeout=60
+        [sys.executable, "-I", "-c", code, str(SCRIPT.parent)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=_child_env(),
+        timeout=60,
     )
     assert result.returncode == 0
     assert result.stdout.strip() == ""
@@ -442,11 +573,20 @@ def test_main_refuses_when_a_network_module_is_loaded(tmp_path):
         "sys.exit(session_redactor.main([sys.argv[2], '--output', sys.argv[3]]))"
     )
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(SCRIPT.parent), str(tmp_path), str(tmp_path / "o")],
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            code,
+            str(SCRIPT.parent),
+            str(tmp_path),
+            str(tmp_path / "o"),
+        ],
         capture_output=True,
         text=True,
         env=_child_env(),
         timeout=60,
+        check=False,
     )
     assert result.returncode == 2
     assert "network module loaded" in result.stderr
@@ -455,13 +595,17 @@ def test_main_refuses_when_a_network_module_is_loaded(tmp_path):
 
 def test_cli_prints_counts_only(tmp_path):
     home, out = make_layout(tmp_path)
-    write(home / ".claude" / "projects" / "proj" / "ffff6666-cli.jsonl", [*benign_lines(), claude_line(secret_text())])
+    write(
+        home / ".claude" / "projects" / "proj" / "ffff6666-cli.jsonl",
+        [*benign_lines(), claude_line(secret_text())],
+    )
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPT), str(home), "--output", str(out)],
         capture_output=True,
         text=True,
         env=_child_env(),
         timeout=120,
+        check=False,
     )
     if result.returncode == 2 and "git repository" in result.stderr:
         pytest.skip("tmp_path is inside a git checkout on this machine")
@@ -482,7 +626,11 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     big = home / ".claude" / "projects" / "proj" / "big00000-stream.jsonl"
     # Mostly ordinary prose, as in a real transcript, with secrets throughout.
     filler = "ordinary words about the build and the plan " * 80
-    lines = [claude_line(filler + " " + secret_text()), *benign_lines(), *[claude_line(filler, "assistant")] * 30]
+    lines = [
+        claude_line(filler + " " + secret_text()),
+        *benign_lines(),
+        *[claude_line(filler, "assistant")] * 30,
+    ]
     block = ("\n".join(lines) + "\n").encode("utf-8")
     target = 100 * 1024 * 1024
     with open(big, "wb") as handle:
@@ -503,13 +651,16 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
         text=True,
         env=_child_env(),
         timeout=280,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-300:]
     redacted, bytes_in, max_rss = (int(x) for x in result.stdout.split())
     assert redacted == 1
     assert bytes_in >= target
     peak = _max_rss_bytes(max_rss)
-    print(f"peak rss {peak // (1024 * 1024)} MiB for {bytes_in // (1024 * 1024)} MiB in")
+    print(
+        f"peak rss {peak // (1024 * 1024)} MiB for {bytes_in // (1024 * 1024)} MiB in"
+    )
     assert peak < 64 * 1024 * 1024
 
 
@@ -523,18 +674,27 @@ def test_secret_held_as_a_structured_key_value_is_redacted(tmp_path, no_git):
     secret = CANARIES["env_secret"]
     write(
         home / ".claude" / "projects" / "proj" / "kv000001-struct.jsonl",
-        [*benign_lines(), claude_tool_use("Deploy", {"env": {"DB_PASSWORD": secret, "region": "eu"}})],
+        [
+            *benign_lines(),
+            claude_tool_use("Deploy", {"env": {"DB_PASSWORD": secret, "region": "eu"}}),
+        ],
     )
     report = sr.run([home], out)
     assert report["harnesses"]["claude"]["redacted"] == 1
     assert leaked(all_output_text(out)) == []
     assert sr._residual_secret_value({"vars": {"API-KEY": "x" * 8}})
-    assert not sr._residual_secret_value({"vars": {"API-KEY": sr.marker("env_secret", "x" * 8)}})
+    assert not sr._residual_secret_value(
+        {"vars": {"API-KEY": sr.marker("env_secret", "x" * 8)}}
+    )
 
 
 def test_relative_credential_path_counts_as_a_read():
-    matcher = sr.CredentialMatcher(sr.load_credential_globs(), sr.load_template_suffixes())
-    assert matcher.reads_credential(json.loads(claude_tool_use("Bash", {"command": "cd ~ && cat .netrc"})))
+    matcher = sr.CredentialMatcher(
+        sr.load_credential_globs(), sr.load_template_suffixes()
+    )
+    assert matcher.reads_credential(
+        json.loads(claude_tool_use("Bash", {"command": "cd ~ && cat .netrc"}))
+    )
 
 
 def _fake_zstd(tmp_path: Path, exit_code: int) -> Path:
@@ -552,10 +712,16 @@ def test_zstd_failure_keeps_the_real_quarantine_reason(tmp_path, no_git, monkeyp
     monkeypatch.setitem(sys.modules, "zstandard", None)
     monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
     sessions = home / ".codex" / "sessions"
-    write(sessions / "rollout-2026-12-16-aaaa0001.jsonl.zst", [codex_call(["cat", "/x/.env"]), *benign_lines()])
+    write(
+        sessions / "rollout-2026-12-16-aaaa0001.jsonl.zst",
+        [codex_call(["cat", "/x/.env"]), *benign_lines()],
+    )
     write(sessions / "rollout-2026-12-16-aaaa0002.jsonl.zst", benign_lines())
     report = sr.run([home], out)
-    assert report["harnesses"]["codex"]["quarantine_kinds"] == {"credential_file_read": 1, "unparsable": 1}
+    assert report["harnesses"]["codex"]["quarantine_kinds"] == {
+        "credential_file_read": 1,
+        "unparsable": 1,
+    }
 
 
 def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeypatch):
@@ -580,12 +746,17 @@ def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeyp
             raise io.UnsupportedOperation("readline")
 
     fake = types.SimpleNamespace(
-        ZstdDecompressor=lambda: types.SimpleNamespace(stream_reader=lambda raw: NoReadline(raw))
+        ZstdDecompressor=lambda: types.SimpleNamespace(
+            stream_reader=lambda raw: NoReadline(raw)
+        )
     )
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", fake)
     home, out = make_layout(tmp_path)
-    write(home / ".codex" / "sessions" / "rollout-2026-12-16-bbbb0001.jsonl.zst", [claude_line(secret_text())])
+    write(
+        home / ".codex" / "sessions" / "rollout-2026-12-16-bbbb0001.jsonl.zst",
+        [claude_line(secret_text())],
+    )
     report = sr.run([home], out)
     assert report["harnesses"]["codex"]["redacted"] == 1
     assert leaked(all_output_text(out)) == []

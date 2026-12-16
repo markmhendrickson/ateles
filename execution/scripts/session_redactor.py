@@ -68,7 +68,15 @@ DEFAULT_OUTPUT = Path("~/.ateles-work/session-capture/redacted")
 MAX_LINE_BYTES = 32 * 1024 * 1024
 READ_CHUNK = 1024 * 1024
 
-NETWORK_MODULES = ("socket", "ssl", "http", "http.client", "urllib.request", "requests", "httpx")
+NETWORK_MODULES = (
+    "socket",
+    "ssl",
+    "http",
+    "http.client",
+    "urllib.request",
+    "requests",
+    "httpx",
+)
 
 HARNESSES = ("claude", "cursor", "codex", "unknown")
 
@@ -102,7 +110,9 @@ def load_credential_globs(path: Path = CREDENTIAL_GUARD) -> tuple[str, ...]:
     try:
         globs = _literal_assignment(path, "CREDENTIAL_PATH_GLOBS")
     except (OSError, SyntaxError, ValueError) as exc:
-        raise RedactorError(f"credential path list unreadable ({type(exc).__name__})") from None
+        raise RedactorError(
+            f"credential path list unreadable ({type(exc).__name__})"
+        ) from None
     if not globs or not all(isinstance(g, str) and g for g in globs):
         raise RedactorError("credential path list is empty or malformed")
     return tuple(globs)
@@ -114,7 +124,11 @@ def load_template_suffixes(path: Path = CREDENTIAL_TEMPLATES) -> tuple[str, ...]
         suffixes = tuple(_literal_assignment(path, "PLACEHOLDER_TEMPLATE_SUFFIXES"))
     except Exception:  # noqa: BLE001 - fail closed, like the guard itself
         return ()
-    return suffixes if all(isinstance(s, str) and s.startswith(".") for s in suffixes) else ()
+    return (
+        suffixes
+        if all(isinstance(s, str) and s.startswith(".") for s in suffixes)
+        else ()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +151,11 @@ class Detector:
 def _luhn_ok(text: str) -> bool:
     digits = [int(c) for c in text if c.isdigit()]
     # Card networks issue from 2-6; a leading 1 is most often a timestamp.
-    if not 13 <= len(digits) <= 19 or len(set(digits)) == 1 or digits[0] not in (2, 3, 4, 5, 6):
+    if (
+        not 13 <= len(digits) <= 19
+        or len(set(digits)) == 1
+        or digits[0] not in (2, 3, 4, 5, 6)
+    ):
         return False
     total = 0
     for i, d in enumerate(reversed(digits)):
@@ -162,7 +180,11 @@ def _iban_ok(text: str) -> bool:
 
 
 def _base58_mixed(text: str) -> bool:
-    return any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text)
+    return (
+        any(c.isdigit() for c in text)
+        and any(c.isupper() for c in text)
+        and any(c.islower() for c in text)
+    )
 
 
 DETECTORS: tuple[Detector, ...] = (
@@ -170,37 +192,77 @@ DETECTORS: tuple[Detector, ...] = (
         "private_key",
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)",
-            re.S,
+            re.DOTALL,
         ),
     ),
-    Detector("url_credentials", re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://([^\s/@:\"'<>]+:[^\s/@\"'<>]+)@"), 1),
-    Detector("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    Detector("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,})")),
-    Detector("cloud_key", re.compile(r"\b(?:(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})")),
+    Detector(
+        "url_credentials",
+        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://([^\s/@:\"'<>]+:[^\s/@\"'<>]+)@"),
+        1,
+    ),
+    Detector(
+        "jwt",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    ),
+    Detector(
+        "github_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,})"),
+    ),
+    Detector(
+        "cloud_key",
+        re.compile(
+            r"\b(?:(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})"
+        ),
+    ),
     Detector(
         "slack_token",
-        re.compile(r"\b(?:xox[abposr]-[A-Za-z0-9-]{10,}|hooks\.slack\.com/services/[A-Za-z0-9_/-]{10,})"),
+        re.compile(
+            r"\b(?:xox[abposr]-[A-Za-z0-9-]{10,}|hooks\.slack\.com/services/[A-Za-z0-9_/-]{10,})"
+        ),
     ),
-    Detector("stripe_key", re.compile(r"\b(?:sk|pk|rk|whsec)_(?:live|test)_[A-Za-z0-9_-]{12,}")),
+    Detector(
+        "stripe_key",
+        re.compile(r"\b(?:sk|pk|rk|whsec)_(?:live|test)_[A-Za-z0-9_-]{12,}"),
+    ),
     Detector("ai_api_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")),
     Detector(
         "auth_header",
         re.compile(
             r"(?i)\b(?:proxy-)?authorization\b[\"']?\s*[:=]\s*[\"']?"
-            r"(?:(?:bearer|basic|token|digest|bot)\s+)?(" + _NOT_MARKER + r"[^\s\"',;]{8,})"
+            r"(?:(?:bearer|basic|token|digest|bot)\s+)?("
+            + _NOT_MARKER
+            + r"[^\s\"',;]{8,})"
         ),
         1,
     ),
-    Detector("cookie_header", re.compile(r"(?i)\b(?:set-)?cookie\b[\"']?\s*:\s*(" + _NOT_MARKER + r"[^\s\"'][^\r\n\"']*)"), 1),
-    Detector("bearer_token", re.compile(r"(?i)\bbearer\s+(" + _NOT_MARKER + r"[A-Za-z0-9._~+/=-]{16,})"), 1),
+    Detector(
+        "cookie_header",
+        re.compile(
+            r"(?i)\b(?:set-)?cookie\b[\"']?\s*:\s*("
+            + _NOT_MARKER
+            + r"[^\s\"'][^\r\n\"']*)"
+        ),
+        1,
+    ),
+    Detector(
+        "bearer_token",
+        re.compile(r"(?i)\bbearer\s+(" + _NOT_MARKER + r"[A-Za-z0-9._~+/=-]{16,})"),
+        1,
+    ),
     Detector(
         "env_secret",
         re.compile(
             # Starts at the secret word (a whole segment of the name, so
             # "monkey" and "keyboard" do not count): scanning from every
             # possible name start was the slowest pattern by far.
-            r"(?i)(?:(?<=[_-])|(?<![A-Za-z0-9]))" + _SECRET_WORDS + r"S?(?:[_-][A-Za-z0-9]+)*"
-            r"[\"']?\s*[:=]\s*(?:\"(" + _NOT_MARKER + r"[^\"\r\n]{4,})\"|'(" + _NOT_MARKER + r"[^'\r\n]{4,})'"
+            r"(?i)(?:(?<=[_-])|(?<![A-Za-z0-9]))"
+            + _SECRET_WORDS
+            + r"S?(?:[_-][A-Za-z0-9]+)*"
+            r"[\"']?\s*[:=]\s*(?:\"("
+            + _NOT_MARKER
+            + r"[^\"\r\n]{4,})\"|'("
+            + _NOT_MARKER
+            + r"[^'\r\n]{4,})'"
             r"|(" + _NOT_MARKER + r"[^\s\"',;}{)]{4,}))"
         ),
         -1,
@@ -218,10 +280,17 @@ DETECTORS: tuple[Detector, ...] = (
         0,
         _iban_ok,
     ),
-    Detector("card_number", re.compile(r"(?<![\d.])\d(?:[ -]?\d){12,18}(?![\d.])"), 0, _luhn_ok),
+    Detector(
+        "card_number",
+        re.compile(r"(?<![\d.])\d(?:[ -]?\d){12,18}(?![\d.])"),
+        0,
+        _luhn_ok,
+    ),
     Detector(
         "crypto_address",
-        re.compile(r"\b(?:bc1[ac-hj-np-z02-9]{25,87}|0x[a-fA-F0-9]{40}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"),
+        re.compile(
+            r"\b(?:bc1[ac-hj-np-z02-9]{25,87}|0x[a-fA-F0-9]{40}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"
+        ),
         0,
         lambda t: not t[0] in "13" or _base58_mixed(t),
     ),
@@ -277,7 +346,9 @@ def _hits(detector: Detector, text: str):
     marker never becomes, or hides, a value: ``[REDACTED:x_token:1a2b3c4d]``
     reads as a name and a value to the secret-assignment pattern otherwise.
     """
-    markers = [m.span() for m in MARKER_RE.finditer(text)] if "[REDACTED:" in text else []
+    markers = (
+        [m.span() for m in MARKER_RE.finditer(text)] if "[REDACTED:" in text else []
+    )
     starts = [m[0] for m in markers]
     for match in detector.pattern.finditer(text):
         span = _value_span(detector, match)
@@ -350,7 +421,11 @@ def high_entropy_run(text: str, stats: Counter | None = None) -> bool:
             if stats is not None:
                 stats["hex_runs_exempted"] += 1
             continue
-        if not (any(c.isdigit() for c in run) and any(c.isupper() for c in run) and any(c.islower() for c in run)):
+        if not (
+            any(c.isdigit() for c in run)
+            and any(c.isupper() for c in run)
+            and any(c.islower() for c in run)
+        ):
             continue
         if _entropy(run) >= 0.85 * math.log2(min(len(run), 64)):
             return True
@@ -371,7 +446,13 @@ def second_pass(text: str, stats: Counter | None = None) -> str | None:
 # Credential-file reads in tool calls.
 # ---------------------------------------------------------------------------
 
-_TOOL_CALL_TYPES = {"tool_use", "function_call", "tool_call", "custom_tool_call", "server_tool_use"}
+_TOOL_CALL_TYPES = {
+    "tool_use",
+    "function_call",
+    "tool_call",
+    "custom_tool_call",
+    "server_tool_use",
+}
 _TOOL_INPUT_KEYS = ("input", "arguments", "args", "parameters", "params")
 _TOKEN_SPLIT = re.compile(r"[\s\"'`;|&<>()=,]+")
 
@@ -385,7 +466,10 @@ class CredentialMatcher:
     def is_credential_path(self, token: str) -> bool:
         if not token or len(token) > 4096:
             return False
-        forms = {token, token.replace("~", self.home, 1) if token.startswith("~") else token}
+        forms = {
+            token,
+            token.replace("~", self.home, 1) if token.startswith("~") else token,
+        }
         if not token.startswith(("/", "~")):
             # A bare or relative name (read after a ``cd``) has no directory
             # in front of it for a glob like ``*/.claude.json`` to match.
@@ -418,7 +502,9 @@ class CredentialMatcher:
     def _tool_inputs(self, obj):
         if isinstance(obj, dict):
             is_call = obj.get("type") in _TOOL_CALL_TYPES or (
-                "name" in obj and any(k in obj for k in _TOOL_INPUT_KEYS) and "content" not in obj
+                "name" in obj
+                and any(k in obj for k in _TOOL_INPUT_KEYS)
+                and "content" not in obj
             )
             if is_call:
                 for key in _TOOL_INPUT_KEYS:
@@ -469,7 +555,9 @@ def discover(inputs: list[Path]) -> list[Path]:
         elif item.is_dir():
             for root, dirs, files in os.walk(item):
                 dirs.sort()
-                found.extend(Path(root) / f for f in sorted(files) if is_transcript(Path(f)))
+                found.extend(
+                    Path(root) / f for f in sorted(files) if is_transcript(Path(f))
+                )
         else:
             raise RedactorError("an input path does not exist")
     return found
@@ -477,7 +565,9 @@ def discover(inputs: list[Path]) -> list[Path]:
 
 def session_id(path: Path) -> str:
     stem = path.name.removesuffix(".zst").removesuffix(".jsonl")
-    digest = hashlib.sha256(str(path.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
+    digest = hashlib.sha256(
+        str(path.resolve()).encode("utf-8", "surrogatepass")
+    ).hexdigest()
     if re.fullmatch(r"[A-Za-z0-9_-]{8,100}", stem):
         return f"{stem}-{digest[:8]}"
     return f"h-{digest[:16]}"
@@ -499,7 +589,7 @@ def _zstd_stream(path: Path):
     try:
         import zstandard  # type: ignore[import-not-found]
 
-        raw = open(path, "rb")
+        raw = open(path, "rb")  # noqa: SIM115 - closed by the returned closer
         # The raw decompression reader has no readline; buffer it.
         stream = io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(raw))
 
@@ -514,7 +604,10 @@ def _zstd_stream(path: Path):
     if binary is None:
         raise ZstdUnavailable()
     proc = subprocess.Popen(
-        [binary, "-dc", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+        [binary, "-dc", "--", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
     )
 
     def close(complete):
@@ -530,7 +623,7 @@ def _zstd_stream(path: Path):
 def open_stream(path: Path):
     if path.name.endswith(".zst"):
         return _zstd_stream(path)
-    stream = open(path, "rb")
+    stream = open(path, "rb")  # noqa: SIM115 - closed by the returned closer
     return stream, lambda complete: stream.close()
 
 
@@ -563,7 +656,12 @@ SECRET_KEY_RE = re.compile(r"(?i)(?:^|[_-])" + _SECRET_WORDS + r"S?(?:$|[_-])")
 
 def _secret_value(key, value) -> bool:
     """A string stored under a secret-like key, as in ``{"DB_PASSWORD": "..."}``."""
-    return isinstance(key, str) and isinstance(value, str) and len(value) >= 4 and bool(SECRET_KEY_RE.search(key))
+    return (
+        isinstance(key, str)
+        and isinstance(value, str)
+        and len(value) >= 4
+        and bool(SECRET_KEY_RE.search(key))
+    )
 
 
 def _walk_redact(obj, counts: Counter):
@@ -620,7 +718,9 @@ class SessionResult:
     stats: Counter = field(default_factory=Counter)
 
 
-def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher) -> SessionResult:
+def redact_session(
+    path: Path, out_path: Path | None, matcher: CredentialMatcher
+) -> SessionResult:
     """Redact one transcript to ``out_path`` (None: count only, keep nothing).
 
     The copy is written to a temporary file beside its destination and moved
@@ -638,7 +738,9 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
             return result
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp = tempfile.mkstemp(dir=out_path.parent, prefix=".partial-", suffix=".jsonl")
+            fd, tmp = tempfile.mkstemp(
+                dir=out_path.parent, prefix=".partial-", suffix=".jsonl"
+            )
             sink = os.fdopen(fd, "wb")
         parsed_any = False
         complete = False
@@ -657,20 +759,30 @@ def redact_session(path: Path, out_path: Path | None, matcher: CredentialMatcher
                 if obj is not None or raw.strip() == b"null":
                     parsed_any = True
                     if matcher.reads_credential(obj):
-                        result.status, result.kind = "quarantined", "credential_file_read"
+                        result.status, result.kind = (
+                            "quarantined",
+                            "credential_file_read",
+                        )
                         return result
                     clean = _walk_redact(obj, result.redactions)
                     if _residual_secret_value(clean):
-                        result.status, result.kind = "quarantined", "residual_env_secret"
+                        result.status, result.kind = (
+                            "quarantined",
+                            "residual_env_secret",
+                        )
                         return result
                     for text in _walk_strings(clean):
                         kind = second_pass(text, result.stats)
                         if kind:
                             result.status, result.kind = "quarantined", kind
                             return result
-                    out = json.dumps(clean, ensure_ascii=False).encode("utf-8", "surrogatepass")
+                    out = json.dumps(clean, ensure_ascii=False).encode(
+                        "utf-8", "surrogatepass"
+                    )
                 else:
-                    text = redact_text(raw.decode("utf-8", "replace").rstrip("\r\n"), result.redactions)
+                    text = redact_text(
+                        raw.decode("utf-8", "replace").rstrip("\r\n"), result.redactions
+                    )
                     kind = second_pass(text, result.stats)
                     if kind:
                         result.status, result.kind = "quarantined", kind
@@ -797,17 +909,27 @@ def run(
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
         for kind, n in result.redactions.items():
-            bucket["redactions_by_kind"][kind] = bucket["redactions_by_kind"].get(kind, 0) + n
+            bucket["redactions_by_kind"][kind] = (
+                bucket["redactions_by_kind"].get(kind, 0) + n
+            )
         if result.status == "redacted":
             bucket["redacted"] += 1
         elif result.status == "quarantined":
             bucket["quarantined"] += 1
-            bucket["quarantine_kinds"][result.kind] = bucket["quarantine_kinds"].get(result.kind, 0) + 1
-            report["quarantined_sessions"].append({"harness": harness, "session_id": sid, "kind": result.kind})
+            bucket["quarantine_kinds"][result.kind] = (
+                bucket["quarantine_kinds"].get(result.kind, 0) + 1
+            )
+            report["quarantined_sessions"].append(
+                {"harness": harness, "session_id": sid, "kind": result.kind}
+            )
         else:
             bucket["skipped"] += 1
-            bucket["skip_kinds"][result.kind] = bucket["skip_kinds"].get(result.kind, 0) + 1
-    if any(b["skip_kinds"].get("zstd_unavailable") for b in report["harnesses"].values()):
+            bucket["skip_kinds"][result.kind] = (
+                bucket["skip_kinds"].get(result.kind, 0) + 1
+            )
+    if any(
+        b["skip_kinds"].get("zstd_unavailable") for b in report["harnesses"].values()
+    ):
         report["notices"].append(
             "zstd_unavailable: .zst transcripts were skipped; install the zstd binary or the zstandard module"
         )
@@ -838,9 +960,13 @@ def format_report(report: dict) -> str:
             f"lines={b['lines']} lines_unparsable={b['lines_unparsable']} wall_time_s={b['wall_time_s']}"
         )
         if b["quarantine_kinds"]:
-            lines.append(f"  quarantine_kinds={json.dumps(b['quarantine_kinds'], sort_keys=True)}")
+            lines.append(
+                f"  quarantine_kinds={json.dumps(b['quarantine_kinds'], sort_keys=True)}"
+            )
         if b["redactions_by_kind"]:
-            lines.append(f"  redactions_by_kind={json.dumps(b['redactions_by_kind'], sort_keys=True)}")
+            lines.append(
+                f"  redactions_by_kind={json.dumps(b['redactions_by_kind'], sort_keys=True)}"
+            )
     for q in report["quarantined_sessions"]:
         lines.append(f"quarantined: {q['kind']} {q['session_id']}")
     lines.extend(f"notice: {n}" for n in report["notices"])
@@ -850,18 +976,37 @@ def format_report(report: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("inputs", nargs="+", type=Path, help="transcript files or folders of them")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help=f"default {DEFAULT_OUTPUT}")
-    parser.add_argument("--sample", type=int, default=None, help="process N random sessions only")
+    parser.add_argument(
+        "inputs", nargs="+", type=Path, help="transcript files or folders of them"
+    )
+    parser.add_argument(
+        "--output", type=Path, default=DEFAULT_OUTPUT, help=f"default {DEFAULT_OUTPUT}"
+    )
+    parser.add_argument(
+        "--sample", type=int, default=None, help="process N random sessions only"
+    )
     parser.add_argument("--seed", type=int, default=None, help="seed for --sample")
-    parser.add_argument("--counts-only", action="store_true", help="keep no redacted copies, only the report")
+    parser.add_argument(
+        "--counts-only",
+        action="store_true",
+        help="keep no redacted copies, only the report",
+    )
     args = parser.parse_args(argv)
     loaded = network_modules_loaded()
     if loaded:
-        print(f"refusing to run: network module loaded ({', '.join(loaded)})", file=sys.stderr)
+        print(
+            f"refusing to run: network module loaded ({', '.join(loaded)})",
+            file=sys.stderr,
+        )
         return 2
     try:
-        report = run(args.inputs, args.output, sample=args.sample, seed=args.seed, counts_only=args.counts_only)
+        report = run(
+            args.inputs,
+            args.output,
+            sample=args.sample,
+            seed=args.seed,
+            counts_only=args.counts_only,
+        )
         output = check_output_dir(args.output, args.inputs)
         target = write_report(report, output)
     except RedactorError as exc:
