@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import os
 import random
@@ -287,7 +288,7 @@ def test_slipped_secret_quarantines_whole_session_and_writes_nothing(
     bucket = report["harnesses"]["claude"]
     assert (bucket["quarantined"], bucket["redacted"]) == (1, 0)
     assert bucket["quarantine_kinds"] == {"high_entropy": 1}
-    assert [p for p in out.rglob("*") if p.is_file()] == []
+    assert _copies(out) == []
     entry = report["quarantined_sessions"][0]
     assert set(entry) == {"harness", "session_id", "kind"}
     assert entry["session_id"].startswith("11111111-aaaa-")
@@ -322,7 +323,7 @@ def test_credential_file_read_quarantines_without_output(tmp_path, no_git, line)
     assert report["harnesses"]["codex"]["quarantine_kinds"] == {
         "credential_file_read": 1
     }
-    assert [p for p in out.rglob("*") if p.is_file()] == []
+    assert _copies(out) == []
 
 
 def test_template_and_tool_result_mentions_are_not_credential_reads():
@@ -442,7 +443,7 @@ def test_run_redacts_each_harness_and_leaves_originals_untouched(
     ]
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in sessions}
     report = sr.run([home], out)
-    target = sr.write_report(report, out)
+    target = out / sr.REPORT_NAME
     for name in ("claude", "cursor", "codex"):
         bucket = report["harnesses"][name]
         assert (bucket["sessions_seen"], bucket["redacted"], bucket["quarantined"]) == (
@@ -613,7 +614,8 @@ def test_cli_prints_counts_only(tmp_path):
     assert "claude: seen=1 redacted=1 quarantined=0" in result.stdout
     assert leaked(result.stdout + result.stderr) == []
     assert str(tmp_path) not in result.stdout + result.stderr
-    assert len(list(out.glob("report-*.json"))) == 1
+    assert sorted(p.name for p in out.iterdir()) == ["claude", sr.REPORT_NAME]
+    assert f"report written: out/{sr.REPORT_NAME}" in result.stdout
 
 
 # Printed by the child as its own peak, in bytes. Linux keeps ru_maxrss across
@@ -778,7 +780,12 @@ def test_zstandard_reader_without_readline_is_buffered(tmp_path, no_git, monkeyp
 
 
 def _copies(out: Path) -> list[Path]:
-    return sorted(p for p in out.rglob("*") if p.is_file() and "report-" not in p.name)
+    """Every file a run left besides its report, partial copies included."""
+    if not out.exists():
+        return []
+    return sorted(
+        p for p in out.rglob("*") if p.is_file() and p.name != sr.REPORT_NAME
+    )
 
 
 def _claude_session(home: Path, name: str = "rerun001-copy.jsonl") -> Path:
@@ -790,19 +797,162 @@ def _append(path: Path, line: str) -> None:
         handle.write(line + "\n")
 
 
+# Review round 2: each run writes only into a folder of its own.
+
+
+@pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
+def test_a_used_output_folder_is_refused_before_any_input_is_read(
+    tmp_path, no_git, monkeypatch, counts_only
+):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    sr.run([home], out)
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    def no_reading(inputs):
+        raise AssertionError("an input was read")
+
+    monkeypatch.setattr(sr, "discover", no_reading)
+    with pytest.raises(sr.RedactorError, match="not empty"):
+        sr.run([home], out, counts_only=counts_only)
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+
+def test_counts_only_after_a_full_run_leaves_no_redacted_content(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    assert sr.run([home], out)["harnesses"]["claude"]["redacted"] == 1
+    assert len(_copies(out)) == 1
+    second = tmp_path / "second"
+    report = sr.run([home], second, counts_only=True)
+    assert report["harnesses"]["claude"]["redacted"] == 1
+    # Only the report: no copy, no partial, not even a harness folder.
+    assert [p.name for p in second.iterdir()] == [sr.REPORT_NAME]
+
+
+def test_an_empty_real_directory_is_accepted_as_the_output(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    out.mkdir()
+    assert sr.run([home], out)["harnesses"]["claude"]["redacted"] == 1
+    assert len(_copies(out)) == 1
+
+
+@pytest.mark.parametrize(
+    "shape", ["link-to-empty-dir", "dangling-link", "file", "stray-file"]
+)
+def test_an_output_that_is_not_new_or_an_empty_real_directory_is_refused(
+    tmp_path, no_git, shape
+):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if shape == "link-to-empty-dir":
+        out.symlink_to(elsewhere, target_is_directory=True)
+    elif shape == "dangling-link":
+        out.symlink_to(tmp_path / "absent")
+    elif shape == "file":
+        out.write_text("x", encoding="utf-8")
+    else:
+        out.mkdir()
+        (out / ".hidden").write_text("x", encoding="utf-8")
+    with pytest.raises(sr.RedactorError):
+        sr.run([home], out)
+    assert list(elsewhere.iterdir()) == []
+    assert not (tmp_path / "absent").exists()
+
+
+def test_default_output_is_a_new_folder_per_run(tmp_path, no_git, monkeypatch):
+    home, _ = make_layout(tmp_path)
+    _claude_session(home)
+    root = tmp_path / "root"
+    monkeypatch.setattr(sr, "DEFAULT_ROOT", root)
+    monkeypatch.setattr(sr, "network_modules_loaded", lambda: [])  # conftest loads one
+    assert sr.main([str(home)]) == 0
+    assert sr.main([str(home), "--counts-only"]) == 0
+    runs = sorted(root.iterdir())
+    assert len(runs) == 2 and all(p.name.startswith("run-") for p in runs)
+    assert all(oct(p.stat().st_mode & 0o777) == "0o700" for p in runs)
+    contents = sorted(sorted(c.name for c in p.iterdir()) for p in runs)
+    assert contents == [["claude", sr.REPORT_NAME], [sr.REPORT_NAME]]
+
+
+def _plant_after_claim(monkeypatch, plant):
+    """Run ``plant(folder_path)`` right after the run opens its folder."""
+    real = sr.RunFolder.claim.__func__
+
+    def claim(cls, path):
+        folder = real(cls, path)
+        plant(path)
+        return folder
+
+    monkeypatch.setattr(sr.RunFolder, "claim", classmethod(claim))
+
+
+@pytest.mark.parametrize("planted", ["harness-folder", "report"])
+def test_a_link_planted_after_the_checks_is_never_written_through(
+    tmp_path, no_git, monkeypatch, planted
+):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    target_file = tmp_path / "target.txt"
+    target_file.write_text("untouched", encoding="utf-8")
+
+    def plant(path):
+        if planted == "report":
+            (path / sr.REPORT_NAME).symlink_to(target_file)
+        else:
+            (path / "claude").symlink_to(target_dir, target_is_directory=True)
+
+    _plant_after_claim(monkeypatch, plant)
+    expected = FileExistsError if planted == "report" else sr.RedactorError
+    with pytest.raises(expected):
+        sr.run([home], out)
+    assert list(target_dir.iterdir()) == []
+    assert target_file.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.parametrize("planted", ["partial", "copy"])
+def test_an_existing_name_inside_the_harness_folder_is_never_overwritten(
+    tmp_path, no_git, monkeypatch, planted
+):
+    home, out = make_layout(tmp_path)
+    session = _claude_session(home)
+    target = tmp_path / "target.txt"
+    target.write_text("untouched", encoding="utf-8")
+    name = sr.session_id(session) + ".jsonl"
+    link = name if planted == "copy" else sr.PARTIAL_PREFIX + name
+    real = sr.RunFolder.subfolder
+
+    def subfolder(self, harness):
+        fd = real(self, harness)
+        if not (out / harness / link).is_symlink():
+            (out / harness / link).symlink_to(target)
+        return fd
+
+    monkeypatch.setattr(sr.RunFolder, "subfolder", subfolder)
+    report = sr.run([home], out)
+    bucket = report["harnesses"]["claude"]
+    assert (bucket["redacted"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"error_FileExistsError": 1}
+    assert target.read_text(encoding="utf-8") == "untouched"
+    # Only the planted link is left: the run's own partial was removed.
+    assert [p.name for p in (out / "claude").iterdir()] == [link]
+
+
 @pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
 @pytest.mark.parametrize(
     "spoil",
     ["slipped_secret", "credential_read", "unparsable", "error"],
 )
-def test_rerun_with_a_non_success_outcome_leaves_no_earlier_copy(
+def test_a_non_success_outcome_leaves_no_copy(
     tmp_path, no_git, monkeypatch, spoil, counts_only
 ):
     home, out = make_layout(tmp_path)
     session = _claude_session(home)
-    first = sr.run([home], out)
-    assert first["harnesses"]["claude"]["redacted"] == 1
-    assert len(_copies(out)) == 1
     if spoil == "slipped_secret":
         _append(session, claude_line(f"output: {slipped_secret()}"))
     elif spoil == "credential_read":
@@ -815,20 +965,17 @@ def test_rerun_with_a_non_success_outcome_leaves_no_earlier_copy(
             raise RuntimeError("synthetic")
 
         monkeypatch.setattr(sr, "_walk_redact", boom)
-    second = sr.run([home], out, counts_only=counts_only)
-    bucket = second["harnesses"]["claude"]
+    report = sr.run([home], out, counts_only=counts_only)
+    bucket = report["harnesses"]["claude"]
     assert (bucket["redacted"], bucket["quarantined"]) == (0, 1)
     assert _copies(out) == []
+    assert (out / sr.REPORT_NAME).exists()
 
 
 @pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
-def test_interrupted_session_leaves_no_earlier_copy(
-    tmp_path, no_git, monkeypatch, counts_only
-):
+def test_interrupted_session_leaves_no_copy(tmp_path, no_git, monkeypatch, counts_only):
     home, out = make_layout(tmp_path)
     _claude_session(home)
-    sr.run([home], out)
-    assert len(_copies(out)) == 1
 
     def interrupt(obj, counts):
         raise KeyboardInterrupt
@@ -837,72 +984,168 @@ def test_interrupted_session_leaves_no_earlier_copy(
     with pytest.raises(KeyboardInterrupt):
         sr.run([home], out, counts_only=counts_only)
     assert _copies(out) == []
+    # An unfinished run leaves no report, which marks its folder unusable.
+    assert not (out / sr.REPORT_NAME).exists()
 
 
 @pytest.mark.parametrize("counts_only", [False, True], ids=["full", "counts-only"])
-def test_skipped_session_leaves_no_earlier_copy(
-    tmp_path, no_git, monkeypatch, counts_only
-):
+def test_skipped_session_leaves_no_copy(tmp_path, no_git, monkeypatch, counts_only):
     home, out = make_layout(tmp_path)
-    fake = _fake_zstd(tmp_path, 0)
     monkeypatch.setitem(sys.modules, "compression", None)
     monkeypatch.setitem(sys.modules, "zstandard", None)
-    monkeypatch.setattr(sr.shutil, "which", lambda name: str(fake))
+    monkeypatch.setattr(sr.shutil, "which", lambda name: None)
     write(
         home / ".codex" / "sessions" / "rollout-2026-12-16-ffff0001.jsonl.zst",
         benign_lines(),
     )
-    assert sr.run([home], out)["harnesses"]["codex"]["redacted"] == 1
-    assert len(_copies(out)) == 1
-    monkeypatch.setattr(sr.shutil, "which", lambda name: None)
     report = sr.run([home], out, counts_only=counts_only)
     assert report["harnesses"]["codex"]["skip_kinds"] == {"zstd_unavailable": 1}
     assert _copies(out) == []
 
 
-def test_partial_copy_left_by_a_killed_run_is_removed(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
-    _claude_session(home)
-    stale = out / "claude" / ".partial-killed.jsonl"
-    stale.parent.mkdir(parents=True)
-    stale.write_text("{}\n", encoding="utf-8")
-    sr.run([home], out, counts_only=True)
-    assert not stale.exists()
+class _CloseRaises(io.BufferedWriter):
+    """A copy whose close flushes and closes the file, then raises."""
+
+    def close(self):
+        super().close()
+        raise OSError("synthetic close failure")
 
 
-def test_an_earlier_copy_that_cannot_be_removed_fails_the_run(
-    tmp_path, no_git, monkeypatch, capsys
+@pytest.mark.parametrize("outcome", ["would-pass", "quarantined", "interrupted"])
+def test_a_close_that_raises_still_removes_the_partial_copy(
+    tmp_path, no_git, monkeypatch, outcome
 ):
     home, out = make_layout(tmp_path)
     session = _claude_session(home)
-    sr.run([home], out)
+    if outcome == "quarantined":
+        _append(session, claude_line(f"output: {slipped_secret()}"))
+    elif outcome == "interrupted":
+
+        def interrupt(obj, counts):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(sr, "_walk_redact", interrupt)
+    monkeypatch.setattr(sr, "_open_sink", lambda fd: _CloseRaises(io.FileIO(fd, "wb")))
+    if outcome == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            sr.run([home], out)
+        assert _copies(out) == []
+        return
+    report = sr.run([home], out)
+    bucket = report["harnesses"]["claude"]
+    assert (bucket["redacted"], bucket["quarantined"], bucket["bytes_out"]) == (0, 1, 0)
+    expected = "error_OSError" if outcome == "would-pass" else "high_entropy"
+    assert bucket["quarantine_kinds"] == {expected: 1}
+    assert report["partial_copies_left"] == 0
+    assert _copies(out) == []
+
+
+def test_a_partial_copy_that_cannot_be_removed_fails_the_run(
+    tmp_path, no_git, monkeypatch
+):
+    home, out = make_layout(tmp_path)
+    session = _claude_session(home)
     _append(session, claude_line(f"output: {slipped_secret()}"))
     real_unlink = os.unlink
 
     def refuse(path, *args, **kwargs):
-        if str(path).endswith(".jsonl") and os.path.lexists(path):
+        if str(path).startswith(sr.PARTIAL_PREFIX):
             raise PermissionError("synthetic")
         return real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(sr.os, "unlink", refuse)
     report = sr.run([home], out)
     assert report["harnesses"]["claude"]["redacted"] == 0
-    assert report["stale_copies_left"] == 1
-    assert any(n.startswith("stale_copies_left") for n in report["notices"])
+    assert report["partial_copies_left"] == 1
+    assert any(n.startswith("partial_copies_left") for n in report["notices"])
     monkeypatch.setattr(sr, "run", lambda *a, **k: report)
     monkeypatch.setattr(sr, "network_modules_loaded", lambda: [])  # conftest loads one
-    assert sr.main([str(home), "--output", str(out)]) == 1
+    assert sr.main([str(home), "--output", str(tmp_path / "unused")]) == 1
 
 
-def test_successful_rerun_replaces_the_earlier_copy(tmp_path, no_git):
-    home, out = make_layout(tmp_path)
+def test_two_runs_each_hold_only_their_own_copies(tmp_path, no_git):
+    home, _ = make_layout(tmp_path)
     session = _claude_session(home)
-    sr.run([home], out)
+    first, second = tmp_path / "first", tmp_path / "second"
+    sr.run([home], first)
     _append(session, claude_line("one more ordinary line"))
-    report = sr.run([home], out)
-    assert report["harnesses"]["claude"]["redacted"] == 1
-    (copy,) = _copies(out)
-    assert len(copy.read_text(encoding="utf-8").splitlines()) == len(benign_lines()) + 1
+    assert sr.run([home], second)["harnesses"]["claude"]["redacted"] == 1
+    (old,) = _copies(first)
+    (new,) = _copies(second)
+    assert len(old.read_text(encoding="utf-8").splitlines()) == len(benign_lines())
+    assert len(new.read_text(encoding="utf-8").splitlines()) == len(benign_lines()) + 1
+
+
+# Review round 2: values loaded from another file must have the right shape.
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '"~/.netrc"',
+        "{'~/.netrc'}",
+        "{'~/.netrc': 1}",
+        "None",
+        "3",
+        "[]",
+        "()",
+        "['']",
+        "['~/.netrc', '']",
+        "['~/.netrc', 3]",
+        "[['~/.netrc']]",
+        "b'~/.netrc'",
+    ],
+    ids=[
+        "bare-string",
+        "set",
+        "dict",
+        "none",
+        "int",
+        "empty-list",
+        "empty-tuple",
+        "empty-string-item",
+        "one-empty-item",
+        "non-string-item",
+        "nested-list",
+        "bytes",
+    ],
+)
+def test_a_malformed_credential_path_list_refuses_to_run(tmp_path, value):
+    guard = tmp_path / "guard.py"
+    guard.write_text(f"CREDENTIAL_PATH_GLOBS = {value}\n", encoding="utf-8")
+    with pytest.raises(sr.RedactorError, match="malformed"):
+        sr.load_credential_globs(guard)
+
+
+@pytest.mark.parametrize("value", ["['~/.netrc', '*.env']", "('~/.netrc', '*.env')"])
+def test_a_list_or_tuple_of_credential_paths_is_accepted(tmp_path, value):
+    guard = tmp_path / "guard.py"
+    guard.write_text(f"CREDENTIAL_PATH_GLOBS = {value}\n", encoding="utf-8")
+    assert sr.load_credential_globs(guard) == ("~/.netrc", "*.env")
+
+
+def test_the_cli_refuses_when_the_credential_path_list_is_a_bare_string(
+    tmp_path, no_git, monkeypatch
+):
+    home, out = make_layout(tmp_path)
+    _claude_session(home)
+    guard = tmp_path / "guard.py"
+    guard.write_text('CREDENTIAL_PATH_GLOBS = "~/.netrc"\n', encoding="utf-8")
+    monkeypatch.setattr(sr.load_credential_globs, "__defaults__", (guard,))
+    monkeypatch.setattr(sr, "network_modules_loaded", lambda: [])  # conftest loads one
+    assert sr.main([str(home), "--output", str(out)]) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['".example"', '"."', "('.',)", "('.example', 'sample')", "{'.example'}", "None"],
+    ids=["bare-string", "bare-dot", "lone-dot", "no-leading-dot", "set", "none"],
+)
+def test_a_malformed_template_suffix_list_exempts_nothing(tmp_path, value):
+    source = tmp_path / "templates.py"
+    source.write_text(f"PLACEHOLDER_TEMPLATE_SUFFIXES = {value}\n", encoding="utf-8")
+    assert sr.load_template_suffixes(source) == ()
 
 
 def _matcher() -> "sr.CredentialMatcher":

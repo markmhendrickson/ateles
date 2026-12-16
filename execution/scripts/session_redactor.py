@@ -954,8 +954,15 @@ def redact_session(
     finished = False  # set only on the one path that ends in a pass
     try:
         if dest is not None:
+            fd = _create_file(dest.dir_fd, PARTIAL_PREFIX + dest.name)
+            # Named only once this run created it: cleanup never removes a
+            # name the run did not create.
             partial = PARTIAL_PREFIX + dest.name
-            sink = _open_sink(_create_file(dest.dir_fd, partial))
+            try:
+                sink = _open_sink(fd)
+            except BaseException:
+                os.close(fd)
+                raise
         try:
             stream, close = open_stream(path)
         except ZstdUnavailable:
@@ -1118,10 +1125,11 @@ def check_output_dir(output: Path, inputs: list[Path]) -> Path:
     return resolved
 
 
-def default_output(root: Path = DEFAULT_ROOT) -> Path:
+def default_output(root: Path | None = None) -> Path:
     """A new timestamped run folder under the default root."""
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    return root.expanduser() / f"run-{stamp}-{os.urandom(3).hex()}"
+    base = (DEFAULT_ROOT if root is None else root).expanduser()
+    return base / f"run-{stamp}-{os.urandom(3).hex()}"
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
