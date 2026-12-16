@@ -251,14 +251,15 @@ DETECTORS: tuple[Detector, ...] = (
     Detector(
         "env_secret",
         re.compile(
-            # Starts at the secret word wherever it sits in the name, so
+            # A name of any length holding a secret word anywhere, so
             # run-together and camel-case names ("APIKEY", "apiKey") count;
             # so do "monkey" and "keyboard", the accepted over-redaction.
-            # Scanning from every possible name start was the slowest pattern
-            # by far, and the bounded name tail keeps each start cheap.
-            r"(?i)"
+            # Linear: one attempt per name start (the lookbehind), a lazy
+            # lookahead for the word, then the name taken possessively, so a
+            # long name full of secret words is not rescanned from each one.
+            r"(?i)(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?"
             + _SECRET_WORDS
-            + r"[A-Za-z0-9_.-]{0,64}"
+            + r")[A-Za-z0-9_.-]++"
             r"[\"']?\s*[:=]\s*(?:\"("
             + _NOT_MARKER
             + r"[^\"\r\n]{4,})\"|'("
@@ -464,7 +465,8 @@ _JSON_SIMPLE_ESCAPES = {"b": " ", "f": " ", "n": "\n", "r": "\n", "t": "\t"}
 _DIR_CHANGE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)\s+[\"']?([^\s;&|)\"']+)")
 # Keys that record a session's or a call's working directory.
 _CWD_KEYS = ("cwd", "workdir", "working_directory")
-MAX_BASES = 64
+# Each directory adds up to three forms (as written, normalized, links followed).
+MAX_BASES = 256
 _FORM_CACHE_LIMIT = 100_000
 
 
@@ -571,12 +573,15 @@ class CredentialMatcher:
                 stack.extend(v for v in item if isinstance(v, (dict, list)))
         return found
 
-    def add_bases(self, bases: set[str], obj) -> None:
-        """Add a line's working directories to a session's, keeping it bounded."""
-        for base in self.bases_from(obj):
-            if len(bases) >= MAX_BASES:
-                bases.pop()
-            bases.add(base)
+    def add_bases(self, bases: set[str], obj) -> bool:
+        """Add a line's working directories to a session's.
+
+        False once the session holds more than MAX_BASES forms: none is ever
+        dropped, since a dropped directory would let a later relative read
+        through, so the caller quarantines instead.
+        """
+        bases.update(self.bases_from(obj))
+        return len(bases) <= MAX_BASES
 
     def _text_bases(self, text: str, bases) -> set[str]:
         local = set(bases)
@@ -929,7 +934,12 @@ def redact_session(
                     result.lines_unparsable += 1
                 if obj is not None or raw.strip() == b"null":
                     parsed_any = True
-                    matcher.add_bases(bases, obj)
+                    if not matcher.add_bases(bases, obj):
+                        result.status, result.kind = (
+                            "quarantined",
+                            "too_many_working_directories",
+                        )
+                        return result
                     if matcher.reads_credential(obj, bases):
                         result.status, result.kind = (
                             "quarantined",

@@ -1053,6 +1053,60 @@ def test_run_together_and_camel_secret_names_are_redacted_when_structured(name):
     assert not sr._residual_secret_value(clean)
 
 
+def test_a_secret_name_of_any_length_is_redacted():
+    name = "MNEMONIC_" + "FOR_THE_COLD_WALLET_" * 6 + "X"
+    for text in (f"{name}={HEX_VALUE}", f'{name}="word word word"'):
+        out = sr.redact_text(text)
+        assert out != text and _hex_absent(out)
+        assert sr.second_pass(text) == "residual_env_secret"
+
+
+def test_a_long_name_full_of_secret_words_is_scanned_in_linear_time():
+    import time
+
+    started = time.monotonic()
+    sr.redact_text("key" * 100_000)
+    sr.second_pass("key" * 100_000 + ": " + HEX_VALUE)
+    # Quadratic rescanning from each word took minutes here.
+    assert time.monotonic() - started < 10
+
+
+def test_an_early_working_directory_is_never_dropped(tmp_path, no_git):
+    home, out = make_layout(tmp_path)
+    first = json.loads(claude_line("start"))
+    first["cwd"] = "/x/.config/sops/age"
+    later = []
+    for i in range(20):
+        line = json.loads(claude_line("moved"))
+        line["cwd"] = f"/work/dir{i:02d}"
+        later.append(json.dumps(line))
+    write(
+        home / ".claude" / "projects" / "proj" / "cwd00002-many.jsonl",
+        [json.dumps(first), *later, claude_tool_use("Bash", {"command": "cat keys.txt"})],
+    )
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["quarantine_kinds"] == {
+        "credential_file_read": 1
+    }
+
+
+def test_too_many_working_directories_quarantine_rather_than_forget(
+    tmp_path, no_git
+):
+    home, out = make_layout(tmp_path)
+    lines = []
+    for i in range(sr.MAX_BASES + 1):
+        line = json.loads(claude_line("moved"))
+        line["cwd"] = f"/work/dir{i:04d}"
+        lines.append(json.dumps(line))
+    write(home / ".claude" / "projects" / "proj" / "cwd00003-over.jsonl", lines)
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["quarantine_kinds"] == {
+        "too_many_working_directories": 1
+    }
+    assert _copies(out) == []
+
+
 def test_run_together_secret_names_are_redacted_end_to_end(tmp_path, no_git):
     home, out = make_layout(tmp_path)
     write(
