@@ -23,9 +23,29 @@ module keeps that boundary for the repository itself:
   system, global or agent configuration. Before the branch is updated, root
   checks that the bundle names only the assigned branch, that its head
   descends from the base, that it adds no more than a fixed number of
-  commits, has no merges, adds no submodule, ``.gitmodules``, path that
-  escapes the repository or link that points outside it, and no oversized
-  object.
+  commits, has no merges (with the one exception below), adds no submodule,
+  ``.gitmodules``, path that escapes the repository or link that points
+  outside it, and no oversized object.
+
+One merge of the base branch, for a correction only
+---------------------------------------------------
+A correction to an existing pull request may need to merge the PR's base
+branch to resolve a conflict; a rebase is impossible, since the branch must
+stay a fast-forward of the admitted head. Exactly one shape is accepted: one
+merge, with exactly two parents, whose first parent descends from the
+admitted head and whose second parent is a commit root itself confirms, from
+GitHub's compare API, is reachable from the PR's base branch. The bundle must
+name that commit as a prerequisite (it carries none of the base branch's
+history); root fetches it alone, depth 1, after the confirmation, and checks
+the clone cap again. The merge result is checked against BOTH parents, so
+conflict resolutions and any edit made inside the merge are judged like any
+other change. The commit cap counts only what lies beyond the base and that
+commit; the file-size cap applies to every new object AND to the content of
+every path the delivered commits add or change (the merge judged against its
+base-branch parent), whether or not that content is already in the
+repository, so a path pointed at an oversized blob the base branch already
+holds is refused like a new one. Every other merge shape, a merge on a new-PR job, and any
+case root cannot establish, is refused as before.
 
 Path names are raw bytes
 ------------------------
@@ -45,6 +65,12 @@ Limits, stated plainly
   passes through any link (one inherited from the base included), or names a
   link, is refused. A changed ordinary path cannot pass through a link: a git
   tree cannot hold a link and a path below it at once.
+* The file-size cap (``MAX_BLOB_BYTES``) applies to every object the range
+  adds AND to the content of every entry an agent commit adds or changes,
+  including a mode change, a link and a merge's result against its
+  base-branch parent, even when that content is an object the repository
+  already holds. Content the merge only brings in from the base branch,
+  unchanged, is not the agent's and is not sized.
 
 Errors
 ------
@@ -121,6 +147,10 @@ MAX_COMMITS = 50
 GIT_TIMEOUT_SECONDS = 300
 
 QUARANTINE_REF = "refs/ateles/incoming"
+# A correction's one allowed merge: its second parent, fetched from GitHub by
+# root (depth 1) once the importer has confirmed it is on the PR's base branch.
+BASE_PARENT_REF = "refs/ateles/base-parent"
+MAX_BUNDLE_HEADER_BYTES = 64 * 1024
 BUNDLE_NAME = "work.bundle"
 IMPORT_COPY_NAME = "import.bundle"
 _GITLINK_MODE = b"160000"
@@ -593,16 +623,62 @@ def export_agent_work(work: Work, *, branch: str, base: str,
     if isinstance(ancestor, str) or ancestor.returncode != 0:
         raise RepoWorkError(EXPORT_FAILED, "the branch does not descend from the admitted base")
     # A branch that descends from the base can still merge in unrelated history,
-    # which `^base` would bundle whole. The importer refuses any merge commit, so
-    # refuse the same shape here, before a bundle is built.
-    merges = _git([*checkout, "rev-list", "--min-parents=2", f"{base}..refs/heads/{branch}"],
-                  env=env, ident=ident, category=EXPORT_FAILED, reason="looking for merges")
-    if merges.strip():
-        raise RepoWorkError(EXPORT_FAILED, "the branch contains a merge commit")
+    # which `^base` would bundle whole. The importer refuses every merge but the
+    # one shape ``_base_merge_parent`` describes, so refuse the same here, before
+    # a bundle is built. The allowed merge's second parent is excluded from the
+    # bundle: the base branch's history never travels in it.
+    second = _export_merge_parent(checkout, env, ident, branch, base) if existing else ""
+    if not second:
+        merges = _git([*checkout, "rev-list", "--min-parents=2", f"{base}..refs/heads/{branch}"],
+                      env=env, ident=ident, category=EXPORT_FAILED, reason="looking for merges")
+        if merges.strip():
+            raise RepoWorkError(EXPORT_FAILED, "the branch contains a merge commit")
     _git([*checkout, "bundle", "create", "-q", str(work.export / BUNDLE_NAME),
-          f"refs/heads/{branch}", f"^{base}"], env=env, ident=ident, category=EXPORT_FAILED,
+          f"refs/heads/{branch}", f"^{base}", *([f"^{second}"] if second else [])],
+         env=env, ident=ident, category=EXPORT_FAILED,
          reason="bundling the agent's work")  # fmt: skip
     return True
+
+
+def _parents(repo: list[str], env: dict[str, str], commit: str, category: str,
+             ident: tuple[int, int] | None = None) -> list[str]:
+    """*commit*'s parents, in order, as object ids."""
+    raw = _git([*repo, "rev-list", "--parents", "-n", "1", commit], env=env, ident=ident,
+               category=category, reason="reading a commit's parents").split()  # fmt: skip
+    if not raw or not all(_OID_RE.fullmatch(o) for o in raw) or raw[0].decode("ascii") != commit:
+        raise RepoWorkError(category, "reading a commit's parents")
+    return [o.decode("ascii") for o in raw[1:]]
+
+
+def _export_merge_parent(checkout: list[str], env: dict[str, str], ident: tuple[int, int] | None,
+                         branch: str, base: str) -> str:
+    """For a correction: the second parent of the branch's one merge of
+    another line of history, or ``""`` when the branch has no merge on its
+    first-parent line. Any other merge shape is refused here; whether that
+    parent is on the pull request's base branch is the importer's to confirm
+    (the agent's checkout cannot vouch for it)."""
+    first = _git([*checkout, "rev-list", "--first-parent", "--min-parents=2",
+                  f"{base}..refs/heads/{branch}"], env=env, ident=ident, category=EXPORT_FAILED,
+                 reason="looking for merges").split()  # fmt: skip
+    if not first:
+        return ""
+    refused = RepoWorkError(EXPORT_FAILED, "the branch contains a merge commit other than one "
+                            "merge of the base branch")  # fmt: skip
+    if len(first) != 1 or not _OID_RE.fullmatch(first[0]):
+        raise refused
+    merge = first[0].decode("ascii")
+    parents = _parents(checkout, env, merge, EXPORT_FAILED, ident)
+    if len(parents) != 2:
+        raise refused
+    on_line = _run([*checkout, "merge-base", "--is-ancestor", base, parents[0]], env=env, ident=ident)
+    if isinstance(on_line, str) or on_line.returncode != 0:
+        raise refused
+    others = _git([*checkout, "rev-list", "--min-parents=2", f"{base}..refs/heads/{branch}",
+                   f"^{parents[1]}"], env=env, ident=ident, category=EXPORT_FAILED,
+                  reason="looking for merges").split()  # fmt: skip
+    if others != first:
+        raise refused
+    return parents[1]
 
 
 def count_new_commits(work: Work, branch: str, base: str,
@@ -741,19 +817,41 @@ def _drop_quarantine(origin: list[str], env: dict[str, str]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _BaseSource:
+    """Where a correction's one allowed merge parent must be confirmed and
+    fetched from: the PR's base branch on the target repository."""
+    repository: str
+    base_branch: str
+    token: str
+    home: Path
+    max_origin_bytes: int
+
+
 @_boundary(IMPORT_FAILED)
 def import_agent_work(work: Work, *, branch: str, base: str,
                       max_bundle_bytes: int = MAX_BUNDLE_BYTES,
                       max_commits: int = MAX_COMMITS,
                       max_blob_bytes: int = MAX_BLOB_BYTES,
-                      existing: bool = False) -> Imported:  # fmt: skip
+                      existing: bool = False, repository: str = "",
+                      pr_base_branch: str = "", token: str = "",
+                      max_origin_bytes: int = MAX_ORIGIN_BYTES) -> Imported:  # fmt: skip
     """Root's side: check the agent's bundle and, only if every check passes,
     point ``refs/heads/<branch>`` in ``origin.git`` at its head. See the
-    module's import contract."""
+    module's import contract.
+
+    A correction (*existing*) that is also given the PR's *repository*,
+    *pr_base_branch* and *token* may carry ONE merge of the base branch; see
+    ``_base_merge_parent``. Without all three, every merge is refused."""
     _check_work(work)
     check_branch(branch, existing=existing)
     if not isinstance(base, str) or not _OID_RE.fullmatch(base.encode("ascii", "replace")):
         raise RepoWorkError(IMPORT_REFUSED, "the base is not an object id")
+    if type(max_origin_bytes) is not int or not 0 < max_origin_bytes <= ABSOLUTE_ORIGIN_CEILING_BYTES:
+        max_origin_bytes = MAX_ORIGIN_BYTES
+    source = None
+    if existing and repository and pr_base_branch and token:
+        source = _BaseSource(repository, pr_base_branch, token, work.home, max_origin_bytes)
     _require_time()
     env = git_env(work.home, allow="file")
     origin = ["-C", str(work.origin)]
@@ -762,9 +860,12 @@ def import_agent_work(work: Work, *, branch: str, base: str,
     # exit path: a refusal or failure while copying, an interrupt, or success.
     try:
         _copy_export(work, max_bundle_bytes, copy)
-        imported = _import_copy(origin, env, copy, branch, base, max_commits, max_blob_bytes, existing)
+        imported = _import_copy(origin, env, copy, branch, base, max_commits, max_blob_bytes, existing,
+                                source)  # fmt: skip
     finally:
         removed = _removed(copy)
+        if source is not None:
+            _run([*origin, "update-ref", "-d", BASE_PARENT_REF], env=env)  # best effort; never pushed
     if not removed:
         raise RepoWorkError(IMPORT_FAILED, "the private copy of the bundle could not be removed; "
                             "nothing may be pushed")  # fmt: skip
@@ -772,7 +873,8 @@ def import_agent_work(work: Work, *, branch: str, base: str,
 
 
 def _import_copy(origin: list[str], env: dict[str, str], bundle: Path, branch: str, base: str,
-                 max_commits: int, max_blob_bytes: int, existing: bool = False) -> Imported:  # fmt: skip
+                 max_commits: int, max_blob_bytes: int, existing: bool = False,
+                 source: _BaseSource | None = None) -> Imported:  # fmt: skip
     heads = _git([*origin, "bundle", "list-heads", str(bundle)], env=env,
                  category=IMPORT_REFUSED, reason="the bundle could not be read")  # fmt: skip
     lines = [line for line in heads.split(b"\n") if line]
@@ -780,11 +882,12 @@ def _import_copy(origin: list[str], env: dict[str, str], bundle: Path, branch: s
     if len(listed) != 2 or listed[1] != f"refs/heads/{branch}".encode("ascii") \
             or not _OID_RE.fullmatch(listed[0]):  # fmt: skip
         raise RepoWorkError(IMPORT_REFUSED, "the bundle carries refs other than the assigned branch")
+    second = _base_merge_parent(origin, bundle, base, source) if source is not None else ""
     refused = True
     try:
         imported = _validate_and_record(origin, env, bundle, branch, base,
                                         listed[0].decode("ascii"), max_commits,
-                                        max_blob_bytes, existing)  # fmt: skip
+                                        max_blob_bytes, existing, second)  # fmt: skip
         refused = False
     finally:
         if refused:
@@ -808,9 +911,87 @@ def _import_copy(origin: list[str], env: dict[str, str], bundle: Path, branch: s
     raise RepoWorkError(QUARANTINE_FAILED, WITHDRAWAL_CONFIRMED if gone else WITHDRAWAL_UNRESOLVED)
 
 
+def _bundle_prerequisites(bundle: Path) -> set[str]:
+    """The commits the bundle names as prerequisites (``-<oid>`` header
+    lines), parsed from its header as bytes. Anything but a well-formed v2 or
+    v3 SHA-1 header is refused."""
+    unreadable = RepoWorkError(IMPORT_REFUSED, "the bundle could not be read")
+    with open(bundle, "rb") as f:
+        header = f.read(MAX_BUNDLE_HEADER_BYTES)
+    end = header.find(b"\n\n")
+    if end < 0:
+        raise unreadable
+    lines = header[:end].split(b"\n")
+    version = {b"# v2 git bundle": 2, b"# v3 git bundle": 3}.get(lines[0])
+    if version is None:
+        raise unreadable
+    rest = lines[1:]
+    while version == 3 and rest and rest[0].startswith(b"@"):
+        if rest[0] != b"@object-format=sha1":
+            raise unreadable
+        rest = rest[1:]
+    prereqs = set()
+    for line in rest:
+        if line.startswith(b"-"):
+            oid = line[1:41]
+            if not _OID_RE.fullmatch(oid) or line[41:42] not in (b"", b" "):
+                raise unreadable
+            prereqs.add(oid.decode("ascii"))
+        elif not _OID_RE.fullmatch(line[:40]) or line[40:41] != b" ":
+            raise unreadable
+    return prereqs
+
+
+def _base_merge_parent(origin: list[str], bundle: Path, base: str, source: _BaseSource) -> str:
+    """The second parent a correction's one allowed merge may have, or ``""``.
+
+    The bundle may need at most one commit besides *base*. When it needs one,
+    root itself asks GitHub whether that commit is reachable from the PR's base
+    branch (the compare API: the base branch is ahead of or identical to it,
+    and it is their merge base), and only then fetches that one commit, depth
+    1, into ``origin.git`` so the bundle's history stops there. The clone cap
+    is checked again after the fetch. ``_validate_and_record`` then requires
+    the branch to merge exactly this commit, once, as a second parent."""
+    extra = _bundle_prerequisites(bundle) - {base}
+    if not extra:
+        return ""
+    refused = RepoWorkError(IMPORT_REFUSED, "the branch merges history that is not confirmed on "
+                            "the pull request's base branch")  # fmt: skip
+    if len(extra) != 1:
+        raise refused
+    second = extra.pop()
+    check_repository(source.repository)
+    branch = source.base_branch
+    if not isinstance(branch, str) or not BASE_BRANCH_RE.fullmatch(branch) or ".." in branch:
+        raise refused
+    _require_time()
+    status, payload = _api("GET", f"/repos/{source.repository}/compare/{second}..."
+                           f"{urllib.parse.quote(branch, safe='')}?per_page=1", source.token)  # fmt: skip
+    if not isinstance(payload, dict):
+        raise refused
+    merge_base = payload.get("merge_base_commit")
+    if (status != 200 or payload.get("status") not in ("ahead", "identical")
+            or payload.get("behind_by") != 0 or not isinstance(merge_base, dict)
+            or merge_base.get("sha") != second):
+        raise refused
+    _git([*origin, "fetch", "-q", "--depth=1", "--no-tags", "--no-write-fetch-head",
+          GITHUB_REMOTE.format(repository=source.repository), f"+{second}:{BASE_PARENT_REF}"],
+         env=git_env(source.home, allow=GITHUB_REMOTE_TRANSPORT, config=auth_config(source.token)),
+         category=IMPORT_FAILED, reason="fetching the merged base-branch commit")  # fmt: skip
+    if _size(Path(origin[1])) > source.max_origin_bytes:
+        raise RepoWorkError(IMPORT_REFUSED, "the clone is larger than the accepted size")
+    plain = git_env(source.home, allow="file")
+    fetched = _git([*origin, "rev-parse", "--verify", f"{BASE_PARENT_REF}^{{commit}}"], env=plain,
+                   category=IMPORT_FAILED, reason="reading the merged base-branch commit")  # fmt: skip
+    if _oid(fetched, IMPORT_FAILED, "reading the merged base-branch commit") != second:
+        raise refused
+    return second
+
+
 def _validate_and_record(origin: list[str], env: dict[str, str], bundle: Path, branch: str,
                          base: str, listed_head: str, max_commits: int,
-                         max_blob_bytes: int, existing: bool = False) -> Imported:  # fmt: skip
+                         max_blob_bytes: int, existing: bool = False,
+                         second: str = "") -> Imported:  # fmt: skip
     _git([*origin, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(bundle),
           f"+refs/heads/{branch}:{QUARANTINE_REF}"], env=env, category=IMPORT_REFUSED,
          reason="the bundle could not be imported")  # fmt: skip
@@ -824,80 +1005,146 @@ def _validate_and_record(origin: list[str], env: dict[str, str], bundle: Path, b
         raise RepoWorkError(NO_TIME, NO_TIME_REASON)
     if isinstance(descends, str) or descends.returncode != 0:
         raise RepoWorkError(IMPORT_REFUSED, "the branch does not descend from the base")
-    commits = _git([*origin, "rev-list", f"{base}..{head}"], env=env, category=IMPORT_FAILED,
+    # The allowed merge's second parent bounds the commit and object walks: the
+    # base branch's history is neither counted nor sized as the agent's. What
+    # the agent's commits point a path at is still sized in _check_changes,
+    # even when the object came from the base branch.
+    bound = [f"^{second}"] if second else []
+    commits = _git([*origin, "rev-list", f"{base}..{head}", *bound], env=env, category=IMPORT_FAILED,
                    reason="listing the commits").split()  # fmt: skip
     if not all(_OID_RE.fullmatch(c) for c in commits):
         raise RepoWorkError(IMPORT_FAILED, "listing the commits")
     if not 1 <= len(commits) <= max_commits:
         raise RepoWorkError(IMPORT_REFUSED, "the branch adds more commits than accepted")
-    if _git([*origin, "rev-list", "--min-parents=2", f"{base}..{head}"], env=env,
-            category=IMPORT_FAILED, reason="looking for merges").strip():  # fmt: skip
+    merges = _git([*origin, "rev-list", "--min-parents=2", f"{base}..{head}", *bound], env=env,
+                  category=IMPORT_FAILED, reason="looking for merges").split()  # fmt: skip
+    merge = None
+    if second:
+        merge = _the_base_merge(origin, env, base, merges, second)
+    elif merges:
         raise RepoWorkError(IMPORT_REFUSED, "the branch contains a merge commit")
-    _check_changes(origin, env, [c.decode("ascii") for c in commits])
-    _check_objects(origin, env, base, head, max_blob_bytes)
+    _check_changes(origin, env, [c.decode("ascii") for c in commits], merge, max_blob_bytes)
+    _check_objects(origin, env, base, head, max_blob_bytes, second)
     _git([*origin, "update-ref", f"refs/heads/{branch}", head, base if existing else _ZERO], env=env,
          category=IMPORT_FAILED, reason="recording the branch")  # fmt: skip
     return Imported(head=head, commits=len(commits))
 
 
-def _check_changes(origin: list[str], env: dict[str, str], commits: list[str]) -> None:
+def _the_base_merge(origin: list[str], env: dict[str, str], base: str, merges: list[bytes],
+                    second: str) -> tuple[str, list[str]]:
+    """The one allowed merge: exactly one merge in the range, with exactly two
+    parents, the first descending from *base* and the second *second*."""
+    refused = RepoWorkError(IMPORT_REFUSED, "the branch contains a merge commit other than one "
+                            "merge of the base branch")  # fmt: skip
+    if len(merges) != 1 or not _OID_RE.fullmatch(merges[0]):
+        raise refused
+    merge = merges[0].decode("ascii")
+    parents = _parents(origin, env, merge, IMPORT_FAILED)
+    if len(parents) != 2 or parents[1] != second:
+        raise refused
+    on_line = _run([*origin, "merge-base", "--is-ancestor", base, parents[0]], env=env)
+    if on_line == NO_TIME:
+        raise RepoWorkError(NO_TIME, NO_TIME_REASON)
+    if isinstance(on_line, str) or on_line.returncode != 0:
+        raise refused
+    return merge, parents
+
+
+def _check_changes(origin: list[str], env: dict[str, str], commits: list[str],
+                   merge: tuple[str, list[str]] | None = None,
+                   max_blob_bytes: int = MAX_BLOB_BYTES) -> None:  # fmt: skip
     """Every path an agent commit adds or changes, and its mode, as raw bytes
-    from ``diff-tree -z``."""
+    from ``diff-tree -z``. The allowed merge is checked against EACH parent:
+    against the base-branch parent, that is everything its result holds that
+    the base branch does not (the branch's work, conflict resolutions and any
+    edit made inside the merge); against the first, what it brings in.
+
+    The content of every such entry is also held to the file-size cap, new
+    object or not: an object already reachable from the base or the merged
+    commit is excluded from ``_check_objects``, so without this a path could
+    be pointed at an oversized blob the base branch holds. The merge's
+    content is sized against its base-branch parent only; what it brings in
+    from the base branch unchanged is the base branch's, not the agent's."""
+    sized: dict[bytes, None] = {}
     for commit in commits:
-        raw = _git([*origin, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id",
-                    "--root", commit], env=env, category=IMPORT_FAILED,
-                   reason="reading a commit's changes")  # fmt: skip
-        fields = raw.split(b"\0")
-        if fields and fields[-1] == b"":
-            fields.pop()
-        if len(fields) % 2:
+        against = [[commit]] if merge is None or commit != merge[0] else \
+            [[parent, commit] for parent in reversed(merge[1])]  # fmt: skip
+        for pair in against:
+            content = _check_diff(origin, env, commit, pair)
+            if merge is None or commit != merge[0] or pair[0] == merge[1][1]:
+                sized.update(dict.fromkeys(content))
+    _check_sizes(origin, env, list(sized), max_blob_bytes, "sizing the changed files")
+
+
+def _check_diff(origin: list[str], env: dict[str, str], commit: str, pair: list[str]) -> list[bytes]:
+    """One diff's changed paths, checked as ``_check_changes`` describes; the
+    object ids of the content they now hold."""
+    raw = _git([*origin, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id",
+                *(["--root"] if len(pair) == 1 else []), *pair], env=env, category=IMPORT_FAILED,
+               reason="reading a commit's changes")  # fmt: skip
+    fields = raw.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 2:
+        raise RepoWorkError(IMPORT_FAILED, "a commit's changes could not be read")
+    links: set[bytes] | None = None
+    content: list[bytes] = []
+    for i in range(0, len(fields), 2):
+        meta, path = fields[i].split(b" "), fields[i + 1]
+        if len(meta) != 5 or not meta[0].startswith(b":"):
             raise RepoWorkError(IMPORT_FAILED, "a commit's changes could not be read")
-        links: set[bytes] | None = None
-        for i in range(0, len(fields), 2):
-            meta, path = fields[i].split(b" "), fields[i + 1]
-            if len(meta) != 5 or not meta[0].startswith(b":"):
-                raise RepoWorkError(IMPORT_FAILED, "a commit's changes could not be read")
-            new_mode, new_oid, status = meta[1], meta[3], meta[4]
-            if status.startswith(b"D"):
-                continue
-            why = _bad_path(path)
-            if why:
-                raise RepoWorkError(IMPORT_REFUSED, why)
-            if new_mode == _GITLINK_MODE:
-                raise RepoWorkError(IMPORT_REFUSED, "a submodule entry is added")
-            if new_mode == _SYMLINK_MODE:
-                if not _OID_RE.fullmatch(new_oid):
-                    raise RepoWorkError(IMPORT_FAILED, "a commit's changes could not be read")
-                target = _git([*origin, "cat-file", "blob", new_oid.decode("ascii")], env=env,
-                              category=IMPORT_FAILED, reason="reading a link")  # fmt: skip
-                resolved = _link_target_path(path, target)
-                if resolved is not None and links is None:
-                    links = _links_in(origin, env, commit)
-                if resolved is None or _passes_through_a_link(links, resolved):
-                    raise RepoWorkError(IMPORT_REFUSED, "a link points outside the repository")
+        new_mode, new_oid, status = meta[1], meta[3], meta[4]
+        if status.startswith(b"D"):
+            continue
+        why = _bad_path(path)
+        if why:
+            raise RepoWorkError(IMPORT_REFUSED, why)
+        if new_mode == _GITLINK_MODE:
+            raise RepoWorkError(IMPORT_REFUSED, "a submodule entry is added")
+        if not _OID_RE.fullmatch(new_oid) or new_oid == _ZERO.encode("ascii"):
+            raise RepoWorkError(IMPORT_FAILED, "a commit's changes could not be read")
+        content.append(new_oid)
+        if new_mode == _SYMLINK_MODE:
+            target = _git([*origin, "cat-file", "blob", new_oid.decode("ascii")], env=env,
+                          category=IMPORT_FAILED, reason="reading a link")  # fmt: skip
+            resolved = _link_target_path(path, target)
+            if resolved is not None and links is None:
+                links = _links_in(origin, env, commit)
+            if resolved is None or _passes_through_a_link(links, resolved):
+                raise RepoWorkError(IMPORT_REFUSED, "a link points outside the repository")
+    return content
 
 
 def _check_objects(origin: list[str], env: dict[str, str], base: str, head: str,
-                   max_blob_bytes: int) -> None:  # fmt: skip
-    listed = _git([*origin, "rev-list", "--objects", "--no-object-names", head, f"^{base}"],
+                   max_blob_bytes: int, second: str = "") -> None:  # fmt: skip
+    bound = [f"^{second}"] if second else []
+    listed = _git([*origin, "rev-list", "--objects", "--no-object-names", head, f"^{base}", *bound],
                   env=env, category=IMPORT_FAILED, reason="listing the new objects")  # fmt: skip
     oids = listed.split()
     if not oids:
         return
     if not all(_OID_RE.fullmatch(o) for o in oids):
         raise RepoWorkError(IMPORT_FAILED, "listing the new objects")
+    _check_sizes(origin, env, oids, max_blob_bytes, "sizing the new objects")
+
+
+def _check_sizes(origin: list[str], env: dict[str, str], oids: list[bytes], max_blob_bytes: int,
+                 reason: str) -> None:  # fmt: skip
+    """Refuse when any blob among *oids* is larger than *max_blob_bytes*. An
+    object that cannot be read or sized fails the import."""
+    if not oids:
+        return
     sizes = _git([*origin, "cat-file", "--batch-check=%(objecttype) %(objectsize)"], env=env,
-                 stdin=b"\n".join(oids) + b"\n", category=IMPORT_FAILED,
-                 reason="sizing the new objects")  # fmt: skip
+                 stdin=b"\n".join(oids) + b"\n", category=IMPORT_FAILED, reason=reason)  # fmt: skip
     rows = sizes.split(b"\n")
     if rows and rows[-1] == b"":
         rows.pop()
     if len(rows) != len(oids):
-        raise RepoWorkError(IMPORT_FAILED, "sizing the new objects")
+        raise RepoWorkError(IMPORT_FAILED, reason)
     for row in rows:
         kind, _, size = row.partition(b" ")
         if not size.isdigit():
-            raise RepoWorkError(IMPORT_FAILED, "sizing the new objects")
+            raise RepoWorkError(IMPORT_FAILED, reason)
         if kind == b"blob" and int(size) > max_blob_bytes:
             raise RepoWorkError(IMPORT_REFUSED, "a file is larger than accepted")
 

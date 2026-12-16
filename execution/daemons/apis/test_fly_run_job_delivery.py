@@ -1133,3 +1133,76 @@ def test_a_new_pull_request_ignores_the_body_file(world):
     assert rc == 0 and record["delivery_status"] == "opened"
     assert [c[0] for c in world["api"]["calls"]] == ["GET", "POST"]
     assert world["api"]["calls"][1][3]["body"] == "What changed."
+
+
+def test_existing_correction_delivers_one_merge_of_the_conflicting_base_branch(world, existing_correction,
+                                                                              monkeypatch):
+    # The PR's base branch moved on with a conflicting change. The job merges
+    # it, resolves the conflict, and the runner delivers the merge: the
+    # importer confirms the merged commit on main through GitHub itself.
+    spec, calls, _ = existing_correction
+    src, home = world["tmp"] / "src", world["home"]
+    git(src, "checkout", "-q", "main", home=home)
+    (src / "prior-wip.txt").write_text("main's conflicting line\n")
+    git(src, "add", ".", home=home)
+    git(src, "commit", "-qm", "conflicting change on main", home=home)
+    git(src, "push", str(world["remote"]), "main", home=home)
+    main = git(src, "rev-parse", "HEAD", home=home)
+    pr_api, compares = rd._api, []
+
+    def api(method, path, token, body=None):
+        if path.startswith(f"/repos/{REPO}/compare/"):
+            compares.append(path)
+            assert path == f"/repos/{REPO}/compare/{main}...main?per_page=1"
+            return 200, {"status": "identical", "behind_by": 0, "merge_base_commit": {"sha": main}}
+        return pr_api(method, path, token, body)
+
+    monkeypatch.setattr(rd, "_api", api)
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        git(cwd, "fetch", "-q", "--unshallow", f"file://{world['remote']}",
+            "+refs/heads/main:refs/remotes/gh/main", home=home)
+        subprocess.run(["git", "merge", "-q", "--no-commit", "gh/main"], cwd=cwd, env=_genv(home),
+                       capture_output=True)  # conflicts; resolved below
+        Path(cwd, "prior-wip.txt").write_text("resolved\n")
+        git(cwd, "add", "-A", home=home)
+        git(cwd, "commit", "-qm", "merge main", home=home)
+        return 0, b"done\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=spec), runner)
+    assert rc == 0 and record["delivery_status"] == "updated", record.get("delivery_reason")
+    head = _remote_ref(world, f"refs/heads/{spec['branch']}")
+    assert head == record["delivery_commit"]
+    assert git(world["remote"], "rev-parse", f"{head}^1", f"{head}^2", home=home).split() == [spec["head_sha"], main]
+    assert git(world["remote"], "show", f"{head}:prior-wip.txt", home=home) == "resolved"
+    assert len(compares) == 1
+
+
+def test_existing_correction_merging_a_commit_off_the_base_branch_is_not_delivered(world, existing_correction,
+                                                                                   monkeypatch):
+    spec, calls, _ = existing_correction
+    src, home = world["tmp"] / "src", world["home"]
+    git(src, "checkout", "-qb", "elsewhere", "main", home=home)
+    (src / "elsewhere.txt").write_text("not on main\n")
+    git(src, "add", ".", home=home)
+    git(src, "commit", "-qm", "elsewhere", home=home)
+    git(src, "push", str(world["remote"]), "elsewhere", home=home)
+    pr_api = rd._api
+
+    def api(method, path, token, body=None):
+        if "/compare/" in path:
+            return 200, {"status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": "0" * 40}}
+        return pr_api(method, path, token, body)
+
+    monkeypatch.setattr(rd, "_api", api)
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        git(cwd, "fetch", "-q", "--unshallow", f"file://{world['remote']}",
+            "+refs/heads/elsewhere:refs/remotes/gh/elsewhere", home=home)
+        git(cwd, "merge", "-q", "--no-ff", "-m", "merge elsewhere", "gh/elsewhere", home=home)
+        return 0, b"done\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=spec), runner)
+    assert record["delivery_status"] == "not_delivered"
+    assert "not confirmed on the pull request's base branch" in record["delivery_reason"]
+    assert _remote_ref(world, f"refs/heads/{spec['branch']}") == spec["head_sha"]
