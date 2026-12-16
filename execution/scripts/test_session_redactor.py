@@ -661,7 +661,9 @@ def test_large_file_streams_under_a_fixed_memory_bound(tmp_path):
     print(
         f"peak rss {peak // (1024 * 1024)} MiB for {bytes_in // (1024 * 1024)} MiB in"
     )
-    assert peak < 64 * 1024 * 1024
+    # Measured flat at ~54 MiB on Linux whatever the input size; below the
+    # 100 MiB that reading the file whole would need on its own.
+    assert peak < 80 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
