@@ -1152,50 +1152,80 @@ def _live_forward_evidence(plan: FlyDeliveryPlan, entry: dict, token_provider) -
                 allowed.add(github_app_token.bot_login().casefold())
             except github_app_token.AppTokenError:
                 pass  # an unreadable App identity authorizes no commit
+        commit_shas = []
         for row in commits:
             if not isinstance(row, dict) or not isinstance(row.get("sha"), str):
-                return None
-            author = row.get("author")
-            if not isinstance(author, dict) or str(author.get("login", "")).casefold() not in allowed:
                 return None
             sha = row["sha"]
             if not _FULL_SHA_RE.fullmatch(sha):
                 return None
-            for page in range(1, 32):
-                detail = _github_json(plan.repository,
-                    f"{prefix}/commits/{sha}?per_page=100&page={page}", token)
-                files = detail.get("files") if isinstance(detail, dict) else None
-                if not isinstance(files, list):
-                    return None
-                for file in files:
-                    name = file.get("filename") if isinstance(file, dict) else None
-                    previous = file.get("previous_filename") if isinstance(file, dict) else None
-                    if (not isinstance(name, str) or _protected_supersession_path(name)
-                            or (previous is not None and (not isinstance(previous, str)
-                                                          or _protected_supersession_path(previous)))):
-                        return None
-                if len(files) < 100:
-                    break
-            else:
+            commit_shas.append(sha)
+            detail = _github_json(plan.repository,
+                f"{prefix}/commits/{sha}?per_page=100&page=1", token)
+            files = detail.get("files") if isinstance(detail, dict) else None
+            # A full page may have a next page; an empty page is no proof of
+            # completeness after GitHub's file cap. Refuse both cases.
+            if not isinstance(files, list) or not 0 < len(files) < 100:
                 return None
+            for file in files:
+                name = file.get("filename") if isinstance(file, dict) else None
+                previous = file.get("previous_filename") if isinstance(file, dict) else None
+                if (not isinstance(name, str) or _protected_supersession_path(name)
+                        or (previous is not None and (not isinstance(previous, str)
+                                                      or _protected_supersession_path(previous)))):
+                    return None
+        if len(set(commit_shas)) != len(commit_shas):
+            return None
+        # Commit authorship is attribution, not evidence of who pushed the PR.
+        # Repository PushEvents bind an actor, branch, pushed head and commit IDs.
+        # The events feed is bounded and may lag; missing proof refuses the swap.
+        witnessed = set()
+        head_witnessed = False
+        for page in range(1, 4):
+            events = _github_json(plan.repository,
+                f"{prefix}/events?per_page=100&page={page}", token)
+            if not isinstance(events, list):
+                return None
+            for event in events:
+                if not isinstance(event, dict) or event.get("type") != "PushEvent":
+                    continue
+                actor, payload = event.get("actor"), event.get("payload")
+                if not isinstance(actor, dict) or not isinstance(payload, dict):
+                    continue
+                if (str(actor.get("login", "")).casefold() not in allowed
+                        or payload.get("ref") != f"refs/heads/{target.branch}"):
+                    continue
+                pushed = payload.get("commits")
+                if not isinstance(pushed, list):
+                    continue
+                witnessed.update(item["sha"] for item in pushed
+                                 if isinstance(item, dict) and isinstance(item.get("sha"), str))
+                if payload.get("head") == head:
+                    head_witnessed = True
+            if head_witnessed and set(commit_shas) <= witnessed:
+                break
+            if len(events) < 100:
+                return None
+        else:
+            return None
         if _delivery_ledger().snapshot().get("in_flight"):
             return None
-        return {"ancestry": "ahead", "authors": "allowed", "paths": "safe",
+        return {"ancestry": "ahead", "push_actors": "allowed", "paths": "safe",
                 "pr": "open_same_branch_base", "task_head": "live_head", "jobs": "none"}
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
         return None
 
 
 def _protected_supersession_path(name: str) -> bool:
-    parts = name.split("/")
-    if name.startswith(".github/"):
-        return True
-    return any(part in {"review_panel.py", "swarm_dispatch.py", "apis.py",
-                        "gate_sign_off.py", "approval.py", "lens_authors.py",
-                        "github_app_token.py", "build_delivery.py", "fly_runner.py",
-                        "fly_delivery_receipt.py"}
-               or "approval" in part or "review" in part or "gate" in part
-               for part in parts)
+    protected_dirs = (".github/", ".claude/hooks/", ".codex/hooks/",
+                      "docs/agents/", "docs/policies/", "execution/daemons/",
+                      "execution/scripts/", "execution/lib/", "scripts/")
+    protected_files = {"AGENTS.md", "CLAUDE.md", ".pre-commit-config.yaml",
+                       "pyproject.toml", "execution/mcp/ateles/server.py"}
+    return (not name or name.startswith("/") or "\\" in name
+            or any(part in {"", ".", ".."} for part in name.split("/"))
+            or name in protected_files or name.endswith(("/AGENTS.md", "/CLAUDE.md"))
+            or name.startswith(protected_dirs))
 
 
 def _undelivered_correction_settled(target: "ExistingPRTarget", entry: dict, admitted: dict) -> bool:

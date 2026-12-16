@@ -480,7 +480,8 @@ def _dispatch(plan=None):
         refused.append(reason)
         return None
 
-    asyncio.run(delivery.run_fly_delivery(plan or _plan(), launch, blocked))
+    asyncio.run(delivery.run_fly_delivery(plan or _plan(), launch, blocked,
+                                         token_provider=lambda _: "inert-token"))
     return launched, refused
 
 
@@ -502,11 +503,12 @@ def test_stale_correction_requires_verified_forward_history(monkeypatch, case, a
     """The observable dispatch and audit, not just a qualifying predicate."""
     _seed(commit=_PUSHED)
     monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr",
-                        lambda **kw: None)
-    monkeypatch.setattr(delivery, "_live_forward_evidence", lambda *a, **k: (
-        {"ancestry": "ahead", "authors": "allowed", "paths": "safe",
-         "pr": "open_same_branch_base", "task_head": "live_head", "jobs": "none"}
-        if case == "forward" else None))
+                        lambda **kw: "changed" if case in {"closed", "base"} else None)
+    monkeypatch.setattr(delivery, "_github_json", _forward_github(case))
+    if case == "in_flight":
+        ledger = delivery._delivery_ledger()
+        monkeypatch.setattr(ledger, "snapshot", lambda: {"in_flight": {"inert": {}}})
+        monkeypatch.setattr(delivery, "_delivery_ledger", lambda: ledger)
     launched, refused = _dispatch(_plan(_OTHER))
     assert bool(launched) is allowed
     assert bool(refused) is not allowed
@@ -530,24 +532,102 @@ def test_live_forward_evidence_fails_closed(monkeypatch, case, allowed):
 
     monkeypatch.setattr(resolver, "read_back_delivered_pr", pr)
 
-    def github(_repo, path, _token):
-        if "/compare/" in path:
-            return {"status": "diverged" if case == "rewrite" else "ahead",
-                    "behind_by": 1 if case == "rewrite" else 0,
-                    "ahead_by": 1,
-                    "commits": [{"sha": _OTHER,
-                                 "author": {"login": "stranger" if case == "foreign"
-                                            else "owner"}}]}
-        return {"files": [{"filename": ".github/workflows/check.yml" if case == "github"
-                            else "README.md"}]}
-
-    monkeypatch.setattr(delivery, "_github_json", github)
+    monkeypatch.setattr(delivery, "_github_json", _forward_github(case))
     if case == "in_flight":
         monkeypatch.setattr(delivery, "_delivery_ledger", lambda: type("Ledger", (), {
             "snapshot": lambda self: {"in_flight": {"other": {"owner": "owner"}}}})())
     entry = {"commit": _PUSHED}
     result = delivery._live_forward_evidence(_plan(_OTHER), entry, lambda _: "inert-token")
     assert (result is not None) is allowed
+
+
+def _forward_github(case="forward", files=None, ahead=1):
+    def github(_repo, path, _token):
+        if "/compare/" in path:
+            return {"status": "diverged" if case == "rewrite" else "ahead",
+                    "behind_by": 1 if case == "rewrite" else 0, "ahead_by": ahead,
+                    "commits": [{"sha": _OTHER, "author": {"login": "owner"}}]}
+        if "/events?" in path:
+            return [{"type": "PushEvent", "actor": {"login": "stranger" if case == "foreign" else "owner"},
+                "payload": {"ref": "refs/heads/" + _BRANCH, "head": _OTHER,
+                            "commits": [{"sha": _OTHER}]}}]
+        return {"files": files if files is not None else [
+            {"filename": ".github/workflows/check.yml" if case == "github" else "README.md"}]}
+    return github
+
+
+@pytest.mark.parametrize("files", [[], [{"filename": "README.md"}] * 100])
+def test_incomplete_commit_file_page_refuses(monkeypatch, files):
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr", lambda **kw: None)
+    monkeypatch.setattr(delivery, "_github_json", _forward_github(files=files))
+    assert delivery._live_forward_evidence(_plan(_OTHER), {"commit": _PUSHED}, lambda _: "inert") is None
+
+
+@pytest.mark.parametrize("ahead", [1001, 1101])
+def test_compare_limit_refuses(monkeypatch, ahead):
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr", lambda **kw: None)
+    monkeypatch.setattr(delivery, "_github_json", _forward_github(ahead=ahead))
+    assert delivery._live_forward_evidence(_plan(_OTHER), {"commit": _PUSHED}, lambda _: "inert") is None
+
+
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", "execution/scripts/approve_pr_as_app.py",
+    "execution/scripts/merge_carrier.py", "execution/scripts/gatekeeper.py",
+    "execution/daemons/apis/release_review_approval.py", ".claude/hooks/pre_commit.py"])
+def test_protected_supersession_path(path):
+    assert delivery._protected_supersession_path(path)
+
+
+def test_rename_into_protected_path_refuses(monkeypatch):
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr", lambda **kw: None)
+    files = [{"filename": "README.md", "previous_filename": "execution/scripts/approve_pr_as_app.py"}]
+    monkeypatch.setattr(delivery, "_github_json", _forward_github(files=files))
+    assert delivery._live_forward_evidence(_plan(_OTHER), {"commit": _PUSHED}, lambda _: "inert") is None
+
+
+def test_compare_page_budget_refuses(monkeypatch):
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr", lambda **kw: None)
+    calls = []
+    def github(_repo, path, _token):
+        calls.append(path)
+        return {"status": "ahead", "behind_by": 0, "ahead_by": 1000,
+                "commits": [{"sha": _OTHER}]}
+    monkeypatch.setattr(delivery, "_github_json", github)
+    assert delivery._live_forward_evidence(_plan(_OTHER), {"commit": _PUSHED}, lambda _: "inert") is None
+    assert len(calls) == 11
+
+
+@pytest.mark.parametrize("case", ["moved", "already", "malformed"])
+def test_stale_under_lock_audit_refuses_uncertain_replacement(monkeypatch, case):
+    import fly_delivery_receipt
+    held = _seed(commit=_PUSHED)
+    monkeypatch.setattr(delivery, "_live_forward_evidence", lambda *a, **k: {
+        "ancestry": "ahead", "push_actors": "allowed", "paths": "safe"})
+    monkeypatch.setattr("lib.daemon_runtime.artifact_resolver.read_back_delivered_pr",
+                        lambda **kw: "moved" if case == "moved" else None)
+    audit_file = fly_delivery_receipt.audit_path(delivery._delivery_ledger())
+    if case == "already":
+        import json
+        audit_file.write_text(json.dumps({"action": "supersede_delivery_receipt", "key": _KEY,
+            "run_id": held["run_id"], "commit": _PUSHED,
+            "superseded_by": {"head_sha": _OTHER}}) + "\n")
+    elif case == "malformed":
+        audit_file.write_text("{malformed\n")
+    launched, refused = _dispatch(_plan(_OTHER))
+    assert launched == [] and len(refused) == 1
+    assert delivery._delivery_ledger().delivery_receipts() == {_KEY: held}
+
+
+def test_in_flight_refuses_supersede_before_audit(monkeypatch):
+    ledger = delivery._delivery_ledger()
+    held = _seed(commit=_PUSHED)
+    data = ledger._load()
+    data["in_flight"]["inert"] = {"owner": "other"}
+    monkeypatch.setattr(ledger, "_load", lambda: data)
+    called = []
+    assert not ledger.supersede_delivery(_KEY, held, _KEY,
+        {"status": "launching", "token": "new"}, before=lambda: called.append(True),
+        require_no_in_flight=True)
+    assert called == [] and data["deliveries"] == {_KEY: held}
 
 
 @pytest.mark.parametrize("status", ["updated", "pr_failed"])
@@ -719,7 +799,7 @@ def test_qualifying_further_correction_passes_the_real_entrance_and_launches(mon
 
 @pytest.mark.parametrize("status,commit", [
     ("unknown", _ENTRANCE_HEAD), ("launching", _ENTRANCE_HEAD), ("unreported", _ENTRANCE_HEAD),
-    ("exhausted", _ENTRANCE_HEAD), ("no_changes", _ENTRANCE_HEAD), ("updated", "c" * 40)])
+    ("exhausted", _ENTRANCE_HEAD), ("no_changes", _ENTRANCE_HEAD), ("updated", "not-a-sha")])
 def test_uncertain_or_unqualified_receipt_is_refused_at_the_real_entrance(monkeypatch, status, commit):
     held = _seed_entrance(status=status, commit=commit)
     preflight = []
