@@ -572,7 +572,8 @@ def test_compare_limit_refuses(monkeypatch, ahead):
 
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", "execution/scripts/approve_pr_as_app.py",
     "execution/scripts/merge_carrier.py", "execution/scripts/gatekeeper.py",
-    "execution/daemons/apis/release_review_approval.py", ".claude/hooks/pre_commit.py"])
+    "execution/daemons/apis/release_review_approval.py", ".claude/hooks/pre_commit.py",
+    "lib/github_app_token.py", "execution/mcp/ateles/review_tool.py"])
 def test_protected_supersession_path(path):
     assert delivery._protected_supersession_path(path)
 

@@ -1217,9 +1217,10 @@ def _live_forward_evidence(plan: FlyDeliveryPlan, entry: dict, token_provider) -
 
 
 def _protected_supersession_path(name: str) -> bool:
-    protected_dirs = (".github/", ".claude/hooks/", ".codex/hooks/",
+    protected_dirs = (".github/", ".claude/hooks/", ".codex/",
                       "docs/agents/", "docs/policies/", "execution/daemons/",
-                      "execution/scripts/", "execution/lib/", "scripts/")
+                      "execution/scripts/", "execution/lib/", "execution/mcp/",
+                      "scripts/", "lib/", "ateles/", "deploy/")
     protected_files = {"AGENTS.md", "CLAUDE.md", ".pre-commit-config.yaml",
                        "pyproject.toml", "execution/mcp/ateles/server.py"}
     return (not name or name.startswith("/") or "\\" in name
