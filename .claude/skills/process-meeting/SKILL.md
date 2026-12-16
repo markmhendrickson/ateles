@@ -91,6 +91,7 @@ Flags:
 | 4. Resolve participants, matter, calendar | Grounding | `contact`, `calendar_event`, matter entities |
 | 5. Extract the core analysis | Extraction | `meeting_analysis` core fields |
 | 6. Reconcile against the graph | Extraction | Updated existing entities |
+| 6b. Enrich participant contacts | Relationships | Dated `notes` lines and current fields on each participant `contact` |
 | 7. Per-topic sub-analyses | Strategy | `meeting_topic_read` |
 | 8. Participant argument evaluation | Positions | `participant_position` |
 | 9. Proactive external research | Research | `research_inquiry`, `research_finding` |
@@ -199,10 +200,10 @@ When a profile is graded `poor` or `failed`, also create a `task` for fixing the
 
 Storing participants and what they said runs under RGPD Art. 6(1)(f) legitimate interest, **not** the household exemption, because the data drives professional action toward those people (the operator's people-data policy; jurisdiction from `locale_profile`). These rules bind every phase that writes about a person, not only this one:
 
-- **The transcript is the record; derived writing is narrower.** Store the full transcript (Phase 1). Everything derived about a person — `contact` enrichment (Phase 6), `relationship_prior` (Phase 4), `meeting_topic_read` (Phase 7), `participant_position` (Phase 8), `research_finding` (Phase 9), `relationship_significance` (Phase 11), `recommended_message` and `recommended_rendered_page` (Phases 12–13) — keeps only relationship-relevant facts: role, context, commitments, follow-ups, stated positions on the meeting's matter.
+- **The transcript is the record; derived writing is narrower.** Store the full transcript (Phase 1). Everything derived about a person — `contact` enrichment (Phase 6b), `relationship_prior` (Phase 4), `meeting_topic_read` (Phase 7), `participant_position` (Phase 8), `research_finding` (Phase 9), `relationship_significance` (Phase 11), `recommended_message` and `recommended_rendered_page` (Phases 12–13) — keeps only relationship-relevant facts: role, context, commitments, follow-ups, stated positions on the meeting's matter.
 - **Incidental sensitive disclosures stay out of derived writing.** Health, finances, family situations, political views, and religious views mentioned in passing are never written into a `contact` profile, a `participant_position` (positions, quotes, `stance_summary`, `credibility_notes`), a `relationship_significance` entry (including `trust_signals` quotes), an entity mention, or a recommendation. When such a detail is directly relevant to a stored task, summarize it in that task's `notes` without verbatim quotes, and say why it is relevant. When in doubt, leave it out; the transcript still holds it.
 - **Purpose-bind.** Derived profiles exist to manage the operator's actual relationships and matters. Do not build or enrich a profile on a person who has no relationship to the operator (someone merely mentioned), and do not research a person beyond the professional role that bears on the meeting's matter (Phase 9).
-- **Honour objection.** If a participant asks not to be tracked, or asks what is held about them, treat it as an Art. 21 objection or Art. 15 access request: record `enrichment_objection: { raised_at, request: no_tracking | access_request, quote }` on their `contact`, skip them in Phases 6 (enrichment), 8, 9, and 11, file an operator task that surfaces the request, and never argue them down. Before Phase 6, check each resolved participant's `contact` for an existing `enrichment_objection` and honour it the same way.
+- **Honour objection.** If a participant asks not to be tracked, or asks what is held about them, treat it as an Art. 21 objection or Art. 15 access request: record `enrichment_objection: { raised_at, request: no_tracking | access_request, quote }` on their `contact`, skip them in Phases 6b (enrichment), 8, 9, and 11, file an operator task that surfaces the request, and never argue them down. Before Phase 6b, check each resolved participant's `contact` for an existing `enrichment_objection` and honour it the same way.
 
 ---
 
@@ -236,10 +237,34 @@ For each entity mention from Phase 5 step 9:
    - **Introduces** — genuinely new entity. Create it with full provenance back to the `meeting_analysis`.
    - **Stale-marks** — reveals stored information is now out of date without stating the new value (e.g. "she's not at that company anymore"). Correct the field to reflect the uncertainty and file a Phase 10 task to establish the current value.
 3. **Update the relationship graph, not just fields.** New `works_at`, `partner_of`, `invested_in`, `manages` edges surfaced in conversation are exactly what this pass is for. Create them via `create_relationships`.
-4. **Contact enrichment** on each participant: role, current employer, active projects, stated preferences, communication cadence — subject to the [People data](#people-data-rgpd-legitimate-interest-discipline) rules. Skip any participant with an `enrichment_objection`, and enrich nobody who has no relationship to the operator.
+4. **Contact enrichment** on each participant runs in [Phase 6b](#phase-6b-enrich-participant-contacts), which holds the write rules. This pass leaves a participant's own `contact` to it.
 5. **Record what you did.** Every reconciliation lands in `graph_reconciliation` on the `meeting_analysis`: an array of `{ mention, resolved_entity_id, classification, action_taken, evidence_quote }`. This is what makes the pass auditable and what stops the next run from redoing it.
 
 **Never create a duplicate.** When resolution is ambiguous between two existing entities, do not pick one and do not create a third: record the ambiguity in `graph_reconciliation` with `classification: ambiguous` and file a Phase 10 task to disambiguate.
+
+## Phase 6b: Enrich participant contacts
+
+Every meeting is a chance to learn who the participants are. Capture what each participant says about themselves, professionally or personally — background, current work, interests, connections — onto their `contact`, so context about each person builds up across meetings instead of staying buried in transcripts. The daily news briefing enriches contacts by the same convention, so both write records that read the same way.
+
+**Who.** Each participant resolved in Phase 4, other than the operator. A participant with no `contact` gets one through Phase 4's existing stub path (`identity_confidence: stub_from_meeting`); do not create a contact here. Skip anyone with an `enrichment_objection`, and anyone with no relationship to the operator.
+
+**What to keep.** Only what serves the relationship: role, background, current work and projects, professional interests, commitments, and connections to people, companies, and projects. Minimize at capture: never record health, finances, family situations, political views, religious views, or any other sensitive disclosure in a contact record, even when the person volunteered it. The transcript still holds it; the contact does not.
+
+**How each fact is written.**
+
+1. **One dated line per fact in `notes`**, in the form `YYYY-MM-DD: <short fact> (source: <transcription entity id>)`, where the date is the meeting date and the source is this meeting's `transcription` entity. Every line carries its source. Keep lines in date order, newest last. A short fact is a paraphrase, not a quote.
+2. **`notes` replaces on write.** A `correct` on `notes` overwrites the whole field, so never write only the new lines. Read the current `notes`, check it for the same fact and the same source and drop any line already present, append the remaining new lines at the end, write the whole value back, then read it back and check the old text is still there alongside the new lines. If the old text is missing, restore it from the value you read before writing, and report the failure.
+3. **Mark the enrichment.** Set `enriched_at` to the meeting date and `enrichment_source` to `meeting:<transcription entity id>`.
+4. **Structured fields** — `title`, `company`, `role`, `location`, `linkedin_url`, `x_handle`, `github_handle`, `website` — change only when the new fact is clearly more current than the stored value (the person says they have moved on, changed role, or relocated). Before changing one, add a dated `notes` line keeping the old value, for example `YYYY-MM-DD: previously <field>: <old value> (source: <transcription entity id>)`. When it is unclear which is current, leave the field and record the new fact as a `notes` line only.
+5. **Do not use** `enrichment_notes`, `enrichment_confidence`, or `persona_tags`. Facts live in `notes`, one dated line each.
+
+**Relationships.** Where a participant mentions a person, company, or project that already has a record in Neotoma, you may link the participant's `contact` to it with an existing relationship type (for example `REFERS_TO`, or a `works_at`-style edge already in use). Never mint a new relationship type. A mention with no existing record gets no new entity here; Phase 6's reconciliation rules decide that.
+
+**Objection.** If a participant objects to being tracked or asks what is held about them, stop enrichment on that record, record the `enrichment_objection` per the [People data](#people-data-rgpd-legitimate-interest-discipline) rules, and tell the operator through the operator task those rules require. Never argue the person down.
+
+**Nothing goes outward.** Contact data is for the operator's own relationships. Never publish it: not on a recap page, in a public issue, or in any message, and the Phase 14a scrubbing rules apply to anything public.
+
+**Record what you did.** For each participant, add a `graph_reconciliation` entry with `classification: extends` (or `contradicts` for a superseded structured field) naming the lines appended and any field changed, so the next run on this meeting finds them and does not append them again.
 
 ## Phase 7: Per-topic sub-analyses
 
