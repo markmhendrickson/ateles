@@ -103,13 +103,13 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
 _VERB_ISSUE_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement(?:s|ed)?)\s*:?\s+"
     r"(?:issue\s+)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _ISSUE_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)")
 _PULL_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
 _PULL_WORD_RE = re.compile(
     r"\b(?:PR|pull\s+request)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#?(\d+)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
