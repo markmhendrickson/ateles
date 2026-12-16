@@ -174,3 +174,19 @@ def test_unrecognized_switch_value_uses_process_meeting(tmp_path, monkeypatch, c
     assert "/process-meeting --no-research ent_fixture" in captured["prompt"]
     assert not any("gmail" in rule for rule in captured["allowed"])
     assert any("ATELES_MEETING_PIPELINE" in r.message for r in caplog.records)
+
+
+def test_default_skill_files_exist_for_both_pipelines(monkeypatch):
+    """The switch is only real if both default paths resolve in the checkout:
+    process-meeting for the default, and the legacy pipeline text that the
+    analyze-meeting stub no longer carries."""
+    mod = _reload_tyto_with_env(monkeypatch)
+    assert mod.PROCESS_MEETING_SKILL_PATH.is_file()
+    assert mod.LEGACY_MEETING_SKILL_PATH.is_file()
+    legacy = mod.LEGACY_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    stub = (mod._REPO_ROOT / ".claude" / "skills" / "analyze-meeting" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "## Step 1: Resolve source" in legacy
+    assert "invoke `process-meeting`" in stub
+    assert "references/legacy_pipeline.md" in stub
