@@ -35,6 +35,14 @@ def test_marker_is_per_reviewer():
     assert len(markers) == len(lx.DOMAIN_REVIEWERS) + 1  # all distinct
 
 
+def test_monedula_prompt_limits_completion_guard_to_payment_obligations():
+    prompt = lx.build_prompt(lx.MONEDULA, "diff", ["task.py"])
+    assert "tasks linked to a yoga or therapy `payment_profile`" in prompt
+    assert "must not be marked completed" in prompt
+    assert "Other yoga- or therapy-related tasks may be completed" in prompt
+    assert "Yoga/therapy completion" not in prompt
+
+
 def test_find_existing_returns_latest_matching_marker(monkeypatch):
     loxia = lx.review_comment_marker(lx.LOXIA)
     comments = [
