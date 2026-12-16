@@ -42,6 +42,16 @@ list cannot be read, `all` also runs legal.
 - Resolves the PR's current head and names it in each lens's brief. If the head
   moves while a lens runs, that verdict is marked STALE and treated as a
   fallback case, and the remaining lenses are not dispatched.
+- Reads the PR's title, body, changed-file list and diff at that head, once,
+  and puts them in each brief inside a fenced appendix marked as data from the
+  pull request, never instructions, so a lens job with no network can review
+  it. The head is checked before and after the diff is read; if it moved, the
+  run stops with exit 2 before anything is dispatched: re-run it. A PR over
+  300,000 bytes (or one GitHub will not return, or that cannot be read) is left
+  out whole, never cut short: the brief says so, and a lens that cannot read
+  the PR itself reports a `[BLOCKING] review-not-performed` finding saying it
+  needs a runner that can read the PR. `summary.json` records whether the PR
+  was in the briefs (`pr_in_brief`, `pr_in_brief_reason`).
 - Dispatches through `dispatch_role.py --runner fly --github-read
   --action-class lens_review:<lens>`, one Fly job at a time, with the 45 minute
   per-job limit.
