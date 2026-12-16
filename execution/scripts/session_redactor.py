@@ -17,8 +17,15 @@ Two independent passes run over every string in every line:
 
 A session is also quarantined, with its copy discarded, when one of its tool
 calls names a credential file (the list is read from
-``.claude/hooks/credential_read_guard.py``, never copied), or when it cannot
-be parsed at all.
+``.claude/hooks/credential_read_guard.py``, never copied, and each path is
+judged in every alias form the guard judges: ``~`` and ``$VAR`` expanded,
+normalized, links followed, and relative to the recorded working directory
+or a ``cd`` target), when a line that is not valid JSON names a credential
+path anywhere, or when it cannot be parsed at all.
+
+A session that does not pass, for whatever reason (quarantined, skipped,
+error, interrupted), leaves no copy at its destination, including one an
+earlier run wrote; a ``--counts-only`` run removes such earlier copies too.
 
 Safety properties, each held by a test:
 
@@ -254,12 +261,16 @@ DETECTORS: tuple[Detector, ...] = (
             # A name of any length holding a secret word anywhere, so
             # run-together and camel-case names ("APIKEY", "apiKey") count;
             # so do "monkey" and "keyboard", the accepted over-redaction.
-            # Linear: one attempt per name start (the lookbehind), a lazy
-            # lookahead for the word, then the name taken possessively, so a
-            # long name full of secret words is not rescanned from each one.
-            r"(?i)(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?"
+            # Starts only at a secret word: starting at every name was the
+            # slowest pattern by far. The rest of the name is taken
+            # possessively and stops at the next secret word, so the match
+            # starts at the LAST one and no character is scanned twice, which
+            # keeps a long name full of secret words linear.
+            r"(?i)"
             + _SECRET_WORDS
-            + r")[A-Za-z0-9_.-]++"
+            + r"(?:(?!"
+            + _SECRET_WORDS
+            + r")[A-Za-z0-9_.-])*+"
             r"[\"']?\s*[:=]\s*(?:\"("
             + _NOT_MARKER
             + r"[^\"\r\n]{4,})\"|'("
