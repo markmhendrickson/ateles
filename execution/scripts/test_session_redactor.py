@@ -870,6 +870,30 @@ def test_partial_copy_left_by_a_killed_run_is_removed(tmp_path, no_git):
     assert not stale.exists()
 
 
+def test_an_earlier_copy_that_cannot_be_removed_fails_the_run(
+    tmp_path, no_git, monkeypatch, capsys
+):
+    home, out = make_layout(tmp_path)
+    session = _claude_session(home)
+    sr.run([home], out)
+    _append(session, claude_line(f"output: {slipped_secret()}"))
+    real_unlink = os.unlink
+
+    def refuse(path, *args, **kwargs):
+        if str(path).endswith(".jsonl") and os.path.lexists(path):
+            raise PermissionError("synthetic")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(sr.os, "unlink", refuse)
+    report = sr.run([home], out)
+    assert report["harnesses"]["claude"]["redacted"] == 0
+    assert report["stale_copies_left"] == 1
+    assert any(n.startswith("stale_copies_left") for n in report["notices"])
+    monkeypatch.setattr(sr, "run", lambda *a, **k: report)
+    monkeypatch.setattr(sr, "network_modules_loaded", lambda: [])  # conftest loads one
+    assert sr.main([str(home), "--output", str(out)]) == 1
+
+
 def test_successful_rerun_replaces_the_earlier_copy(tmp_path, no_git):
     home, out = make_layout(tmp_path)
     session = _claude_session(home)
