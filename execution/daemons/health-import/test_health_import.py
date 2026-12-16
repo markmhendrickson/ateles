@@ -548,3 +548,55 @@ def test_plist_template_renders_to_a_daily_job_from_the_deploy_checkout():
     assert plist["RunAtLoad"] is False
     env = plist["EnvironmentVariables"]
     assert not [k for k in env if any(w in k for w in ("TOKEN", "SECRET", "KEY", "WITHINGS"))]
+
+
+# ── review fixes: late sync, unexpected errors, split scale groups ──────────
+
+
+def test_later_runs_ask_withings_for_updates_since_last_success(tmp_path):
+    class Recording(FakeWithings):
+        def __init__(self, payload):
+            super().__init__(payload)
+            self.params = []
+
+        def __call__(self, url, params, headers):
+            if url != hi.TOKEN_URL:
+                self.params.append(dict(params))
+            return super().__call__(url, params, headers)
+
+    first = Recording(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=first), dry_run=False) == 0
+    assert all("lastupdate" not in p for p in first.params)
+    later = NOW + timedelta(days=1)
+    second = Recording(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=second, now=later), dry_run=False) == 0
+    expected = int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
+    assert [p.get("lastupdate") for p in second.params] == [expected] * 3
+
+
+def test_unexpected_error_is_counted_and_logged_by_type_only(tmp_path, capsys):
+    payload = api_payload(days=2)
+    payload["workouts"][0]["data"] = ["not", "a", "mapping", CANARY]
+    alerter = FakeAlerter()
+    for _ in range(2):
+        env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(payload), alerter=alerter)
+        assert hi.run(env, dry_run=False) == 1
+    assert alerter.keys() == [hi.ALERT_REPEATED_FAILURE]
+    out = capsys.readouterr()
+    assert "reason=unexpected" in out.out
+    assert CANARY not in out.out + out.err
+
+
+def test_scale_groups_with_the_same_timestamp_are_merged():
+    stamp = _epoch(NOW - timedelta(days=1))
+    payload = {
+        "measuregrps": [
+            {"date": stamp, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
+            {"date": stamp, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
+        ]
+    }
+    batches = hi.make_batches(hi.rows_from_api(payload))
+    rows = [r for b in batches for r in b]
+    assert len(rows) == 2  # one summary and one body measurement
+    for row in rows:
+        assert row["weight_kg"] == 70.0 and row["fat_mass_kg"] == 15.0

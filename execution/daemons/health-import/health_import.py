@@ -8,8 +8,11 @@ Run once a day by launchd from the deployment checkout. Each run:
    (``lib.daemon_runtime`` loads it in-process). If any is missing the run
    prints ``no credentials: waiting for consent`` at most once a day and exits
    0 without alerting.
-2. Reads the Withings Public API (read-only scopes) from the watermark (the
-   newest summary date already written, minus a small overlap) to now.
+2. Reads the Withings Public API (read-only scopes). The first run reads a
+   date window ending now; later runs ask for everything Withings updated
+   since the last successful run (minus an overlap), so a reading that syncs
+   days late is still caught. The watermark (the newest summary date already
+   written) is kept in the state file for reporting and the first-run window.
 3. Maps every record through ``withings_mapping`` (the same keys the one-off
    CSV import used), splits rows into batches of ``BATCH_SIZE``, and for each
    batch: asks Neotoma which keys already exist, stores only the rest under a
@@ -158,6 +161,10 @@ class RunState:
     done_batches: list[str] = field(default_factory=list)
     consecutive_failures: int = 0
     waiting_notice_date: str | None = None
+    # Epoch second the last fully successful run started. Later runs ask
+    # Withings for everything UPDATED since then (minus an overlap), so a
+    # reading taken days ago but synced late is still caught.
+    last_update: int | None = None
 
     @classmethod
     def load(cls, path: Path) -> "RunState":
@@ -171,6 +178,7 @@ class RunState:
             done_batches=list(data.get("done_batches") or []),
             consecutive_failures=int(data.get("consecutive_failures") or 0),
             waiting_notice_date=data.get("waiting_notice_date"),
+            last_update=int(data["last_update"]) if data.get("last_update") is not None else None,
         )
 
     def save(self, path: Path) -> None:
@@ -362,19 +370,26 @@ class WithingsClient:
             offset = int(body.get("offset") or 0)
         raise WithingsError("too many pages")
 
-    def fetch(self, start: date, end: datetime) -> dict[str, list[dict[str, Any]]]:
-        start_dt = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
-        ymd = {"startdateymd": start.isoformat(), "enddateymd": end.date().isoformat()}
+    def fetch(
+        self, start: date, end: datetime, *, updated_since: int | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read all three record kinds.
+
+        With ``updated_since`` (epoch seconds) Withings returns everything
+        changed since then, whenever it was measured; otherwise the date window
+        ``start``..``end`` is used (the first run).
+        """
+        if updated_since is not None:
+            scale_window: dict[str, Any] = {"lastupdate": updated_since}
+            ymd: dict[str, Any] = {"lastupdate": updated_since}
+        else:
+            start_dt = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
+            scale_window = {"startdate": int(start_dt.timestamp()), "enddate": int(end.timestamp())}
+            ymd = {"startdateymd": start.isoformat(), "enddateymd": end.date().isoformat()}
         return {
             "measuregrps": self._paged(
                 MEASURE_URL,
-                {
-                    "action": "getmeas",
-                    "meastypes": SCALE_MEASTYPES,
-                    "category": 1,
-                    "startdate": int(start_dt.timestamp()),
-                    "enddate": int(end.timestamp()),
-                },
+                {"action": "getmeas", "meastypes": SCALE_MEASTYPES, "category": 1, **scale_window},
                 "measuregrps",
             ),
             "workouts": self._paged(
@@ -565,7 +580,10 @@ def batch_id(rows: Iterable[dict[str, Any]]) -> str:
 def make_batches(rows: list[dict[str, Any]], size: int = BATCH_SIZE) -> list[list[dict[str, Any]]]:
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
-        unique[(row["entity_type"], row["record_key"])] = row
+        key = (row["entity_type"], row["record_key"])
+        # Withings can split one scale reading across several measure groups
+        # with the same timestamp; merge their fields rather than keep one.
+        unique[key] = {**unique[key], **row} if key in unique else row
     ordered = sorted(unique.values(), key=lambda r: (wm.summary_date(r), r["entity_type"], r["record_key"]))
     return [ordered[i : i + size] for i in range(0, len(ordered), size)]
 
@@ -767,7 +785,10 @@ def run(env: Environment, *, dry_run: bool) -> int:
                 raise ImportFailure("fixture malformed")
         else:
             try:
-                payload = client.fetch(_window_start(state, now), now)
+                updated_since = (
+                    state.last_update - OVERLAP_DAYS * 86400 if state.last_update is not None else None
+                )
+                payload = client.fetch(_window_start(state, now), now, updated_since=updated_since)
             except WithingsError:
                 raise ImportFailure("withings read failed") from None
         try:
@@ -789,7 +810,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
         if dry_run:
             return 0
         check_stale(neotoma, env.alerter, now)
-    except ImportFailure as failure:
+    except Exception as exc:  # noqa: BLE001 — every failure is counted; only its type is logged
+        failure = exc if isinstance(exc, ImportFailure) else ImportFailure(f"unexpected {type(exc).__name__}")
         print(counts.line(mode) + f" result=failed reason={failure.reason}")
         if dry_run:
             return 1
@@ -806,6 +828,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
     state.consecutive_failures = 0
     state.done_batches = []  # all written; the Neotoma key check covers reruns
+    if client is not None:
+        state.last_update = int(now.timestamp())
     env.alerter.clear(ALERT_REPEATED_FAILURE)
     env.alerter.clear(ALERT_TOKEN)
     save_state()
