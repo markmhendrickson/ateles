@@ -40,10 +40,9 @@ Resolution order (``resolve_gate_action_type``):
    never-auto-executable prior is never replaced.
 
    Text NEVER lowers anything. There is no path from a task's prose to a
-   less-strict reading than the prior gives. A statement that is nothing but a
-   negated list of outward verbs ("Do not merge, deploy or release.") is not
-   read by the verb detector as asking for them; every other mention in the task
-   still is (see "Negated verb lists" below).
+   less-strict reading than the prior gives. A standalone prohibition or
+   negated list of outward verbs is not read as a request; every affirmative
+   mention still is (see "Negated verb lists" below).
    A report-only statement in a task
    ("write nothing", "pure reporting") is deliberately ignored here: telling an
    affirmative report-only contract from negated, scoped, mixed or spoofed
@@ -496,9 +495,8 @@ def _outward_verb_hits(*fields: object) -> list[tuple[str, str]]:
 # "Do not merge, deploy or release." forbids an action, yet the clause split
 # above cuts it at the comma, leaving "deploy or release" to read as a request.
 # The one- and two-item forms of that sentence are already skipped. Before the
-# imperative-verb detector runs, a longer list is blanked when the statement is
-# NOTHING BUT the prohibition. The fixed phrase patterns (``_HIGH_PATTERNS``)
-# are not affected: they always read the text as written.
+# detectors run, a longer list or a complete fixed-phrase prohibition is
+# blanked when the statement is NOTHING BUT the prohibition.
 #
 # A statement is a whole sentence, after an optional "please" / "also" / "you"
 # and an optional list marker:
@@ -521,6 +519,16 @@ _PROHIBITION = re.compile(
     rf"{_LIST_NEGATOR} {_BARE_VERB}(?: ?, ?{_BARE_VERB})*(?: ?, ?| )"
     rf"(?:or|nor) {_BARE_VERB}(?: (?:anything else|anything|it|this|them))?"
     rf"[.!]?",
+    re.I,
+)
+# Fixed phrases are scanned across the entire brief below. A complete,
+# unqualified prohibition must be removed before that scan as well.
+_FIXED_PHRASE_PROHIBITION = re.compile(
+    r"(?:(?:please|also|you) )*(?:do not|don't|never|must not|without|no) "
+    r"(?:merge (?:the |a )?(?:pr|pull request)(?: #\d+)?|"
+    r"open (?:a |the )?(?:pr|pull request)|"
+    r"deploy to production|publish (?:the |a )?(?:post|page|site)|"
+    r"cut (?:a |the )?release|force[- ]push)[.!]?",
     re.I,
 )
 _LIST_MARKER = re.compile(r"^(?:[-*•]|\d{1,3}[.)]) +")
@@ -679,7 +687,10 @@ def _remove_prohibitions(value: object, following: str) -> object:
         for pos, sentence in enumerate(sentences):
             before = quote_marks
             quote_marks += "".join(c for c in sentence if c in _QUOTE_MARKS)
-            if not _PROHIBITION.fullmatch(sentence) or _inside_quote(before):
+            if not (
+                _PROHIBITION.fullmatch(sentence)
+                or _FIXED_PHRASE_PROHIBITION.fullmatch(sentence)
+            ) or _inside_quote(before):
                 continue
             if line.indent >= 4:
                 continue  # an indented block may be quoted text
@@ -744,7 +755,7 @@ def _without_prohibitions(fields: tuple[object, ...]) -> list[object]:
 
 
 def _verb_fields(fields: tuple[object, ...], text: str) -> list[object]:
-    """The fields the verb detector reads, with negated verb lists blanked.
+    """The fields both detectors read, with standalone prohibitions blanked.
 
     ``text`` is the fields as written. If blanking would bring text together into
     a fixed phrase that is not there as written, nothing is blanked.
@@ -776,20 +787,22 @@ def infer_text_evidence(
     Reads the phrase patterns (``_HIGH_PATTERNS``) and the imperative-verb
     detector (``_outward_verb_hits``) over every field in full. ``label`` is a
     fixed verb name or a sanitized matched phrase, safe to show an operator.
-    The phrase patterns read the fields as written; the verb detector reads them
-    with qualifying negated verb lists blanked.
+    Both detectors read the fields with qualifying standalone prohibitions
+    blanked; an ambiguous prohibition remains visible and holds.
     With a ``verdict``, the strictest candidate wins and ties keep the earlier
     one; without it the first phrase match (else first verb match) is returned.
     """
     text = _normalize_text(*fields)
     if not text:
         return None
+    verb_fields = _verb_fields(fields, text)
+    pattern_text = _normalize_text(*verb_fields)
     candidates: list[tuple[str, str]] = []
     for pattern, action in _HIGH_PATTERNS:
-        m = pattern.search(text)
+        m = pattern.search(pattern_text)
         if m:
             candidates.append((action, _sanitize_label(m.group(0))))
-    candidates.extend(_outward_verb_hits(*_verb_fields(fields, text)))
+    candidates.extend(_outward_verb_hits(*verb_fields))
     if not candidates:
         return None
     if verdict is None:
