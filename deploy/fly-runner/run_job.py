@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -240,6 +241,9 @@ class Job:
     delivery: "DeliverySpec | None" = None
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
+    neotoma_entity_types: tuple[str, ...] = ()
+    neotoma_web_off: bool = False
+    neotoma_key_age_days: float | None = None
 
 
 @dataclass(frozen=True)
@@ -396,6 +400,26 @@ def load_job(job_dir: Path) -> Job:
                 and all(isinstance(name, str) for name in tool_allowlist))
     ):
         raise JobError("neotoma_tool_allowlist must be a list of names or tools_only for a proxy job")
+    entity_types = spec.get("neotoma_entity_types", [])
+    web_off = spec.get("neotoma_web_off", False)
+    if not isinstance(web_off, bool):
+        raise JobError("neotoma_web_off must be a boolean")
+    if (not isinstance(entity_types, list) or
+            any(not isinstance(t, str) or re.fullmatch(r"[a-z][a-z0-9_]*", t) is None
+                or t in {"all", "any", "none"} for t in entity_types)):
+        raise JobError("neotoma_entity_types must be exact names")
+    if neotoma_mcp == "proxy" and (not entity_types or spec.get("provider") != "claude"):
+        raise JobError("the Neotoma proxy requires named types and Claude without a shell")
+    if entity_types and (neotoma_mcp != "proxy" or web_off is not True
+                         or not isinstance(tool_allowlist, list) or not tool_allowlist
+                         or set(tool_allowlist) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
+        raise JobError("scoped Neotoma reads require a confined proxy grant")
+    key_age = spec.get("neotoma_key_age_days")
+    if key_age is not None and (isinstance(key_age, bool) or not isinstance(key_age, (int, float))
+                                or not math.isfinite(key_age) or key_age < 0):
+        raise JobError("neotoma_key_age_days must be a nonnegative number")
+    if entity_types and key_age is None:
+        raise JobError("scoped Neotoma reads require a valid key age")
     if "timeout_seconds" not in spec:
         raise JobError("timeout_seconds is missing")
     timeout_seconds = spec["timeout_seconds"]
@@ -456,6 +480,9 @@ def load_job(job_dir: Path) -> Job:
         neotoma_mcp=neotoma_mcp,
         neotoma_tool_allowlist=(tuple(tool_allowlist) if isinstance(tool_allowlist, list)
                                 else tool_allowlist),
+        neotoma_entity_types=tuple(entity_types),
+        neotoma_web_off=web_off,
+        neotoma_key_age_days=spec.get("neotoma_key_age_days"),
     )
 
 
@@ -526,28 +553,6 @@ def read_token_file(path: Path) -> str:
     return token.decode("ascii")
 
 
-def write_mcp_config(home: Path, base_url: str, token: str) -> Path:
-    """The Claude child's Neotoma MCP config, as a mode-0600 file (never argv)."""
-    cfg_dir = home / ".ateles"
-    cfg_dir.mkdir(mode=0o700, exist_ok=True)
-    path = cfg_dir / "mcp.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "mcpServers": {
-                    "mcpsrv_neotoma": {
-                        "type": "http",
-                        "url": f"{base_url}/mcp",
-                        "headers": {"Authorization": f"Bearer {token}"},
-                    }
-                }
-            },
-            fh,
-        )
-    return path
-
-
 def write_proxy_mcp_config(home: Path, port: int) -> Path:
     """The Claude child's Neotoma MCP config naming the loopback signing proxy.
     It carries no credential: the proxy signs each request itself."""
@@ -592,16 +597,10 @@ def prepare_child(job: Job, home: Path, base_env,
         elif job.neotoma_mcp == "proxy":
             # No proxy is running: never fall back to the token below.
             argv = _drop_flag_with_value(argv, "--mcp-config", MCP_CONFIG_PLACEHOLDER)
-        elif job.neotoma_token_name:
-            cfg = write_mcp_config(
-                home, job.neotoma_base_url, job.secrets[job.neotoma_token_name]
-            )
-            argv = [str(cfg) if a == MCP_CONFIG_PLACEHOLDER else a for a in argv]
         else:
-            # An MCP session authenticates with one static bearer and cannot
-            # carry a per-request AAuth signature, so a role whose only
-            # identity is its signing key gets no Neotoma MCP server here.
-            # The shared daemon bearer is never a substitute.
+            # Without a scoped proxy, no MCP server reaches the child. A
+            # legacy role bearer may sign the runner's result but never
+            # supplies a direct MCP connection.
             argv = _drop_flag_with_value(argv, "--mcp-config", MCP_CONFIG_PLACEHOLDER)
     if SYSTEM_PROMPT_PLACEHOLDER in argv and job.system_prompt is not None:
         prompt_dir = home / ".ateles"
@@ -1066,10 +1065,13 @@ def build_record(
     timed_out: bool,
     refused: str = "",
     delivery: DeliveryRun | None = None,
+    proxy=None,
 ) -> dict:
     # Sanitize job output before recording it, and only then cap it.
     out_text, truncated = sanitize_and_cap(stdout, STDOUT_CAP_BYTES, job.secrets)
     err_text, _ = sanitize_and_cap(stderr, STDERR_TAIL_BYTES, job.secrets)
+    if job.neotoma_entity_types:
+        out_text, err_text, truncated = "[private output omitted]", "[private output omitted]", False
     record = {
         "entity_type": RESULT_ENTITY_TYPE,
         "run_id": job.run_id,
@@ -1087,6 +1089,12 @@ def build_record(
         "probe_ok": bool(probe.get("ok")),
         "probe_report": json.dumps(probe, sort_keys=True),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "neotoma_entity_types": list(job.neotoma_entity_types),
+        "neotoma_web_off": job.neotoma_web_off,
+        "neotoma_key_age_days": job.neotoma_key_age_days,
+        "neotoma_read_counts": (
+            proxy.snapshot_read_counts() if hasattr(proxy, "snapshot_read_counts")
+            else dict(getattr(proxy, "read_counts", {})) if proxy is not None else {}),
     }
     if delivery is not None:
         # Only a delivering job's record carries these; every other record
@@ -1171,10 +1179,14 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
     # The proxy admits only the child's uid, so that uid must be a separate,
     # unprivileged identity: root, or this process's own uid, could read the
     # role's key and talk to the proxy as if it were the runner.
+    if not job.neotoma_entity_types or job.provider != "claude":
+        return None, None, "the Neotoma proxy requires named types and Claude without a shell"
     if ident is None or ident[0] == 0 or ident[0] == _parent_euid():
         return None, None, "the Neotoma proxy needs a separate child uid"
-    if job.provider != "claude" and job.neotoma_tool_allowlist is None:
-        return None, None, "a non-Claude Neotoma proxy job needs an explicit tool grant"
+    grant = job.neotoma_tool_allowlist
+    if (not isinstance(grant, tuple) or not grant
+            or set(grant) - {"retrieve_entities", "retrieve_entity_by_identifier"}):
+        return None, None, "the Neotoma proxy needs an explicit scoped read grant"
     try:
         module = _neotoma_proxy()
         signer = _role_signer(job)
@@ -1186,11 +1198,11 @@ def start_neotoma_proxy(job: Job, ident: tuple[int, int] | None):
 
     proxy = None
     try:
-        grant = job.neotoma_tool_allowlist
         proxy = module.NeotomaSigningProxy(
             job.neotoma_base_url, sign, allowed_peer_uid=ident[0],
-            allowed_tools=grant if isinstance(grant, tuple) else None,
-            allow_all_tools=grant is None or grant in ("all", "tools_only"),
+            allowed_tools=grant,
+            allowed_entity_types=job.neotoma_entity_types,
+            allow_all_tools=False,
             run_id=job.run_id,
         )
         port = proxy.start()
@@ -1463,6 +1475,7 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             timed_out=timed_out,
             refused=refused,
             delivery=delivery,
+            proxy=proxy,
         )
         try:
             auth = auth_headers_for(job)

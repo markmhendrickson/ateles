@@ -3386,6 +3386,7 @@ async def _run_skill_once(
     repository: str = "",
     local_fallback_check=None,
     fly_delivery: dict | None = None,
+    fly_neotoma_entity_types: list[str] | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
 ) -> SkillResult:
@@ -4444,6 +4445,7 @@ async def _run_skill_once(
                 neotoma_tool_grant=allowed_mcp_servers(agent_def.tools),
                 # Decides whether the child gets Neotoma tools at all.
                 role_tools=agent_def.tools,
+                neotoma_entity_types=fly_neotoma_entity_types,
                 # A read-only check keeps the local contract but takes the
                 # read-class Fly token: the delivery contract would make
                 # build_job refuse it (no delivery plan) and send it home.
@@ -5310,6 +5312,7 @@ async def run_skill(
     runner: str | None = None,
     repository: str = "",
     fly_delivery: dict | None = None,
+    fly_neotoma_entity_types: list[str] | None = None,
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
@@ -5583,6 +5586,7 @@ async def run_skill(
             runner=runner,
             repository=repository,
             fly_delivery=fly_delivery,
+            fly_neotoma_entity_types=fly_neotoma_entity_types,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
