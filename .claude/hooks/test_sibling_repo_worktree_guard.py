@@ -670,6 +670,78 @@ class TestReadonlyGitEndToEnd:
         assert out == ""
 
     @pytest.mark.parametrize(
+        "command_tpl",
+        [
+            "git -C {sibling} rev-parse --verify refs/heads/merge 2>/dev/null",
+            "git -C {sibling} merge-base HEAD HEAD >/dev/null 2>&1",
+            "git -C {sibling} diff origin/merge...HEAD",
+            "git -C {sibling} log --oneline merge-queue -- docs/merge.md",
+            "git --git-dir={sibling}/.git log -- merge",
+            "git -C {sibling} log -- git/merge.md",
+        ],
+    )
+    def test_natural_path_and_rev_shapes_are_allowed(
+        self, tmp_path, monkeypatch, capsys, command_tpl
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": command_tpl.format(sibling=sibling)},
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 0
+        assert out == ""
+
+    @pytest.mark.parametrize("repo_name", ["git-merge-tools", "merge-git"])
+    def test_sibling_path_containing_git_or_merge_is_allowed(
+        self, tmp_path, monkeypatch, capsys, repo_name
+    ):
+        sibling = _init_repo(tmp_path / repo_name)
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": f"git -C {sibling} merge-base --is-ancestor HEAD HEAD"
+            },
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 0
+        assert out == ""
+
+    @pytest.mark.parametrize(
+        "command_tpl",
+        [
+            # A write after the read-only query, in the same segment.
+            "git -C {sibling} log -- merge & git -C {sibling} merge HEAD",
+            "git -C {sibling} log $(git -C {sibling} reset --hard)",
+            "git -C {sibling} log `git -C {sibling} commit -m x`",
+            "git -C {sibling} merge-base HEAD HEAD > {sibling}/merge.txt",
+            "git -C {sibling} log -- merge >> {sibling}/.git/refs/heads/merge",
+            # The mutating git owns the segment; read-only words are its args.
+            "git -C {sibling} merge git log",
+            "git -C {sibling} commit -m x git diff",
+            # A git not at a bare word boundary is never masked.
+            "/usr/bin/git -C {sibling} merge-base HEAD HEAD",
+        ],
+    )
+    def test_write_in_same_segment_as_readonly_git_is_denied(
+        self, tmp_path, monkeypatch, capsys, command_tpl
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": command_tpl.format(sibling=sibling)},
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 2
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    @pytest.mark.parametrize(
         "subcommand", ["merge HEAD", "commit -m test", "push origin HEAD"]
     )
     def test_mutating_git_against_shared_clone_is_denied(

@@ -95,23 +95,37 @@ _GIT_MUTATION_RE = re.compile(
 )
 
 # The mutation matcher scans the whole segment, so `merge` in a read-only
-# subcommand (`merge-base`) or its path/rev can look like `git merge`. Only
-# exempt an actual read-only invocation, with no nested shell invocation.
-_GIT_READONLY_RE = re.compile(
-    r"^git\s+(?:-C\s+\S+\s+|--git-dir[=\s]\S+\s+)*"
-    r"(?:merge-base|rev-parse|log|diff)(?=\s|$)"
+# subcommand (`merge-base`) or in its path/rev (`refs/heads/merge`,
+# `~/repos/git-merge-tools`) can look like `git merge`. Such an invocation is
+# masked out of the text the matcher sees; the rest of the segment is still
+# matched, and a segment that mutates is still resolved to its target dir.
+#
+# The masked span is ONE read-only git invocation and nothing else: a bare
+# `git` word, only -C/--git-dir before the subcommand, then argument tokens
+# that carry no shell syntax. It ends at the first redirection, `&`, `(`, `$`,
+# backtick or backslash, so a command, substitution or redirection after it
+# stays visible to the matcher. A quoted token may not contain `$`, backtick
+# or backslash, since a double-quoted `$(...)` still runs.
+_READONLY_TOKEN = r"""(?:'[^']*'|"[^"$`\\]*"|[^\s;&|<>()`$'"\\])+"""
+_GIT_READONLY_SPAN_RE = re.compile(
+    rf"(?:(?<=\s)|^)git"
+    rf"(?:\s+(?:-C\s+{_READONLY_TOKEN}|--git-dir(?:=|\s+){_READONLY_TOKEN}))*"
+    rf"\s+(?:merge-base|rev-parse|log|diff)"
+    rf"(?:\s+{_READONLY_TOKEN})*"
+    rf"(?=[\s;&|<>()]|$)"
 )
+# Output redirections that write nothing: to /dev/null, or duplicating an
+# existing descriptor (`2>&1`). Any other `>` in a segment disables masking for
+# the whole segment, which is then matched exactly as before.
+_HARMLESS_REDIRECT_RE = re.compile(r"(?:\d*|&)>>?\s*/dev/null(?=[\s;&|)]|$)|\d*>&\d+")
 
 
-def _is_readonly_git_invocation(segment: str) -> bool:
-    return bool(
-        _GIT_READONLY_RE.match(segment)
-        and not re.search(r"\$\(|`|\bgit\b.*\bgit\b", segment)
-    )
-
-# An earlier _GIT_READONLY_HINT was dead code and removed per the #245 review
-# panel. The narrow matcher above is consulted per segment in check_bash;
-# compound commands still inspect each later git invocation independently.
+def _mask_readonly_git(segment: str) -> str:
+    """Blank out read-only git invocations so the mutation matcher judges only
+    the rest of the segment. When unsure, return the segment unchanged."""
+    if ">" in _HARMLESS_REDIRECT_RE.sub(" ", segment):
+        return segment
+    return _GIT_READONLY_SPAN_RE.sub(" ", segment)
 
 # The remedy, and its counterpart: an actual `git ... worktree add` or
 # `git ... worktree remove` INVOCATION, not a bare substring match. A bare
@@ -388,9 +402,9 @@ def check_bash(command: str, ateles: Path):
             cd_state = _resolve_cand(m_cd.group(1))
         if _is_permitted_worktree_call(segment):
             continue
-        if _is_readonly_git_invocation(segment):
-            continue
-        if not _GIT_MUTATION_RE.search(_scrub_arg_payloads(segment)):
+        if not _GIT_MUTATION_RE.search(
+            _scrub_arg_payloads(_mask_readonly_git(segment))
+        ):
             continue
         # The inline override, evaluated PER SEGMENT so it vouches solely for
         # the segment it prefixes. Checked after the mutation match so an
