@@ -120,7 +120,9 @@ class FakeNeotoma:
             for field, cond in (body.get("snapshot_filters") or {}).items():
                 rows = [e for e in rows if e["snapshot"].get(field) == cond["value"]]
             rows.sort(key=lambda e: e["entity_id"])
-            return {"entities": copy.deepcopy(rows[: body.get("limit", 100)]), "total": len(rows)}
+            offset, limit = body.get("offset", 0), body.get("limit", 100)
+            return {"entities": copy.deepcopy(rows[offset: offset + limit]), "total": len(rows),
+                    "offset": offset, "limit": limit}
         raise AssertionError(f"unexpected POST {path}")
 
 
@@ -230,6 +232,69 @@ def test_timeline_scan_reads_the_window_not_the_traffic_after_it(fake):
     assert scans[0]["offset"] == later - srv._SCAN_OFFSET_MARGIN
 
 
+def test_timeline_reads_current_runner_entities_when_legacy_scan_is_too_deep(fake):
+    for i in range(2101):
+        fake.add_observation(
+            "ent_laterharnessevents000001", "harness_event",
+            f"2026-09-24T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}.000Z",
+            {"event_type": "subprocess"},
+        )
+    original = [o for o in fake.observations if o["entity_type"] == "harness_event"
+                and o["fields"].get("task_entity_id") == TASK]
+    for i, observation in enumerate(original):
+        fake.entities[f"ent_currentrunner0000000000{i}"] = {
+            "entity_id": f"ent_currentrunner0000000000{i}",
+            "entity_type": "harness_event",
+            "snapshot": observation["fields"],
+            "last_observation_at": observation["observed_at"],
+        }
+    fake.fail = lambda method, path, body: (
+        path == "/observations/query" and body.get("entity_type") == "harness_event"
+        and body.get("offset", 0) > 2000
+    )
+    out = srv._get_task_timeline(TASK)
+    runner = [entry for entry in out["timeline"] if entry["kind"].startswith("runner_")]
+    assert [entry["kind"] for entry in runner] == ["runner_started", "runner_ended"]
+    assert any(source["source"] == "harness_event" and source["status"] == "error"
+               for source in out["sources"]), out["sources"]
+
+
+def test_timeline_reads_every_page_of_task_linked_runner_events(fake):
+    for i in range(125):
+        fake.entities[f"ent_runnerpage{i:016d}"] = {
+            "entity_id": f"ent_runnerpage{i:016d}",
+            "entity_type": "harness_event",
+            "snapshot": {
+                "task_entity_id": TASK, "event_type": "subprocess",
+                "event_at": f"2026-09-22T20:{i // 60:02d}:{i % 60:02d}.000Z",
+                "tool_name": "codex:corvus", "success": "true",
+            },
+        }
+    out = srv._get_task_timeline(TASK)
+    runner = [entry for entry in out["timeline"] if entry["kind"].startswith("runner_")]
+    assert len(runner) == 127
+    pages = [body for method, path, body in fake.calls if path == "/entities/query"
+             and body.get("entity_type") == "harness_event"]
+    assert [page.get("offset", 0) for page in pages] == [0, 100]
+
+
+def test_timeline_reports_an_unread_task_harness_page(fake):
+    for i in range(101):
+        fake.entities[f"ent_runnerpage{i:016d}"] = {
+            "entity_id": f"ent_runnerpage{i:016d}",
+            "entity_type": "harness_event",
+            "snapshot": {"task_entity_id": TASK, "event_type": "subprocess"},
+        }
+    fake.fail = lambda method, path, body: (
+        path == "/entities/query" and body.get("entity_type") == "harness_event"
+        and body.get("offset") == 100
+    )
+    out = srv._get_task_timeline(TASK)
+    by_source = {source["source"]: source for source in out["sources"]}
+    assert by_source["harness_event entities"]["status"] == "error"
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
+
+
 def test_timeline_window_cap_is_reported(fake):
     out = srv._get_task_timeline(TASK, window_hours=1)
     assert any("last 1 h" in g for g in out["gaps"]), out["gaps"]
@@ -248,6 +313,87 @@ def test_failed_runner_scan_is_reported_not_silent(fake):
     by_source = {s["source"]: s for s in out["sources"]}
     assert by_source["harness_event"]["status"] == "error"
     assert any("runner events could not be read" in g for g in out["gaps"])
+
+
+def _runner_status(out: dict) -> str:
+    return {s["source"]: s for s in out["sources"]}["harness_event runner events"]["status"]
+
+
+def _fail_task_linked_read(method, path, body):
+    return path == "/entities/query" and body.get("entity_type") == "harness_event"
+
+
+def _fail_window_scan(method, path, body):
+    return path == "/observations/query" and body.get("entity_type") == "harness_event"
+
+
+def _move_runner_events_to_task_linked_entities(fake) -> None:
+    """Serve the fixture's runner events only from the task-linked read."""
+    runner = [o for o in fake.observations if o["entity_type"] == "harness_event"
+              and o["fields"].get("task_entity_id") == TASK]
+    for i, observation in enumerate(runner):
+        fake.entities[f"ent_currentrunner0000000000{i}"] = {
+            "entity_id": f"ent_currentrunner0000000000{i}",
+            "entity_type": "harness_event",
+            "snapshot": observation["fields"],
+            "last_observation_at": observation["observed_at"],
+        }
+    fake.observations = [o for o in fake.observations if o not in runner]
+
+
+def _drop_runner_events(fake) -> None:
+    fake.observations = [
+        o for o in fake.observations
+        if o["entity_type"] != "harness_event" or o["fields"].get("task_entity_id") != TASK
+    ]
+
+
+def test_failed_task_linked_read_with_scanned_rows_is_partial_not_joined(fake):
+    fake.fail = _fail_task_linked_read
+    out = srv._get_task_timeline(TASK)
+    assert len([e for e in out["timeline"] if e["kind"].startswith("runner_")]) == 2
+    assert _runner_status(out) == "partial"
+    assert {s["source"]: s for s in out["sources"]}["harness_event entities"]["status"] == "error"
+    assert any("task-linked runner events could not be read" in g for g in out["gaps"])
+
+
+def test_failed_task_linked_read_without_rows_is_an_error_not_none_found(fake):
+    _drop_runner_events(fake)
+    fake.fail = _fail_task_linked_read
+    out = srv._get_task_timeline(TASK)
+    assert not [e for e in out["timeline"] if e["kind"].startswith("runner_")]
+    assert _runner_status(out) == "error"
+    assert {s["source"]: s for s in out["sources"]}["harness_event entities"]["status"] == "error"
+
+
+def test_failed_window_scan_with_task_linked_rows_is_partial_not_joined(fake):
+    _move_runner_events_to_task_linked_entities(fake)
+    fake.fail = _fail_window_scan
+    out = srv._get_task_timeline(TASK)
+    assert len([e for e in out["timeline"] if e["kind"].startswith("runner_")]) == 2
+    assert _runner_status(out) == "partial"
+    assert {s["source"]: s for s in out["sources"]}["harness_event"]["status"] == "error"
+    assert any("legacy runner events could not be read" in g for g in out["gaps"])
+
+
+def test_failed_window_scan_without_rows_is_an_error_not_none_found(fake):
+    _drop_runner_events(fake)
+    fake.fail = _fail_window_scan
+    out = srv._get_task_timeline(TASK)
+    assert not [e for e in out["timeline"] if e["kind"].startswith("runner_")]
+    assert _runner_status(out) == "error"
+    assert {s["source"]: s for s in out["sources"]}["harness_event"]["status"] == "error"
+
+
+def test_both_runner_reads_failing_is_an_error(fake):
+    fake.fail = lambda method, path, body: (
+        _fail_task_linked_read(method, path, body) or _fail_window_scan(method, path, body)
+    )
+    out = srv._get_task_timeline(TASK)
+    by_source = {s["source"]: s for s in out["sources"]}
+    assert _runner_status(out) == "error"
+    assert by_source["harness_event entities"]["status"] == "error"
+    assert by_source["harness_event"]["status"] == "error"
 
 
 def test_timeline_rejects_a_non_entity_id(fake):
@@ -1492,3 +1638,221 @@ def test_a_sound_page_shaped_like_the_live_endpoint_still_reads(routed):
 
     out = srv._scan_type_window(_RUNNER_TYPE, _SCAN_START, FIXED_NOW, 2000)
     assert out["error"] is None and out["complete"] is True, out
+
+
+# ── malformed runner events inside a sound page: a source error and a gap ───
+#
+# The page checks vouch for each event's envelope only. Every runner-event
+# field the timeline then converts (hashes, parses or stringifies) is checked
+# too, so an event of the wrong shape makes its source an error with a gap:
+# never an exception out of the tool, never a silent omission or misreading.
+
+_LINKED_RUNNER = "ent_linkedrunner0000000001"
+_LEGACY_RUNNER_OBS = "6f1991b5-56e9-a4a7-7eee-a22b7ab599b2"
+
+
+def _sources(out: dict) -> dict:
+    return {source["source"]: source for source in out["sources"]}
+
+
+def _edit_entity(fake, entity_type: str, entity_id: str, edit) -> None:
+    """Answer `entity_type` pages with *entity_id* passed through *edit*."""
+
+    def mangle(page):
+        for ent in page["entities"]:
+            if ent["entity_id"] == entity_id:
+                edit(ent)
+        return page
+
+    _mangle_query(fake, entity_type, mangle)
+
+
+def _edit_observation(fake, obs_id: str, edit) -> None:
+    """Answer observation pages with row *obs_id* passed through *edit*."""
+
+    def mangle(page):
+        for obs in page["observations"]:
+            if obs.get("id") == obs_id:
+                edit(obs)
+        return page
+
+    _mangle_query(fake, None, mangle, path_="/observations/query")
+
+
+def _set(path: str, value):
+    """An edit that sets a dotted *path* of a record to *value*."""
+    *parents, leaf = path.split(".")
+
+    def edit(record):
+        for key in parents:
+            record = record[key]
+        record[leaf] = value
+
+    return edit
+
+
+_LINKED_RUNNER_SHAPES = {
+    "snapshot is a list": ("snapshot", ["not", "an", "object"]),
+    "snapshot is a string": ("snapshot", "not an object"),
+    "inner snapshot is a string": ("snapshot.snapshot", "not an object"),
+    "snapshot is null": ("snapshot", None),
+    "inner snapshot is null": ("snapshot.snapshot", None),
+    "inner snapshot is a list": ("snapshot.snapshot", ["not", "an", "object"]),
+    "event_at is a list": ("snapshot.event_at", ["2026-09-22T20:00:00Z"]),
+    "event_at is an object": ("snapshot.event_at", {"at": "2026-09-22T20:00:00Z"}),
+    "event_at is a number": ("snapshot.event_at", 1790000000),
+    "event_at is not a timestamp": ("snapshot.event_at", "yesterday"),
+    "tool_name is an object": ("snapshot.tool_name", {"agent": "corvus"}),
+    "success is a list": ("snapshot.success", ["true"]),
+    "output_summary is a list": ("snapshot.output_summary", ["done"]),
+    "duration_ms is an object": ("snapshot.duration_ms", {"ms": 1}),
+    "last_observation_at is a list": ("last_observation_at", ["2026-09-22T20:00:00Z"]),
+    "last_observation_at is not a timestamp": ("last_observation_at", "soon"),
+    "last_observation_id is an object": ("last_observation_id", {"id": "x"}),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_LINKED_RUNNER_SHAPES.values()), ids=list(_LINKED_RUNNER_SHAPES)
+)
+def test_a_malformed_task_linked_runner_event_is_a_source_error_and_a_gap(routed, path, value):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "last_observation_id": "obs-linked-1",
+        "snapshot": {
+            "task_entity_id": TASK, "event_type": "subprocess",
+            "event_at": "2026-09-22T20:00:00.000Z", "tool_name": "codex:corvus",
+            "success": "true", "output_summary": "done", "duration_ms": 5,
+        },
+    }
+    _edit_entity(routed, "harness_event", _LINKED_RUNNER, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event entities"]
+    assert source["status"] == "error", source
+    assert _LINKED_RUNNER in source["detail"] and "malformed response" in source["detail"]
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
+
+
+def test_a_well_formed_task_linked_runner_event_still_joins(routed):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "snapshot": {
+            "task_entity_id": TASK, "event_type": "subprocess",
+            "event_at": "2026-09-22T20:00:00.000Z", "tool_name": "codex:corvus",
+            "success": "true", "duration_ms": 5,
+        },
+    }
+    out = srv._get_task_timeline(TASK)
+    assert "harness_event entities" not in _sources(out)
+    runner = [e for e in out["timeline"] if e["source"].get("entity_id") == _LINKED_RUNNER]
+    assert [(e["kind"], e["at"]) for e in runner] == [("runner_ended", "2026-09-22T20:00:00.000Z")]
+
+
+_LEGACY_RUNNER_SHAPES = {
+    "fields is a list": ("fields", ["event_type", "subprocess"]),
+    "fields is a string": ("fields", "subprocess"),
+    "fields is null": ("fields", None),
+    "event_at is a list": ("fields.event_at", ["2026-09-22T19:22:45Z"]),
+    "event_at is an object": ("fields.event_at", {"at": "2026-09-22T19:22:45Z"}),
+    "event_at is not a timestamp": ("fields.event_at", "earlier"),
+    "occurred_at is a list": ("fields.occurred_at", ["2026-09-22T19:22:45Z"]),
+    "subject_ref is an object": ("fields.subject_ref", {"repo": "a/b"}),
+    "tool_name is a list": ("fields.tool_name", ["codex:corvus"]),
+    "entity_id is a list": ("entity_id", ["ent_7ec2df67ca3af97138398109"]),
+    "idempotency_key is an object": ("idempotency_key", {"key": "x"}),
+    "observed_at is not a timestamp": ("observed_at", "not a time"),
+    "observed_at is a list": ("observed_at", ["2026-09-22T19:22:46.384Z"]),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_LEGACY_RUNNER_SHAPES.values()), ids=list(_LEGACY_RUNNER_SHAPES)
+)
+def test_a_malformed_legacy_runner_observation_is_a_source_error_and_a_gap(routed, path, value):
+    _edit_observation(routed, _LEGACY_RUNNER_OBS, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event"]
+    assert source["status"] == "error", source
+    assert _LEGACY_RUNNER_OBS in source["detail"] and "malformed response" in source["detail"]
+    assert any("legacy runner events could not be read" in gap for gap in out["gaps"])
+    assert not out["window"]["complete"]
+
+
+def _set_page(key: str, value):
+    def edit(page):
+        page[key] = value
+        return page
+
+    return edit
+
+
+def _set_row(container: str, value):
+    def edit(page):
+        if page.get(container):
+            page[container][0] = value
+        return page
+
+    return edit
+
+
+_LINKED_RUNNER_PAGES = {
+    "response is null": lambda page: None,
+    "response is a list": lambda page: [page],
+    "entities is null": _set_page("entities", None),
+    "entities is an object": _set_page("entities", {}),
+    "an entity is null": _set_row("entities", None),
+    "an entity is a string": _set_row("entities", "harness_event"),
+}
+
+
+@pytest.mark.parametrize("edit", list(_LINKED_RUNNER_PAGES.values()), ids=list(_LINKED_RUNNER_PAGES))
+def test_a_wrong_shaped_task_linked_runner_page_is_a_source_error_and_a_gap(routed, edit):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "snapshot": {"task_entity_id": TASK, "event_type": "subprocess"},
+    }
+    _mangle_query(routed, "harness_event", edit)
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event entities"]
+    assert source["status"] == "error", source
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
+
+
+_LEGACY_RUNNER_PAGES = {
+    "response is a list": lambda page: [page],
+    "observations is null": _set_page("observations", None),
+    "observations is an object": _set_page("observations", {}),
+    "an observation is null": _set_row("observations", None),
+    "an observation is a string": _set_row("observations", "harness_event"),
+}
+
+
+@pytest.mark.parametrize("edit", list(_LEGACY_RUNNER_PAGES.values()), ids=list(_LEGACY_RUNNER_PAGES))
+def test_a_wrong_shaped_legacy_runner_page_is_a_source_error_and_a_gap(routed, edit):
+    _mangle_query(
+        routed, "harness_event", edit,
+        only=lambda body: body.get("limit", 0) > 1, path_="/observations/query",
+    )
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event"]
+    assert source["status"] == "error", source
+    assert "malformed response" in source["detail"]
+    assert any("legacy runner events could not be read" in gap for gap in out["gaps"])
+    assert not out["window"]["complete"]
+
+
+def test_a_legacy_row_with_no_observed_at_is_a_source_error_not_dropped(routed):
+    _edit_observation(routed, _LEGACY_RUNNER_OBS, lambda obs: obs.pop("observed_at"))
+    out = srv._get_task_timeline(TASK)
+    assert _sources(out)["harness_event"]["status"] == "error"
+    assert "observed_at" in _sources(out)["harness_event"]["detail"]

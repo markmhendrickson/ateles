@@ -181,10 +181,10 @@ old to resume. On a harness with no background path, poll instead:
 `watch_swarm(cursor=<cursor>, task_ids=["ent_…"], wait_seconds=45)` repeatedly.
 Checkpoint changes come back ordered by when each checkpoint was raised.
 
-**What is agent Y doing** — not available in this slice. The record has no
-per-runner row and no lease: runner events are observations of one shared
-`harness_event` entity per agent, a start and its end share no id, and most
-issue and PR runs carry no task reference. That is record fix W1 in the [design](https://github.com/markmhendrickson/ateles/issues/1275#issuecomment-5832018502).
+**What is agent Y doing** — not available in this slice. Current runner events
+have one `harness_event` entity per event and a task reference, but there is
+still no per-agent lease. Most issue and PR runs carry no task reference.
+That is record fix W1 in the [design](https://github.com/markmhendrickson/ateles/issues/1275#issuecomment-5832018502).
 
 **Show workflow Z by step** — not available in this slice. Step state is split
 across `issue.gate_status`, `participation_record` rows that are mostly never
@@ -194,15 +194,20 @@ What `get_task_timeline` joins today, and what it states it could not:
 
 - joined: the task's own observations (status, reason, result, assignment, with
   the writer where the record names one); its checkpoints (raised, resolved,
-  released); runner start and end from `harness_event` observations carrying the
-  task id; `participation_record` rows for the task; escalations about it; and,
+  released); runner start and end from task-linked `harness_event` entities and
+  older observations carrying the task id; `participation_record` rows for the
+  task; escalations about it; and,
   when the task is related to an issue or pull request, that entity's
   `gate_status` and the PR and review events naming it.
-- bounded: runner and GitHub events are found by scanning shared
-  `harness_event` observations in a window around the task's own history
-  (at most `ATELES_TIMELINE_WINDOW_HOURS`, default 72 h, and
-  `ATELES_TIMELINE_MAX_SCAN`, default 2,000 rows). The response's `window` says
-  what was scanned and `gaps` says what was not.
+- bounded: current runner events are read through task-filtered `harness_event`
+  entity pages (at most 2,000 rows). Older runner and GitHub events are found
+  by scanning shared observations in a window around the task's history (at
+  most `ATELES_TIMELINE_WINDOW_HOURS`, default 72 h, and
+  `ATELES_TIMELINE_MAX_SCAN`, default 2,000 rows). The response's `window` and
+  `gaps` state what was scanned and what could not be read. A runner event
+  whose snapshot or fields have the wrong shape (a non-object snapshot, a list
+  where a value belongs, a timestamp that does not parse) fails the read it came
+  from, reported under `sources` as an error and under `gaps`.
 - not in the record: the runner's output (a host-local file; a timed-out run
   keeps none).
 
@@ -253,8 +258,8 @@ Scope of what both tools will read and report:
 | `ATELES_PIPELINE_MARKER_STALE_SECONDS` | `21600` (6h) | Older markers report as `stale`, not running |
 | `ATELES_PIPELINE_QUEUE_SCAN_LIMIT` | `60` | Bounds the queue sweep; truncation is reported, never silent |
 | `ATELES_PIPELINE_QUEUE_WORKERS` | `12` | Parallelism of the sweep |
-| `ATELES_TIMELINE_WINDOW_HOURS` | `72` | Most hours of a task's history `get_task_timeline` scans for runner events |
-| `ATELES_TIMELINE_MAX_SCAN` | `2000` | Most `harness_event` observations one timeline or watch poll reads |
+| `ATELES_TIMELINE_WINDOW_HOURS` | `72` | Most hours of a task's history `get_task_timeline`'s bounded legacy scan covers, for older runner events and PR and review events; current task-linked runner events are read whatever this window |
+| `ATELES_TIMELINE_MAX_SCAN` | `2000` | Most shared `harness_event` observations one timeline's bounded legacy scan or one watch poll reads; task-linked runner events are read separately |
 | `ATELES_WATCH_POLL_SECONDS` | `5` | Interval between polls inside one `watch_swarm` wait |
 | `ATELES_WATCH_MAX_CURSOR_AGE_HOURS` | `168` (7 days) | Oldest cursor `watch_swarm` resumes from; older ones must start a fresh watch |
 | `ATELES_MCP_VENV` | `<repo>/.mcp-venv` | Override the interpreter environment |
