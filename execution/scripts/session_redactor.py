@@ -33,9 +33,15 @@ the harness writes, the field, and the shape the whole value must have:
   object anywhere else, under any other name, is judged as before.
 * ``STRUCTURAL_IDS``: an id or opaque blob the harness writes (a Claude
   ``requestId``, message ``id``, a ``tool_use`` block's ``id``, a
-  ``thinking`` block's ``signature``; a Codex ``reasoning`` item's ``id``
-  and ``encrypted_content``, a ``function_call``'s ``call_id``) skips pass
-  two's high-entropy check; pass one's patterns still run on it.
+  ``thinking`` block's ``signature``, an ``attachment``'s ``toolUseID``, a
+  ``data-flow-records`` entry's ``tool_use_id`` and ``response_id``, a
+  ``bridge-session``'s ``bridgeSessionId``; a Codex ``reasoning`` item's
+  ``id`` and ``encrypted_content``, a ``function_call``'s ``call_id``, a
+  ``session_meta``'s ``creator_user_id``) skips pass
+  two's high-entropy check; pass one's patterns still run on it. A row may
+  instead name an object whose KEYS are ids (Claude's ``wireToolInputs``,
+  keyed by tool_use id): only a key of that shape is exempt there, and the
+  values under it are judged as before.
 
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
@@ -512,7 +518,10 @@ class Exemption:
     ``record`` holds (path, value) pairs the line must carry, such as
     ``(("type",), "assistant")``. ``container`` is the path from the line to
     the object holding ``field``; with ``block_type`` set it is a list of
-    blocks instead, and only blocks of that ``type`` hold the field.
+    blocks instead, and only blocks of that ``type`` hold the field; with
+    ``each_item`` set it is a list and every object in it holds the field.
+    With ``keys`` set, ``field`` holds an object and ``shape`` is judged on
+    that object's keys, not on any value: a key of the shape is exempt.
     """
 
     harness: str
@@ -521,6 +530,8 @@ class Exemption:
     block_type: str | None
     field: str
     shape: object
+    each_item: bool = False
+    keys: bool = False
 
 
 def _provider_id(prefix: str) -> re.Pattern:
@@ -551,7 +562,11 @@ _BASE64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 _CLAUDE_ASSISTANT = ((("type",), "assistant"),)
 _CLAUDE_USER = ((("type",), "user"),)
 _CLAUDE_PROGRESS = ((("type",), "progress"),)
+_CLAUDE_ATTACHMENT = ((("type",), "attachment"),)
+_CLAUDE_DATA_FLOW = ((("type",), "data-flow-records"),)
+_CLAUDE_BRIDGE = ((("type",), "bridge-session"),)
 _CODEX_ITEM = ((("type",), "response_item"),)
+_CODEX_SESSION_META = ((("type",), "session_meta"),)
 _CODEX_TOKEN_COUNT = ((("type",), "event_msg"), (("payload", "type"), "token_count"))
 _CONTENT = ("message", "content")
 
@@ -562,6 +577,32 @@ STRUCTURAL_IDS: tuple[Exemption, ...] = (
     Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, "thinking", "signature", _full(_BASE64, 32)),
     Exemption("claude", _CLAUDE_USER, _CONTENT, "tool_result", "tool_use_id", _full(_provider_id("toolu"))),
     Exemption("claude", _CLAUDE_PROGRESS, (), None, "toolUseID", _full(_provider_id("toolu"))),
+    # The keys of wireToolInputs are tool_use ids; the inputs under them are
+    # not exempt.
+    *(
+        Exemption(
+            "claude", _CLAUDE_ASSISTANT, container, None, "wireToolInputs",
+            _full(_provider_id("toolu")), keys=True,
+        )
+        for container in ((), ("message",))
+    ),
+    Exemption(
+        "claude", _CLAUDE_ATTACHMENT, ("attachment",), None, "toolUseID",
+        _full(_provider_id("toolu")),
+    ),
+    Exemption(
+        "claude", _CLAUDE_DATA_FLOW, ("records",), None, "tool_use_id",
+        _full(_provider_id("toolu")), each_item=True,
+    ),
+    Exemption(
+        "claude", _CLAUDE_DATA_FLOW, ("records",), None, "response_id",
+        _full(_provider_id("msg")), each_item=True,
+    ),
+    Exemption("claude", _CLAUDE_BRIDGE, (), None, "bridgeSessionId", _full(_provider_id("cse"))),
+    Exemption(
+        "codex", _CODEX_SESSION_META, ("payload",), None, "creator_user_id",
+        _full(_provider_id("user")),
+    ),
     Exemption(
         "codex",
         _CODEX_ITEM + ((("payload", "type"), "reasoning"),),
@@ -629,12 +670,17 @@ def _at(obj, path: tuple):
     return obj
 
 
+# Stands in for a field name in an exemption map: the shape its keys must have.
+_KEYS = object()
+
+
 def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
     """``{id(object): {field: shape}}`` for the rows of ``table`` this line holds.
 
     A row applies only when the file is from its harness, the line carries
-    its record type, and (for a block) the block carries its type. The ids
-    are of objects inside ``obj``, so the map is only good for ``obj``.
+    its record type, and (for a block) the block carries its type. A
+    ``keys`` row maps the object under its field to ``{_KEYS: shape}``. The
+    ids are of objects inside ``obj``, so the map is only good for ``obj``.
     """
     found: dict[int, dict] = {}
     if not isinstance(obj, dict):
@@ -645,7 +691,11 @@ def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
         if not all(_at(obj, path) == value for path, value in row.record):
             continue
         place = _at(obj, row.container)
-        if row.block_type is None:
+        if row.each_item:
+            holders = (
+                [b for b in place if isinstance(b, dict)] if isinstance(place, list) else []
+            )
+        elif row.block_type is None:
             holders = [place] if isinstance(place, dict) else []
         elif isinstance(place, list):
             holders = [
@@ -654,7 +704,12 @@ def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
         else:
             holders = []
         for holder in holders:
-            found.setdefault(id(holder), {})[row.field] = row.shape
+            if row.keys:
+                keyed = holder.get(row.field)
+                if isinstance(keyed, dict):
+                    found.setdefault(id(keyed), {})[_KEYS] = row.shape
+            else:
+                found.setdefault(id(holder), {})[row.field] = row.shape
     return found
 
 
@@ -1190,7 +1245,8 @@ def _structural_strings(obj, harness: str = "unknown"):
 
     A value is a structural id only when a ``STRUCTURAL_IDS`` row for
     ``harness`` names its record type, block type and field, and the whole
-    value has that row's shape.
+    value has that row's shape. A key is one only when a ``keys`` row names
+    the object holding it and the whole key has that row's shape.
     """
     exempt = exemptions_for(obj, harness, STRUCTURAL_IDS)
     stack = [obj]
@@ -1200,7 +1256,7 @@ def _structural_strings(obj, harness: str = "unknown"):
             yield item, False
         elif isinstance(item, dict):
             for k, v in item.items():
-                yield k, False
+                yield k, _exempt(exempt, item, _KEYS, k)
                 if _exempt(exempt, item, k, v):
                     yield v, True
                 else:
