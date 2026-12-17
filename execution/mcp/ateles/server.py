@@ -5163,9 +5163,12 @@ TOOLS = [
         description=(
             "Read-only. One swarm task's history, merged and time-ordered from what the "
             "swarm records: the task's own status/reason/result observations, its "
-            "checkpoints (raised, resolved, released), runner start/end events found in "
-            "shared harness_event rows within a bounded window around the task, PR and "
+            "checkpoints (raised, resolved, released), runner start/end events, PR and "
             "review events for a linked issue or PR, workflow-step rows, and escalations. "
+            "Current runner events are task-linked harness_event entities, read by task id "
+            "whatever their age. Older runner events, and all PR and review events, come "
+            "from a bounded scan of shared harness_event observations in a window around "
+            "the task's history. "
             "Every entry carries its source and timestamp. `current` derives what is "
             "happening now; `sources` says which records were joined and `gaps` what the "
             "record could not show. A failed read of the task returns an error, never an "
@@ -5181,8 +5184,10 @@ TOOLS = [
                 "window_hours": {
                     "type": "number",
                     "description": (
-                        "Most hours of the task's history to scan for runner events "
-                        f"(default {TIMELINE_WINDOW_HOURS:g})."
+                        "Most hours of the task's history the bounded legacy scan "
+                        "covers for older runner events and PR and review events "
+                        f"(default {TIMELINE_WINDOW_HOURS:g}). Current task-linked runner "
+                        "events are read whatever this window."
                     ),
                     "minimum": 1,
                     "maximum": 336,
