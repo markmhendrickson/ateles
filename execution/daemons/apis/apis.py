@@ -1387,10 +1387,10 @@ def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
                      f"with blocked_reason {(saved.get('blocked_reason') or 'unset')!r}")
     else:
         persisted = "the task could not be read back, so what persisted is unknown"
-    log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the reason was not "
-                f"written; {persisted}")
+    log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the hold with its reason "
+                f"did not read back; {persisted}")
     notifier.send(
-        f"{entity_id}: {reason} The BLOCKED hold's reason could not be written or read back; "
+        f"{entity_id}: {reason} The BLOCKED hold with this reason could not be read back; "
         f"{persisted}. Reconcile the record.",
         priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
     )

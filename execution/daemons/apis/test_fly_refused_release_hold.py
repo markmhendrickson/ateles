@@ -256,3 +256,135 @@ def test_a_run_that_settles_after_the_refusal_still_leaves_a_retryable_hold(held
     assert store["status"] == "blocked"
     assert "Fly run is in flight" in store["blocked_reason"]
     assert ledger.delivery_receipts() == before
+
+
+# ── 3. Partial outcomes of the two writes (PR review, arch round 1) ──────────
+#
+# RED before the fix: with no version back from the status write the reason
+# was never written; a failed or conflicting reason write was ignored. Each
+# left the task BLOCKED with no reason, behind a checkpoint that cannot replay.
+
+
+def _wrap_writes(monkeypatch, outcome):
+    """Route each write through ``outcome(field, n, real)``, where ``n`` counts
+    writes of that field and ``real`` performs the versioned store write."""
+    real = apis.set_task_field_if_version
+    counts: dict = {}
+
+    def _write(entity_id, field, value, **kwargs):
+        counts[field] = counts.get(field, 0) + 1
+        return outcome(field, counts[field], lambda: real(entity_id, field, value, **kwargs))
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", _write)
+
+
+def _dispatch(notifier):
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+
+
+def test_a_status_write_with_no_version_still_writes_the_reason(held, monkeypatch):
+    ledger, _, _, _, store = held
+    _other_tasks_live_run(ledger)
+
+    def outcome(field, n, real):
+        done = real()
+        return _FieldWrite(True, version=None) if field == "status" else done
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert store["status"] == "blocked"
+    assert "approved release not started" in store["blocked_reason"]
+    assert "Reconcile" not in notifier.sent[-1][0][0]
+
+
+def test_no_version_and_a_task_that_moved_on_is_not_overwritten(held, monkeypatch):
+    ledger, _, writes, _, store = held
+    _other_tasks_live_run(ledger)
+
+    def outcome(field, n, real):
+        real()
+        if field == "status":  # someone finishes the task right after our write
+            store.update(status="done", version=store["version"] + 1)
+            return _FieldWrite(True, version=None)
+        raise AssertionError("the reason was written over a newer state")
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert store["status"] == "done" and store["blocked_reason"] == ""
+    message = notifier.sent[-1][0][0]
+    assert "reads status 'done'" in message and "blocked_reason 'unset'" in message
+
+
+def test_a_failed_reason_write_is_retried(held, monkeypatch):
+    ledger, _, _, _, store = held
+    _other_tasks_live_run(ledger)
+
+    def outcome(field, n, real):
+        if field == "blocked_reason" and n == 1:
+            return _FieldWrite(False)  # transport failure: nothing written
+        return real()
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert store["status"] == "blocked"
+    assert "approved release not started" in store["blocked_reason"]
+    assert "Reconcile" not in notifier.sent[-1][0][0]
+
+
+def test_a_reason_write_that_keeps_failing_reports_the_persisted_state(held, monkeypatch):
+    ledger, _, _, _, store = held
+    _other_tasks_live_run(ledger)
+    attempts = []
+
+    def outcome(field, n, real):
+        if field == "blocked_reason":
+            attempts.append(n)
+            return _FieldWrite(False)
+        return real()
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert attempts == list(range(1, apis._HOLD_WRITE_ATTEMPTS + 1))
+    assert store["status"] == "blocked" and store["blocked_reason"] == ""
+    message = notifier.sent[-1][0][0]
+    assert "reads status 'blocked'" in message and "blocked_reason 'unset'" in message
+    assert "Reconcile" in message
+
+
+def test_a_conflicting_reason_write_is_rewritten_against_the_fresh_version(held, monkeypatch):
+    ledger, _, _, _, store = held
+    _other_tasks_live_run(ledger)
+
+    def outcome(field, n, real):
+        if field == "blocked_reason" and n == 1:
+            store["version"] += 1  # an unrelated edit; still blocked, reason unchanged
+        return real()
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert store["status"] == "blocked"
+    assert "approved release not started" in store["blocked_reason"]
+    assert "Reconcile" not in notifier.sent[-1][0][0]
+
+
+def test_a_conflict_from_a_newer_reason_is_not_overwritten(held, monkeypatch):
+    ledger, _, _, _, store = held
+    _other_tasks_live_run(ledger)
+
+    def outcome(field, n, real):
+        if field == "blocked_reason":
+            if n > 1:
+                raise AssertionError("the reason was written over a newer one")
+            store.update(blocked_reason="operator: holding", version=store["version"] + 1)
+        return real()
+
+    _wrap_writes(monkeypatch, outcome)
+    notifier = _Notifier()
+    _dispatch(notifier)
+    assert store["blocked_reason"] == "operator: holding"
+    assert "blocked_reason 'operator: holding'" in notifier.sent[-1][0][0]
