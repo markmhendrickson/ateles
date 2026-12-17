@@ -1281,6 +1281,12 @@ def _claim_row(claim: Any, planning_cache: dict | None = None) -> dict | None:
         else "recorded"
     )
     state = "Working now" if live_execution else f"Recorded state: {status}"
+    # Fly's settled outcome is distinct from the task lifecycle state. A
+    # no-commit run remains blocked, but the board must show why it is held.
+    if record_kind == "task" and status.lower() == "blocked":
+        result_text = snapshot.get("result")
+        if isinstance(result_text, str) and re.search(r"\bStatus: no_changes\.", result_text):
+            state += " (Fly: no_changes)"
     ascent, planning_gaps = _planning_ascent(task_id, cache) if task_id else ([], [])
     read_gaps.extend(planning_gaps)
     return {

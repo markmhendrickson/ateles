@@ -145,6 +145,15 @@ def test_bare_task_locator_claim_reads_current_record_without_inventing_a_lease(
     assert row["runner"] == row["lease_holder"] == "unknown"
 
 
+def test_workboard_shows_no_changes_as_a_distinct_fly_outcome():
+    task = {"entity_type": "task", "snapshot": {
+        "title": "Empty Fly run", "status": "blocked",
+        "result": "Status: no_changes. Run: fly-empty. Branch: cicada/fix."}}
+    with patch.object(srv, "_get", side_effect=lambda path: task if path == "/entities/ent_task" else None):
+        row = srv._claim_row("ent_task")
+    assert row["state"] == "Recorded state: blocked (Fly: no_changes)"
+
+
 def test_mixed_legacy_claims_render_and_report_one_counted_explanation():
     claims = ["ent_task", {"task_entity_id": "ent_other"}, "not-an-id", {}, [], None]
     digest = {

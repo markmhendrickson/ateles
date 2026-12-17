@@ -49,6 +49,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
@@ -1509,11 +1510,43 @@ def fly_delivery_facts(key: str, status, branch, run_id, commit=None) -> str:
             f"Key: {key}.")  # fmt: skip
 
 
+def fly_run_record(result, key: str) -> dict:
+    """Bounded, already sanitized CLI evidence retained with the delivery receipt."""
+    ended = datetime.now(timezone.utc)
+    elapsed = result.fly_stop_elapsed_ms
+    started = ((ended - timedelta(milliseconds=elapsed)).isoformat()
+               if type(elapsed) is int else "unknown")
+    output = result.stdout if isinstance(result.stdout, str) else ""
+    return {
+        "run_id": result.remote_run_id or "unknown", "task_id": key,
+        "provider": result.provider or "unknown", "role": result.skill,
+        "started_at": started, "ended_at": ended.isoformat(),
+        "exit_code": result.returncode if type(result.returncode) is int else "unknown",
+        "token_total": (result.usage.total_tokens if result.usage and result.usage.total_tokens is not None
+                        else "unknown"), "commit_count": result.fly_stop_commit_count,
+        "branch": result.fly_delivery_branch or "unknown",
+        "final_output_tail": output.encode("utf-8")[-4096:].decode("utf-8", errors="ignore"),
+        "last_tool_names": [result.fly_last_tool_class],
+    }
+
+
+def _empty_run_reason(output: str) -> str:
+    """A conservative label from bounded output, never a quote from the agent."""
+    lower = output.lower()
+    if any(term in lower for term in ("network unreachable", "could not reach", "cannot reach",
+                                      "network access", "sandbox denied network", "dns failure")):
+        return "likely network access prevented the required read"
+    if any(term in lower for term in ("could not fetch", "cannot fetch", "failed to fetch")):
+        return "likely the requested PR or branch could not be fetched"
+    return "the run reported no reason for producing no commits"
+
+
 def fly_delivery_recovery(key: str, *, existing_pr: bool = False) -> str:
     """What the operator does next, in order, once a delivery is recorded."""
     return (
         "To recover:\n"
-        "1. Inspect the remote branch named above and the run record for the run above.\n"
+        f"1. Inspect the remote branch and run record in {FLY_RECEIPT_COMMAND} list "
+        f"(key {key}).\n"
         "2. Reconcile what actually happened.\n"
         f"3. Clear the delivery receipt for this issue: {FLY_RECEIPT_COMMAND} clear {key} "
         f"(a dry run; to remove it, repeat with --confirm {key}).\n"
@@ -1801,13 +1834,17 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
             "reason": result.fly_delivery_reason, "pr_number": result.fly_pr_number,
             "pr_url": result.fly_pr_url, "readback": result.fly_delivery_readback,
             "readback_reason": result.fly_delivery_readback_reason,
+            "run_record": fly_run_record(result, plan.key),
             **({"pr_description": result.fly_pr_description}
                if isinstance(result.fly_pr_description, str) and result.fly_pr_description else {})})  # fmt: skip
     except (OSError, ValueError):
-        settled = True  # unreadable: the reservation stays as it was written
+        settled = False  # a failed or partial write does not prove a run record exists
     if not settled:
         log.warning("[apis] the delivery receipt for %s is no longer this dispatch's; its "
                     "outcome was not written over it", plan.key)
+        if result.fly_delivery_status == "no_changes":
+            result.fly_delivery_status = "unknown"
+            result.fly_delivery_reason = "the empty run's record could not be confirmed in the Fly ledger"
     return result
 
 
@@ -1936,4 +1973,8 @@ def fly_delivery_summary(result, key: str = "") -> str:
     out += (f"\nStop: elapsed_ms={result.fly_stop_elapsed_ms}; "
             f"cli={result.fly_cli_exit_state}; commits={result.fly_stop_commit_count}; "
             f"last_tool={result.fly_last_tool_class}.")
+    if (status == "no_changes" and result.fly_cli_exit_state == "exited_zero"
+            and result.fly_stop_commit_count == 0):
+        out += (f"\nReason: {_empty_run_reason(result.stdout)}. "
+                "Next: refile with the patch or required inputs inline, or use a Claude machine.")
     return out + "\n" + fly_delivery_recovery(key, existing_pr=bool(existing)) if key else out

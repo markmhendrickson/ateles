@@ -93,6 +93,18 @@ def describe(key: str, entry: dict) -> str:
         f"commit:    {entry.get('commit') or 'not reported'}\n"
         f"recorded:  {_iso(entry.get('recorded_at'))}"
     )
+    run_record = entry.get("run_record")
+    if isinstance(run_record, dict):
+        text += (f"\nrun record: {run_record.get('run_id') or 'not reported'}"
+                 f"\nprovider:   {run_record.get('provider') or 'not reported'}"
+                 f"\nrole:       {run_record.get('role') or 'not reported'}"
+                 f"\nstarted:    {run_record.get('started_at') or 'not reported'}"
+                 f"\nended:      {run_record.get('ended_at') or 'not reported'}"
+                 f"\nexit code:  {run_record.get('exit_code', 'not reported')}"
+                 f"\ntokens:     {run_record.get('token_total', 'not reported')}"
+                 f"\ncommits:    {run_record.get('commit_count', 'not reported')}"
+                 f"\nlast tools: {', '.join(run_record.get('last_tool_names') or ['unknown'])}"
+                 f"\noutput tail:\n{run_record.get('final_output_tail') or '(empty)'}")
     target = entry.get("existing_pr")
     if isinstance(target, dict):
         text += (
