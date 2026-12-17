@@ -32,7 +32,7 @@ Each token is counted once:
   message's usage, and a resumed or forked session repeats earlier messages
   in a new file. Usage is keyed by message id (falling back to request id,
   then line uuid) across every Claude file read; each field takes its largest
-  value for that key, and the tokens go to the session first seen with it.
+  value for that key, and the tokens go to the owning file (below).
 * Codex ``token_count`` events are cumulative per session. Each event adds the
   difference from the session's previous total; an event already seen
   (same timestamp and totals, as in an archived copy of a session or the
@@ -43,8 +43,13 @@ Each token is counted once:
 * Tool calls repeated by a resume or fork are keyed by their call id and
   counted once.
 
-Files are processed in order of their first recorded timestamp, so a parent
-session claims its tokens before a fork or resume that repeats them.
+A Claude message or a tool call found in several files belongs to the file
+with the earliest first timestamp, then the earliest last timestamp, so a
+parent keeps its own work even when a resumed copy starts at the same moment;
+a file that records no time ranks last. Codex events are replayed in file
+order, and files are read in order of their first recorded timestamp, so a
+parent session's events are seen before a fork's (a fork's session_meta
+records the fork's own, later, start).
 
 A file edit is one file named by an edit tool call (Claude ``Edit``,
 ``Write``, ``MultiEdit``, ``NotebookEdit``; Codex ``apply_patch``, one per
@@ -90,6 +95,8 @@ TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")
 CATEGORIES = ("code", "mail", "calendar", "browser", "database", "other")
 UNRESOLVED = "unresolved"
 OTHER = "other"
+# Sorts after every ISO timestamp, so a file that records no time comes last.
+_NO_TIME = "~"
 
 _ID_TOKEN = re.compile(r"[A-Za-z0-9_-]{8,100}")
 _MODEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}")
@@ -260,7 +267,8 @@ class RepoResolver:
 
 
 def _worktree_main_name(marker: Path) -> str | None:
-    """A linked worktree's ``.git`` file names ``<repo>/.git/worktrees/<x>``."""
+    """A linked worktree's ``.git`` file names ``<repo>/.git/worktrees/<x>``,
+    or ``<repo>.git/worktrees/<x>`` for a bare repository."""
     try:
         with open(marker, encoding="utf-8", errors="replace") as handle:
             first = handle.readline(4096)
@@ -270,8 +278,12 @@ def _worktree_main_name(marker: Path) -> str | None:
         return None
     gitdir = Path(first[len("gitdir:") :].strip())
     parts = gitdir.parts
-    if len(parts) >= 3 and parts[-2] == "worktrees" and parts[-3] == ".git":
-        return gitdir.parent.parent.parent.name
+    if len(parts) < 3 or parts[-2] != "worktrees":
+        return None
+    if parts[-3] == ".git":  # <repo>/.git/worktrees/<x>
+        return parts[-4] if len(parts) >= 4 else None
+    if parts[-3].endswith(".git"):  # a bare repository: <repo>.git/worktrees/<x>
+        return parts[-3].removesuffix(".git") or None
     return None
 
 
@@ -518,7 +530,8 @@ class Extractor:
         # Claude usage keyed by message: [session key, model, *TOKEN_FIELDS].
         self._claude_usage: dict[str, list] = {}
         self._codex_events: set[tuple] = set()
-        self._calls_seen: set[tuple[str, str]] = set()
+        # Tool calls keyed by (harness, call id): [rank, session key, counts].
+        self._calls: dict[tuple[str, str], list] = {}
 
     # -- one file ---------------------------------------------------------
 
@@ -527,6 +540,10 @@ class Extractor:
         harness = sr.harness_of(path)
         stats = self.files[harness]
         stats.seen += 1
+        if harness not in HARNESSES:
+            # Not under a known harness folder, so its format cannot be told.
+            stats.problems["skipped_unknown_harness"] += 1
+            return None
         subagent = "/subagents/" in path.as_posix()
         if subagent:
             stats.subagent_files += 1
@@ -599,7 +616,7 @@ class Extractor:
             self._claude_line(state, obj)
         elif state.harness == "codex":
             self._codex_line(state, obj)
-        else:
+        elif state.harness == "cursor":
             self._cursor_line(state, obj)
 
     def _claude_line(self, state, obj: dict) -> None:
@@ -671,12 +688,8 @@ class Extractor:
             self._call(state, call, state.cwd)
 
     def _call(self, state, call: ToolCall, cwd: str | None) -> None:
-        if call.call_id:
-            key = (state.harness, call.call_id)
-            if key in self._calls_seen:
-                return
-            self._calls_seen.add(key)
-        state.calls.append((call, cwd))
+        # Counted now, so no tool input is held past its line.
+        state.calls.append((call.call_id, self._call_counts(call, cwd)))
 
     # -- after all files ---------------------------------------------------
 
@@ -684,16 +697,30 @@ class Extractor:
         session = self.sessions.get((state.harness, state.session_key()))
         if session is None:
             return
-        for call, cwd in state.calls:
-            self._count_call(session, call, cwd)
+        owner = (state.harness, session.session_id)
+        rank = state.rank()
+        # A call or message repeated in several files (a resume or fork) goes
+        # to the best-ranked file: the earliest start, then the earliest end,
+        # so a parent keeps its own work even when a copy starts at the same
+        # moment. The outcome does not depend on the order files are read.
+        for call_id, counts in state.calls:
+            if call_id is None:
+                _apply_call(session, counts)
+                continue
+            key = (state.harness, call_id)
+            held = self._calls.get(key)
+            if held is None or rank < held[0]:
+                self._calls[key] = [rank, owner, counts]
         for key, model, amounts in state.keyed_usage:
             held = self._claude_usage.get(key)
             if held is None:
-                self._claude_usage[key] = [(state.harness, session.session_id), model, *amounts]
-            else:
-                for index, amount in enumerate(amounts, start=2):
-                    if amount is not None and (held[index] is None or amount > held[index]):
-                        held[index] = amount
+                self._claude_usage[key] = [rank, owner, model, *amounts]
+                continue
+            if rank < held[0]:
+                held[0], held[1], held[2] = rank, owner, model
+            for index, amount in enumerate(amounts, start=3):
+                if amount is not None and (held[index] is None or amount > held[index]):
+                    held[index] = amount
         for model, *amounts in state.pending_usage:
             session.add_tokens(model, dict(zip(TOKEN_FIELDS, amounts)))
         previous: tuple | None = None
@@ -719,16 +746,18 @@ class Extractor:
                 },
             )
 
-    def _count_call(self, session: Session, call: ToolCall, cwd: str | None) -> None:
+    def _call_counts(self, call: ToolCall, cwd: str | None) -> tuple[str, Counter, Counter]:
+        """A call's category, and its file edits and commits by repository name."""
         lowered = call.name.lower()
         command = None
+        edits: Counter = Counter()
+        commits: Counter = Counter()
         if lowered in _SHELL_TOOLS or lowered.rsplit("__", 1)[-1] in _SHELL_TOOLS:
             command = _command_text(call.tool_input.get("command") or call.tool_input.get("cmd"))
-        session.tools[category_of(call.name, command)] += 1
         if lowered in _EDIT_TOOLS:
             for key in _PATH_KEYS:
                 if isinstance(call.tool_input.get(key), str):
-                    session.edits[self.repos.name_for(call.tool_input[key], cwd)] += 1
+                    edits[self.repos.name_for(call.tool_input[key], cwd)] += 1
                     break
         patch = None
         if lowered in _PATCH_TOOLS:
@@ -737,17 +766,31 @@ class Extractor:
             patch = command
         if isinstance(patch, str):
             for match in _PATCH_FILE.finditer(patch):
-                session.edits[self.repos.name_for(match.group(1), cwd)] += 1
+                edits[self.repos.name_for(match.group(1), cwd)] += 1
         if command and "commit" in command:
             for directory in git_commit_dirs(command, cwd):
-                session.commits[self.repos.name_for(directory or cwd, cwd)] += 1
+                commits[self.repos.name_for(directory or cwd, cwd)] += 1
+        return category_of(call.name, command), edits, commits
 
     def settle(self) -> None:
-        for (harness, sid), model, *amounts in self._claude_usage.values():
-            session = self.sessions.get((harness, sid))
+        """Give each repeated message and call to the file that owns it."""
+        for _rank, key, model, *amounts in self._claude_usage.values():
+            session = self.sessions.get(key)
             if session is not None:
                 session.add_tokens(model, dict(zip(TOKEN_FIELDS, amounts)))
+        for _rank, key, counts in self._calls.values():
+            session = self.sessions.get(key)
+            if session is not None:
+                _apply_call(session, counts)
         self._claude_usage.clear()
+        self._calls.clear()
+
+
+def _apply_call(session: Session, counts: tuple[str, Counter, Counter]) -> None:
+    category, edits, commits = counts
+    session.tools[category] += 1
+    session.edits.update(edits)
+    session.commits.update(commits)
 
 
 @dataclass
@@ -772,6 +815,14 @@ class _FileState:
             self.first = moment
         if self.last is None or moment > self.last:
             self.last = moment
+
+    def rank(self) -> tuple:
+        """Earliest start first, then earliest end; a file with no time last."""
+        return (
+            _iso(self.first) or _NO_TIME,
+            _iso(self.last) or _NO_TIME,
+            self.path.as_posix(),
+        )
 
     def session_key(self) -> str:
         if self.harness == "cursor" and self.raw_id is None:
@@ -804,11 +855,11 @@ def discover(inputs: list[Path]) -> tuple[list[Path], int]:
 
 
 def first_timestamp(path: Path) -> str:
-    """The first recorded timestamp in a file, for ordering; '' when none."""
+    """The first recorded timestamp in a file, for ordering; last when none."""
     try:
         stream, close = sr.open_stream(path)
     except (sr.ZstdUnavailable, OSError):
-        return ""
+        return _NO_TIME
     complete = False
     try:
         for count, raw in enumerate(sr.iter_lines(stream)):
@@ -821,16 +872,16 @@ def first_timestamp(path: Path) -> str:
             if isinstance(obj, dict):
                 moment = _timestamp(obj.get("timestamp"))
                 if moment:
-                    return _iso(moment) or ""
+                    return _iso(moment) or _NO_TIME
         complete = True
     except Exception:  # noqa: BLE001 - ordering only; the full read reports it
-        return ""
+        return _NO_TIME
     finally:
         try:
             close(complete)
         except Exception:  # noqa: BLE001
             pass
-    return ""
+    return _NO_TIME
 
 
 def extract(inputs: list[Path]) -> dict:

@@ -154,6 +154,32 @@ def test_claude_resumed_session_repeating_history_counts_each_message_once(tmp_p
     assert report["totals"]["tokens"]["input"] == 14
 
 
+def test_resumed_copy_starting_at_the_same_moment_leaves_work_with_the_parent(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    shared = claude("zzzz9999", T0, msg_id="msg_1", usage=usage(10, 3), content=[tool("Edit", {"file_path": "/nowhere/repos/alpha/f.py"}, "toolu_shared")])
+    write(proj / "zzzz9999-parent.jsonl", [shared, claude("zzzz9999", T1, msg_id="msg_2", usage=usage(1, 1))])
+    # The resumed copy sorts first by path and starts at the same moment, but
+    # runs later: the shared message and call stay with the parent.
+    resumed = dict(shared, sessionId="aaaa0000")
+    write(proj / "aaaa0000-resumed.jsonl", [resumed, claude("aaaa0000", T3, msg_id="msg_3", usage=usage(4, 1))])
+    report, _ = run([home])
+    by_id = {s["session_id"]: s for s in report["sessions"]}
+    assert by_id["zzzz9999"]["tokens"]["input"] == 11
+    assert by_id["zzzz9999"]["file_edits_by_repository"] == {"alpha": 1}
+    assert by_id["aaaa0000"]["tokens"]["input"] == 4
+    assert by_id["aaaa0000"]["file_edits_by_repository"] == {}
+    assert report["totals"]["file_edits"] == 1
+
+
+def test_file_of_unknown_harness_is_counted_and_skipped(tmp_path):
+    backup = tmp_path / "backup" / "aaaa1111-copy.jsonl"
+    write(backup, [claude("aaaa1111", T0, usage=usage(1, 1))])
+    report, _ = run([backup])
+    assert report["files"]["unknown"]["not_read_or_incomplete"] == {"skipped_unknown_harness": 1}
+    assert report["sessions"] == []
+
+
 def test_claude_subagent_file_joins_its_parent_session(tmp_path):
     home = layout(tmp_path)
     proj = home / ".claude/projects/proj"
@@ -341,6 +367,10 @@ def test_repository_name_from_worktree_and_repos_folder(tmp_path):
     (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/delta-wt-x\n", encoding="utf-8")
     resolver = sn.RepoResolver()
     assert resolver.name_for(str(worktree / "f.py")) == "delta"
+    bare_wt = tmp_path / "work" / "zeta-wt-y"
+    bare_wt.mkdir()
+    (bare_wt / ".git").write_text(f"gitdir: {tmp_path}/bare/zeta.git/worktrees/zeta-wt-y\n", encoding="utf-8")
+    assert resolver.name_for(str(bare_wt / "f.py")) == "zeta"
     gone = tmp_path / "gone" / "repos" / "epsilon-wt-slug" / "f.py"
     assert resolver.name_for(str(gone)) == "epsilon"
     assert resolver.name_for(str(tmp_path / "loose" / "f.py")) == sn.UNRESOLVED
