@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from lens_ci_brief import format_ci_evidence, REVIEW_TIME_RULE, MAX_ROWS
 
 from gate_waive import (
     CLEARED_GATE_STATES,
@@ -7234,6 +7235,7 @@ class SwarmDispatcher:
             trigger, changed_files=changed_files
         )
         return_only = _lens_return_only_on_fly(lens)
+        ci_evidence = await self._lens_ci_evidence(trigger, reviewed_head)
         try:
             result = await run_skill(
                 lens.agent,
@@ -7245,6 +7247,7 @@ class SwarmDispatcher:
                     has_worktree=bool(worktree),
                     changed_files=changed_files,
                     read_only=return_only,
+                    ci_evidence=ci_evidence,
                 ),
                 # Read-only on Fly: a lens reviews and never delivers.
                 github_read_only=True,
@@ -9572,6 +9575,8 @@ class SwarmDispatcher:
             )
             return
 
+        ci_evidence = await self._lens_ci_evidence(trigger, review_head)
+
         # 2. Assemble the review panel (neotoma#1640): pre-registered agents
         #    from the parent issue ∪ diff-surface matches ∪ downstream lenses.
         changed_files = await self._changed_files(trigger)
@@ -9680,6 +9685,7 @@ class SwarmDispatcher:
                 live_gates=live_gates,
                 signals=panel_signals,
                 checks_green_head=self._checks_green_head(trigger, review_head),
+                ci_evidence=ci_evidence,
             )
         for lens in panel:
             if lens.lens not in combined_results and await self._hold_panel_until_checks_green(
@@ -9716,6 +9722,7 @@ class SwarmDispatcher:
                         changed_files=changed_files,
                         reviewed_head=review_head,
                         read_only=return_only,
+                        ci_evidence=ci_evidence,
                     ),
                     github_token=_token_for_agent_on_repo(
                         lens.agent, trigger.repository
@@ -11988,6 +11995,49 @@ class SwarmDispatcher:
             # Judge the head on the newest run of each check only: a failed run
             # superseded by a passing re-run of the same check is not a failure.
             return head_sha, state, _latest_check_runs(runs)
+
+    async def _lens_ci_evidence(self, trigger: SwarmTrigger, head: str) -> str:
+        """Read both CI surfaces with dispatcher credentials and verify the head again."""
+        statuses = runs = None
+        observed = ""
+        problem = "unreadable"
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                headers = self._github_headers(trigger.repository)
+                base = f"https://api.github.com/repos/{trigger.repository}"
+
+                async def rows(path: str, key: str | None) -> list[dict]:
+                    result = []
+                    for page in range(1, 3):
+                        response = await client.get(
+                            f"{base}/commits/{head}/{path}", headers=headers,
+                            params={"per_page": MAX_ROWS, "page": page},
+                        )
+                        response.raise_for_status()
+                        payload = response.json()
+                        batch = payload.get(key) if key else payload
+                        if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
+                            raise ValueError("malformed CI rows")
+                        result.extend(batch)
+                        if len(result) > MAX_ROWS:
+                            raise ValueError("too many CI rows")
+                        if len(batch) < MAX_ROWS:
+                            if key and payload.get("total_count", len(result)) > len(result):
+                                raise ValueError("partial CI rows")
+                            return result
+                    raise ValueError("CI pagination exceeded")
+
+                statuses = await rows("statuses", None)
+                runs = await rows("check-runs", "check_runs")
+                response = await client.get(
+                    f"{base}/pulls/{trigger.number}", headers=headers,
+                )
+                response.raise_for_status()
+                observed = str(response.json().get("head", {}).get("sha", ""))
+                problem = ""
+        except Exception:  # noqa: BLE001 - malformed or unreadable CI is unknown
+            pass
+        return format_ci_evidence(head, observed, statuses, runs, problem=problem)
 
     async def _failing_check_runs(
         self, trigger: SwarmTrigger
@@ -15770,6 +15820,7 @@ class SwarmDispatcher:
         changed_files: list[str] | None = None,
         reviewed_head: str | None = None,
         read_only: bool = False,
+        ci_evidence: str = "",
     ) -> str:
         """Build a lens panelist's prompt.
 
@@ -15878,6 +15929,8 @@ class SwarmDispatcher:
             f"You are a review panelist on PR {t.repository}#{t.number}: "
             f"{t.title}\n{t.html_url}\n\n"
             f"Review ONLY through your `{lens.lens}` lens: {lens.checks}\n"
+            f"{REVIEW_TIME_RULE}\n\n"
+            f"{ci_evidence or format_ci_evidence(marker_head, '', None, None)}\n"
             + (
                 # The security lens is the one lens that MUST NOT defer to the
                 # CI baseline. The generic line below tells every other lens
@@ -16634,6 +16687,7 @@ class SwarmDispatcher:
         changed_files: list[str] | None = None,
         read_only: bool = False,
         checks_green_head: str = "",
+        ci_evidence: str = "",
     ) -> str:
         """One prompt that has the pm, qa and ux lenses review together.
 
@@ -16723,6 +16777,8 @@ class SwarmDispatcher:
             "as the following lenses IN ONE PASS. You run diff-only: read the PR "
             "diff. Do not post PR comments yourself: the dispatcher posts each "
             "block as that lens's own comment. "
+            f"{REVIEW_TIME_RULE}\n\n"
+            f"{ci_evidence or format_ci_evidence(head, '', None, None)}\n"
             + (
                 "Make no GitHub write. Return any expectation checklist "
                 "updates in the delimited sections requested below; the "
@@ -16779,6 +16835,7 @@ class SwarmDispatcher:
         live_gates,
         signals,
         checks_green_head: str = "",
+        ci_evidence: str = "",
     ) -> CombinedPassResults:
         """Review the panel's pm/qa/ux lenses in one mid-tier dispatch.
 
@@ -16824,6 +16881,7 @@ class SwarmDispatcher:
                     trigger, combinable, expectations, review_head, parent,
                     changed_files, read_only=return_only,
                     checks_green_head=checks_green_head,
+                    ci_evidence=ci_evidence,
                 ),
                 github_token=_token_for_agent_on_repo(first.agent, trigger.repository),
                 include_github_contract=True,

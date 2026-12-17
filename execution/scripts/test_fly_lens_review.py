@@ -20,6 +20,9 @@ def _no_real_github_for_prompts(monkeypatch):
     """main() reads each lens prompt with the real `gh` unless a test says otherwise."""
     monkeypatch.setattr(f, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
+    monkeypatch.setattr(f, "read_ci_evidence",
+                        lambda repo, pr, head, **kw: f.format_ci_evidence(
+                            head, head, [], []))
 GOOD = "**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
 
 
