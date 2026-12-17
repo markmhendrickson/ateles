@@ -26,6 +26,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import import_audio_from_desktop as iad  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _memos_settled(monkeypatch):
+    """These synthetic memos are written moments before import; the
+    recording-in-progress guard (test_piculet_memo_settle.py) is not what this
+    file tests, so it is set to accept them."""
+    monkeypatch.setenv("VOICE_MEMO_SETTLE_SECS", "0")
+
+
 @pytest.fixture
 def memo_main(storage, tmp_path, monkeypatch):  # noqa: F811
     state, _save = storage
