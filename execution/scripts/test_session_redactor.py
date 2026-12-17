@@ -2136,3 +2136,327 @@ def test_every_structural_row_names_a_harness_record_and_field():
         assert row.field and callable(row.shape)
         if row.container == ("message", "content"):
             assert row.block_type, row
+
+
+# ---------------------------------------------------------------------------
+# A second run on real sessions: wireToolInputs keys, attachment,
+# data-flow-records, bridge-session and Codex session_meta ids.
+# ---------------------------------------------------------------------------
+
+
+def _more_ids(seed: int = 20) -> dict:
+    rng = random.Random(seed)
+    return {
+        "tool_a": "toolu_" + _rand62(rng, 24),
+        "tool_b": "toolu_" + _rand62(rng, 24),
+        "response": "msg_" + _rand62(rng, 24),
+        "bridge": "cse_" + _rand62(rng, 24),
+        "user": "user_" + _rand62(rng, 24),
+        "blob": _rand62(rng, 40),
+    }
+
+
+def _new_place_lines(ids: dict) -> dict[str, tuple[tuple, dict, int]]:
+    """Each new place as the harness writes it, and how many values it exempts."""
+    return {
+        "wire_tool_inputs_top_level": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "wireToolInputs": {
+                    ids["tool_a"]: {"file_path": "/home/someone/README.md"},
+                    ids["tool_b"]: {"command": "ls"},
+                },
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+            },
+            2,
+        ),
+        "wire_tool_inputs_in_message": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "wireToolInputs": {ids["tool_a"]: {"pattern": "def main"}},
+                },
+            },
+            1,
+        ),
+        "attachment": (
+            _CLAUDE_FILE,
+            {"type": "attachment", "attachment": {"type": "file", "toolUseID": ids["tool_a"]}},
+            1,
+        ),
+        "data_flow_records": (
+            _CLAUDE_FILE,
+            {
+                "type": "data-flow-records",
+                "records": [
+                    {"tool_use_id": ids["tool_a"], "response_id": ids["response"]},
+                    {"tool_use_id": ids["tool_b"], "response_id": ids["response"]},
+                ],
+            },
+            4,
+        ),
+        "bridge_session": (
+            _CLAUDE_FILE,
+            {"type": "bridge-session", "bridgeSessionId": ids["bridge"]},
+            1,
+        ),
+        "codex_session_meta": (
+            _CODEX_FILE,
+            {
+                "type": "session_meta",
+                "payload": {"id": "3f2b8c1e-9a7d-4e6f-b5c4-1d2e3f4a5b6c", "creator_user_id": ids["user"]},
+            },
+            1,
+        ),
+    }
+
+
+def test_each_new_structural_value_would_trip_the_entropy_check_on_its_own():
+    # The instrument: without the exemption every one of these quarantines.
+    for name, value in _more_ids().items():
+        assert sr.second_pass(value) == "high_entropy", name
+
+
+@pytest.mark.parametrize("case", sorted(_new_place_lines(_more_ids())))
+def test_new_structural_places_pass_and_are_counted(tmp_path, case):
+    where, line, exempted = _new_place_lines(_more_ids())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
+    assert bucket["structural_ids_exempted"] == exempted
+
+
+@pytest.mark.parametrize("case", sorted(_new_place_lines(_more_ids())))
+def test_new_structural_places_quarantine_without_their_harness(tmp_path, case):
+    # The same line from no known harness: no row applies, so it quarantines.
+    _, line, _ = _new_place_lines(_more_ids())[case]
+    bucket = _run_one(tmp_path, _UNKNOWN_FILE, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["structural_ids_exempted"] == 0
+
+
+def _wire(inputs: dict, container: str = "top") -> dict:
+    line = {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}
+    if container == "top":
+        line["wireToolInputs"] = inputs
+    else:
+        line["message"]["wireToolInputs"] = inputs
+    return line
+
+
+@pytest.mark.parametrize("container", ["top", "message"])
+def test_values_under_wire_tool_input_keys_are_still_judged(tmp_path, container):
+    ids = _more_ids()
+    bucket = _run_one(tmp_path, _CLAUDE_FILE, _wire({ids["tool_a"]: {"command": ids["blob"]}}, container))
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    # A value that is itself toolu-shaped is not exempt either: only keys are.
+    bucket = _run_one(
+        tmp_path / "again", _CLAUDE_FILE, _wire({ids["tool_a"]: ids["tool_b"]}, container)
+    )
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+
+
+def test_a_secret_under_a_wire_tool_input_key_is_still_redacted():
+    ids = _more_ids()
+    line = _wire({ids["tool_a"]: {"api_key": CANARIES["env_secret"], "t": CANARIES["github_token"]}})
+    counts = sr.Counter()
+    clean = sr._walk_redact(line, counts, "claude")
+    assert counts["env_secret"] == 1 and counts["github_token"] == 1
+    for text, _ in sr._structural_strings(clean, "claude"):
+        assert not leaked(text)
+
+
+def test_a_wire_tool_input_key_of_another_shape_is_not_exempt():
+    ids = _more_ids()
+    for key in (ids["blob"], ids["response"], "toolu_" + ids["blob"] + "/x"):
+        line = _wire({key: {}})
+        assert not any(s for _, s in sr._structural_strings(line, "claude")), key
+    # A key holding a token is caught by pass one.
+    counts = sr.Counter()
+    clean = sr._walk_redact(_wire({CANARIES["github_token"]: {}}), counts, "claude")
+    assert counts["github_token"] == 1
+    for text, _ in sr._structural_strings(clean, "claude"):
+        assert not leaked(text)
+
+
+def _new_secret_places() -> list[tuple[str, str, dict]]:
+    """A key or token at each new place, and the line holding it."""
+    c = CANARIES
+    return [
+        ("wire_key", c["anthropic_key"], _wire({c["anthropic_key"]: {}})),
+        (
+            "attachment",
+            c["slack_token"],
+            {"type": "attachment", "attachment": {"toolUseID": c["slack_token"]}},
+        ),
+        (
+            "data_flow_tool",
+            c["aws_key"],
+            {"type": "data-flow-records", "records": [{"tool_use_id": c["aws_key"]}]},
+        ),
+        (
+            "data_flow_response",
+            c["stripe_key"],
+            {"type": "data-flow-records", "records": [{"response_id": c["stripe_key"]}]},
+        ),
+        (
+            "bridge",
+            c["github_pat"],
+            {"type": "bridge-session", "bridgeSessionId": c["github_pat"]},
+        ),
+    ]
+
+
+@pytest.mark.parametrize("case", _new_secret_places(), ids=[c[0] for c in _new_secret_places()])
+def test_a_key_at_a_new_place_is_still_caught_by_pass_one(case):
+    _, secret, line = case
+    counts = sr.Counter()
+    clean = sr._walk_redact(line, counts, "claude")
+    assert sum(counts.values()) == 1
+    for text, _ in sr._structural_strings(clean, "claude"):
+        assert not leaked(text)
+    # Pass one's patterns run in pass two on an exempted value or key too.
+    assert sr.second_pass(secret, structural_id=True).startswith("residual_")
+
+
+def test_a_token_in_codex_creator_user_id_is_still_caught_by_pass_one():
+    line = {"type": "session_meta", "payload": {"creator_user_id": CANARIES["github_token"]}}
+    counts = sr.Counter()
+    clean = sr._walk_redact(line, counts, "codex")
+    assert counts["github_token"] == 1
+    assert not any(s for _, s in sr._structural_strings(clean, "codex"))
+
+
+def _new_place_holes(ids: dict) -> dict[str, tuple[tuple, dict]]:
+    """The new keys and field names where the harness does NOT write them."""
+
+    def tool_use(tool_input: dict) -> dict:
+        return {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": "t1", "name": "x", "input": tool_input}]
+            },
+        }
+
+    def tool_result(content) -> dict:
+        return {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}]
+            },
+        }
+
+    return {
+        # In tool input.
+        "wire_keys_in_tool_input": (
+            _CLAUDE_FILE,
+            tool_use({"wireToolInputs": {ids["tool_a"]: {}}}),
+        ),
+        "attachment_in_tool_input": (
+            _CLAUDE_FILE,
+            tool_use({"attachment": {"toolUseID": ids["tool_a"]}}),
+        ),
+        "records_in_tool_input": (
+            _CLAUDE_FILE,
+            tool_use({"records": [{"tool_use_id": ids["tool_a"], "response_id": ids["response"]}]}),
+        ),
+        "bridge_in_tool_input": (_CLAUDE_FILE, tool_use({"bridgeSessionId": ids["bridge"]})),
+        # In tool output.
+        "wire_keys_in_tool_result": (
+            _CLAUDE_FILE,
+            tool_result([{"type": "text", "wireToolInputs": {ids["tool_a"]: {}}}]),
+        ),
+        "records_in_tool_use_result": (
+            _CLAUDE_FILE,
+            {"type": "user", "toolUseResult": {"records": [{"response_id": ids["response"]}]}},
+        ),
+        "codex_creator_in_output": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "output": {"creator_user_id": ids["user"]},
+                },
+            },
+        ),
+        "codex_creator_in_arguments": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "x",
+                    "arguments": json.dumps({"creator_user_id": ids["user"]}),
+                },
+            },
+        ),
+        # In message text.
+        "wire_key_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("wireToolInputs " + ids["tool_a"], "assistant")),
+        ),
+        "bridge_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("bridgeSessionId " + ids["bridge"])),
+        ),
+        # The right field on an unrecognised record type.
+        "unknown_record_wire_keys": (
+            _CLAUDE_FILE,
+            {"type": "mystery", "wireToolInputs": {ids["tool_a"]: {}}},
+        ),
+        "unknown_record_attachment": (
+            _CLAUDE_FILE,
+            {"type": "mystery", "attachment": {"toolUseID": ids["tool_a"]}},
+        ),
+        "unknown_record_records": (
+            _CLAUDE_FILE,
+            {"type": "mystery", "records": [{"tool_use_id": ids["tool_a"]}]},
+        ),
+        "unknown_record_bridge": (_CLAUDE_FILE, {"type": "mystery", "bridgeSessionId": ids["bridge"]}),
+        "record_without_type": (_CLAUDE_FILE, {"bridgeSessionId": ids["bridge"]}),
+        "codex_unknown_record_creator": (
+            _CODEX_FILE,
+            {"type": "mystery", "payload": {"creator_user_id": ids["user"]}},
+        ),
+        # The right record type and field at another place or from the other harness.
+        "codex_creator_top_level": (
+            _CODEX_FILE,
+            {"type": "session_meta", "creator_user_id": ids["user"]},
+        ),
+        "wire_keys_on_user_record": (
+            _CLAUDE_FILE,
+            {"type": "user", "wireToolInputs": {ids["tool_a"]: {}}},
+        ),
+        "bridge_in_codex_file": (
+            _CODEX_FILE,
+            {"type": "bridge-session", "bridgeSessionId": ids["bridge"]},
+        ),
+        "session_meta_in_claude_file": (
+            _CLAUDE_FILE,
+            {"type": "session_meta", "payload": {"creator_user_id": ids["user"]}},
+        ),
+        # A field of the wrong shape at a new place.
+        "bridge_wrong_prefix": (
+            _CLAUDE_FILE,
+            {"type": "bridge-session", "bridgeSessionId": ids["tool_a"]},
+        ),
+        "records_response_is_tool_id": (
+            _CLAUDE_FILE,
+            {"type": "data-flow-records", "records": [{"response_id": ids["tool_a"]}]},
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_new_place_holes(_more_ids())))
+def test_new_keys_and_fields_elsewhere_still_quarantine(tmp_path, case):
+    where, line = _new_place_holes(_more_ids())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["structural_ids_exempted"] == 0
