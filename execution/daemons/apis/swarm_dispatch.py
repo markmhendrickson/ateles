@@ -131,6 +131,7 @@ from skill_runner import (
 from lib.daemon_runtime.checkpoint_posture import PostureOutcome, evaluate_with_posture
 from lib.daemon_runtime import label_gate as _label_gate
 from lib.daemon_runtime import neotoma_transient as _neotoma_transient
+from lib.daemon_runtime import private_review as _private_review
 from lib.daemon_runtime.gating import load_policy
 from lib.notify import Notifier, Priority
 from lib import github_app_token as _github_app_token
@@ -14407,10 +14408,34 @@ class SwarmDispatcher:
             ),
         )
 
+    @staticmethod
+    async def _reviewer_text_withheld(repository: str, number: int, what: str) -> bool:
+        """True when reviewer text must not be posted on *repository*#*number*.
+
+        The shared private-review lookup (`lib.daemon_runtime.private_review`):
+        a PR flagged private-review, or one whose flag cannot be read, gets
+        NOTHING from the dispatcher. Its verdicts are posted only through
+        post_lens_verdict.py, which keeps the full text in Neotoma and posts a
+        stub. Unflagged PRs are unaffected."""
+        answer = await asyncio.to_thread(
+            _private_review.private_review_status, repository, number
+        )
+        if answer.may_post_reviewer_text:
+            return False
+        log.warning(
+            f"[{DAEMON_NAME}] {what} not posted on {repository}#{number}: "
+            f"private-review {answer.status} ({answer.reason})"
+        )
+        return True
+
     async def _post_checkpoint_verdict_comment(
         self, trigger: SwarmTrigger, body: str
     ) -> None:
         """Post a verdict comment on the PR/issue.  Best-effort, never raises."""
+        if await self._reviewer_text_withheld(
+            trigger.repository, trigger.number, "checkpoint verdict comment"
+        ):
+            return
         if not await self._require_github_write_credential(
             trigger.repository, "post checkpoint verdict comment", detail=f"{trigger.repository}#{trigger.number}"
         ):
@@ -16930,6 +16955,10 @@ class SwarmDispatcher:
         combined_by = next(iter(accepted.values())).skill if accepted else ""
         if not accepted or not review_head:
             return posted
+        if await self._reviewer_text_withheld(
+            trigger.repository, trigger.number, "combined-pass lens comments"
+        ):
+            return posted
         url = (
             f"https://api.github.com/repos/{trigger.repository}/issues/"
             f"{trigger.number}/comments"
@@ -18063,6 +18092,10 @@ class SwarmDispatcher:
         so their `gh` comment step often fails silently; Vanellus aggregates
         from the PR comments, so the dispatcher posts the captured review
         itself when the comment is missing. Never raises."""
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "fallback lens comments"
+        ):
+            return
         if not await self._require_github_write_credential(
             t.repository, "post missing panel comments", detail=f"{t.repository}#{t.number}"
         ):
@@ -18181,6 +18214,10 @@ class SwarmDispatcher:
         """Post a return-only lens's review as that lens's own App. Fails
         closed: no declared App, no token, or a failed post leaves the lens
         pending. Never uses the shared identity and never logs the token."""
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, f"review:{lens} comment"
+        ):
+            return False
         token = await self._lens_app_token(lens, agent, t.repository)
         if not token:
             log.error(
@@ -18217,6 +18254,10 @@ class SwarmDispatcher:
         A lens with no App of its own edits under the shared identity. Best
         effort and never raises: a missed update leaves boxes unchecked."""
         if not parent or not updates:
+            return
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "lens expectation updates"
+        ):
             return
         url = f"https://api.github.com/repos/{t.repository}/issues/{parent}/comments"
         for lens, text in updates.items():
@@ -19312,6 +19353,10 @@ class SwarmDispatcher:
             )
             return
 
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "Vanellus fallback comment"
+        ):
+            return
         if not await self._require_github_write_credential(
             t.repository, "post missing vanellus comment", detail=f"{t.repository}#{t.number}"
         ):
