@@ -388,3 +388,172 @@ def test_a_conflict_from_a_newer_reason_is_not_overwritten(held, monkeypatch):
     _dispatch(notifier)
     assert store["blocked_reason"] == "operator: holding"
     assert "blocked_reason 'operator: holding'" in notifier.sent[-1][0][0]
+
+
+# ── 4. Ledger reads on the refused-release path fail closed (review, round 4) ─
+#
+# Every read between the consumed checkpoint and the hold returns unknown
+# instead of raising. What these looked like RED, before the fix:
+#   test_a_receipt_with_a_malformed_field_still_holds_the_release[run_id-value0]
+#       TypeError: unhashable type: 'list' (escaped dispatch_task; writes == [])
+#   test_a_receipt_with_a_malformed_field_is_unknown_to_the_hold[task_id-5]
+#       AssertionError: the reason claimed no Fly delivery was reserved
+#   test_a_raising_ledger_read_still_holds_the_release
+#       RuntimeError escaped dispatch_task; writes == []
+
+import json  # noqa: E402
+
+
+def _set_receipt_field(path, field, value):
+    doc = json.loads(path.read_text())
+    receipt = doc["deliveries"][f"{REPO}#12"]
+    receipt[field] = value
+    path.write_text(json.dumps(doc))
+
+
+def _assert_held_as_unknown(writes, spawns, store, notifier):
+    assert spawns == []
+    assert _status_writes(writes) == [(TASK, apis.TaskStatus.BLOCKED.value)]
+    reason = store["blocked_reason"]
+    assert store["status"] == "blocked" and "approved release not started" in reason
+    assert "unknown until the ledger reads" in reason
+    assert "no Fly delivery was reserved" not in reason
+    assert notifier.sent and reason in notifier.sent[-1][0][0]
+
+
+@pytest.mark.parametrize("field,value", [("run_id", ["r1"]), ("run_id", {"r": 1})])
+def test_a_receipt_with_a_malformed_field_still_holds_the_release(held, field, value):
+    """A settled receipt whose ``run_id`` is not a string and cannot be looked
+    up: the ledger accepts it, and the release is still held, with nothing
+    launched."""
+    ledger, path, writes, spawns, store = held
+    _other_tasks_live_run(ledger)
+    _set_receipt_field(path, "status", "delivered")
+    _set_receipt_field(path, field, value)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    _assert_held_as_unknown(writes, spawns, store, notifier)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("task_id", 5), ("task_id", True), ("task_id", ["ent_other"]), ("task_id", {"id": "x"}),
+    ("run_id", 5), ("run_id", ["r1"]),
+])
+def test_a_receipt_with_a_malformed_field_is_unknown_to_the_hold(held, field, value):
+    """A live receipt with a non-string field is unknown to the hold helper: the
+    reason does not claim that nothing was reserved for this task."""
+    ledger, path, writes, spawns, store = held
+    _other_tasks_live_run(ledger)
+    _set_receipt_field(path, field, value)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    _assert_held_as_unknown(writes, spawns, store, notifier)
+
+
+def test_a_raising_ledger_read_still_holds_the_release(held, monkeypatch):
+    """A ledger read that raises anything (not only the ledger's own error) is
+    unknown on every read of this path."""
+    _, _, writes, spawns, store = held
+
+    class _Broken:
+        def snapshot(self):
+            raise RuntimeError("ledger read failed")
+
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: _Broken())
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    _assert_held_as_unknown(writes, spawns, store, notifier)
+    assert "could not be read" in store["blocked_reason"]
+
+
+@pytest.mark.parametrize("snapshot", [None, [], {"deliveries": [], "in_flight": {}},
+                                      {"deliveries": {}, "in_flight": []}])
+def test_a_malformed_ledger_document_is_unknown_to_the_hold(monkeypatch, snapshot):
+    class _Odd:
+        def snapshot(self):
+            return snapshot
+
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: _Odd())
+    assert apis._fly_live_receipt_names_task(TASK) is None
+
+
+def test_a_raising_receipt_read_in_the_hold_still_writes_it(held, monkeypatch):
+    ledger, _, writes, spawns, store = held
+    _other_tasks_live_run(ledger)
+
+    def _raise(entity_id):
+        raise KeyError("in_flight")
+
+    monkeypatch.setattr(apis, "_read_live_receipt_names_task", _raise)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    _assert_held_as_unknown(writes, spawns, store, notifier)
+
+
+def test_a_raising_key_derivation_still_holds_the_release(held, monkeypatch):
+    _, _, writes, spawns, store = held
+
+    def _raise(snapshot, entity_id):
+        raise ValueError("bad placement")
+
+    monkeypatch.setattr(apis, "_fly_receipt_key", _raise)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    assert spawns == []
+    assert _status_writes(writes) == [(TASK, apis.TaskStatus.BLOCKED.value)]
+    assert "could not be read" in store["blocked_reason"]
+
+
+def test_a_raising_owner_lookup_still_holds_the_release(held, monkeypatch):
+    ledger, _, writes, spawns, store = held
+    _other_tasks_live_run(ledger)
+
+    def _raise(snapshot, entity_id):
+        raise TypeError("claim registry")
+
+    monkeypatch.setattr(apis, "_fly_run_held_by_other_task", _raise)
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", _Notifier(), gate_override=True))
+    assert spawns == []
+    assert _status_writes(writes) == [(TASK, apis.TaskStatus.BLOCKED.value)]
+    assert "whose run it is is uncertain" in store["blocked_reason"]
+
+
+def test_a_raising_hold_write_is_noticed_not_raised(held, monkeypatch):
+    ledger, _, writes, spawns, _ = held
+    _other_tasks_live_run(ledger)
+
+    def _raise(*args, **kwargs):
+        raise AttributeError("status")
+
+    monkeypatch.setattr(apis, "_write_refused_release_hold", _raise)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier, gate_override=True))
+    assert spawns == [] and writes == []
+    sent = notifier.sent[-1][0][0]
+    assert "approved release not started" in sent and "Writing the BLOCKED hold failed" in sent
+
+
+def test_a_raising_notice_after_a_failed_hold_does_not_escape(held, monkeypatch):
+    ledger, _, _, spawns, _ = held
+    _other_tasks_live_run(ledger)
+
+    class _Dead(_Notifier):
+        def send(self, *args, **kwargs):
+            raise OSError("notifier down")
+
+    monkeypatch.setattr(apis, "_write_refused_release_hold",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", _Dead(), gate_override=True))
+    assert spawns == []
+
+
+@pytest.mark.parametrize("status", [5, ["awaiting_approval"], {"s": 1}])
+def test_an_unreadable_task_status_on_release_is_noticed_not_raised(held, status):
+    ledger, _, writes, spawns, _ = held
+    _other_tasks_live_run(ledger)
+    notifier = _Notifier()
+    asyncio.run(apis.dispatch_task(TASK, _task(status=status), "approved", notifier,
+                                   gate_override=True))
+    assert spawns == [] and writes == []
+    sent = notifier.sent[-1][0][0]
+    assert "approved release not started" in sent and "status is unreadable" in sent
