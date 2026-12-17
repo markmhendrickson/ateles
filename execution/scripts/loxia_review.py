@@ -399,15 +399,17 @@ account data from Neotoma payment_profile entities or parquet/env, not inline \
 constants.
 3. **Yoga payments** — must NEVER set a memo / OP_RETURN. Flag any `memo=` on a \
 yoga payment path.
-4. **Yoga / therapy tasks** — must NEVER be marked completed; only `due_date` is \
-updated. Flag any status→done transition on those task types.
+4. **Yoga / therapy payment obligations** — recurring tasks linked to a yoga \
+or therapy `payment_profile` whose `due_date` advances after each payment or \
+skip must not be marked completed. Flag status→done for those obligations. \
+Other yoga- or therapy-related tasks may be completed, cancelled, or dropped.
 5. **Idempotency / safety** — payment execution paths should be idempotent and \
 guard against double-send. Flag missing idempotency keys or retry-without-guard.""",
     findings="""\
 - 🔴 **Hardcoded payee data**: <finding or "none — reads from env/parquet">
 - 🔴 **Yoga memo / OP_RETURN**: <finding or "no memo on yoga path">
 - 🟡 **Payment profiles**: <finding or "resolved from entities/parquet">
-- 🟡 **Yoga/therapy completion**: <finding or "due_date-only, never completed">
+- 🟡 **Yoga/therapy payment-obligation completion**: <finding or "linked recurring obligations remain open">
 - 🟢 **Idempotency**: <finding or "guarded">""",
 )
 

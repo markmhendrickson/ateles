@@ -66,7 +66,9 @@ inline checklist.
    - Loxia runs with its current generic checklist.
    - A domain agent runs with its SKILL.md appended + a domain-focused checklist
      (e.g. monedula: "no hardcoded IBANs/memos; payment-profile reads from
-     parquet/env; Yoga/therapy never marked completed").
+     parquet/env; recurring payment-obligation tasks linked to a yoga or therapy
+     payment_profile remain open while their due_date advances after payment or
+     skip; other yoga- or therapy-related tasks may be completed").
    - Same Claude API call path; same comment-posting path; one comment per
      reviewing agent, clearly attributed in the heading.
 

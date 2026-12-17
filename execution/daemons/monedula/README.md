@@ -598,8 +598,12 @@ Standing rules enforced for every payment Monedula makes (see project `CLAUDE.md
   details are read from env or parquet — never inlined in code.
 - **Yoga payments carry no memo / OP_RETURN.** Do not pass a `memo` on the yoga
   BTC path.
-- **Yoga / therapy tasks are never marked completed.** Only the `due_date` is
-  advanced — these are recurring obligations, not one-off tasks.
+- **Recurring yoga or therapy payment-obligation tasks are never marked completed.**
+  This applies only to tasks Monedula pays from: tasks linked to a yoga or therapy
+  `payment_profile` whose `due_date` advances to the next session after each
+  payment or skip. Other yoga- or therapy-related tasks (practice lists, finding
+  a studio or class, booking, and admin) follow normal task handling and may be
+  completed, cancelled, or dropped. Policy: `ent_a8eabeafc9a3ae6eaa8ff86c`.
 - **Payment paths are idempotent.** Guard against double-send (see Idempotency
   above) on every execution route. On every consent channel, the default
   `payment_approval` included, that guard is the durable payment journal (`.monedula_payment_journal.json`, see
