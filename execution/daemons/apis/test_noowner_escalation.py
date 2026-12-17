@@ -28,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apis  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
+_REAL_STATUS_REREAD = apis._task_status_still
+
 
 class _Notifier:
     """Captures sends so the test can count PAGES, not log lines."""
@@ -473,6 +475,15 @@ def test_unknown_assignee_escalates_instead_of_being_reassigned(monkeypatch):
     assert len(n.sent) == 1 and "unroutable" in n.sent[0], n.sent
 
 
+def test_failed_noowner_write_does_not_report_a_block(monkeypatch):
+    """A status or reason write that failed is not paged as a block."""
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: False)
+    n = _Notifier()
+    _dispatch("ent_failed", {"title": "Unknown work", "tags": []}, n)
+    assert n.sent == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
 # ── session-owned tasks are left as filed (no route/owner is for ownerless work) ─
 
 
@@ -632,6 +643,43 @@ def test_marker_or_role_word_alone_still_blocks(_world, assignee):
 
 
 # ── a snapshot read that raced the task's own write is not "no owner" ────────
+
+@pytest.mark.parametrize("status", ["waiting", "in_progress", "blocked",
+                                    "awaiting_approval", "pending"])
+def test_unroutable_task_preserves_existing_status_and_reason(_world, status):
+    """Only a newly filed task with no reason gets the no-owner block."""
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": status,
+                    "blocked_reason": "existing reason"}, n)
+    _left_as_filed(_world, n)
+
+
+@pytest.mark.parametrize("status", ["waiting", "in_progress", "awaiting_approval"])
+def test_unroutable_task_past_pending_is_not_blocked(_world, status):
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": status}, n)
+    _left_as_filed(_world, n)
+
+
+def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "blocked_reason": "reason added during dispatch",
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
+
+def test_unroutable_task_does_not_block_assignee_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "assigned_to": "operator", "tags": [],
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
 
 @pytest.fixture
 def _race(monkeypatch):
