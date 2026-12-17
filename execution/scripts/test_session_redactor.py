@@ -2738,6 +2738,173 @@ def _opaque_holes(b: dict) -> dict[str, tuple[tuple, dict]]:
     }
 
 
+def _tool_result(*blocks) -> dict:
+    return {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": list(blocks)}]},
+    }
+
+
+def _codex(payload: dict, record: str = "response_item") -> dict:
+    return {"type": record, "payload": payload}
+
+
+def _codex_text(text: str) -> dict:
+    return _codex(
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+    )
+
+
+def _opaque_shape_holes(b: dict) -> dict[str, tuple[tuple, dict]]:
+    """Opaque field names in tool data, in text, or of the wrong shape; each is judged."""
+    import base64
+
+    rng = random.Random(31)
+    short = _rand62(rng, 40)
+    noise = base64.b64encode(rng.randbytes(240)).decode()
+    thinking = {"type": "thinking", "thinking": "hm", "signature": b["signature"]}
+    return {
+        # Claude: the same names inside tool output and in text.
+        "claude_thinking_in_tool_result": (_CLAUDE_FILE, _tool_result(thinking)),
+        "claude_image_in_tool_result": (_CLAUDE_FILE, _tool_result(_image(b["image"]))),
+        "claude_document_in_tool_result": (
+            _CLAUDE_FILE,
+            _tool_result(_image(b["document"], "document")),
+        ),
+        "claude_source_data_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("source data " + b["image"])),
+        ),
+        # Claude: the right place, the wrong record or shape.
+        "claude_thinking_in_user_record": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [thinking]}},
+        ),
+        "claude_short_signature": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"content": [{**thinking, "signature": short}]}},
+        ),
+        "claude_broken_signature": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {"content": [{**thinking, "signature": b["signature"][:150] + " " + short}]},
+            },
+        ),
+        "claude_image_not_an_image": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [_image(noise)]}},
+        ),
+        "claude_document_with_an_image_header": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [_image(b["image"], "document")]}},
+        ),
+        "claude_image_source_not_base64": (
+            _CLAUDE_FILE,
+            {
+                "type": "user",
+                "message": {
+                    "content": [{"type": "image", "source": {"type": "text", "data": b["image"]}}]
+                },
+            },
+        ),
+        # Codex: the same names inside tool arguments, tool output and text.
+        "codex_encrypted_in_tool_output": (
+            _CODEX_FILE,
+            _codex({"type": "function_call_output", "output": {"encrypted_content": b["encrypted"]}}),
+        ),
+        "codex_reasoning_item_in_tool_output": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "function_call_output",
+                    "output": [{"type": "reasoning", "encrypted_content": b["encrypted"]}],
+                }
+            ),
+        ),
+        "codex_history_in_tool_arguments": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "custom_tool_call",
+                    "name": "x",
+                    "input": {
+                        "replacement_history": [
+                            {"type": "reasoning", "encrypted_content": b["encrypted"]}
+                        ]
+                    },
+                }
+            ),
+        ),
+        "codex_image_in_tool_output": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "function_call_output",
+                    "output": [{"type": "input_image", "image_url": b["data_url"]}],
+                }
+            ),
+        ),
+        "codex_encrypted_in_message_text": (
+            _CODEX_FILE,
+            _codex_text("encrypted_content " + b["encrypted"]),
+        ),
+        "codex_image_url_in_message_text": (
+            _CODEX_FILE,
+            _codex_text("image_url " + b["data_url"]),
+        ),
+        # Codex: the right place, the wrong item or shape.
+        "codex_encrypted_on_a_message_item": (
+            _CODEX_FILE,
+            _codex({"type": "message", "role": "user", "content": [], "encrypted_content": b["encrypted"]}),
+        ),
+        "codex_short_encrypted": (
+            _CODEX_FILE,
+            _codex({"type": "reasoning", "encrypted_content": short}),
+        ),
+        "codex_broken_encrypted": (
+            _CODEX_FILE,
+            _codex({"type": "reasoning", "encrypted_content": "k." + b["encrypted"]}),
+        ),
+        "codex_data_url_not_an_image": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:text/plain;base64," + noise}
+                    ],
+                }
+            ),
+        ),
+        "codex_image_data_url_not_an_image": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:image/png;base64," + noise}
+                    ],
+                }
+            ),
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_shape_holes(_blobs())))
+def test_opaque_names_in_tool_data_text_or_wrong_shape_are_judged(tmp_path, case):
+    where, line = _opaque_shape_holes(_blobs())[case]
+    stats = sr.Counter()
+    sr.omit_opaque(json.loads(json.dumps(line)), "claude" if where == _CLAUDE_FILE else "codex", stats)
+    assert stats["omitted"] == 0
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["omitted"] == 0
+
+
 @pytest.mark.parametrize("case", sorted(_opaque_holes(_blobs())))
 def test_opaque_field_names_elsewhere_are_still_judged(tmp_path, case):
     where, line = _opaque_holes(_blobs())[case]
