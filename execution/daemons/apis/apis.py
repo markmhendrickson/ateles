@@ -1125,7 +1125,19 @@ def _fly_run_state(snapshot: dict, entity_id: str) -> tuple[bool | None, str]:
     """``(in_flight, unowned_key)``: ``in_flight`` as ``_fly_run_in_flight``
     returns it, and, when it is None because of a live receipt that records no
     task id, that receipt's stored key (else ``""``). The key is only for the
-    refusal's wording; the receipt's contents are never logged."""
+    refusal's wording; the receipt's contents are never logged. Any failure to
+    derive the key or read the ledger and its receipts is unknown (None), never
+    raised: every caller refuses on unknown."""
+    try:
+        return _read_fly_run_state(snapshot, entity_id)
+    except Exception as exc:  # noqa: BLE001 — unreadable is unknown, and callers refuse
+        log.warning(f"[{DAEMON_NAME}] Fly ledger state for {entity_id} could not be read "
+                    f"({type(exc).__name__}) — treating a run in flight as unknown")
+        return None, ""
+
+
+def _read_fly_run_state(snapshot: dict, entity_id: str) -> tuple[bool | None, str]:
+    """``_fly_run_state`` without its guard: may raise on a malformed ledger."""
     import fly_runner
 
     key = _fly_receipt_key(snapshot, entity_id)
@@ -1218,42 +1230,69 @@ def _fly_run_refuses_dispatch(snapshot: dict, entity_id: str, trigger: str) -> b
 
 
 def _fly_run_refusal_reason(snapshot: dict, entity_id: str) -> str:
-    """Why ``_fly_run_refuses_dispatch`` refuses this task, or "" when it does not."""
+    """Why ``_fly_run_refuses_dispatch`` refuses this task, or "" when it does not.
+    Never raises: a failure while deciding is a refusal on an unknown state."""
     in_flight, unowned_key = _fly_run_state(snapshot, entity_id)
     if in_flight is False:
         return ""
+    uncertain = ("a Fly run is in flight on this task's delivery key, but its receipt names "
+                 "another task and that task's build claim is unavailable, so whose run it "
+                 "is is uncertain")
     if in_flight is None and unowned_key:
-        why = (f"a live Fly receipt with no task id ({unowned_key!r}) could be this task's "
-               "run, so whether a run is in flight for it is unknown")
-    elif in_flight is None:
-        why = "the Fly ledger could not be read, so whether a run is in flight is unknown"
-    elif _fly_receipt_names_other_task(snapshot, entity_id) and _fly_run_held_by_other_task(
-            snapshot, entity_id) is None:
-        why = ("a Fly run is in flight on this task's delivery key, but its receipt names "
-               "another task and that task's build claim is unavailable, so whose run it "
-               "is is uncertain")
-    else:
-        why = "a Fly run is in flight for this task"
-    return why
+        return (f"a live Fly receipt with no task id ({unowned_key!r}) could be this task's "
+                "run, so whether a run is in flight for it is unknown")
+    if in_flight is None:
+        return "the Fly ledger could not be read, so whether a run is in flight is unknown"
+    try:
+        other_owner = (_fly_receipt_names_other_task(snapshot, entity_id)
+                       and _fly_run_held_by_other_task(snapshot, entity_id) is None)
+    except Exception as exc:  # noqa: BLE001 — wording only; the refusal stands
+        log.warning(f"[{DAEMON_NAME}] owner of the Fly run in flight for {entity_id} could "
+                    f"not be read ({type(exc).__name__})")
+        return uncertain
+    return uncertain if other_owner else "a Fly run is in flight for this task"
 
 
 def _fly_live_receipt_names_task(entity_id: str) -> bool | None:
     """Whether a live Fly receipt records this task as its own (``task_id`` or a
-    ``#task:<id>`` key). None when the ledger cannot be read."""
+    ``#task:<id>`` key). None (unknown) when the ledger cannot be read, when it
+    or any receipt in it is malformed (a receipt that is not a mapping, or a
+    ``status``, ``run_id`` or ``task_id`` that is present and not a string), or
+    when reading it fails in any other way. Never raises."""
+    try:
+        return _read_live_receipt_names_task(entity_id)
+    except Exception as exc:  # noqa: BLE001 — unreadable is unknown, never raised
+        log.warning(f"[{DAEMON_NAME}] Fly ledger receipts for {entity_id} could not be read "
+                    f"({type(exc).__name__}) — whether it has a live run is unknown")
+        return None
+
+
+def _read_live_receipt_names_task(entity_id: str) -> bool | None:
+    """``_fly_live_receipt_names_task`` without its guard: may raise."""
     import fly_runner
 
     try:
         doc = build_delivery._delivery_ledger().snapshot()
     except (OSError, fly_runner.FlyLedgerError):
         return None
+    receipts = doc.get("deliveries", {}) if isinstance(doc, dict) else None
+    in_flight = doc.get("in_flight", {}) if isinstance(doc, dict) else None
+    if not isinstance(receipts, dict) or not isinstance(in_flight, dict):
+        log.warning(f"[{DAEMON_NAME}] Fly ledger for {entity_id} is malformed — whether it "
+                    "has a live run is unknown")
+        return None
     task_id = str(entity_id).strip()
-    for stored, entry in doc.get("deliveries", {}).items():
-        if not isinstance(entry, dict):
-            continue
+    for stored, entry in receipts.items():
+        if not isinstance(stored, str) or not isinstance(entry, dict) or any(
+                entry.get(field) is not None and not isinstance(entry.get(field), str)
+                for field in ("status", "run_id", "task_id")):
+            log.warning(f"[{DAEMON_NAME}] a Fly receipt is malformed — whether {entity_id} "
+                        "has a live run is unknown")
+            return None
         run_id = entry.get("run_id")
-        live = entry.get("status") == "launching" or bool(run_id and run_id in doc.get("in_flight", {}))
-        if live and task_id and (str(entry.get("task_id") or "").strip() == task_id
-                                 or str(stored).strip().endswith(f"#task:{task_id}")):
+        live = entry.get("status") == "launching" or bool(run_id and run_id in in_flight)
+        if live and task_id and ((entry.get("task_id") or "").strip() == task_id
+                                 or stored.strip().endswith(f"#task:{task_id}")):
             return True
     return False
 
@@ -1265,6 +1304,28 @@ _HOLD_WRITE_ATTEMPTS = 3
 
 def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
                           release_key: str | None = None) -> None:
+    """``_write_refused_release_hold``, guarded: it runs after the checkpoint is
+    consumed, so nothing it raises may escape. A failure is logged and noticed
+    with the refusal, since the task may still read awaiting_approval."""
+    try:
+        _write_refused_release_hold(entity_id, why, trigger, notifier, release_key)
+    except Exception as exc:  # noqa: BLE001 — the release is held or noticed, never dropped
+        log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: writing the hold "
+                    f"failed ({type(exc).__name__})")
+        try:
+            notifier.send(
+                f"{entity_id}: approved release not started: {why}. Writing the BLOCKED hold "
+                f"failed ({type(exc).__name__}); the task may still read awaiting_approval "
+                "behind a consumed checkpoint. Reconcile the record.",
+                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+            )
+        except Exception as send_exc:  # noqa: BLE001 — the log above is the remaining record
+            log.error(f"[{DAEMON_NAME}] refused release of {entity_id}: the notice could not "
+                      f"be sent ({type(send_exc).__name__})")
+
+
+def _write_refused_release_hold(entity_id: str, why: str, trigger: str, notifier,
+                                release_key: str | None = None) -> None:
     """An approved release that the Fly in-flight check refused must not leave
     the task at ``awaiting_approval`` behind a checkpoint that is already
     approved and consumed: nothing would ever release it again, and nothing on
@@ -1399,15 +1460,15 @@ def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
 def _fly_receipt_names_other_task(snapshot: dict, entity_id: str) -> bool:
     """Whether the receipt on this task's delivery key records a different
     task's id. Only chooses warning wording; False when it cannot tell."""
-    key = _fly_receipt_key(snapshot, entity_id)
-    if not key:
-        return False
     try:
+        key = _fly_receipt_key(snapshot, entity_id)
+        if not key:
+            return False
         receipts = build_delivery._delivery_ledger().snapshot().get("deliveries", {})
         entry = build_delivery._receipt_for(build_delivery.canonical_key(key), receipts)
+        owner = str((entry or {}).get("task_id") or "").strip()
     except Exception:  # noqa: BLE001 — wording only; never changes the refusal
         return False
-    owner = str((entry or {}).get("task_id") or "").strip()
     return bool(owner) and owner != str(entity_id).strip()
 
 
@@ -3174,6 +3235,26 @@ async def _dispatch_task(
     # absent/empty (an unset status is a new task, not a finished one). Reading
     # either as terminal would stop the dispatcher dispatching live work, which
     # is a larger outage than the queue noise this closes.
+    #
+    # An approved release reaches here behind a consumed checkpoint, so a status
+    # that cannot be read as a string must not raise below: nothing is launched,
+    # and the refusal is logged and noticed (no conditional hold can be written
+    # over a state that cannot be read).
+    if gate_override and current_status is not None and not isinstance(current_status, str):
+        why = f"the task status is unreadable ({type(current_status).__name__})"
+        log.warning(f"[{DAEMON_NAME}] dispatch (trigger={trigger}) for {entity_id}: {why} "
+                    "— not routing")
+        try:
+            notifier.send(
+                f"{entity_id}: approved release not started: {why}. Nothing was launched; "
+                "the task may still read awaiting_approval behind a consumed checkpoint. "
+                "Reconcile the record.",
+                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+            )
+        except Exception as exc:  # noqa: BLE001 — the log above is the remaining record
+            log.error(f"[{DAEMON_NAME}] refused release of {entity_id}: the notice could not "
+                      f"be sent ({type(exc).__name__})")
+        return
     if is_terminal(current_status):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already terminal "
