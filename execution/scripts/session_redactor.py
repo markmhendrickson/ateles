@@ -91,6 +91,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
+import binascii
 import hashlib
 import io
 import json
@@ -868,74 +870,143 @@ def _exempt(exempt: dict | None, holder, key, value) -> bool:
 # Stands in for an omitted value, so a later writer has nothing to emit.
 OMITTED = "[OMITTED:opaque]"
 
-_CLAUDE_OMIT_RECORDS = ("assistant", "user", "api-request-blob")
-_CLAUDE_MEDIA_BLOCKS = ("image", "document")
-_CLAUDE_NESTING_BLOCKS = ("tool_result", "mcp_tool_result")
+# A value is omitted only when both its place and its shape show it is a
+# provider blob or a binary attachment. Any other value under the same name,
+# and any value inside tool input, tool output or text, is judged as before.
+
+# The records Claude writes model turns to, and the request record that
+# carries those turns back to the provider.
+_CLAUDE_TURN_RECORDS = ("assistant", "api-request-blob")
+_CLAUDE_MEDIA_RECORDS = ("assistant", "user", "api-request-blob")
+_CLAUDE_THINKING_BLOCKS = ("thinking", "redacted_thinking")
+# Codex response items that carry provider-encrypted reasoning or a
+# compaction ("compaction_summary" is the older name of "compaction").
+_CODEX_ENCRYPTED_ITEMS = ("reasoning", "compaction", "compaction_summary")
+
+# A long unbroken base64 (or, for Codex, base64url) string: no space, dot,
+# colon or other separator a credential or prose would carry.
+_BLOB_MIN = 128
+_BASE64 = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % _BLOB_MIN)
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]{%d,}={0,2}" % _BLOB_MIN)
+# Any length: a media payload is judged by the file header it decodes to.
+_MEDIA_BASE64 = re.compile(r"(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
+_IMAGE_DATA_URL = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,", re.IGNORECASE)
+
+_PDF_HEADERS = (b"%PDF-",)
+_IMAGE_HEADERS = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+)
 
 
-def _omit_claude_blocks(blocks, stats: Counter) -> None:
-    stack = [blocks]
-    while stack:
-        items = stack.pop()
-        if not isinstance(items, list):
+def _is_image(head: bytes) -> bool:
+    if head.startswith(_IMAGE_HEADERS):
+        return True
+    return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+
+
+def _decodes_to(data, headers) -> bool:
+    """True when ``data`` is whole base64 whose bytes start with a header."""
+    if not isinstance(data, str) or not _MEDIA_BASE64.fullmatch(data):
+        return False
+    try:
+        head = base64.b64decode(data[:16], validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return headers(head)
+
+
+def _image_bytes(data) -> bool:
+    return _decodes_to(data, _is_image)
+
+
+def _pdf_bytes(data) -> bool:
+    return _decodes_to(data, lambda head: head.startswith(_PDF_HEADERS))
+
+
+def _image_data_url(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    prefix = _IMAGE_DATA_URL.match(value)
+    return bool(prefix) and _image_bytes(value[prefix.end():])
+
+
+def _omit(holder: dict, key: str, stats: Counter) -> None:
+    holder[key] = OMITTED
+    stats["omitted"] += 1
+
+
+def _omit_claude_blocks(blocks, record: str, stats: Counter) -> None:
+    # Only the blocks of message.content itself: a block nested in a tool
+    # result is tool output and is judged.
+    if not isinstance(blocks, list):
+        return
+    for block in blocks:
+        if not isinstance(block, dict):
             continue
-        for block in items:
-            if not isinstance(block, dict):
+        kind = block.get("type")
+        if kind in _CLAUDE_THINKING_BLOCKS:
+            if record in _CLAUDE_TURN_RECORDS and _full(_BASE64)(block.get("signature")):
+                _omit(block, "signature", stats)
+        elif kind in ("image", "document"):
+            source = block.get("source")
+            if not isinstance(source, dict) or source.get("type") != "base64":
                 continue
-            kind = block.get("type")
-            if kind == "thinking" and isinstance(block.get("signature"), str):
-                block["signature"] = OMITTED
-                stats["omitted"] += 1
-            elif kind in _CLAUDE_MEDIA_BLOCKS:
-                source = block.get("source")
-                if isinstance(source, dict) and isinstance(source.get("data"), str):
-                    source["data"] = OMITTED
-                    stats["omitted"] += 1
-            elif kind in _CLAUDE_NESTING_BLOCKS:
-                stack.append(block.get("content"))
+            shape = _image_bytes if kind == "image" else _pdf_bytes
+            if shape(source.get("data")):
+                _omit(source, "data", stats)
 
 
-def _omit_codex(payload, stats: Counter) -> None:
-    stack = [payload]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, dict):
-            for key, value in item.items():
-                if key == "encrypted_content" and value is not None:
-                    item[key] = OMITTED
-                    stats["omitted"] += 1
-                elif (
-                    key == "image_url"
-                    and isinstance(value, str)
-                    and value[:5].lower() == "data:"
-                ):
-                    item[key] = OMITTED
-                    stats["omitted"] += 1
-                elif isinstance(value, (dict, list)):
-                    stack.append(value)
-        elif isinstance(item, list):
-            stack.extend(v for v in item if isinstance(v, (dict, list)))
+def _omit_codex_item(item: dict, stats: Counter) -> None:
+    kind = item.get("type")
+    if kind in _CODEX_ENCRYPTED_ITEMS:
+        value = item.get("encrypted_content")
+        if _full(_BASE64)(value) or _full(_BASE64URL)(value):
+            _omit(item, "encrypted_content", stats)
+    elif kind == "message" and isinstance(item.get("content"), list):
+        for block in item["content"]:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "input_image"
+                and _image_data_url(block.get("image_url"))
+            ):
+                _omit(block, "image_url", stats)
 
 
 def omit_opaque(obj, harness: str, stats: Counter) -> None:
     """Replace, in place, each opaque or binary value with ``OMITTED``.
 
-    Claude: a thinking block's ``signature`` and an image or document
-    block's ``source.data`` in ``message.content`` of an assistant, user or
-    api-request-blob record, including blocks nested in a tool result.
-    Codex: any ``encrypted_content`` under ``payload`` at any depth, and an
-    ``image_url`` there that is a ``data:`` URL. Each is counted as
-    ``omitted``. Only text is removed: the caller runs the credential-read
-    check on the line first.
+    Claude, in the blocks of ``message.content`` (never in a block nested in
+    a tool result): a ``thinking`` or ``redacted_thinking`` block's
+    ``signature`` in an assistant or api-request-blob record, when it is a
+    long unbroken base64 string; an ``image`` or ``document`` block's
+    ``source.data`` in an assistant, user or api-request-blob record, when
+    ``source.type`` is ``base64`` and the data decodes to an image (PNG,
+    JPEG, GIF, WebP) or a PDF header respectively. Codex, on a
+    ``response_item`` payload or an item in a history list under the
+    payload: a ``reasoning`` or ``compaction`` item's ``encrypted_content``
+    when it is a long unbroken base64 or base64url string, and an
+    ``input_image`` block's ``image_url`` in a ``message`` item when it is a
+    ``data:image/...;base64,`` URL whose payload decodes to an image header.
+    Each is counted as ``omitted``. Only text is removed: the caller runs the
+    credential-read check on the line first.
     """
     if not isinstance(obj, dict):
         return
-    if harness == "claude" and obj.get("type") in _CLAUDE_OMIT_RECORDS:
-        _omit_claude_blocks(_at(obj, _CONTENT), stats)
+    if harness == "claude":
+        record = obj.get("type")
+        if record in _CLAUDE_MEDIA_RECORDS:
+            _omit_claude_blocks(_at(obj, _CONTENT), record, stats)
     elif harness == "codex":
         payload = obj.get("payload")
-        if isinstance(payload, (dict, list)):
-            _omit_codex(payload, stats)
+        if not isinstance(payload, dict):
+            return
+        if obj.get("type") == "response_item":
+            _omit_codex_item(payload, stats)
+        for item in list(_history_items(payload)):
+            _omit_codex_item(item, stats)
 
 
 # ---------------------------------------------------------------------------

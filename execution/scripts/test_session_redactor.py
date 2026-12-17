@@ -2464,12 +2464,14 @@ def _blobs(seed: int = 30) -> dict:
     import base64
 
     rng = random.Random(seed)
+    png = b"\x89PNG\r\n\x1a\n"
     return {
         "signature": base64.b64encode(rng.randbytes(180)).decode(),
-        "image": base64.b64encode(rng.randbytes(240)).decode(),
-        "document": base64.b64encode(rng.randbytes(240)).decode(),
+        "image": base64.b64encode(png + rng.randbytes(240)).decode(),
+        "document": base64.b64encode(b"%PDF-1.7\n" + rng.randbytes(240)).decode(),
         "encrypted": base64.urlsafe_b64encode(rng.randbytes(180)).decode(),
-        "data_url": "data:image/png;base64," + base64.b64encode(rng.randbytes(240)).decode(),
+        "data_url": "data:image/png;base64,"
+        + base64.b64encode(png + rng.randbytes(240)).decode(),
     }
 
 
@@ -2497,20 +2499,21 @@ def _opaque_lines(b: dict) -> dict[str, tuple[tuple, dict, int]]:
             {"type": "user", "message": {"content": [_image(b["image"])]}},
             1,
         ),
-        "claude_image_in_tool_result": (
+        "claude_redacted_thinking_signature": (
             _CLAUDE_FILE,
             {
-                "type": "user",
+                "type": "assistant",
                 "message": {
                     "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "t1",
-                            "content": [{"type": "text", "text": "shot"}, _image(b["image"])],
-                        }
+                        {"type": "redacted_thinking", "data": "x", "signature": b["signature"]}
                     ]
                 },
             },
+            1,
+        ),
+        "claude_assistant_document": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"content": [_image(b["document"], "document")]}},
             1,
         ),
         "claude_api_request_blob": (
@@ -2521,11 +2524,7 @@ def _opaque_lines(b: dict) -> dict[str, tuple[tuple, dict, int]]:
                     "content": [
                         {"type": "thinking", "thinking": "hm", "signature": b["signature"]},
                         _image(b["document"], "document"),
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "t1",
-                            "content": [_image(b["image"])],
-                        },
+                        _image(b["image"]),
                     ]
                 },
             },
@@ -2584,15 +2583,19 @@ def _opaque_lines(b: dict) -> dict[str, tuple[tuple, dict, int]]:
             },
             1,
         ),
-        # Part A reaches into a tool output object too.
-        "codex_encrypted_in_tool_output": (
+        "codex_compaction_item": (
             _CODEX_FILE,
             {
                 "type": "response_item",
-                "payload": {
-                    "type": "function_call_output",
-                    "output": {"encrypted_content": b["encrypted"]},
-                },
+                "payload": {"type": "compaction", "encrypted_content": b["encrypted"]},
+            },
+            1,
+        ),
+        "codex_reasoning_standard_base64": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {"type": "reasoning", "encrypted_content": b["signature"]},
             },
             1,
         ),
