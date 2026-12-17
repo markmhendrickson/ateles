@@ -4343,11 +4343,16 @@ class _TimelineBuilder:
         self.runner_entries = [_runner_entry(o) for o in runner_rows]
         self.runner_entries.sort(key=lambda entry: str(entry.get("at") or ""))
         self.timeline.extend(self.runner_entries)
+        # Either read failing means rows may be missing: an empty join is an
+        # error, not none_found, and a non-empty one is partial, not joined.
+        read_failed = bool(current_error or scan.get("error"))
+        if runner_rows:
+            combined = "partial" if read_failed else "joined"
+        else:
+            combined = "error" if read_failed else "none_found"
         self.source(
             "harness_event runner events",
-            "joined" if runner_rows else (
-                "error" if current_error and (scan.get("error") or bounds is None) else "none_found"
-            ),
+            combined,
             len(runner_rows),
             "current task-filtered entities plus legacy observations in the scanned window",
         )

@@ -315,6 +315,87 @@ def test_failed_runner_scan_is_reported_not_silent(fake):
     assert any("runner events could not be read" in g for g in out["gaps"])
 
 
+def _runner_status(out: dict) -> str:
+    return {s["source"]: s for s in out["sources"]}["harness_event runner events"]["status"]
+
+
+def _fail_task_linked_read(method, path, body):
+    return path == "/entities/query" and body.get("entity_type") == "harness_event"
+
+
+def _fail_window_scan(method, path, body):
+    return path == "/observations/query" and body.get("entity_type") == "harness_event"
+
+
+def _move_runner_events_to_task_linked_entities(fake) -> None:
+    """Serve the fixture's runner events only from the task-linked read."""
+    runner = [o for o in fake.observations if o["entity_type"] == "harness_event"
+              and o["fields"].get("task_entity_id") == TASK]
+    for i, observation in enumerate(runner):
+        fake.entities[f"ent_currentrunner0000000000{i}"] = {
+            "entity_id": f"ent_currentrunner0000000000{i}",
+            "entity_type": "harness_event",
+            "snapshot": observation["fields"],
+            "last_observation_at": observation["observed_at"],
+        }
+    fake.observations = [o for o in fake.observations if o not in runner]
+
+
+def _drop_runner_events(fake) -> None:
+    fake.observations = [
+        o for o in fake.observations
+        if o["entity_type"] != "harness_event" or o["fields"].get("task_entity_id") != TASK
+    ]
+
+
+def test_failed_task_linked_read_with_scanned_rows_is_partial_not_joined(fake):
+    fake.fail = _fail_task_linked_read
+    out = srv._get_task_timeline(TASK)
+    assert len([e for e in out["timeline"] if e["kind"].startswith("runner_")]) == 2
+    assert _runner_status(out) == "partial"
+    assert {s["source"]: s for s in out["sources"]}["harness_event entities"]["status"] == "error"
+    assert any("task-linked runner events could not be read" in g for g in out["gaps"])
+
+
+def test_failed_task_linked_read_without_rows_is_an_error_not_none_found(fake):
+    _drop_runner_events(fake)
+    fake.fail = _fail_task_linked_read
+    out = srv._get_task_timeline(TASK)
+    assert not [e for e in out["timeline"] if e["kind"].startswith("runner_")]
+    assert _runner_status(out) == "error"
+    assert {s["source"]: s for s in out["sources"]}["harness_event entities"]["status"] == "error"
+
+
+def test_failed_window_scan_with_task_linked_rows_is_partial_not_joined(fake):
+    _move_runner_events_to_task_linked_entities(fake)
+    fake.fail = _fail_window_scan
+    out = srv._get_task_timeline(TASK)
+    assert len([e for e in out["timeline"] if e["kind"].startswith("runner_")]) == 2
+    assert _runner_status(out) == "partial"
+    assert {s["source"]: s for s in out["sources"]}["harness_event"]["status"] == "error"
+    assert any("legacy runner events could not be read" in g for g in out["gaps"])
+
+
+def test_failed_window_scan_without_rows_is_an_error_not_none_found(fake):
+    _drop_runner_events(fake)
+    fake.fail = _fail_window_scan
+    out = srv._get_task_timeline(TASK)
+    assert not [e for e in out["timeline"] if e["kind"].startswith("runner_")]
+    assert _runner_status(out) == "error"
+    assert {s["source"]: s for s in out["sources"]}["harness_event"]["status"] == "error"
+
+
+def test_both_runner_reads_failing_is_an_error(fake):
+    fake.fail = lambda method, path, body: (
+        _fail_task_linked_read(method, path, body) or _fail_window_scan(method, path, body)
+    )
+    out = srv._get_task_timeline(TASK)
+    by_source = {s["source"]: s for s in out["sources"]}
+    assert _runner_status(out) == "error"
+    assert by_source["harness_event entities"]["status"] == "error"
+    assert by_source["harness_event"]["status"] == "error"
+
+
 def test_timeline_rejects_a_non_entity_id(fake):
     assert "error" in srv._get_task_timeline("not-an-id")
 
