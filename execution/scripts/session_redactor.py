@@ -31,17 +31,36 @@ the harness writes, the field, and the shape the whole value must have:
   ``payload.info.total_token_usage`` on a ``token_count`` event) is not
   counted as a secret, when it is a non-negative integer. A usage-shaped
   object anywhere else, under any other name, is judged as before.
-* ``STRUCTURAL_IDS``: an id or opaque blob the harness writes (a Claude
-  ``requestId``, message ``id``, a ``tool_use`` block's ``id``, a
-  ``thinking`` block's ``signature``, an ``attachment``'s ``toolUseID``, a
-  ``data-flow-records`` entry's ``tool_use_id`` and ``response_id``, a
-  ``bridge-session``'s ``bridgeSessionId``; a Codex ``reasoning`` item's
-  ``id`` and ``encrypted_content``, a ``function_call``'s ``call_id``, a
-  ``session_meta``'s ``creator_user_id``) skips pass
-  two's high-entropy check; pass one's patterns still run on it. A row may
-  instead name an object whose KEYS are ids (Claude's ``wireToolInputs``,
-  keyed by tool_use id): only a key of that shape is exempt there, and the
-  values under it are judged as before.
+* ``STRUCTURAL_IDS``: an id the harness writes skips pass two's
+  high-entropy check; pass one's patterns still run on it. Claude: an
+  assistant's ``requestId``, message ``id`` and the ``id`` of a
+  ``tool_use``, ``server_tool_use`` or ``mcp_tool_use`` block; a user
+  record's ``tool_result`` ``tool_use_id`` and ``sourceToolUseID``; a
+  ``progress`` record's ``toolUseID``; an ``attachment``'s ``toolUseID``,
+  ``requestId``, ``shell.toolUseId`` and ``toolInputCopies[].id`` (at the
+  record's top level or inside its ``attachment`` object); a
+  ``data-flow-records`` entry's ``tool_use_id``, ``response_id`` and each
+  id in ``listed``; a ``bridge-session``'s ``bridgeSessionId``; an
+  ``api-request-blob``'s tool block ``id`` and tool result ``tool_use_id``
+  in ``message.content``; an ``api-request``'s
+  ``thread.previous_message_id``. Codex: a ``session_meta``'s
+  ``creator_user_id`` (``user-`` or ``user_``), a ``reasoning`` item's
+  ``id``, the ``call_id`` of a tool call or its output, in a
+  ``response_item`` or in a ``replacement_history`` or
+  ``guardian_history`` list under a payload, and an ``event_msg``'s
+  ``payload.item.id`` of the ``call_`` shape. A row may instead name an
+  object whose KEYS are ids (Claude's ``wireToolInputs``, keyed by
+  tool_use id): only a key of that shape is exempt there, and the values
+  under it are judged as before.
+
+Some fields are provider-opaque or binary and are never kept: before pass
+one, their value is replaced with a fixed placeholder and counted as
+``omitted``, and the placeholder is not checked for entropy. Claude: a
+thinking block's ``signature`` and an image or document block's
+``source.data``, in assistant, user and api-request-blob records and in
+blocks nested in a tool result. Codex: any ``encrypted_content`` under the
+payload at any depth, and an ``image_url`` there that is a ``data:`` URL.
+The credential-read check runs on the original line first.
 
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
@@ -522,6 +541,11 @@ class Exemption:
     ``each_item`` set it is a list and every object in it holds the field.
     With ``keys`` set, ``field`` holds an object and ``shape`` is judged on
     that object's keys, not on any value: a key of the shape is exempt.
+    With ``items`` set, ``field`` holds a list and each string in it of the
+    shape is exempt. With ``history`` set, the holders are the items of type
+    ``block_type`` in a Codex history list (``_CODEX_HISTORY_KEYS``) found
+    under ``container`` at any depth, outside tool input and output. A
+    ``record`` value that is a type is matched by ``isinstance``.
     """
 
     harness: str
@@ -532,6 +556,8 @@ class Exemption:
     shape: object
     each_item: bool = False
     keys: bool = False
+    items: bool = False
+    history: bool = False
 
 
 def _provider_id(prefix: str) -> re.Pattern:
@@ -555,27 +581,63 @@ def _count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-# Claude thinking signatures are base64; Codex encrypted_content is base64url.
-_BASE64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
-
 _CLAUDE_ASSISTANT = ((("type",), "assistant"),)
 _CLAUDE_USER = ((("type",), "user"),)
 _CLAUDE_PROGRESS = ((("type",), "progress"),)
 _CLAUDE_ATTACHMENT = ((("type",), "attachment"),)
 _CLAUDE_DATA_FLOW = ((("type",), "data-flow-records"),)
 _CLAUDE_BRIDGE = ((("type",), "bridge-session"),)
+_CLAUDE_API_REQUEST = ((("type",), "api-request"),)
+_CLAUDE_API_REQUEST_BLOB = ((("type",), "api-request-blob"),)
 _CODEX_ITEM = ((("type",), "response_item"),)
 _CODEX_SESSION_META = ((("type",), "session_meta"),)
+_CODEX_EVENT = ((("type",), "event_msg"),)
 _CODEX_TOKEN_COUNT = ((("type",), "event_msg"), (("payload", "type"), "token_count"))
+# Any Codex record with a payload object: the history rows are placed by the
+# list that holds the item, not by the record type around it.
+_CODEX_ANY_PAYLOAD = ((("payload",), dict),)
 _CONTENT = ("message", "content")
+
+# Claude tool blocks that carry an id, and the blocks answering them by
+# tool_use_id. Server and MCP tool ids carry their own prefix.
+_CLAUDE_TOOL_CALL_BLOCKS = ("tool_use", "server_tool_use", "mcp_tool_use")
+_CLAUDE_TOOL_RESULT_BLOCKS = (
+    "tool_result",
+    "mcp_tool_result",
+    "web_search_tool_result",
+    "web_fetch_tool_result",
+    "code_execution_tool_result",
+    "bash_code_execution_tool_result",
+    "text_editor_code_execution_tool_result",
+)
+_TOOL_ID = re.compile(r"(?:toolu|srvtoolu|mcptoolu)_(?:[a-z]{2,8}_)?[A-Za-z0-9]{8,64}")
+_TOOL_OR_MESSAGE_ID = re.compile(
+    r"(?:toolu|srvtoolu|mcptoolu|msg)_(?:[a-z]{2,8}_)?[A-Za-z0-9]{8,64}"
+)
+# Codex writes creator_user_id as "user-" and alphanumerics.
+_CODEX_USER_ID = re.compile(r"user[-_][A-Za-z0-9]{8,64}")
+# Codex response items that carry a call_id.
+_CODEX_CALL_ITEMS = (
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "local_shell_call",
+)
+# Lists of response items Codex keeps under a payload: the history a
+# compaction replaces, and the guardian reviewer's history.
+_CODEX_HISTORY_KEYS = ("replacement_history", "guardian_history")
 
 STRUCTURAL_IDS: tuple[Exemption, ...] = (
     Exemption("claude", _CLAUDE_ASSISTANT, (), None, "requestId", _full(_provider_id("req"))),
     Exemption("claude", _CLAUDE_ASSISTANT, ("message",), None, "id", _full(_provider_id("msg"))),
     Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, "tool_use", "id", _full(_provider_id("toolu"))),
-    Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, "thinking", "signature", _full(_BASE64, 32)),
+    *(
+        Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, block, "id", _full(_TOOL_ID))
+        for block in ("server_tool_use", "mcp_tool_use")
+    ),
     Exemption("claude", _CLAUDE_USER, _CONTENT, "tool_result", "tool_use_id", _full(_provider_id("toolu"))),
+    Exemption("claude", _CLAUDE_USER, (), None, "sourceToolUseID", _full(_TOOL_ID)),
     Exemption("claude", _CLAUDE_PROGRESS, (), None, "toolUseID", _full(_provider_id("toolu"))),
     # The keys of wireToolInputs are tool_use ids; the inputs under them are
     # not exempt.
@@ -586,9 +648,23 @@ STRUCTURAL_IDS: tuple[Exemption, ...] = (
         )
         for container in ((), ("message",))
     ),
-    Exemption(
-        "claude", _CLAUDE_ATTACHMENT, ("attachment",), None, "toolUseID",
-        _full(_provider_id("toolu")),
+    # An attachment record carries these at its top level and inside its
+    # "attachment" object.
+    *(
+        row
+        for container in ((), ("attachment",))
+        for row in (
+            Exemption("claude", _CLAUDE_ATTACHMENT, container, None, "toolUseID", _full(_TOOL_ID)),
+            Exemption("claude", _CLAUDE_ATTACHMENT, container, None, "requestId", _full(_provider_id("req"))),
+            Exemption(
+                "claude", _CLAUDE_ATTACHMENT, (*container, "shell"), None, "toolUseId",
+                _full(_TOOL_ID),
+            ),
+            Exemption(
+                "claude", _CLAUDE_ATTACHMENT, (*container, "toolInputCopies"), None, "id",
+                _full(_TOOL_ID), each_item=True,
+            ),
+        )
     ),
     Exemption(
         "claude", _CLAUDE_DATA_FLOW, ("records",), None, "tool_use_id",
@@ -598,30 +674,51 @@ STRUCTURAL_IDS: tuple[Exemption, ...] = (
         "claude", _CLAUDE_DATA_FLOW, ("records",), None, "response_id",
         _full(_provider_id("msg")), each_item=True,
     ),
+    # Each string in a record's "listed" list is an id.
+    Exemption(
+        "claude", _CLAUDE_DATA_FLOW, ("records",), None, "listed",
+        _full(_TOOL_OR_MESSAGE_ID), each_item=True, items=True,
+    ),
     Exemption("claude", _CLAUDE_BRIDGE, (), None, "bridgeSessionId", _full(_provider_id("cse"))),
+    *(
+        Exemption("claude", _CLAUDE_API_REQUEST_BLOB, _CONTENT, block, "id", _full(_TOOL_ID))
+        for block in _CLAUDE_TOOL_CALL_BLOCKS
+    ),
+    *(
+        Exemption("claude", _CLAUDE_API_REQUEST_BLOB, _CONTENT, block, "tool_use_id", _full(_TOOL_ID))
+        for block in _CLAUDE_TOOL_RESULT_BLOCKS
+    ),
+    Exemption(
+        "claude", _CLAUDE_API_REQUEST, ("thread",), None, "previous_message_id",
+        _full(_provider_id("msg")),
+    ),
     Exemption(
         "codex", _CODEX_SESSION_META, ("payload",), None, "creator_user_id",
-        _full(_provider_id("user")),
+        _full(_CODEX_USER_ID),
     ),
     Exemption(
         "codex",
         _CODEX_ITEM + ((("payload", "type"), "reasoning"),),
         ("payload",), None, "id", _full(_provider_id("rs")),
     ),
-    Exemption(
-        "codex",
-        _CODEX_ITEM + ((("payload", "type"), "reasoning"),),
-        ("payload",), None, "encrypted_content", _full(_BASE64URL, 32),
+    *(
+        Exemption(
+            "codex",
+            _CODEX_ITEM + ((("payload", "type"), item),),
+            ("payload",), None, "call_id", _full(_provider_id("call")),
+        )
+        for item in _CODEX_CALL_ITEMS
+    ),
+    # The same items kept in a history list under the payload.
+    *(
+        Exemption(
+            "codex", _CODEX_ANY_PAYLOAD, ("payload",), item, "call_id",
+            _full(_provider_id("call")), history=True,
+        )
+        for item in _CODEX_CALL_ITEMS
     ),
     Exemption(
-        "codex",
-        _CODEX_ITEM + ((("payload", "type"), "function_call"),),
-        ("payload",), None, "call_id", _full(_provider_id("call")),
-    ),
-    Exemption(
-        "codex",
-        _CODEX_ITEM + ((("payload", "type"), "function_call_output"),),
-        ("payload",), None, "call_id", _full(_provider_id("call")),
+        "codex", _CODEX_EVENT, ("payload", "item"), None, "id", _full(_provider_id("call")),
     ),
 )
 
@@ -670,8 +767,46 @@ def _at(obj, path: tuple):
     return obj
 
 
-# Stands in for a field name in an exemption map: the shape its keys must have.
+# Stand in for a field name in an exemption map: the shape a held object's
+# keys, or a held list's strings, must have.
 _KEYS = object()
+_ITEMS = object()
+
+
+def _record_matches(obj, record: tuple) -> bool:
+    for path, value in record:
+        found = _at(obj, path)
+        if isinstance(value, type):
+            if not isinstance(found, value):
+                return False
+        elif found != value:
+            return False
+    return True
+
+
+# Tool input and output are never searched for a history list: a list of
+# that name there is tool data, judged as before.
+_NOT_HISTORY_KEYS = frozenset(
+    ("input", "arguments", "args", "parameters", "params", "action", "output", "content")
+)
+
+
+def _history_items(place):
+    """Each object in a Codex history list under ``place``, at any depth."""
+    stack = [place]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if key in _CODEX_HISTORY_KEYS and isinstance(value, list):
+                    for entry in value:
+                        if isinstance(entry, dict):
+                            yield entry
+                            stack.append(entry)
+                elif key not in _NOT_HISTORY_KEYS and isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(v for v in item if isinstance(v, (dict, list)))
 
 
 def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
@@ -688,10 +823,12 @@ def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
     for row in table:
         if row.harness != harness:
             continue
-        if not all(_at(obj, path) == value for path, value in row.record):
+        if not _record_matches(obj, row.record):
             continue
         place = _at(obj, row.container)
-        if row.each_item:
+        if row.history:
+            holders = [b for b in _history_items(place) if b.get("type") == row.block_type]
+        elif row.each_item:
             holders = (
                 [b for b in place if isinstance(b, dict)] if isinstance(place, list) else []
             )
@@ -708,6 +845,10 @@ def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
                 keyed = holder.get(row.field)
                 if isinstance(keyed, dict):
                     found.setdefault(id(keyed), {})[_KEYS] = row.shape
+            elif row.items:
+                held = holder.get(row.field)
+                if isinstance(held, list):
+                    found.setdefault(id(held), {})[_ITEMS] = row.shape
             else:
                 found.setdefault(id(holder), {})[row.field] = row.shape
     return found
@@ -718,6 +859,83 @@ def _exempt(exempt: dict | None, holder, key, value) -> bool:
         return False
     shape = exempt.get(id(holder), {}).get(key)
     return shape is not None and shape(value)
+
+
+# ---------------------------------------------------------------------------
+# Omission: provider-opaque and binary fields that no copy may hold.
+# ---------------------------------------------------------------------------
+
+# Stands in for an omitted value, so a later writer has nothing to emit.
+OMITTED = "[OMITTED:opaque]"
+
+_CLAUDE_OMIT_RECORDS = ("assistant", "user", "api-request-blob")
+_CLAUDE_MEDIA_BLOCKS = ("image", "document")
+_CLAUDE_NESTING_BLOCKS = ("tool_result", "mcp_tool_result")
+
+
+def _omit_claude_blocks(blocks, stats: Counter) -> None:
+    stack = [blocks]
+    while stack:
+        items = stack.pop()
+        if not isinstance(items, list):
+            continue
+        for block in items:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "thinking" and isinstance(block.get("signature"), str):
+                block["signature"] = OMITTED
+                stats["omitted"] += 1
+            elif kind in _CLAUDE_MEDIA_BLOCKS:
+                source = block.get("source")
+                if isinstance(source, dict) and isinstance(source.get("data"), str):
+                    source["data"] = OMITTED
+                    stats["omitted"] += 1
+            elif kind in _CLAUDE_NESTING_BLOCKS:
+                stack.append(block.get("content"))
+
+
+def _omit_codex(payload, stats: Counter) -> None:
+    stack = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if key == "encrypted_content" and value is not None:
+                    item[key] = OMITTED
+                    stats["omitted"] += 1
+                elif (
+                    key == "image_url"
+                    and isinstance(value, str)
+                    and value[:5].lower() == "data:"
+                ):
+                    item[key] = OMITTED
+                    stats["omitted"] += 1
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(v for v in item if isinstance(v, (dict, list)))
+
+
+def omit_opaque(obj, harness: str, stats: Counter) -> None:
+    """Replace, in place, each opaque or binary value with ``OMITTED``.
+
+    Claude: a thinking block's ``signature`` and an image or document
+    block's ``source.data`` in ``message.content`` of an assistant, user or
+    api-request-blob record, including blocks nested in a tool result.
+    Codex: any ``encrypted_content`` under ``payload`` at any depth, and an
+    ``image_url`` there that is a ``data:`` URL. Each is counted as
+    ``omitted``. Only text is removed: the caller runs the credential-read
+    check on the line first.
+    """
+    if not isinstance(obj, dict):
+        return
+    if harness == "claude" and obj.get("type") in _CLAUDE_OMIT_RECORDS:
+        _omit_claude_blocks(_at(obj, _CONTENT), stats)
+    elif harness == "codex":
+        payload = obj.get("payload")
+        if isinstance(payload, (dict, list)):
+            _omit_codex(payload, stats)
 
 
 # ---------------------------------------------------------------------------
@@ -1262,7 +1480,12 @@ def _structural_strings(obj, harness: str = "unknown"):
                 else:
                     stack.append(v)
         elif isinstance(item, list):
-            stack.extend(item)
+            shape = exempt.get(id(item), {}).get(_ITEMS) if exempt else None
+            for v in item:
+                if shape is not None and shape(v):
+                    yield v, True
+                else:
+                    stack.append(v)
 
 
 @dataclass
@@ -1318,6 +1541,7 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
                             "credential_file_read",
                         )
                         return result
+                    omit_opaque(obj, harness, result.stats)
                     clean = _walk_redact(obj, result.redactions, harness)
                     if _residual_secret_value(clean, harness):
                         result.status, result.kind = (
@@ -1326,6 +1550,8 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
                         )
                         return result
                     for text, structural_id in _structural_strings(clean, harness):
+                        if text == OMITTED:
+                            continue
                         kind = second_pass(
                             text, result.stats, structural_id=structural_id
                         )
@@ -1393,6 +1619,7 @@ def _empty_bucket() -> dict:
         "redactions_by_kind": {},
         "hex_runs_exempted": 0,
         "structural_ids_exempted": 0,
+        "omitted": 0,
         "wall_time_s": 0.0,
     }
 
@@ -1433,6 +1660,7 @@ def _process(paths, matcher) -> dict:
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
         bucket["structural_ids_exempted"] += result.stats["structural_ids_exempted"]
+        bucket["omitted"] += result.stats["omitted"]
         for kind, n in result.redactions.items():
             bucket["redactions_by_kind"][kind] = (
                 bucket["redactions_by_kind"].get(kind, 0) + n
