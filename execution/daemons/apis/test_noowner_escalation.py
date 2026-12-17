@@ -549,8 +549,12 @@ def test_noowner_failed_reason_write_is_reported_as_an_incomplete_block(monkeypa
     assert writes[1][2] == "v2", "the reason is conditioned on the status write's version"
     alert = [m for m in n.sent if "ent_no_reason" in m and "incomplete" in m]
     assert alert and "no blocked_reason was recorded" in alert[0]
-    pending = apis._unroutable._pending["ent_no_reason"]
-    assert pending.title.startswith("[incomplete block: no reason recorded]")
+    # Staged in the ledger and, as the opening report of a quiet period, sent at
+    # once: the report names the task under its incomplete-block title.
+    assert "ent_no_reason" in apis._unroutable._seen
+    report = [m for m in n.sent if "unroutable" in m and "ent_no_reason" in m]
+    assert len(report) == 1
+    assert "[incomplete block: no reason recorded] Unknown work" in report[0]
 
 
 # ── session-owned tasks are left as filed (no route/owner is for ownerless work) ─
@@ -564,6 +568,23 @@ def _world(monkeypatch):
         apis, "set_task_status",
         lambda eid, status, **k: seen["statuses"].append((status, k.get("reason"))) or True,
     )
+
+    def _conditional(eid, field, value, *, expected_version, handler, key_suffix=""):
+        # The no-owner block writes status, then its reason, each conditioned on
+        # a version. Record them as one (status, reason) entry, the same shape
+        # an unconditional `set_task_status(..., reason=...)` records.
+        if field == "status":
+            seen["statuses"].append((apis.TaskStatus(value), None))
+            return FieldWrite(True, version="v2")
+        if field == "blocked_reason" and seen["statuses"]:
+            status, _ = seen["statuses"][-1]
+            seen["statuses"][-1] = (status, value)
+            return FieldWrite(True, version="v3")
+        raise AssertionError(f"unexpected conditional write of {field!r} on {eid}")
+
+    # Not every module that borrows this fixture also has the autouse stubs above.
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _versioned_reread)
+    monkeypatch.setattr(apis, "set_task_field_if_version", _conditional)
     monkeypatch.setattr(
         apis, "_activity",
         type("A", (), {"started": lambda self, *a, **k: seen["started"].append(a)
@@ -752,8 +773,13 @@ def test_unroutable_task_does_not_block_assignee_added_on_reread(_world, monkeyp
 
 @pytest.fixture
 def _race(monkeypatch):
-    """Switch the re-check on, with a gated sleep and a recording re-read."""
-    state = {"fresh": {"title": "T"}, "reads": [], "sleeps": 0, "gate": None}
+    """Switch the re-check on, with a gated sleep and a recording re-read.
+
+    ``reads`` counts the ownership re-check's reads; ``versioned_reads`` counts
+    the no-owner block's own read of the task with its version, one per block.
+    """
+    state = {"fresh": {"title": "T"}, "reads": [], "versioned_reads": [],
+             "sleeps": 0, "gate": None}
     monkeypatch.setattr(apis, "_OWNERSHIP_RECHECK_ENABLED", True)
 
     async def _sleep():
@@ -765,8 +791,14 @@ def _race(monkeypatch):
         state["reads"].append(eid)
         return state["fresh"]
 
+    def _fetch_versioned(eid):
+        state["versioned_reads"].append(eid)
+        fresh = state["fresh"]
+        return (fresh, "v1") if isinstance(fresh, dict) else (None, None)
+
     monkeypatch.setattr(apis, "_ownership_sleep", _sleep)
     monkeypatch.setattr(apis, "fetch_task_snapshot", _fetch)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _fetch_versioned)
     return state
 
 
@@ -817,6 +849,7 @@ def test_still_empty_reread_blocks_once_and_logs(_world, _race, caplog):
     with caplog.at_level("INFO"):
         asyncio.run(go())
     assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
+    assert _race["reads"] == ["ent_s1"] and _race["versioned_reads"] == ["ent_s1"]
     assert "still shows no owner" in caplog.text
 
 
@@ -840,6 +873,9 @@ def test_handler_returns_without_waiting_and_duplicate_does_not_reread(_world, _
 
     asyncio.run(go())
     assert _race["sleeps"] == 1 and _race["reads"] == ["ent_s1"]
+    # One versioned read per block: the re-checked dispatch and the later duplicate.
+    assert _race["versioned_reads"] == ["ent_s1", "ent_s1"]
+    assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED] * 2
     assert not apis._tasks_in_dispatch.get("ent_s1")
 
 
@@ -859,6 +895,7 @@ def test_snapshot_with_a_signal_dispatches_at_once_with_no_wait_or_reread(_world
 
     asyncio.run(go())
     assert _race["sleeps"] == 0 and _race["reads"] == []
+    assert _race["versioned_reads"] == ["ent_s1"], "one read with the version, for the block"
     assert not apis._background_dispatch_tasks
     assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
 
@@ -873,6 +910,7 @@ def test_placeholder_assignee_is_no_signal_and_is_rechecked(_world, _race):
 
     asyncio.run(go())
     assert _race["sleeps"] == 1 and _race["reads"] == ["ent_s1"]
+    assert _race["versioned_reads"] == ["ent_s1"]
 
 
 def test_approved_session_task_is_not_spawned_and_sends_one_info_line(_world):
