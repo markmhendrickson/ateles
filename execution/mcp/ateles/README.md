@@ -255,8 +255,8 @@ Scope of what both tools will read and report:
 | `ATELES_PIPELINE_MARKER_STALE_SECONDS` | `21600` (6h) | Older markers report as `stale`, not running |
 | `ATELES_PIPELINE_QUEUE_SCAN_LIMIT` | `60` | Bounds the queue sweep; truncation is reported, never silent |
 | `ATELES_PIPELINE_QUEUE_WORKERS` | `12` | Parallelism of the sweep |
-| `ATELES_TIMELINE_WINDOW_HOURS` | `72` | Most hours of a task's history `get_task_timeline` scans for runner events |
-| `ATELES_TIMELINE_MAX_SCAN` | `2000` | Most `harness_event` observations one timeline or watch poll reads |
+| `ATELES_TIMELINE_WINDOW_HOURS` | `72` | Most hours of a task's history `get_task_timeline`'s bounded legacy scan covers, for older runner events and PR and review events; current task-linked runner events are read whatever this window |
+| `ATELES_TIMELINE_MAX_SCAN` | `2000` | Most shared `harness_event` observations one timeline's bounded legacy scan or one watch poll reads; task-linked runner events are read separately |
 | `ATELES_WATCH_POLL_SECONDS` | `5` | Interval between polls inside one `watch_swarm` wait |
 | `ATELES_WATCH_MAX_CURSOR_AGE_HOURS` | `168` (7 days) | Oldest cursor `watch_swarm` resumes from; older ones must start a fresh watch |
 | `ATELES_MCP_VENV` | `<repo>/.mcp-venv` | Override the interpreter environment |
