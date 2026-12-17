@@ -24,6 +24,18 @@ def _short_gate_hold_retry_for_fakes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _build_spec_rule_off(monkeypatch):
+    """Dispatch tests whose subject is not the light-spec rule use bare task
+    fixtures with no spec and no creation stamp, which the rule would refuse.
+    Its own tests (test_build_spec_dispatch.py) restore the real check."""
+    import apis
+    from lib.daemon_runtime.build_spec import BuildSpecVerdict
+
+    monkeypatch.setattr(apis, "check_build_spec",
+                        lambda *_a, **_k: BuildSpecVerdict(ok=True, applies=False))
+
+
+@pytest.fixture(autouse=True)
 def _cloud_only_mode_off(monkeypatch):
     """A shell that exports the cloud-only switch must not change what a test
     sees; tests of the mode set it themselves."""
