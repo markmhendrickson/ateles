@@ -20,7 +20,15 @@ Two independent passes run over every string in every line:
 Under a secret-like name (a name holding KEY, TOKEN, SECRET, PASSWORD, ...
 anywhere) any non-empty value counts as a secret whatever its length, string
 or number, both in structured data (each such value inside a list or object
-stored there too) and in ``NAME=value`` text; booleans and null do not.
+stored there too) and in ``NAME=value`` text; booleans and null do not. In
+structured data a plain number under a token-usage name (``input_tokens``,
+``cache_read_input_tokens``, ...) is a count and does not.
+
+Ids and opaque blobs the harness itself writes (``id``, ``requestId``,
+``tool_use_id``, ``toolUseID``, ``call_id``, ``signature``,
+``encrypted_content``) skip pass two's high-entropy check, only where the
+harness writes them and only when the whole value has that field's shape;
+pass one's patterns still run on them. See ``STRUCTURAL_ID_SHAPES``.
 
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
@@ -716,7 +724,12 @@ class CredentialMatcher:
             item = stack.pop()
             if isinstance(item, dict):
                 for key, value in item.items():
-                    if isinstance(key, str) and key in _CWD_KEYS and isinstance(value, str) and value:
+                    if (
+                        isinstance(key, str)
+                        and key in _CWD_KEYS
+                        and isinstance(value, str)
+                        and value
+                    ):
                         found.update(self._absolute_bases(value, ()))
                     elif isinstance(value, (dict, list)):
                         stack.append(value)
@@ -1012,9 +1025,7 @@ def _holds_secret(value) -> bool:
     if _secret_scalar(value):
         return True
     if isinstance(value, dict):
-        return any(
-            _holds_secret(v) for k, v in value.items() if not _usage_count(k, v)
-        )
+        return any(_holds_secret(v) for k, v in value.items() if not _usage_count(k, v))
     if isinstance(value, list):
         return any(_holds_secret(v) for v in value)
     return False
@@ -1058,18 +1069,6 @@ def _residual_secret_value(obj) -> bool:
     elif isinstance(obj, list):
         return any(_residual_secret_value(v) for v in obj)
     return False
-
-
-def _walk_strings(obj):
-    if isinstance(obj, str):
-        yield obj
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            yield k
-            yield from _walk_strings(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _walk_strings(v)
 
 
 def _structural_strings(obj):
