@@ -132,8 +132,9 @@ def fake_neotoma():
 
 def _run(cwd: Path, base_url: str | None = None, extra_env: dict | None = None):
     env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "ATELES_POLICY_CACHE_TTL_S": "0"}
-    if base_url:
-        env["NEOTOMA_BASE_URL"] = base_url
+    # Never the production URL the hook falls back to: a local port nothing
+    # listens on refuses at once instead of spending the timeout on retries.
+    env["NEOTOMA_BASE_URL"] = base_url or "http://127.0.0.1:1"
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
