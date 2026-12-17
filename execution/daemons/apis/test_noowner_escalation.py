@@ -669,6 +669,29 @@ def test_other_owners_still_block_and_page(_world, snapshot):
     assert _world["spawns"] == []
 
 
+@pytest.mark.parametrize("roster", ["absent", "unreadable_file"])
+@pytest.mark.parametrize("assignee", ["Platform lead", "pavo desk"])
+def test_unreadable_roster_still_blocks_and_pages(_world, monkeypatch, tmp_path,
+                                                  roster, assignee):
+    """An unreadable roster cannot rule a role-shaped name a session."""
+    if roster == "unreadable_file":
+        skill = tmp_path / ".claude" / "skills" / "pavo"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes(b"---\nentity_type: agent_definition\xff\n---\n")
+        monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+    else:
+        monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path / "absent"))
+    n = _Notifier()
+    _dispatch_with({"title": "Something with no domain words", "assigned_to": assignee,
+                    "tags": []}, n)
+    if assignee == "pavo desk":
+        # Routes to no agent and is not ruled a session: reported, never spawned.
+        assert _world["spawns"] == [] and _world["started"] == []
+    assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
+    assert "no route/owner" in _world["statuses"][0][1]
+    assert len(n.sent) == 1 and "unroutable" in n.sent[0]
+
+
 @pytest.mark.parametrize(
     "assignee",
     ["claude-theodore-lead", "codex-recordings-desk", "Claude finances lead",

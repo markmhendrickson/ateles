@@ -267,3 +267,77 @@ def test_unreadable_skill_file_admits_no_role(tmp_path, monkeypatch):
     monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
 
     assert available_agent_roles() == frozenset()
+
+
+def _write_mirror(root, name, heading, frontmatter_extra=""):
+    skill = root / ".claude" / "skills" / name
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        f"<!-- generated -->\n\n---\nentity_type: agent_definition\nname: {name}\n"
+        f"{frontmatter_extra}---\n\n# {heading}\n\nNOT yet active.\n"
+    )
+
+
+def test_only_active_or_undeclared_roles_are_available(tmp_path, monkeypatch):
+    """A mirror declaring `planned` (heading or frontmatter) is no dispatchable role."""
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    _write_mirror(tmp_path, "pavo", "Pavo — PM")
+    _write_mirror(tmp_path, "cicada", "Cicada", "status: active\n")
+    _write_mirror(tmp_path, "concierge", "Concierge — Scheduling (DRAFT — status: planned)")
+    _write_mirror(tmp_path, "ops", "Ops", "status: planned\n")
+    _write_mirror(tmp_path, "odd", "Odd (status: )")
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+
+    assert available_agent_roles() == frozenset({"pavo", "cicada"})
+
+
+def test_live_roster_excludes_planned_roles():
+    """concierge and ops declare `status: planned` in their own mirrors."""
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    roles = available_agent_roles()
+    assert not {"concierge", "ops"} & roles
+    assert {"pavo", "cicada"} <= roles
+
+
+def test_planned_agent_name_is_not_a_session_area(tmp_path, monkeypatch):
+    """A planned agent is still an agent name: `Concierge lead` stays reported."""
+    from lib.daemon_runtime.task_ownership import names_a_session
+
+    _write_mirror(tmp_path, "concierge", "Concierge (DRAFT — status: planned)")
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+
+    assert not names_a_session("Concierge lead")
+    assert names_a_session("Platform lead")
+
+
+def test_missing_roster_does_not_make_area_leads_sessions(tmp_path, monkeypatch):
+    """No readable roster: a role-shaped name cannot be ruled an area."""
+    from lib.daemon_runtime.task_ownership import (
+        available_agent_roles, names_a_session, session_owned,
+    )
+
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path / "absent"))
+
+    assert available_agent_roles() == frozenset()
+    assert not names_a_session("Platform lead")
+    assert not names_a_session("pavo desk")
+    assert not session_owned("Platform lead", None)
+    assert not session_owned(None, "Finances lead")
+    # Recognition that does not consult the roster is unchanged.
+    assert names_a_session("claude-theodore-lead")
+
+
+def test_unreadable_skill_file_does_not_make_area_leads_sessions(tmp_path, monkeypatch):
+    """One undecodable SKILL.md may be the agent the name refers to."""
+    from lib.daemon_runtime.task_ownership import names_a_session
+
+    _write_mirror(tmp_path, "cicada", "Cicada")
+    skill = tmp_path / ".claude" / "skills" / "pavo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_bytes(b"---\nentity_type: agent_definition\xff\n---\n")
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+
+    assert not names_a_session("pavo lead")
+    assert not names_a_session("Platform lead")

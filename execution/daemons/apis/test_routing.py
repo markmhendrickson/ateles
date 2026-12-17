@@ -474,6 +474,26 @@ def test_dashboard_dispatchable_roles_match_route_table() -> None:
     assert set(dashboard) == set(ASSIGNED_TO_ROUTES)
 
 
+def test_router_and_dashboard_both_exclude_planned_roles() -> None:
+    """concierge and ops declare `planned`: neither list may offer them."""
+    import re
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "apps" / "task-dashboard" / "src" / "taskState.ts"
+    ).read_text(encoding="utf-8")
+    match = re.search(
+        r"export const DISPATCHABLE_ROLES = \[(.*?)\] as const;", source, re.S
+    )
+    dashboard = set(re.findall(r'"([^"]+)"', match.group(1)))
+
+    assert dashboard == set(ASSIGNED_TO_ROUTES)
+    assert not {"concierge", "ops"} & dashboard
+    assert resolve_skill([], assigned_to="concierge") is None
+    assert resolve_skill([], assigned_to="ops") is None
+
+
 def test_unknown_assignee_is_terminal_not_a_lookup_miss() -> None:
     """An owner nobody can spawn must block visibly, not be silently replaced.
 
