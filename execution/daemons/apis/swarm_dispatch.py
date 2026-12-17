@@ -10450,6 +10450,11 @@ class SwarmDispatcher:
         # finding must reach reviewDecision as REQUEST_CHANGES.
         event = verdict_to_review_event(verdict, body=body)
         ref = f"{t.repository}#{t.number}"
+        # The body is the panel's review text: none of it reaches a PR flagged
+        # private-review, or one whose flag cannot be read. No receipt, so a
+        # clear verdict cannot enter merge-readiness from here.
+        if await self._reviewer_text_withheld(t.repository, t.number, "formal review"):
+            return None
 
         url = f"https://api.github.com/repos/{t.repository}/pulls/{t.number}/reviews"
         # GitHub rejects a bodyless REQUEST_CHANGES/COMMENT (only APPROVE may be

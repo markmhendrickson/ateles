@@ -193,3 +193,14 @@ async def test_a_flag_on_another_pr_does_not_withhold(monkeypatch, writes):
     monkeypatch.setattr(neotoma_http, "request_json", request)
     await _dispatcher()._post_checkpoint_verdict_comment(_trigger(), "verdict text")
     assert len(writes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", WITHHELD)
+async def test_formal_review_posts_nothing_and_gives_no_receipt(monkeypatch, writes, state):
+    _flag(monkeypatch, state)
+    receipt = await _dispatcher()._emit_formal_review(
+        _trigger(head_sha=HEAD), "request_changes",
+        "[BLOCKING] correctness: aggregated reviewer text", reviewed_head=HEAD,
+    )
+    assert receipt is None and writes == []
