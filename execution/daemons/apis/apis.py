@@ -1258,7 +1258,12 @@ def _fly_live_receipt_names_task(entity_id: str) -> bool | None:
     return False
 
 
-def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier,
+# Conflicts tolerated while the task still reads awaiting_approval (an unrelated
+# field edit landed between the read and the write); each attempt re-reads first.
+_HOLD_WRITE_ATTEMPTS = 3
+
+
+def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
                           release_key: str | None = None) -> None:
     """An approved release that the Fly in-flight check refused must not leave
     the task at ``awaiting_approval`` behind a checkpoint that is already
@@ -1266,16 +1271,19 @@ def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier
     the task says why (16 Dec 2026). Write it BLOCKED with the reason and how
     to retry. Nothing is launched and no delivery receipt is reserved here.
 
-    Only a task still held at ``awaiting_approval`` is written, and never one
-    whose own run a live receipt names (that run is this task's, and its outcome
-    writes the task). The write is read back; a failed read-back is reported."""
-    if normalize_status(snapshot.get("status")) != TaskStatus.AWAITING_APPROVAL.value:
-        return
+    ``why`` is the reason the caller refused on, from that ONE evaluation: it is
+    not recomputed here, so a run that settles after the refusal cannot leave
+    the refused release written nowhere (the task stranded at awaiting_approval).
+
+    The task is re-read with its version immediately before the write, and the
+    write is CONDITIONAL on that version: only a task still at
+    ``awaiting_approval`` is written, and one that moved on (done, executing,
+    anything) in between is refused by Neotoma and left as it is. Never written
+    either: a task whose own run a live receipt names (that run is this task's,
+    and its outcome writes the task). The write is read back; a failed read-back,
+    an unreadable task or a write that did not land is reported."""
     own = _fly_live_receipt_names_task(entity_id)
     if own is True:
-        return
-    why = _fly_run_refusal_reason(snapshot, entity_id)
-    if not why:
         return
     # With an unreadable ledger whether this task has a run cannot be told, so
     # the reason does not claim that nothing ran.
@@ -1291,13 +1299,49 @@ def _hold_refused_release(entity_id: str, snapshot: dict, trigger: str, notifier
         "--apply, and approve it. A delivery already recorded for this task still "
         "refuses the retry."
     )
-    set_task_status(
-        entity_id, TaskStatus.BLOCKED, handler=DAEMON_NAME,
-        from_status=TaskStatus.AWAITING_APPROVAL.value, reason=reason,
-        # Per release, as the dispatcher's own writes: a refusal of a later
-        # approval must not be dropped as a replay of this one.
-        key_suffix=f"{trigger}-{release_key}-fly-refused" if release_key else f"{trigger}-fly-refused",
-    )
+    # Per release, as the dispatcher's own writes: a refusal of a later
+    # approval must not be dropped as a replay of this one.
+    suffix = f"{trigger}-{release_key}-fly-refused" if release_key else f"{trigger}-fly-refused"
+    unwritten = (f"{entity_id}: {reason} The BLOCKED write did not land ({{}}); the task "
+                 "may still read awaiting_approval behind a consumed checkpoint. Reconcile "
+                 "the record.")
+    write = None
+    for attempt in range(_HOLD_WRITE_ATTEMPTS):
+        try:
+            fresh, version = fetch_task_snapshot_and_version(entity_id)
+        except Exception:  # noqa: BLE001 — cannot tell what the task is: write nothing
+            fresh, version = None, None
+        if not isinstance(fresh, dict) or not version:
+            notifier.send(unwritten.format("the task could not be read with its version"),
+                          priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+            return
+        status = normalize_status(fresh.get("status"))
+        if status != TaskStatus.AWAITING_APPROVAL.value:
+            log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task now reads "
+                        f"{status or 'no status'!r}, not awaiting_approval — not writing BLOCKED over it")
+            return
+        write = set_task_field_if_version(
+            entity_id, "status", TaskStatus.BLOCKED.value, expected_version=version,
+            handler=DAEMON_NAME, key_suffix=suffix + (f"-retry{attempt}" if attempt else ""),
+        )
+        if not write.conflict:
+            break
+        log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task changed under "
+                    "the BLOCKED write — re-reading")
+    if write is None or not write.ok:
+        notifier.send(unwritten.format("the task kept changing under it" if write is not None
+                                       and write.conflict else "the status write failed"),
+                      priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+        return
+    # The reason is conditioned on the version the status write left, so it
+    # never lands on a task someone else moved after that write. No version
+    # returned: stop (a replacement token would belong to an unvalidated state)
+    # and let the read-back below report the missing reason.
+    if write.version:
+        set_task_field_if_version(
+            entity_id, "blocked_reason", reason, expected_version=write.version,
+            handler=DAEMON_NAME, key_suffix=suffix + (f"-retry{attempt}" if attempt else ""),
+        )
     try:
         saved = fetch_task_snapshot(entity_id) or {}
         held = (normalize_status(saved.get("status")) == TaskStatus.BLOCKED.value
@@ -3123,10 +3167,15 @@ async def _dispatch_task(
     # deferral and returns without spawning. `fly_defer_holder` makes sure it
     # never gets further than that path.
     fly_defer_holder = None if gate_override else _fly_defer_holder(snapshot, entity_id)
-    if fly_defer_holder is None and _fly_run_refuses_dispatch(
-            snapshot, entity_id, f"dispatch (trigger={trigger})"):
+    # The reason is computed ONCE and the hold below is written from it: were it
+    # recomputed there, a run settling in between would leave an approved release
+    # refused here and written nowhere, stranded behind its consumed checkpoint.
+    fly_refusal = "" if fly_defer_holder is not None else _fly_run_refusal_reason(snapshot, entity_id)
+    if fly_refusal:
+        log.warning(f"[{DAEMON_NAME}] dispatch (trigger={trigger}) for {entity_id}: "
+                    f"{fly_refusal} — not routing")
         if gate_override:
-            _hold_refused_release(entity_id, snapshot, trigger, notifier, release_key)
+            _hold_refused_release(entity_id, fly_refusal, trigger, notifier, release_key)
         return
 
     # A task the deferral mechanism marked is owned by its recovery sweep: nothing
