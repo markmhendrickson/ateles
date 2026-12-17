@@ -11,6 +11,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import session_numbers as sn
@@ -20,6 +23,8 @@ T0 = "2026-11-03T10:00:00.000Z"
 T1 = "2026-11-03T10:05:00.000Z"
 T2 = "2026-11-03T10:10:00.000Z"
 T3 = "2026-12-01T09:00:00.000Z"
+
+SCRIPT = Path(__file__).resolve().parent / "session_numbers.py"
 
 
 def write(path: Path, records: list) -> Path:
@@ -540,7 +545,54 @@ def test_refuses_to_run_with_a_network_module_loaded(tmp_path):
     out = io.StringIO()
     try:
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out):
-            code = sn.main([str(tmp_path)])
+            code = sn.cli([str(tmp_path)])
     finally:
         sr.network_modules_loaded = original
     assert code == 2 and out.getvalue() == ""
+
+
+def _child_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "SYSTEMROOT", "TMPDIR")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _run_cli(script: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(script), *args],
+        capture_output=True,
+        text=True,
+        env=_child_env(),
+        timeout=120,
+        check=False,
+    )
+
+
+def test_cli_runs_as_a_program_on_synthetic_records(tmp_path):
+    home = layout(tmp_path)
+    write(home / ".claude/projects/proj/aaaa1111-s.jsonl", [claude("aaaa1111", T0, usage=usage(3, 4))])
+    result = _run_cli(SCRIPT, str(home))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    session = only(report, "claude")
+    assert (session["tokens"]["input"], session["tokens"]["output"]) == (3, 4)
+    assert "CANARY" not in result.stdout + result.stderr
+    assert str(tmp_path) not in result.stdout + result.stderr
+
+
+def test_cli_refuses_when_the_script_loads_a_network_module(tmp_path):
+    # A copy of the script that imports a network module itself, beside a copy
+    # of the reader it imports: run as a program, it must refuse.
+    copy_dir = tmp_path / "copy"
+    copy_dir.mkdir()
+    shutil.copy(SCRIPT.parent / "session_redactor.py", copy_dir / "session_redactor.py")
+    source = SCRIPT.read_text(encoding="utf-8")
+    anchor = "import argparse\n"
+    assert source.count(anchor) == 1
+    (copy_dir / "session_numbers.py").write_text(source.replace(anchor, anchor + "import socket\n"), encoding="utf-8")
+    home = layout(tmp_path)
+    write(home / ".claude/projects/proj/aaaa1111-s.jsonl", [claude("aaaa1111", T0, usage=usage(3, 4))])
+    result = _run_cli(copy_dir / "session_numbers.py", str(home))
+    assert result.returncode == 2
+    assert "refusing to run: network module loaded (socket)" in result.stderr
+    assert result.stdout == ""

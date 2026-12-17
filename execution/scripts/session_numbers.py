@@ -64,7 +64,9 @@ transcript records.
 
 A file that cannot be read, decompressed or parsed is counted and reported by
 kind in ``files``, never silently skipped; so is each line that is not JSON.
-``main`` refuses to run when a network module is already imported.
+Run as a program, the script refuses to run when a network module is already
+imported (``cli``). ``main`` itself does not check, so a caller that has
+loaded one for its own reasons, such as a test runner, can call it in-process.
 """
 
 from __future__ import annotations
@@ -1037,10 +1039,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--table", action="store_true", help="print the summary as a text table")
     args = parser.parse_args(argv)
-    loaded = sr.network_modules_loaded()
-    if loaded:
-        print(f"refusing to run: network module loaded ({', '.join(loaded)})", file=sys.stderr)
-        return 2
     inputs = args.inputs or [Path(root) for root in DEFAULT_ROOTS]
     try:
         report = extract(inputs)
@@ -1057,5 +1055,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def cli(argv: list[str] | None = None) -> int:
+    """The command-line entry point: ``main``, refused when a network module is loaded."""
+    loaded = sr.network_modules_loaded()
+    if loaded:
+        print(f"refusing to run: network module loaded ({', '.join(loaded)})", file=sys.stderr)
+        return 2
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())
