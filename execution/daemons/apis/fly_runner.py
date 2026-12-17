@@ -1229,7 +1229,7 @@ class FlyLedger:
         return self._write_delivery(key, write)
 
     def supersede_delivery(self, stored: str, expected: dict, key: str, entry: dict, *,
-                           before=None) -> bool:
+                           before=None, require_no_in_flight: bool = False) -> bool:
         """Swap the receipt held under *stored* for the reservation *entry*
         under *key*, only if it still equals *expected* in full; otherwise
         leave it untouched and return False. Two dispatches that read the same
@@ -1257,6 +1257,8 @@ class FlyLedger:
             data = self._load()
             receipts = data.get("deliveries")
             if not isinstance(receipts, dict) or receipts.get(stored) != expected:
+                return False
+            if require_no_in_flight and data.get("in_flight"):
                 return False
             requested = keys(key, entry)
             if any(requested & keys(name, held) for name, held in receipts.items() if name != stored):

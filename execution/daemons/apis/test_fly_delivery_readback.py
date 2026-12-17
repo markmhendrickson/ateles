@@ -408,7 +408,7 @@ def test_an_existing_pr_correction_gets_no_label_call(monkeypatch, labels):
     async def verify(*a, **kw):
         return None
 
-    async def run(p, launch_fn, refused):
+    async def run(p, launch_fn, refused, *, token_provider=None):
         return result("updated", fly_pr_number=12, fly_delivery_readback="passed",
                       fly_pr_url=f"https://github.com/{REPO}/pull/12")
 

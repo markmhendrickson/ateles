@@ -15,9 +15,13 @@ receipt's identity to the same audit file as a ``superseding`` event
 replaced. A settled ``not_delivered`` or ``no_changes`` correction that
 recorded no commit and was admitted against the very head the further
 correction declares is replaced the same way, once its run holds no ledger
-entry still in flight. Every other receipt (a first delivery, an unsettled or
-unknown one, one with another commit, and the rest) stays until it is cleared
-here.
+entry still in flight. A stale pushed commit may also be replaced when a fresh
+remote history read proves the PR is still open on the same branch and base,
+the recorded commit is an ancestor of the declared live head, every intervening
+commit has an allowed author and avoids review and approval machinery, and no
+job is in flight. That proof and the absence of a prior supersession for this
+receipt and head are audited under the ledger lock. Unknown or unsafe receipts
+stay until they are cleared here.
 
 The same ledger holds lens-review entries (``lens_receipts``), keyed
 ``lens:OWNER/REPO#PR@HEAD:LENS``, each recording one lens run on one pull

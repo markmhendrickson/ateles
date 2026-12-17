@@ -179,6 +179,7 @@ PASSED_ON = {
 }
 # Starts no model and no agent.
 NOT_A_MODEL = {
+    ("build_delivery.py", "_github_json", "subprocess.run"): (1, "gh API read"),
     ("apis.py", "resolve_artifact_ref", "subprocess.run"): (1, "gh read"),
     ("apis.py", "_gh_pr_labels", "subprocess.run"): (1, "gh read"),
     ("build_delivery.py", "_git", "asyncio.create_subprocess_exec"): (1, "git"),
