@@ -248,3 +248,11 @@ def test_store_refuses_a_short_head():
             repo=REPO, pr=PR, head="abc", lens="arch", agent="waxwing",
             verdict="signed_off", body=BODY, request=_Store(),
         )
+
+
+def test_a_rerun_sends_the_identical_store_payload():
+    """A crash between store and post is retried as a replay, not a conflict."""
+    first, second = _Store(), _Store()
+    _store(first)
+    _store(second)
+    assert first.calls[0] == second.calls[0]

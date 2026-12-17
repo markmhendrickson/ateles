@@ -39,7 +39,6 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -202,10 +201,13 @@ def _has_unknown_fields(value: object) -> bool:
 
 def private_verdict_entity(
     *, repo: str, pr: int, head: str, lens: str, agent: str, verdict: str,
-    body: str, now: datetime | None = None,
+    body: str,
 ) -> dict:
-    """The ``pr_review`` row holding a flagged PR's full verdict text."""
-    stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """The ``pr_review`` row holding a flagged PR's full verdict text.
+
+    Deterministic (no timestamp): a rerun after a crash between the store and
+    the post sends the same payload under the same idempotency key, so it is
+    a replay rather than a conflicting write."""
     return {
         "entity_type": "pr_review",
         "repository": repo,
@@ -218,13 +220,12 @@ def private_verdict_entity(
         "content": body,
         "finding_ids": [SHA256_FINDING_PREFIX + body_sha256(body)],
         "generated_by": "post_lens_verdict",
-        "generated_at": stamp,
     }
 
 
 def store_private_verdict(
     *, repo: str, pr: int, head: str, lens: str, agent: str, verdict: str,
-    body: str, request: Request | None = None, now: datetime | None = None,
+    body: str, request: Request | None = None,
 ) -> tuple[str, str]:
     """Store the full verdict and confirm it by reading it back.
 
@@ -240,7 +241,7 @@ def store_private_verdict(
     call = request or _default_request
     entity = private_verdict_entity(
         repo=repo, pr=pr, head=head, lens=lens, agent=agent, verdict=verdict,
-        body=body, now=now,
+        body=body,
     )
     digest = body_sha256(body)
     key = f"private-review-{repo}-{pr}-{lens}-{head[:12]}-{digest[:16]}"
