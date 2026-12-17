@@ -1659,6 +1659,18 @@ def test_a_key_in_an_exempt_field_is_still_caught_by_pass_one(field_name, secret
     assert sr.second_pass(secret, structural_id=True).startswith("residual_")
 
 
+@pytest.mark.parametrize(
+    "prefix", ["msg_vrtx_", "req_vrtx_", "msg_bdrk_", "toolu_bdrk_"]
+)
+def test_vertex_and_bedrock_ids_are_exempt_at_structural_places(prefix):
+    value = prefix + _rand62(random.Random(5), 24)
+    assert sr.second_pass(value) == "high_entropy"
+    line = {"type": "assistant", "requestId": value, "message": {"id": value}}
+    exempt = [text for text, structural in sr._structural_strings(line) if structural]
+    assert exempt == [value, value]
+    assert sr.second_pass(value, structural_id=True) is None
+
+
 def test_a_provider_id_shaped_token_in_an_exempt_field_is_still_caught():
     token = CANARIES["github_token"]
     assert sr._is_structural_id("id", token)  # the shape alone would exempt it

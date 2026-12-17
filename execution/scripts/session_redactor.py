@@ -498,8 +498,9 @@ def second_pass(
 # Claude and Codex session.
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # A short lowercase prefix and alphanumerics: req_011C..., msg_01...,
-# toolu_01..., call_..., rs_..., fc_...
-_PROVIDER_ID = re.compile(r"[a-z]{2,8}_[A-Za-z0-9]{8,64}")
+# toolu_01..., call_..., rs_..., fc_..., and with a second segment as Claude
+# on Vertex or Bedrock writes them: msg_vrtx_..., req_bdrk_...
+_PROVIDER_ID = re.compile(r"[a-z]{2,8}_(?:[a-z]{2,8}_)?[A-Za-z0-9]{8,64}")
 # Claude thinking signatures (base64) and Codex encrypted_content (base64url).
 _BASE64_BLOB = re.compile(r"(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}")
 
