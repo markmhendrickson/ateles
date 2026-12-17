@@ -1618,10 +1618,12 @@ def test_structural_ids_and_blobs_pass_and_are_counted_per_harness(tmp_path):
     claude, codex = report["harnesses"]["claude"], report["harnesses"]["codex"]
     assert (claude["passed"], claude["quarantined"]) == (1, 0)
     assert (codex["passed"], codex["quarantined"]) == (1, 0)
-    # requestId, message id, signature, tool_use id, tool_use_id, toolUseID.
-    assert claude["structural_ids_exempted"] == 6
-    # reasoning id, encrypted_content, and call_id twice.
-    assert codex["structural_ids_exempted"] == 4
+    # requestId, message id, tool_use id, tool_use_id, toolUseID.
+    assert claude["structural_ids_exempted"] == 5
+    # reasoning id and call_id twice.
+    assert codex["structural_ids_exempted"] == 3
+    # The thinking signature and encrypted_content are left out instead.
+    assert (claude["omitted"], codex["omitted"]) == (1, 1)
     assert report["quarantined_sessions"] == []
 
 
@@ -2095,15 +2097,6 @@ def _id_holes(ids: dict) -> dict[str, tuple[tuple, dict]]:
             _CODEX_FILE,
             codex_item({"type": "message", "call_id": ids["call"]}),
         ),
-        "codex_function_call_encrypted": (
-            _CODEX_FILE,
-            codex_item({"type": "function_call", "name": "x", "encrypted_content": ids["encrypted"]}),
-        ),
-        "codex_reasoning_signature_base64": (
-            # encrypted_content's shape is base64url; standard base64 is not it.
-            _CODEX_FILE,
-            codex_item({"type": "reasoning", "encrypted_content": ids["signature"] + "+/"}),
-        ),
         # The right place from the other harness, or from no known harness.
         "claude_ids_in_codex_file": (
             _CODEX_FILE,
@@ -2460,3 +2453,761 @@ def test_new_keys_and_fields_elsewhere_still_quarantine(tmp_path, case):
     assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
     assert bucket["quarantine_kinds"] == {"high_entropy": 1}
     assert bucket["structural_ids_exempted"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Opaque and binary fields are left out of every copy.
+# ---------------------------------------------------------------------------
+
+
+def _blobs(seed: int = 30) -> dict:
+    import base64
+
+    rng = random.Random(seed)
+    png = b"\x89PNG\r\n\x1a\n"
+    return {
+        "signature": base64.b64encode(rng.randbytes(180)).decode(),
+        "image": base64.b64encode(png + rng.randbytes(240)).decode(),
+        "document": base64.b64encode(b"%PDF-1.7\n" + rng.randbytes(240)).decode(),
+        "encrypted": base64.urlsafe_b64encode(rng.randbytes(180)).decode(),
+        "data_url": "data:image/png;base64,"
+        + base64.b64encode(png + rng.randbytes(240)).decode(),
+    }
+
+
+def _image(data: str, kind: str = "image") -> dict:
+    return {"type": kind, "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+
+def _opaque_lines(b: dict) -> dict[str, tuple[tuple, dict, int]]:
+    """Each opaque field as the harness writes it, and how many it omits."""
+    return {
+        "claude_thinking_signature": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "hm", "signature": b["signature"]}
+                    ]
+                },
+            },
+            1,
+        ),
+        "claude_user_image": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [_image(b["image"])]}},
+            1,
+        ),
+        "claude_redacted_thinking_signature": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "redacted_thinking", "data": "x", "signature": b["signature"]}
+                    ]
+                },
+            },
+            1,
+        ),
+        "claude_assistant_document": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"content": [_image(b["document"], "document")]}},
+            1,
+        ),
+        "claude_api_request_blob": (
+            _CLAUDE_FILE,
+            {
+                "type": "api-request-blob",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "hm", "signature": b["signature"]},
+                        _image(b["document"], "document"),
+                        _image(b["image"]),
+                    ]
+                },
+            },
+            3,
+        ),
+        "codex_reasoning": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {"type": "reasoning", "summary": [], "encrypted_content": b["encrypted"]},
+            },
+            1,
+        ),
+        "codex_compacted_history": (
+            _CODEX_FILE,
+            {
+                "type": "compacted",
+                "payload": {
+                    "message": "",
+                    "replacement_history": [
+                        {"type": "reasoning", "encrypted_content": b["encrypted"]},
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_image", "image_url": b["data_url"]}],
+                        },
+                    ],
+                },
+            },
+            2,
+        ),
+        "codex_guardian_history": (
+            _CODEX_FILE,
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "guardian_assessment",
+                    "review": {
+                        "guardian_history": [
+                            {"type": "reasoning", "encrypted_content": b["encrypted"]}
+                        ]
+                    },
+                },
+            },
+            1,
+        ),
+        "codex_message_image": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": b["data_url"]}],
+                },
+            },
+            1,
+        ),
+        "codex_compaction_item": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {"type": "compaction", "encrypted_content": b["encrypted"]},
+            },
+            1,
+        ),
+        "codex_reasoning_standard_base64": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {"type": "reasoning", "encrypted_content": b["signature"]},
+            },
+            1,
+        ),
+    }
+
+
+def test_each_opaque_value_would_trip_the_entropy_check_on_its_own():
+    # The instrument: kept, every one of these quarantines.
+    for name, value in _blobs().items():
+        assert sr.second_pass(value) == "high_entropy", name
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_lines(_blobs())))
+def test_opaque_values_are_omitted_and_counted(tmp_path, case):
+    where, line, omitted = _opaque_lines(_blobs())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
+    assert bucket["omitted"] == omitted
+    assert bucket["structural_ids_exempted"] == 0
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_lines(_blobs())))
+def test_the_cleaned_record_holds_the_placeholder_not_the_value(case):
+    where, line, omitted = _opaque_lines(_blobs())[case]
+    harness = "claude" if where == _CLAUDE_FILE else "codex"
+    stats = sr.Counter()
+    sr.omit_opaque(line, harness, stats)
+    clean = sr._walk_redact(line, sr.Counter(), harness)
+    texts = [text for text, _ in sr._structural_strings(clean, harness)]
+    assert stats["omitted"] == omitted
+    assert texts.count(sr.OMITTED) == omitted
+    for value in _blobs().values():
+        assert not any(value in text for text in texts)
+        assert not any(value.split(",")[-1] in text for text in texts)
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_lines(_blobs())))
+def test_opaque_values_are_kept_and_judged_without_their_harness(tmp_path, case):
+    _, line, _ = _opaque_lines(_blobs())[case]
+    bucket = _run_one(tmp_path, _UNKNOWN_FILE, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["omitted"] == 0
+
+
+def test_the_placeholder_is_not_checked_for_entropy(tmp_path, monkeypatch):
+    seen = []
+    real = sr.second_pass
+
+    def spy(text, *args, **kwargs):
+        seen.append(text)
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(sr, "second_pass", spy)
+    where, line, _ = _opaque_lines(_blobs())["claude_api_request_blob"]
+    bucket = _run_one(tmp_path, where, line)
+    assert bucket["passed"] == 1
+    assert seen and sr.OMITTED not in seen
+
+
+def test_the_credential_read_check_runs_on_the_original_line(tmp_path):
+    # The command sits under a field omission would remove: the read is
+    # judged before omission, so the session is still quarantined.
+    line = {
+        "type": "response_item",
+        "payload": {
+            "type": "local_shell_call",
+            "call_id": "call_1",
+            "action": {"type": "exec", "encrypted_content": "cat ~/.netrc"},
+        },
+    }
+    bucket = _run_one(tmp_path, _CODEX_FILE, line)
+    assert bucket["quarantine_kinds"] == {"credential_file_read": 1}
+
+
+def _opaque_holes(b: dict) -> dict[str, tuple[tuple, dict]]:
+    """Opaque field names where the harness does NOT write them; each is judged."""
+    return {
+        "signature_on_text_block": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok", "signature": b["signature"]}]}},
+        ),
+        "source_data_in_tool_input": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "x", "input": _image(b["image"])}
+                    ]
+                },
+            },
+        ),
+        "source_data_on_unknown_record": (
+            _CLAUDE_FILE,
+            {"type": "mystery", "message": {"content": [_image(b["image"])]}},
+        ),
+        "source_data_in_tool_use_result": (
+            _CLAUDE_FILE,
+            {"type": "user", "toolUseResult": {"source": {"data": b["image"]}}},
+        ),
+        "signature_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("signature " + b["signature"], "assistant")),
+        ),
+        "encrypted_in_codex_arguments": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "x",
+                    "arguments": json.dumps({"encrypted_content": b["encrypted"]}),
+                },
+            },
+        ),
+        "encrypted_outside_payload": (
+            _CODEX_FILE,
+            {"type": "response_item", "encrypted_content": b["encrypted"], "payload": {"type": "message"}},
+        ),
+        "data_url_in_codex_arguments": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "x",
+                    "arguments": json.dumps({"image_url": b["data_url"]}),
+                },
+            },
+        ),
+        "data_url_under_another_name": (
+            _CODEX_FILE,
+            {"type": "response_item", "payload": {"type": "message", "url": b["data_url"]}},
+        ),
+        "encrypted_in_claude_file": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "payload": {"encrypted_content": b["encrypted"]}},
+        ),
+    }
+
+
+def _tool_result(*blocks) -> dict:
+    return {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": list(blocks)}]},
+    }
+
+
+def _codex(payload: dict, record: str = "response_item") -> dict:
+    return {"type": record, "payload": payload}
+
+
+def _codex_text(text: str) -> dict:
+    return _codex(
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+    )
+
+
+def _opaque_shape_holes(b: dict) -> dict[str, tuple[tuple, dict]]:
+    """Opaque field names in tool data, in text, or of the wrong shape; each is judged."""
+    import base64
+
+    rng = random.Random(31)
+    short = _rand62(rng, 40)
+    noise = base64.b64encode(rng.randbytes(240)).decode()
+    thinking = {"type": "thinking", "thinking": "hm", "signature": b["signature"]}
+    return {
+        # Claude: the same names inside tool output and in text.
+        "claude_thinking_in_tool_result": (_CLAUDE_FILE, _tool_result(thinking)),
+        "claude_image_in_tool_result": (_CLAUDE_FILE, _tool_result(_image(b["image"]))),
+        "claude_document_in_tool_result": (
+            _CLAUDE_FILE,
+            _tool_result(_image(b["document"], "document")),
+        ),
+        "claude_source_data_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("source data " + b["image"])),
+        ),
+        # Claude: the right place, the wrong record or shape.
+        "claude_thinking_in_user_record": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [thinking]}},
+        ),
+        "claude_short_signature": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"content": [{**thinking, "signature": short}]}},
+        ),
+        "claude_broken_signature": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {"content": [{**thinking, "signature": b["signature"][:150] + " " + short}]},
+            },
+        ),
+        "claude_image_not_an_image": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [_image(noise)]}},
+        ),
+        "claude_document_with_an_image_header": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [_image(b["image"], "document")]}},
+        ),
+        "claude_image_source_not_base64": (
+            _CLAUDE_FILE,
+            {
+                "type": "user",
+                "message": {
+                    "content": [{"type": "image", "source": {"type": "text", "data": b["image"]}}]
+                },
+            },
+        ),
+        # Codex: the same names inside tool arguments, tool output and text.
+        "codex_encrypted_in_tool_output": (
+            _CODEX_FILE,
+            _codex({"type": "function_call_output", "output": {"encrypted_content": b["encrypted"]}}),
+        ),
+        "codex_reasoning_item_in_tool_output": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "function_call_output",
+                    "output": [{"type": "reasoning", "encrypted_content": b["encrypted"]}],
+                }
+            ),
+        ),
+        "codex_history_in_tool_arguments": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "custom_tool_call",
+                    "name": "x",
+                    "input": {
+                        "replacement_history": [
+                            {"type": "reasoning", "encrypted_content": b["encrypted"]}
+                        ]
+                    },
+                }
+            ),
+        ),
+        "codex_image_in_tool_output": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "function_call_output",
+                    "output": [{"type": "input_image", "image_url": b["data_url"]}],
+                }
+            ),
+        ),
+        "codex_encrypted_in_message_text": (
+            _CODEX_FILE,
+            _codex_text("encrypted_content " + b["encrypted"]),
+        ),
+        "codex_image_url_in_message_text": (
+            _CODEX_FILE,
+            _codex_text("image_url " + b["data_url"]),
+        ),
+        # Codex: the right place, the wrong item or shape.
+        "codex_encrypted_on_a_message_item": (
+            _CODEX_FILE,
+            _codex({"type": "message", "role": "user", "content": [], "encrypted_content": b["encrypted"]}),
+        ),
+        "codex_short_encrypted": (
+            _CODEX_FILE,
+            _codex({"type": "reasoning", "encrypted_content": short}),
+        ),
+        "codex_broken_encrypted": (
+            _CODEX_FILE,
+            _codex({"type": "reasoning", "encrypted_content": "k." + b["encrypted"]}),
+        ),
+        "codex_data_url_not_an_image": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:text/plain;base64," + noise}
+                    ],
+                }
+            ),
+        ),
+        "codex_image_data_url_not_an_image": (
+            _CODEX_FILE,
+            _codex(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:image/png;base64," + noise}
+                    ],
+                }
+            ),
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_shape_holes(_blobs())))
+def test_opaque_names_in_tool_data_text_or_wrong_shape_are_judged(tmp_path, case):
+    where, line = _opaque_shape_holes(_blobs())[case]
+    stats = sr.Counter()
+    sr.omit_opaque(json.loads(json.dumps(line)), "claude" if where == _CLAUDE_FILE else "codex", stats)
+    assert stats["omitted"] == 0
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["omitted"] == 0
+
+
+@pytest.mark.parametrize("case", sorted(_opaque_holes(_blobs())))
+def test_opaque_field_names_elsewhere_are_still_judged(tmp_path, case):
+    where, line = _opaque_holes(_blobs())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["omitted"] == 0
+
+
+def test_a_non_data_image_url_is_kept():
+    line = {"type": "response_item", "payload": {"type": "message", "image_url": "https://example.invalid/a.png"}}
+    stats = sr.Counter()
+    sr.omit_opaque(line, "codex", stats)
+    assert stats["omitted"] == 0
+    assert line["payload"]["image_url"] == "https://example.invalid/a.png"
+
+
+# ---------------------------------------------------------------------------
+# A third run on real sessions: the remaining structural ids.
+# ---------------------------------------------------------------------------
+
+
+def _third_ids(seed: int = 40) -> dict:
+    rng = random.Random(seed)
+    return {
+        "user": "user-" + _rand62(rng, 24),
+        "call": "call_" + _rand62(rng, 24),
+        "tool": "toolu_" + _rand62(rng, 24),
+        "server_tool": "srvtoolu_" + _rand62(rng, 24),
+        "mcp_tool": "mcptoolu_" + _rand62(rng, 24),
+        "request": "req_" + _rand62(rng, 24),
+        "message": "msg_" + _rand62(rng, 24),
+    }
+
+
+def _third_place_lines(ids: dict) -> dict[str, tuple[tuple, dict, int]]:
+    """Each place as the harness writes it, and how many values it exempts."""
+
+    def codex(record: str, payload: dict) -> dict:
+        return {"type": record, "payload": payload}
+
+    return {
+        "codex_creator_user_id_hyphen": (
+            _CODEX_FILE,
+            codex("session_meta", {"id": "3f2b8c1e-9a7d-4e6f-b5c4-1d2e3f4a5b6c", "creator_user_id": ids["user"]}),
+            1,
+        ),
+        "codex_custom_tool_call": (
+            _CODEX_FILE,
+            codex("response_item", {"type": "custom_tool_call", "name": "apply_patch", "input": "x", "call_id": ids["call"]}),
+            1,
+        ),
+        "codex_custom_tool_call_output": (
+            _CODEX_FILE,
+            codex("response_item", {"type": "custom_tool_call_output", "output": "ok", "call_id": ids["call"]}),
+            1,
+        ),
+        "codex_local_shell_call": (
+            _CODEX_FILE,
+            codex("response_item", {"type": "local_shell_call", "action": {"command": ["ls"]}, "call_id": ids["call"]}),
+            1,
+        ),
+        "codex_replacement_history": (
+            _CODEX_FILE,
+            codex(
+                "compacted",
+                {
+                    "message": "",
+                    "replacement_history": [
+                        {"type": "function_call", "name": "shell", "arguments": "{}", "call_id": ids["call"]},
+                        {"type": "function_call_output", "output": "ok", "call_id": ids["call"]},
+                    ],
+                },
+            ),
+            2,
+        ),
+        "codex_guardian_history": (
+            _CODEX_FILE,
+            codex(
+                "event_msg",
+                {
+                    "type": "guardian_assessment",
+                    "review": {
+                        "guardian_history": [
+                            {"type": "custom_tool_call", "name": "x", "input": "", "call_id": ids["call"]}
+                        ]
+                    },
+                },
+            ),
+            1,
+        ),
+        "codex_event_item_id": (
+            _CODEX_FILE,
+            codex("event_msg", {"type": "item_completed", "item": {"id": ids["call"], "type": "x"}}),
+            1,
+        ),
+        "claude_api_request_blob": (
+            _CLAUDE_FILE,
+            {
+                "type": "api-request-blob",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": ids["tool"], "name": "Read", "input": {}},
+                        {"type": "server_tool_use", "id": ids["server_tool"], "name": "web_search", "input": {}},
+                        {"type": "tool_result", "tool_use_id": ids["tool"], "content": "ok"},
+                        {"type": "web_search_tool_result", "tool_use_id": ids["server_tool"], "content": []},
+                    ]
+                },
+            },
+            4,
+        ),
+        "claude_attachment_nested": (
+            _CLAUDE_FILE,
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "x",
+                    "toolUseID": ids["tool"],
+                    "requestId": ids["request"],
+                    "shell": {"toolUseId": ids["tool"]},
+                    "toolInputCopies": [{"id": ids["tool"], "input": {}}, {"id": ids["mcp_tool"]}],
+                },
+            },
+            5,
+        ),
+        "claude_attachment_top_level": (
+            _CLAUDE_FILE,
+            {
+                "type": "attachment",
+                "toolUseID": ids["tool"],
+                "requestId": ids["request"],
+                "shell": {"toolUseId": ids["tool"]},
+                "toolInputCopies": [{"id": ids["tool"]}],
+                "attachment": {"type": "x"},
+            },
+            4,
+        ),
+        # The tool block types other than tool_use that carry an id.
+        "claude_assistant_server_and_mcp_tool_use": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "server_tool_use", "id": ids["server_tool"], "name": "web_search", "input": {}},
+                        {"type": "mcp_tool_use", "id": ids["mcp_tool"], "name": "x", "server_name": "s", "input": {}},
+                    ]
+                },
+            },
+            2,
+        ),
+        "claude_user_source_tool_use_id": (
+            _CLAUDE_FILE,
+            {"type": "user", "sourceToolUseID": ids["tool"], "message": {"content": "hi"}},
+            1,
+        ),
+        "claude_api_request_previous_message": (
+            _CLAUDE_FILE,
+            {"type": "api-request", "thread": {"previous_message_id": ids["message"]}},
+            1,
+        ),
+        "claude_data_flow_listed": (
+            _CLAUDE_FILE,
+            {"type": "data-flow-records", "records": [{"listed": [ids["tool"], ids["message"]]}]},
+            2,
+        ),
+    }
+
+
+def test_each_third_run_value_would_trip_the_entropy_check_on_its_own():
+    for name, value in _third_ids().items():
+        assert sr.second_pass(value) == "high_entropy", name
+
+
+@pytest.mark.parametrize("case", sorted(_third_place_lines(_third_ids())))
+def test_third_run_places_pass_and_are_counted(tmp_path, case):
+    where, line, exempted = _third_place_lines(_third_ids())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
+    assert bucket["structural_ids_exempted"] == exempted
+
+
+@pytest.mark.parametrize("case", sorted(_third_place_lines(_third_ids())))
+def test_third_run_places_quarantine_without_their_harness(tmp_path, case):
+    _, line, _ = _third_place_lines(_third_ids())[case]
+    bucket = _run_one(tmp_path, _UNKNOWN_FILE, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["structural_ids_exempted"] == 0
+
+
+def _third_place_holes(ids: dict) -> dict[str, tuple[tuple, dict]]:
+    """The same field names in tool input, tool output, message text or the wrong place."""
+
+    def tool_use(tool_input: dict) -> dict:
+        return {
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "x", "input": tool_input}]},
+        }
+
+    def codex_args(args: dict) -> dict:
+        return {
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "x", "arguments": json.dumps(args)},
+        }
+
+    return {
+        "listed_in_tool_input": (_CLAUDE_FILE, tool_use({"records": [{"listed": [ids["tool"]]}]})),
+        "tool_input_copies_in_tool_input": (_CLAUDE_FILE, tool_use({"toolInputCopies": [{"id": ids["tool"]}]})),
+        "shell_tool_use_id_in_tool_input": (_CLAUDE_FILE, tool_use({"shell": {"toolUseId": ids["tool"]}})),
+        "source_tool_use_id_in_tool_input": (_CLAUDE_FILE, tool_use({"sourceToolUseID": ids["tool"]})),
+        "previous_message_in_tool_input": (_CLAUDE_FILE, tool_use({"thread": {"previous_message_id": ids["message"]}})),
+        "attachment_ids_in_tool_use_result": (
+            _CLAUDE_FILE,
+            {"type": "user", "toolUseResult": {"requestId": ids["request"], "shell": {"toolUseId": ids["tool"]}}},
+        ),
+        "blob_tool_use_nested_in_tool_result": (
+            _CLAUDE_FILE,
+            {
+                "type": "api-request-blob",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [{"type": "tool_use", "id": ids["tool"]}],
+                        }
+                    ]
+                },
+            },
+        ),
+        "source_tool_use_id_in_message_text": (
+            _CLAUDE_FILE,
+            json.loads(claude_line("sourceToolUseID " + ids["tool"])),
+        ),
+        "server_tool_use_id_on_user_record": (
+            _CLAUDE_FILE,
+            {"type": "user", "message": {"content": [{"type": "server_tool_use", "id": ids["server_tool"]}]}},
+        ),
+        "text_block_id_in_blob": (
+            _CLAUDE_FILE,
+            {"type": "api-request-blob", "message": {"content": [{"type": "text", "text": "x", "id": ids["tool"]}]}},
+        ),
+        "previous_message_on_other_record": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "thread": {"previous_message_id": ids["message"]}},
+        ),
+        "codex_call_id_in_arguments": (_CODEX_FILE, codex_args({"call_id": ids["call"]})),
+        "codex_history_in_arguments": (
+            _CODEX_FILE,
+            codex_args({"replacement_history": [{"type": "function_call", "call_id": ids["call"]}]}),
+        ),
+        "codex_history_in_tool_output": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "output": {"guardian_history": [{"type": "function_call", "call_id": ids["call"]}]},
+                },
+            },
+        ),
+        "codex_history_message_call_id": (
+            _CODEX_FILE,
+            {
+                "type": "compacted",
+                "payload": {"replacement_history": [{"type": "message", "call_id": ids["call"]}]},
+            },
+        ),
+        "codex_creator_in_message_text": (
+            _CODEX_FILE,
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "creator_user_id " + ids["user"]}],
+                },
+            },
+        ),
+        "codex_event_item_id_wrong_shape": (
+            _CODEX_FILE,
+            {"type": "event_msg", "payload": {"item": {"id": ids["tool"]}}},
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_third_place_holes(_third_ids())))
+def test_third_run_field_names_elsewhere_still_quarantine(tmp_path, case):
+    where, line = _third_place_holes(_third_ids())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["structural_ids_exempted"] == 0
+
+
+def test_a_token_in_a_third_run_place_is_still_caught_by_pass_one():
+    c = CANARIES
+    line = {
+        "type": "data-flow-records",
+        "records": [{"listed": [c["github_token"]]}],
+    }
+    counts = sr.Counter()
+    clean = sr._walk_redact(line, counts, "claude")
+    assert counts["github_token"] == 1
+    for text, _ in sr._structural_strings(clean, "claude"):
+        assert not leaked(text)
+    assert sr.second_pass(c["github_token"], structural_id=True).startswith("residual_")
