@@ -566,6 +566,8 @@ class Extractor:
             stats.problems["incomplete_decompress_error"] += 1
         except Exception as exc:  # noqa: BLE001 - one bad file never stops the run
             stats.problems[f"incomplete_{type(exc).__name__}"] += 1
+        if not complete and not parsed_any:
+            return None  # already counted above as incomplete
         if lines and not parsed_any:
             stats.problems["unparseable"] += 1
             return None

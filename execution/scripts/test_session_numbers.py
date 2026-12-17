@@ -1,0 +1,516 @@
+"""Tests for session_numbers.py: synthetic records only.
+
+Every fixture is built here; no real transcript is read. Text, paths and
+commands carry a ``CANARY`` marker whose absence from the printed report is
+checked, so the report is shown to hold numbers and names only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+
+import session_numbers as sn
+import session_redactor as sr
+
+T0 = "2026-11-03T10:00:00.000Z"
+T1 = "2026-11-03T10:05:00.000Z"
+T2 = "2026-11-03T10:10:00.000Z"
+T3 = "2026-12-01T09:00:00.000Z"
+
+
+def write(path: Path, records: list) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [r if isinstance(r, str) else json.dumps(r) for r in records]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def layout(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    for sub in (
+        ".claude/projects/proj",
+        ".codex/sessions/2026/11/03",
+        ".codex/archived_sessions",
+        ".cursor/projects/proj/agent-transcripts",
+    ):
+        (home / sub).mkdir(parents=True)
+    return home
+
+
+def make_repo(tmp_path: Path, name: str) -> Path:
+    repo = tmp_path / "work" / name
+    (repo / ".git").mkdir(parents=True)
+    return repo
+
+
+def claude(sid, ts, *, msg_id="msg_1", model="claude-opus-5-5", usage=None, content=None, cwd=None, kind="assistant"):
+    record = {"type": kind, "sessionId": sid, "timestamp": ts, "uuid": f"u-{msg_id}-{ts}"}
+    if cwd:
+        record["cwd"] = cwd
+    message = {"id": msg_id, "model": model, "content": content or [{"type": "text", "text": "CANARY text"}]}
+    if usage is not None:
+        message["usage"] = usage
+    record["message"] = message
+    return record
+
+
+def usage(i, o, cr=0, cw=0):
+    return {
+        "input_tokens": i,
+        "output_tokens": o,
+        "cache_read_input_tokens": cr,
+        "cache_creation_input_tokens": cw,
+    }
+
+
+def tool(name, tool_input, call_id):
+    return {"type": "tool_use", "id": call_id, "name": name, "input": tool_input}
+
+
+def codex_meta(sid, ts, cwd="/nowhere"):
+    return {"timestamp": ts, "type": "session_meta", "payload": {"id": sid, "timestamp": ts, "cwd": cwd}}
+
+
+def codex_turn(ts, model, cwd="/nowhere"):
+    return {"timestamp": ts, "type": "turn_context", "payload": {"model": model, "cwd": cwd}}
+
+
+def codex_tokens(ts, i, cached, o):
+    return {
+        "timestamp": ts,
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {"total_token_usage": {"input_tokens": i, "cached_input_tokens": cached, "output_tokens": o}},
+        },
+    }
+
+
+def codex_call(ts, name, arguments, call_id):
+    return {
+        "timestamp": ts,
+        "type": "response_item",
+        "payload": {"type": "function_call", "name": name, "arguments": json.dumps(arguments), "call_id": call_id},
+    }
+
+
+def run(inputs) -> tuple[dict, str]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = sn.main([str(p) for p in inputs])
+    assert code == 0
+    text = out.getvalue()
+    return json.loads(text), text
+
+
+def only(report, harness):
+    found = [s for s in report["sessions"] if s["harness"] == harness]
+    assert len(found) == 1
+    return found[0]
+
+
+# ---------------------------------------------------------------------------
+# Token dedupe.
+# ---------------------------------------------------------------------------
+
+
+def test_claude_usage_repeated_across_lines_of_one_message_counts_once(tmp_path):
+    home = layout(tmp_path)
+    write(
+        home / ".claude/projects/proj/aaaa1111-session.jsonl",
+        [
+            claude("aaaa1111", T0, msg_id="msg_1", usage=usage(10, 3, 100, 5)),
+            # Same message, a later content block: usage repeated, output grown.
+            claude("aaaa1111", T0, msg_id="msg_1", usage=usage(10, 7, 100, 5)),
+            claude("aaaa1111", T1, msg_id="msg_2", usage=usage(1, 2, 3, 4)),
+        ],
+    )
+    report, _ = run([home])
+    session = only(report, "claude")
+    assert session["tokens"] == {"input": 11, "output": 9, "cache_read": 103, "cache_write": 9}
+    assert session["tokens_by_model"] == {"claude-opus-5-5": session["tokens"]}
+
+
+def test_claude_resumed_session_repeating_history_counts_each_message_once(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    write(proj / "aaaa1111-first.jsonl", [claude("aaaa1111", T0, msg_id="msg_1", usage=usage(10, 3))])
+    # A resumed session: a new file repeating msg_1, then one new message.
+    write(
+        proj / "bbbb2222-resumed.jsonl",
+        [
+            claude("bbbb2222", T0, msg_id="msg_1", usage=usage(10, 3)),
+            claude("bbbb2222", T2, msg_id="msg_9", usage=usage(4, 1)),
+        ],
+    )
+    report, _ = run([home])
+    by_id = {s["session_id"]: s for s in report["sessions"]}
+    assert by_id["aaaa1111"]["tokens"]["input"] == 10
+    assert by_id["bbbb2222"]["tokens"]["input"] == 4
+    assert report["totals"]["tokens"]["input"] == 14
+
+
+def test_claude_subagent_file_joins_its_parent_session(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    write(proj / "aaaa1111-main.jsonl", [claude("aaaa1111", T0, msg_id="msg_1", usage=usage(10, 1))])
+    write(
+        proj / "aaaa1111-main" / "subagents" / "agent-cccc3333.jsonl",
+        [claude("aaaa1111", T1, msg_id="msg_sub", usage=usage(5, 1))],
+    )
+    report, _ = run([home])
+    session = only(report, "claude")
+    assert session["files"] == 2 and session["subagent_files"] == 1
+    assert session["tokens"]["input"] == 15
+    assert report["files"]["claude"]["subagent_files"] == 1
+
+
+def test_codex_cumulative_token_counts_become_deltas_by_model(tmp_path):
+    home = layout(tmp_path)
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-dddd4444.jsonl",
+        [
+            codex_meta("dddd4444", T0),
+            codex_turn(T0, "gpt-5-codex"),
+            codex_tokens(T0, 100, 40, 10),
+            codex_tokens(T0, 100, 40, 10),  # repeated event: adds nothing
+            codex_turn(T1, "gpt-5.1"),
+            codex_tokens(T1, 250, 140, 30),
+        ],
+    )
+    report, _ = run([home])
+    session = only(report, "codex")
+    # input excludes cached input; Codex records no cache writes (null).
+    assert session["tokens"] == {"input": 110, "output": 30, "cache_read": 140, "cache_write": None}
+    assert session["tokens_by_model"] == {
+        "gpt-5-codex": {"input": 60, "output": 10, "cache_read": 40, "cache_write": None},
+        "gpt-5.1": {"input": 50, "output": 20, "cache_read": 100, "cache_write": None},
+    }
+
+
+def test_codex_archived_copy_and_fork_replay_count_once(tmp_path):
+    home = layout(tmp_path)
+    original = [codex_meta("dddd4444", T0), codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)]
+    write(home / ".codex/sessions/2026/11/03/rollout-2026-11-03-dddd4444.jsonl", original)
+    write(home / ".codex/archived_sessions/rollout-2026-11-03-dddd4444.jsonl", original)
+    # A fork: replays the parent's event, then continues from that total.
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-eeee5555.jsonl",
+        [
+            codex_meta("eeee5555", T1),
+            codex_turn(T0, "gpt-5"),
+            codex_tokens(T0, 100, 0, 10),
+            codex_tokens(T2, 130, 0, 15),
+        ],
+    )
+    report, _ = run([home])
+    by_id = {s["session_id"]: s for s in report["sessions"]}
+    assert by_id["dddd4444"]["tokens"]["input"] == 100
+    assert by_id["dddd4444"]["files"] == 2
+    assert by_id["eeee5555"]["tokens"] == {"input": 30, "output": 5, "cache_read": 0, "cache_write": None}
+    assert report["totals"]["tokens"]["input"] == 130
+
+
+def test_codex_total_that_goes_down_starts_a_new_count(tmp_path):
+    home = layout(tmp_path)
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-ffff6666.jsonl",
+        [codex_meta("ffff6666", T0), codex_tokens(T0, 100, 0, 10), codex_tokens(T1, 20, 0, 2)],
+    )
+    report, _ = run([home])
+    assert only(report, "codex")["tokens"]["input"] == 120
+
+
+def test_cursor_tokens_are_null_not_zero(tmp_path):
+    home = layout(tmp_path)
+    write(
+        home / ".cursor/projects/proj/agent-transcripts/abcd1234-cursor.jsonl",
+        [
+            {"role": "user", "message": {"content": [{"type": "text", "text": "CANARY ask"}]}},
+            {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "read_file", "input": {"target_file": "/x/CANARY.py"}}]}},
+        ],
+    )
+    report, _ = run([home])
+    session = only(report, "cursor")
+    assert session["tokens"] == {"input": None, "output": None, "cache_read": None, "cache_write": None}
+    assert session["tool_uses_by_category"]["code"] == 1
+    row = report["summary"][0]
+    assert row["sessions_without_token_counts"] == 1
+    assert row["tokens"]["input"] is None
+    # No timestamp recorded: the month comes from the file and says so.
+    assert session["month_from"] == "file_mtime" and session["month"]
+
+
+# ---------------------------------------------------------------------------
+# Repository activity and tool categories.
+# ---------------------------------------------------------------------------
+
+
+def test_edits_and_commits_counted_per_repository_name(tmp_path):
+    home = layout(tmp_path)
+    alpha = make_repo(tmp_path, "alpha")
+    beta = make_repo(tmp_path, "beta")
+    (alpha / "src").mkdir()
+    content = [
+        tool("Edit", {"file_path": str(alpha / "src" / "CANARY_a.py")}, "toolu_1"),
+        tool("Write", {"file_path": "src/CANARY_b.py"}, "toolu_2"),  # relative to cwd
+        tool("MultiEdit", {"file_path": str(beta / "CANARY_c.py")}, "toolu_3"),
+        tool("Bash", {"command": "git add -A && git commit -m 'CANARY msg'"}, "toolu_4"),
+        tool("Bash", {"command": f"git -C {beta} commit -m CANARY"}, "toolu_5"),
+        tool("Bash", {"command": f"cd {beta} && SKIP=1 git commit -qm x; git log"}, "toolu_6"),
+        tool("Bash", {"command": "git log --grep commit"}, "toolu_7"),
+        tool("mcp__gmail__search", {"q": "CANARY"}, "toolu_8"),
+        tool("Bash", {"command": "gws calendar events list"}, "toolu_9"),
+        tool("mcp__claude-in-chrome__navigate", {"url": "https://CANARY.example"}, "toolu_10"),
+        tool("mcp__neotoma__retrieve_entities", {}, "toolu_11"),
+        tool("Task", {"prompt": "CANARY"}, "toolu_12"),
+    ]
+    write(
+        home / ".claude/projects/proj/aaaa1111-s.jsonl",
+        [claude("aaaa1111", T0, cwd=str(alpha), usage=usage(1, 1), content=content)],
+    )
+    report, text = run([home])
+    session = only(report, "claude")
+    assert session["repository"] == "alpha"
+    assert session["file_edits_by_repository"] == {"alpha": 2, "beta": 1}
+    assert session["git_commits_by_repository"] == {"alpha": 1, "beta": 2}
+    assert session["tool_uses_by_category"] == {
+        "code": 7,
+        "mail": 1,
+        "calendar": 1,
+        "browser": 1,
+        "database": 1,
+        "other": 1,
+    }
+    totals = report["totals"]["by_repository"]
+    assert totals["alpha"] == {"sessions": 1, "tokens": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0}, "file_edits": 2, "git_commits": 1}
+    assert totals["beta"]["file_edits"] == 1 and totals["beta"]["git_commits"] == 2
+    assert "CANARY" not in text and str(tmp_path) not in text
+
+
+def test_tool_categories(tmp_path):
+    assert sn.category_of("Edit") == "code"
+    assert sn.category_of("Bash", "pytest -q") == "code"
+    assert sn.category_of("Bash", "gws gmail users messages list") == "mail"
+    assert sn.category_of("Bash", "gws calendar events list") == "calendar"
+    assert sn.category_of("mcp__claude-in-chrome__navigate") == "browser"
+    assert sn.category_of("WebFetch") == "browser"
+    assert sn.category_of("mcp__neotoma__store") == "database"
+    assert sn.category_of("Bash", "sqlite3 x.db") == "database"
+    assert sn.category_of("Task") == "other"
+
+
+def test_codex_apply_patch_and_shell_commit_per_repository(tmp_path):
+    home = layout(tmp_path)
+    gamma = make_repo(tmp_path, "gamma")
+    patch = (
+        "*** Begin Patch\n*** Update File: a/CANARY.py\n@@\n-x\n+y\n"
+        f"*** Add File: {gamma}/b/CANARY2.py\n+z\n*** End Patch\n"
+    )
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-gggg7777.jsonl",
+        [
+            codex_meta("gggg7777", T0, cwd=str(gamma)),
+            {
+                "timestamp": T0,
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": patch, "call_id": "call_1"},
+            },
+            codex_call(T1, "shell", {"command": ["bash", "-lc", "git commit -am CANARY"], "workdir": str(gamma)}, "call_2"),
+            codex_call(T1, "exec_command", {"cmd": "git status"}, "call_3"),
+            # A replayed call (same call id) is not counted again.
+            codex_call(T1, "shell", {"command": ["bash", "-lc", "git commit -am CANARY"], "workdir": str(gamma)}, "call_2"),
+        ],
+    )
+    report, text = run([home])
+    session = only(report, "codex")
+    assert session["file_edits_by_repository"] == {"gamma": 2}
+    assert session["git_commits_by_repository"] == {"gamma": 1}
+    assert session["tool_uses_by_category"]["code"] == 3
+    assert "CANARY" not in text
+
+
+def test_repository_name_from_worktree_and_repos_folder(tmp_path):
+    main = make_repo(tmp_path, "delta")
+    worktree = tmp_path / "work" / "delta-wt-x"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/delta-wt-x\n", encoding="utf-8")
+    resolver = sn.RepoResolver()
+    assert resolver.name_for(str(worktree / "f.py")) == "delta"
+    gone = tmp_path / "gone" / "repos" / "epsilon-wt-slug" / "f.py"
+    assert resolver.name_for(str(gone)) == "epsilon"
+    assert resolver.name_for(str(tmp_path / "loose" / "f.py")) == sn.UNRESOLVED
+    assert resolver.name_for("relative.py") == sn.UNRESOLVED
+
+
+def test_git_commit_dirs():
+    assert sn.git_commit_dirs("git commit -m x", "/r") == ["/r"]
+    assert sn.git_commit_dirs("git -C /other commit", "/r") == ["/other"]
+    assert sn.git_commit_dirs("cd sub && git commit; git commit", "/r") == ["/r/sub", "/r/sub"]
+    assert sn.git_commit_dirs("git log --grep commit", "/r") == []
+    assert sn.git_commit_dirs("bash -lc 'git commit -m y'", "/r") == ["/r"]
+
+
+# ---------------------------------------------------------------------------
+# Summary, failures and safety.
+# ---------------------------------------------------------------------------
+
+
+def test_summary_by_month_and_harness_with_repository_split(tmp_path):
+    home = layout(tmp_path)
+    alpha = make_repo(tmp_path, "alpha")
+    proj = home / ".claude/projects/proj"
+    write(proj / "aaaa1111-a.jsonl", [claude("aaaa1111", T0, msg_id="m1", cwd=str(alpha), usage=usage(10, 1))])
+    write(proj / "bbbb2222-b.jsonl", [claude("bbbb2222", T3, msg_id="m2", cwd=str(alpha), usage=usage(20, 2))])
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-dddd4444.jsonl",
+        [codex_meta("dddd4444", T1, cwd=str(alpha)), codex_tokens(T1, 5, 0, 1)],
+    )
+    report, _ = run([home])
+    keys = [(r["month"], r["harness"]) for r in report["summary"]]
+    assert keys == [("2026-11", "claude"), ("2026-11", "codex"), ("2026-12", "claude")]
+    november = report["summary"][0]
+    assert november["sessions"] == 1 and november["tokens"]["input"] == 10
+    assert november["by_repository"]["alpha"]["tokens"]["input"] == 10
+    assert report["totals"]["sessions"] == 3
+    assert report["totals"]["tokens"]["input"] == 35
+    # Codex records no cache writes, Claude does: the sum keeps Claude's.
+    assert report["totals"]["tokens"]["cache_write"] == 0
+    assert report["totals"]["by_repository"]["alpha"]["sessions"] == 3
+
+
+def test_unparseable_files_and_lines_are_counted_and_reported(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    write(proj / "aaaa1111-bad.jsonl", ["not json CANARY", "{also not"])
+    write(proj / "bbbb2222-mixed.jsonl", [claude("bbbb2222", T0, usage=usage(1, 1)), "CANARY broken line"])
+    (proj / "cccc3333-empty.jsonl").write_text("", encoding="utf-8")
+    report, text = run([home])
+    files = report["files"]["claude"]
+    assert files["seen"] == 3 and files["read"] == 1
+    assert files["lines_unparseable"] == 3
+    assert files["not_read_or_incomplete"] == {"empty": 1, "unparseable": 1}
+    assert [s["session_id"] for s in report["sessions"]] == ["bbbb2222"]
+    assert "CANARY" not in text
+
+
+def test_unreadable_zst_is_counted_as_skipped(tmp_path):
+    home = layout(tmp_path)
+    target = home / ".codex/sessions/2026/11/03/rollout-2026-11-03-hhhh8888.jsonl.zst"
+    target.write_bytes(b"\x28\xb5\x2f\xfd")
+    original = sr._zstd_stream
+
+    def unavailable(path):
+        raise sr.ZstdUnavailable()
+
+    sr._zstd_stream = unavailable
+    try:
+        report, _ = run([home])
+    finally:
+        sr._zstd_stream = original
+    assert report["files"]["codex"]["not_read_or_incomplete"] == {"skipped_zstd_unavailable": 1}
+    assert report["notices"]
+
+
+def test_oversized_line_marks_file_incomplete_and_keeps_what_was_read(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    first = json.dumps(claude("aaaa1111", T0, usage=usage(1, 1)))
+    write(proj / "aaaa1111-big.jsonl", [first, "x" * (len(first) + 100)])
+    original = sr.MAX_LINE_BYTES
+    sr.MAX_LINE_BYTES = len(first) + 10
+    try:
+        report, _ = run([home])
+    finally:
+        sr.MAX_LINE_BYTES = original
+    assert report["files"]["claude"]["not_read_or_incomplete"] == {"incomplete_oversized_line": 1}
+    assert only(report, "claude")["tokens"]["input"] == 1
+
+
+def test_oversized_first_line_is_counted_once(tmp_path):
+    home = layout(tmp_path)
+    write(home / ".claude/projects/proj/aaaa1111-big.jsonl", ["x" * 200])
+    original = sr.MAX_LINE_BYTES
+    sr.MAX_LINE_BYTES = 32
+    try:
+        report, _ = run([home])
+    finally:
+        sr.MAX_LINE_BYTES = original
+    assert report["files"]["claude"]["not_read_or_incomplete"] == {"incomplete_oversized_line": 1}
+    assert report["sessions"] == []
+
+
+def test_report_holds_no_transcript_text_paths_or_commands(tmp_path):
+    home = layout(tmp_path)
+    secret_dir = tmp_path / "CANARYdir"
+    content = [
+        tool("Bash", {"command": "echo CANARYcommand && git commit -m CANARYmsg"}, "toolu_1"),
+        tool("Read", {"file_path": str(secret_dir / "CANARYfile.py")}, "toolu_2"),
+    ]
+    write(
+        home / ".claude/projects/proj/aaaa1111-s.jsonl",
+        [
+            claude("aaaa1111", T0, cwd=str(secret_dir), usage=usage(1, 1), content=content),
+            claude("aaaa1111", T1, msg_id="m2", model="CANARY model with spaces", usage=usage(1, 1)),
+        ],
+    )
+    write(
+        home / ".claude/projects/proj/CANARY name.jsonl",
+        [claude("not a plain id CANARY", T1, msg_id="m3", usage=usage(1, 1))],
+    )
+    report, text = run([home])
+    assert "CANARY" not in text
+    assert str(tmp_path) not in text
+    by_model = {m for s in report["sessions"] for m in s["tokens_by_model"]}
+    assert "other" in by_model
+    assert all(s["session_id"].startswith(("aaaa1111", "h-")) for s in report["sessions"])
+
+
+def test_writes_nothing_and_leaves_transcripts_unchanged(tmp_path):
+    home = layout(tmp_path)
+    write(home / ".claude/projects/proj/aaaa1111-s.jsonl", [claude("aaaa1111", T0, usage=usage(1, 1))])
+
+    def snapshot():
+        return sorted(
+            (str(p), p.stat().st_size, p.stat().st_mtime_ns)
+            for p in tmp_path.rglob("*")
+        )
+
+    before = snapshot()
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        run([home])
+    finally:
+        os.chdir(cwd)
+    assert snapshot() == before
+
+
+def test_missing_inputs_are_counted_not_fatal(tmp_path):
+    report, _ = run([tmp_path / "absent"])
+    assert report["inputs_missing"] == 1 and report["sessions"] == []
+
+
+def test_table_output_is_numbers_and_names(tmp_path):
+    home = layout(tmp_path)
+    write(home / ".claude/projects/proj/aaaa1111-s.jsonl", [claude("aaaa1111", T0, usage=usage(1, 2))])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert sn.main(["--table", str(home)]) == 0
+    assert "2026-11" in out.getvalue() and "CANARY" not in out.getvalue()
+
+
+def test_refuses_to_run_with_a_network_module_loaded(tmp_path):
+    original = sr.network_modules_loaded
+    sr.network_modules_loaded = lambda: ["socket"]
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out):
+            code = sn.main([str(tmp_path)])
+    finally:
+        sr.network_modules_loaded = original
+    assert code == 2 and out.getvalue() == ""
