@@ -3150,7 +3150,7 @@ def _ownership_reread_problem(fresh: dict, expected: dict) -> str | None:
 
 async def _task_status_still(
     entity_id: str, expected_status, step: str, *, require_new_unblocked: bool = False,
-    expected_ownership: dict | None = None,
+    expected_ownership: dict | None = None, snapshot: dict | None = None,
 ) -> bool:
     """Re-read the task and say whether a gate write may still land.
 
@@ -3164,9 +3164,11 @@ async def _task_status_still(
     pending or a blocked reason already present is False. With
     ``expected_ownership``, a changed, missing or unreadable ownership field is
     False too (see `_ownership_reread_problem`), as is a status that is not a
-    string. Skips are logged, never silent.
+    string. Skips are logged, never silent. A ``snapshot`` the caller already
+    re-read (for its version token) is judged instead of reading again.
     """
-    fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+    fresh = (snapshot if snapshot is not None
+             else await asyncio.to_thread(fetch_task_snapshot, entity_id))
     if not isinstance(fresh, dict):
         log.warning(
             f"[{DAEMON_NAME}] task {entity_id!r}: could not re-read before {step} "
@@ -3673,26 +3675,57 @@ async def _dispatch_task(
         )
         # The re-read confirms the task is still new and unblocked and that its
         # status, assignee, owner and tags are the ones this decision rested on.
-        if not await _task_status_still(
-            entity_id, current_status, "no-owner block", require_new_unblocked=True,
-            expected_ownership=snapshot,
-        ):
-            return
-        written = set_task_status(
-            entity_id,
-            TaskStatus.BLOCKED,
-            handler=DAEMON_NAME,
-            from_status=current_status,
-            reason=f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})",
-            key_suffix=trigger,
-        )
-        # A block that was not recorded is not reported as one.
-        if not written:
+        # It carries the version token both writes are conditioned on, so a
+        # change landing between the re-read and a write refuses that write.
+        try:
+            fresh, version = await asyncio.to_thread(
+                fetch_task_snapshot_and_version, entity_id
+            )
+        except Exception:  # noqa: BLE001 — cannot tell what the task is: write nothing
+            fresh, version = None, None
+        if not isinstance(fresh, dict) or not version:
             log.warning(
-                "[%s] no-owner status or reason write failed for task %s — not "
-                "reporting it blocked", DAEMON_NAME, entity_id,
+                "[%s] task %s: could not re-read with its version before the "
+                "no-owner block — not writing", DAEMON_NAME, entity_id,
             )
             return
+        if not await _task_status_still(
+            entity_id, current_status, "no-owner block", require_new_unblocked=True,
+            expected_ownership=snapshot, snapshot=fresh,
+        ):
+            return
+        no_owner_reason = f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})"
+        status_write = set_task_field_if_version(
+            entity_id, "status", TaskStatus.BLOCKED.value, expected_version=version,
+            handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
+        )
+        # A block that was not recorded is not reported as one. A conflict means
+        # the task changed after the re-read: nothing further is written.
+        if not status_write.ok:
+            log.warning(
+                "[%s] no-owner status write %s for task %s — not reporting it blocked",
+                DAEMON_NAME, "conflicted" if status_write.conflict else "failed", entity_id,
+            )
+            return
+        reason_write = set_task_field_if_version(
+            entity_id, "blocked_reason", no_owner_reason,
+            expected_version=status_write.version,
+            handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
+        )
+        if not reason_write.ok:
+            # The task reads BLOCKED with no reason recorded: say so, never
+            # claim the reason landed.
+            log.warning(
+                "[%s] task %s: no-owner status BLOCKED landed but its reason write "
+                "%s — incomplete block, no reason recorded", DAEMON_NAME, entity_id,
+                "conflicted" if reason_write.conflict else "failed",
+            )
+            notifier.send(
+                f"{entity_id}: incomplete no-owner block — status set to BLOCKED but "
+                f"no blocked_reason was recorded ({no_owner_reason}). Reconcile the record.",
+                priority=Priority.BLOCKER, handler=DAEMON_NAME,
+            )
+            title = f"[incomplete block: no reason recorded] {title or '(untitled)'}"
         # Stage it; the aggregated report goes out on the window boundary.
         if _unroutable.note(entity_id, title, existing_tags, assigned_to):
             report = _unroutable.drain()
