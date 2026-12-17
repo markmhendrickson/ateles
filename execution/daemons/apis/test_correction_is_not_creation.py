@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
 from lib.daemon_runtime.sse_client import NeotomaEvent  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 
@@ -97,6 +98,17 @@ def _run_dispatch(monkeypatch, snapshot, fresh, *, status_calls):
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: fresh)
     monkeypatch.setattr(
         apis, "set_task_status", lambda *a, **k: status_calls.append(a) or True)
+    # The no-owner block re-reads with a version and writes conditionally;
+    # its status write is recorded with the other status writes.
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _id: (fresh, "v1" if fresh is not None else None))
+
+    def _conditional(eid, field, value, *, expected_version, handler, key_suffix=""):
+        if field == "status":
+            status_calls.append((eid, apis.TaskStatus(value)))
+        return FieldWrite(True, version="v2")
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", _conditional)
     n = _Notifier()
     asyncio.run(apis.dispatch_task(
         "ent_t", snapshot, trigger="created", notifier=n, snapshot_hydrated=True))

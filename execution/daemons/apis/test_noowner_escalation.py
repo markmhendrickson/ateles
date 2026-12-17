@@ -26,9 +26,25 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 _REAL_STATUS_REREAD = apis._task_status_still
+_REAL_FETCH = apis.fetch_task_snapshot
+
+
+def _versioned_reread(eid):
+    """The no-owner block's re-read with a version: the test's re-read, if set."""
+    fetch = apis.fetch_task_snapshot
+    return (fetch(eid) if fetch is not _REAL_FETCH else {"status": "pending"}), "v1"
+
+
+def _versioned_write(eid, field, value, *, expected_version, handler, key_suffix=""):
+    """Route the conditional status write through the test's `set_task_status`."""
+    if field == "status":
+        ok = apis.set_task_status(eid, apis.TaskStatus(value), handler=handler)
+        return FieldWrite(bool(ok), version="v2" if ok else None)
+    return FieldWrite(True, version="v3")
 
 
 class _Notifier:
@@ -55,6 +71,8 @@ def _isolated_ledger(monkeypatch, tmp_path):
 def _no_neotoma_writes(monkeypatch):
     """dispatch_task writes task status; keep that off the network."""
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: True)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _versioned_reread)
+    monkeypatch.setattr(apis, "set_task_field_if_version", _versioned_write)
 
 
 def _dispatch(entity_id, snapshot, notifier, hydrated=True):
@@ -482,6 +500,57 @@ def test_failed_noowner_write_does_not_report_a_block(monkeypatch):
     _dispatch("ent_failed", {"title": "Unknown work", "tags": []}, n)
     assert n.sent == []
     assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+# ── the no-owner block is two writes conditioned on the re-read's version ────
+
+
+def _conditional_writes(monkeypatch, status_write, reason_write=None):
+    """Record each conditional write; answer status and reason as given."""
+    writes = []
+
+    def _write(eid, field, value, *, expected_version, handler, key_suffix=""):
+        writes.append((field, value, expected_version))
+        return status_write if field == "status" else reason_write
+
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda eid: ({"status": "pending", "tags": []}, "v1"))
+    monkeypatch.setattr(apis, "set_task_field_if_version", _write)
+    return writes
+
+
+def test_noowner_change_between_reread_and_status_write_writes_nothing_more(monkeypatch):
+    """A version conflict on the status write: no reason write, no page, no ledger."""
+    writes = _conditional_writes(monkeypatch, FieldWrite(False, conflict=True))
+    n = _Notifier()
+    _dispatch("ent_raced", {"title": "Unknown work", "tags": []}, n)
+    assert writes == [("status", "blocked", "v1")]
+    assert n.sent == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+def test_noowner_failed_status_write_writes_nothing_more(monkeypatch):
+    writes = _conditional_writes(monkeypatch, FieldWrite(False))
+    n = _Notifier()
+    _dispatch("ent_failed_status", {"title": "Unknown work", "tags": []}, n)
+    assert writes == [("status", "blocked", "v1")]
+    assert n.sent == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+def test_noowner_failed_reason_write_is_reported_as_an_incomplete_block(monkeypatch):
+    """The status landed and the reason did not: alert and stage it, claiming no reason."""
+    writes = _conditional_writes(monkeypatch, FieldWrite(True, version="v2"), FieldWrite(False))
+    n = _Notifier()
+    _dispatch("ent_no_reason", {"title": "Unknown work", "tags": []}, n)
+    assert [(f, v) for f, v, _ in writes] == [
+        ("status", "blocked"), ("blocked_reason", "no route/owner (tags=[], assigned_to=None)"),
+    ]
+    assert writes[1][2] == "v2", "the reason is conditioned on the status write's version"
+    alert = [m for m in n.sent if "ent_no_reason" in m and "incomplete" in m]
+    assert alert and "no blocked_reason was recorded" in alert[0]
+    pending = apis._unroutable._pending["ent_no_reason"]
+    assert pending.title.startswith("[incomplete block: no reason recorded]")
 
 
 # ── session-owned tasks are left as filed (no route/owner is for ownerless work) ─
