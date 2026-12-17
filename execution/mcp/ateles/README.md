@@ -204,7 +204,10 @@ What `get_task_timeline` joins today, and what it states it could not:
   by scanning shared observations in a window around the task's history (at
   most `ATELES_TIMELINE_WINDOW_HOURS`, default 72 h, and
   `ATELES_TIMELINE_MAX_SCAN`, default 2,000 rows). The response's `window` and
-  `gaps` state what was scanned and what could not be read.
+  `gaps` state what was scanned and what could not be read. A runner event
+  whose snapshot or fields have the wrong shape (a non-object snapshot, a list
+  where a value belongs, a timestamp that does not parse) fails the read it came
+  from, reported under `sources` as an error and under `gaps`.
 - not in the record: the runner's output (a host-local file; a timed-out run
   keeps none).
 
