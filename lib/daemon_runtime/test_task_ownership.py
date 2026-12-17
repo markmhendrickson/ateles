@@ -220,3 +220,50 @@ def test_codex_leading_names_are_sessions():
 ])
 def test_marker_or_role_word_alone_names_no_session(value):
     assert not names_a_session(value)
+
+
+def _write_skill(root, name, frontmatter):
+    skill = root / ".claude" / "skills" / name
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(f"---\n{frontmatter}\n---\n\n# {name}\n")
+
+
+def test_workflow_skill_is_not_an_agent_role(tmp_path, monkeypatch):
+    """A workflow skill such as `loop-start` has a SKILL.md but is no agent.
+
+    Admitting it would let a task assigned to `loop-start` route to Apis as a
+    spawnable owner, and would hide `Loop-start lead` from session recognition.
+    """
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    _write_skill(tmp_path, "pavo", "entity_type: agent_definition\nname: pavo")
+    _write_skill(tmp_path, "loop-start", "name: loop-start\nuser_invocable: true")
+    # The marker must sit in the frontmatter, not merely appear in the body.
+    body = tmp_path / ".claude" / "skills" / "intake"
+    body.mkdir(parents=True)
+    (body / "SKILL.md").write_text(
+        "---\nname: intake\n---\n\nentity_type: agent_definition\n"
+    )
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+
+    assert available_agent_roles() == frozenset({"pavo"})
+
+
+def test_live_roster_excludes_workflow_skills():
+    """The checkout's own roster: agents in, workflow skills out."""
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    roles = available_agent_roles()
+    assert {"pavo", "cicada", "accipiter"} <= roles
+    assert not {"loop-start", "intake", "commit", "update-plan"} & roles
+
+
+def test_unreadable_skill_file_admits_no_role(tmp_path, monkeypatch):
+    from lib.daemon_runtime.task_ownership import available_agent_roles
+
+    skill = tmp_path / ".claude" / "skills" / "pavo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_bytes(b"---\nentity_type: agent_definition\xff\n---\n")
+    monkeypatch.setenv("ATELES_REPO_PATH", str(tmp_path))
+
+    assert available_agent_roles() == frozenset()

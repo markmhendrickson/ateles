@@ -223,11 +223,38 @@ _HARNESS_MARKERS = frozenset({"claude", "codex"})
 _ROLE_WORDS = frozenset({"lead", "desk"})
 
 
-def available_agent_roles() -> frozenset[str]:
-    """Roles with a runnable skill in the roster used by this checkout.
+def _is_agent_definition_mirror(skill_md: Path) -> bool:
+    """True when the SKILL.md frontmatter declares an ``agent_definition``.
 
-    An explicit repository override must stand on its own: a missing roster
-    cannot silently authorize a role from a different checkout.
+    Workflow skills (`loop-start`, `intake`, `commit`) also carry a SKILL.md,
+    but they are procedures, not agents Apis can own a task with. Only the
+    generated agent-definition mirror carries this line in its frontmatter.
+    An unreadable file is not an agent.
+    """
+    try:
+        lines = skill_md.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    try:
+        start = next(i for i, line in enumerate(lines) if line.strip() == "---")
+        end = next(
+            i for i in range(start + 1, len(lines)) if lines[i].strip() == "---"
+        )
+    except StopIteration:
+        return False
+    return any(
+        line.strip() == "entity_type: agent_definition"
+        for line in lines[start + 1:end]
+    )
+
+
+def available_agent_roles() -> frozenset[str]:
+    """Agent roles with a runnable agent-definition skill in this checkout.
+
+    A skill directory counts only when its SKILL.md is an agent-definition
+    mirror; workflow skills are not agents. An explicit repository override
+    must stand on its own: a missing roster cannot silently authorize a role
+    from a different checkout.
     """
     root = (
         Path(os.environ["ATELES_REPO_PATH"])
@@ -237,7 +264,9 @@ def available_agent_roles() -> frozenset[str]:
     skills = root / ".claude" / "skills"
     try:
         return frozenset(
-            p.name.lower() for p in skills.iterdir() if (p / "SKILL.md").is_file()
+            p.name.lower()
+            for p in skills.iterdir()
+            if _is_agent_definition_mirror(p / "SKILL.md")
         )
     except OSError:
         return frozenset()
