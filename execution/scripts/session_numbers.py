@@ -12,11 +12,19 @@ transcript.
 The report holds NUMBERS ONLY. No text from a transcript, no path, no command
 and no tool input is ever printed. What is printed besides counts:
 
-* a harness name, a session id (the harness's own id, or a hash when that id
-  is not a plain token), timestamps and months;
-* a model name, when it is a plain model-id token, otherwise ``other``;
+* a harness name, a session id (the harness's own id when it is a UUID,
+  otherwise a hash of the file's path), timestamps and months;
+* a model name, when it is a plain identifier (below), otherwise ``other``;
 * a repository NAME (the last component of a repository's directory), when it
-  is a plain name token, otherwise ``other``; never the path to it.
+  is a plain identifier, otherwise ``other``; never the path to it.
+
+A plain identifier is short words of letters or digits joined by ``-``, ``.``,
+``_`` (and ``:`` in a model name): no slash, at sign, space or other character,
+and no long opaque run. A word of letters and digits mixed is at most 4
+characters, a word of digits at most 8 (a date), a word of letters at most 12
+in a model name and 24 in a repository name. So a path, an address, a key or a
+hash taken from a transcript is printed as ``other``, never as itself. The
+problem kinds in ``files`` and the notices are fixed text from this script.
 
 Per session: first and last timestamp, month (of the first timestamp; from the
 file's modification time, and marked so, when the file records none), input,
@@ -34,9 +42,15 @@ Each token is counted once:
   then line uuid) across every Claude file read; each field takes its largest
   value for that key, and the tokens go to the owning file (below).
 * Codex ``token_count`` events are cumulative per session. Each event adds the
-  difference from the session's previous total; an event already seen
-  (same timestamp and totals, as in an archived copy of a session or the
-  replayed history of a fork) adds nothing and only moves the baseline. A
+  difference from the session's previous total; an event already seen adds
+  nothing and only moves the baseline. An event is the session's own when it
+  is no earlier than the session's start (its first ``session_meta``), and is
+  then known by session id, timestamp and totals, so an archived copy of the
+  session repeats it but an independent session with equal values does not.
+  An event earlier than that start was replayed from the session a fork came
+  from, and is known by timestamp and totals alone, so it matches the
+  parent's event whatever the parent's id; when no parent was read it counts
+  here. A
   total that goes down starts a new count rather than subtracting. Codex's
   ``input_tokens`` includes cached input, so ``input`` here is input minus
   cached input and ``cache_read`` is the cached input, as Claude reports them.
@@ -64,7 +78,8 @@ transcript records.
 
 A file that cannot be read, decompressed or parsed is counted and reported by
 kind in ``files``, never silently skipped; so is each line that is not JSON.
-Run as a program, the script refuses to run when a network module is already
+``--table`` prints the same missing-input count, per-harness file counts, problem
+kinds and notices below the table. Run as a program, the script refuses to run when a network module is already
 imported (``cli``). ``main`` itself does not check, so a caller that has
 loaded one for its own reasons, such as a test runner, can call it in-process.
 """
@@ -72,6 +87,7 @@ loaded one for its own reasons, such as a test runner, can call it in-process.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -100,9 +116,10 @@ OTHER = "other"
 # Sorts after every ISO timestamp, so a file that records no time comes last.
 _NO_TIME = "~"
 
-_ID_TOKEN = re.compile(r"[A-Za-z0-9_-]{8,100}")
-_MODEL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}")
-_NAME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MODEL_TOKEN = re.compile(r"[a-z0-9]+(?:[-._:][a-z0-9]+){0,11}")
+_NAME_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-._][A-Za-z0-9]+){0,11}")
+_WORD_SPLIT = re.compile(r"[-._:]")
 _WORKTREE_SUFFIX = re.compile(r"-wt-.*$")
 
 _CLAUDE_CALL_BLOCKS = ("tool_use", "server_tool_use", "mcp_tool_use")
@@ -207,20 +224,35 @@ def _iso(moment: datetime | None) -> str | None:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ") if moment else None
 
 
+def _plain_identifier(value, pattern: re.Pattern, letters: int) -> bool:
+    """Short words joined by separators, with no long opaque run (see above)."""
+    if not isinstance(value, str) or len(value) > 64 or not pattern.fullmatch(value):
+        return False
+    for word in _WORD_SPLIT.split(value):
+        if word.isdigit():
+            limit = 8
+        elif word.isalpha():
+            limit = letters
+        else:
+            limit = 4
+        if len(word) > limit:
+            return False
+    return True
+
+
 def _model_name(value) -> str:
-    if isinstance(value, str) and _MODEL_TOKEN.fullmatch(value):
-        return value
-    return OTHER
+    return value if _plain_identifier(value, _MODEL_TOKEN, 12) else OTHER
 
 
 def _plain_name(name: str) -> str:
-    return name if _NAME_TOKEN.fullmatch(name) else OTHER
+    return name if _plain_identifier(name, _NAME_TOKEN, 24) else OTHER
 
 
 def _session_key(value, path: Path) -> str:
-    if isinstance(value, str) and _ID_TOKEN.fullmatch(value):
-        return value
-    return sr.session_id(path)
+    if isinstance(value, str) and _UUID.fullmatch(value.lower()):
+        return value.lower()
+    digest = hashlib.sha256(str(path.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
+    return f"h-{digest[:16]}"
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +563,10 @@ class Extractor:
         self.files: dict[str, FileStats] = defaultdict(FileStats)
         # Claude usage keyed by message: [session key, model, *TOKEN_FIELDS].
         self._claude_usage: dict[str, list] = {}
+        # Codex events counted: own ones by (session, timestamp, totals),
+        # and every one by (timestamp, totals) to recognise a fork's replay.
         self._codex_events: set[tuple] = set()
+        self._codex_replayable: set[tuple] = set()
         # Tool calls keyed by (harness, call id): [rank, session key, counts].
         self._calls: dict[tuple[str, str], list] = {}
 
@@ -663,9 +698,11 @@ class Extractor:
             return
         kind = obj.get("type")
         if kind == "session_meta":
+            started = _timestamp(payload.get("timestamp")) or moment
             if state.raw_id is None and isinstance(payload.get("id"), str):
                 state.raw_id = payload["id"]
-            state.note_time(_timestamp(payload.get("timestamp")))
+                state.codex_start = started
+            state.note_time(started)
         if kind in ("session_meta", "turn_context"):
             if isinstance(payload.get("cwd"), str):
                 state.cwd = payload["cwd"]
@@ -680,7 +717,7 @@ class Extractor:
                     _int(total.get(f)) or 0
                     for f in ("input_tokens", "cached_input_tokens", "output_tokens")
                 )
-                state.codex_events.append((obj.get("timestamp"), values, state.model))
+                state.codex_events.append((obj.get("timestamp"), moment, values, state.model))
         for call in _codex_calls(obj):
             self._call(state, call, call.workdir or state.cwd)
 
@@ -726,12 +763,20 @@ class Extractor:
         for model, *amounts in state.pending_usage:
             session.add_tokens(model, dict(zip(TOKEN_FIELDS, amounts)))
         previous: tuple | None = None
-        for stamp, values, model in state.codex_events:
-            event = (stamp, values)
-            if event in self._codex_events:
+        for stamp, moment, values, model in state.codex_events:
+            replayed = (
+                moment is not None and state.codex_start is not None and moment < state.codex_start
+            )
+            if replayed:
+                seen = (stamp, values) in self._codex_replayable
+            else:
+                own = (session.session_id, stamp, values)
+                seen = own in self._codex_events
+                self._codex_events.add(own)
+            if seen:
                 previous = values
                 continue
-            self._codex_events.add(event)
+            self._codex_replayable.add((stamp, values))
             if previous is None or any(v < p for v, p in zip(values, previous)):
                 delta = values
             else:
@@ -803,6 +848,7 @@ class _FileState:
     cwd: str | None = None
     first_cwd: str | None = None
     model: str = OTHER
+    codex_start: datetime | None = None
     first: datetime | None = None
     last: datetime | None = None
     calls: list = field(default_factory=list)
@@ -1026,6 +1072,19 @@ def format_table(report: dict) -> str:
                 [repo, str(row["sessions"]), *(cell(row["tokens"][f]) for f in TOKEN_FIELDS), str(row["file_edits"]), str(row["git_commits"])]
             )
         )
+    # What was not counted, so the totals above are never read as complete.
+    lines.append("")
+    lines.append(f"inputs_missing: {report['inputs_missing']}")
+    for harness, stats in report["files"].items():
+        problems = stats["not_read_or_incomplete"]
+        kinds = ", ".join(f"{kind}={n}" for kind, n in problems.items()) or "none"
+        lines.append(
+            f"files {harness}: seen={stats['seen']} read={stats['read']} "
+            f"not_read_or_incomplete={sum(problems.values())} ({kinds}) "
+            f"lines_unparseable={stats['lines_unparseable']}"
+        )
+    for notice in report["notices"]:
+        lines.append(f"notice: {notice}")
     return "\n".join(lines)
 
 
