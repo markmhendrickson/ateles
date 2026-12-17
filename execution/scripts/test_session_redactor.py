@@ -1807,6 +1807,59 @@ def test_a_non_string_type_still_reads_a_credential_through_a_named_call():
     assert matcher.reads_credential(line) is True
 
 
+# Before the type guard, a non-string "type" raised and the session was
+# quarantined; a record with one and no "name" must still have its inputs
+# checked, so it is quarantined when they name a credential file.
+@pytest.mark.parametrize(
+    "value", [["tool_use"], {"const": "tool_use"}], ids=["list", "object"]
+)
+def test_a_non_string_type_without_a_name_still_quarantines(tmp_path, value):
+    line = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": value, "input": {"command": "cat ~/.netrc"}}]
+        },
+    }
+    matcher = sr.CredentialMatcher(("*/.netrc",), ())
+    assert matcher.reads_credential(line) is True
+    home = make_layout(tmp_path)
+    write(
+        home / ".claude" / "projects" / "proj" / "type0002-noname.jsonl",
+        [json.dumps(line)],
+    )
+    report = run_unchanged(tmp_path, [home])
+    bucket = report["harnesses"]["claude"]
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"credential_file_read": 1}
+
+
+def test_a_plain_tool_schema_with_a_list_type_passes(tmp_path):
+    line = {
+        "type": "system",
+        "tools": [
+            {
+                "name": "Read",
+                "description": "Read a file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": ["string", "null"]},
+                        "limit": {"type": ["integer", "null"]},
+                    },
+                },
+            }
+        ],
+    }
+    home = make_layout(tmp_path)
+    write(
+        home / ".claude" / "projects" / "proj" / "type0003-schema.jsonl",
+        [json.dumps(line)],
+    )
+    report = run_unchanged(tmp_path, [home])
+    bucket = report["harnesses"]["claude"]
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
+
+
 def _usage_lines() -> list[str]:
     return [
         json.dumps(

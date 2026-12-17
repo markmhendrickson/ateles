@@ -901,9 +901,13 @@ class CredentialMatcher:
     def _tool_inputs(self, obj):
         if isinstance(obj, dict):
             # "type" can be a list or an object (a JSON schema fragment),
-            # which a set membership test would raise on.
-            kind = obj.get("type")
-            is_call = (isinstance(kind, str) and kind in _TOOL_CALL_TYPES) or (
+            # which a set membership test would raise on. A "type" that is
+            # present and not a string fails closed: the record is treated
+            # as a possible tool call, so its inputs are still checked.
+            kind = obj.get("type", "")
+            is_call = (
+                not isinstance(kind, str) or kind in _TOOL_CALL_TYPES
+            ) or (
                 "name" in obj
                 and any(k in obj for k in _TOOL_INPUT_KEYS)
                 and "content" not in obj
