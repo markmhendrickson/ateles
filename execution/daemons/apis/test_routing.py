@@ -415,9 +415,7 @@ def test_sentinel_assignee_is_absence_not_an_owner() -> None:
 
 @pytest.mark.parametrize(
     "assignee",
-    # Real roster agents that own no domain, so ASSIGNED_TO_ROUTES has no key
-    # for them. 17 owners against a ~38-name roster: every one of these was
-    # treated as "absent" and reassigned by keyword.
+    # Real roster agents that own no domain must keep their explicit owner.
     ["pavo", "apus", "turdus", "waxwing", "lanius", "sylvia", "tyto", "formica"],
 )
 def test_unrouted_roster_agent_does_not_reach_the_payment_executor(
@@ -431,7 +429,7 @@ def test_unrouted_roster_agent_does_not_reach_the_payment_executor(
     checked a known-good assignee routes correctly passes against the live bug.
     """
     assert resolve_skill(["finance"], assigned_to=assignee) != "monedula"
-    assert resolve_skill(["finance"], assigned_to=assignee) is None
+    assert resolve_skill(["finance"], assigned_to=assignee) == assignee
 
 
 def test_pm_assignee_does_not_become_a_code_change() -> None:
@@ -440,7 +438,59 @@ def test_pm_assignee_does_not_become_a_code_change() -> None:
     A design task silently became a code change by a different agent.
     """
     assert resolve_skill(["product"], assigned_to="pavo") != "cicada"
-    assert resolve_skill(["product"], assigned_to="pavo") is None
+    assert resolve_skill(["product"], assigned_to="pavo") == "pavo"
+
+
+@pytest.mark.parametrize("assignee", ["vanellus", "sitta", "struthio"])
+def test_non_domain_roles_route_to_themselves(assignee: str) -> None:
+    assert resolve_skill(["finance"], assigned_to=assignee) == assignee
+
+
+@pytest.mark.parametrize("assignee", ["not-on-roster", "gryllus"])
+def test_unroutable_assignee_never_replaces_owner_with_tag(assignee: str) -> None:
+    assert resolve_skill(["finance"], assigned_to=assignee) is None
+
+
+def test_every_roster_role_with_skill_routes() -> None:
+    root = Path(__file__).resolve().parents[3]
+    for role_file in (root / "docs" / "agents").glob("*.md"):
+        role = role_file.stem
+        if role == "apis":  # Dispatcher self-assignment is an ownership sentinel.
+            continue
+        if (root / ".claude" / "skills" / role / "SKILL.md").is_file():
+            if "dispatchable: false" in role_file.read_text(encoding="utf-8"):
+                assert resolve_skill([], assigned_to=role) is None
+            else:
+                assert resolve_skill([], assigned_to=role) == role
+
+
+def test_new_roster_role_needs_no_route_table_edit(tmp_path: Path) -> None:
+    from routing import _assigned_to_routes
+
+    agents = tmp_path / "docs" / "agents"
+    agents.mkdir(parents=True)
+    skills = tmp_path / ".claude" / "skills" / "newagent"
+    skills.mkdir(parents=True)
+    (skills / "SKILL.md").write_text("# newagent\n", encoding="utf-8")
+    record = agents / "newagent.md"
+    record.write_text(
+        "---\nname: newagent\nstatus: active\n---\n", encoding="utf-8"
+    )
+    assert _assigned_to_routes(tmp_path) == {"newagent": "newagent"}
+    record.write_text(
+        "---\nname: newagent\nstatus: active\ndispatchable: false\n---\n",
+        encoding="utf-8",
+    )
+    assert _assigned_to_routes(tmp_path) == {}
+    record.write_text(
+        "---\nname: newagent\nstatus: retired\n---\n", encoding="utf-8"
+    )
+    assert _assigned_to_routes(tmp_path) == {}
+    record.write_text(
+        "---\nname: newagent\nstatus: active\n---\n", encoding="utf-8"
+    )
+    (skills / "SKILL.md").unlink()
+    assert _assigned_to_routes(tmp_path) == {}
 
 
 def test_unknown_assignee_is_terminal_not_a_lookup_miss() -> None:
