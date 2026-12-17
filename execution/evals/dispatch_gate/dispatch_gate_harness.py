@@ -177,9 +177,8 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
                 return FieldWrite(False, conflict=True)
             if field == "status":
                 obs["statuses"].append((entity_id, value, None))
-            elif field == "blocked_reason" and obs["statuses"]:
-                last_id, last_status, _ = obs["statuses"][-1]
-                obs["statuses"][-1] = (last_id, last_status, value)
+            elif field == "blocked_reason" and obs["statuses"] and obs["statuses"][-1][0] == entity_id:
+                obs["statuses"][-1] = (entity_id, obs["statuses"][-1][1], value)
             else:
                 obs["field_writes"].append((entity_id, field, value))
             versions["current"] += 1
