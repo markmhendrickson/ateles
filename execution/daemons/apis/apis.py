@@ -1280,8 +1280,13 @@ def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
     ``awaiting_approval`` is written, and one that moved on (done, executing,
     anything) in between is refused by Neotoma and left as it is. Never written
     either: a task whose own run a live receipt names (that run is this task's,
-    and its outcome writes the task). The write is read back; a failed read-back,
-    an unreadable task or a write that did not land is reported."""
+    and its outcome writes the task). The reason is then written conditionally
+    too, retried up to ``_HOLD_WRITE_ATTEMPTS`` times: a status write that
+    returned no version, or a reason write that failed or conflicted, re-reads
+    the task and writes only while it is still BLOCKED with the reason it had
+    before (never over a newer state). Both writes are read back; a failed
+    read-back, an unreadable task or a write that did not land is logged and
+    reported with the state that actually persisted."""
     own = _fly_live_receipt_names_task(entity_id)
     if own is True:
         return
@@ -1334,24 +1339,59 @@ def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
                       priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
         return
     # The reason is conditioned on the version the status write left, so it
-    # never lands on a task someone else moved after that write. No version
-    # returned: stop (a replacement token would belong to an unvalidated state)
-    # and let the read-back below report the missing reason.
-    if write.version:
-        set_task_field_if_version(
-            entity_id, "blocked_reason", reason, expected_version=write.version,
+    # never lands on a task someone else moved after that write. When no
+    # version came back, or the reason write failed or conflicted, the task is
+    # re-read and the reason is written against that fresh version only while
+    # the task is still in the state this code set: BLOCKED, with the reason it
+    # read before the status write (or this reason already). Anything newer is
+    # left as it is.
+    prior_reason = fresh.get("blocked_reason") or ""
+    version = write.version
+    for attempt in range(_HOLD_WRITE_ATTEMPTS):
+        if not version:
+            try:
+                now, version = fetch_task_snapshot_and_version(entity_id)
+            except Exception:  # noqa: BLE001 — unreadable: the read-back below reports
+                now, version = None, None
+            if not isinstance(now, dict) or not version:
+                break
+            current = now.get("blocked_reason") or ""
+            if current == reason and normalize_status(now.get("status")) == TaskStatus.BLOCKED.value:
+                break
+            if (normalize_status(now.get("status")) != TaskStatus.BLOCKED.value
+                    or current != prior_reason):
+                log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task changed "
+                            "after the BLOCKED write — not writing its reason over a newer state")
+                break
+        reason_write = set_task_field_if_version(
+            entity_id, "blocked_reason", reason, expected_version=version,
             handler=DAEMON_NAME, key_suffix=suffix + (f"-retry{attempt}" if attempt else ""),
         )
+        if reason_write.ok:
+            break
+        version = None  # conflict or failure: re-read before any further write
+    saved = None
     try:
-        saved = fetch_task_snapshot(entity_id) or {}
-        held = (normalize_status(saved.get("status")) == TaskStatus.BLOCKED.value
+        saved = fetch_task_snapshot(entity_id)
+        held = (isinstance(saved, dict)
+                and normalize_status(saved.get("status")) == TaskStatus.BLOCKED.value
                 and saved.get("blocked_reason") == reason)
     except Exception:  # noqa: BLE001 — an unread write is reported, never assumed
         held = False
+    if held:
+        notifier.send(f"{entity_id}: {reason}",
+                      priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+        return
+    if isinstance(saved, dict):
+        persisted = (f"the task reads status {normalize_status(saved.get('status')) or 'none'!r} "
+                     f"with blocked_reason {(saved.get('blocked_reason') or 'unset')!r}")
+    else:
+        persisted = "the task could not be read back, so what persisted is unknown"
+    log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the reason was not "
+                f"written; {persisted}")
     notifier.send(
-        f"{entity_id}: {reason}" if held else (
-            f"{entity_id}: {reason} The BLOCKED write could not be read back; the task "
-            "may still read awaiting_approval. Reconcile the record."),
+        f"{entity_id}: {reason} The BLOCKED hold's reason could not be written or read back; "
+        f"{persisted}. Reconcile the record.",
         priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
     )
 
