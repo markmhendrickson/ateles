@@ -449,6 +449,31 @@ def test_roster_routes_are_derived_from_skill_files() -> None:
     assert {"pavo", "accipiter"} <= set(ASSIGNED_TO_ROUTES)
 
 
+def test_dashboard_dispatchable_roles_match_route_table() -> None:
+    """The dashboard's spawnable-role list must equal the route table.
+
+    The dashboard cannot import routing.py, so it carries a copy. A role Apis
+    dispatches but the dashboard omits is labelled unspawnable on every task
+    assigned to it; a role the dashboard lists but Apis cannot route reads as
+    covered while the task blocks.
+    """
+    import re
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "apps" / "task-dashboard" / "src" / "taskState.ts"
+    ).read_text(encoding="utf-8")
+    match = re.search(
+        r"export const DISPATCHABLE_ROLES = \[(.*?)\] as const;", source, re.S
+    )
+    assert match, "DISPATCHABLE_ROLES literal not found in taskState.ts"
+    dashboard = re.findall(r'"([^"]+)"', match.group(1))
+
+    assert len(dashboard) == len(set(dashboard))
+    assert set(dashboard) == set(ASSIGNED_TO_ROUTES)
+
+
 def test_unknown_assignee_is_terminal_not_a_lookup_miss() -> None:
     """An owner nobody can spawn must block visibly, not be silently replaced.
 

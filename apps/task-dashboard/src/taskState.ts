@@ -36,19 +36,54 @@ export interface ObservationsPayload {
 /**
  * The roles Apis can actually spawn.
  *
- * MIRRORS `ASSIGNED_TO_ROUTES` in `execution/daemons/apis/routing.py`. It is
- * hardcoded here deliberately and WILL DRIFT if that map changes — the
- * dashboard has no route to read it. The check it powers is worth the drift
- * risk: a task assigned to one of the other roster roles names an owner nothing
- * can spawn, which is a real and common defect that otherwise looks identical
- * to a correctly-dispatched task.
+ * MIRRORS `ASSIGNED_TO_ROUTES` in `execution/daemons/apis/routing.py`, which is
+ * derived from the agent-definition skills in `.claude/skills/`. The dashboard
+ * is built from `apps/task-dashboard` alone and cannot read that roster, so the
+ * list is copied here; `test_dashboard_dispatchable_roles_match_route_table`
+ * in `execution/daemons/apis/test_routing.py` fails when the two differ, so a
+ * roster change must update this list in the same change.
  */
 export const DISPATCHABLE_ROLES = [
+  "accipiter",
+  "anthus",
+  "apis",
+  "apus",
+  "aquila",
+  "ateles",
+  "aythya",
+  "buteo",
   "cicada",
+  "ciconia",
+  "columba",
+  "concierge",
+  "corvus",
+  "cotinga",
+  "falco",
+  "formica",
   "fringilla",
   "gorilla",
+  "hirundo",
+  "lanius",
+  "manucode",
+  "menura",
   "monedula",
+  "neotoma-agent",
+  "nucifraga",
+  "ops",
+  "pavo",
+  "phoenicurus",
+  "picus",
+  "ploceus",
+  "regulus",
+  "robin",
+  "sitta",
+  "struthio",
   "sturnus",
+  "sylvia",
+  "turdus",
+  "tyto",
+  "vanellus",
+  "waxwing",
 ] as const;
 
 export type Dispatchability =
@@ -132,7 +167,7 @@ export function agentIdForRole(
  * The thin wrapper exists so callers asking only this question do not have to
  * destructure a `Dispatchability`, and so the answer comes from ONE place. See
  * `DISPATCHABLE_ROLES` above for why the list is duplicated from routing.py at
- * all, and why it is drift-prone.
+ * all, and which test holds it equal.
  */
 export function isSpawnable(role: string | null): boolean {
   return dispatchability(role).kind === "dispatchable";
