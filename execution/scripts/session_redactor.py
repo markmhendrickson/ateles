@@ -55,12 +55,21 @@ the harness writes, the field, and the shape the whole value must have:
 
 Some fields are provider-opaque or binary and are never kept: before pass
 one, their value is replaced with a fixed placeholder and counted as
-``omitted``, and the placeholder is not checked for entropy. Claude: a
-thinking block's ``signature`` and an image or document block's
-``source.data``, in assistant, user and api-request-blob records and in
-blocks nested in a tool result. Codex: any ``encrypted_content`` under the
-payload at any depth, and an ``image_url`` there that is a ``data:`` URL.
-The credential-read check runs on the original line first.
+``omitted``, and the placeholder is not checked for entropy. A value is
+omitted only when both its place and its shape show it is one; the same
+name anywhere else, inside tool input or output, or in text, is judged as
+before. Claude, in the blocks of ``message.content`` only: a ``thinking``
+or ``redacted_thinking`` block's ``signature`` in an assistant or
+api-request-blob record, when it is a long unbroken base64 string; an
+``image`` or ``document`` block's ``source.data`` in an assistant, user or
+api-request-blob record, when ``source.type`` is ``base64`` and the data
+decodes to an image (PNG, JPEG, GIF, WebP) or PDF header respectively.
+Codex, on a ``response_item`` payload or an item in a history list under
+it: a ``reasoning`` or ``compaction`` item's ``encrypted_content``, when it
+is a long unbroken base64 or base64url string, and a ``message`` item's
+``input_image`` ``image_url``, when it is a ``data:image/...;base64,`` URL
+whose payload decodes to an image header. The credential-read check runs
+on the original line first.
 
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
