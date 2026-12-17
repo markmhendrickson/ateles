@@ -10,3 +10,4 @@
 !deploy/fly-runner/run_job.py
 !deploy/fly-runner/repo_delivery.py
 !deploy/fly-runner/neotoma_proxy.py
+!deploy/fly-runner/browser_proxy.py

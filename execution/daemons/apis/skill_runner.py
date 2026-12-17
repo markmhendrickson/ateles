@@ -3386,6 +3386,7 @@ async def _run_skill_once(
     repository: str = "",
     local_fallback_check=None,
     fly_delivery: dict | None = None,
+    browser: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
 ) -> SkillResult:
@@ -4390,6 +4391,9 @@ async def _run_skill_once(
     _fly_disabled = False
     _fly_provider_specific = False
     _fly_never_local = False
+    if browser is not None and not fly_runner.wants_fly(runner, action_class):
+        return SkillResult(skill, False, None, "", "",
+                           error="browser dispatch requires the Fly runner", provider=provider)
     def _fly_paused_result(state, run_id: str = "") -> SkillResult:
         """The one pause and role-block refusal. It carries the pause's end so
         a panel defers and resumes (an unreadable record and a role block have
@@ -4450,6 +4454,7 @@ async def _run_skill_once(
                 github_delivery_contract=include_github_contract and not github_read_only,
                 # Lets a seated read-only run go to Fly with no Neotoma tools.
                 github_read_only=github_read_only,
+                browser=browser,
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
@@ -5310,6 +5315,7 @@ async def run_skill(
     runner: str | None = None,
     repository: str = "",
     fly_delivery: dict | None = None,
+    browser: dict | None = None,
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
@@ -5583,7 +5589,8 @@ async def run_skill(
             runner=runner,
             repository=repository,
             fly_delivery=fly_delivery,
-            **({"fly_only": True} if fly_only else {}),
+            browser=browser,
+            **({"fly_only": True} if fly_only or browser is not None else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
                 # on the Mac it must be enabled there, like any unpinned run.
