@@ -265,6 +265,15 @@ def test_codex_independent_sessions_with_equal_events_both_count(tmp_path):
     assert report["totals"]["tokens"]["input"] == 200
 
 
+def test_codex_archived_copy_without_session_meta_counts_once(tmp_path):
+    home = layout(tmp_path)
+    records = [codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)]
+    write(home / ".codex/sessions/2026/11/03/rollout-a.jsonl", records)
+    write(home / ".codex/archived_sessions/rollout-a.jsonl", records)
+    report, _ = run([home])
+    assert report["totals"]["tokens"]["input"] == 100
+
+
 def test_codex_fork_replay_counts_in_the_fork_when_no_parent_was_read(tmp_path):
     home = layout(tmp_path)
     fork = "eeee5555-0000-4000-8000-000000000005"

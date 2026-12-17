@@ -45,7 +45,8 @@ Each token is counted once:
   difference from the session's previous total; an event already seen adds
   nothing and only moves the baseline. An event is the session's own when it
   is no earlier than the session's start (its first ``session_meta``), and is
-  then known by session id, timestamp and totals, so an archived copy of the
+  then known by the session id it records (none when it records none),
+  timestamp and totals, so an archived copy of the
   session repeats it but an independent session with equal values does not.
   An event earlier than that start was replayed from the session a fork came
   from, and is known by timestamp and totals alone, so it matches the
@@ -770,7 +771,8 @@ class Extractor:
             if replayed:
                 seen = (stamp, values) in self._codex_replayable
             else:
-                own = (session.session_id, stamp, values)
+                # The recorded id, never printed: a copy of a file shares it.
+                own = (state.raw_id, stamp, values)
                 seen = own in self._codex_events
                 self._codex_events.add(own)
             if seen:
