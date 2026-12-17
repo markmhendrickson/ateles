@@ -3744,16 +3744,147 @@ def _observation_read_ends(data: dict, offset: int, limit: int) -> bool:
 _PARTICIPATION_UNREAD_GAP = (
     "participation records could not be read; this task's gate steps may be missing"
 )
+_ESCALATION_UNREAD_GAP = (
+    "escalations could not be read; an escalation about this task may be missing"
+)
 
 
 def _malformed_error(what: str, field: str) -> str:
     return f"{what}: malformed response ({field})"
 
 
+# A page check vouches for each record's envelope, not for what is inside it.
+# The timeline also converts snapshot and observation fields: it hashes, parses
+# and stringifies them. A record whose field has the wrong shape must make its
+# source a read error with a gap, never raise out of the tool and never be
+# dropped or misread in silence. Each check below names every field its source
+# converts; a field that is absent is not malformed.
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+_HARNESS_SCALAR_FIELDS = (
+    "task_entity_id", "event_type", "tool_name", "agent_sub", "success",
+    "output_summary", "provider", "duration_ms", "subject_ref", "summary", "handler",
+)
+_HARNESS_TIME_FIELDS = ("event_at", "occurred_at")
+_TASK_OBS_SCALAR_FIELDS = ("status", "agent_sub", "handler")
+_CHECKPOINT_SCALAR_FIELDS = (
+    "status", "checkpoint_name", "reason", "blast_radius", "resolved_dispatched",
+    "agent_sub", "handler",
+)
+_PARTICIPATION_SCALAR_FIELDS = ("gate_name", "status", "agent")
+_PARTICIPATION_TIME_FIELDS = ("dispatched_at", "satisfied_at", "skipped_at")
+_ESCALATION_SCALAR_FIELDS = ("title", "source_agent")
+_TASK_SCALAR_FIELDS = ("status", "title", "assigned_to", "priority", "result", "blocked_reason")
+
+
+def _fields_problem(
+    fields: Any, scalars: tuple[str, ...] = (), times: tuple[str, ...] = (), where: str = "fields"
+) -> str | None:
+    """The field of *fields* the timeline cannot convert; None when all convert."""
+    if not isinstance(fields, dict):
+        return f"{where} (not an object)"
+    for name in scalars + times:
+        if not isinstance(fields.get(name), _SCALAR_TYPES):
+            return f"{where}.{name} (not a scalar)"
+    for name in times:
+        value = fields.get(name)
+        if value not in (None, "") and _parse_ts(value) is None:
+            return f"{where}.{name} (not a timestamp)"
+    return None
+
+
+def _snapshot_problem(entity: Any) -> str | None:
+    """Whether `_snapshot_of` can read *entity*: an object whose snapshot, if any, is one."""
+    if not isinstance(entity, dict):
+        return "entity (not an object)"
+    snapshot = entity.get("snapshot")
+    if snapshot is None:
+        return None
+    if not isinstance(snapshot, dict):
+        return "snapshot (not an object)"
+    inner = snapshot.get("snapshot")
+    if inner is not None and not isinstance(inner, dict):
+        return "snapshot.snapshot (not an object)"
+    return None
+
+
+def _entity_problem(
+    entity: Any,
+    scalars: tuple[str, ...] = (),
+    times: tuple[str, ...] = (),
+    envelope_times: tuple[str, ...] = (),
+) -> str | None:
+    """Snapshot shape, then each converted snapshot field, then envelope timestamps."""
+    problem = _snapshot_problem(entity)
+    if problem:
+        return problem
+    problem = _fields_problem(_snapshot_of(entity), scalars, times, where="snapshot")
+    if problem:
+        return problem
+    return _fields_problem(entity, (), envelope_times, where="entity")
+
+
+def _observation_problem(
+    obs: dict, scalars: tuple[str, ...] = (), times: tuple[str, ...] = ()
+) -> str | None:
+    """An observation the timeline cannot convert. `observed_at` must be a timestamp:
+    it places the row in time, and a row with none would be dropped or misplaced."""
+    problem = _fields_problem(obs, ("id", "entity_id", "idempotency_key"), where="observation")
+    if problem:
+        return problem
+    if not isinstance(obs.get("observed_at"), str) or _parse_ts(obs["observed_at"]) is None:
+        return "observation.observed_at (missing or not a timestamp)"
+    fields = obs.get("fields")
+    return _fields_problem({} if fields is None else fields, scalars, times)
+
+
+def _relationships_problem(rels: Any) -> str | None:
+    """The part of a relationships answer the timeline cannot read; None when sound."""
+    if not isinstance(rels, dict):
+        return "response (not an object)"
+    relationships = rels.get("relationships")
+    if relationships is not None and not isinstance(relationships, list):
+        return "relationships (not a list)"
+    related = rels.get("related_entities")
+    if related is not None and not isinstance(related, dict):
+        return "related_entities (not an object)"
+    for i, rel in enumerate(relationships or []):
+        problem = _fields_problem(
+            rel,
+            (
+                "relationship_type", "source_entity_id", "target_entity_id",
+                "source_entity_type", "target_entity_type",
+            ),
+            where=f"relationships[{i}]",
+        )
+        if problem:
+            return problem
+    for entity_id, entity in (related or {}).items():
+        problem = _entity_problem(entity) if entity is not None else None
+        if problem:
+            return f"related_entities[{entity_id}].{problem}"
+    return None
+
+
+def _harness_observation_problem(obs: dict) -> str | None:
+    return _observation_problem(obs, _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS)
+
+
+def _task_observation_problem(obs: dict) -> str | None:
+    return _observation_problem(obs, _TASK_OBS_SCALAR_FIELDS)
+
+
+def _checkpoint_observation_problem(obs: dict) -> str | None:
+    return _observation_problem(obs, _CHECKPOINT_SCALAR_FIELDS)
+
+
 def _observations_of(
-    entity_id: str, *, since: str | None = None, max_rows: int = 1000
+    entity_id: str, *, since: str | None = None, max_rows: int = 1000, row_problem=None
 ) -> tuple[list[dict] | None, str | None, bool]:
-    """Observations of one entity. Returns (rows, error, truncated)."""
+    """Observations of one entity. Returns (rows, error, truncated).
+
+    *row_problem*, when given, judges each row; a row it rejects fails the read.
+    """
     rows: list[dict] = []
     seen: set[str] = set()
     offset = 0
@@ -3778,6 +3909,11 @@ def _observations_of(
                 _malformed_error(f"observations of {entity_id}", _REPEATED_ACROSS_PAGES),
                 False,
             )
+        if row_problem:
+            for obs in batch:
+                problem = row_problem(obs)
+                if problem:
+                    return None, _malformed_error(f"observation {obs.get('id')} of {entity_id}", problem), False
         rows.extend(batch)
         ended = _observation_read_ends(data, offset, _ENTITY_OBS_PAGE)
         offset += len(batch)
@@ -3796,7 +3932,7 @@ def _obs_count(entity_type: str, since: str) -> int | None:
 
 
 def _scan_type_window(
-    entity_type: str, start: datetime, end: datetime, max_scan: int
+    entity_type: str, start: datetime, end: datetime, max_scan: int, row_problem=None
 ) -> dict:
     """Every observation of *entity_type* with start <= observed_at <= end.
 
@@ -3804,6 +3940,10 @@ def _scan_type_window(
     newest first. So count what is newer than `end`, skip that many rows, and
     read forward from there to the start of the window. That reads the window
     and not the days of traffic after it.
+
+    A row whose `observed_at` is not a timestamp cannot be placed in or out of
+    the window, so it fails the read rather than being dropped. *row_problem*,
+    when given, judges each row inside the window the same way.
     """
     start_iso = _iso(start)
     n_start = _obs_count(entity_type, start_iso)
@@ -3850,8 +3990,21 @@ def _scan_type_window(
         scanned += len(batch)
         offset += len(batch)
         for obs in batch:
-            at = _parse_ts(obs.get("observed_at"))
-            if at is not None and start <= at <= end:
+            observed = obs.get("observed_at")
+            at = _parse_ts(observed) if isinstance(observed, str) else None
+            problem = (
+                "observation.observed_at (missing or not a timestamp)" if at is None
+                else row_problem(obs) if row_problem and start <= at <= end
+                else None
+            )
+            if problem:
+                return {
+                    "rows": rows,
+                    "error": _malformed_error(
+                        f"{entity_type} observation {obs.get('id')} at offset {offset}", problem
+                    ),
+                }
+            if start <= at <= end:
                 rows.append(obs)
         if ended:
             complete = True
@@ -3890,6 +4043,11 @@ def _task_harness_events(task_id: str) -> tuple[list[dict] | None, str | None]:
             if entity_id in seen:
                 return None, "harness_event entities: id repeated across pages"
             seen.add(entity_id)
+            problem = _entity_problem(
+                entity, _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS, ("last_observation_at",)
+            ) or _fields_problem(entity, ("last_observation_id",), where="entity")
+            if problem:
+                return None, _malformed_error(f"harness_event entity {entity_id}", problem)
             fields = _snapshot_of(entity)
             if fields.get("task_entity_id") != task_id:
                 return None, f"harness_event entity {entity_id}: task filter mismatch"
@@ -4097,9 +4255,14 @@ class _TimelineBuilder:
 
     def join_relationships(self) -> None:
         rels = _get(f"/entities/{self.task_id}/relationships?expand_entities=true")
-        if rels is None:
+        problem = None if rels is None else _relationships_problem(rels)
+        if rels is None or problem:
             self.refs_known = False
-            self.source("relationships", "error", detail=_read_error("relationships"))
+            detail = (
+                _read_error("relationships") if rels is None
+                else _malformed_error("relationships", problem)
+            )
+            self.source("relationships", "error", detail=detail)
             self.gaps.append("relationships could not be read, so issue and PR refs are unknown")
             return
         related_entities = rels.get("related_entities") or {}
@@ -4149,18 +4312,40 @@ class _TimelineBuilder:
             return
         if partial:
             self.gaps.append(f"{partial}; an unread checkpoint may be holding this task")
-        entities = list(page["entities"])
-        listed = {e.get("entity_id") for e in entities}
+        errors = 0
+        entities = []
+        for ent in page["entities"]:
+            cid = ent.get("entity_id") or ent.get("id")
+            problem = _entity_problem(ent, _CHECKPOINT_SCALAR_FIELDS)
+            if problem:
+                errors += 1
+                self.gaps.append(
+                    f"checkpoint {cid} could not be read ({_malformed_error('checkpoint_brief', problem)}); "
+                    "it may be holding this task"
+                )
+                continue
+            entities.append(ent)
+        listed = {e.get("entity_id") or e.get("id") for e in page["entities"]}
         # A checkpoint linked by edge but missing its task_entity_id field.
         for cid in sorted(self.rel_checkpoint_ids - listed):
             ent = _get(f"/entities/{cid}")
-            if ent is not None:
-                entities.append(ent)
-        errors = 0
+            problem = (
+                _read_error(f"checkpoint {cid}") if ent is None
+                else _entity_problem(ent, _CHECKPOINT_SCALAR_FIELDS)
+            )
+            if problem:
+                errors += 1
+                self.gaps.append(
+                    f"checkpoint {cid} could not be read ({problem}); it may be holding this task"
+                )
+                continue
+            entities.append(ent)
         for ent in entities:
-            cid = ent.get("entity_id", ent.get("id", ""))
+            cid = ent.get("entity_id") or ent.get("id") or ""
             csnap = _snapshot_of(ent)
-            cobs, cerr, _ = _observations_of(cid, max_rows=200)
+            cobs, cerr, _ = _observations_of(
+                cid, max_rows=200, row_problem=_checkpoint_observation_problem
+            )
             if cobs is None:
                 errors += 1
                 self.gaps.append(f"checkpoint {cid} history could not be read ({cerr})")
@@ -4226,7 +4411,9 @@ class _TimelineBuilder:
             scan = {"rows": [], "error": None}
         else:
             start, end = bounds
-            scan = _scan_type_window("harness_event", start, end, TIMELINE_MAX_SCAN)
+            scan = _scan_type_window(
+                "harness_event", start, end, TIMELINE_MAX_SCAN, _harness_observation_problem
+            )
             self.window = {
                 "start": _iso(start),
                 "end": _iso(end),
@@ -4339,6 +4526,15 @@ class _TimelineBuilder:
             self.gaps.append(f"{partial}; this task's gate steps may be missing")
         rows = page["entities"]
         for ent in rows:
+            problem = _entity_problem(ent, _PARTICIPATION_SCALAR_FIELDS, _PARTICIPATION_TIME_FIELDS)
+            if problem:
+                self.source(
+                    "participation_record", "error",
+                    detail=_malformed_error(f"participation record {ent.get('entity_id')}", problem),
+                )
+                self.gaps.append(_PARTICIPATION_UNREAD_GAP)
+                return
+        for ent in rows:
             psnap = _snapshot_of(ent)
             gate = psnap.get("gate_name")
             self.steps.append(
@@ -4415,16 +4611,28 @@ class _TimelineBuilder:
         )
         if page is None:
             self.source("escalation", "error", detail=_read_error("escalation"))
-            self.gaps.append("escalations could not be read; an escalation about this task may be missing")
+            self.gaps.append(_ESCALATION_UNREAD_GAP)
             return
         malformed, partial = _filtered_read_problem(page, "this task's escalations", 50)
         if malformed:
             self.source("escalation", "error", detail=f"malformed escalation page: {malformed}")
-            self.gaps.append("escalations could not be read; an escalation about this task may be missing")
+            self.gaps.append(_ESCALATION_UNREAD_GAP)
             return
         if partial:
             self.gaps.append(f"{partial}; an unread escalation about this task may be missing")
         rows = page["entities"]
+        for ent in rows:
+            problem = _entity_problem(
+                ent, _ESCALATION_SCALAR_FIELDS,
+                envelope_times=("created_at", "last_observation_at"),
+            )
+            if problem:
+                self.source(
+                    "escalation", "error",
+                    detail=_malformed_error(f"escalation {ent.get('entity_id')}", problem),
+                )
+                self.gaps.append(_ESCALATION_UNREAD_GAP)
+                return
         for ent in rows:
             esnap = _snapshot_of(ent)
             self.timeline.append(
@@ -4563,11 +4771,18 @@ def _get_task_timeline(task_entity_id: str, window_hours: float | None = None) -
             "error": f"task {task_id} not found or Neotoma unreachable",
             "transport_error": _describe_transport_error(),
         }
+    if not isinstance(task, dict):
+        return {"error": f"could not read task {task_id}: {_malformed_error('task', 'entity (not an object)')}"}
     refusal = _not_a_task(task_id, task)
     if refusal:
         return {"error": refusal}
+    problem = _entity_problem(
+        task, _TASK_SCALAR_FIELDS, envelope_times=("created_at", "last_observation_at")
+    )
+    if problem:
+        return {"error": f"could not read task {task_id}: {_malformed_error('task', problem)}"}
 
-    task_obs, err, truncated = _observations_of(task_id)
+    task_obs, err, truncated = _observations_of(task_id, row_problem=_task_observation_problem)
     if task_obs is None:
         # The task's own history is the spine of the timeline. Without it,
         # anything returned would be a partial picture presented as a whole.
