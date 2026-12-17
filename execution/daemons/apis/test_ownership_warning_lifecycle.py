@@ -36,7 +36,7 @@ def profile_read(monkeypatch):
 
     monkeypatch.setattr(neotoma_http, "request_json", read)
     monkeypatch.setattr(apis, "_fly_defer_holder", lambda *_a, **_k: None)
-    monkeypatch.setattr(apis, "_fly_run_refuses_dispatch", lambda *_a, **_k: False)
+    monkeypatch.setattr(apis, "_fly_run_refusal_reason", lambda *_a, **_k: "")
     for name in ("evaluate_gate", "write_checkpoint_brief", "write_assessment", "create_run_session"):
         monkeypatch.setattr(apis, name, forbidden)
     return state
