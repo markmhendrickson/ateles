@@ -1695,6 +1695,9 @@ _LINKED_RUNNER_SHAPES = {
     "snapshot is a list": ("snapshot", ["not", "an", "object"]),
     "snapshot is a string": ("snapshot", "not an object"),
     "inner snapshot is a string": ("snapshot.snapshot", "not an object"),
+    "snapshot is null": ("snapshot", None),
+    "inner snapshot is null": ("snapshot.snapshot", None),
+    "inner snapshot is a list": ("snapshot.snapshot", ["not", "an", "object"]),
     "event_at is a list": ("snapshot.event_at", ["2026-09-22T20:00:00Z"]),
     "event_at is an object": ("snapshot.event_at", {"at": "2026-09-22T20:00:00Z"}),
     "event_at is a number": ("snapshot.event_at", 1790000000),
@@ -1753,6 +1756,7 @@ def test_a_well_formed_task_linked_runner_event_still_joins(routed):
 _LEGACY_RUNNER_SHAPES = {
     "fields is a list": ("fields", ["event_type", "subprocess"]),
     "fields is a string": ("fields", "subprocess"),
+    "fields is null": ("fields", None),
     "event_at is a list": ("fields.event_at", ["2026-09-22T19:22:45Z"]),
     "event_at is an object": ("fields.event_at", {"at": "2026-09-22T19:22:45Z"}),
     "event_at is not a timestamp": ("fields.event_at", "earlier"),
@@ -1776,6 +1780,73 @@ def test_a_malformed_legacy_runner_observation_is_a_source_error_and_a_gap(route
     source = _sources(out)["harness_event"]
     assert source["status"] == "error", source
     assert _LEGACY_RUNNER_OBS in source["detail"] and "malformed response" in source["detail"]
+    assert any("legacy runner events could not be read" in gap for gap in out["gaps"])
+    assert not out["window"]["complete"]
+
+
+def _set_page(key: str, value):
+    def edit(page):
+        page[key] = value
+        return page
+
+    return edit
+
+
+def _set_row(container: str, value):
+    def edit(page):
+        if page.get(container):
+            page[container][0] = value
+        return page
+
+    return edit
+
+
+_LINKED_RUNNER_PAGES = {
+    "response is null": lambda page: None,
+    "response is a list": lambda page: [page],
+    "entities is null": _set_page("entities", None),
+    "entities is an object": _set_page("entities", {}),
+    "an entity is null": _set_row("entities", None),
+    "an entity is a string": _set_row("entities", "harness_event"),
+}
+
+
+@pytest.mark.parametrize("edit", list(_LINKED_RUNNER_PAGES.values()), ids=list(_LINKED_RUNNER_PAGES))
+def test_a_wrong_shaped_task_linked_runner_page_is_a_source_error_and_a_gap(routed, edit):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "snapshot": {"task_entity_id": TASK, "event_type": "subprocess"},
+    }
+    _mangle_query(routed, "harness_event", edit)
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event entities"]
+    assert source["status"] == "error", source
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
+
+
+_LEGACY_RUNNER_PAGES = {
+    "response is a list": lambda page: [page],
+    "observations is null": _set_page("observations", None),
+    "observations is an object": _set_page("observations", {}),
+    "an observation is null": _set_row("observations", None),
+    "an observation is a string": _set_row("observations", "harness_event"),
+}
+
+
+@pytest.mark.parametrize("edit", list(_LEGACY_RUNNER_PAGES.values()), ids=list(_LEGACY_RUNNER_PAGES))
+def test_a_wrong_shaped_legacy_runner_page_is_a_source_error_and_a_gap(routed, edit):
+    _mangle_query(
+        routed, "harness_event", edit,
+        only=lambda body: body.get("limit", 0) > 1, path_="/observations/query",
+    )
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event"]
+    assert source["status"] == "error", source
+    assert "malformed response" in source["detail"]
     assert any("legacy runner events could not be read" in gap for gap in out["gaps"])
     assert not out["window"]["complete"]
 

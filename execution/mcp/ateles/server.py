@@ -3781,12 +3781,13 @@ def _fields_problem(
 
 
 def _harness_entity_problem(entity: dict) -> str | None:
-    """A task-linked harness_event entity the timeline cannot convert."""
-    snapshot = entity.get("snapshot")
-    if snapshot is not None and not isinstance(snapshot, dict):
+    """A task-linked harness_event entity the timeline cannot convert. A
+    container that is present must be an object: an explicit null is malformed,
+    not an empty record."""
+    if "snapshot" in entity and not isinstance(entity["snapshot"], dict):
         return "snapshot (not an object)"
-    inner = (snapshot or {}).get("snapshot")
-    if inner is not None and not isinstance(inner, dict):
+    snapshot = entity.get("snapshot") or {}
+    if "snapshot" in snapshot and not isinstance(snapshot["snapshot"], dict):
         return "snapshot.snapshot (not an object)"
     return _fields_problem(
         _snapshot_of(entity), _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS, where="snapshot"
@@ -3798,16 +3799,14 @@ def _harness_entity_problem(entity: dict) -> str | None:
 def _harness_observation_problem(obs: dict) -> str | None:
     """A harness_event observation the timeline cannot convert. `observed_at` must
     be a timestamp: it places the row in time, and a row with none would be
-    dropped or misplaced."""
+    dropped or misplaced. A `fields` container that is present must be an
+    object: an explicit null is malformed, not an empty record."""
     problem = _fields_problem(obs, ("id", "entity_id", "idempotency_key"), where="observation")
     if problem:
         return problem
     if not isinstance(obs.get("observed_at"), str) or _parse_ts(obs["observed_at"]) is None:
         return "observation.observed_at (missing or not a timestamp)"
-    fields = obs.get("fields")
-    return _fields_problem(
-        {} if fields is None else fields, _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS
-    )
+    return _fields_problem(obs.get("fields", {}), _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS)
 
 
 def _observations_of(
