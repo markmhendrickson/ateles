@@ -1893,3 +1893,12 @@ def test_a_malformed_escalation_is_a_source_error_and_a_gap(routed, path, value)
     assert "timeline" in out, out
     assert _sources(out)["escalation"]["status"] == "error"
     assert srv._ESCALATION_UNREAD_GAP in out["gaps"]
+
+
+def test_a_malformed_scan_row_names_the_offset_of_its_own_page(routed):
+    _edit_observation(routed, _LEGACY_RUNNER_OBS, _set("fields", ["bad"]))
+    out = srv._get_task_timeline(TASK)
+    detail = _sources(out)["harness_event"]["detail"]
+    scans = [body for _, path, body in routed.calls if path == "/observations/query"
+             and body.get("entity_type") == "harness_event" and body.get("limit", 0) > 1]
+    assert f"at offset {scans[-1].get('offset', 0)}" in detail, (detail, scans[-1])

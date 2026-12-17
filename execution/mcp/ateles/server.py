@@ -3988,6 +3988,7 @@ def _scan_type_window(
                 ),
             }
         ended = _observation_read_ends(data, offset, limit)
+        page_offset = offset
         scanned += len(batch)
         offset += len(batch)
         for obs in batch:
@@ -4002,7 +4003,7 @@ def _scan_type_window(
                 return {
                     "rows": rows,
                     "error": _malformed_error(
-                        f"{entity_type} observation {obs.get('id')} at offset {offset}", problem
+                        f"{entity_type} observation {obs.get('id')} at offset {page_offset}", problem
                     ),
                 }
             if start <= at <= end:
