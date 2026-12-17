@@ -100,13 +100,19 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
 #     resolve(s/d), implement(s/ed), optionally followed by ":" and "issue".
 # A number the text also names as a pull request (a ``/pull/N`` URL, "PR N",
 # "pull request N") never counts: when in doubt the key is the task's own.
+# Every form is matched case-insensitively (host, path, pull/issues segment and
+# words alike), as the repository comparison below is lower-cased.
 _VERB_ISSUE_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement(?:s|ed)?)\s*:?\s+"
     r"(?:issue\s+)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b",
     re.IGNORECASE,
 )
-_ISSUE_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)")
-_PULL_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+_ISSUE_URL_RE = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)", re.IGNORECASE
+)
+_PULL_URL_RE = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)", re.IGNORECASE
+)
 _PULL_WORD_RE = re.compile(
     r"\b(?:PR|pull\s+request)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#?(\d+)\b",
     re.IGNORECASE,

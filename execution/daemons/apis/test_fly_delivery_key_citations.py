@@ -84,6 +84,37 @@ def test_issue_forms_decide_the_key(text):
     assert build_delivery.issue_key({"description": text}, REPO) == (REPO, 77)
 
 
+# Every form reads case the same way, as the repository comparison does
+# (PR review, round 2). RED before the fix: the issue and pull URL patterns
+# were case-sensitive, so "GitHub.com/.../Pull/77" did not exclude 77.
+_UPPER = REPO.upper()
+
+
+@pytest.mark.parametrize("text", [
+    f"Closes {REPO}#77 (see HTTPS://GITHUB.COM/{_UPPER}/PULL/77)",
+    f"Closes {REPO}#77 (see https://GitHub.com/{REPO}/Pull/77)",
+    f"Closes {REPO}#77 (see https://github.com/{_UPPER}/pull/77)",
+    f"Closes {REPO}#77 (pr #77 was the first attempt)",
+    f"Closes {REPO}#77 (Pr {_UPPER}#77 was the first attempt)",
+    f"Closes {REPO}#77 (PULL REQUEST 77 was the first attempt)",
+    f"Closes {REPO}#77 (Pull Request {_UPPER}#77 was the first attempt)",
+])
+def test_pull_request_forms_exclude_in_any_case(text):
+    assert build_delivery.issue_key({"description": text}, REPO) is None
+
+
+@pytest.mark.parametrize("text", [
+    f"CLOSES {_UPPER}#77",
+    f"fixes {_UPPER}#77",
+    f"Resolved {REPO.title()}#77",
+    f"IMPLEMENTS ISSUE {REPO}#77",
+    f"HTTPS://GITHUB.COM/{_UPPER}/ISSUES/77",
+    f"https://GitHub.com/{REPO.title()}/Issues/77",
+])
+def test_issue_forms_count_in_any_case(text):
+    assert build_delivery.issue_key({"description": text}, REPO) == (REPO, 77)
+
+
 def test_issue_form_plus_pr_citations_keeps_the_issue():
     text = f"Implement {REPO}#12, following the pattern in PR {REPO}#77 and {URL}/pull/78"
     assert build_delivery.issue_key({"body": text}, REPO) == (REPO, 12)
