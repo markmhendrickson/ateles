@@ -3750,6 +3750,66 @@ def _malformed_error(what: str, field: str) -> str:
     return f"{what}: malformed response ({field})"
 
 
+# A page check vouches for each runner event's envelope, not for what is inside
+# it. The timeline also converts harness_event fields: it hashes, parses and
+# stringifies them. An event whose field has the wrong shape must make its read
+# a source error with a gap, never raise out of the tool and never be dropped or
+# misread in silence. A field that is absent is not malformed.
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+_HARNESS_SCALAR_FIELDS = (
+    "task_entity_id", "event_type", "tool_name", "agent_sub", "success",
+    "output_summary", "provider", "duration_ms", "subject_ref", "summary", "handler",
+)
+_HARNESS_TIME_FIELDS = ("event_at", "occurred_at")
+
+
+def _fields_problem(
+    fields: Any, scalars: tuple[str, ...] = (), times: tuple[str, ...] = (), where: str = "fields"
+) -> str | None:
+    """The field of *fields* the timeline cannot convert; None when all convert."""
+    if not isinstance(fields, dict):
+        return f"{where} (not an object)"
+    for name in scalars + times:
+        if not isinstance(fields.get(name), _SCALAR_TYPES):
+            return f"{where}.{name} (not a scalar)"
+    for name in times:
+        value = fields.get(name)
+        if value not in (None, "") and _parse_ts(value) is None:
+            return f"{where}.{name} (not a timestamp)"
+    return None
+
+
+def _harness_entity_problem(entity: dict) -> str | None:
+    """A task-linked harness_event entity the timeline cannot convert."""
+    snapshot = entity.get("snapshot")
+    if snapshot is not None and not isinstance(snapshot, dict):
+        return "snapshot (not an object)"
+    inner = (snapshot or {}).get("snapshot")
+    if inner is not None and not isinstance(inner, dict):
+        return "snapshot.snapshot (not an object)"
+    return _fields_problem(
+        _snapshot_of(entity), _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS, where="snapshot"
+    ) or _fields_problem(
+        entity, ("last_observation_id",), ("last_observation_at",), where="entity"
+    )
+
+
+def _harness_observation_problem(obs: dict) -> str | None:
+    """A harness_event observation the timeline cannot convert. `observed_at` must
+    be a timestamp: it places the row in time, and a row with none would be
+    dropped or misplaced."""
+    problem = _fields_problem(obs, ("id", "entity_id", "idempotency_key"), where="observation")
+    if problem:
+        return problem
+    if not isinstance(obs.get("observed_at"), str) or _parse_ts(obs["observed_at"]) is None:
+        return "observation.observed_at (missing or not a timestamp)"
+    fields = obs.get("fields")
+    return _fields_problem(
+        {} if fields is None else fields, _HARNESS_SCALAR_FIELDS, _HARNESS_TIME_FIELDS
+    )
+
+
 def _observations_of(
     entity_id: str, *, since: str | None = None, max_rows: int = 1000
 ) -> tuple[list[dict] | None, str | None, bool]:
@@ -3796,7 +3856,7 @@ def _obs_count(entity_type: str, since: str) -> int | None:
 
 
 def _scan_type_window(
-    entity_type: str, start: datetime, end: datetime, max_scan: int
+    entity_type: str, start: datetime, end: datetime, max_scan: int, row_problem=None
 ) -> dict:
     """Every observation of *entity_type* with start <= observed_at <= end.
 
@@ -3804,6 +3864,9 @@ def _scan_type_window(
     newest first. So count what is newer than `end`, skip that many rows, and
     read forward from there to the start of the window. That reads the window
     and not the days of traffic after it.
+
+    *row_problem*, when given, judges every row read: a row it rejects fails
+    the read rather than being dropped or misplaced.
     """
     start_iso = _iso(start)
     n_start = _obs_count(entity_type, start_iso)
@@ -3847,11 +3910,24 @@ def _scan_type_window(
                 ),
             }
         ended = _observation_read_ends(data, offset, limit)
+        page_offset = offset
         scanned += len(batch)
         offset += len(batch)
         for obs in batch:
             at = _parse_ts(obs.get("observed_at"))
-            if at is not None and start <= at <= end:
+            in_window = at is not None and start <= at <= end
+            # A row that cannot be placed in time cannot be ruled out of the
+            # window, so a judged scan fails on it wherever it sits.
+            problem = row_problem(obs) if row_problem and (in_window or at is None) else None
+            if problem:
+                return {
+                    "rows": rows,
+                    "error": _malformed_error(
+                        f"{entity_type} observation {obs.get('id')} on the page at offset {page_offset}",
+                        problem,
+                    ),
+                }
+            if in_window:
                 rows.append(obs)
         if ended:
             complete = True
@@ -3890,6 +3966,9 @@ def _task_harness_events(task_id: str) -> tuple[list[dict] | None, str | None]:
             if entity_id in seen:
                 return None, "harness_event entities: id repeated across pages"
             seen.add(entity_id)
+            problem = _harness_entity_problem(entity)
+            if problem:
+                return None, _malformed_error(f"harness_event entity {entity_id}", problem)
             fields = _snapshot_of(entity)
             if fields.get("task_entity_id") != task_id:
                 return None, f"harness_event entity {entity_id}: task filter mismatch"
@@ -4226,7 +4305,9 @@ class _TimelineBuilder:
             scan = {"rows": [], "error": None}
         else:
             start, end = bounds
-            scan = _scan_type_window("harness_event", start, end, TIMELINE_MAX_SCAN)
+            scan = _scan_type_window(
+                "harness_event", start, end, TIMELINE_MAX_SCAN, _harness_observation_problem
+            )
             self.window = {
                 "start": _iso(start),
                 "end": _iso(end),
