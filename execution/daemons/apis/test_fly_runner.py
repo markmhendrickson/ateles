@@ -5524,6 +5524,175 @@ def test_build_job_accepts_a_seated_read_only_panel_lens(fly_env, seam, claude_l
     assert launched == [provider] and result.ok
 
 
+# ── Codex review network: Fly --github-read jobs only ───────────────────────
+
+NETWORK = "sandbox_workspace_write.network_access=true"
+
+
+def _review_pr_by(monkeypatch, author, head="owner/repo", base="owner/repo"):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login",
+                        lambda identity: "ateles-pr-opener[bot]")
+    reads = []
+
+    def read(repo, number):
+        reads.append((repo, number))
+        return {"number": number, "user": {"login": author},
+                "head": {"repo": {"full_name": head}},
+                "base": {"repo": {"full_name": base}}}
+
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", read)
+    return reads
+
+
+def _read_review_dispatch(monkeypatch, *, runner="fly", **kw):
+    """A Codex run as dispatch_role --github-read hands it to run_skill: no
+    delivery contract, an empty token ("mint the read class at launch"), the
+    repository. Returns the build_job keywords (or None) and the result."""
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    seen: dict = {}
+    real = fly_runner.build_job
+
+    def spy(**kwargs):
+        seen["kwargs"] = kwargs
+        return real(**kwargs)
+
+    monkeypatch.setattr(fly_runner, "build_job", spy)
+    kw.setdefault("github_token", "")
+    result = asyncio.run(skill_runner._run_skill_once(
+        "lanius", "review the PR", provider="codex", role="lanius", model="m",
+        runner=runner, repository="owner/repo", cwd=None, **kw))  # fmt: skip
+    return seen.get("kwargs"), result
+
+
+def _launch_capture(monkeypatch):
+    executor, _, _ = make_executor(FakeFly())
+    launched = []
+
+    async def run(job):
+        launched.append(job)
+        return 0, b"VERDICT\n", b""
+
+    monkeypatch.setattr(executor, "run", run)
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    return launched
+
+
+def _fly_argv(monkeypatch, fake_exec, codex_review_pr):
+    """The argv a Fly read job launches with, for *codex_review_pr*."""
+    launched = _launch_capture(monkeypatch)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        _, result = _read_review_dispatch(monkeypatch, codex_review_pr=codex_review_pr)
+    assert result.ok and len(launched) == 1
+    assert fly_runner.job_takes_read_token(launched[0])
+    return launched[0].argv
+
+
+@pytest.mark.parametrize("author", [
+    "operator-test", "ateles-agent", "neotoma-agent", "ateles-pr-opener[bot]"])
+@pytest.mark.parametrize("review_pr", ["owner/repo#17", "17"])
+def test_a_fly_read_review_by_an_allowed_author_launches_with_network(
+        fly_env, seam, monkeypatch, author, review_pr):  # fmt: skip
+    """The effect: the argv the Fly job launches with carries the override."""
+    _, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    reads = _review_pr_by(monkeypatch, author)
+    launched = _launch_capture(monkeypatch)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        kwargs, result = _read_review_dispatch(monkeypatch, codex_review_pr=review_pr)
+    assert result.ok and len(launched) == 1
+    job = launched[0]
+    assert fly_runner.job_takes_read_token(job)
+    assert NETWORK not in kwargs["cmd"]  # the command it was built from had none
+    assert NETWORK in job.argv
+    assert reads == [("owner/repo", 17)]
+
+
+@pytest.mark.parametrize(("author", "head", "base"), [
+    ("stranger", "owner/repo", "owner/repo"),          # author not allowed
+    ("ateles-agent", "fork/repo", "owner/repo"),       # head is a fork
+    ("ateles-agent", "other/repo", "other/repo"),      # not the job's repository
+])
+def test_a_fly_read_review_failing_the_pr_checks_launches_without_network(
+        fly_env, seam, monkeypatch, author, head, base):  # fmt: skip
+    _, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    _review_pr_by(monkeypatch, author, head, base)
+    baseline = _fly_argv(monkeypatch, fake_exec, None)
+    argv = _fly_argv(monkeypatch, fake_exec, "owner/repo#17")
+    assert argv == baseline and NETWORK not in argv
+
+
+def test_a_fly_read_review_whose_pr_read_fails_launches_without_network(
+        fly_env, seam, monkeypatch):  # fmt: skip
+    _, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    _review_pr_by(monkeypatch, "ateles-agent")
+
+    def failed(repo, number):
+        raise RuntimeError("GET -> HTTP 502")
+
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", failed)
+    baseline = _fly_argv(monkeypatch, fake_exec, None)
+    argv = _fly_argv(monkeypatch, fake_exec, "owner/repo#17")
+    assert argv == baseline and NETWORK not in argv
+
+
+def test_a_fly_codex_run_without_the_read_flag_is_unchanged(fly_env, seam, monkeypatch):
+    """No --github-read (codex_review_pr unset): the argv is the built argv and
+    no PR is read, exactly as on main."""
+    _, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    reads = _review_pr_by(monkeypatch, "ateles-agent")
+    assert NETWORK not in _fly_argv(monkeypatch, fake_exec, None)
+    assert reads == []
+
+
+@pytest.mark.parametrize("delivery", [False, True])
+def test_a_local_run_spawns_the_same_command_as_main(fly_env, seam, monkeypatch, delivery):
+    """A local run (read or delivery) spawns the same argv whether or not the
+    review PR is passed; only the delivery contract opens network, as on main.
+    No PR is read."""
+    spawned, fake_exec = seam
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-0009")
+    reads = _review_pr_by(monkeypatch, "ateles-agent")
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: pytest.fail("Fly reached"))
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        for review_pr in (None, "owner/repo#17"):
+            _, result = _read_review_dispatch(
+                monkeypatch, runner="local", codex_review_pr=review_pr,
+                github_token="local-scoped-token", include_github_contract=delivery)
+            assert result.ok
+    # Each run gets its own scratch directory; everything else must match.
+    same = [["<scratch>" if "apis_work_" in a else a for a in cmd] for cmd in spawned]
+    assert len(same) == 2 and same[0] == same[1]
+    assert (NETWORK in spawned[0]) is delivery
+    assert reads == []
+
+
+def test_job_takes_read_token_only_for_a_plain_github_job():
+    base = dict(run_id="r", role="lanius", provider="codex", repository="owner/repo",
+                argv=[], stdin=b"", timeout=60)
+    assert fly_runner.job_takes_read_token(fly_runner.FlyJob(**base, needs_github=True))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(**base, needs_github=False))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(
+        **base, needs_github=True, github_delivery_contract=True))
+    assert not fly_runner.job_takes_read_token(fly_runner.FlyJob(
+        **base, needs_github=True, delivery={"branch": "b"}))
+
+
+def test_with_codex_network_inserts_once_after_the_workspace_sandbox():
+    argv = ["codex", "exec", "--sandbox", "workspace-write", "--ephemeral", "-"]
+    opened = fly_runner.with_codex_network(argv)
+    assert opened == ["codex", "exec", "--sandbox", "workspace-write", "-c", NETWORK,
+                      "--ephemeral", "-"]
+    assert fly_runner.with_codex_network(opened) == opened
+    for other in (["codex", "exec", "--sandbox", "danger-full-access", "-"],
+                  ["codex", "exec", "-"]):
+        assert fly_runner.with_codex_network(other) == other
+
+
 def test_a_seated_lens_whose_role_has_no_neotoma_identity_stays_off_fly(
         fly_env, seam, claude_login, monkeypatch):  # fmt: skip
     # Kept safety rule: the shared daemon bearer never leaves the Mac, so a

@@ -3022,6 +3022,118 @@ def _delivery_failure_reason(*texts: str) -> str | None:
 INFERENCE_ONLY_PROVIDER = "claude"
 
 
+# Codex review network on Fly (the dispatch_role --github-read path only).
+# The swarm's shared machine accounts whose pull requests a Fly review job may
+# read with network on. Kept a subset of swarm_dispatch's bot logins by a test.
+CODEX_REVIEW_NETWORK_AGENT_LOGINS: frozenset[str] = frozenset({
+    "ateles-agent",
+    "neotoma-agent",
+})
+
+# `owner/name` only, checked by splitting rather than a backtracking regex so the
+# repository's regex-complexity sweep has nothing to flag. Each part is bounded
+# well above GitHub's own owner and name limits; anything else denies network.
+_REVIEW_REPOSITORY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+)
+_REVIEW_REPOSITORY_PART_MAX = 100
+
+
+def _is_review_repository(repository: object) -> bool:
+    """True only for a well-formed ``owner/name`` repository slug."""
+    if not isinstance(repository, str):
+        return False
+    parts = repository.split("/")
+    return len(parts) == 2 and all(
+        part not in {"", ".", ".."}
+        and len(part) <= _REVIEW_REPOSITORY_PART_MAX
+        and all(ch in _REVIEW_REPOSITORY_CHARS for ch in part)
+        for part in parts
+    )
+
+
+def _review_pr_number(repository: str, review_pr: object) -> int | None:
+    """The number in ``<n>`` or ``<repository>#<n>`` (n positive, no leading
+    zero), else None."""
+    if not isinstance(review_pr, str):
+        return None
+    digits = review_pr
+    if "#" in review_pr:
+        prefix = repository + "#"
+        if not review_pr.startswith(prefix):
+            return None
+        digits = review_pr[len(prefix):]
+    if not 0 < len(digits) <= 18 or digits[0] == "0":
+        return None
+    if not all(ch in "0123456789" for ch in digits):
+        return None
+    return int(digits)
+
+
+def _review_pr_metadata(repository: str, number: int) -> dict:
+    """Read one PR with the existing reviewer App, never a dispatch's own token."""
+    token = _github_app_token.installation_token(repository)
+    return fly_runner._github_request("GET", f"/repos/{repository}/pulls/{number}", token)
+
+
+def _review_pr_opener_login() -> str:
+    """The swarm's PR-opener App login, or "" when it cannot be resolved."""
+    try:
+        login = _github_app_token.identity_bot_login(_github_app_token.PR_OPENER_IDENTITY)
+    except Exception:  # noqa: BLE001 — an unresolvable identity admits nobody
+        return ""
+    return login.strip() if isinstance(login, str) else ""
+
+
+def _codex_review_network(
+    *, job_read_class: bool, repository: object, review_pr: object
+) -> tuple[bool, str]:
+    """Whether a Fly read-only review job's Codex sandbox gets network.
+
+    Consulted only for a Codex job on the Fly executor that dispatch_role
+    launched with --github-read. Network is on only when the job holds the
+    minted read-class token, names one pull request in a well-formed
+    repository, the PR read succeeds, head and base are that repository, and
+    the author is the configured operator, a swarm agent account or the
+    PR-opener App. Anything missing, malformed or unreadable leaves it off.
+    """
+    if not job_read_class:
+        return False, "the job's GitHub token is not the minted read class"
+    if not _is_review_repository(repository):
+        return False, "repository is missing or malformed"
+    pr_number = _review_pr_number(repository, review_pr)
+    if pr_number is None:
+        return False, "one pull request was not named"
+    try:
+        pr = _review_pr_metadata(repository, pr_number)
+    except Exception:  # noqa: BLE001 — read and credential errors both deny
+        return False, "pull request read failed"
+    if not isinstance(pr, dict) or pr.get("number") != pr_number:
+        return False, "pull request read was incomplete"
+    author, head, base = pr.get("user"), pr.get("head"), pr.get("base")
+    if not all(isinstance(item, dict) for item in (author, head, base)):
+        return False, "pull request read was incomplete"
+    head_repo, base_repo = head.get("repo"), base.get("repo")
+    if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+        return False, "pull request read was incomplete"
+    head_name = head_repo.get("full_name")
+    base_name = base_repo.get("full_name")
+    login = author.get("login")
+    if not all(isinstance(value, str) and value for value in (head_name, base_name, login)):
+        return False, "pull request read was incomplete"
+    if head_name.lower() != base_name.lower() or base_name.lower() != repository.lower():
+        return False, "pull request comes from a different repository"
+    allowed = {name.lower() for name in CODEX_REVIEW_NETWORK_AGENT_LOGINS}
+    operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
+    if operator:
+        allowed.add(operator.lower())
+    if login.lower() not in allowed:
+        opener = _review_pr_opener_login()
+        if not opener or login.lower() != opener.lower():
+            return False, "pull request author is not allowed"
+    return True, "allowed same-repository pull request"
+
+
 def _provider_command(
     provider: str,
     binary: str,
@@ -3371,6 +3483,7 @@ async def _run_skill_once(
     github_token: str | None = None,
     include_github_contract: bool = False,
     github_read_only: bool = False,
+    codex_review_pr: object = None,
     cwd: str | None = None,
     owns_pending_gate: bool = False,
     command_wrapper: list[str] | None = None,
@@ -4466,6 +4579,21 @@ async def _run_skill_once(
             _fly_disabled = True
         else:
             timeout = _fly_job.timeout  # the Fly-only timeout build_job resolved
+            if provider == "codex" and codex_review_pr is not None:
+                # The one place a Fly read-only review job's Codex network is
+                # decided. Any failure leaves the argv, and network, as built.
+                try:
+                    _review_net, _review_reason = await asyncio.to_thread(
+                        _codex_review_network,
+                        job_read_class=fly_runner.job_takes_read_token(_fly_job),
+                        repository=repository, review_pr=codex_review_pr,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _review_net, _review_reason = False, f"decision failed ({type(exc).__name__})"
+                log.info("[apis] codex review network on Fly %s: %s",
+                         "enabled" if _review_net else "disabled", _review_reason)
+                if _review_net:
+                    _fly_job.argv = fly_runner.with_codex_network(_fly_job.argv)
 
     def _fly_refusal_or_fallback(
         reason: str, provider_specific: bool = False, never_local: bool = False
@@ -5293,6 +5421,7 @@ async def run_skill(
     github_token: str | None = None,
     include_github_contract: bool = False,
     github_read_only: bool = False,
+    codex_review_pr: object = None,
     cwd: str | None = None,
     provider: str | None = None,
     preferred_provider: str | None = None,
@@ -5346,6 +5475,11 @@ async def run_skill(
     (contents and pull requests, read-only) and never the delivery contract,
     even when include_github_contract=True. include_github_contract keeps its
     local meaning (prompt contract, Codex network). No effect on a local run.
+
+    ``codex_review_pr``: set only by dispatch_role's --github-read path (the
+    ``--pr`` value). A Codex job launched on Fly with it may get sandbox
+    network, decided by ``_codex_review_network``; a local run, and every
+    caller that leaves it None, is unchanged.
 
     ``resolved_tier``: a tier the caller already resolved (and, for a caller
     that enforces a ceiling, already checked). It is used as-is for every
@@ -5567,6 +5701,7 @@ async def run_skill(
             github_token=github_token,
             include_github_contract=include_github_contract,
             github_read_only=github_read_only,
+            codex_review_pr=codex_review_pr,
             cwd=cwd,
             owns_pending_gate=deny_correct,
             command_wrapper=command_wrapper,
