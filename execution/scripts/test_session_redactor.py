@@ -823,7 +823,7 @@ def test_a_non_passing_session_is_counted_and_nothing_is_written(
         session.write_text("{not json\n", encoding="utf-8")
     else:
 
-        def boom(obj, counts):
+        def boom(obj, counts, harness="unknown"):
             raise RuntimeError("synthetic")
 
         monkeypatch.setattr(sr, "_walk_redact", boom)
@@ -837,7 +837,7 @@ def test_an_interrupted_run_leaves_the_filesystem_unchanged(tmp_path, monkeypatc
     _claude_session(home)
     before = snapshot(tmp_path)
 
-    def interrupt(obj, counts):
+    def interrupt(obj, counts, harness="unknown"):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(sr, "_walk_redact", interrupt)
@@ -1659,23 +1659,33 @@ def test_a_key_in_an_exempt_field_is_still_caught_by_pass_one(field_name, secret
     assert sr.second_pass(secret, structural_id=True).startswith("residual_")
 
 
-@pytest.mark.parametrize(
-    "prefix", ["msg_vrtx_", "req_vrtx_", "msg_bdrk_", "toolu_bdrk_"]
-)
-def test_vertex_and_bedrock_ids_are_exempt_at_structural_places(prefix):
-    value = prefix + _rand62(random.Random(5), 24)
-    assert sr.second_pass(value) == "high_entropy"
-    line = {"type": "assistant", "requestId": value, "message": {"id": value}}
-    exempt = [text for text, structural in sr._structural_strings(line) if structural]
-    assert exempt == [value, value]
-    assert sr.second_pass(value, structural_id=True) is None
+@pytest.mark.parametrize("segment", ["vrtx", "bdrk"])
+def test_vertex_and_bedrock_ids_are_exempt_at_structural_places(segment):
+    rng = random.Random(0)
+    request = f"req_{segment}_" + _rand62(rng, 24)
+    message = f"msg_{segment}_" + _rand62(rng, 24)
+    tool = f"toolu_{segment}_" + _rand62(rng, 24)
+    for value in (request, message, tool):
+        assert sr.second_pass(value) == "high_entropy"
+    line = {
+        "type": "assistant",
+        "requestId": request,
+        "message": {
+            "id": message,
+            "content": [{"type": "tool_use", "id": tool, "name": "Read", "input": {}}],
+        },
+    }
+    exempt = {text for text, structural in sr._structural_strings(line, "claude") if structural}
+    assert exempt == {request, message, tool}
+    assert sr.second_pass(request, structural_id=True) is None
 
 
-def test_a_provider_id_shaped_token_in_an_exempt_field_is_still_caught():
+def test_a_token_in_an_id_field_is_not_id_shaped_and_is_still_caught():
     token = CANARIES["github_token"]
-    assert sr._is_structural_id("id", token)  # the shape alone would exempt it
+    line = {"type": "assistant", "message": {"id": token}}
+    assert not any(structural for _, structural in sr._structural_strings(line, "claude"))
     counts = sr.Counter()
-    sr._walk_redact({"message": {"id": token}}, counts)
+    sr._walk_redact(line, counts, "claude")
     assert counts["github_token"] == 1
 
 
@@ -1831,7 +1841,7 @@ def _usage_lines() -> list[str]:
                             "reasoning_output_tokens": 120,
                             "total_tokens": 9300,
                         },
-                        "last_token_usage": {"input_tokens": 50, "total_tokens": 60.5},
+                        "last_token_usage": {"input_tokens": 50, "total_tokens": 60},
                     },
                 },
             }
@@ -1841,14 +1851,14 @@ def _usage_lines() -> list[str]:
 
 def test_token_usage_counts_are_not_secrets(tmp_path):
     home = make_layout(tmp_path)
-    write(
-        home / ".claude" / "projects" / "proj" / "usage001-counts.jsonl",
-        _usage_lines(),
-    )
+    claude_usage, codex_usage = _usage_lines()
+    write(home / ".claude" / "projects" / "proj" / "usage001-counts.jsonl", [claude_usage])
+    write(home / ".codex" / "sessions" / "rollout-usage002.jsonl", [codex_usage])
     report = run_unchanged(tmp_path, [home])
-    bucket = report["harnesses"]["claude"]
-    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
-    assert bucket["redactions_by_kind"].get("env_secret", 0) == 0
+    for harness in ("claude", "codex"):
+        bucket = report["harnesses"][harness]
+        assert (bucket["passed"], bucket["quarantined"]) == (1, 0), harness
+        assert bucket["redactions_by_kind"].get("env_secret", 0) == 0, harness
 
 
 @pytest.mark.parametrize(
@@ -1869,3 +1879,207 @@ def test_values_under_secret_names_other_than_usage_counts_still_count(obj):
     assert counts["env_secret"] == 1
     assert sr._residual_secret_value(obj)
     assert not sr._residual_secret_value(clean)
+
+
+# ---------------------------------------------------------------------------
+# Exemptions are an explicit list by harness, record or block type, field and
+# value shape: everything else is judged as before.
+# ---------------------------------------------------------------------------
+
+_CLAUDE_FILE = (".claude", "projects", "proj", "hole0001-session.jsonl")
+_CODEX_FILE = (".codex", "sessions", "rollout-hole0002.jsonl")
+_UNKNOWN_FILE = ("elsewhere", "hole0003-session.jsonl")
+
+
+def _run_one(tmp_path, where: tuple, line: dict) -> dict:
+    home = make_layout(tmp_path)
+    path = home.joinpath(*where)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write(path, [json.dumps(line)])
+    report = run_unchanged(tmp_path, [home] if where != _UNKNOWN_FILE else [path])
+    (bucket,) = report["harnesses"].values()
+    return bucket
+
+
+def _claude_usage(usage: dict, record: str = "assistant") -> dict:
+    return {
+        "type": record,
+        "message": {"content": [{"type": "text", "text": "done"}], "usage": usage},
+    }
+
+
+def _codex_usage(block: str, usage: dict) -> dict:
+    return {
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {block: usage}},
+    }
+
+
+def _usage_holes() -> dict[str, tuple[tuple, dict]]:
+    """A count where the harness does NOT write one; each must still count."""
+    count = {"input_tokens": 12345}
+    return {
+        # Hole 1: a usage-shaped object stored under a secret-like name.
+        "under_secret_name": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"api_key": dict(count)}},
+        ),
+        "usage_under_secret_name": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "secret": {"message": {"usage": dict(count)}}},
+        ),
+        "codex_block_under_secret_name": (
+            _CODEX_FILE,
+            {
+                "type": "event_msg",
+                "payload": {"type": "token_count", "api_key": {"total_token_usage": dict(count)}},
+            },
+        ),
+        # The right block on the wrong record type.
+        "claude_user_record": (_CLAUDE_FILE, _claude_usage(dict(count), "user")),
+        "codex_other_event": (
+            _CODEX_FILE,
+            {"type": "event_msg", "payload": {"type": "agent_message", "info": {"total_token_usage": dict(count)}}},
+        ),
+        # A usage block inside tool input.
+        "tool_input": (
+            _CLAUDE_FILE,
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "x", "input": {"usage": dict(count)}}
+                    ]
+                },
+            },
+        ),
+        # The right shape from the other harness, or from no known harness.
+        "claude_shape_in_codex_file": (_CODEX_FILE, _claude_usage(dict(count))),
+        "codex_shape_in_claude_file": (_CLAUDE_FILE, _codex_usage("total_token_usage", dict(count))),
+        "claude_shape_unknown_harness": (_UNKNOWN_FILE, _claude_usage(dict(count))),
+        # A field the list does not name, and values of the wrong shape.
+        "unlisted_field": (_CLAUDE_FILE, _claude_usage({"apikey_tokens": 5})),
+        "string_value": (_CLAUDE_FILE, _claude_usage({"input_tokens": "CANARYenvsecret"})),
+        "negative_value": (_CLAUDE_FILE, _claude_usage({"output_tokens": -4})),
+        "float_value": (_CODEX_FILE, _codex_usage("last_token_usage", {"total_tokens": 60.5})),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_usage_holes()))
+def test_a_count_outside_a_listed_usage_block_still_counts(tmp_path, case):
+    where, line = _usage_holes()[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert bucket["redactions_by_kind"].get("env_secret", 0) == 1
+    assert (bucket["passed"], bucket["quarantined"]) == (1, 0)
+
+
+def test_usage_counts_are_exempt_only_for_listed_rows():
+    # The instrument: without the matching harness the same lines count.
+    claude_usage, codex_usage = (json.loads(line) for line in _usage_lines())
+    for line, harness in ((claude_usage, "claude"), (codex_usage, "codex")):
+        counts = sr.Counter()
+        sr._walk_redact(line, counts, harness)
+        assert counts["env_secret"] == 0, harness
+        counts = sr.Counter()
+        sr._walk_redact(line, counts, "cursor")
+        assert counts["env_secret"] > 0, harness
+    for row in sr.USAGE_COUNTS:
+        assert row.harness in ("claude", "codex")
+        assert row.shape(3) and not row.shape(True) and not row.shape("3")
+        assert not row.shape(-1) and not row.shape(1.5)
+
+
+def _id_holes(ids: dict) -> dict[str, tuple[tuple, dict]]:
+    """An id or blob where the harness does NOT write one; each must quarantine."""
+
+    def claude_blocks(record: str, *blocks) -> dict:
+        return {"type": record, "message": {"content": list(blocks)}}
+
+    def codex_item(payload: dict) -> dict:
+        return {"type": "response_item", "payload": payload}
+
+    return {
+        # Hole 2: an identifier in an ordinary block.
+        "text_block_id": (
+            _CLAUDE_FILE,
+            claude_blocks("assistant", {"type": "text", "text": "ok", "id": ids["tool_use"]}),
+        ),
+        "unknown_block_type": (
+            _CLAUDE_FILE,
+            claude_blocks(
+                "assistant",
+                {"type": "mystery_block", "id": ids["tool_use"], "signature": ids["signature"]},
+            ),
+        ),
+        "block_without_type": (
+            _CLAUDE_FILE,
+            claude_blocks("assistant", {"id": ids["tool_use"]}),
+        ),
+        "tool_use_signature": (
+            _CLAUDE_FILE,
+            claude_blocks(
+                "assistant",
+                {"type": "tool_use", "id": "t1", "name": "x", "input": {}, "signature": ids["signature"]},
+            ),
+        ),
+        "thinking_id": (
+            _CLAUDE_FILE,
+            claude_blocks("assistant", {"type": "thinking", "thinking": "hm", "id": ids["tool_use"]}),
+        ),
+        "tool_result_on_assistant_record": (
+            _CLAUDE_FILE,
+            claude_blocks("assistant", {"type": "tool_result", "tool_use_id": ids["tool_use"]}),
+        ),
+        "request_id_on_user_record": (
+            _CLAUDE_FILE,
+            {"type": "user", "requestId": ids["request"]},
+        ),
+        "message_id_wrong_prefix": (
+            _CLAUDE_FILE,
+            {"type": "assistant", "message": {"id": ids["call"]}},
+        ),
+        "codex_message_call_id": (
+            _CODEX_FILE,
+            codex_item({"type": "message", "call_id": ids["call"]}),
+        ),
+        "codex_function_call_encrypted": (
+            _CODEX_FILE,
+            codex_item({"type": "function_call", "name": "x", "encrypted_content": ids["encrypted"]}),
+        ),
+        "codex_reasoning_signature_base64": (
+            # encrypted_content's shape is base64url; standard base64 is not it.
+            _CODEX_FILE,
+            codex_item({"type": "reasoning", "encrypted_content": ids["signature"] + "+/"}),
+        ),
+        # The right place from the other harness, or from no known harness.
+        "claude_ids_in_codex_file": (
+            _CODEX_FILE,
+            {"type": "assistant", "requestId": ids["request"]},
+        ),
+        "codex_ids_in_claude_file": (
+            _CLAUDE_FILE,
+            codex_item({"type": "function_call", "name": "x", "call_id": ids["call"]}),
+        ),
+        "claude_ids_unknown_harness": (
+            _UNKNOWN_FILE,
+            {"type": "assistant", "requestId": ids["request"]},
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_id_holes(_ids())))
+def test_an_id_outside_a_listed_field_still_quarantines(tmp_path, case):
+    where, line = _id_holes(_ids())[case]
+    bucket = _run_one(tmp_path, where, line)
+    assert (bucket["passed"], bucket["quarantined"]) == (0, 1)
+    assert bucket["quarantine_kinds"] == {"high_entropy": 1}
+    assert bucket["structural_ids_exempted"] == 0
+
+
+def test_every_structural_row_names_a_harness_record_and_field():
+    for row in sr.STRUCTURAL_IDS:
+        assert row.harness in ("claude", "codex")
+        assert row.record, row
+        assert row.field and callable(row.shape)
+        if row.container == ("message", "content"):
+            assert row.block_type, row
