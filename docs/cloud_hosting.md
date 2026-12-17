@@ -25,6 +25,94 @@ Later accepted rulings use a single login machine per provider, stopped between
 jobs, including Claude. Earlier per-job Claude and API-key recommendations
 must not be treated as the current activation instructions.
 
+## Sensitive data on Fly runs
+
+These are admission rules for a run that could carry a private record. The
+operator's 2026-11-25 ruling permits private data classes only after these
+rules exist; client personal data additionally waits for the client agreement.
+An undocumented provider or machine region is **not yet ruled** and is refused.
+This section records current implementation separately from the required rule;
+its presence alone does not establish that a private-record run is safe to send.
+
+### Masking
+
+Identity numbers, account numbers and card numbers must be masked in every
+output returned by or logged for a run, including result records, delivery
+descriptions and diagnostic output.
+
+Enforced today: no, by `deploy/fly-runner/run_job.py` `scrub` and `build_record`.
+They replace exact job-secret values and several encodings, but do not detect
+these number classes in arbitrary record content.
+
+### Logs
+
+Job logs must carry no content of private records; only identifiers, sizes and
+statuses may appear.
+
+Enforced today: partly, by `deploy/fly-runner/run_job.py` `main` and
+`execution/daemons/apis/fly_runner.py`. The normal runner summary prints a run
+id, role, provider, exit/status and byte counts, not CLI output. Other runner
+diagnostics and error paths have no general private-record-content filter; the
+result record still stores scrubbed stdout and a stderr tail.
+
+### Volume
+
+Private working copies must be on storage wiped when the run ends; refusal or
+cleanup failure must leave the next run unable to read them. A persistent
+provider login volume must never be used for private working copies.
+
+Enforced today: partly, by `deploy/fly-runner/run_job.py` `delete_job_dir`,
+`main` and `_end_delivery`, and `deploy/fly-runner/repo_delivery.py`
+`prepare_work` and `remove_work`. Job files are deleted before the CLI starts;
+the temporary home is removed in `finally`; delivery work is cleared before
+and after a job. Deletion errors can leave material behind, the job files
+initially reside in the machine config, and there is no proven wipe or source
+custody boundary for private record copies outside these paths.
+
+### Providers and regions
+
+A provider and the Fly machine region may read a data class only when both
+have a recorded ruling for that class. A missing ruling refuses dispatch.
+The 2026-11-25 class-level ruling did not name providers or regions; the table
+therefore grants none.
+
+| Data class | Model providers allowed to read it | Machine regions allowed to hold it |
+|---|---|---|
+| Finances and tax | Not yet ruled; refuse | Not yet ruled; refuse |
+| Health | Not yet ruled; refuse | Not yet ruled; refuse |
+| Recordings and transcripts | Not yet ruled; refuse | Not yet ruled; refuse |
+| Personal contacts and messages | Not yet ruled; refuse | Not yet ruled; refuse |
+| Client data | Not allowed until the client agreement; then provider ruling required | Not allowed until the client agreement; then region ruling required |
+| Credentials | Never | Never |
+
+Enforced today: no, by `execution/daemons/apis/fly_runner.py` `build_job` and
+`FlyConfig`. They select a configured provider and `APIS_FLY_REGION`, but have
+no per-data-class permission table or client-agreement check. The existing
+job-credential path is not permission to send a credential as record content.
+
+### Standing holds
+
+A task hold or `agent_policy` hold, such as “nothing goes to a named
+recipient”, must be carried into the run brief verbatim and must refuse a send
+step to that recipient.
+
+Enforced today: no, by `execution/daemons/apis/dispatch_role.py` task-file
+loading and `execution/daemons/apis/fly_runner.py` `_limit_job_rules`. The
+dispatcher reads a supplied task brief, but does not independently retrieve
+and preserve task holds. The Fly rule filter replaces the full policy block
+with the reviewed short cloud rule set, so a hold in an unlisted policy is not
+guaranteed to reach the job. No send-step check interprets such a hold.
+
+### Stored record bodies in briefs
+
+Dispatch must refuse a brief that carries a stored record body unless a
+recorded ruling explicitly allows that body on this run. The dispatch check
+belongs to task `ent_997234e7`; this rule does not implement it.
+
+Enforced today: no, by `execution/daemons/apis/dispatch_role.py` task input
+loading and `execution/daemons/apis/fly_runner.py` `build_job`. They accept
+brief text without a stored-record-body admission check.
+
 A merge, an image build, a successful CLI process or an earlier pilot receipt
 does not establish that an instance is deployed or that repository delivery
 works. Retrieve its current `deployment_configuration` before any deployment.
