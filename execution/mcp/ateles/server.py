@@ -3467,7 +3467,8 @@ def _get_dispatch_health() -> dict:
 #
 # Reads fail CLOSED: a failed read of the task itself is an `error`, never an
 # empty timeline; a failed read of a secondary source is listed under
-# `sources` with status "error" and named in `gaps`.
+# `sources` with status "error" and named in `gaps`. A record of the wrong
+# shape is a failed read too (see `_fields_problem` and its neighbours).
 
 #: How far around a task's own history to scan shared runner events, at most.
 TIMELINE_WINDOW_HOURS = float(os.environ.get("ATELES_TIMELINE_WINDOW_HOURS", "72"))
@@ -5386,8 +5387,9 @@ TOOLS = [
             "the task's history. "
             "Every entry carries its source and timestamp. `current` derives what is "
             "happening now; `sources` says which records were joined and `gaps` what the "
-            "record could not show. A failed read of the task returns an error, never an "
-            "empty timeline."
+            "record could not show. A failed or malformed read of the task returns an "
+            "error, never an empty timeline; a malformed record from any other source "
+            "makes that source an error with a gap."
         ),
         inputSchema={
             "type": "object",
