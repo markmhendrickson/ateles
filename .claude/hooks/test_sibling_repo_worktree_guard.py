@@ -649,137 +649,6 @@ class TestReadonlyGitEndToEnd:
     @pytest.mark.parametrize(
         "command_tpl",
         [
-            "git -C {sibling} merge-base --is-ancestor HEAD HEAD",
-            "git -C {sibling} rev-parse refs/heads/merge",
-            "git -C {sibling} log -- merge",
-            "git -C {sibling} diff -- merge",
-        ],
-    )
-    def test_merge_in_readonly_git_is_allowed(
-        self, tmp_path, monkeypatch, capsys, command_tpl
-    ):
-        sibling = _init_repo(tmp_path / "sibling")
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": command_tpl.format(sibling=sibling)},
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 0
-        assert out == ""
-
-    @pytest.mark.parametrize(
-        "command_tpl",
-        [
-            "git -C {sibling} rev-parse --verify refs/heads/merge 2>/dev/null",
-            "git -C {sibling} merge-base HEAD HEAD >/dev/null 2>&1",
-            "git -C {sibling} diff origin/merge...HEAD",
-            "git -C {sibling} log --oneline merge-queue -- docs/merge.md",
-            "git --git-dir={sibling}/.git log -- merge",
-            "git -C {sibling} log -- git/merge.md",
-        ],
-    )
-    def test_natural_path_and_rev_shapes_are_allowed(
-        self, tmp_path, monkeypatch, capsys, command_tpl
-    ):
-        sibling = _init_repo(tmp_path / "sibling")
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": command_tpl.format(sibling=sibling)},
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 0
-        assert out == ""
-
-    @pytest.mark.parametrize("repo_name", ["git-merge-tools", "merge-git"])
-    def test_sibling_path_containing_git_or_merge_is_allowed(
-        self, tmp_path, monkeypatch, capsys, repo_name
-    ):
-        sibling = _init_repo(tmp_path / repo_name)
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {
-                "command": f"git -C {sibling} merge-base --is-ancestor HEAD HEAD"
-            },
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 0
-        assert out == ""
-
-    @pytest.mark.parametrize(
-        "command_tpl",
-        [
-            # A write after the read-only query, in the same segment.
-            "git -C {sibling} log -- merge & git -C {sibling} merge HEAD",
-            "git -C {sibling} log $(git -C {sibling} reset --hard)",
-            "git -C {sibling} log `git -C {sibling} commit -m x`",
-            "git -C {sibling} merge-base HEAD HEAD > {sibling}/merge.txt",
-            "git -C {sibling} log -- merge >> {sibling}/.git/refs/heads/merge",
-            # The mutating git owns the segment; read-only words are its args.
-            "git -C {sibling} merge git log",
-            "git -C {sibling} commit -m x git diff",
-            # A git not at a bare word boundary is never masked.
-            "/usr/bin/git -C {sibling} merge-base HEAD HEAD",
-        ],
-    )
-    def test_write_in_same_segment_as_readonly_git_is_denied(
-        self, tmp_path, monkeypatch, capsys, command_tpl
-    ):
-        sibling = _init_repo(tmp_path / "sibling")
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": command_tpl.format(sibling=sibling)},
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 2
-        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-    @pytest.mark.parametrize(
-        "subcommand", ["merge HEAD", "commit -m test", "push origin HEAD"]
-    )
-    def test_mutating_git_against_shared_clone_is_denied(
-        self, tmp_path, monkeypatch, capsys, subcommand
-    ):
-        sibling = _init_repo(tmp_path / "sibling")
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": f"git -C {sibling} {subcommand}"},
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 2
-        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-    def test_readonly_merge_does_not_hide_later_push(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        sibling = _init_repo(tmp_path / "sibling")
-        ateles = _init_repo(tmp_path / "ateles")
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {
-                "command": (
-                    f"git -C {sibling} log -- merge && "
-                    f"git -C {sibling} push origin HEAD"
-                )
-            },
-        }
-        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
-        assert code == 2
-        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-    @pytest.mark.parametrize(
-        "command_tpl",
-        [
             "git -C {sibling} log -- checkouts.md",
             "git -C {sibling} show origin/main:src/switcher.ts",
         ],
@@ -826,6 +695,141 @@ class TestReadonlyGitEndToEnd:
                 "command": (
                     f"git -C {sibling} worktree remove --force "
                     f"{tmp_path}/sibling-wt-amend"
+                )
+            },
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 2
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# ---------------------------------------------------------------------------
+# The one read-only allowance: a segment that is exactly a plain
+# `git merge-base`. Everything else must be judged as on main, where the only
+# difference is this allowance — so "as on main" is checked both as the
+# expected deny and as equality with check_bash run with the allowance off.
+# ---------------------------------------------------------------------------
+def _judged_with_and_without_allowance(monkeypatch, command, ateles):
+    with_allowance = guard.check_bash(command, ateles)
+    with monkeypatch.context() as m:
+        m.setattr(guard, "_is_plain_merge_base", lambda segment: False)
+        without_allowance = guard.check_bash(command, ateles)
+    return with_allowance, without_allowance
+
+
+class TestPlainMergeBase:
+    @pytest.mark.parametrize(
+        "command_tpl",
+        [
+            "git -C {sibling} merge-base HEAD HEAD",
+            "git -C {sibling} merge-base --is-ancestor HEAD HEAD",
+            "git -C {sibling} merge-base --all HEAD~0 HEAD",
+            "git -C {sibling} merge-base --independent HEAD HEAD^0",
+            "git -C {sibling} merge-base --octopus HEAD HEAD HEAD",
+            "git -C {sibling} merge-base --fork-point HEAD",
+            "git -C {sibling}  merge-base\t--is-ancestor  HEAD  refs/heads/merge",
+            "cd {sibling} && git merge-base --is-ancestor HEAD HEAD",
+        ],
+    )
+    def test_plain_merge_base_is_allowed(
+        self, tmp_path, monkeypatch, capsys, command_tpl
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": command_tpl.format(sibling=sibling)},
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 0
+        assert out == ""
+
+    @pytest.mark.parametrize("repo_name", ["git-merge-tools", "merge-git"])
+    def test_sibling_path_containing_git_or_merge_is_allowed(
+        self, tmp_path, monkeypatch, capsys, repo_name
+    ):
+        sibling = _init_repo(tmp_path / repo_name)
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": f"git -C {sibling} merge-base --is-ancestor HEAD HEAD"
+            },
+        }
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 0
+        assert out == ""
+
+    @pytest.mark.parametrize(
+        "command_tpl",
+        [
+            # Any other option, long or short, before or after the subcommand.
+            "git -C {sibling} merge-base --verbose HEAD HEAD",
+            "git -C {sibling} merge-base -a HEAD HEAD",
+            "git -C {sibling} merge-base --is-ancestor=HEAD HEAD",
+            "git -C {sibling} merge-base --allx HEAD HEAD",
+            "git -C {sibling} merge-base -- HEAD HEAD",
+            "git -c core.pager=cat -C {sibling} merge-base HEAD HEAD",
+            "git --git-dir={sibling}/.git merge-base HEAD HEAD",
+            "git -C {sibling} -C {sibling} merge-base HEAD HEAD",
+            "git -C {sibling} --no-pager merge-base HEAD HEAD",
+            # Any redirection.
+            "git -C {sibling} merge-base HEAD HEAD > {sibling}/merge.txt",
+            "git -C {sibling} merge-base HEAD HEAD >> {sibling}/merge.txt",
+            "git -C {sibling} merge-base HEAD HEAD 2>/dev/null",
+            "git -C {sibling} merge-base HEAD HEAD 2>&1",
+            "git -C {sibling} merge-base HEAD HEAD < {sibling}/README.md",
+            # Any other subcommand.
+            "git -C {sibling} merge HEAD",
+            "git -C {sibling} merge-tree HEAD HEAD",
+            "git -C {sibling} merge-baseline HEAD HEAD",
+            "git -C {sibling} rev-parse refs/heads/merge",
+            "git -C {sibling} log -- merge",
+            "git -C {sibling} diff -- merge",
+            # Any further command, substitution or quoting in the same segment.
+            "git -C {sibling} merge-base HEAD HEAD & git -C {sibling} merge HEAD",
+            "git -C {sibling} merge-base $(git -C {sibling} reset --hard) HEAD",
+            "git -C {sibling} merge-base `git -C {sibling} commit -m x` HEAD",
+            "git -C {sibling} merge-base 'HEAD' HEAD",
+            "git -C {sibling} merge-base HEAD{{,}} HEAD",
+            "git -C {sibling} merge-base HEAD* HEAD",
+            # Anything before the bare `git` word.
+            "/usr/bin/git -C {sibling} merge-base HEAD HEAD",
+            "GIT_PAGER=cat git -C {sibling} merge-base HEAD HEAD",
+            "command git -C {sibling} merge-base HEAD HEAD",
+        ],
+    )
+    def test_anything_else_is_judged_as_on_main(
+        self, tmp_path, monkeypatch, capsys, command_tpl
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        command = command_tpl.format(sibling=sibling)
+        monkeypatch.chdir(ateles)
+        with_allowance, without_allowance = _judged_with_and_without_allowance(
+            monkeypatch, command, ateles
+        )
+        assert with_allowance == without_allowance
+        event = {"tool_name": "Bash", "tool_input": {"command": command}}
+        code, out = _run_main(monkeypatch, capsys, event, cwd=ateles)
+        assert code == 2
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    def test_merge_base_does_not_hide_a_later_segment(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        sibling = _init_repo(tmp_path / "sibling")
+        ateles = _init_repo(tmp_path / "ateles")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(ateles))
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": (
+                    f"git -C {sibling} merge-base --is-ancestor HEAD HEAD && "
+                    f"git -C {sibling} push origin HEAD"
                 )
             },
         }

@@ -94,38 +94,36 @@ _GIT_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# The mutation matcher scans the whole segment, so `merge` in a read-only
-# subcommand (`merge-base`) or in its path/rev (`refs/heads/merge`,
-# `~/repos/git-merge-tools`) can look like `git merge`. Such an invocation is
-# masked out of the text the matcher sees; the rest of the segment is still
-# matched, and a segment that mutates is still resolved to its target dir.
-#
-# The masked span is ONE read-only git invocation and nothing else: a bare
-# `git` word, only -C/--git-dir before the subcommand, then argument tokens
-# that carry no shell syntax. It ends at the first redirection, `&`, `(`, `$`,
-# backtick or backslash, so a command, substitution or redirection after it
-# stays visible to the matcher. A quoted token may not contain `$`, backtick
-# or backslash, since a double-quoted `$(...)` still runs.
-_READONLY_TOKEN = r"""(?:'[^']*'|"[^"$`\\]*"|[^\s;&|<>()`$'"\\])+"""
-_GIT_READONLY_SPAN_RE = re.compile(
-    rf"(?:(?<=\s)|^)git"
-    rf"(?:\s+(?:-C\s+{_READONLY_TOKEN}|--git-dir(?:=|\s+){_READONLY_TOKEN}))*"
-    rf"\s+(?:merge-base|rev-parse|log|diff)"
-    rf"(?:\s+{_READONLY_TOKEN})*"
-    rf"(?=[\s;&|<>()]|$)"
+# NOTE: an earlier draft carried a _GIT_READONLY_HINT allow-list here as a
+# second line of defense against the mutation regex over-matching. The
+# segment-based check_bash rewrite made it dead code — it was defined but never
+# consulted — and a dead allow-list is worse than none: it reads as protection
+# that isn't wired in. Read-only safety now comes from splitting the command
+# into segments and matching the mutation regex per-segment, so a read-only
+# invocation whose TEXT merely contains a mutation word (e.g.
+# `git log --grep=res.et`) no longer trips the guard. Verified by the
+# readonly cases in tests/hooks/. Removed per the #245 review panel.
+
+# `git merge-base` is a read-only query, but the mutation matcher sees the
+# word `merge` in it and would treat it as `git merge`. A segment that is
+# EXACTLY one plain merge-base invocation is therefore skipped, and nothing
+# else is: a bare `git` word starting the segment, optionally `-C <path>`, the
+# `merge-base` subcommand, then only the options below and words made of plain
+# revision/path characters. Any other option, any redirection, any shell
+# metacharacter, any other subcommand or any further command in the same
+# segment fails the match, and the segment is judged exactly as before.
+_MERGE_BASE_WORD = r"[A-Za-z0-9._/~@^:+,][A-Za-z0-9._/~@^:+,=-]*"
+_PLAIN_MERGE_BASE_RE = re.compile(
+    rf"git(?:[ \t]+-C[ \t]+{_MERGE_BASE_WORD})?[ \t]+merge-base"
+    rf"(?:[ \t]+(?:--is-ancestor|--all|--independent|--octopus|--fork-point"
+    rf"|{_MERGE_BASE_WORD}))*"
 )
-# Output redirections that write nothing: to /dev/null, or duplicating an
-# existing descriptor (`2>&1`). Any other `>` in a segment disables masking for
-# the whole segment, which is then matched exactly as before.
-_HARMLESS_REDIRECT_RE = re.compile(r"(?:\d*|&)>>?\s*/dev/null(?=[\s;&|)]|$)|\d*>&\d+")
 
 
-def _mask_readonly_git(segment: str) -> str:
-    """Blank out read-only git invocations so the mutation matcher judges only
-    the rest of the segment. When unsure, return the segment unchanged."""
-    if ">" in _HARMLESS_REDIRECT_RE.sub(" ", segment):
-        return segment
-    return _GIT_READONLY_SPAN_RE.sub(" ", segment)
+def _is_plain_merge_base(segment: str) -> bool:
+    """True only for a segment that is one plain read-only `git merge-base`."""
+    return _PLAIN_MERGE_BASE_RE.fullmatch(segment.strip()) is not None
+
 
 # The remedy, and its counterpart: an actual `git ... worktree add` or
 # `git ... worktree remove` INVOCATION, not a bare substring match. A bare
@@ -402,9 +400,9 @@ def check_bash(command: str, ateles: Path):
             cd_state = _resolve_cand(m_cd.group(1))
         if _is_permitted_worktree_call(segment):
             continue
-        if not _GIT_MUTATION_RE.search(
-            _scrub_arg_payloads(_mask_readonly_git(segment))
-        ):
+        if _is_plain_merge_base(segment):
+            continue
+        if not _GIT_MUTATION_RE.search(_scrub_arg_payloads(segment)):
             continue
         # The inline override, evaluated PER SEGMENT so it vouches solely for
         # the segment it prefixes. Checked after the mutation match so an
