@@ -22,6 +22,21 @@ anywhere) any non-empty value counts as a secret whatever its length, string
 or number, both in structured data (each such value inside a list or object
 stored there too) and in ``NAME=value`` text; booleans and null do not.
 
+Nothing is exempt by default. Each exemption is one row of an explicit list
+naming the harness the file comes from, the record type (and block type)
+the harness writes, the field, and the shape the whole value must have:
+
+* ``USAGE_COUNTS``: a token count the harness writes in its usage block
+  (Claude's ``message.usage`` on an assistant record, Codex's
+  ``payload.info.total_token_usage`` on a ``token_count`` event) is not
+  counted as a secret, when it is a non-negative integer. A usage-shaped
+  object anywhere else, under any other name, is judged as before.
+* ``STRUCTURAL_IDS``: an id or opaque blob the harness writes (a Claude
+  ``requestId``, message ``id``, a ``tool_use`` block's ``id``, a
+  ``thinking`` block's ``signature``; a Codex ``reasoning`` item's ``id``
+  and ``encrypted_content``, a ``function_call``'s ``call_id``) skips pass
+  two's high-entropy check; pass one's patterns still run on it.
+
 A session is also quarantined when one of its tool calls names a credential
 file (the list is read from ``.claude/hooks/credential_read_guard.py``, never
 copied, and each path is judged in every alias form the guard judges: ``~``
@@ -464,14 +479,190 @@ def high_entropy_run(text: str, stats: Counter | None = None) -> bool:
     return False
 
 
-def second_pass(text: str, stats: Counter | None = None) -> str | None:
-    """The quarantine kind if something survived pass one, else None."""
+def second_pass(
+    text: str, stats: Counter | None = None, *, structural_id: bool = False
+) -> str | None:
+    """The quarantine kind if something survived pass one, else None.
+
+    A ``structural_id`` (a ``STRUCTURAL_IDS`` row) skips only the
+    high-entropy check: pass one's patterns still run on it.
+    """
     for detector in _detectors_for(text):
         for _ in _hits(detector, text):
             return f"residual_{detector.kind}"
+    if structural_id:
+        if stats is not None:
+            stats["structural_ids_exempted"] += 1
+        return None
     if high_entropy_run(MARKER_RE.sub(" ", text), stats):
         return "high_entropy"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Exemptions: an explicit list, by harness, record or block type, field and
+# value shape. Nothing outside the list is exempt.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Exemption:
+    """One field the harness writes, at one place, with one value shape.
+
+    ``record`` holds (path, value) pairs the line must carry, such as
+    ``(("type",), "assistant")``. ``container`` is the path from the line to
+    the object holding ``field``; with ``block_type`` set it is a list of
+    blocks instead, and only blocks of that ``type`` hold the field.
+    """
+
+    harness: str
+    record: tuple
+    container: tuple
+    block_type: str | None
+    field: str
+    shape: object
+
+
+def _provider_id(prefix: str) -> re.Pattern:
+    # The prefix the provider writes and alphanumerics: req_011C..., and with
+    # a second segment as Claude on Vertex or Bedrock writes them: msg_vrtx_...
+    return re.compile(re.escape(prefix) + r"_(?:[a-z]{2,8}_)?[A-Za-z0-9]{8,64}")
+
+
+def _full(pattern: re.Pattern, min_len: int = 0):
+    def shape(value) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) >= min_len
+            and bool(pattern.fullmatch(value))
+        )
+
+    return shape
+
+
+def _count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+# Claude thinking signatures are base64; Codex encrypted_content is base64url.
+_BASE64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+
+_CLAUDE_ASSISTANT = ((("type",), "assistant"),)
+_CLAUDE_USER = ((("type",), "user"),)
+_CLAUDE_PROGRESS = ((("type",), "progress"),)
+_CODEX_ITEM = ((("type",), "response_item"),)
+_CODEX_TOKEN_COUNT = ((("type",), "event_msg"), (("payload", "type"), "token_count"))
+_CONTENT = ("message", "content")
+
+STRUCTURAL_IDS: tuple[Exemption, ...] = (
+    Exemption("claude", _CLAUDE_ASSISTANT, (), None, "requestId", _full(_provider_id("req"))),
+    Exemption("claude", _CLAUDE_ASSISTANT, ("message",), None, "id", _full(_provider_id("msg"))),
+    Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, "tool_use", "id", _full(_provider_id("toolu"))),
+    Exemption("claude", _CLAUDE_ASSISTANT, _CONTENT, "thinking", "signature", _full(_BASE64, 32)),
+    Exemption("claude", _CLAUDE_USER, _CONTENT, "tool_result", "tool_use_id", _full(_provider_id("toolu"))),
+    Exemption("claude", _CLAUDE_PROGRESS, (), None, "toolUseID", _full(_provider_id("toolu"))),
+    Exemption(
+        "codex",
+        _CODEX_ITEM + ((("payload", "type"), "reasoning"),),
+        ("payload",), None, "id", _full(_provider_id("rs")),
+    ),
+    Exemption(
+        "codex",
+        _CODEX_ITEM + ((("payload", "type"), "reasoning"),),
+        ("payload",), None, "encrypted_content", _full(_BASE64URL, 32),
+    ),
+    Exemption(
+        "codex",
+        _CODEX_ITEM + ((("payload", "type"), "function_call"),),
+        ("payload",), None, "call_id", _full(_provider_id("call")),
+    ),
+    Exemption(
+        "codex",
+        _CODEX_ITEM + ((("payload", "type"), "function_call_output"),),
+        ("payload",), None, "call_id", _full(_provider_id("call")),
+    ),
+)
+
+_CLAUDE_USAGE_FIELDS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+_CLAUDE_CACHE_CREATION_FIELDS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+_CODEX_USAGE_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+)
+
+# Codex names its usage blocks with "token" in them, so the two block names
+# below are themselves secret-like: they are exempt only at this exact path
+# from the line, which no other secret-like name can sit above.
+USAGE_COUNTS: tuple[Exemption, ...] = (
+    *(
+        Exemption("claude", _CLAUDE_ASSISTANT, ("message", "usage"), None, f, _count)
+        for f in _CLAUDE_USAGE_FIELDS
+    ),
+    *(
+        Exemption(
+            "claude", _CLAUDE_ASSISTANT, ("message", "usage", "cache_creation"), None, f, _count
+        )
+        for f in _CLAUDE_CACHE_CREATION_FIELDS
+    ),
+    *(
+        Exemption("codex", _CODEX_TOKEN_COUNT, ("payload", "info", block), None, f, _count)
+        for block in ("total_token_usage", "last_token_usage")
+        for f in _CODEX_USAGE_FIELDS
+    ),
+)
+
+
+def _at(obj, path: tuple):
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def exemptions_for(obj, harness: str, table: tuple[Exemption, ...]) -> dict:
+    """``{id(object): {field: shape}}`` for the rows of ``table`` this line holds.
+
+    A row applies only when the file is from its harness, the line carries
+    its record type, and (for a block) the block carries its type. The ids
+    are of objects inside ``obj``, so the map is only good for ``obj``.
+    """
+    found: dict[int, dict] = {}
+    if not isinstance(obj, dict):
+        return found
+    for row in table:
+        if row.harness != harness:
+            continue
+        if not all(_at(obj, path) == value for path, value in row.record):
+            continue
+        place = _at(obj, row.container)
+        if row.block_type is None:
+            holders = [place] if isinstance(place, dict) else []
+        elif isinstance(place, list):
+            holders = [
+                b for b in place if isinstance(b, dict) and b.get("type") == row.block_type
+            ]
+        else:
+            holders = []
+        for holder in holders:
+            found.setdefault(id(holder), {})[row.field] = row.shape
+    return found
+
+
+def _exempt(exempt: dict | None, holder, key, value) -> bool:
+    if not exempt:
+        return False
+    shape = exempt.get(id(holder), {}).get(key)
+    return shape is not None and shape(value)
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +836,12 @@ class CredentialMatcher:
             item = stack.pop()
             if isinstance(item, dict):
                 for key, value in item.items():
-                    if key in _CWD_KEYS and isinstance(value, str) and value:
+                    if (
+                        isinstance(key, str)
+                        and key in _CWD_KEYS
+                        and isinstance(value, str)
+                        and value
+                    ):
                         found.update(self._absolute_bases(value, ()))
                     elif isinstance(value, (dict, list)):
                         stack.append(value)
@@ -704,7 +900,14 @@ class CredentialMatcher:
 
     def _tool_inputs(self, obj):
         if isinstance(obj, dict):
-            is_call = obj.get("type") in _TOOL_CALL_TYPES or (
+            # "type" can be a list or an object (a JSON schema fragment),
+            # which a set membership test would raise on. A "type" that is
+            # present and not a string fails closed: the record is treated
+            # as a possible tool call, so its inputs are still checked.
+            kind = obj.get("type", "")
+            is_call = (
+                not isinstance(kind, str) or kind in _TOOL_CALL_TYPES
+            ) or (
                 "name" in obj
                 and any(k in obj for k in _TOOL_INPUT_KEYS)
                 and "content" not in obj
@@ -903,76 +1106,107 @@ def _secret_scalar(value) -> bool:
     return isinstance(value, (int, float))
 
 
-def _redact_all(value, counts: Counter):
+def _redact_all(value, counts: Counter, exempt: dict | None = None):
     """Everything under a secret-like key: each scalar in it is a secret."""
     if _secret_scalar(value):
         counts["env_secret"] += 1
         return marker("env_secret", str(value))
     if isinstance(value, dict):
         return {
-            redact_text(k, counts): _redact_all(v, counts) for k, v in value.items()
+            redact_text(k, counts): v
+            if _exempt(exempt, value, k, v)
+            else _redact_all(v, counts, exempt)
+            for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_redact_all(v, counts) for v in value]
+        return [_redact_all(v, counts, exempt) for v in value]
     return value
 
 
-def _holds_secret(value) -> bool:
+def _holds_secret(value, exempt: dict | None = None) -> bool:
     if _secret_scalar(value):
         return True
     if isinstance(value, dict):
-        return any(_holds_secret(v) for v in value.values())
+        return any(
+            _holds_secret(v, exempt)
+            for k, v in value.items()
+            if not _exempt(exempt, value, k, v)
+        )
     if isinstance(value, list):
-        return any(_holds_secret(v) for v in value)
+        return any(_holds_secret(v, exempt) for v in value)
     return False
 
 
-def _walk_redact(obj, counts: Counter):
+def _walk_redact(obj, counts: Counter, harness: str = "unknown"):
     """Pass one over a parsed line, in memory: a copy with every hit replaced.
 
     Under a secret-like key (``{"DB_PASSWORD": ...}``) any non-empty value is
     a secret whatever its length, string or number, and so is every such
     value inside a list or object stored there. Booleans, null and empty
-    strings are not.
+    strings are not, and neither is a ``USAGE_COUNTS`` row for ``harness``.
     """
+    return _walk(obj, counts, exemptions_for(obj, harness, USAGE_COUNTS))
+
+
+def _walk(obj, counts: Counter, exempt: dict):
     if isinstance(obj, str):
         return redact_text(obj, counts)
     if isinstance(obj, dict):
         clean = {}
         for key, value in obj.items():
-            if _secret_name(key):
-                clean[redact_text(key, counts)] = _redact_all(value, counts)
+            if _exempt(exempt, obj, key, value):
+                clean[redact_text(key, counts)] = value
+            elif _secret_name(key):
+                clean[redact_text(key, counts)] = _redact_all(value, counts, exempt)
             else:
-                clean[redact_text(key, counts)] = _walk_redact(value, counts)
+                clean[redact_text(key, counts)] = _walk(value, counts, exempt)
         return clean
     if isinstance(obj, list):
-        return [_walk_redact(v, counts) for v in obj]
+        return [_walk(v, counts, exempt) for v in obj]
     return obj
 
 
-def _residual_secret_value(obj) -> bool:
+def _residual_secret_value(obj, harness: str = "unknown") -> bool:
     """Pass two for structured data: a secret-like key holding anything but markers."""
+    return _residual(obj, exemptions_for(obj, harness, USAGE_COUNTS))
+
+
+def _residual(obj, exempt: dict) -> bool:
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if _secret_name(key) and _holds_secret(value):
+            if _exempt(exempt, obj, key, value):
+                continue
+            if _secret_name(key) and _holds_secret(value, exempt):
                 return True
-            if _residual_secret_value(value):
+            if _residual(value, exempt):
                 return True
     elif isinstance(obj, list):
-        return any(_residual_secret_value(v) for v in obj)
+        return any(_residual(v, exempt) for v in obj)
     return False
 
 
-def _walk_strings(obj):
-    if isinstance(obj, str):
-        yield obj
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            yield k
-            yield from _walk_strings(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _walk_strings(v)
+def _structural_strings(obj, harness: str = "unknown"):
+    """Every string in a parsed line, each with whether it is a structural id.
+
+    A value is a structural id only when a ``STRUCTURAL_IDS`` row for
+    ``harness`` names its record type, block type and field, and the whole
+    value has that row's shape.
+    """
+    exempt = exemptions_for(obj, harness, STRUCTURAL_IDS)
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item, False
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                yield k, False
+                if _exempt(exempt, item, k, v):
+                    yield v, True
+                else:
+                    stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
 
 
 @dataclass
@@ -993,6 +1227,7 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
     passes only when every line has been read and no check quarantined it.
     """
     result = SessionResult(status="passed")
+    harness = harness_of(path)
     try:
         try:
             stream, close = open_stream(path)
@@ -1027,15 +1262,17 @@ def count_session(path: Path, matcher: CredentialMatcher) -> SessionResult:
                             "credential_file_read",
                         )
                         return result
-                    clean = _walk_redact(obj, result.redactions)
-                    if _residual_secret_value(clean):
+                    clean = _walk_redact(obj, result.redactions, harness)
+                    if _residual_secret_value(clean, harness):
                         result.status, result.kind = (
                             "quarantined",
                             "residual_env_secret",
                         )
                         return result
-                    for text in _walk_strings(clean):
-                        kind = second_pass(text, result.stats)
+                    for text, structural_id in _structural_strings(clean, harness):
+                        kind = second_pass(
+                            text, result.stats, structural_id=structural_id
+                        )
                         if kind:
                             result.status, result.kind = "quarantined", kind
                             return result
@@ -1099,6 +1336,7 @@ def _empty_bucket() -> dict:
         "lines_unparsable": 0,
         "redactions_by_kind": {},
         "hex_runs_exempted": 0,
+        "structural_ids_exempted": 0,
         "wall_time_s": 0.0,
     }
 
@@ -1138,6 +1376,7 @@ def _process(paths, matcher) -> dict:
         bucket["lines"] += result.lines
         bucket["lines_unparsable"] += result.lines_unparsable
         bucket["hex_runs_exempted"] += result.stats["hex_runs_exempted"]
+        bucket["structural_ids_exempted"] += result.stats["structural_ids_exempted"]
         for kind, n in result.redactions.items():
             bucket["redactions_by_kind"][kind] = (
                 bucket["redactions_by_kind"].get(kind, 0) + n
