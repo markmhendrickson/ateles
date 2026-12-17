@@ -1557,3 +1557,339 @@ def test_a_sound_page_shaped_like_the_live_endpoint_still_reads(routed):
 
     out = srv._scan_type_window(_RUNNER_TYPE, _SCAN_START, FIXED_NOW, 2000)
     assert out["error"] is None and out["complete"] is True, out
+
+
+# ── malformed records inside a sound page: a source error and a gap ─────────
+#
+# The page checks vouch for each record's envelope only. Every field the
+# timeline then converts (hashes, parses or stringifies) is checked too, so a
+# record of the wrong shape makes its source an error with a gap: never an
+# exception out of the tool, never a silent omission or misreading.
+
+_LINKED_RUNNER = "ent_linkedrunner0000000001"
+_LEGACY_RUNNER_OBS = "6f1991b5-56e9-a4a7-7eee-a22b7ab599b2"
+
+
+def _sources(out: dict) -> dict:
+    return {source["source"]: source for source in out["sources"]}
+
+
+def _edit_entity(fake, entity_type: str, entity_id: str, edit) -> None:
+    """Answer `entity_type` pages with *entity_id* passed through *edit*."""
+
+    def mangle(page):
+        for ent in page["entities"]:
+            if ent["entity_id"] == entity_id:
+                edit(ent)
+        return page
+
+    _mangle_query(fake, entity_type, mangle)
+
+
+def _edit_observation(fake, obs_id: str, edit) -> None:
+    """Answer observation pages with row *obs_id* passed through *edit*."""
+
+    def mangle(page):
+        for obs in page["observations"]:
+            if obs.get("id") == obs_id:
+                edit(obs)
+        return page
+
+    _mangle_query(fake, None, mangle, path_="/observations/query")
+
+
+def _set(path: str, value):
+    """An edit that sets a dotted *path* of a record to *value*."""
+    *parents, leaf = path.split(".")
+
+    def edit(record):
+        for key in parents:
+            record = record[key]
+        record[leaf] = value
+
+    return edit
+
+
+_LINKED_RUNNER_SHAPES = {
+    "snapshot is a list": ("snapshot", ["not", "an", "object"]),
+    "snapshot is a string": ("snapshot", "not an object"),
+    "inner snapshot is a string": ("snapshot.snapshot", "not an object"),
+    "event_at is a list": ("snapshot.event_at", ["2026-09-22T20:00:00Z"]),
+    "event_at is an object": ("snapshot.event_at", {"at": "2026-09-22T20:00:00Z"}),
+    "event_at is a number": ("snapshot.event_at", 1790000000),
+    "event_at is not a timestamp": ("snapshot.event_at", "yesterday"),
+    "tool_name is an object": ("snapshot.tool_name", {"agent": "corvus"}),
+    "success is a list": ("snapshot.success", ["true"]),
+    "output_summary is a list": ("snapshot.output_summary", ["done"]),
+    "duration_ms is an object": ("snapshot.duration_ms", {"ms": 1}),
+    "last_observation_at is a list": ("last_observation_at", ["2026-09-22T20:00:00Z"]),
+    "last_observation_at is not a timestamp": ("last_observation_at", "soon"),
+    "last_observation_id is an object": ("last_observation_id", {"id": "x"}),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_LINKED_RUNNER_SHAPES.values()), ids=list(_LINKED_RUNNER_SHAPES)
+)
+def test_a_malformed_task_linked_runner_event_is_a_source_error_and_a_gap(routed, path, value):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "last_observation_id": "obs-linked-1",
+        "snapshot": {
+            "task_entity_id": TASK, "event_type": "subprocess",
+            "event_at": "2026-09-22T20:00:00.000Z", "tool_name": "codex:corvus",
+            "success": "true", "output_summary": "done", "duration_ms": 5,
+        },
+    }
+    _edit_entity(routed, "harness_event", _LINKED_RUNNER, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event entities"]
+    assert source["status"] == "error", source
+    assert _LINKED_RUNNER in source["detail"] and "malformed response" in source["detail"]
+    assert any("task-linked runner events could not be read" in gap for gap in out["gaps"])
+
+
+def test_a_well_formed_task_linked_runner_event_still_joins(routed):
+    routed.entities[_LINKED_RUNNER] = {
+        "entity_id": _LINKED_RUNNER,
+        "entity_type": "harness_event",
+        "last_observation_at": "2026-09-22T20:00:00.000Z",
+        "snapshot": {
+            "task_entity_id": TASK, "event_type": "subprocess",
+            "event_at": "2026-09-22T20:00:00.000Z", "tool_name": "codex:corvus",
+            "success": "true", "duration_ms": 5,
+        },
+    }
+    out = srv._get_task_timeline(TASK)
+    assert "harness_event entities" not in _sources(out)
+    runner = [e for e in out["timeline"] if e["source"].get("entity_id") == _LINKED_RUNNER]
+    assert [(e["kind"], e["at"]) for e in runner] == [("runner_ended", "2026-09-22T20:00:00.000Z")]
+
+
+_LEGACY_RUNNER_SHAPES = {
+    "fields is a list": ("fields", ["event_type", "subprocess"]),
+    "fields is a string": ("fields", "subprocess"),
+    "event_at is a list": ("fields.event_at", ["2026-09-22T19:22:45Z"]),
+    "event_at is an object": ("fields.event_at", {"at": "2026-09-22T19:22:45Z"}),
+    "event_at is not a timestamp": ("fields.event_at", "earlier"),
+    "occurred_at is a list": ("fields.occurred_at", ["2026-09-22T19:22:45Z"]),
+    "subject_ref is an object": ("fields.subject_ref", {"repo": "a/b"}),
+    "tool_name is a list": ("fields.tool_name", ["codex:corvus"]),
+    "entity_id is a list": ("entity_id", ["ent_7ec2df67ca3af97138398109"]),
+    "idempotency_key is an object": ("idempotency_key", {"key": "x"}),
+    "observed_at is not a timestamp": ("observed_at", "not a time"),
+    "observed_at is a list": ("observed_at", ["2026-09-22T19:22:46.384Z"]),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_LEGACY_RUNNER_SHAPES.values()), ids=list(_LEGACY_RUNNER_SHAPES)
+)
+def test_a_malformed_legacy_runner_observation_is_a_source_error_and_a_gap(routed, path, value):
+    _edit_observation(routed, _LEGACY_RUNNER_OBS, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["harness_event"]
+    assert source["status"] == "error", source
+    assert _LEGACY_RUNNER_OBS in source["detail"] and "malformed response" in source["detail"]
+    assert any("legacy runner events could not be read" in gap for gap in out["gaps"])
+    assert not out["window"]["complete"]
+
+
+def test_a_legacy_row_with_no_observed_at_is_a_source_error_not_dropped(routed):
+    _edit_observation(routed, _LEGACY_RUNNER_OBS, lambda obs: obs.pop("observed_at"))
+    out = srv._get_task_timeline(TASK)
+    assert _sources(out)["harness_event"]["status"] == "error"
+    assert "observed_at" in _sources(out)["harness_event"]["detail"]
+
+
+_TASK_OBS_SHAPES = {
+    "fields is a list": ("fields", ["status", "failed"]),
+    "fields is a string": ("fields", "failed"),
+    "status is an object": ("fields.status", {"value": "failed"}),
+    "agent_sub is a list": ("fields.agent_sub", ["apis"]),
+    "observed_at is not a timestamp": ("observed_at", "not a time"),
+    "id is an object": ("id", {"id": "x"}),
+}
+
+
+@pytest.mark.parametrize("path,value", list(_TASK_OBS_SHAPES.values()), ids=list(_TASK_OBS_SHAPES))
+def test_a_malformed_task_observation_is_a_read_error_not_an_exception(routed, path, value):
+    obs_id = next(o["id"] for o in routed.observations if o["entity_id"] == TASK)
+    _edit_observation(routed, obs_id, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "error" in out and "timeline" not in out, out
+    assert "malformed response" in out["error"]
+
+
+_TASK_SHAPES = {
+    "snapshot is a list": ("snapshot", ["failed"]),
+    "inner snapshot is a string": ("snapshot.snapshot", "failed"),
+    "status is a list": ("snapshot.status", ["failed"]),
+    "title is an object": ("snapshot.title", {"text": "x"}),
+    "created_at is not a timestamp": ("created_at", "a while ago"),
+    "last_observation_at is a list": ("last_observation_at", ["2026-09-22T20:00:00Z"]),
+}
+
+
+@pytest.mark.parametrize("path,value", list(_TASK_SHAPES.values()), ids=list(_TASK_SHAPES))
+def test_a_malformed_task_entity_is_a_read_error_not_an_exception(fake, path, value):
+    _set(path, value)(fake.entities[TASK])
+    out = srv._get_task_timeline(TASK)
+    assert "error" in out and "timeline" not in out, out
+    assert "malformed response" in out["error"]
+
+
+def test_a_task_read_that_is_not_an_object_is_a_read_error(fake, monkeypatch):
+    get = fake.get
+    monkeypatch.setattr(
+        srv, "_get", lambda path, params=None: ["not"] if path == f"/entities/{TASK}" else get(path, params)
+    )
+    out = srv._get_task_timeline(TASK)
+    assert "error" in out and "timeline" not in out, out
+
+
+_CHECKPOINT_SHAPES = {
+    "snapshot is a list": ("snapshot", ["awaiting_operator"]),
+    "status is an object": ("snapshot.status", {"value": "awaiting_operator"}),
+    "reason is a list": ("snapshot.reason", ["why"]),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_CHECKPOINT_SHAPES.values()), ids=list(_CHECKPOINT_SHAPES)
+)
+def test_a_malformed_checkpoint_is_a_source_error_and_a_gap(routed, path, value):
+    _edit_entity(routed, "checkpoint_brief", CHECKPOINT, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    assert _sources(out)["checkpoint_brief"]["status"] == "error"
+    assert any(f"checkpoint {CHECKPOINT} could not be read" in gap for gap in out["gaps"]), out["gaps"]
+
+
+_CHECKPOINT_OBS_SHAPES = {
+    "fields is a list": ("fields", ["status"]),
+    "status is a list": ("fields.status", ["approved"]),
+    "resolved_dispatched is an object": ("fields.resolved_dispatched", {"v": True}),
+    "observed_at is not a timestamp": ("observed_at", "later"),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_CHECKPOINT_OBS_SHAPES.values()), ids=list(_CHECKPOINT_OBS_SHAPES)
+)
+def test_a_malformed_checkpoint_observation_is_a_source_error_and_a_gap(routed, path, value):
+    obs_id = next(o["id"] for o in routed.observations if o["entity_id"] == CHECKPOINT)
+    _edit_observation(routed, obs_id, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    assert _sources(out)["checkpoint_brief"]["status"] == "error"
+    assert any(f"checkpoint {CHECKPOINT} history could not be read" in gap for gap in out["gaps"])
+
+
+def test_an_edge_linked_checkpoint_that_cannot_be_read_is_a_gap_not_an_omission(routed):
+    linked = "ent_edgelinkedcheckpoint0001"
+    routed.relationships[TASK].append(
+        {"relationship_type": "REFERS_TO", "source_entity_id": linked,
+         "target_entity_id": TASK, "source_entity_type": "checkpoint_brief"}
+    )
+    out = srv._get_task_timeline(TASK)
+    assert _sources(out)["checkpoint_brief"]["status"] == "error"
+    assert any(f"checkpoint {linked} could not be read" in gap for gap in out["gaps"]), out["gaps"]
+
+
+def _rel_set(path: str, value):
+    def edit(rels):
+        _set(path, value)(rels)
+        return rels
+
+    return edit
+
+
+_RELATIONSHIP_SHAPES = {
+    "response is a list": lambda rels: ["not", "an", "object"],
+    "relationships is an object": _rel_set("relationships", {"a": 1}),
+    "a relationship is a string": _rel_set("relationships", ["PART_OF"]),
+    "a target id is a list": lambda rels: (
+        rels["relationships"][0].update(target_entity_id=["ent_x"]) or rels
+    ),
+    "related_entities is a list": _rel_set("related_entities", ["ent_x"]),
+    "a related entity is a string": lambda rels: (
+        rels["related_entities"].update(ent_x="not an object") or rels
+    ),
+    "a related snapshot is a list": lambda rels: (
+        rels["related_entities"].update(ent_x={"entity_id": "ent_x", "snapshot": ["x"]}) or rels
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "edit", list(_RELATIONSHIP_SHAPES.values()), ids=list(_RELATIONSHIP_SHAPES)
+)
+def test_a_malformed_relationships_answer_is_a_source_error_and_a_gap(fake, monkeypatch, edit):
+    get = fake.get
+
+    def mangled(path, params=None):
+        out = get(path, params)
+        return edit(out) if path.startswith(f"/entities/{TASK}/relationships") else out
+
+    monkeypatch.setattr(srv, "_get", mangled)
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    source = _sources(out)["relationships"]
+    assert source["status"] == "error" and "malformed response" in source["detail"], source
+    assert any("relationships could not be read" in gap for gap in out["gaps"])
+
+
+_PARTICIPATION = "ent_participation000000001"
+_PARTICIPATION_SHAPES = {
+    "snapshot is a list": ("snapshot", ["pm"]),
+    "gate_name is an object": ("snapshot.gate_name", {"gate": "pm"}),
+    "dispatched_at is not a timestamp": ("snapshot.dispatched_at", "earlier"),
+    "satisfied_at is a list": ("snapshot.satisfied_at", ["2026-09-22T20:00:00Z"]),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_PARTICIPATION_SHAPES.values()), ids=list(_PARTICIPATION_SHAPES)
+)
+def test_a_malformed_participation_record_is_a_source_error_and_a_gap(routed, path, value):
+    routed.entities[_PARTICIPATION] = {
+        "entity_id": _PARTICIPATION, "entity_type": "participation_record",
+        "snapshot": {"work_entity_id": TASK, "gate_name": "pm", "status": "satisfied",
+                     "agent": "pavo", "dispatched_at": "2026-09-22T19:00:00Z"},
+    }
+    _edit_entity(routed, "participation_record", _PARTICIPATION, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    assert _sources(out)["participation_record"]["status"] == "error"
+    assert srv._PARTICIPATION_UNREAD_GAP in out["gaps"]
+
+
+_ESCALATION = "ent_escalation00000000001"
+_ESCALATION_SHAPES = {
+    "snapshot is a list": ("snapshot", ["stuck"]),
+    "title is a list": ("snapshot.title", ["stuck"]),
+    "source_agent is an object": ("snapshot.source_agent", {"agent": "apis"}),
+    "created_at is an object": ("created_at", {"at": "2026-09-22T20:00:00Z"}),
+    "created_at is not a timestamp": ("created_at", "recently"),
+}
+
+
+@pytest.mark.parametrize(
+    "path,value", list(_ESCALATION_SHAPES.values()), ids=list(_ESCALATION_SHAPES)
+)
+def test_a_malformed_escalation_is_a_source_error_and_a_gap(routed, path, value):
+    routed.entities[_ESCALATION] = {
+        "entity_id": _ESCALATION, "entity_type": "escalation",
+        "created_at": "2026-09-22T20:00:00Z",
+        "snapshot": {"source_entity_id": TASK, "title": "stuck", "source_agent": "apis@ateles"},
+    }
+    _edit_entity(routed, "escalation", _ESCALATION, _set(path, value))
+    out = srv._get_task_timeline(TASK)
+    assert "timeline" in out, out
+    assert _sources(out)["escalation"]["status"] == "error"
+    assert srv._ESCALATION_UNREAD_GAP in out["gaps"]
