@@ -223,38 +223,56 @@ _HARNESS_MARKERS = frozenset({"claude", "codex"})
 _ROLE_WORDS = frozenset({"lead", "desk"})
 
 
-def _is_agent_definition_mirror(skill_md: Path) -> bool:
-    """True when the SKILL.md frontmatter declares an ``agent_definition``.
+class RosterUnreadable(Exception):
+    """The agent roster could not be read, so no role list is known."""
+
+
+# A mirror states its lifecycle in its first heading, as the generator writes
+# it (`# Concierge — … (DRAFT — status: planned)`), or as a frontmatter field.
+_HEADING_STATUS = re.compile(r"\bstatus:\s*([a-z_-]*)", re.IGNORECASE)
+
+
+def _read_mirror(skill_md: Path) -> tuple[bool, str | None]:
+    """``(is_agent, declared_status)`` for one skill's SKILL.md.
 
     Workflow skills (`loop-start`, `intake`, `commit`) also carry a SKILL.md,
     but they are procedures, not agents Apis can own a task with. Only the
-    generated agent-definition mirror carries this line in its frontmatter.
-    An unreadable file is not an agent.
+    generated agent-definition mirror carries ``entity_type: agent_definition``
+    in its frontmatter. A directory with no SKILL.md is no agent. Any other
+    read failure raises ``RosterUnreadable``: whether it names an agent is
+    unknown, and each caller must take its own restrictive branch.
     """
     try:
         lines = skill_md.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
+    except FileNotFoundError:
+        return False, None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RosterUnreadable(type(exc).__name__) from exc
     try:
         start = next(i for i, line in enumerate(lines) if line.strip() == "---")
         end = next(
             i for i in range(start + 1, len(lines)) if lines[i].strip() == "---"
         )
     except StopIteration:
-        return False
-    return any(
-        line.strip() == "entity_type: agent_definition"
-        for line in lines[start + 1:end]
-    )
+        return False, None
+    front = [line.strip() for line in lines[start + 1:end]]
+    if "entity_type: agent_definition" not in front:
+        return False, None
+    for line in front:
+        if line.startswith("status:"):
+            return True, line[len("status:"):].strip().lower()
+    heading = next((line for line in lines[end + 1:] if line.startswith("# ")), "")
+    match = _HEADING_STATUS.search(heading)
+    return True, (match.group(1).lower() if match else None)
 
 
-def available_agent_roles() -> frozenset[str]:
-    """Agent roles with a runnable agent-definition skill in this checkout.
+def _agent_roster() -> dict[str, str | None]:
+    """Every agent-definition mirror in this checkout, with its declared status.
 
-    A skill directory counts only when its SKILL.md is an agent-definition
-    mirror; workflow skills are not agents. An explicit repository override
-    must stand on its own: a missing roster cannot silently authorize a role
-    from a different checkout.
+    An explicit repository override must stand on its own: a missing roster
+    cannot silently authorize a role from a different checkout. Raises
+    ``RosterUnreadable`` when the skills directory or any SKILL.md in it
+    cannot be read: an empty or partial result would read as "no such agent".
     """
     root = (
         Path(os.environ["ATELES_REPO_PATH"])
@@ -262,14 +280,34 @@ def available_agent_roles() -> frozenset[str]:
         else Path(__file__).resolve().parents[2]
     )
     skills = root / ".claude" / "skills"
+    roster: dict[str, str | None] = {}
     try:
-        return frozenset(
-            p.name.lower()
-            for p in skills.iterdir()
-            if _is_agent_definition_mirror(p / "SKILL.md")
-        )
-    except OSError:
+        entries = [p for p in skills.iterdir() if p.is_dir()]
+    except OSError as exc:
+        raise RosterUnreadable(type(exc).__name__) from exc
+    for p in entries:
+        is_agent, status = _read_mirror(p / "SKILL.md")
+        if is_agent:
+            roster[p.name.lower()] = status
+    return roster
+
+
+def available_agent_roles() -> frozenset[str]:
+    """Active agent roles with a runnable agent-definition skill in this checkout.
+
+    A role whose mirror declares a status other than ``active`` (concierge and
+    ops declare ``planned``) is not dispatchable. A mirror that declares no
+    status is admitted, as before statuses were read. An unreadable roster
+    admits no role: for the router, no route is the restrictive answer, since
+    an unrouted task is blocked and reported.
+    """
+    try:
+        roster = _agent_roster()
+    except RosterUnreadable:
         return frozenset()
+    return frozenset(
+        name for name, status in roster.items() if status in (None, "active")
+    )
 
 
 def _harness_role_desk(first: str) -> bool:
@@ -296,17 +334,25 @@ def _plain_area_role_desk(first: str) -> bool:
     A harness marker anywhere before the role word leaves the name to
     `_harness_role_desk`, which requires the marker first: `x claude lead`
     puts the marker after the area, so it matches neither form and stays
-    reported.
+    reported. An agent name, active or planned, is never an area, and an
+    unreadable roster reads as "maybe an agent": both stay reported.
     """
     if "," in first:
         return False
     head = _tokens(first.split("(", 1)[0])
-    return (
+    if not (
         len(head) >= 2 and head[-1] in _ROLE_WORDS
         and not _HARNESS_MARKERS.intersection(head[:-1])
         and head[0] != "operator"
-        and head[0] not in available_agent_roles()
-    )
+    ):
+        return False
+    # Every agent name counts here, active or not: `concierge lead` names an
+    # agent, not a session. An unreadable roster cannot rule out that the area
+    # is an agent, so the name is not a session and stays reported.
+    try:
+        return head[0] not in _agent_roster()
+    except RosterUnreadable:
+        return False
 
 
 def names_a_session(value: object) -> bool:
@@ -326,8 +372,8 @@ def names_a_session(value: object) -> bool:
     - a harness marker (`claude`, `codex`) an area word, then `lead` or `desk` last
       (`claude-theodore-lead`, `codex-recordings-desk`);
     - a plain area followed by `lead` or `desk` (`Platform lead`), unless the
-      area is itself an agent role in the runnable roster or contains a
-      harness marker (`x claude lead` matches neither this nor the form above);
+      area is itself an agent name in the roster (active or not), the roster
+      is unreadable, or the area contains a harness marker (`x claude lead` matches neither this nor the form above);
     - a space-free identifier starting with `session` (`session-email-review`).
 
     This reads free text, so it can be wrong in both directions, and word order

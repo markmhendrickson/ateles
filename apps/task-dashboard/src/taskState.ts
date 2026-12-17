@@ -37,7 +37,8 @@ export interface ObservationsPayload {
  * The roles Apis can actually spawn.
  *
  * MIRRORS `ASSIGNED_TO_ROUTES` in `execution/daemons/apis/routing.py`, which is
- * derived from the agent-definition skills in `.claude/skills/`. The dashboard
+ * derived from the agent-definition skills in `.claude/skills/` whose mirror
+ * declares no status or `active` (`planned` roles are left out). The dashboard
  * is built from `apps/task-dashboard` alone and cannot read that roster, so the
  * list is copied here; `test_dashboard_dispatchable_roles_match_route_table`
  * in `execution/daemons/apis/test_routing.py` fails when the two differ, so a
@@ -55,7 +56,6 @@ export const DISPATCHABLE_ROLES = [
   "cicada",
   "ciconia",
   "columba",
-  "concierge",
   "corvus",
   "cotinga",
   "falco",
@@ -69,7 +69,6 @@ export const DISPATCHABLE_ROLES = [
   "monedula",
   "neotoma-agent",
   "nucifraga",
-  "ops",
   "pavo",
   "phoenicurus",
   "picus",

@@ -56,7 +56,8 @@ DOMAIN_ROUTES: dict[str, str] = {
 # An explicit task.assigned_to value always wins over tag inference. Maps an
 # agent name (as written in agent_definition.name / task.assigned_to) to the
 # skill Apis dispatches. The runnable SKILL.md roster is the source, including
-# research roles that own no domain. An absent roster authorizes no agent.
+# research roles that own no domain. A role whose mirror declares a status
+# other than active is left out, and an absent roster authorizes no agent.
 ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in available_agent_roles()}
 
 # ── Negative-context guards ───────────────────────────────────────────────────
