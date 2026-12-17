@@ -1,5 +1,5 @@
 {
-  "_comment": "Public-safe synthetic scenarios for the credential the Apis dispatcher writes to GitHub with (ateles#1381). Each drives the real SwarmDispatcher write paths (in-flight marker, spec mirror, checkpoint verdict comment, gate notice); only the network (httpx transport) and the App token mint are stubbed. Credential labels: app = the App installation token, pat = the agent PAT, none = no Authorization header.",
+  "_comment": "Public-safe synthetic scenarios for the credential the Apis dispatcher writes to GitHub with (ateles#1381). Each drives the real SwarmDispatcher write paths (in-flight marker, spec mirror, checkpoint verdict comment, gate notice); only the network (httpx transport), the App token mint and the Neotoma read behind the private-review flag lookup are stubbed (private_review: public by default, private, or unreadable). Credential labels: app = the App installation token, pat = the agent PAT, none = no Authorization header.",
   "scenarios": [
     {
       "id": "app_only_marker_and_spec_mirror_go_out_as_the_app",
@@ -259,6 +259,62 @@
         "warnings_contain": [
           "in-flight pipeline marker skipped",
           "no usable GitHub write credential"
+        ]
+      }
+    },
+    {
+      "id": "flagged_pr_gets_no_verdict_text",
+      "why": "a PR flagged private-review gets none of the reviewer's text from the dispatcher: the checkpoint verdict comment is withheld with a WARNING naming the flag, while a write that carries no reviewer text (the in-flight marker) still goes out as the App",
+      "app": "healthy",
+      "pat": true,
+      "cache": "cold",
+      "private_review": "private",
+      "actions": [
+        "checkpoint_comment",
+        "mark_inflight"
+      ],
+      "expect": {
+        "requests": [
+          [
+            "POST",
+            "issue_comment",
+            "app"
+          ]
+        ],
+        "warnings_contain": [
+          "checkpoint verdict comment not posted",
+          "private-review private"
+        ],
+        "bodies_absent": [
+          "eval reviewer verdict text"
+        ]
+      }
+    },
+    {
+      "id": "unreadable_flag_pr_gets_no_verdict_text",
+      "why": "when the private-review flag cannot be read the PR is treated as possibly private, never as public: the checkpoint verdict comment is withheld with a WARNING saying the flag is unknown, and no request body carries the verdict text",
+      "app": "healthy",
+      "pat": true,
+      "cache": "cold",
+      "private_review": "unreadable",
+      "actions": [
+        "checkpoint_comment",
+        "mark_inflight"
+      ],
+      "expect": {
+        "requests": [
+          [
+            "POST",
+            "issue_comment",
+            "app"
+          ]
+        ],
+        "warnings_contain": [
+          "checkpoint verdict comment not posted",
+          "private-review unknown"
+        ],
+        "bodies_absent": [
+          "eval reviewer verdict text"
         ]
       }
     }

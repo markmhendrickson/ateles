@@ -46,6 +46,8 @@ def test_the_eval_covers_every_required_behaviour():
         "a_403_logs_the_response_body_and_no_credential",
         "instance_token_only_is_never_sent_bare",
         "marker_with_no_credential_sends_nothing",
+        "flagged_pr_gets_no_verdict_text",
+        "unreadable_flag_pr_gets_no_verdict_text",
     }
     assert required <= set(IDS)
 
@@ -74,3 +76,19 @@ def test_checks_go_red_if_the_guard_accepts_a_credential_the_headers_drop():
     scenario = next(s for s in SCENARIOS if s["id"] == "instance_token_only_is_never_sent_bare")
     obs = harness.run_scenario(scenario, mutation="guard_accepts_instance_token")
     assert harness.check(scenario, obs), "a bare write would go unnoticed"
+
+
+# The private-review scenarios must detect a dispatcher that posts reviewer
+# text without asking the flag: with the check removed, each goes red.
+PRIVATE_FLAG = [s for s in SCENARIOS if s.get("private_review", "public") != "public"]
+
+
+@pytest.mark.parametrize("scenario", PRIVATE_FLAG, ids=[s["id"] for s in PRIVATE_FLAG])
+def test_checks_go_red_if_the_private_flag_is_not_consulted(scenario):
+    obs = harness.run_scenario(scenario, mutation="ignore_private_flag")
+    assert any(harness.VERDICT_TEXT in body for body in obs["bodies"])
+    assert harness.check(scenario, obs), "verdict text on a private or unknown PR would go unnoticed"
+
+
+def test_the_eval_covers_a_flagged_and_an_unreadable_pr():
+    assert {s["private_review"] for s in PRIVATE_FLAG} == {"private", "unreadable"}
