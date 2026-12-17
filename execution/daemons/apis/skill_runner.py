@@ -3032,6 +3032,7 @@ def _provider_command(
     network: bool = False,
     codex_outer_sandboxed: bool = False,
     model: str | None = None,
+    codex_confined_read: bool = False,
 ) -> tuple[list[str], bytes | None]:
     """Build one provider's noninteractive command and initial stdin payload.
 
@@ -3072,10 +3073,12 @@ def _provider_command(
 
     composite_prompt = f"{system_prompt}\n\n---\n\n## Dispatched task\n\n{work_prompt}"
     if provider == "codex":
+        if codex_confined_read and (network or codex_outer_sandboxed or not cwd):
+            raise ValueError("a confined Codex read job needs a workspace and no network or outer sandbox")
         # See the ateles#590 note above _git_roots_for_sandbox: without these
         # two additions a codex child in a linked worktree writes correct code
         # and then cannot commit, push, or open a PR.
-        git_roots = [] if codex_outer_sandboxed else _git_roots_for_sandbox(cwd)
+        git_roots = [] if codex_outer_sandboxed or codex_confined_read else _git_roots_for_sandbox(cwd)
         add_dir_flags: list[str] = []
         for root in git_roots:
             add_dir_flags += ["--add-dir", root]
@@ -3094,6 +3097,14 @@ def _provider_command(
             if network
             else []
         )
+        read_sandbox_flags = (
+            ["--ignore-user-config", "-c", "approval_policy=\"never\"",
+             "-c", "sandbox_workspace_write.network_access=false",
+             "-c", "sandbox_workspace_write.writable_roots=[]",
+             "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]
+            if codex_confined_read else []
+        )
         if network and not codex_outer_sandboxed:
             log.info("[apis] codex sandbox: network enabled for this dispatch")
         sandbox_mode = (
@@ -3106,6 +3117,7 @@ def _provider_command(
                 *(["--model", model] if model else []),
                 "--sandbox",
                 sandbox_mode,
+                *read_sandbox_flags,
                 *network_flags,
                 *add_dir_flags,
                 "--ephemeral",
