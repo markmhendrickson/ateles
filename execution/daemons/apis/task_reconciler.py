@@ -108,7 +108,7 @@ logs its counts, every skip logs a reason at task granularity, and the reasons
 are a closed vocabulary (SkipReason) so they can be counted and alerted on.
 
 Environment:
-  APIS_RECONCILE_ENABLED           "1" to run the sweep (default: "0" — off).
+  APIS_RECONCILE_ENABLED           "0" to disable the sweep (default: "1" — on).
   APIS_RECONCILE_INTERVAL_SECONDS  Sweep cadence (default: 900).
   APIS_RECONCILE_MAX_PER_SWEEP     Max dispatch attempts per pass (default: 5).
   APIS_RECONCILE_GRACE_SECONDS     Min task age before eligible (default: 900).
@@ -139,7 +139,6 @@ if str(_REPO_ROOT) not in _sys.path:
 from lib.daemon_runtime.task_lifecycle import TaskStatus, normalize  # noqa: E402
 
 # Sibling daemon module (imported bare, as apis.py does at runtime).
-import cloud_only  # noqa: E402
 from task_watchdog import _age_seconds as _watchdog_age  # noqa: E402
 
 log = logging.getLogger("apis.reconciler")
@@ -152,7 +151,7 @@ NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
 # Off by default. See module docstring + the PR: the first pass runs against a
 # ~100-task backlog, so the operator turns this on deliberately, watches one
 # pass, and leaves it on.
-ENABLED = os.environ.get("APIS_RECONCILE_ENABLED", "0") == "1"
+ENABLED = os.environ.get("APIS_RECONCILE_ENABLED", "1") == "1"
 
 # Sweep cadence. Slower than the watchdog (300s): this is a backstop for a rare
 # failure, not a hot loop, and every pass costs a full task query.
@@ -414,8 +413,6 @@ class TaskReconciler:
 
     async def run(self, dispatch_fn) -> None:
         """Sweep forever on INTERVAL_SECONDS. Fail-open per iteration."""
-        if cloud_only.skip_catch_up("task reconciliation sweep", log):
-            return
         if not ENABLED:
             log.info(
                 "[reconciler] DISABLED (APIS_RECONCILE_ENABLED != 1) — stranded "

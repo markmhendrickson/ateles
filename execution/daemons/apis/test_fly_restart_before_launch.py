@@ -1,12 +1,12 @@
-"""A Fly delivery task cut off by an Apis restart before launch is reported once.
+"""Legacy read-only diagnostic for a Fly task cut off before launch.
 
 Seen on 2026-11-06: a checkpoint was approved, Apis logged the dispatch, and the
 automatic redeploy restarted Apis 12 s later. The task was already EXECUTING but
 its Fly delivery receipt was not yet reserved, so no run launched, the ledger
 stayed empty and nothing ever picked the task up again.
 
-``recover_unlaunched_fly_tasks`` runs at startup and names exactly such tasks to
-the operator. It never relaunches one and never writes: the fixture's
+``recover_unlaunched_fly_tasks`` remains available as a diagnostic; startup now
+uses ``recover_stranded_tasks``. The diagnostic never relaunches or writes: the fixture's
 ``dispatch_task``, ``run_skill`` and ``set_task_status`` fakes record any call,
 and every test asserts none happened.
 
@@ -534,7 +534,7 @@ def test_unlaunched_fly_recovery_sweep_is_scheduled_at_startup():
     src = inspect.getsource(apis.main)
     start = src.index("async def unlaunched_fly_recovery_sweep()")
     body = src[start:src.index("async def ", start + 1)]
-    assert "await recover_unlaunched_fly_tasks(notifier)" in body
+    assert "await recover_stranded_tasks(notifier)" in body
     gather_block = src[src.rfind("await asyncio.gather("):]
     assert "unlaunched_fly_recovery_sweep()," in gather_block
 

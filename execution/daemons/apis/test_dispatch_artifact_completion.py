@@ -136,8 +136,12 @@ def writes(monkeypatch):
     manufactured `result` is the specific harm here.
     """
     calls: list[dict] = []
+    state = {"status": "pending", "blocked_reason": ""}
 
     def _capture_status(entity_id, status, **kw):
+        state["status"] = status.value if isinstance(status, TaskStatus) else status
+        if kw.get("reason") is not None:
+            state["blocked_reason"] = kw["reason"]
         calls.append(
             {"fn": "set_task_status", "entity_id": entity_id, "status": status, **kw}
         )
@@ -155,6 +159,7 @@ def writes(monkeypatch):
         return CompletionOutcome(True, "done")
 
     monkeypatch.setattr(apis, "set_task_status", _capture_status)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _entity_id: dict(state))
     monkeypatch.setattr(apis, "complete_task_with_result", _capture_complete)
     return calls
 
