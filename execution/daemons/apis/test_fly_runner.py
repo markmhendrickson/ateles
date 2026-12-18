@@ -1457,7 +1457,8 @@ def test_queued_superseded_task_skips_and_releases_login_lock(
     job.task_id = "ent_superseded"
     notes = []
     job.queue_note = lambda line: notes.append(line) or True
-    job.queue_read = lambda: {"status": "superseded", "title": "old build"}
+    states = iter(("executing", "superseded"))
+    job.queue_read = lambda: {"status": next(states), "title": "old build"}
 
     async def no_reap():
         return None
