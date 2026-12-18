@@ -631,6 +631,141 @@ def test_model_and_repository_names_only_in_plain_identifier_form():
         assert sn._plain_name(name) == sn.OTHER, name
 
 
+# Synthetic shapes only: documentation ranges and reserved names, no real host.
+ACCEPTED_MODELS = ("claude-opus-5-5", "gpt-5.1-codex", "claude-3.5-sonnet", "name-4.5", "gpt-oss:20b", "o3")
+ACCEPTED_REPOS = ("ateles", "name-4.5", "my_repo-v2", "Neotoma")
+REJECTED_SHAPES = (
+    "192.0.2.1",
+    "192.0.2.1:8080",
+    "model-192.0.2.1",
+    "192.0.2.1-suffix",
+    "x192.0.2.1y",
+    "10.1",
+    "10.1:22",
+    "host.example.invalid",
+    "example.invalid",
+    "example.invalid/path",
+    "a1.b2",
+    "name.v2",
+    "fe80::1",
+    "2001:db8::8a2e:370:7334",
+    "2001:db8:0:0:1:0:0:1",
+    "http://example.invalid",
+    "https://example.invalid:443/x",
+    "user@example.invalid",
+    "localhost:8080",
+    "gpt-5.1:443",
+    "dir/name",
+    "dir\\name",
+    "with space",
+    "ctl\x07name",
+    "tab\tname",
+    "n" * 41,
+    "12345",
+)
+
+
+def test_identifier_allow_list_tables():
+    for name in ACCEPTED_MODELS:
+        assert sn._model_name(name) == name, name
+    for name in ACCEPTED_REPOS:
+        assert sn._plain_name(name) == name, name
+    for shape in REJECTED_SHAPES:
+        assert sn._model_name(shape) == sn.OTHER, shape
+        assert sn._plain_name(shape) == sn.OTHER, shape
+
+
+def _every_route_home(tmp_path: Path, model: str, repo_name: str) -> Path:
+    """One Claude and one Codex session whose model is ``model`` and whose
+    working directory, edited file and commit are in a repository named
+    ``repo_name``, so the name reaches every printed key."""
+    home = layout(tmp_path)
+    repo = make_repo(tmp_path, repo_name)
+    content = [
+        tool("Edit", {"file_path": str(repo / "f.py")}, "toolu_e"),
+        tool("Bash", {"command": "git commit -m x"}, "toolu_c"),
+    ]
+    write(
+        home / ".claude/projects/proj/aaaa1111-0000-4000-8000-000000000001.jsonl",
+        [claude("aaaa1111-0000-4000-8000-000000000001", T0, model=model, usage=usage(1, 1), content=content, cwd=str(repo))],
+    )
+    write(
+        home / ".codex/sessions/2026/11/03/rollout-dddd4444-0000-4000-8000-000000000004.jsonl",
+        [
+            codex_meta("dddd4444-0000-4000-8000-000000000004", T0, cwd=str(repo)),
+            codex_turn(T0, model, cwd=str(repo)),
+            codex_tokens(T0, 5, 0, 1),
+            codex_call(T0, "apply_patch", {"input": f"*** Begin Patch\n*** Update File: {repo / 'g.py'}\n*** End Patch"}, "call_1"),
+        ],
+    )
+    return home
+
+
+def _table(home: Path) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert sn.main(["--table", str(home)]) == 0
+    return out.getvalue()
+
+
+def test_rejected_shapes_print_as_other_on_every_route(tmp_path):
+    for index, shape in enumerate(REJECTED_SHAPES):
+        case = tmp_path / f"case{index}"
+        # A repository directory cannot hold a slash; that shape reaches the
+        # model routes only.
+        repo_name = shape if "/" not in shape else f"r{index}"
+        home = _every_route_home(case, shape, repo_name)
+        report, text = run([home])
+        table = _table(home)
+        for printed in (text, table):
+            assert shape not in printed and json.dumps(shape)[1:-1] not in printed, shape
+        for session in report["sessions"]:
+            assert list(session["tokens_by_model"]) == ["other"], shape
+            if "/" not in shape:
+                assert session["repository"] == "other", shape
+                assert session["file_edits_by_repository"] == {"other": 1}, shape
+        claude_session = only(report, "claude")
+        if "/" not in shape:
+            assert claude_session["git_commits_by_repository"] == {"other": 1}, shape
+            assert set(report["totals"]["by_repository"]) == {"other"}, shape
+
+
+def test_accepted_names_print_as_themselves_on_every_route(tmp_path):
+    for index, (model, repo_name) in enumerate(zip(ACCEPTED_MODELS, ACCEPTED_REPOS * 2)):
+        home = _every_route_home(tmp_path / f"case{index}", model, repo_name)
+        report, _ = run([home])
+        for session in report["sessions"]:
+            assert list(session["tokens_by_model"]) == [model]
+            assert session["repository"] == repo_name
+            assert session["file_edits_by_repository"] == {repo_name: 1}
+        assert only(report, "claude")["git_commits_by_repository"] == {repo_name: 1}
+        assert any(line.split()[:1] == [repo_name] for line in _table(home).splitlines())
+
+
+def test_output_sites_refuse_a_stored_key_that_fails_the_allow_list():
+    # Defence in depth: a key that reached a session by any route is checked
+    # again where it is printed.
+    session = sn.Session("claude", "aaaa1111-0000-4000-8000-000000000001")
+    session.add_tokens("192.0.2.1", {"input": 1})
+    session.add_tokens("gpt-5", {"input": 2})
+    session.edits.update({"host.example.invalid": 1, "fe80::1": 2, "ateles": 3})
+    session.commits.update({"192.0.2.1:22": 1})
+    out = sn._session_out(session, sn.RepoResolver())
+    assert out["tokens_by_model"]["other"]["input"] == 1 and out["tokens_by_model"]["gpt-5"]["input"] == 2
+    assert out["file_edits_by_repository"] == {"ateles": 3, "other": 3}
+    assert out["git_commits_by_repository"] == {"other": 1}
+    table = sn.format_table(
+        {
+            "summary": [],
+            "totals": {"by_repository": {"192.0.2.1": {"sessions": 1, "tokens": sn._empty_tokens(), "file_edits": 0, "git_commits": 0}}},
+            "inputs_missing": 0,
+            "files": {},
+            "notices": [],
+        }
+    )
+    assert "192.0.2.1" not in table and "other  1" in table
+
+
 def test_transcript_strings_in_odd_forms_print_as_other_or_hash(tmp_path):
     home = layout(tmp_path)
     sid = "aaaa1111-0000-4000-8000-000000000001"
