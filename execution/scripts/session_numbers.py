@@ -59,15 +59,20 @@ Each token is counted once:
   value for that key, and the tokens go to the owning file (below).
 * Codex ``token_count`` events are cumulative per session. Each event adds the
   difference from the session's previous total; an event already seen adds
-  nothing and only moves the baseline. An event is the session's own when it
-  is no earlier than the session's start (its first ``session_meta``), and is
-  then known by the session id it records (none when it records none),
-  timestamp and totals, so an archived copy of the
-  session repeats it but an independent session with equal values does not.
-  An event earlier than that start was replayed from the session a fork came
-  from, and is known by timestamp and totals alone, so it matches the
-  parent's event whatever the parent's id; when no parent was read it counts
-  here. A
+  nothing and only moves the baseline. An event is known by its file's
+  identity, timestamp and totals. A file's identity is the session id its
+  first ``session_meta`` records; a file that records none is known by its
+  file name (Codex keeps a rollout's name when it archives it), so an archived
+  copy repeats its events but an independent session, or another file without
+  ``session_meta``, with equal values does not.
+  An event earlier than the session's start (its first ``session_meta``) was
+  replayed from the session a fork came from. It is skipped only when that
+  parent, named by the ``forked_from_id`` the fork's ``session_meta`` records,
+  was read, started before the fork, and holds the same timestamp and totals:
+  the parent's file counted it. Otherwise it counts here, and when the parent
+  is not named or was not read the count is uncertain: the number of such
+  events is reported in a ``codex_replay_unverified`` notice, never silently
+  dropped. An unrelated session with equal values never cancels a replay. A
   total that goes down starts a new count rather than subtracting. Codex's
   ``input_tokens`` includes cached input, so ``input`` here is input minus
   cached input and ``cache_read`` is the cached input, as Claude reports them.
@@ -607,10 +612,10 @@ class Extractor:
         self.files: dict[str, FileStats] = defaultdict(FileStats)
         # Claude usage keyed by message: [session key, model, *TOKEN_FIELDS].
         self._claude_usage: dict[str, list] = {}
-        # Codex events counted: own ones by (session, timestamp, totals),
-        # and every one by (timestamp, totals) to recognise a fork's replay.
-        self._codex_events: set[tuple] = set()
-        self._codex_replayable: set[tuple] = set()
+        # Codex files read, in read order, settled once all are known.
+        self._codex_files: list[tuple] = []
+        # Codex events counted without a read parent to check them against.
+        self.codex_unverified = 0
         # Tool calls keyed by (harness, call id): [rank, session key, counts].
         self._calls: dict[tuple[str, str], list] = {}
 
@@ -746,6 +751,8 @@ class Extractor:
             if state.raw_id is None and isinstance(payload.get("id"), str):
                 state.raw_id = payload["id"]
                 state.codex_start = started
+                parent = payload.get("forked_from_id")
+                state.codex_parent = parent if isinstance(parent, str) and parent else None
             state.note_time(started)
         if kind in ("session_meta", "turn_context"):
             if isinstance(payload.get("cwd"), str):
@@ -806,37 +813,69 @@ class Extractor:
                     held[index] = amount
         for model, *amounts in state.pending_usage:
             session.add_tokens(model, dict(zip(TOKEN_FIELDS, amounts)))
-        previous: tuple | None = None
-        for stamp, moment, values, model in state.codex_events:
-            replayed = (
-                moment is not None and state.codex_start is not None and moment < state.codex_start
+        if state.codex_events:
+            self._codex_files.append(
+                (
+                    state.codex_identity(),
+                    state.codex_parent,
+                    state.codex_start,
+                    owner,
+                    state.codex_events,
+                )
             )
-            if replayed:
-                seen = (stamp, values) in self._codex_replayable
-            else:
-                # The recorded id, never printed: a copy of a file shares it.
-                own = (state.raw_id, stamp, values)
-                seen = own in self._codex_events
-                self._codex_events.add(own)
-            if seen:
+
+    def _settle_codex(self) -> None:
+        """Count each Codex event once (module docstring), files in read order."""
+        held: dict[tuple, set] = defaultdict(set)
+        starts: dict[tuple, datetime | None] = {}
+        for identity, _parent, start, _owner, events in self._codex_files:
+            held[identity].update((stamp, values) for stamp, _m, values, _model in events)
+            known = starts.get(identity)
+            if start is not None and (known is None or start < known):
+                starts[identity] = start
+        counted: set[tuple] = set()
+        for identity, parent, start, owner, events in self._codex_files:
+            session = self.sessions.get(owner)
+            parent_key = ("id", parent) if parent else None
+            parent_start = starts.get(parent_key) if parent_key else None
+            parent_read = (
+                parent_key in held
+                and parent_key != identity
+                and parent_start is not None
+                and start is not None
+                and parent_start < start
+            )
+            previous: tuple | None = None
+            for stamp, moment, values, model in events:
+                event = (stamp, values)
+                replayed = moment is not None and start is not None and moment < start
+                seen = (identity, *event) in counted
+                if not seen and replayed and parent_read:
+                    seen = event in held[parent_key]
+                counted.add((identity, *event))
+                if seen:
+                    previous = values
+                    continue
+                if replayed and not parent_read:
+                    self.codex_unverified += 1
+                if previous is None or any(v < p for v, p in zip(values, previous)):
+                    delta = values
+                else:
+                    delta = tuple(v - p for v, p in zip(values, previous))
                 previous = values
-                continue
-            self._codex_replayable.add((stamp, values))
-            if previous is None or any(v < p for v, p in zip(values, previous)):
-                delta = values
-            else:
-                delta = tuple(v - p for v, p in zip(values, previous))
-            previous = values
-            fresh_input, cached, output = delta
-            session.add_tokens(
-                model,
-                {
-                    "input": max(fresh_input - cached, 0),
-                    "output": output,
-                    "cache_read": cached,
-                    "cache_write": None,
-                },
-            )
+                if session is None:
+                    continue
+                fresh_input, cached, output = delta
+                session.add_tokens(
+                    model,
+                    {
+                        "input": max(fresh_input - cached, 0),
+                        "output": output,
+                        "cache_read": cached,
+                        "cache_write": None,
+                    },
+                )
+        self._codex_files.clear()
 
     def _call_counts(self, call: ToolCall, cwd: str | None) -> tuple[str, Counter, Counter]:
         """A call's category, and its file edits and commits by repository name."""
@@ -876,6 +915,7 @@ class Extractor:
                 _apply_call(session, counts)
         self._claude_usage.clear()
         self._calls.clear()
+        self._settle_codex()
 
 
 def _apply_call(session: Session, counts: tuple[str, Counter, Counter]) -> None:
@@ -894,6 +934,7 @@ class _FileState:
     first_cwd: str | None = None
     model: str = OTHER
     codex_start: datetime | None = None
+    codex_parent: str | None = None
     first: datetime | None = None
     last: datetime | None = None
     calls: list = field(default_factory=list)
@@ -916,6 +957,12 @@ class _FileState:
             _iso(self.last) or _NO_TIME,
             self.path.as_posix(),
         )
+
+    def codex_identity(self) -> tuple:
+        """The recorded session id; else the file name, which an archived copy keeps."""
+        if self.raw_id is not None:
+            return ("id", self.raw_id)
+        return ("file", self.path.name.removesuffix(".zst"))
 
     def session_key(self) -> str:
         if self.harness == "cursor" and self.raw_id is None:
@@ -1089,6 +1136,12 @@ def build_report(extractor: Extractor, missing_inputs: int = 0) -> dict:
         notices.append(
             "zstd_unavailable: .zst transcripts were counted as skipped; "
             "install the zstd binary or the zstandard module to read them"
+        )
+    if extractor.codex_unverified:
+        notices.append(
+            f"codex_replay_unverified: {extractor.codex_unverified} Codex token events from "
+            "before a fork's start were counted without a read parent session to check "
+            "them against; they may repeat tokens the parent already counted"
         )
     return {
         "inputs_missing": missing_inputs,

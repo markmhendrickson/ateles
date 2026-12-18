@@ -76,8 +76,11 @@ def tool(name, tool_input, call_id):
     return {"type": "tool_use", "id": call_id, "name": name, "input": tool_input}
 
 
-def codex_meta(sid, ts, cwd="/nowhere"):
-    return {"timestamp": ts, "type": "session_meta", "payload": {"id": sid, "timestamp": ts, "cwd": cwd}}
+def codex_meta(sid, ts, cwd="/nowhere", forked_from=None):
+    payload = {"id": sid, "timestamp": ts, "cwd": cwd}
+    if forked_from is not None:
+        payload["forked_from_id"] = forked_from
+    return {"timestamp": ts, "type": "session_meta", "payload": payload}
 
 
 def codex_turn(ts, model, cwd="/nowhere"):
@@ -228,17 +231,18 @@ def test_codex_archived_copy_and_fork_replay_count_once(tmp_path):
     original = [codex_meta("dddd4444-0000-4000-8000-000000000004", T0), codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)]
     write(home / ".codex/sessions/2026/11/03/rollout-2026-11-03-dddd4444-0000-4000-8000-000000000004.jsonl", original)
     write(home / ".codex/archived_sessions/rollout-2026-11-03-dddd4444-0000-4000-8000-000000000004.jsonl", original)
-    # A fork: replays the parent's event, then continues from that total.
-    write(
-        home / ".codex/sessions/2026/11/03/rollout-2026-11-03-eeee5555-0000-4000-8000-000000000005.jsonl",
-        [
-            codex_meta("eeee5555-0000-4000-8000-000000000005", T1),
-            codex_turn(T0, "gpt-5"),
-            codex_tokens(T0, 100, 0, 10),
-            codex_tokens(T2, 130, 0, 15),
-        ],
-    )
+    # A fork: names its parent, replays the parent's event, then continues
+    # from that total. An archived copy of the fork repeats all of it.
+    fork = [
+        codex_meta("eeee5555-0000-4000-8000-000000000005", T1, forked_from="dddd4444-0000-4000-8000-000000000004"),
+        codex_turn(T0, "gpt-5"),
+        codex_tokens(T0, 100, 0, 10),
+        codex_tokens(T2, 130, 0, 15),
+    ]
+    write(home / ".codex/sessions/2026/11/03/rollout-2026-11-03-eeee5555-0000-4000-8000-000000000005.jsonl", fork)
+    write(home / ".codex/archived_sessions/rollout-2026-11-03-eeee5555-0000-4000-8000-000000000005.jsonl", fork)
     report, _ = run([home])
+    assert report["notices"] == []
     by_id = {s["session_id"]: s for s in report["sessions"]}
     assert by_id["dddd4444-0000-4000-8000-000000000004"]["tokens"]["input"] == 100
     assert by_id["dddd4444-0000-4000-8000-000000000004"]["files"] == 2
@@ -272,6 +276,62 @@ def test_codex_archived_copy_without_session_meta_counts_once(tmp_path):
     write(home / ".codex/archived_sessions/rollout-a.jsonl", records)
     report, _ = run([home])
     assert report["totals"]["tokens"]["input"] == 100
+
+
+def test_codex_fork_whose_parent_was_not_read_counts_its_replay_despite_an_equal_unrelated_session(tmp_path):
+    home = layout(tmp_path)
+    folder = home / ".codex/sessions/2026/11/03"
+    unrelated = "11111111-0000-4000-8000-00000000000a"
+    fork = "eeee5555-0000-4000-8000-000000000005"
+    # The unrelated session holds an event equal to the fork's replay; the
+    # fork's named parent was not read, so the replay is the fork's to count.
+    write(folder / f"rollout-{unrelated}.jsonl", [codex_meta(unrelated, T0), codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)])
+    write(
+        folder / f"rollout-{fork}.jsonl",
+        [
+            codex_meta(fork, T1, forked_from="dddd4444-0000-4000-8000-000000000004"),
+            codex_turn(T0, "gpt-5"),
+            codex_tokens(T0, 100, 0, 10),
+            codex_tokens(T2, 130, 0, 15),
+        ],
+    )
+    report, _ = run([home])
+    by_id = {s["session_id"]: s for s in report["sessions"]}
+    assert by_id[unrelated]["tokens"]["input"] == 100
+    assert by_id[fork]["tokens"]["input"] == 130
+    assert report["totals"]["tokens"]["input"] == 230
+    assert report["notices"] == [
+        "codex_replay_unverified: 1 Codex token events from before a fork's start were counted "
+        "without a read parent session to check them against; they may repeat tokens the parent already counted"
+    ]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert sn.main(["--table", str(home)]) == 0
+    assert "notice: codex_replay_unverified: 1 " in out.getvalue()
+
+
+def test_codex_fork_that_names_no_parent_counts_its_replay_as_unverified(tmp_path):
+    home = layout(tmp_path)
+    folder = home / ".codex/sessions/2026/11/03"
+    parent = "dddd4444-0000-4000-8000-000000000004"
+    fork = "eeee5555-0000-4000-8000-000000000005"
+    # Without provenance a copy cannot be told from an unrelated session, so
+    # the replay is counted and reported, never silently dropped.
+    write(folder / f"rollout-{parent}.jsonl", [codex_meta(parent, T0), codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)])
+    write(folder / f"rollout-{fork}.jsonl", [codex_meta(fork, T1), codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)])
+    report, _ = run([home])
+    assert report["totals"]["tokens"]["input"] == 200
+    assert report["notices"][0].startswith("codex_replay_unverified: 1 ")
+
+
+def test_codex_independent_files_without_session_meta_both_count(tmp_path):
+    home = layout(tmp_path)
+    folder = home / ".codex/sessions/2026/11/03"
+    for name in ("rollout-a.jsonl", "rollout-b.jsonl"):
+        write(folder / name, [codex_turn(T0, "gpt-5"), codex_tokens(T0, 100, 0, 10)])
+    report, _ = run([home])
+    assert report["totals"]["tokens"]["input"] == 200
+    assert report["notices"] == []
 
 
 def test_codex_fork_replay_counts_in_the_fork_when_no_parent_was_read(tmp_path):
@@ -566,8 +626,8 @@ def test_model_and_repository_names_only_in_plain_identifier_form():
     for name in rejected:
         assert sn._model_name(name) == sn.OTHER, name
     assert sn._plain_name("markmhendrickson") == "markmhendrickson"
-    assert sn._plain_name("my-repo.v2") == "my-repo.v2"
-    for name in ("CANARY@host", "has space", "x" * 30, "py0a1b2c3", "a:b"):
+    assert sn._plain_name("my-repo-v2") == "my-repo-v2"
+    for name in ("CANARY@host", "has space", "x" * 30, "py0a1b2c3", "a:b", "my-repo.v2"):
         assert sn._plain_name(name) == sn.OTHER, name
 
 
