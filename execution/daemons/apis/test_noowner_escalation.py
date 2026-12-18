@@ -26,7 +26,25 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
+
+_REAL_STATUS_REREAD = apis._task_status_still
+_REAL_FETCH = apis.fetch_task_snapshot
+
+
+def _versioned_reread(eid):
+    """The no-owner block's re-read with a version: the test's re-read, if set."""
+    fetch = apis.fetch_task_snapshot
+    return (fetch(eid) if fetch is not _REAL_FETCH else {"status": "pending"}), "v1"
+
+
+def _versioned_write(eid, field, value, *, expected_version, handler, key_suffix=""):
+    """Route the conditional status write through the test's `set_task_status`."""
+    if field == "status":
+        ok = apis.set_task_status(eid, apis.TaskStatus(value), handler=handler)
+        return FieldWrite(bool(ok), version="v2" if ok else None)
+    return FieldWrite(True, version="v3")
 
 
 class _Notifier:
@@ -53,6 +71,8 @@ def _isolated_ledger(monkeypatch, tmp_path):
 def _no_neotoma_writes(monkeypatch):
     """dispatch_task writes task status; keep that off the network."""
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: True)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _versioned_reread)
+    monkeypatch.setattr(apis, "set_task_field_if_version", _versioned_write)
 
 
 def _dispatch(entity_id, snapshot, notifier, hydrated=True):
@@ -473,6 +493,165 @@ def test_unknown_assignee_escalates_instead_of_being_reassigned(monkeypatch):
     assert len(n.sent) == 1 and "unroutable" in n.sent[0], n.sent
 
 
+def test_failed_noowner_write_does_not_report_a_block(monkeypatch):
+    """A status write that failed is not paged as a block: the read-back is reported."""
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: False)
+    n = _Notifier()
+    _dispatch("ent_failed", {"title": "Unknown work", "tags": []}, n)
+    alert = [m for m in n.sent if "not confirmed" in m]
+    assert len(alert) == 1
+    assert "status is 'pending', not blocked" in alert[0]
+    assert "ent_failed" in apis._unroutable._seen
+
+
+# ── the no-owner block is two writes conditioned on the re-read's version ────
+
+
+def _conditional_writes(monkeypatch, status_write, reason_write=None, readback=None):
+    """Record each conditional write; answer status and reason as given.
+
+    The first read is the pre-write re-read. Any later read is the read-back
+    after a write that did not confirm, answered by ``readback``: a snapshot,
+    or an exception instance to raise (the read failed).
+    """
+    writes = []
+    reads = []
+
+    def _write(eid, field, value, *, expected_version, handler, key_suffix=""):
+        writes.append((field, value, expected_version))
+        return status_write if field == "status" else reason_write
+
+    def _read(eid):
+        reads.append(eid)
+        if len(reads) == 1:
+            return {"status": "pending", "tags": []}, "v1"
+        if isinstance(readback, Exception):
+            raise readback
+        if readback is None:
+            return None, None
+        return dict(readback), "v9"
+
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _read)
+    monkeypatch.setattr(apis, "set_task_field_if_version", _write)
+    return writes
+
+
+def _alert(n, eid):
+    alerts = [m for m in n.sent if eid in m and "not confirmed" in m]
+    assert len(alerts) == 1, n.sent
+    return alerts[0]
+
+
+def _staged_title(n, eid):
+    """The aggregated report's line for the task (opening report: sent at once)."""
+    assert eid in apis._unroutable._seen
+    report = [m for m in n.sent if "unroutable" in m and eid in m]
+    assert len(report) == 1, n.sent
+    return report[0]
+
+
+_REASON = "no route/owner (tags=[], assigned_to=None)"
+
+
+def test_noowner_change_between_reread_and_status_write_writes_nothing_more(monkeypatch):
+    """A version conflict on the status write: no reason write; the read-back is reported."""
+    writes = _conditional_writes(
+        monkeypatch, FieldWrite(False, conflict=True),
+        readback={"status": "in_progress", "blocked_reason": None},
+    )
+    n = _Notifier()
+    _dispatch("ent_raced", {"title": "Unknown work", "tags": []}, n)
+    assert writes == [("status", "blocked", "v1")]
+    alert = _alert(n, "ent_raced")
+    assert "status write conflicted" in alert
+    assert "status is 'in_progress', not blocked" in alert
+    assert "another writer changed the task" in alert
+    # Started by someone else: not listed as unroutable.
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+def test_noowner_status_conflict_read_back_owned_is_not_listed_unroutable(monkeypatch):
+    """Another writer assigned an owner: alert says so, the ledger does not list it."""
+    _conditional_writes(
+        monkeypatch, FieldWrite(False, conflict=True),
+        readback={"status": "pending", "tags": [], "assigned_to": "cicada"},
+    )
+    n = _Notifier()
+    _dispatch("ent_owned_now", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_owned_now")
+    assert "another writer changed the task" in alert
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+def test_noowner_failed_status_write_read_back_blocked_is_reported(monkeypatch):
+    """The status write failed ambiguously but committed: report the block the read shows."""
+    writes = _conditional_writes(
+        monkeypatch, FieldWrite(False), readback={"status": "blocked", "blocked_reason": ""},
+    )
+    n = _Notifier()
+    _dispatch("ent_failed_status", {"title": "Unknown work", "tags": []}, n)
+    assert writes == [("status", "blocked", "v1")], "no reason write after an unconfirmed status"
+    alert = _alert(n, "ent_failed_status")
+    assert "status write failed" in alert
+    assert "status is blocked; no blocked_reason recorded" in alert
+    report = _staged_title(n, "ent_failed_status")
+    assert "[no-owner block unconfirmed: status=blocked, reason=none] Unknown work" in report
+
+
+def test_noowner_failed_status_write_unreadable_is_unknown(monkeypatch):
+    """Status write failed and the read-back failed: the outcome is UNKNOWN, no state named."""
+    _conditional_writes(monkeypatch, FieldWrite(False), readback=RuntimeError("502"))
+    n = _Notifier()
+    _dispatch("ent_unknown_status", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_unknown_status")
+    assert "outcome UNKNOWN" in alert
+    assert "status is" not in alert
+    report = _staged_title(n, "ent_unknown_status")
+    assert "[no-owner block outcome unknown] Unknown work" in report
+
+
+def test_noowner_reason_conflict_reports_another_writers_values(monkeypatch):
+    """Reason write conflicted: describe the read-back, which another writer changed."""
+    writes = _conditional_writes(
+        monkeypatch, FieldWrite(True, version="v2"), FieldWrite(False, conflict=True),
+        readback={"status": "pending", "blocked_reason": "waiting on vendor"},
+    )
+    n = _Notifier()
+    _dispatch("ent_other_writer", {"title": "Unknown work", "tags": []}, n)
+    assert [(f, v) for f, v, _ in writes] == [("status", "blocked"), ("blocked_reason", _REASON)]
+    assert writes[1][2] == "v2", "the reason is conditioned on the status write's version"
+    alert = _alert(n, "ent_other_writer")
+    assert "reason write conflicted" in alert
+    assert "status is 'pending', not blocked" in alert
+    assert "blocked_reason was set by another writer ('waiting on vendor')" in alert
+    assert "no blocked_reason was recorded" not in alert
+    report = _staged_title(n, "ent_other_writer")
+    assert "status=pending, reason=other writer" in report
+
+
+def test_noowner_failed_reason_write_unreadable_is_unknown(monkeypatch):
+    """Reason write failed and the read-back failed: UNKNOWN, never 'blocked, no reason'."""
+    _conditional_writes(monkeypatch, FieldWrite(True, version="v2"), FieldWrite(False), readback=None)
+    n = _Notifier()
+    _dispatch("ent_no_reason", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_no_reason")
+    assert "reason write failed" in alert and "outcome UNKNOWN" in alert
+    assert "status is" not in alert
+    assert "[no-owner block outcome unknown] Unknown work" in _staged_title(n, "ent_no_reason")
+
+
+def test_noowner_failed_reason_write_read_back_blocked_without_reason(monkeypatch):
+    """Reason write failed; the read shows blocked with no reason: say exactly that."""
+    _conditional_writes(
+        monkeypatch, FieldWrite(True, version="v2"), FieldWrite(False),
+        readback={"status": "blocked"},
+    )
+    n = _Notifier()
+    _dispatch("ent_blocked_no_reason", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_blocked_no_reason")
+    assert "status is blocked; no blocked_reason recorded" in alert
+
+
 # ── session-owned tasks are left as filed (no route/owner is for ownerless work) ─
 
 
@@ -484,6 +663,23 @@ def _world(monkeypatch):
         apis, "set_task_status",
         lambda eid, status, **k: seen["statuses"].append((status, k.get("reason"))) or True,
     )
+
+    def _conditional(eid, field, value, *, expected_version, handler, key_suffix=""):
+        # The no-owner block writes status, then its reason, each conditioned on
+        # a version. Record them as one (status, reason) entry, the same shape
+        # an unconditional `set_task_status(..., reason=...)` records.
+        if field == "status":
+            seen["statuses"].append((apis.TaskStatus(value), None))
+            return FieldWrite(True, version="v2")
+        if field == "blocked_reason" and seen["statuses"]:
+            status, _ = seen["statuses"][-1]
+            seen["statuses"][-1] = (status, value)
+            return FieldWrite(True, version="v3")
+        raise AssertionError(f"unexpected conditional write of {field!r} on {eid}")
+
+    # Not every module that borrows this fixture also has the autouse stubs above.
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _versioned_reread)
+    monkeypatch.setattr(apis, "set_task_field_if_version", _conditional)
     monkeypatch.setattr(
         apis, "_activity",
         type("A", (), {"started": lambda self, *a, **k: seen["started"].append(a)
@@ -633,10 +829,52 @@ def test_marker_or_role_word_alone_still_blocks(_world, assignee):
 
 # ── a snapshot read that raced the task's own write is not "no owner" ────────
 
+@pytest.mark.parametrize("status", ["waiting", "in_progress", "blocked",
+                                    "awaiting_approval", "pending"])
+def test_unroutable_task_preserves_existing_status_and_reason(_world, status):
+    """Only a newly filed task with no reason gets the no-owner block."""
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": status,
+                    "blocked_reason": "existing reason"}, n)
+    _left_as_filed(_world, n)
+
+
+@pytest.mark.parametrize("status", ["waiting", "in_progress", "awaiting_approval"])
+def test_unroutable_task_past_pending_is_not_blocked(_world, status):
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": status}, n)
+    _left_as_filed(_world, n)
+
+
+def test_unroutable_task_does_not_overwrite_reason_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "blocked_reason": "reason added during dispatch",
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
+
+def test_unroutable_task_does_not_block_assignee_added_on_reread(_world, monkeypatch):
+    monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda eid: {
+        "status": "pending", "assigned_to": "operator", "tags": [],
+    })
+    n = _Notifier()
+    _dispatch_with({"title": "Unknown work", "tags": [], "status": "pending"}, n)
+    _left_as_filed(_world, n)
+
+
 @pytest.fixture
 def _race(monkeypatch):
-    """Switch the re-check on, with a gated sleep and a recording re-read."""
-    state = {"fresh": {"title": "T"}, "reads": [], "sleeps": 0, "gate": None}
+    """Switch the re-check on, with a gated sleep and a recording re-read.
+
+    ``reads`` counts the ownership re-check's reads; ``versioned_reads`` counts
+    the no-owner block's own read of the task with its version, one per block.
+    """
+    state = {"fresh": {"title": "T"}, "reads": [], "versioned_reads": [],
+             "sleeps": 0, "gate": None}
     monkeypatch.setattr(apis, "_OWNERSHIP_RECHECK_ENABLED", True)
 
     async def _sleep():
@@ -648,8 +886,14 @@ def _race(monkeypatch):
         state["reads"].append(eid)
         return state["fresh"]
 
+    def _fetch_versioned(eid):
+        state["versioned_reads"].append(eid)
+        fresh = state["fresh"]
+        return (fresh, "v1") if isinstance(fresh, dict) else (None, None)
+
     monkeypatch.setattr(apis, "_ownership_sleep", _sleep)
     monkeypatch.setattr(apis, "fetch_task_snapshot", _fetch)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", _fetch_versioned)
     return state
 
 
@@ -700,6 +944,7 @@ def test_still_empty_reread_blocks_once_and_logs(_world, _race, caplog):
     with caplog.at_level("INFO"):
         asyncio.run(go())
     assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
+    assert _race["reads"] == ["ent_s1"] and _race["versioned_reads"] == ["ent_s1"]
     assert "still shows no owner" in caplog.text
 
 
@@ -723,6 +968,9 @@ def test_handler_returns_without_waiting_and_duplicate_does_not_reread(_world, _
 
     asyncio.run(go())
     assert _race["sleeps"] == 1 and _race["reads"] == ["ent_s1"]
+    # One versioned read per block: the re-checked dispatch and the later duplicate.
+    assert _race["versioned_reads"] == ["ent_s1", "ent_s1"]
+    assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED] * 2
     assert not apis._tasks_in_dispatch.get("ent_s1")
 
 
@@ -742,6 +990,7 @@ def test_snapshot_with_a_signal_dispatches_at_once_with_no_wait_or_reread(_world
 
     asyncio.run(go())
     assert _race["sleeps"] == 0 and _race["reads"] == []
+    assert _race["versioned_reads"] == ["ent_s1"], "one read with the version, for the block"
     assert not apis._background_dispatch_tasks
     assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
 
@@ -756,6 +1005,7 @@ def test_placeholder_assignee_is_no_signal_and_is_rechecked(_world, _race):
 
     asyncio.run(go())
     assert _race["sleeps"] == 1 and _race["reads"] == ["ent_s1"]
+    assert _race["versioned_reads"] == ["ent_s1"]
 
 
 def test_approved_session_task_is_not_spawned_and_sends_one_info_line(_world):
