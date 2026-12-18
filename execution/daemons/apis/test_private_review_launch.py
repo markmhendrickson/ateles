@@ -45,20 +45,24 @@ def _flag(monkeypatch, state: str) -> list:
 
 
 def _record(monkeypatch) -> list:
-    """Record every launch; a return-only lens returns a well-formed block."""
+    """Record every launch; every lens returns a readable headed verdict.
+
+    A return-only lens wraps it in the dispatcher's review block. A posting
+    lens returns it bare: a headerless reply is an unreadable gate verdict,
+    which the dispatcher reports on the PR over GitHub.
+    """
     launches: list = []
     original = sd.run_skill
 
     async def recording(skill, prompt, **kwargs):
         launches.append((skill, prompt, kwargs))
         action = str(kwargs.get("action_class", ""))
-        if action.startswith("lens_review:") and sd.DISPATCHER_REVIEW_BEGIN in prompt:
+        if action.startswith("lens_review:"):
             header = sd.attribution_header(skill, f"{action.split(':', 1)[1]} lens panelist")
-            return SkillResult(
-                skill, True, 0,
-                f"{sd.DISPATCHER_REVIEW_BEGIN}\n{header}\n**COMMENT**\nlgtm\n"
-                f"{sd.DISPATCHER_REVIEW_END}", "",
-            )
+            verdict = f"{header}\n**COMMENT**\nlgtm"
+            if sd.DISPATCHER_REVIEW_BEGIN in prompt:
+                verdict = f"{sd.DISPATCHER_REVIEW_BEGIN}\n{verdict}\n{sd.DISPATCHER_REVIEW_END}"
+            return SkillResult(skill, True, 0, verdict, "")
         return await original(skill, prompt, **kwargs)
 
     monkeypatch.setattr(sd, "run_skill", recording)
