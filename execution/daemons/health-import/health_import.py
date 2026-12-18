@@ -13,11 +13,17 @@ Run once a day by launchd from the deployment checkout. Each run:
    since the last successful run (minus an overlap), so a reading that syncs
    days late is still caught. The watermark (the newest summary date already
    written) is kept in the state file for reporting and the first-run window.
-3. Maps every record through ``withings_mapping`` (the same keys the one-off
-   CSV import used), splits rows into batches of ``BATCH_SIZE``, and for each
-   batch: asks Neotoma which keys already exist, stores only the rest under a
-   stable per-batch idempotency key, then reads a sample back and checks the
-   written values are present. A 2xx alone is never taken as a write.
+   A Withings response whose body or record list cannot be read fails the
+   run before anything is checkpointed: it is never taken as an empty page,
+   so ``last_update`` does not move and the next run reads it again.
+3. Maps every record through ``withings_mapping`` into the identity the
+   one-off CSV import stored (``record_key`` for most types; the canonical
+   name for ``body_measurement``), splits rows into batches of ``BATCH_SIZE``,
+   and for each batch: asks Neotoma which identities already exist, stores
+   only the rest under a stable per-batch idempotency key, then reads a sample
+   back and checks the written values are present. A 2xx alone is never taken
+   as a write, and an existence answer that cannot be validated is an error,
+   never "none exist": the run stores nothing and fails.
 4. Saves state after each batch, so a crash resumes at the next batch.
 5. Checks the newest scale reading in Neotoma and alerts if it is older than
    ``STALE_DAYS``.
@@ -32,12 +38,26 @@ file BEFORE it is used, and the previous pair is kept until the new one has
 been used once; if that write fails the run stops. Tokens live only in
 ``<state dir>/withings_tokens.json`` (mode 0600).
 
+Timezone: the one-off import stored scale readings on the local wall clock with
+no offset, and activity and sleep with a local numeric offset. The job converts
+Withings epoch times into that clock using ONE explicit setting,
+``HEALTH_IMPORT_TZ`` (an IANA name such as ``Area/City``), read from the same
+environment as the credentials. It has no default: when it is unset or unknown
+the run prints ``no timezone setting: refusing to run`` and exits 1 without
+reading or writing anything.
+
+Dry run (``--dry-run``) writes no health records and no run state; it may
+rewrite the token file when the provider rotates it (a live read has to keep a
+rotated refresh token, or the next run could not authenticate). That write is
+the same atomic 0600 write as a normal run, and happens only when a refresh, or
+the first use of a refreshed pair, happened.
+
 At most ``MAX_CONCURRENCY`` Neotoma requests are in flight at once: the hosted
 instance has crashed under bulk work.
 
 Usage:
     health_import.py                       # import and write
-    health_import.py --dry-run             # read the live API, write nothing
+    health_import.py --dry-run             # read the live API; no records or state written
     health_import.py --dry-run --fixture F # read an API-shaped JSON file
 """
 
@@ -53,7 +73,7 @@ import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -74,7 +94,7 @@ HTTP_TIMEOUT = 30.0
 TOKEN_SKEW_SECONDS = 120
 
 STATE_DIR_ENV = "HEALTH_IMPORT_STATE_DIR"
-TZ_ENV = "HEALTH_IMPORT_CSV_TZ"
+TZ_ENV = "HEALTH_IMPORT_TZ"
 CLIENT_ID_ENV = "WITHINGS_CLIENT_ID"
 CLIENT_SECRET_ENV = "WITHINGS_CLIENT_SECRET"  # gitleaks:allow — a variable name
 REFRESH_SEED_ENV = "WITHINGS_REFRESH_TOKEN"  # gitleaks:allow — a variable name
@@ -93,6 +113,7 @@ ALERT_REPEATED_FAILURE = f"{JOB}:repeated-failure"
 ALERT_TOKEN = f"{JOB}:token-refresh"
 
 WAITING_LINE = f"{JOB}: no credentials: waiting for consent"
+NO_TZ_LINE = f"{JOB}: no timezone setting: refusing to run"
 
 
 # ── errors ───────────────────────────────────────────────────────────────────
@@ -364,7 +385,13 @@ class WithingsClient:
             if offset:
                 page["offset"] = offset
             body = self.call(url, page)
-            out.extend(body.get(key) or [])
+            records = body.get(key)
+            # A missing or malformed record list is unreadable, not empty: an
+            # empty page reads as success and would let last_update move past
+            # records that were never read.
+            if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+                raise WithingsError("unreadable record list")
+            out.extend(records)
             if not body.get("more"):
                 return out
             offset = int(body.get("offset") or 0)
@@ -411,17 +438,19 @@ def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
         code = status if isinstance(status, int) else None
         raise WithingsError(f"withings status {code}", status=code)
     body = response.get("body")
-    return body if isinstance(body, dict) else {}
+    if not isinstance(body, dict):
+        raise WithingsError("unreadable body")
+    return body
 
 
-def rows_from_api(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def rows_from_api(payload: dict[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for group in payload.get("measuregrps") or []:
-        rows.extend(wm.scale_from_api(group))
+        rows.extend(wm.scale_from_api(group, tz))
     for workout in payload.get("workouts") or []:
-        rows.append(wm.activity_from_api(workout))
+        rows.append(wm.activity_from_api(workout, tz))
     for series in payload.get("sleep") or []:
-        rows.append(wm.sleep_from_api(series))
+        rows.append(wm.sleep_from_api(series, tz))
     return rows
 
 
@@ -429,6 +458,8 @@ def rows_from_api(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class Neotoma(Protocol):
+    """Rows are addressed by identity (``wm.identity``), not by ``record_key``."""
+
     def existing_keys(self, entity_type: str, keys: list[str]) -> set[str]: ...
     def store(self, rows: list[dict[str, Any]], idempotency_key: str) -> None: ...
     def read_back(self, entity_type: str, keys: list[str]) -> dict[str, dict[str, Any]]: ...
@@ -460,49 +491,70 @@ class BoundedNeotoma:
 
 
 class LiveNeotoma:
-    """Prod Neotoma: writes through ``NeotomaWriter``, reads through ``/entities/query``."""
+    """Prod Neotoma: writes through ``NeotomaWriter``, reads through ``/entities/query``.
 
-    def __init__(self) -> None:
-        from lib.daemon_runtime.neotoma_signed import NeotomaWriter
+    Every read is validated (:func:`parse_entities`). An answer that cannot be
+    validated raises; it is never read as "nothing stored".
+    """
 
-        self._writer = NeotomaWriter("ateles", daemon=JOB)
-        self._base = self._writer.base_url
-        self._bearer = (os.environ.get("NEOTOMA_BEARER_TOKEN") or "").strip()
+    def __init__(
+        self, *, writer: Any = None, bearer: str | None = None, post: Callable[..., Any] | None = None
+    ) -> None:
+        if writer is None:
+            from lib.daemon_runtime.neotoma_signed import NeotomaWriter
+
+            writer = NeotomaWriter("ateles", daemon=JOB)
+        self._writer = writer
+        self._base = writer.base_url
+        if bearer is None:
+            bearer = os.environ.get("NEOTOMA_BEARER_TOKEN") or ""
+        self._bearer = bearer.strip()
         if not self._bearer:
             raise ImportFailure("neotoma credentials missing")
+        self._post = post
 
-    def _query(self, body: dict[str, Any]) -> list[dict[str, Any]]:
+    def _http_post(self, url: str, body: dict[str, Any]) -> Any:
+        headers = {"Authorization": f"Bearer {self._bearer}"}
+        if self._post is not None:
+            return self._post(url, json=body, headers=headers, timeout=60.0)
         import httpx
 
         try:
-            resp = httpx.post(
-                f"{self._base}/entities/query",
-                json=body,
-                headers={"Authorization": f"Bearer {self._bearer}"},
-                timeout=60.0,
-            )
+            return httpx.post(url, json=body, headers=headers, timeout=60.0)
         except httpx.HTTPError as exc:
             raise ImportFailure(f"neotoma read {type(exc).__name__}") from None
+
+    def _query(self, body: dict[str, Any], required: tuple[str, ...]) -> list[dict[str, Any]]:
+        resp = self._http_post(f"{self._base}/entities/query", body)
         if resp.status_code >= 400:
             raise ImportFailure(f"neotoma read HTTP {resp.status_code}")
         try:
-            rows = resp.json().get("entities") or []
-        except (ValueError, AttributeError):
+            document = resp.json()
+        except ValueError:
             raise ImportFailure("neotoma read malformed") from None
-        return [_snapshot(r) for r in rows]
+        return parse_entities(document, required)
 
-    def _by_keys(self, entity_type: str, keys: list[str]) -> list[dict[str, Any]]:
-        return self._query(
-            {
-                "entity_type": entity_type,
-                "include_snapshots": True,
-                "limit": max(len(keys), 1),
-                "snapshot_filters": {"record_key": {"op": "in", "value": keys}},
-            }
+    def _by_identity(self, entity_type: str, keys: list[str]) -> dict[str, dict[str, Any]]:
+        if entity_type == wm.BODY:
+            # No record_key on this type: look rows up by measured_at, then
+            # match on every field of the canonical name. Other kinds and
+            # sources at the same instant come back too and simply don't match.
+            stamps = sorted({k.rsplit("|", 1)[-1] for k in keys})
+            filters = {"measured_at": {"op": "in", "value": stamps}}
+            required: tuple[str, ...] = wm.BODY_IDENTITY_FIELDS
+            limit = max(len(keys), 1) * 4
+        else:
+            filters = {"record_key": {"op": "in", "value": keys}}
+            required = ("record_key",)
+            limit = max(len(keys), 1)
+        rows = self._query(
+            {"entity_type": entity_type, "include_snapshots": True, "limit": limit, "snapshot_filters": filters},
+            required,
         )
+        return {wm.identity({**r, "entity_type": entity_type}): r for r in rows}
 
     def existing_keys(self, entity_type: str, keys: list[str]) -> set[str]:
-        return {str(r.get("record_key")) for r in self._by_keys(entity_type, keys)} & set(keys)
+        return set(self._by_identity(entity_type, keys)) & set(keys)
 
     def store(self, rows: list[dict[str, Any]], idempotency_key: str) -> None:
         from lib.daemon_runtime.neotoma_signed import NeotomaWriteError
@@ -513,7 +565,7 @@ class LiveNeotoma:
             raise ImportFailure(f"neotoma write HTTP {exc.status}") from None
 
     def read_back(self, entity_type: str, keys: list[str]) -> dict[str, dict[str, Any]]:
-        return {str(r.get("record_key")): r for r in self._by_keys(entity_type, keys)}
+        return self._by_identity(entity_type, keys)
 
     def newest_scale_reading(self) -> str | None:
         rows = self._query(
@@ -523,15 +575,32 @@ class LiveNeotoma:
                 "limit": 1,
                 "sort_by": "snapshot.measured_at",
                 "sort_order": "desc",
-            }
+            },
+            ("measured_at",),
         )
-        return str(rows[0].get("measured_at")) if rows and rows[0].get("measured_at") else None
+        return str(rows[0]["measured_at"]) if rows else None
 
 
-def _snapshot(entity: Any) -> dict[str, Any]:
-    if isinstance(entity, dict) and isinstance(entity.get("snapshot"), dict):
-        return entity["snapshot"]
-    return entity if isinstance(entity, dict) else {}
+def parse_entities(document: Any, required: tuple[str, ...]) -> list[dict[str, Any]]:
+    """The snapshots in a ``/entities/query`` answer, or ImportFailure.
+
+    ``entities`` must be a list of objects, and every snapshot must carry each
+    ``required`` identity field as a non-empty string. A valid empty list is
+    the only answer that means nothing is stored.
+    """
+    if not isinstance(document, dict) or not isinstance(document.get("entities"), list):
+        raise ImportFailure("neotoma read malformed")
+    out: list[dict[str, Any]] = []
+    for entity in document["entities"]:
+        if not isinstance(entity, dict):
+            raise ImportFailure("neotoma read malformed")
+        snap = entity.get("snapshot") if "snapshot" in entity else entity
+        if not isinstance(snap, dict):
+            raise ImportFailure("neotoma read malformed")
+        if any(not isinstance(snap.get(f), str) or not snap.get(f) for f in required):
+            raise ImportFailure("neotoma read missing identity")
+        out.append(snap)
+    return out
 
 
 # ── alerts ───────────────────────────────────────────────────────────────────
@@ -573,18 +642,18 @@ class NotifierAlerter:
 
 def batch_id(rows: Iterable[dict[str, Any]]) -> str:
     """Stable per-batch idempotency key: same rows, same key, whatever the run."""
-    keys = sorted(f"{r['entity_type']}|{r['record_key']}" for r in rows)
+    keys = sorted(f"{r['entity_type']}|{wm.identity(r)}" for r in rows)
     return f"{JOB}-" + hashlib.sha256("\n".join(keys).encode()).hexdigest()[:32]
 
 
 def make_batches(rows: list[dict[str, Any]], size: int = BATCH_SIZE) -> list[list[dict[str, Any]]]:
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
-        key = (row["entity_type"], row["record_key"])
+        key = (row["entity_type"], wm.identity(row))
         # Withings can split one scale reading across several measure groups
         # with the same timestamp; merge their fields rather than keep one.
         unique[key] = {**unique[key], **row} if key in unique else row
-    ordered = sorted(unique.values(), key=lambda r: (wm.summary_date(r), r["entity_type"], r["record_key"]))
+    ordered = sorted(unique.values(), key=lambda r: (wm.summary_date(r), r["entity_type"], wm.identity(r)))
     return [ordered[i : i + size] for i in range(0, len(ordered), size)]
 
 
@@ -607,9 +676,9 @@ def verify_read_back(neotoma: Neotoma, written: list[dict[str, Any]]) -> None:
     for row in _sample(written):
         by_type.setdefault(row["entity_type"], []).append(row)
     for entity_type, rows in by_type.items():
-        found = neotoma.read_back(entity_type, [r["record_key"] for r in rows])
+        found = neotoma.read_back(entity_type, [wm.identity(r) for r in rows])
         for row in rows:
-            got = found.get(row["record_key"])
+            got = found.get(wm.identity(row))
             if got is None:
                 raise ImportFailure("read-back missing row")
             for name, value in row.items():
@@ -669,8 +738,8 @@ def write_batches(
         for row in batch:
             by_type.setdefault(row["entity_type"], []).append(row)
         for entity_type, rows in by_type.items():
-            present = neotoma.existing_keys(entity_type, [r["record_key"] for r in rows])
-            missing.extend(r for r in rows if r["record_key"] not in present)
+            present = neotoma.existing_keys(entity_type, [wm.identity(r) for r in rows])
+            missing.extend(r for r in rows if wm.identity(r) not in present)
         if not dry_run and missing:
             neotoma.store(missing, batch_id(missing))
             verify_read_back(neotoma, missing)
@@ -699,7 +768,7 @@ def write_batches(
         counts.readback = "ok"
 
 
-def check_stale(neotoma: Neotoma, alerter: Alerter, now: datetime) -> bool:
+def check_stale(neotoma: Neotoma, alerter: Alerter, now: datetime, tz: tzinfo) -> bool:
     """Alert when the newest scale reading is older than STALE_DAYS. True when stale."""
     newest = neotoma.newest_scale_reading()
     stale = True
@@ -707,7 +776,7 @@ def check_stale(neotoma: Neotoma, alerter: Alerter, now: datetime) -> bool:
         try:
             when = datetime.fromisoformat(newest.replace("Z", "+00:00"))
             if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)
+                when = when.replace(tzinfo=tz)  # the stored scale clock is local, no offset
             stale = now - when > timedelta(days=STALE_DAYS)
         except ValueError:
             stale = True  # unreadable reads as stale: fail closed
@@ -770,6 +839,12 @@ def run(env: Environment, *, dry_run: bool) -> int:
             env.transport, tokens, client_id, secret, clock=env.now, seed_refresh_token=seed
         )
 
+    try:
+        tz = wm.zone((env.environ.get(TZ_ENV) or "").strip())
+    except wm.MappingError:
+        print(NO_TZ_LINE)
+        return 1
+
     counts = Counts()
 
     def save_state() -> None:
@@ -792,7 +867,7 @@ def run(env: Environment, *, dry_run: bool) -> int:
             except WithingsError:
                 raise ImportFailure("withings read failed") from None
         try:
-            rows = rows_from_api(payload)
+            rows = rows_from_api(payload, tz)
         except wm.MappingError:
             raise ImportFailure("mapping failed") from None
         counts.read = len(rows)
@@ -809,7 +884,7 @@ def run(env: Environment, *, dry_run: bool) -> int:
         print(counts.line(mode))
         if dry_run:
             return 0
-        check_stale(neotoma, env.alerter, now)
+        check_stale(neotoma, env.alerter, now, tz)
     except Exception as exc:  # noqa: BLE001 — every failure is counted; only its type is logged
         failure = exc if isinstance(exc, ImportFailure) else ImportFailure(f"unexpected {type(exc).__name__}")
         print(counts.line(mode) + f" result=failed reason={failure.reason}")
@@ -838,7 +913,12 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--dry-run", action="store_true", help="read only; write nothing")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="write no health records and no run state; may rewrite the token file "
+        "when the provider rotates it",
+    )
     parser.add_argument("--fixture", type=Path, help="API-shaped JSON file to read instead of Withings")
     args = parser.parse_args(argv)
     if args.fixture and not args.dry_run:

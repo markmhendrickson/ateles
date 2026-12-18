@@ -6,15 +6,21 @@ builders here so that the same reading gives the SAME ``record_key`` and the
 same field values whichever way it arrived. That is what lets the daily job
 skip rows the one-off import already wrote.
 
-Record keys (carried over from the one-off import):
+Identity (carried over from the one-off import, in the shape it STORED):
 
-    exercise_activity      withings:activity:<from>|<to>|<type>
-    sleep_night            withings:sleep:<from>|<to>
-    daily_health_summary   withings:other:<timestamp>   (one per scale reading)
-    body_measurement       withings:other:<timestamp>   (the same scale reading)
+    exercise_activity      record_key  withings:activity:<from>|<to>|<type>
+    sleep_night            record_key  withings:sleep:<from>|<to>
+    daily_health_summary   record_key  withings:other:<clock>   (one per scale reading)
+    body_measurement       no record_key; identity is the canonical name
+                           body_measurement:<source>|<measurement_kind>|<measured_at>
+                           with measurement_kind "scale" for scale readings
 
-``<from>``, ``<to>`` and ``<timestamp>`` are written by :func:`key_timestamp`.
-Change the format there and only there.
+``<from>`` and ``<to>`` are local ISO times with a numeric offset
+(``YYYY-MM-DDTHH:MM:SS+HH:MM``), written by :func:`offset_timestamp`.
+``<clock>`` and a scale ``measured_at`` are the local wall clock with a space
+and no offset (``YYYY-MM-DD HH:MM:SS``), written by :func:`clock_timestamp`.
+"Local" is the one timezone the caller passes in (the job's timezone setting);
+this module never guesses one. Change either format there and only there.
 
 Nothing in this module reads a file, the network or the environment.
 """
@@ -24,7 +30,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone, tzinfo
 from typing import Any, Mapping
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SOURCE = "withings"
 
@@ -152,11 +158,18 @@ class MappingError(ValueError):
 # ── shared normalisation ─────────────────────────────────────────────────────
 
 
-def key_timestamp(moment: datetime) -> str:
-    """The one timestamp format used in record keys and date fields: UTC, seconds, ``Z``."""
+def offset_timestamp(moment: datetime, tz: tzinfo) -> str:
+    """Activity and sleep stamps: local time in ``tz``, ``T``, seconds, numeric offset."""
     if moment.tzinfo is None:
-        raise MappingError("naive timestamp reached key_timestamp")
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        raise MappingError("naive timestamp reached offset_timestamp")
+    return moment.astimezone(tz).isoformat(timespec="seconds")
+
+
+def clock_timestamp(moment: datetime, tz: tzinfo) -> str:
+    """Scale stamps: local wall clock in ``tz``, space separator, seconds, no offset."""
+    if moment.tzinfo is None:
+        raise MappingError("naive timestamp reached clock_timestamp")
+    return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _from_epoch(value: Any) -> datetime:
@@ -194,16 +207,41 @@ def _clean(fields: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def summary_date(row: Mapping[str, Any]) -> str:
-    """The UTC day a row belongs to (the watermark unit)."""
+    """The local day a row belongs to (the watermark unit)."""
     stamp = row.get("start") or row.get("measured_at")
     return str(stamp)[:10]
+
+
+# Fields that compose a body_measurement's canonical name, in order.
+BODY_IDENTITY_FIELDS = ("source", "measurement_kind", "measured_at")
+SCALE_KIND = "scale"
+
+
+def identity(row: Mapping[str, Any]) -> str:
+    """The value that identifies a stored row of its type.
+
+    ``record_key`` for every type that has one; for body_measurement, which has
+    none, the canonical name Neotoma composes from its identity fields.
+    """
+    if row.get("entity_type") == BODY:
+        return canonical_name(row)
+    return str(row["record_key"])
+
+
+def canonical_name(row: Mapping[str, Any]) -> str:
+    parts = [row.get(name) for name in BODY_IDENTITY_FIELDS]
+    if any(not isinstance(p, str) or not p for p in parts):
+        raise MappingError("body measurement without its identity fields")
+    return f"{BODY}:" + "|".join(parts)  # type: ignore[arg-type]
 
 
 # ── builders (one per record type; both sources end here) ────────────────────
 
 
-def _activity_row(start: datetime, end: datetime, activity: str, data: Mapping[str, Any]) -> dict[str, Any]:
-    s, e = key_timestamp(start), key_timestamp(end)
+def _activity_row(
+    start: datetime, end: datetime, activity: str, data: Mapping[str, Any], tz: tzinfo
+) -> dict[str, Any]:
+    s, e = offset_timestamp(start, tz), offset_timestamp(end, tz)
     fields = {WORKOUT_FIELDS[k]: _number(v, WORKOUT_FIELDS[k]) for k, v in data.items() if k in WORKOUT_FIELDS}
     return {
         "entity_type": EXERCISE,
@@ -216,8 +254,8 @@ def _activity_row(start: datetime, end: datetime, activity: str, data: Mapping[s
     }
 
 
-def _sleep_row(start: datetime, end: datetime, fields: Mapping[str, Any]) -> dict[str, Any]:
-    s, e = key_timestamp(start), key_timestamp(end)
+def _sleep_row(start: datetime, end: datetime, fields: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
+    s, e = offset_timestamp(start, tz), offset_timestamp(end, tz)
     return {
         "entity_type": SLEEP,
         "record_key": f"withings:sleep:{s}|{e}",
@@ -228,19 +266,23 @@ def _sleep_row(start: datetime, end: datetime, fields: Mapping[str, Any]) -> dic
     }
 
 
-def _scale_rows(moment: datetime, fields: Mapping[str, Any]) -> list[dict[str, Any]]:
-    t = key_timestamp(moment)
+def _scale_rows(moment: datetime, fields: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
+    t = clock_timestamp(moment, tz)
     values = _clean(fields)
     if not values:
         return []
-    base = {"record_key": f"withings:other:{t}", "source": SOURCE, "measured_at": t, **values}
-    return [{"entity_type": SUMMARY, **base}, {"entity_type": BODY, **base}]
+    return [
+        {"entity_type": SUMMARY, "record_key": f"withings:other:{t}", "source": SOURCE, "measured_at": t,
+         **values},
+        # No record_key: a body_measurement is identified by its canonical name.
+        {"entity_type": BODY, "source": SOURCE, "measurement_kind": SCALE_KIND, "measured_at": t, **values},
+    ]
 
 
 # ── live API shapes ──────────────────────────────────────────────────────────
 
 
-def activity_from_api(workout: Mapping[str, Any]) -> dict[str, Any]:
+def activity_from_api(workout: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
     category = workout.get("category")
     try:
         activity = WORKOUT_CATEGORIES[int(category)]
@@ -251,16 +293,17 @@ def activity_from_api(workout: Mapping[str, Any]) -> dict[str, Any]:
         _from_epoch(workout.get("enddate")),
         activity,
         workout.get("data") or {},
+        tz,
     )
 
 
-def sleep_from_api(series: Mapping[str, Any]) -> dict[str, Any]:
+def sleep_from_api(series: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
     data = series.get("data") or {}
     fields = {out: _number(data.get(api_key), out) for _, api_key, out in SLEEP_FIELDS}
-    return _sleep_row(_from_epoch(series.get("startdate")), _from_epoch(series.get("enddate")), fields)
+    return _sleep_row(_from_epoch(series.get("startdate")), _from_epoch(series.get("enddate")), fields, tz)
 
 
-def scale_from_api(group: Mapping[str, Any]) -> list[dict[str, Any]]:
+def scale_from_api(group: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
     fields: dict[str, Any] = {}
     for measure in group.get("measures") or []:
         name = MEASURE_TYPES.get(measure.get("type"))
@@ -271,7 +314,7 @@ def scale_from_api(group: Mapping[str, Any]) -> list[dict[str, Any]]:
         except (KeyError, TypeError, ValueError):
             raise MappingError("bad scale measure") from None
         fields[name] = _number(value, name)
-    return _scale_rows(_from_epoch(group.get("date")), fields)
+    return _scale_rows(_from_epoch(group.get("date")), fields, tz)
 
 
 # ── CSV export shapes ────────────────────────────────────────────────────────
@@ -288,19 +331,25 @@ def activity_from_csv(row: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
         _from_csv_time(row.get("to"), tz),
         str(row.get("Activity type") or "").strip(),
         data,
+        tz,
     )
 
 
 def sleep_from_csv(row: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
     fields = {out: _number(row.get(col), out) for col, _, out in SLEEP_FIELDS}
-    return _sleep_row(_from_csv_time(row.get("from"), tz), _from_csv_time(row.get("to"), tz), fields)
+    return _sleep_row(_from_csv_time(row.get("from"), tz), _from_csv_time(row.get("to"), tz), fields, tz)
 
 
 def scale_from_csv(row: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
     fields = {out: _number(row.get(col), out) for col, out in WEIGHT_CSV_COLUMNS.items()}
-    return _scale_rows(_from_csv_time(row.get("Date"), tz), fields)
+    return _scale_rows(_from_csv_time(row.get("Date"), tz), fields, tz)
 
 
-def zone(name: str | None) -> tzinfo:
-    """A timezone by IANA name; UTC when none is given."""
-    return ZoneInfo(name) if name else timezone.utc
+def zone(name: str) -> tzinfo:
+    """A timezone by IANA name. No default: an absent or unknown name is an error."""
+    if not name:
+        raise MappingError("no timezone given")
+    try:
+        return ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise MappingError("unknown timezone") from None
