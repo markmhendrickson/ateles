@@ -565,7 +565,22 @@ def test_noowner_change_between_reread_and_status_write_writes_nothing_more(monk
     alert = _alert(n, "ent_raced")
     assert "status write conflicted" in alert
     assert "status is 'in_progress', not blocked" in alert
-    assert "status=in_progress" in _staged_title(n, "ent_raced")
+    assert "another writer changed the task" in alert
+    # Started by someone else: not listed as unroutable.
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+def test_noowner_status_conflict_read_back_owned_is_not_listed_unroutable(monkeypatch):
+    """Another writer assigned an owner: alert says so, the ledger does not list it."""
+    _conditional_writes(
+        monkeypatch, FieldWrite(False, conflict=True),
+        readback={"status": "pending", "tags": [], "assigned_to": "cicada"},
+    )
+    n = _Notifier()
+    _dispatch("ent_owned_now", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_owned_now")
+    assert "another writer changed the task" in alert
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
 
 
 def test_noowner_failed_status_write_read_back_blocked_is_reported(monkeypatch):

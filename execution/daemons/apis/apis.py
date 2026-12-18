@@ -3254,25 +3254,40 @@ def _describe_noowner_readback(fresh: dict | None, intended_reason: str) -> tupl
 
 async def _report_unconfirmed_noowner_block(
     entity_id: str, title: str | None, what: str, intended_reason: str, notifier,
-) -> str:
+    decision_snapshot: dict,
+) -> str | None:
     """Read the task back after a no-owner write that did not confirm, and alert.
 
     Returns the title to stage in the unroutable ledger, tagged with what the
     read showed (or that the outcome is unknown), so the ledger entry carries the
-    same verified-or-unknown statement as the alert.
+    same verified-or-unknown statement as the alert. Returns None when the read
+    shows another writer took the task out of the no-owner state (started it, or
+    changed its ownership): the alert reports that, and listing the task as
+    unroutable would be false.
     """
     try:
         fresh, _version = await asyncio.to_thread(fetch_task_snapshot_and_version, entity_id)
     except Exception:  # noqa: BLE001 — an unreadable task is reported as unknown
         fresh = None
+    if not isinstance(fresh, dict):
+        fresh = None
     shown, tag = _describe_noowner_readback(fresh, intended_reason)
+    still_unowned = fresh is None or (
+        _ownership_reread_problem(fresh, decision_snapshot) is None
+        and (
+            normalize_status(fresh.get("status")) == TaskStatus.BLOCKED.value
+            or _never_started(fresh.get("status"))
+        )
+    )
+    if not still_unowned:
+        shown += "; another writer changed the task, so it is not listed as unroutable"
     log.warning("[%s] task %s: no-owner %s — %s", DAEMON_NAME, entity_id, what, shown)
     notifier.send(
         f"{entity_id}: no-owner block not confirmed ({what}) — {shown}. "
         f"Intended reason: {intended_reason}. Reconcile the record.",
         priority=Priority.BLOCKER, handler=DAEMON_NAME,
     )
-    return f"{tag} {title or '(untitled)'}"
+    return f"{tag} {title or '(untitled)'}" if still_unowned else None
 
 
 async def dispatch_task(entity_id: str, *args, **kwargs) -> bool | None:
@@ -3768,7 +3783,10 @@ async def _dispatch_task(
             )
             title = await _report_unconfirmed_noowner_block(
                 entity_id, title, f"status write {outcome}", no_owner_reason, notifier,
+                snapshot,
             )
+            if title is None:
+                return
         else:
             reason_write = set_task_field_if_version(
                 entity_id, "blocked_reason", no_owner_reason,
@@ -3783,7 +3801,10 @@ async def _dispatch_task(
                 )
                 title = await _report_unconfirmed_noowner_block(
                     entity_id, title, f"reason write {outcome}", no_owner_reason, notifier,
+                    snapshot,
                 )
+                if title is None:
+                    return
         # Stage it; the aggregated report goes out on the window boundary.
         if _unroutable.note(entity_id, title, existing_tags, assigned_to):
             report = _unroutable.drain()
