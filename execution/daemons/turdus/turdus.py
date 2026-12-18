@@ -221,9 +221,10 @@ def _classify_message(sender: str, subject: str, snippet: str) -> str:
     return "informational"
 
 
-# ── Invoice detection ─────────────────────────────────────────────────────────
+# ── Payment classification ───────────────────────────────────────────────────
 
-# Subject keywords that indicate an invoice / payment request
+# Old invoice keywords. On their own they no longer make a bill: they only mark
+# a message as finance-related, so the classifier below decides what it is.
 _INVOICE_SUBJECT_KEYWORDS = [
     "factura",
     "invoice",
@@ -237,7 +238,7 @@ _INVOICE_SUBJECT_KEYWORDS = [
     "statement",
 ]
 
-# Sender domain/address fragments that indicate an invoice
+# Sender domain/address fragments that indicate finance mail
 _INVOICE_SENDER_KEYWORDS = [
     "billing@",
     "invoices@",
@@ -251,18 +252,151 @@ _INVOICE_SENDER_KEYWORDS = [
     "quickbooks",
 ]
 
+# Payment-service senders: a paid-status subject from one of these is a receipt.
+_PAYMENT_SERVICE_SENDER_KEYWORDS = ["paypal", "stripe"]
+
+# The four payment classes, plus "other" for mail carrying no payment cue at all
+# (which keeps Turdus's ordinary actionable/informational handling).
+PAYMENT_BILL = "bill"
+PAYMENT_RECEIPT = "receipt"
+PAYMENT_NOTICE = "notice"
+PAYMENT_UNCLEAR = "unclear"
+PAYMENT_OTHER = "other"
+
+
+def _phrase_re(phrases: list[str]) -> re.Pattern:
+    return re.compile(
+        r"\b(?:" + "|".join(re.escape(p) for p in phrases) + r")\b", re.IGNORECASE
+    )
+
+
+# Already paid. Beats every bill cue (English, Spanish, Catalan).
+# Past-tense only: "to be paid" is a request, not a confirmation.
+_PAID_RE = _phrase_re([
+    "you paid", "has been paid", "was paid", "paid in full", "payment received",
+    "payment successful", "payment complete", "payment completed",
+    "payment sent", "you sent", "thanks for your purchase",
+    "thank you for your purchase", "has pagado", "ha sido pagado",
+    "pago recibido", "pago realizado", "gracias por tu compra",
+    "gracias por su compra", "has pagat", "ha estat pagat", "pagament rebut",
+    "pagament realitzat", "gràcies per la teva compra", "gràcies per la compra",
+])
+
+# Confirmation of a purchase or payment.
+_RECEIPT_RE = _phrase_re([
+    "receipt", "your order", "order confirmation", "recibo", "tu pedido",
+    "su pedido", "confirmación de pedido", "rebut", "la teva comanda",
+    "confirmació de comanda",
+])
+
+# A paid-status subject, which marks a receipt only from a payment service.
+_PAID_STATUS_SUBJECT_RE = _phrase_re([
+    "your payment to", "payment to", "payment confirmation", "confirmed",
+    "completed", "processed", "confirmación de pago", "confirmació de pagament",
+])
+
+# An explicit request to pay. These make a bill on their own.
+_DUE_STRONG_RE = _phrase_re([
+    "payment due", "amount due", "balance due", "importe pendiente",
+    "pago pendiente", "importe a pagar", "total a pagar", "import pendent",
+    "pagament pendent", "import a pagar",
+])
+
+# Weaker requests ("Task 12 is overdue"): a bill only alongside an amount.
+_DUE_RE = re.compile(
+    _DUE_STRONG_RE.pattern + "|" + _phrase_re([
+        "unpaid", "overdue", "pay now", "pay online", "pagar ahora", "paga ara",
+        "pagar ara",
+    ]).pattern,
+    re.IGNORECASE,
+)
+
+# "If you have already paid, disregard this": a reminder's disclaimer, not a
+# paid marker.
+_CONDITIONAL_PAID_RE = re.compile(
+    r"\b(?:if|si)\b[^.!?\n]{0,60}?\b(?:paid|pagado|pagat|payment|pago|pagament)",
+    re.IGNORECASE,
+)
+
+# A reminder, deadline or information.
+_NOTICE_RE = _phrase_re([
+    "reminder", "deadline", "statement ready", "statement is ready",
+    "statement available", "notice", "recordatorio", "plazo", "fecha límite",
+    "aviso", "extracto disponible", "recordatori", "termini", "data límit",
+    "avís", "extracte disponible",
+])
+
+_INVOICE_WORD_RE = _phrase_re(["invoice", "factura", "your bill"])
+
+# What an invoice needs besides an amount: a due date, a payment link, or a
+# pending balance.
+_INVOICE_PAYABLE_RE = _phrase_re([
+    "due", "due date", "pay", "pending", "vencimiento", "vence", "pagar",
+    "pendiente", "venciment", "venç", "pendent",
+])
+
+_AMOUNT_RE = re.compile(
+    r"(?:[€$£]\s?\d|\b(?:eur|usd|gbp)\s?\d"
+    r"|\d(?:[\d.,]*\d)?\s?(?:€|\$|£|(?:eur|euros?|usd|gbp)\b))",
+    re.IGNORECASE,
+)
+
+
+def _classify_payment(sender: str, subject: str, snippet: str) -> str:
+    """Tell a bill apart from a receipt or a notice.
+
+    Returns bill | receipt | notice | unclear for mail carrying a money signal,
+    or "other" for mail carrying none (ordinary triage then applies unchanged).
+    Precedence: a paid marker beats everything; an explicit due phrase with an
+    amount beats receipt and notice cues; otherwise receipt and notice cues
+    beat bill cues. A paid or receipt cue with no amount and no payment-service
+    sender is not evidence of a real payment, so it is "unclear". Finance mail
+    that matches no rule is "unclear", which callers handle as ordinary
+    actionable mail, never as a payment and never dropped.
+    """
+    sender_lower = (sender or "").lower()
+    subj = subject or ""
+    text = f"{subj} {snippet or ''}"
+    has_amount = bool(_AMOUNT_RE.search(text))
+    has_due = bool(_DUE_RE.search(text))
+    has_strong_due = bool(_DUE_STRONG_RE.search(text))
+    payment_service = any(kw in sender_lower for kw in _PAYMENT_SERVICE_SENDER_KEYWORDS)
+
+    finance = (
+        has_amount
+        or has_strong_due
+        or _INVOICE_WORD_RE.search(text)
+        or any(kw in subj.lower() for kw in _INVOICE_SUBJECT_KEYWORDS)
+        or any(kw in sender_lower for kw in _INVOICE_SENDER_KEYWORDS)
+    )
+    if not finance:
+        return PAYMENT_OTHER
+
+    # A receipt needs evidence of a real transaction, or a stray "receipt" or
+    # "you sent" would suppress a task the owner needs.
+    receipt = PAYMENT_RECEIPT if (has_amount or payment_service) else PAYMENT_UNCLEAR
+
+    if _PAID_RE.search(text) and not _CONDITIONAL_PAID_RE.search(text):
+        return receipt
+    if has_due and has_amount:
+        return PAYMENT_BILL
+    if _RECEIPT_RE.search(text) or (
+        payment_service and _PAID_STATUS_SUBJECT_RE.search(subj)
+    ):
+        return receipt
+    if _NOTICE_RE.search(text):
+        return PAYMENT_NOTICE
+    if has_strong_due:
+        return PAYMENT_BILL
+    if (_INVOICE_WORD_RE.search(text) and has_amount
+            and _INVOICE_PAYABLE_RE.search(text)):
+        return PAYMENT_BILL
+    return PAYMENT_UNCLEAR
+
 
 def _is_invoice(sender: str, subject: str, snippet: str) -> bool:
-    """Return True if this message is an invoice or payment request."""
-    subj_lower = subject.lower()
-    sender_lower = sender.lower()
-    for kw in _INVOICE_SUBJECT_KEYWORDS:
-        if kw in subj_lower:
-            return True
-    for kw in _INVOICE_SENDER_KEYWORDS:
-        if kw in sender_lower:
-            return True
-    return False
+    """Return True only if this message is a bill (a request to pay)."""
+    return _classify_payment(sender, subject, snippet) == PAYMENT_BILL
 
 
 # ── State management ──────────────────────────────────────────────────────────
@@ -681,9 +815,10 @@ async def _create_task_for_email(message: dict, email_entity_id: str | None) -> 
     """
     Create a Neotoma task entity for an actionable email.
 
-    Invoices/receipts/payment requests are routed directly to Monedula with
-    priority=urgent, bypassing general Apis dispatch. All other actionable
-    emails create a standard agent-audience task routed through Apis.
+    Bills (requests to pay) are routed directly to Monedula with
+    priority=urgent, bypassing general Apis dispatch. Notices and unclear
+    finance mail, like all other actionable emails, create a standard
+    agent-audience task routed through Apis. Receipts create no task.
     """
     import httpx
 
@@ -693,9 +828,17 @@ async def _create_task_for_email(message: dict, email_entity_id: str | None) -> 
     subject = message.get("subject", "(no subject)")
     sender = message.get("sender", "")
     snippet = message.get("snippet", "")
-    is_invoice = _is_invoice(sender, subject, snippet)
+    # poll_once classifies with the sender it resolved (it falls back to "from").
+    payment_class = message.get("payment_class") or _classify_payment(
+        sender, subject, snippet
+    )
 
-    if is_invoice:
+    if payment_class == PAYMENT_RECEIPT:
+        # A payment already made needs no task and no approval.
+        log.info(f"[{DAEMON_NAME}] RECEIPT: no task for {subject[:60]!r}")
+        return
+
+    if payment_class == PAYMENT_BILL:
         task_title = f"Invoice/payment: {subject[:80]}"
         snapshot = {
             "title": task_title,
@@ -720,10 +863,18 @@ async def _create_task_for_email(message: dict, email_entity_id: str | None) -> 
         log_label = "INVOICE→monedula"
     else:
         task_title = f"Email triage: {subject[:80]}"
+        note = {
+            PAYMENT_NOTICE: "This is a notice, not a bill: nothing to pay.\n",
+            PAYMENT_UNCLEAR: (
+                "Mentions money but is not clearly a bill or a receipt; "
+                "not sent for payment.\n"
+            ),
+        }.get(payment_class, "")
         snapshot = {
             "title": task_title,
             "description": (
                 f"Actionable email from {sender}.\n"
+                f"{note}"
                 f"Subject: {subject}\n"
                 f"Snippet: {snippet[:200]}\n"
                 f"Source: Gmail message ID {message.get('id', '')}"
@@ -1629,8 +1780,16 @@ async def poll_once(notifier: Notifier, state: dict) -> dict:
             continue
 
         classification = _classify_message(sender, subject, snippet)
+        payment_class = _classify_payment(sender, subject, snippet)
+        is_invoice = payment_class == PAYMENT_BILL
+        is_receipt = payment_class == PAYMENT_RECEIPT
+        # Notices and unclear finance mail go to the owner as ordinary
+        # actionable mail: never a payment task, never dropped.
+        needs_triage = payment_class in (PAYMENT_NOTICE, PAYMENT_UNCLEAR)
+        if is_receipt and classification != "noise":
+            classification = PAYMENT_RECEIPT
         msg["classification"] = classification
-        is_invoice = _is_invoice(sender, subject, snippet)
+        msg["payment_class"] = payment_class
 
         label = "INVOICE→monedula" if is_invoice else classification.upper()
         log.info(
@@ -1641,10 +1800,13 @@ async def poll_once(notifier: Notifier, state: dict) -> dict:
             _mark_handled(msg_id)
             continue
 
-        # Store email entity in Neotoma
+        # Store email entity in Neotoma (a receipt is stored with
+        # classification "receipt" and gets no task)
         email_entity_id = await _store_email_entity(msg)
 
-        if classification == "actionable" or is_invoice:
+        if not is_receipt and (
+            classification == "actionable" or is_invoice or needs_triage
+        ):
             if is_invoice:
                 invoice_count += 1
             else:
@@ -1655,7 +1817,7 @@ async def poll_once(notifier: Notifier, state: dict) -> dict:
             # crash lets it be retried next cycle rather than silently dropped.
             _mark_handled(msg_id)
         else:
-            # informational (stored, no task) — still terminally handled.
+            # informational or receipt (stored, no task) — still terminally handled.
             # Intentional asymmetry vs. the actionable/invoice branch: we do
             # NOT apply PROCESSED_LABEL or mark-read here, so informational mail
             # stays is:unread and re-enters the poll query until it ages out of

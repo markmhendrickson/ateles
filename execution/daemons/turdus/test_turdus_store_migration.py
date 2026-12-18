@@ -77,7 +77,7 @@ _MESSAGE = {
     "id": "msg-1",
     "sender": "Vendor <billing@vendor.example>",
     "subject": "Your invoice is ready",
-    "snippet": "Invoice #123 due",
+    "snippet": "Invoice #123: EUR 45.00 due by 2026-07-20",
     "date_iso": "2026-07-08T00:00:00Z",
     "labels": ["INBOX"],
     "classification": "actionable",
