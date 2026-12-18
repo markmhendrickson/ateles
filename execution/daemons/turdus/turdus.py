@@ -295,13 +295,28 @@ _PAID_STATUS_SUBJECT_RE = _phrase_re([
     "completed", "processed", "confirmación de pago", "confirmació de pagament",
 ])
 
-# An explicit request to pay.
-_DUE_RE = _phrase_re([
-    "payment due", "amount due", "balance due", "unpaid", "overdue", "pay now",
-    "pay online", "importe pendiente", "pago pendiente", "importe a pagar",
-    "total a pagar", "pagar ahora", "import pendent", "pagament pendent",
-    "import a pagar", "paga ara", "pagar ara",
+# An explicit request to pay. These make a bill on their own.
+_DUE_STRONG_RE = _phrase_re([
+    "payment due", "amount due", "balance due", "importe pendiente",
+    "pago pendiente", "importe a pagar", "total a pagar", "import pendent",
+    "pagament pendent", "import a pagar",
 ])
+
+# Weaker requests ("Task 12 is overdue"): a bill only alongside an amount.
+_DUE_RE = re.compile(
+    _DUE_STRONG_RE.pattern + "|" + _phrase_re([
+        "unpaid", "overdue", "pay now", "pay online", "pagar ahora", "paga ara",
+        "pagar ara",
+    ]).pattern,
+    re.IGNORECASE,
+)
+
+# "If you have already paid, disregard this": a reminder's disclaimer, not a
+# paid marker.
+_CONDITIONAL_PAID_RE = re.compile(
+    r"\b(?:if|si)\b[^.!?\n]{0,60}?\b(?:paid|pagado|pagat|payment|pago|pagament)",
+    re.IGNORECASE,
+)
 
 # A reminder, deadline or information.
 _NOTICE_RE = _phrase_re([
@@ -330,43 +345,53 @@ _AMOUNT_RE = re.compile(
 def _classify_payment(sender: str, subject: str, snippet: str) -> str:
     """Tell a bill apart from a receipt or a notice.
 
-    Returns bill | receipt | notice | unclear for mail carrying a payment cue,
-    or "other" for mail carrying none. Precedence: a paid marker beats
-    everything; an explicit due phrase with an amount beats receipt and notice
-    cues; otherwise receipt and notice cues beat bill cues. Finance mail that
-    matches no rule is "unclear", which callers handle as ordinary actionable
-    mail, never as a payment.
+    Returns bill | receipt | notice | unclear for mail carrying a money signal,
+    or "other" for mail carrying none (ordinary triage then applies unchanged).
+    Precedence: a paid marker beats everything; an explicit due phrase with an
+    amount beats receipt and notice cues; otherwise receipt and notice cues
+    beat bill cues. A paid or receipt cue with no amount and no payment-service
+    sender is not evidence of a real payment, so it is "unclear". Finance mail
+    that matches no rule is "unclear", which callers handle as ordinary
+    actionable mail, never as a payment and never dropped.
     """
     sender_lower = (sender or "").lower()
     subj = subject or ""
     text = f"{subj} {snippet or ''}"
     has_amount = bool(_AMOUNT_RE.search(text))
     has_due = bool(_DUE_RE.search(text))
-
-    if _PAID_RE.search(text):
-        return PAYMENT_RECEIPT
-    if has_due and has_amount:
-        return PAYMENT_BILL
-    if _RECEIPT_RE.search(text) or (
-        any(kw in sender_lower for kw in _PAYMENT_SERVICE_SENDER_KEYWORDS)
-        and _PAID_STATUS_SUBJECT_RE.search(subj)
-    ):
-        return PAYMENT_RECEIPT
-    if _NOTICE_RE.search(text):
-        return PAYMENT_NOTICE
-    if has_due:
-        return PAYMENT_BILL
-    if (_INVOICE_WORD_RE.search(text) and has_amount
-            and _INVOICE_PAYABLE_RE.search(text)):
-        return PAYMENT_BILL
+    has_strong_due = bool(_DUE_STRONG_RE.search(text))
+    payment_service = any(kw in sender_lower for kw in _PAYMENT_SERVICE_SENDER_KEYWORDS)
 
     finance = (
         has_amount
+        or has_strong_due
         or _INVOICE_WORD_RE.search(text)
         or any(kw in subj.lower() for kw in _INVOICE_SUBJECT_KEYWORDS)
         or any(kw in sender_lower for kw in _INVOICE_SENDER_KEYWORDS)
     )
-    return PAYMENT_UNCLEAR if finance else PAYMENT_OTHER
+    if not finance:
+        return PAYMENT_OTHER
+
+    # A receipt needs evidence of a real transaction, or a stray "receipt" or
+    # "you sent" would suppress a task the owner needs.
+    receipt = PAYMENT_RECEIPT if (has_amount or payment_service) else PAYMENT_UNCLEAR
+
+    if _PAID_RE.search(text) and not _CONDITIONAL_PAID_RE.search(text):
+        return receipt
+    if has_due and has_amount:
+        return PAYMENT_BILL
+    if _RECEIPT_RE.search(text) or (
+        payment_service and _PAID_STATUS_SUBJECT_RE.search(subj)
+    ):
+        return receipt
+    if _NOTICE_RE.search(text):
+        return PAYMENT_NOTICE
+    if has_strong_due:
+        return PAYMENT_BILL
+    if (_INVOICE_WORD_RE.search(text) and has_amount
+            and _INVOICE_PAYABLE_RE.search(text)):
+        return PAYMENT_BILL
+    return PAYMENT_UNCLEAR
 
 
 def _is_invoice(sender: str, subject: str, snippet: str) -> bool:

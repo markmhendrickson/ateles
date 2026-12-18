@@ -87,6 +87,29 @@ def test_classifies_bills_receipts_notices(monkeypatch, sender, subject, snippet
 
 
 @pytest.mark.parametrize("sender,subject,snippet,expected", [
+    # A reminder's "if you have already paid" disclaimer is not a paid marker.
+    ("Vendor <billing@vendor.example>", "Overdue invoice 31",
+     "Amount due EUR 80.00. If this invoice has been paid, please disregard.",
+     "bill"),
+    ("Proveedor <facturacion@proveedor.example>", "Factura vencida",
+     "Importe pendiente 80,00 €. Si ya has pagado, ignora este mensaje.", "bill"),
+    # A weak due word with no money signal is not a bill.
+    ("Tracker <notify@tracker.example>", "Task #12 is overdue", "", "other"),
+    # Notice words with no money signal leave ordinary handling alone.
+    ("Council <info@council.example>", "Aviso de corte de agua",
+     "Plazo: mañana por la mañana.", "other"),
+    # A receipt word with no transaction evidence is unclear, never a receipt.
+    ("Colleague <colleague@example.com>",
+     "Please review: missing receipt for the March expense report", "", "unclear"),
+    ("Colleague <colleague@example.com>", "Draft", "You sent the wrong file.",
+     "other"),
+])
+def test_review_regressions(monkeypatch, sender, subject, snippet, expected):
+    turdus = _load_turdus(monkeypatch)
+    assert turdus._classify_payment(sender, subject, snippet) == expected
+
+
+@pytest.mark.parametrize("sender,subject,snippet,expected", [
     # A paid marker beats an explicit amount due.
     ("Vendor <billing@vendor.example>", "Invoice #9 - payment received",
      "Amount due: EUR 0.00. Paid in full, thank you.", "receipt"),
@@ -99,7 +122,9 @@ def test_classifies_bills_receipts_notices(monkeypatch, sender, subject, snippet
     # Without an amount, the receipt or notice cue wins over the bill cue.
     ("Vendor <billing@vendor.example>", "Reminder: payment due soon", "",
      "notice"),
-    ("Tienda <pedidos@tienda.example>", "Recibo - pago pendiente", "", "receipt"),
+    # A receipt cue with no amount is not evidence of a payment: unclear,
+    # which still never becomes a bill.
+    ("Tienda <pedidos@tienda.example>", "Recibo - pago pendiente", "", "unclear"),
     # A request phrased "to be paid" is not a paid marker.
     ("Vendor <billing@vendor.example>", "Invoice 12",
      "Amount due EUR 15.00, to be paid by 1 Feb", "bill"),
