@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import subprocess
+import unicodedata
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,11 @@ WISE_BASE_URL = "https://api.transferwise.com"
 # and how it would be paged, is not established; Wise documents 20 as the page
 # maximum for recipient lists.
 _RECIPIENT_PAGE_LIMIT = 20
+
+# Recipient types that are not IBAN accounts, as Wise returns them. Only an
+# entry of one of these exact types may lack an IBAN and be skipped; any other
+# type the lookup cannot read, so it never treats that entry as "no match".
+_NON_IBAN_RECIPIENT_TYPES = frozenset({"balance", "sort_code", "aba"})
 
 
 class WiseRecipientError(RuntimeError):
@@ -586,11 +592,13 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     ``_RECIPIENT_PAGE_LIMIT`` or more entries with no active match, because it
     may be incomplete. So does any entry that cannot be read: one that is not
     an object, ``details`` or ``iban`` of the wrong type, or an IBAN match
-    without a positive integer ``id``, and an entry whose ``type`` is
-    ``iban`` or absent but which carries no IBAN. Only entries whose ``type``
-    is present and not ``iban`` (e.g. balance accounts) may lack an IBAN and
-    are then skipped. Inactive accounts are ignored; more than one active match is
-    ambiguous and raises.
+    without a positive integer ``id``, an entry whose ``type`` is ``iban`` or
+    absent but which carries no IBAN, and an entry whose ``type`` it cannot
+    read: not a string, empty, not a known type, or a spelling that only
+    equals ``iban`` once normalized. Only entries of a known non-IBAN type
+    (``_NON_IBAN_RECIPIENT_TYPES``, e.g. balance accounts) may lack an IBAN and
+    are then skipped. Inactive accounts are ignored; more than one active match
+    is ambiguous and raises.
     """
     try:
         accounts = _wise_get(token, f"/v1/accounts?profile={profile_id}&currency=EUR")
@@ -618,16 +626,28 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
                 f"Wise recipient list entry {index} is not an object "
                 f"({type(acct).__name__}). Not creating a recipient."
             )
-        # Only an entry whose type is present and is not "iban" is outside
-        # the IBAN-recipient set; an IBAN entry or an untyped one that lacks
-        # its IBAN cannot be ruled out as the match.
+        # Only an entry of a known non-IBAN type is outside the IBAN-recipient
+        # set; an IBAN entry or an untyped one that lacks its IBAN cannot be
+        # ruled out as the match, and a type that cannot be read rules out
+        # nothing.
         acct_type = acct.get("type")
         if acct_type is not None and not isinstance(acct_type, str):
             raise WiseRecipientError(
                 f"Wise recipient list entry {index} has a type of type "
                 f"{type(acct_type).__name__}. Not creating a recipient."
             )
-        maybe_iban_entry = (acct_type or "").strip().lower() in ("", "iban")
+        if (
+            acct_type is not None
+            and acct_type != "iban"
+            and acct_type not in _NON_IBAN_RECIPIENT_TYPES
+        ):
+            folded = _normalize_iban(unicodedata.normalize("NFKC", acct_type))
+            kind = "an unreadable spelling of iban" if folded == "IBAN" else "unrecognized"
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has a type that is {kind}. "
+                "Not creating a recipient."
+            )
+        maybe_iban_entry = acct_type is None or acct_type == "iban"
         details = acct.get("details")
         if details is None:
             if maybe_iban_entry:

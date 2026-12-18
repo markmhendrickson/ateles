@@ -426,3 +426,60 @@ def test_typed_non_iban_entry_without_details_is_skipped(monkeypatch, entry):
     posted = _serve(monkeypatch, _others(3) + [entry])
     assert wt._get_or_create_recipient("tok", 9, IBAN, "Someone") == 777
     assert [call[1] for call in posted] == ["/v1/accounts"]
+
+
+# ── A row whose type cannot be read never permits creation ───────────────────
+#
+# Only the known non-IBAN types may be skipped without an IBAN. Each list is
+# shorter than the page limit, so a skipped row would read as "no match".
+
+OTHER_IBAN = "XX00999999999999999999"
+
+_UNREADABLE_TYPE = {
+    "unrecognized type, no details": {"id": 555, "type": "unknown_kind"},
+    "unrecognized type, other iban": {
+        "id": 555, "type": "unknown_kind", "details": {"iban": OTHER_IBAN},
+    },
+    "empty type, other iban": {"id": 555, "type": "", "details": {"iban": OTHER_IBAN}},
+    "blank type, other iban": {"id": 555, "type": " ", "details": {"iban": OTHER_IBAN}},
+    "upper-case iban type, other iban": {
+        "id": 555, "type": "IBAN", "details": {"iban": OTHER_IBAN},
+    },
+    "padded iban type, other iban": {
+        "id": 555, "type": " iban ", "details": {"iban": OTHER_IBAN},
+    },
+    "fullwidth iban type, no details": {"id": 555, "type": "ｉｂａｎ"},
+    "fullwidth iban type, other iban": {
+        "id": 555, "type": "ｉｂａｎ", "details": {"iban": OTHER_IBAN},
+    },
+    "fullwidth iban type, matching iban": {
+        "id": 555, "type": "ｉｂａｎ", "details": {"iban": MATCH_IBAN},
+    },
+}
+
+
+@pytest.mark.parametrize("bad", list(_UNREADABLE_TYPE.values()), ids=list(_UNREADABLE_TYPE))
+def test_unreadable_type_refuses_creation(monkeypatch, bad):
+    posted = _serve(monkeypatch, _others(3) + [bad])
+    with pytest.raises(wt.WiseRecipientError, match="Not creating a recipient"):
+        wt._get_or_create_recipient("tok", 9, IBAN, "Someone")
+    assert not posted
+
+
+@pytest.mark.parametrize("acct_type", sorted(wt._NON_IBAN_RECIPIENT_TYPES))
+def test_each_known_non_iban_type_without_iban_is_skipped(monkeypatch, acct_type):
+    posted = _serve(monkeypatch, _others(3) + [{"id": 555, "type": acct_type}])
+    assert wt._get_or_create_recipient("tok", 9, IBAN, "Someone") == 777
+    assert [call[1] for call in posted] == ["/v1/accounts"]
+
+
+def test_pinned_recipient_still_skips_the_lookup(monkeypatch):
+    monkeypatch.setattr(
+        wt, "_wise_get", lambda *a, **k: pytest.fail("no IBAN lookup when pinned")
+    )
+    monkeypatch.setattr(wt, "_wise_post", lambda *a, **k: pytest.fail("no create"))
+    got = wt._get_or_create_recipient(
+        "tok", 9, IBAN, "Someone", recipient_id=321,
+        recipient_status_lookup=lambda t, r: {"id": r, "active": True},
+    )
+    assert got == 321
