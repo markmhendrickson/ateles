@@ -1049,7 +1049,7 @@ def test_importer_output_is_written_to_the_daemon_log(tmp_path, monkeypatch, cap
 
 
 def _model_missing(_name):
-    return watch.IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE
+    return 77  # literal: the importer contract, pinned by the parity test above
 
 
 def test_speech_model_code_and_line_match_the_importer():
@@ -1089,7 +1089,7 @@ def test_speech_model_recovery_sends_one_short_note(tmp_path, monkeypatch):
     state = {"down": True}
 
     def rc(_name):
-        return watch.IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE if state["down"] else 0
+        return 77 if state["down"] else 0
 
     down = _drive_main(monkeypatch, tmp_path, [memo], rc, polls=1)
     state["down"] = False
