@@ -3219,6 +3219,62 @@ async def _task_status_still(
     return True
 
 
+def _describe_noowner_readback(fresh: dict | None, intended_reason: str) -> tuple[str, str]:
+    """(alert detail, ledger title tag) for a no-owner block whose write did not confirm.
+
+    Says only what the read-back shows. ``fresh`` None means the read failed, and
+    the outcome is then UNKNOWN: no status or reason is named.
+    """
+    if not isinstance(fresh, dict):
+        return (
+            "outcome UNKNOWN — the task could not be read back, so neither its "
+            "status nor its blocked_reason is known",
+            "[no-owner block outcome unknown]",
+        )
+    status = str(fresh.get("status") or "").strip().lower()
+    reason = fresh.get("blocked_reason")
+    reason = reason.strip() if isinstance(reason, str) else reason
+    if not reason:
+        reason_state = "no blocked_reason recorded"
+    elif reason == intended_reason:
+        reason_state = "blocked_reason is the no-owner reason"
+    else:
+        reason_state = f"blocked_reason was set by another writer ({reason!r})"
+    if status == TaskStatus.BLOCKED.value:
+        status_state = "status is blocked"
+    else:
+        status_state = f"status is {status or '(empty)'!r}, not blocked"
+    shown = f"read-back shows {status_state}; {reason_state}"
+    tag = (
+        f"[no-owner block unconfirmed: status={status or 'empty'}, "
+        f"reason={'none' if not reason else 'ours' if reason == intended_reason else 'other writer'}]"
+    )
+    return shown, tag
+
+
+async def _report_unconfirmed_noowner_block(
+    entity_id: str, title: str | None, what: str, intended_reason: str, notifier,
+) -> str:
+    """Read the task back after a no-owner write that did not confirm, and alert.
+
+    Returns the title to stage in the unroutable ledger, tagged with what the
+    read showed (or that the outcome is unknown), so the ledger entry carries the
+    same verified-or-unknown statement as the alert.
+    """
+    try:
+        fresh, _version = await asyncio.to_thread(fetch_task_snapshot_and_version, entity_id)
+    except Exception:  # noqa: BLE001 — an unreadable task is reported as unknown
+        fresh = None
+    shown, tag = _describe_noowner_readback(fresh, intended_reason)
+    log.warning("[%s] task %s: no-owner %s — %s", DAEMON_NAME, entity_id, what, shown)
+    notifier.send(
+        f"{entity_id}: no-owner block not confirmed ({what}) — {shown}. "
+        f"Intended reason: {intended_reason}. Reconcile the record.",
+        priority=Priority.BLOCKER, handler=DAEMON_NAME,
+    )
+    return f"{tag} {title or '(untitled)'}"
+
+
 async def dispatch_task(entity_id: str, *args, **kwargs) -> bool | None:
     """``_dispatch_task`` (its docstring has the contract), with the task held
     in ``_tasks_in_dispatch`` until it returns, so the restart-recovery sweep
@@ -3699,33 +3755,35 @@ async def _dispatch_task(
             entity_id, "status", TaskStatus.BLOCKED.value, expected_version=version,
             handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
         )
-        # A block that was not recorded is not reported as one. A conflict means
-        # the task changed after the re-read: nothing further is written.
+        # A write that did not confirm may still have committed (an ambiguous
+        # response), or another writer may have changed the task: the next
+        # dispatch would then see it blocked and skip this path, so silence here
+        # would leave no report at all. Read the task back and report only what
+        # the read shows; a failed read is reported as an UNKNOWN outcome.
         if not status_write.ok:
+            outcome = "conflicted" if status_write.conflict else "failed"
             log.warning(
-                "[%s] no-owner status write %s for task %s — not reporting it blocked",
-                DAEMON_NAME, "conflicted" if status_write.conflict else "failed", entity_id,
+                "[%s] no-owner status write %s for task %s — reading it back",
+                DAEMON_NAME, outcome, entity_id,
             )
-            return
-        reason_write = set_task_field_if_version(
-            entity_id, "blocked_reason", no_owner_reason,
-            expected_version=status_write.version,
-            handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
-        )
-        if not reason_write.ok:
-            # The task reads BLOCKED with no reason recorded: say so, never
-            # claim the reason landed.
-            log.warning(
-                "[%s] task %s: no-owner status BLOCKED landed but its reason write "
-                "%s — incomplete block, no reason recorded", DAEMON_NAME, entity_id,
-                "conflicted" if reason_write.conflict else "failed",
+            title = await _report_unconfirmed_noowner_block(
+                entity_id, title, f"status write {outcome}", no_owner_reason, notifier,
             )
-            notifier.send(
-                f"{entity_id}: incomplete no-owner block — status set to BLOCKED but "
-                f"no blocked_reason was recorded ({no_owner_reason}). Reconcile the record.",
-                priority=Priority.BLOCKER, handler=DAEMON_NAME,
+        else:
+            reason_write = set_task_field_if_version(
+                entity_id, "blocked_reason", no_owner_reason,
+                expected_version=status_write.version,
+                handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
             )
-            title = f"[incomplete block: no reason recorded] {title or '(untitled)'}"
+            if not reason_write.ok:
+                outcome = "conflicted" if reason_write.conflict else "failed"
+                log.warning(
+                    "[%s] task %s: no-owner reason write %s after the status write "
+                    "— reading it back", DAEMON_NAME, entity_id, outcome,
+                )
+                title = await _report_unconfirmed_noowner_block(
+                    entity_id, title, f"reason write {outcome}", no_owner_reason, notifier,
+                )
         # Stage it; the aggregated report goes out on the window boundary.
         if _unroutable.note(entity_id, title, existing_tags, assigned_to):
             report = _unroutable.drain()
