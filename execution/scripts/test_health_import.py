@@ -1,4 +1,8 @@
-"""Fixture tests for the daily Withings import.
+"""Fixture tests for the daily Withings import (execution/daemons/health-import/).
+
+They live here, not beside the job, so the existing ``execution/scripts`` CI
+step runs them. The job's folder name has a hyphen, so its modules are loaded
+by file path.
 
 Every reading, id and token here is synthetic and generated in this file. No
 test touches the network: the Withings API and Neotoma are fakes.
@@ -6,24 +10,43 @@ test touches the network: the Withings API and Neotoma are fakes.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import plistlib
 import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+JOB_DIR = REPO_ROOT / "execution" / "daemons" / "health-import"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import health_import as hi  # noqa: E402
-import withings_mapping as wm  # noqa: E402
+
+def _load(name: str) -> ModuleType:
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, JOB_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
+
+
+wm = _load("withings_mapping")  # first, so the job's own import finds this one
+hi = _load("health_import")
 
 NOW = datetime(2026, 3, 20, 12, 0, tzinfo=timezone.utc)
+TZ_NAME = "Europe/Berlin"  # any zone with a daylight-saving change works
+TZ = wm.zone(TZ_NAME)
 DAYS = 40
 CANARY = "CANARY-7f3e-do-not-log"
 
@@ -111,7 +134,7 @@ class FakeNeotoma:
                 raise hi.ImportFailure("neotoma write HTTP 503")
             self.store_calls.append(idempotency_key)
             for row in rows:
-                key = (row["entity_type"], row["record_key"])
+                key = (row["entity_type"], wm.identity(row))
                 self.rows[key] = {k: v for k, v in row.items() if k != "entity_type"}
                 self.write_counts[key] = self.write_counts.get(key, 0) + 1
         finally:
@@ -199,6 +222,7 @@ def creds(tag: str = "") -> dict[str, str]:
         hi.CLIENT_ID_ENV: "synthetic-client-id",
         hi.CLIENT_SECRET_ENV: f"{tag}client-secret",
         hi.REFRESH_SEED_ENV: f"{tag}seed-refresh",
+        hi.TZ_ENV: TZ_NAME,
     }
 
 
@@ -225,17 +249,14 @@ def fixture_file(tmp_path: Path, payload: dict[str, Any] | None = None) -> Path:
 
 
 def unique_rows(payload: dict[str, Any]) -> int:
-    return len({(r["entity_type"], r["record_key"]) for r in hi.rows_from_api(payload)})
+    return len({(r["entity_type"], wm.identity(r)) for r in hi.rows_from_api(payload, TZ)})
 
 
 # ── mapping: key parity between the live API and the CSV export ─────────────
 
 
-MADRID = wm.zone("Europe/Madrid")
-
-
 def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
-    start = datetime(2026, 3, 1, 7, 0, tzinfo=timezone.utc)  # 08:00 in Madrid (CET)
+    start = datetime(2026, 3, 1, 7, 0, tzinfo=timezone.utc)  # 08:00 local (UTC+1 in winter)
     api_workout = {
         "category": 1,
         "startdate": _epoch(start),
@@ -248,7 +269,7 @@ def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
         "Activity type": "Walk",
         "Data": json.dumps({"calories": 120.5, "steps": 4100, "distance": 3200}),
     }
-    assert wm.activity_from_api(api_workout) == wm.activity_from_csv(csv_workout, MADRID)
+    assert wm.activity_from_api(api_workout, TZ) == wm.activity_from_csv(csv_workout, TZ)
 
     api_sleep = {
         "startdate": _epoch(datetime(2026, 2, 28, 22, 30, tzinfo=timezone.utc)),
@@ -263,7 +284,7 @@ def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
         "wake up": "2", "Average heart rate": "54", "Heart rate (min)": "48", "Heart rate (max)": "70",
         "Snoring (s)": "",
     }
-    assert wm.sleep_from_api(api_sleep) == wm.sleep_from_csv(csv_sleep, MADRID)
+    assert wm.sleep_from_api(api_sleep, TZ) == wm.sleep_from_csv(csv_sleep, TZ)
 
     api_scale = {
         "date": _epoch(datetime(2026, 3, 1, 6, 30, tzinfo=timezone.utc)),
@@ -273,19 +294,24 @@ def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
     # weight.csv writes local wall-clock time with no offset.
     csv_scale = {"Date": "2026-03-01 07:30:00", "Weight (kg)": "72.35", "Fat mass (kg)": "15.1",
                  "Bone mass (kg)": "3.1", "Muscle mass (kg)": ""}
-    api_rows, csv_rows = wm.scale_from_api(api_scale), wm.scale_from_csv(csv_scale, MADRID)
+    api_rows, csv_rows = wm.scale_from_api(api_scale, TZ), wm.scale_from_csv(csv_scale, TZ)
     assert api_rows == csv_rows
     assert [r["entity_type"] for r in api_rows] == [wm.SUMMARY, wm.BODY]
 
 
 def test_record_key_formats():
-    rows = hi.rows_from_api(api_payload(days=1))
-    by_type = {r["entity_type"]: r["record_key"] for r in rows}
-    assert by_type[wm.EXERCISE].startswith("withings:activity:")
-    assert by_type[wm.EXERCISE].count("|") == 2 and by_type[wm.EXERCISE].endswith("|Walk")
-    assert by_type[wm.SLEEP].startswith("withings:sleep:") and by_type[wm.SLEEP].count("|") == 1
-    assert by_type[wm.SUMMARY].startswith("withings:other:")
-    assert by_type[wm.BODY] == by_type[wm.SUMMARY]
+    rows = hi.rows_from_api(api_payload(days=1), TZ)
+    by_type = {r["entity_type"]: r for r in rows}
+    assert by_type[wm.EXERCISE]["record_key"].startswith("withings:activity:")
+    assert by_type[wm.EXERCISE]["record_key"].count("|") == 2
+    assert by_type[wm.EXERCISE]["record_key"].endswith("|Walk")
+    assert by_type[wm.SLEEP]["record_key"].startswith("withings:sleep:")
+    assert by_type[wm.SLEEP]["record_key"].count("|") == 1
+    assert by_type[wm.SUMMARY]["record_key"].startswith("withings:other:")
+    body = by_type[wm.BODY]
+    assert "record_key" not in body
+    assert body["measurement_kind"] == "scale" and body["source"] == "withings"
+    assert wm.identity(body) == f"body_measurement:withings|scale|{body['measured_at']}"
 
 
 # ── writes: idempotency, resume, read-back, concurrency ──────────────────────
@@ -311,7 +337,7 @@ def test_first_run_writes_everything_and_second_run_writes_zero(tmp_path, capsys
 
 def test_crash_after_batch_resumes_at_next_batch_without_duplicates(tmp_path):
     payload = api_payload()
-    batches = hi.make_batches(hi.rows_from_api(payload))
+    batches = hi.make_batches(hi.rows_from_api(payload, TZ))
     assert len(batches) >= 4
     crash_id = hi.batch_id(batches[2])
     neo = FakeNeotoma(fail_store_on={crash_id})
@@ -330,7 +356,7 @@ def test_crash_after_batch_resumes_at_next_batch_without_duplicates(tmp_path):
     assert len(neo.rows) == unique_rows(payload)
     assert all(n == 1 for n in neo.write_counts.values()), "a row was written twice"
     # Finished batches are not even re-queried on resume.
-    done_keys = {r["record_key"] for b in batches[:2] for r in b}
+    done_keys = {wm.identity(r) for b in batches[:2] for r in b}
     assert not done_keys & set(neo.queried_keys)
 
 
@@ -462,9 +488,9 @@ def test_unused_new_pair_falls_back_to_previous_refresh_token(tmp_path):
 @pytest.mark.parametrize("age_days, alerts", [(6, True), (4, False)])
 def test_stale_scale_alert_fires_at_six_days_not_four(age_days, alerts):
     neo = FakeNeotoma()
-    neo.newest = wm.key_timestamp(NOW - timedelta(days=age_days))
+    neo.newest = wm.clock_timestamp(NOW - timedelta(days=age_days), TZ)
     alerter = FakeAlerter()
-    assert hi.check_stale(neo, alerter, NOW) is alerts
+    assert hi.check_stale(neo, alerter, NOW, TZ) is alerts
     assert (hi.ALERT_STALE in alerter.keys()) is alerts
     assert (hi.ALERT_STALE in alerter.cleared) is (not alerts)
 
@@ -539,7 +565,7 @@ def test_log_lines_carry_no_health_values(tmp_path, capsys):
 
 
 def test_plist_template_renders_to_a_daily_job_from_the_deploy_checkout():
-    tmpl = (Path(__file__).parent / "com.ateles.health-import.plist.tmpl").read_text()
+    tmpl = (JOB_DIR / "com.ateles.health-import.plist.tmpl").read_text()
     plist = plistlib.loads(tmpl.replace("<HOME>", "/Users/someone").encode())
     assert plist["Label"] == hi.PLIST_LABEL
     assert plist["ProgramArguments"][1].endswith("/ateles-rc-src/execution/daemons/health-import/health_import.py")
@@ -595,8 +621,256 @@ def test_scale_groups_with_the_same_timestamp_are_merged():
             {"date": stamp, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
         ]
     }
-    batches = hi.make_batches(hi.rows_from_api(payload))
+    batches = hi.make_batches(hi.rows_from_api(payload, TZ))
     rows = [r for b in batches for r in b]
     assert len(rows) == 2  # one summary and one body measurement
     for row in rows:
         assert row["weight_kg"] == 70.0 and row["fat_mass_kg"] == 15.0
+
+
+# ── review round 1 ───────────────────────────────────────────────────────────
+
+# A. A live dry run may rewrite the token file, and only that file.
+
+
+def test_live_dry_run_rewrites_token_file_only_when_a_refresh_happened(tmp_path, monkeypatch):
+    token_file = tmp_path / "state" / "withings_tokens.json"
+    writes: list[str] = []
+    real_write = hi.atomic_write_json
+
+    def spy(path, document):
+        writes.append(Path(path).name)
+        real_write(path, document)
+
+    monkeypatch.setattr(hi, "atomic_write_json", spy)
+    neo = FakeNeotoma()
+    api = FakeWithings(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=True) == 0
+    assert api.refreshes == 1
+    assert writes and set(writes) == {"withings_tokens.json"}  # atomic writer, token file only
+    assert json.loads(token_file.read_text())["current"]["refresh_token"] == "refresh-1"
+    assert (token_file.stat().st_mode & 0o777) == 0o600
+    assert sorted(os.listdir(token_file.parent)) == ["withings_tokens.json"]  # no temp file, no state
+    assert neo.store_calls == []
+
+    writes.clear()
+    before = token_file.read_bytes()
+    again = FakeWithings(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, neo, transport=again), dry_run=True) == 0
+    assert again.refreshes == 0 and again.data_calls > 0
+    assert writes == [] and token_file.read_bytes() == before
+
+
+# B. An existence answer that cannot be validated refuses the write.
+
+
+class FakeResponse:
+    def __init__(self, document: Any, status_code: int = 200) -> None:
+        self.status_code = status_code
+        self._document = document
+
+    def json(self) -> Any:
+        return self._document
+
+
+class FakeNeotomaServer:
+    """The writer and the ``/entities/query`` endpoint LiveNeotoma talks to."""
+
+    base_url = "http://neotoma.invalid"
+
+    def __init__(self, broken_answer: Any = None) -> None:
+        self.broken_answer = broken_answer
+        self.stored: list[dict[str, Any]] = []
+        self.store_calls: list[str] = []
+
+    def store(self, rows, idempotency_key):
+        self.store_calls.append(idempotency_key)
+        self.stored.extend(dict(r) for r in rows)
+
+    def post(self, url, json, headers, timeout):
+        assert url.endswith("/entities/query")
+        if self.broken_answer is not None:
+            return FakeResponse(self.broken_answer)
+        rows = [r for r in self.stored if r["entity_type"] == json["entity_type"]]
+        filters = json.get("snapshot_filters")
+        if filters:
+            (name, cond), = filters.items()
+            rows = [r for r in rows if r.get(name) in cond["value"]]
+        else:
+            rows = sorted(rows, key=lambda r: r["measured_at"], reverse=True)[: json["limit"]]
+        snaps = [{"snapshot": {k: v for k, v in r.items() if k != "entity_type"}} for r in rows]
+        return FakeResponse({"entities": snaps})
+
+    def live(self) -> Any:
+        return hi.LiveNeotoma(writer=self, bearer="synthetic-bearer", post=self.post)
+
+
+BROKEN_EXISTENCE_ANSWERS = {
+    "entities key missing": {"total": 0},
+    "entities not a list": {"entities": {"record_key": "x"}},
+    "row not an object": {"entities": ["withings:other:x"]},
+    "row without identity field": {"entities": [{"snapshot": {"source": "withings"}}]},
+}
+
+
+@pytest.mark.parametrize("answer", BROKEN_EXISTENCE_ANSWERS.values(), ids=BROKEN_EXISTENCE_ANSWERS.keys())
+def test_unvalidated_existence_answer_stores_nothing_and_fails(tmp_path, capsys, answer):
+    server = FakeNeotomaServer(broken_answer=answer)
+    env = make_env(tmp_path, None, transport=FakeWithings(api_payload(days=3)),
+                   neotoma_factory=server.live)
+    assert hi.run(env, dry_run=False) == 1
+    assert server.store_calls == [] and server.stored == []
+    out = capsys.readouterr().out
+    assert "result=failed reason=neotoma read" in out and "rows_written=0" in out
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["last_update"] is None and state["done_batches"] == []
+
+
+@pytest.mark.parametrize("answer", BROKEN_EXISTENCE_ANSWERS.values(), ids=BROKEN_EXISTENCE_ANSWERS.keys())
+def test_parse_entities_rejects_unvalidated_answers(answer):
+    with pytest.raises(hi.ImportFailure):
+        hi.parse_entities(answer, ("record_key",))
+
+
+def test_valid_empty_existence_answer_allows_writing_and_second_run_writes_nothing(tmp_path, capsys):
+    server = FakeNeotomaServer()
+    payload = api_payload(days=3)
+    env = make_env(tmp_path, None, transport=FakeWithings(payload), neotoma_factory=server.live)
+    assert hi.run(env, dry_run=False) == 0
+    assert len(server.stored) == unique_rows(payload)
+    assert "readback=ok" in capsys.readouterr().out
+    calls = len(server.store_calls)
+    env = make_env(tmp_path, None, transport=FakeWithings(payload), neotoma_factory=server.live,
+                   now=NOW + timedelta(hours=1))
+    assert hi.run(env, dry_run=False) == 0
+    assert len(server.store_calls) == calls  # body rows matched by canonical name, not record_key
+    assert "rows_written=0" in capsys.readouterr().out
+
+
+def test_body_existence_matches_every_identity_field(tmp_path):
+    server = FakeNeotomaServer()
+    stamp = "2026-03-01 07:30:00"
+    # Same instant, other kind: not the scale reading.
+    server.stored.append({"entity_type": wm.BODY, "source": "withings",
+                          "measurement_kind": "blood_pressure_heart_rate", "measured_at": stamp})
+    live = server.live()
+    key = f"body_measurement:withings|scale|{stamp}"
+    assert live.existing_keys(wm.BODY, [key]) == set()
+    server.stored.append({"entity_type": wm.BODY, "source": "withings",
+                          "measurement_kind": "scale", "measured_at": stamp})
+    assert live.existing_keys(wm.BODY, [key]) == {key}
+
+
+# C. An unreadable Withings response never advances last_update.
+
+
+class BadSleepPage(FakeWithings):
+    def __init__(self, payload, sleep_response):
+        super().__init__(payload)
+        self.sleep_response = sleep_response
+
+    def __call__(self, url, params, headers):
+        if url != hi.TOKEN_URL and params.get("action") == "getsummary":
+            self.data_calls += 1
+            return self.sleep_response
+        return super().__call__(url, params, headers)
+
+
+UNREADABLE_PAGES = {
+    "body missing": {"status": 0},
+    "body not an object": {"status": 0, "body": ["series"]},
+    "records missing": {"status": 0, "body": {"more": False}},
+    "records not a list": {"status": 0, "body": {"series": {"startdate": 1}, "more": False}},
+    "record not an object": {"status": 0, "body": {"series": ["night"], "more": False}},
+}
+
+
+@pytest.mark.parametrize("page", UNREADABLE_PAGES.values(), ids=UNREADABLE_PAGES.keys())
+def test_unreadable_withings_page_fails_and_keeps_last_update(tmp_path, capsys, page):
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2))), dry_run=False) == 0
+    before = json.loads((tmp_path / "state" / "state.json").read_text())["last_update"]
+    assert before == int(NOW.timestamp())
+    calls = len(neo.store_calls)
+    capsys.readouterr()
+
+    later = NOW + timedelta(days=1)
+    api = BadSleepPage(api_payload(days=3, end=later), page)
+    assert hi.run(make_env(tmp_path, neo, transport=api, now=later), dry_run=False) == 1
+    assert "reason=withings read failed" in capsys.readouterr().out
+    assert len(neo.store_calls) == calls
+    assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == before
+
+
+def test_genuinely_empty_withings_page_counts_as_empty(tmp_path):
+    neo = FakeNeotoma()
+    empty = {"status": 0, "body": {"series": [], "more": False}}
+    api = BadSleepPage(api_payload(days=2), empty)
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 0
+    assert not [k for (t, k) in neo.rows if t == wm.SLEEP]
+    assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())
+
+
+# E. Identity is built in exactly the shape the one-off import stored.
+
+
+def _local(stamp: str) -> int:
+    """Epoch of a stored wall-clock stamp (no offset) in the test zone."""
+    return int(datetime.fromisoformat(stamp).replace(tzinfo=TZ).timestamp())
+
+
+def _offset(stamp: str) -> int:
+    return int(datetime.fromisoformat(stamp).timestamp())
+
+
+# Synthetic stored values; the second and third of each cross a daylight-saving change.
+STORED_ACTIVITY = [
+    "withings:activity:2026-01-10T08:00:00+01:00|2026-01-10T08:45:00+01:00|Walk",
+    "withings:activity:2026-03-29T01:30:00+01:00|2026-03-29T03:30:00+02:00|Run",
+    "withings:activity:2026-10-25T02:30:00+02:00|2026-10-25T02:30:00+01:00|Walk",
+]
+STORED_SLEEP = [
+    "withings:sleep:2026-01-09T23:30:00+01:00|2026-01-10T07:15:00+01:00",
+    "withings:sleep:2026-03-28T23:30:00+01:00|2026-03-29T07:15:00+02:00",
+    "withings:sleep:2026-10-24T23:30:00+02:00|2026-10-25T07:15:00+01:00",
+]
+STORED_SCALE_CLOCK = ["2026-01-10 07:30:00", "2026-03-29 03:30:00", "2026-10-25 07:30:00"]
+
+
+@pytest.mark.parametrize("stored", STORED_ACTIVITY)
+def test_activity_key_round_trips_from_stored_shape(stored):
+    start, end, activity = stored.removeprefix("withings:activity:").split("|")
+    category = {v: k for k, v in wm.WORKOUT_CATEGORIES.items()}[activity]
+    workout = {"category": category, "startdate": _offset(start), "enddate": _offset(end), "data": {}}
+    assert wm.activity_from_api(workout, TZ)["record_key"] == stored
+
+
+@pytest.mark.parametrize("stored", STORED_SLEEP)
+def test_sleep_key_round_trips_from_stored_shape(stored):
+    start, end = stored.removeprefix("withings:sleep:").split("|")
+    series = {"startdate": _offset(start), "enddate": _offset(end), "data": {}}
+    assert wm.sleep_from_api(series, TZ)["record_key"] == stored
+
+
+@pytest.mark.parametrize("clock", STORED_SCALE_CLOCK)
+def test_scale_key_and_canonical_name_round_trip_from_stored_shape(clock):
+    group = {"date": _local(clock), "measures": [{"type": 1, "value": 70000, "unit": -3}]}
+    summary, body = wm.scale_from_api(group, TZ)
+    assert summary["record_key"] == f"withings:other:{clock}"
+    assert wm.identity(body) == f"body_measurement:withings|scale|{clock}"
+    assert body["measured_at"] == clock and body["weight_kg"] == 70.0
+
+
+@pytest.mark.parametrize("value", [None, "", "Not/AZone"])
+def test_run_refuses_without_a_timezone_setting(tmp_path, capsys, value):
+    environ = creds()
+    if value is None:
+        del environ[hi.TZ_ENV]
+    else:
+        environ[hi.TZ_ENV] = value
+    api = FakeWithings(api_payload(days=2))
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, transport=api, environ=environ), dry_run=False) == 1
+    assert capsys.readouterr().out.strip() == hi.NO_TZ_LINE
+    assert api.refreshes == 0 and api.data_calls == 0 and neo.store_calls == []
+    assert not (tmp_path / "state").exists()
