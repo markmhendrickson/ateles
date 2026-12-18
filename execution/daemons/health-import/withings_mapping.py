@@ -304,8 +304,17 @@ def sleep_from_api(series: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
 
 
 def scale_from_api(group: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
+    # Only a present, empty measures list is an empty group; any other
+    # unreadable shape fails the run so the checkpoint cannot pass it.
+    if not isinstance(group, Mapping):
+        raise MappingError("scale group not an object")
+    measures = group.get("measures")
+    if not isinstance(measures, list):
+        raise MappingError("scale group measures missing or not a list")
     fields: dict[str, Any] = {}
-    for measure in group.get("measures") or []:
+    for measure in measures:
+        if not isinstance(measure, Mapping):
+            raise MappingError("scale measure not an object")
         name = MEASURE_TYPES.get(measure.get("type"))
         if name is None:
             continue

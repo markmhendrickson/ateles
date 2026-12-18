@@ -154,7 +154,8 @@ class FakeNeotoma:
     def newest_scale_reading(self):
         if self.newest is not None:
             return self.newest
-        stamps = [r["measured_at"] for (t, _), r in self.rows.items() if t == wm.BODY]
+        stamps = [r["measured_at"] for (t, _), r in self.rows.items()
+                  if t == wm.BODY and r.get("measurement_kind") == wm.SCALE_KIND and r.get("source") == wm.SOURCE]
         return max(stamps) if stamps else None
 
 
@@ -682,6 +683,7 @@ class FakeNeotomaServer:
         self.broken_answer = broken_answer
         self.stored: list[dict[str, Any]] = []
         self.store_calls: list[str] = []
+        self.queries: list[dict[str, Any]] = []
 
     def store(self, rows, idempotency_key):
         self.store_calls.append(idempotency_key)
@@ -692,12 +694,15 @@ class FakeNeotomaServer:
         if self.broken_answer is not None:
             return FakeResponse(self.broken_answer)
         rows = [r for r in self.stored if r["entity_type"] == json["entity_type"]]
-        filters = json.get("snapshot_filters")
-        if filters:
-            (name, cond), = filters.items()
-            rows = [r for r in rows if r.get(name) in cond["value"]]
-        else:
-            rows = sorted(rows, key=lambda r: r["measured_at"], reverse=True)[: json["limit"]]
+        self.queries.append(json)
+        for name, cond in (json.get("snapshot_filters") or {}).items():
+            if cond["op"] == "eq":
+                rows = [r for r in rows if r.get(name) == cond["value"]]
+            else:
+                rows = [r for r in rows if r.get(name) in cond["value"]]
+        if json.get("sort_by"):
+            rows = sorted(rows, key=lambda r: r["measured_at"], reverse=True)
+        rows = rows[: json["limit"]]
         snaps = [{"snapshot": {k: v for k, v in r.items() if k != "entity_type"}} for r in rows]
         return FakeResponse({"entities": snaps})
 
@@ -870,10 +875,24 @@ def test_run_refuses_without_a_timezone_setting(tmp_path, capsys, value):
         environ[hi.TZ_ENV] = value
     api = FakeWithings(api_payload(days=2))
     neo = FakeNeotoma()
-    assert hi.run(make_env(tmp_path, neo, transport=api, environ=environ), dry_run=False) == 1
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, neo, transport=api, environ=environ, alerter=alerter)
+    assert hi.run(env, dry_run=False) == 1
     assert capsys.readouterr().out.strip() == hi.NO_TZ_LINE
     assert api.refreshes == 0 and api.data_calls == 0 and neo.store_calls == []
-    assert not (tmp_path / "state").exists()
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["consecutive_failures"] == 1 and state["last_update"] is None
+    assert alerter.sent == []
+
+    assert hi.run(env, dry_run=False) == 1
+    assert hi.run(env, dry_run=False) == 1
+    assert alerter.sent == [("no timezone setting: refusing to run", hi.ALERT_NO_TZ)]
+    assert all(not value or value not in reason for reason, _ in alerter.sent)
+
+    ok = make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2)), alerter=alerter)
+    assert hi.run(ok, dry_run=False) == 0
+    assert json.loads((tmp_path / "state" / "state.json").read_text())["consecutive_failures"] == 0
+    assert hi.ALERT_NO_TZ in alerter.cleared
 
 
 def test_body_existence_answer_that_fills_the_limit_is_refused():
@@ -884,3 +903,83 @@ def test_body_existence_answer_that_fills_the_limit_is_refused():
                               "measurement_kind": f"other-{i}", "measured_at": stamp})
     with pytest.raises(hi.ImportFailure):
         server.live().existing_keys(wm.BODY, [f"body_measurement:withings|scale|{stamp}"])
+
+
+# Round 2: stale-scale query set, unreadable measure groups.
+
+
+def _body(kind: str, stamp: str, source: str = "withings") -> dict[str, Any]:
+    return {"entity_type": wm.BODY, "source": source, "measurement_kind": kind, "measured_at": stamp}
+
+
+def test_newer_non_scale_record_does_not_suppress_the_stale_alert():
+    server = FakeNeotomaServer()
+    old = wm.clock_timestamp(NOW - timedelta(days=6), TZ)
+    fresh = wm.clock_timestamp(NOW - timedelta(hours=1), TZ)
+    server.stored += [_body("scale", old), _body("blood_pressure_heart_rate", fresh),
+                      _body("scale", fresh, source="other-device")]
+    live = server.live()
+    assert live.newest_scale_reading() == old
+    assert server.queries[-1]["snapshot_filters"] == {
+        "measurement_kind": {"op": "eq", "value": "scale"}, "source": {"op": "eq", "value": "withings"}}
+    alerter = FakeAlerter()
+    assert hi.check_stale(live, alerter, NOW, TZ) is True
+    assert alerter.keys() == [hi.ALERT_STALE]
+
+
+def test_newer_scale_record_clears_the_stale_alert():
+    server = FakeNeotomaServer()
+    server.stored += [_body("scale", wm.clock_timestamp(NOW - timedelta(days=6), TZ)),
+                      _body("scale", wm.clock_timestamp(NOW - timedelta(hours=1), TZ))]
+    alerter = FakeAlerter()
+    assert hi.check_stale(server.live(), alerter, NOW, TZ) is False
+    assert alerter.sent == [] and alerter.cleared == [hi.ALERT_STALE]
+
+
+def test_newest_scale_answer_of_another_kind_is_refused():
+    server = FakeNeotomaServer(broken_answer={"entities": [{"snapshot": {
+        "source": "withings", "measurement_kind": "blood_pressure_heart_rate",
+        "measured_at": "2026-03-20 07:30:00"}}]})
+    with pytest.raises(hi.ImportFailure):
+        server.live().newest_scale_reading()
+
+
+UNREADABLE_GROUPS = {
+    "group not an object": "group",
+    "measures missing": {"date": 1773900000, "category": 1},
+    "measures null": {"date": 1773900000, "category": 1, "measures": None},
+    "measures not a list": {"date": 1773900000, "category": 1, "measures": {"type": 1, "value": 7, "unit": 0}},
+    "measure not an object": {"date": 1773900000, "category": 1, "measures": ["weight"]},
+}
+
+
+@pytest.mark.parametrize("group", UNREADABLE_GROUPS.values(), ids=UNREADABLE_GROUPS.keys())
+def test_unreadable_measure_group_fails_and_keeps_last_update(tmp_path, capsys, group):
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2))), dry_run=False) == 0
+    before = json.loads((tmp_path / "state" / "state.json").read_text())
+    calls = len(neo.store_calls)
+    capsys.readouterr()
+
+    later = NOW + timedelta(days=1)
+    payload = api_payload(days=3, end=later)
+    payload["measuregrps"].append(group)
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload), now=later), dry_run=False) == 1
+    assert "result=failed reason=" in capsys.readouterr().out
+    assert len(neo.store_calls) == calls
+    after = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert after["last_update"] == before["last_update"] and after["consecutive_failures"] == 1
+
+
+@pytest.mark.parametrize("group", UNREADABLE_GROUPS.values(), ids=UNREADABLE_GROUPS.keys())
+def test_unreadable_measure_group_raises_a_mapping_error(group):
+    with pytest.raises(wm.MappingError):
+        wm.scale_from_api(group, TZ)
+
+
+def test_measure_group_with_an_empty_measures_list_is_empty(tmp_path):
+    payload = api_payload(days=2)
+    payload["measuregrps"].append({"date": _epoch(NOW - timedelta(hours=2)), "category": 1, "measures": []})
+    assert wm.scale_from_api(payload["measuregrps"][-1], TZ) == []
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(payload)), dry_run=False) == 0
+    assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())

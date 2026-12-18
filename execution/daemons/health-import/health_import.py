@@ -111,6 +111,7 @@ WORKOUT_DATA_FIELDS = ",".join(wm.WORKOUT_FIELDS)
 ALERT_STALE = f"{JOB}:stale-scale"
 ALERT_REPEATED_FAILURE = f"{JOB}:repeated-failure"
 ALERT_TOKEN = f"{JOB}:token-refresh"
+ALERT_NO_TZ = f"{JOB}:no-timezone"
 
 WAITING_LINE = f"{JOB}: no credentials: waiting for consent"
 NO_TZ_LINE = f"{JOB}: no timezone setting: refusing to run"
@@ -571,6 +572,8 @@ class LiveNeotoma:
         return self._by_identity(entity_type, keys)
 
     def newest_scale_reading(self) -> str | None:
+        # Filtered in the query, before sort and limit: a newer record of
+        # another kind or source must not stand in for the scale reading.
         rows = self._query(
             {
                 "entity_type": wm.BODY,
@@ -578,9 +581,15 @@ class LiveNeotoma:
                 "limit": 1,
                 "sort_by": "snapshot.measured_at",
                 "sort_order": "desc",
+                "snapshot_filters": {
+                    "measurement_kind": {"op": "eq", "value": wm.SCALE_KIND},
+                    "source": {"op": "eq", "value": wm.SOURCE},
+                },
             },
-            ("measured_at",),
+            wm.BODY_IDENTITY_FIELDS,
         )
+        if rows and (rows[0]["measurement_kind"] != wm.SCALE_KIND or rows[0]["source"] != wm.SOURCE):
+            raise ImportFailure("neotoma read unfiltered")
         return str(rows[0]["measured_at"]) if rows else None
 
 
@@ -846,6 +855,16 @@ def run(env: Environment, *, dry_run: bool) -> int:
         tz = wm.zone((env.environ.get(TZ_ENV) or "").strip())
     except wm.MappingError:
         print(NO_TZ_LINE)
+        if dry_run:
+            return 1
+        # Counted like any failed run, so a job failing daily for this alerts.
+        state.consecutive_failures += 1
+        if state.consecutive_failures == 2:
+            env.alerter.alert("no timezone setting: refusing to run", ALERT_NO_TZ)
+        try:
+            state.save(state_path)
+        except OSError:
+            print(f"{JOB}: could not save state", file=sys.stderr)
         return 1
 
     counts = Counts()
@@ -910,6 +929,7 @@ def run(env: Environment, *, dry_run: bool) -> int:
         state.last_update = int(now.timestamp())
     env.alerter.clear(ALERT_REPEATED_FAILURE)
     env.alerter.clear(ALERT_TOKEN)
+    env.alerter.clear(ALERT_NO_TZ)
     save_state()
     return 0
 
