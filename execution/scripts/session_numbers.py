@@ -18,13 +18,29 @@ and no tool input is ever printed. What is printed besides counts:
 * a repository NAME (the last component of a repository's directory), when it
   is a plain identifier, otherwise ``other``; never the path to it.
 
-A plain identifier is short words of letters or digits joined by ``-``, ``.``,
-``_`` (and ``:`` in a model name): no slash, at sign, space or other character,
-and no long opaque run. A word of letters and digits mixed is at most 4
-characters, a word of digits at most 8 (a date), a word of letters at most 12
-in a model name and 24 in a repository name. So a path, an address, a key or a
-hash taken from a transcript is printed as ``other``, never as itself. The
-problem kinds in ``files`` and the notices are fixed text from this script.
+A plain identifier passes one allow-list (``_safe_identifier``), applied to
+every transcript-derived string before it is printed or used as a key: the
+model names behind ``tokens_by_model`` and the repository names behind
+``repository``, ``file_edits_by_repository``, ``git_commits_by_repository``
+and the ``--table`` rows. It accepts at most 40 characters of letters, digits,
+``-`` and ``_`` (a model name: lowercase only, plus at most one ``:`` tag that
+is not all digits, as in ``gpt-oss:20b``), with at least one letter, in words
+of letters or digits joined by those separators. A word of letters and digits
+mixed is at most 4 characters, a word of digits at most 8 (a date), a word of
+letters at most 12 in a model name and 24 in a repository name.
+
+The dot rule, decided explicitly: a name may hold ONE dot, and only as a
+version number: a digit before it and a whole word of digits after it (as in
+``claude-3.5-sonnet`` or ``name-4.5``), which a domain's last
+label never is. So a dotted numeric address (two or more
+dots, with or without a port or suffix), a DNS-style name (any dot with a
+letter next to it, as in a host name or a domain), an IPv6 shape (two or more
+colons), a host with a port (a colon before digits only), a URL, a path (slash
+or backslash), an at sign, a space or control character, a run longer than 40
+characters, and a bare number all print as ``other``, never as themselves. The
+cost is that a repository named like ``my-repo.v2`` prints as ``other`` too.
+The problem kinds in ``files`` and the notices are fixed text from this
+script.
 
 Per session: first and last timestamp, month (of the first timestamp; from the
 file's modification time, and marked so, when the file records none), input,
@@ -118,9 +134,15 @@ OTHER = "other"
 _NO_TIME = "~"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_MODEL_TOKEN = re.compile(r"[a-z0-9]+(?:[-._:][a-z0-9]+){0,11}")
-_NAME_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-._][A-Za-z0-9]+){0,11}")
+_MODEL_TOKEN = re.compile(r"[a-z0-9]+(?:[-._:][a-z0-9]+)*")
+_NAME_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-._][A-Za-z0-9]+)*")
 _WORD_SPLIT = re.compile(r"[-._:]")
+# The one dot a name may hold: a version number, a digit before it and a
+# whole word of digits after it (a domain's last label is never all digits).
+_VERSION_DOT = re.compile(r"[0-9]\.[0-9]+(?=$|[-_:])")
+# A colon before digits only is a port, not a model tag.
+_PORT_TAG = re.compile(r":[0-9]+$")
+_IDENTIFIER_MAX = 40
 _WORKTREE_SUFFIX = re.compile(r"-wt-.*$")
 
 _CLAUDE_CALL_BLOCKS = ("tool_use", "server_tool_use", "mcp_tool_use")
@@ -225,10 +247,22 @@ def _iso(moment: datetime | None) -> str | None:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ") if moment else None
 
 
-def _plain_identifier(value, pattern: re.Pattern, letters: int) -> bool:
-    """Short words joined by separators, with no long opaque run (see above)."""
-    if not isinstance(value, str) or len(value) > 64 or not pattern.fullmatch(value):
-        return False
+def _safe_identifier(value, *, model: bool) -> str:
+    """``value`` when it passes the allow-list (module docstring), else ``other``.
+
+    The one gate for any transcript-derived string that is printed or used as
+    a key; anything not shaped like a plain name is refused, never echoed.
+    """
+    if not isinstance(value, str) or not value or len(value) > _IDENTIFIER_MAX:
+        return OTHER
+    pattern = _MODEL_TOKEN if model else _NAME_TOKEN
+    if not pattern.fullmatch(value) or not any(c.isalpha() for c in value):
+        return OTHER
+    if value.count(".") > 1 or ("." in value and not _VERSION_DOT.search(value)):
+        return OTHER
+    if value.count(":") > (1 if model else 0) or _PORT_TAG.search(value):
+        return OTHER
+    letters = 12 if model else 24
     for word in _WORD_SPLIT.split(value):
         if word.isdigit():
             limit = 8
@@ -237,16 +271,25 @@ def _plain_identifier(value, pattern: re.Pattern, letters: int) -> bool:
         else:
             limit = 4
         if len(word) > limit:
-            return False
-    return True
+            return OTHER
+    return value
 
 
 def _model_name(value) -> str:
-    return value if _plain_identifier(value, _MODEL_TOKEN, 12) else OTHER
+    return _safe_identifier(value, model=True)
 
 
-def _plain_name(name: str) -> str:
-    return name if _plain_identifier(name, _NAME_TOKEN, 24) else OTHER
+def _plain_name(name) -> str:
+    return _safe_identifier(name, model=False)
+
+
+def _repo_label(name) -> str:
+    """A repository key as printed: the fixed labels, or a name that passes."""
+    return name if name in (UNRESOLVED, OTHER) else _plain_name(name)
+
+
+def _model_label(name) -> str:
+    return name if name == OTHER else _model_name(name)
 
 
 def _session_key(value, path: Path) -> str:
@@ -950,7 +993,19 @@ def _tokens_out(tokens: dict) -> dict:
     return {f: tokens[f] for f in TOKEN_FIELDS}
 
 
+def _relabel(counts: Counter) -> dict:
+    """Counts by repository, each key passed through the allow-list again."""
+    out: Counter = Counter()
+    for name, n in counts.items():
+        out[_repo_label(name)] += n
+    return dict(sorted(out.items()))
+
+
 def _session_out(session: Session, resolver: RepoResolver) -> dict:
+    # Every printed key passes the allow-list here, whatever stored it.
+    by_model: dict = {}
+    for model, tokens in session.tokens_by_model.items():
+        _add_tokens(by_model.setdefault(_model_label(model), _empty_tokens()), tokens)
     return {
         "harness": session.harness,
         "session_id": session.session_id,
@@ -960,11 +1015,11 @@ def _session_out(session: Session, resolver: RepoResolver) -> dict:
         "month_from": "transcript" if session.first else ("file_mtime" if session.mtime else None),
         "files": session.files,
         "subagent_files": session.subagent_files,
-        "repository": resolver.name_for(session.cwd) if session.cwd else UNRESOLVED,
+        "repository": _repo_label(resolver.name_for(session.cwd)) if session.cwd else UNRESOLVED,
         "tokens": _tokens_out(session.tokens),
-        "tokens_by_model": {m: _tokens_out(t) for m, t in sorted(session.tokens_by_model.items())},
-        "file_edits_by_repository": dict(sorted(session.edits.items())),
-        "git_commits_by_repository": dict(sorted(session.commits.items())),
+        "tokens_by_model": {m: _tokens_out(t) for m, t in sorted(by_model.items())},
+        "file_edits_by_repository": _relabel(session.edits),
+        "git_commits_by_repository": _relabel(session.commits),
         "tool_uses_by_category": {c: session.tools.get(c, 0) for c in CATEGORIES},
     }
 
@@ -1071,7 +1126,7 @@ def format_table(report: dict) -> str:
     for repo, row in report["totals"]["by_repository"].items():
         lines.append(
             "  ".join(
-                [repo, str(row["sessions"]), *(cell(row["tokens"][f]) for f in TOKEN_FIELDS), str(row["file_edits"]), str(row["git_commits"])]
+                [_repo_label(repo), str(row["sessions"]), *(cell(row["tokens"][f]) for f in TOKEN_FIELDS), str(row["file_edits"]), str(row["git_commits"])]
             )
         )
     # What was not counted, so the totals above are never read as complete.
