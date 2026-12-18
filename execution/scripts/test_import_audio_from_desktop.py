@@ -29,6 +29,8 @@ os.environ.setdefault("DATA_DIR", str(_SCRIPTS_DIR / "_test_data_dir"))
 
 import import_audio_from_desktop as iad  # noqa: E402
 
+_real_speech_model_problem = iad.speech_model_problem
+
 
 def _results(*successes: bool) -> list[dict]:
     """Build a transcription_results list with the given success flags."""
@@ -333,6 +335,59 @@ def test_two_new_memos_with_large_unstored_backlog_stage_only_the_two(
     assert len(transcribed) == 2
     # Voice Memos originals are copied, never moved.
     assert all(f.exists() for f in new)
+
+
+def _no_model_anywhere(monkeypatch, tmp_path: Path) -> list[Path]:
+    """Local backend selected, and no model in any search folder (the first a
+    dangling link, as when the external drive is not mounted)."""
+    import local_whisper as lw
+
+    for var in (
+        "TRANSCRIBE_BACKEND", "RECORD_MEETING_DIARIZE", lw.MODEL_ENV_VAR,
+        lw.MODEL_NAME_ENV_VAR, lw.MODEL_DIR_ENV_VAR,
+    ):
+        monkeypatch.delenv(var, raising=False)
+    dangling = tmp_path / "cache-link"
+    dangling.symlink_to(tmp_path / "unmounted")
+    folders = [dangling, tmp_path / "internal"]
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", tuple(folders))
+    return folders
+
+
+def test_missing_speech_model_exits_77_and_stores_nothing(monkeypatch, tmp_path, capsys) -> None:
+    recordings, staging, transcribed = _wire_main(monkeypatch, tmp_path, iad.NOT_IMPORTED)
+    # _wire_main fakes the model check away; this test needs the real one.
+    monkeypatch.setattr(iad, "speech_model_problem", _real_speech_model_problem)
+    folders = _no_model_anywhere(monkeypatch, tmp_path)
+    [memo] = _make_library(recordings, 1, prefix="memo")
+
+    rc = _run_main(monkeypatch, ["--no-analyze", "--file", str(memo)])
+
+    assert rc == iad.EXIT_SPEECH_MODEL_UNAVAILABLE == 77
+    assert rc != iad.EXIT_STORE_DEFERRED
+    assert transcribed == []  # no transcription, so no store call
+    assert _staged(staging) == []
+    assert memo.exists()
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1
+    assert err[0].startswith(iad.SPEECH_MODEL_UNAVAILABLE_PREFIX)
+    assert "ggml-large-v3-turbo.bin" in err[0]
+    assert ", ".join(str(f) for f in folders) in err[0]
+
+
+def test_speech_model_check_passes_when_the_internal_copy_exists(monkeypatch, tmp_path) -> None:
+    import local_whisper as lw
+
+    folders = _no_model_anywhere(monkeypatch, tmp_path)
+    folders[1].mkdir()
+    (folders[1] / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
+    assert _real_speech_model_problem() is None
+
+
+def test_speech_model_check_is_skipped_for_another_backend(monkeypatch, tmp_path) -> None:
+    _no_model_anywhere(monkeypatch, tmp_path)
+    monkeypatch.setenv("TRANSCRIBE_BACKEND", "elevenlabs")
+    assert _real_speech_model_problem() is None
 
 
 def test_unknown_lookup_stages_nothing_and_signals_retry(monkeypatch, tmp_path) -> None:

@@ -156,7 +156,9 @@ def check(env: dict[str, str], dest: Path, out=print) -> int:
     return 1 if missing_required else 0
 
 
-def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, env: dict[str, str] | None = None, out=print
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--check",
@@ -167,8 +169,8 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
     env = dict(os.environ) if env is None else env
     dest = lw.INTERNAL_MODEL_DIR
     if args.check:
-        return check(env, dest)
-    return sync(env, dest)
+        return check(env, dest, out=out)
+    return sync(env, dest, out=out)
 
 
 if __name__ == "__main__":

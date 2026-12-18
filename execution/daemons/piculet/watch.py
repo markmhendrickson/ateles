@@ -862,7 +862,7 @@ def speech_model_alert_text(waiting: int, detail: str | None) -> str:
     detail = (detail or "the importer named no model").replace(str(Path.home()), "~")
     return (
         f"Speech model unavailable, voice-memo transcription is stopped: {detail} "
-        f"{waiting} memo{'s' if waiting != 1 else ''} stay unseen and unheld and "
+        f"{waiting} memo{'s stay' if waiting != 1 else ' stays'} unseen and unheld and "
         "are retried with backoff (up to hourly). Mount the drive that holds the "
         "models, or run execution/scripts/sync_whisper_models.py to keep an "
         "internal copy."
