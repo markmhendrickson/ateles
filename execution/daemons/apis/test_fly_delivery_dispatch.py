@@ -1049,3 +1049,14 @@ def test_fly_instructions_say_the_run_ends_when_the_agent_stops_replying():
     assert "never start a background command" in text
     assert "Commit before your final message" in text
     assert text.index("RUN MODE:") < text.index("DELIVERY:")
+
+
+@pytest.mark.parametrize("existing_pr", [False, True])
+def test_fly_instructions_require_the_affected_tests_or_an_honest_note(existing_pr):
+    # PR 1949 said tests did not run, then failed existing tests in CI: the
+    # builder must run the affected files or say plainly why it could not.
+    target = delivery.ExistingPRTarget(12, BRANCH, "main", "a" * 40) if existing_pr else None
+    plan = delivery.FlyDeliveryPlan(REPO, BRANCH, "main", REPO + "#123", 123, target=target)
+    text = delivery.fly_delivery_instructions(plan)
+    assert "Run the affected test files with `python -m pytest` before claiming tests passed" in text
+    assert "if tests could not run, say exactly that and why" in text

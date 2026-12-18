@@ -2717,8 +2717,9 @@ def test_a_first_delivery_no_changes_receipt_is_not_superseded(monkeypatch):
 
 
 # The new-PR prompt as it stood before corrections stopped rewriting the
-# description; it must stay byte-identical.
-_NEW_PR_PROMPT_SHA256 = "ce45d0d1b17671ba889a628f0df5caf0a9427f0d88ed2f54a0ec3db0b8b80198"
+# description; it must stay byte-identical. Deliberately changed once since,
+# to require running the affected tests or saying why they could not run.
+_NEW_PR_PROMPT_SHA256 = "74d05a97f7d496f0880bf63e725259c972bce1302633fafee957a507dc44baa9"
 
 
 def test_correction_instructions_post_the_summary_and_never_name_a_description_file():

@@ -10,3 +10,6 @@
 !deploy/fly-runner/run_job.py
 !deploy/fly-runner/repo_delivery.py
 !deploy/fly-runner/neotoma_proxy.py
+# The locked test environment's two inputs (never the repository itself).
+!pyproject.toml
+!uv.lock
