@@ -170,7 +170,14 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
         versions = {"current": 1}
 
         def _fetch_task_snapshot_and_version(_id):
-            return _fetch_task_snapshot(_id), f"v{versions['current']}"
+            # Also the read-back after a no-owner write that did not confirm:
+            # report the blocked_reason this harness recorded for the task, so
+            # the read shows what was actually written.
+            snap = _fetch_task_snapshot(_id)
+            reason = next((r for i, _s, r in reversed(obs["statuses"]) if i == _id and r), None)
+            if reason is not None:
+                snap = {**snap, "blocked_reason": reason}
+            return snap, f"v{versions['current']}"
 
         def _set_field_if_version(entity_id, field, value, *, expected_version, handler, key_suffix=""):
             if expected_version != f"v{versions['current']}":
