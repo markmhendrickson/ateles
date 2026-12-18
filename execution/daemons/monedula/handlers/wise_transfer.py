@@ -627,7 +627,7 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
                 f"Wise recipient list entry {index} has a type of type "
                 f"{type(acct_type).__name__}. Not creating a recipient."
             )
-        maybe_iban_entry = not acct_type or acct_type.strip().lower() == "iban"
+        maybe_iban_entry = (acct_type or "").strip().lower() in ("", "iban")
         details = acct.get("details")
         if details is None:
             if maybe_iban_entry:

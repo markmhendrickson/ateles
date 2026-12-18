@@ -399,6 +399,7 @@ _IBAN_ENTRY_UNREADABLE = {
     "no type, details null": {"id": 555, "details": None},
     "no type, iban null": {"id": 555, "details": {"iban": None}},
     "empty type, details missing": {"id": 555, "type": ""},
+    "blank type, details missing": {"id": 555, "type": "  "},
     "non-string type": {"id": 555, "type": 7},
 }
 
