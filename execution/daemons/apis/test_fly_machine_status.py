@@ -72,6 +72,20 @@ def _machine(mid: str, state: str = "stopped", config: object = None, **extra) -
             "config": {} if config is None else config, **extra}  # fmt: skip
 
 
+def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,m-two")
+    fake = Fake({"m-one": _machine("m-one", "stopped"),
+                 "m-two": _machine("m-two", "started", {"env": {"ATELES_RUN_ID": "job"}})})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    assert code == 0 and err == ""
+    doc = envelope(out)
+    assert [row["machine_state"] for row in doc["machines"]] == ["stopped", "started"]
+    assert [row["machine_id"] for row in doc["machines"]] == ["m-one", "m-two"]
+    assert doc["machines"][1]["job_run_id"] == "job"
+    assert len(fake.requests) == 2
+
+
 def _hostile(mid: str, state: str = "started") -> dict:
     big = SENTINEL + "x" * (1024 * 1024)
     encoded = base64.b64encode(SENTINEL.encode()).decode()
@@ -130,7 +144,7 @@ def envelope(out: str) -> dict:
     assert doc["schema_version"] == 1 and isinstance(doc["complete"], bool)
     assert len(doc["machines"]) <= 3 and len(doc["errors"]) <= 3
     for row in doc["machines"]:
-        assert list(row) == ROW_KEYS
+        assert list(row) in (ROW_KEYS, ROW_KEYS + ["machine_id", "job_run_id"])
         assert row["provider"] in IDS
         assert row["machine_state"] in fly_runner.MACHINE_STATES | {"absent", "unknown"}
         assert row["run_marker_present"] in (True, False, None)
