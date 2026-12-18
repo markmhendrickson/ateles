@@ -180,6 +180,23 @@ def test_resumed_copy_starting_at_the_same_moment_leaves_work_with_the_parent(tm
     assert report["totals"]["file_edits"] == 1
 
 
+def test_resumed_copy_ending_later_in_the_same_second_leaves_work_with_the_parent(tmp_path):
+    home = layout(tmp_path)
+    proj = home / ".claude/projects/proj"
+    shared = claude("ffff9999-0000-4000-8000-000000000009", T0, msg_id="msg_1", usage=usage(10, 3), content=[tool("Edit", {"file_path": "/nowhere/repos/alpha/f.py"}, "toolu_shared")])
+    write(proj / "ffff9999-0000-4000-8000-000000000009-parent.jsonl", [shared, claude("ffff9999-0000-4000-8000-000000000009", "2026-11-03T10:05:00.100Z", msg_id="msg_2", usage=usage(1, 1))])
+    # Same start, and the ends differ only in the fraction of one second: the
+    # parent ends first and keeps the shared work, whatever the path order.
+    resumed = dict(shared, sessionId="aaaa0000-0000-4000-8000-000000000000")
+    write(proj / "aaaa0000-0000-4000-8000-000000000000-resumed.jsonl", [resumed, claude("aaaa0000-0000-4000-8000-000000000000", "2026-11-03T10:05:00.900Z", msg_id="msg_3", usage=usage(4, 1))])
+    report, _ = run([home])
+    by_id = {s["session_id"]: s for s in report["sessions"]}
+    assert by_id["ffff9999-0000-4000-8000-000000000009"]["tokens"]["input"] == 11
+    assert by_id["ffff9999-0000-4000-8000-000000000009"]["file_edits_by_repository"] == {"alpha": 1}
+    assert by_id["aaaa0000-0000-4000-8000-000000000000"]["tokens"]["input"] == 4
+    assert by_id["aaaa0000-0000-4000-8000-000000000000"]["file_edits_by_repository"] == {}
+
+
 def test_file_of_unknown_harness_is_counted_and_skipped(tmp_path):
     backup = tmp_path / "backup" / "aaaa1111-0000-4000-8000-000000000001-copy.jsonl"
     write(backup, [claude("aaaa1111-0000-4000-8000-000000000001", T0, usage=usage(1, 1))])
@@ -276,6 +293,13 @@ def test_codex_archived_copy_without_session_meta_counts_once(tmp_path):
     write(home / ".codex/archived_sessions/rollout-a.jsonl", records)
     report, _ = run([home])
     assert report["totals"]["tokens"]["input"] == 100
+    # The copy is the same session, grouped by the identity its tokens use.
+    assert report["totals"]["sessions"] == 1
+    session = only(report, "codex")
+    assert session["files"] == 2
+    assert session["tokens"]["input"] == 100
+    assert [(r["month"], r["harness"], r["sessions"]) for r in report["summary"]] == [("2026-11", "codex", 1)]
+    assert report["summary"][0]["tokens"]["input"] == 100
 
 
 def test_codex_fork_whose_parent_was_not_read_counts_its_replay_despite_an_equal_unrelated_session(tmp_path):

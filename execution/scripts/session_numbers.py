@@ -13,7 +13,8 @@ The report holds NUMBERS ONLY. No text from a transcript, no path, no command
 and no tool input is ever printed. What is printed besides counts:
 
 * a harness name, a session id (the harness's own id when it is a UUID,
-  otherwise a hash of the file's path), timestamps and months;
+  otherwise a hash of the file's path, or for Codex a hash of the identity
+  its token events are counted under), timestamps and months;
 * a model name, when it is a plain identifier (below), otherwise ``other``;
 * a repository NAME (the last component of a repository's directory), when it
   is a plain identifier, otherwise ``other``; never the path to it.
@@ -301,7 +302,11 @@ def _model_label(name) -> str:
 def _session_key(value, path: Path) -> str:
     if isinstance(value, str) and _UUID.fullmatch(value.lower()):
         return value.lower()
-    digest = hashlib.sha256(str(path.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
+    return _name_key(str(path.resolve()))
+
+
+def _name_key(text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
     return f"h-{digest[:16]}"
 
 
@@ -952,10 +957,13 @@ class _FileState:
             self.last = moment
 
     def rank(self) -> tuple:
-        """Earliest start first, then earliest end; a file with no time last."""
+        """Earliest start first, then earliest end; a file with no time last.
+
+        Full timestamps, so two copies within one second still order.
+        """
         return (
-            _iso(self.first) or _NO_TIME,
-            _iso(self.last) or _NO_TIME,
+            (0, self.first) if self.first is not None else (1,),
+            (0, self.last) if self.last is not None else (1,),
             self.path.as_posix(),
         )
 
@@ -971,6 +979,13 @@ class _FileState:
             # folder of the same name.
             stem = self.path.name.removesuffix(".zst").removesuffix(".jsonl")
             return _session_key(stem, self.path)
+        if self.harness == "codex":
+            # The identity its events are counted under, so an archived copy
+            # is the same session.
+            kind, value = self.codex_identity()
+            if kind == "id" and _UUID.fullmatch(value.lower()):
+                return value.lower()
+            return _name_key(f"{kind}:{value}")
         return _session_key(self.raw_id, self.path)
 
 
