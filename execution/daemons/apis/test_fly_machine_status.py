@@ -196,7 +196,7 @@ def test_single_provider_reads_only_that_machine(env, capsys, caplog):
     ]
 
 
-def test_status_names_holding_run_and_waiting_tasks(env, capsys, caplog, monkeypatch):
+def test_status_names_holding_run_and_waiting_tasks(env, capsys, caplog):
     ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
     now = time.time()
     ledger.queue_enter("fly-aaaaaaaaaaaaaaaa", "claude", "ent_task_a", "owner-a", now - 80)

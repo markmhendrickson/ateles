@@ -1474,6 +1474,26 @@ def test_queued_superseded_task_skips_and_releases_login_lock(
     assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
 
+def test_queued_task_reassigned_before_entry_does_not_launch(
+    fly_env, claude_login, monkeypatch,
+):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.task_id = "ent_reassigned"
+    job.queue_expected = {"title": "original build", "head_sha": "old-head"}
+    job.queue_read = lambda: {"status": "executing", "title": "new build",
+                              "head_sha": "new-head"}
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+
+
 @pytest.mark.parametrize("read_fails", [False, True])
 def test_queued_running_task_continues_after_read(fly_env, claude_login,
                                                    caplog, read_fails):
@@ -1505,12 +1525,15 @@ def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):
     job.task_id = "ent_waiting"
     notes = []
     job.queue_note = lambda line: notes.append(line) or True
-    entered = clock.now
-    executor.ledger.reserve(executor.config, run_id="completed-run",
-                            owner=executor.instance_id, max_run_seconds=60,
-                            login=True, provider=job.provider, now=clock.now)
-    clock.now += 30
-    executor.ledger.settle("completed-run", config=executor.config, now=clock.now)
+    for index, duration in enumerate((10, 20, 30, 40, 50, 60)):
+        run_id = f"completed-{index}"
+        executor.ledger.reserve(executor.config, run_id=run_id,
+                                owner=executor.instance_id, max_run_seconds=60,
+                                login=True, provider=job.provider, now=clock.now)
+        clock.now += duration
+        executor.ledger.settle(run_id, config=executor.config, now=clock.now)
+        clock.now += 1
+    assert executor.ledger.snapshot()["run_durations"][job.provider] == [20, 30, 40, 50, 60]
     entered = clock.now
     executor.ledger.queue_enter(job.run_id, job.provider, job.task_id,
                                 executor.instance_id, entered)
@@ -1530,7 +1553,7 @@ def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):
     asyncio.run(report())
     assert len(notes) == 2
     assert all("claude" in note and "position 1" in note
-               and "plus other processes" in note and "estimated wait about 30s" in note
+               and "plus other processes" in note and "estimated wait about 40s" in note
                and "wait limit ends" in note
                for note in notes)
 

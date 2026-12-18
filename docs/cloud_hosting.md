@@ -253,6 +253,12 @@ and `APIS_FLY_QUEUE_MAX_WAIT_SECONDS` (default 1800 seconds). Lens reviews
 and other jobs retain the ordinary queue limit. Invalid values disable Fly
 admission before a delivery token is minted. The task watchdog covers the
 longer queue wait before treating an in-flight build as stalled.
+Task-routed builds append a queue position and estimated wait from the last
+five completed runs to the task at
+entry and no more often than every ten minutes. After the wait, a fresh task
+read skips a build whose status or run identity changed. A queue timeout says
+how long it waited, its entry position, and that nothing ran; it remains a
+retryable refusal.
 
 Fly jobs may have their own execution timeout, `APIS_FLY_DISPATCH_TIMEOUT`
 (seconds), without widening `APIS_DISPATCH_TIMEOUT`, which every local run

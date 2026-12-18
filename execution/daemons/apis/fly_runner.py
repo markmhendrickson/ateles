@@ -1379,6 +1379,9 @@ class FlyLedger:
         with self._locked():
             doc = self._load()
             waiters = doc.setdefault("queue_waiters", {})
+            for old_id in [rid for rid, row in waiters.items()
+                           if now - row["updated_at"] > 1200]:
+                del waiters[old_id]
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
                                "entered_at": now, "updated_at": now}
             self._save(doc)
@@ -2369,6 +2372,7 @@ class FlyJob:
     task_id: str = ""
     queue_read: Callable[[], dict | None] | None = field(default=None, repr=False)
     queue_note: Callable[[str], bool] | None = field(default=None, repr=False)
+    queue_expected: dict | None = field(default=None, repr=False)
     queue_last_note_at: float | None = None
 
     @property
@@ -4042,8 +4046,9 @@ class FlyExecutor:
                     "attempt", "attempt_count", "approval_status", "checkpoint_status",
                     "checkpoint_id", "gate_status", "action_type", "assigned_to",
                 )
-                changed = (entry_snapshot is not None and any(
-                    fresh.get(field) != entry_snapshot.get(field) for field in identity_fields))
+                expected = job.queue_expected if job.queue_expected is not None else entry_snapshot
+                changed = (expected is not None and any(
+                    fresh.get(field) != expected.get(field) for field in identity_fields))
                 if status not in {"executing", "running", "approved"} or changed:
                     safe_status = {"superseded", "done", "cancelled", "failed", "blocked",
                                    "pending", "routed", "awaiting_approval", "declined",

@@ -1652,7 +1652,7 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                 skill, fly_prompt, role=role or skill, task_entity_id=entity_id,
                 agent_session_id=run_agent_session_id or "", notifier=notifier,
                 action_class=action_class, repository=repository, runner="fly",
-                fly_delivery=plan.spec(), **extra,
+                fly_delivery=plan.spec(), queue_task_snapshot=task_snapshot, **extra,
             )  # fmt: skip
 
         refusals: list[str] = []

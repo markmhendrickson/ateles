@@ -3387,6 +3387,7 @@ async def _run_skill_once(
     repository: str = "",
     local_fallback_check=None,
     fly_delivery: dict | None = None,
+    queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
 ) -> SkillResult:
@@ -4481,6 +4482,7 @@ async def _run_skill_once(
                 _fly_job.task_id = task_entity_id
                 _fly_job.queue_read = lambda: fetch_task_snapshot(task_entity_id)
                 _fly_job.queue_note = queue_note
+                _fly_job.queue_expected = queue_task_snapshot
         except fly_runner.FlyIneligible as exc:
             _fly_reason = f"not eligible for Fly: {exc}"
             _fly_provider_specific = exc.provider_specific
@@ -5339,6 +5341,7 @@ async def run_skill(
     runner: str | None = None,
     repository: str = "",
     fly_delivery: dict | None = None,
+    queue_task_snapshot: dict | None = None,
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
@@ -5612,6 +5615,7 @@ async def run_skill(
             runner=runner,
             repository=repository,
             fly_delivery=fly_delivery,
+            queue_task_snapshot=queue_task_snapshot,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
