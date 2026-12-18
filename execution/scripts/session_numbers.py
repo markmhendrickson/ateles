@@ -82,10 +82,11 @@ Each token is counted once:
 A Claude message or a tool call found in several files belongs to the file
 with the earliest first timestamp, then the earliest last timestamp, so a
 parent keeps its own work even when a resumed copy starts at the same moment;
-a file that records no time ranks last. Codex events are replayed in file
-order, and files are read in order of their first recorded timestamp, so a
-parent session's events are seen before a fork's (a fork's session_meta
-records the fork's own, later, start).
+a file that records no time ranks last. Codex events are settled after every
+file is read, so whether a fork's parent holds a replayed event does not
+depend on the order files are read; files are settled in order of their first
+recorded timestamp, so of two copies of one session the earlier keeps the
+events.
 
 A file edit is one file named by an edit tool call (Claude ``Edit``,
 ``Write``, ``MultiEdit``, ``NotebookEdit``; Codex ``apply_patch``, one per
