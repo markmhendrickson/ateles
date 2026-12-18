@@ -1448,6 +1448,115 @@ def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     assert exc.value.cooled_until
 
 
+def test_queued_superseded_task_skips_and_releases_login_lock(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_superseded"
+    notes = []
+    job.queue_note = lambda line: notes.append(line) or True
+    job.queue_read = lambda: {"status": "superseded", "title": "old build"}
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="superseded"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    lock = fly_runner._login_lock(job.provider, executor.config.ledger_path.parent)
+    assert not lock.locked()
+    assert fake.requests == []
+    assert sum("queued run skipped: task is superseded" in note for note in notes) == 1
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_queued_running_task_continues_after_read(fly_env, claude_login,
+                                                   caplog, read_fails):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ran"})
+    job = _job()
+    job.task_id = "ent_running"
+    reads = []
+
+    def read():
+        reads.append(1)
+        if read_fails:
+            raise OSError("synthetic read failure")
+        return {"status": "executing", "title": "same build"}
+
+    job.queue_read = read
+    rc, out, _ = asyncio.run(executor.run(job))
+    assert rc == 0 and b"ran" in out
+    assert len(fake.calls("POST", "/start")) == 1
+    assert len(reads) == 2
+    if read_fails:
+        assert "queued task read failed (OSError); continuing launch" in caplog.text
+
+
+def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):
+    clock = Clock()
+    executor, _, _ = make_executor(FakeFly(), clock=clock)
+    job = _job()
+    job.task_id = "ent_waiting"
+    notes = []
+    job.queue_note = lambda line: notes.append(line) or True
+    entered = clock.now
+    executor.ledger.reserve(executor.config, run_id="completed-run",
+                            owner=executor.instance_id, max_run_seconds=60,
+                            login=True, provider=job.provider, now=clock.now)
+    clock.now += 30
+    executor.ledger.settle("completed-run", config=executor.config, now=clock.now)
+    entered = clock.now
+    executor.ledger.queue_enter(job.run_id, job.provider, job.task_id,
+                                executor.instance_id, entered)
+
+    class HeldElsewhere:
+        @staticmethod
+        def held_elsewhere():
+            return True
+
+    async def report():
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+        clock.now = entered + 599
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+        clock.now = entered + 600
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+
+    asyncio.run(report())
+    assert len(notes) == 2
+    assert all("claude" in note and "position 1" in note
+               and "plus other processes" in note and "estimated wait about 30s" in note
+               and "wait limit ends" in note
+               for note in notes)
+
+
+def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_login,
+                                                              monkeypatch):
+    executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
+    job = _job()
+    job.task_id = "ent_timeout"
+
+    class TimedOut:
+        async def acquire(self, *, timeout, review):
+            raise asyncio.TimeoutError
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    monkeypatch.setattr(fly_runner, "_login_lock", lambda *args: TimedOut())
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert "position 1 at entry" in str(exc.value)
+    assert "waited " in str(exc.value)
+    assert "the provider login machine was busy; nothing was run" in str(exc.value)
+
+
 @pytest.mark.parametrize("delivering,ordinary,build,expected", [
     (True, 1, 5, 5), (True, 5, 1, 5), (False, 1, 5, 1),
     (True, 1, 2, 2),

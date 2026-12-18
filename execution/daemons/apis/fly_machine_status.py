@@ -3,11 +3,11 @@
     ATELES_SKIP_DOTENV=1 .venv/bin/python execution/daemons/apis/fly_machine_status.py \
         --provider all
 
-Prints exactly one closed JSON envelope (at most 4 KiB) and nothing else:
+Prints exactly one closed JSON envelope (at most 16 KiB) and nothing else:
 
-    {"schema_version": 1, "complete": bool,
+    {"schema_version": 2, "complete": bool,
      "machines": [{"provider", "machine_state", "run_marker_present",
-                   "job_config_present"}],
+                   "job_config_present", "run_id", "queued_count", "waiters"}],
      "errors": [{"provider", "code", "http_status"}]}
 
 It reads ``APIS_FLY_APP``, ``APIS_FLY_API_TOKEN`` and the per-provider
@@ -18,11 +18,13 @@ with another provider, no machine is read. Otherwise it makes at most one
 ``GET /machines/<id>`` per requested provider through the existing
 ``FlyMachinesClient``. The whole run, including cancelling unfinished reads and
 closing the client, finishes inside one 10-second deadline: no retries, no
-lease, no start/stop/update/destroy, no executor, ledger or Neotoma.
+lease, no start/stop/update/destroy, no executor or Neotoma. The local ledger
+is read without writing; its queue entries supply task ids and waiter ages.
 
 Nothing read from the API, the environment or the command line is echoed:
-not job files, env, metadata, names, machine or run ids, versions, error
-text, URLs or argument values. ``complete`` means every requested machine was
+not job files, env, metadata, names, machine ids, versions, error
+text, URLs or argument values. Run and task ids use a bounded safe alphabet.
+``complete`` means every requested machine and the queue ledger were
 read (an explicit 404 reads as ``absent``); it does not mean a machine is
 free, clean or released, and nothing here authorizes a release. Exit 0 only
 when complete; otherwise exit 2.
@@ -42,12 +44,12 @@ from typing import Any
 import fly_runner
 import httpx
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEADLINE_SECONDS = 10.0
 # Held back from the reads, inside the deadline, for cancelling unfinished
 # reads and letting their clients close (capped at a quarter of the deadline).
 CLEANUP_SECONDS = 0.5
-MAX_OUTPUT_BYTES = 4096
+MAX_OUTPUT_BYTES = 16384
 PROVIDERS: tuple[str, ...] = ("claude", "codex", "cursor")
 EXIT_COMPLETE = 0
 EXIT_INCOMPLETE = 2
@@ -65,17 +67,18 @@ TIMED_OUT = "timed_out"
 INVALID_ARGUMENTS = "invalid_arguments"
 INTERRUPTED = "interrupted"
 UNEXPECTED_ERROR = "unexpected_error"
+QUEUE_UNAVAILABLE = "queue_unavailable"
 ERROR_CODES: frozenset[str] = frozenset({
     MISSING_CONFIGURATION, INVALID_CONFIGURATION, MISSING_BINDING, INVALID_BINDING,
     DUPLICATE_BINDING, REQUEST_FAILED, MALFORMED_RESPONSE, UNRECOGNIZED_STATE, TIMED_OUT,
-    INVALID_ARGUMENTS, INTERRUPTED, UNEXPECTED_ERROR,
+    INVALID_ARGUMENTS, INTERRUPTED, UNEXPECTED_ERROR, QUEUE_UNAVAILABLE,
 })  # fmt: skip
 
 USAGE = "usage: fly_machine_status.py [--provider {all,claude,codex,cursor}]\n"
 HELP = USAGE + (
     "\nBounded read-only status of the configured Fly login machines.\n"
-    "Prints one fixed JSON envelope: per provider the machine state and whether\n"
-    "a run marker or job config is present; no ids, names, files or values.\n"
+    "Prints one fixed JSON envelope: per provider machine state, holding run,\n"
+    "and queued task ids and ages.\n"
     "With no option, --provider defaults to all.\n"
     "Reads APIS_FLY_APP, APIS_FLY_API_TOKEN and APIS_FLY_<PROVIDER>_MACHINE_ID\n"
     "from the environment; see docs/cloud_hosting.md.\n"
@@ -151,8 +154,24 @@ def _error(provider: str | None, code: str, http_status: int | None = None) -> d
     return {"provider": literal, "code": code, "http_status": status}
 
 
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_.:/#-]{1,128}", re.ASCII)
+_RUN_ID_RE = re.compile(r"fly-[0-9a-f]{16}", re.ASCII)
+
+
+def _safe_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value) else None
+
+
+def _with_queue(row: dict, run_id: str | None = None,
+                waiters: list[dict] | None = None) -> dict:
+    safe_run = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else None
+    return {**row, "run_id": safe_run,
+            "queued_count": len(waiters) if waiters is not None else None,
+            "waiters": waiters[:32] if waiters is not None else None}
+
+
 def _unknown(provider: str) -> dict:
-    return fly_runner.status_row(provider, "unknown", None, None)
+    return _with_queue(fly_runner.status_row(provider, "unknown", None, None))
 
 
 def _envelope(machines: list[dict], errors: list[dict]) -> dict:
@@ -165,7 +184,8 @@ def _envelope(machines: list[dict], errors: list[dict]) -> dict:
             "machines": machines[:len(PROVIDERS)], "errors": errors[:len(PROVIDERS)]}  # fmt: skip
 
 
-_ROW_KEYS = ("provider", "machine_state", "run_marker_present", "job_config_present")
+_ROW_KEYS = ("provider", "machine_state", "run_marker_present", "job_config_present",
+             "run_id", "queued_count", "waiters")
 _ERROR_KEYS = ("provider", "code", "http_status")
 _STATES = fly_runner.MACHINE_STATES | {"absent", "unknown"}
 
@@ -196,7 +216,21 @@ def _check_envelope(envelope: Any) -> None:
                 and row["machine_state"] in _STATES
                 and flag(row["run_marker_present"])
                 and flag(row["job_config_present"])
+                and (row["run_id"] is None or
+                     (isinstance(row["run_id"], str) and
+                      _RUN_ID_RE.fullmatch(row["run_id"]) is not None))
+                and ((row["queued_count"] is None and row["waiters"] is None)
+                     or (type(row["queued_count"]) is int and row["queued_count"] >= 0
+                         and type(row["waiters"]) is list
+                         and len(row["waiters"]) <= 32
+                         and len(row["waiters"]) <= row["queued_count"]))
             )
+            if ok and row["waiters"] is not None:
+                ok = all(type(waiter) is dict and tuple(waiter) == ("task_id", "age_seconds")
+                         and (waiter["task_id"] is None or
+                              _safe_id(waiter["task_id"]) is not None)
+                         and type(waiter["age_seconds"]) is int
+                         and waiter["age_seconds"] >= 0 for waiter in row["waiters"])
         for err in envelope["errors"]:
             status = err.get("http_status") if type(err) is dict else None
             ok = ok and (
@@ -266,8 +300,25 @@ async def _read(client: fly_runner.FlyMachinesClient, provider: str,
                 machine_id: str) -> dict:  # fmt: skip
     machine = await client.get(machine_id)
     if machine is None:
-        return fly_runner.project_machine_status(provider, None, absent=True)
-    return fly_runner.project_machine_status(provider, machine)
+        return _with_queue(fly_runner.project_machine_status(provider, None, absent=True))
+    row = fly_runner.project_machine_status(provider, machine)
+    run_id = (fly_runner._config_run_id(machine["config"])
+              if row["machine_state"] != "unknown" else None)
+    return _with_queue(row, run_id)
+
+
+def _queue_views(config: fly_runner.FlyConfig, providers: tuple[str, ...]) -> dict:
+    """One validated, read-only view of the atomic ledger file."""
+    ledger = fly_runner.FlyLedger(config.ledger_path)
+    doc = ledger._snapshot(time.time()).document()
+    now = time.time()
+    views = {provider: [] for provider in providers}
+    for row in doc.get("queue_waiters", {}).values():
+        provider = row["provider"]
+        if provider in views and now - row["updated_at"] <= 1200:
+            views[provider].append({"task_id": _safe_id(row["task_id"]),
+                                    "age_seconds": max(0, int(now - row["entered_at"]))})
+    return views
 
 
 def _remaining(deadline: float) -> float:
@@ -299,6 +350,13 @@ async def collect(providers: tuple[str, ...], *,
     ]
     if binding_errors:
         return _envelope([_unknown(p) for p in providers], binding_errors)
+    try:
+        queue_views = _queue_views(config, providers)
+    except (OSError, ValueError, fly_runner.FlyLedgerError):
+        queue_views = {provider: [] for provider in providers}
+        queue_error = True
+    else:
+        queue_error = False
     rows: dict[str, dict] = {}
     errors: list[dict] = []
     client = fly_runner.FlyMachinesClient(config, transport=transport)
@@ -336,6 +394,13 @@ async def collect(providers: tuple[str, ...], *,
         code, status = _failure_code(exc)
         errors.append(_error(provider, code, status))
     machines = [rows[p] for p in providers]
+    if not queue_error:
+        for row in machines:
+            waiting = queue_views[row["provider"]]
+            row["queued_count"] = len(waiting)
+            row["waiters"] = waiting[:32]
+    if queue_error:
+        errors.append(_error(None, QUEUE_UNAVAILABLE))
     return _envelope(machines, errors)
 
 

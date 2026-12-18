@@ -26,7 +26,8 @@ import pytest
 TOKEN = "synthetic-deploy-token-canary-7731"
 APP = "synthetic-runner-app"
 IDS = {"claude": "aaaa1111", "codex": "bbbb2222", "cursor": "cccc3333"}
-ROW_KEYS = ["provider", "machine_state", "run_marker_present", "job_config_present"]
+ROW_KEYS = ["provider", "machine_state", "run_marker_present", "job_config_present",
+            "run_id", "queued_count", "waiters"]
 ERROR_KEYS = ["provider", "code", "http_status"]
 
 SENTINEL = "ZQX-sentinel-9f3e1c-plaintext"
@@ -57,6 +58,7 @@ def env(monkeypatch, tmp_path):
             monkeypatch.delenv(name)
     monkeypatch.setenv("APIS_FLY_APP", APP)
     monkeypatch.setenv("APIS_FLY_API_TOKEN", TOKEN)
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(tmp_path / "ledger.json"))
     for provider, mid in IDS.items():
         monkeypatch.setenv(fly_runner.login_machine_setting(provider), mid)
     # A fresh working directory of its own: shared autouse fixtures write
@@ -127,7 +129,7 @@ def envelope(out: str) -> dict:
     assert len(out.encode()) <= fly_machine_status.MAX_OUTPUT_BYTES
     doc = json.loads(out)
     assert list(doc) == ["schema_version", "complete", "machines", "errors"]
-    assert doc["schema_version"] == 1 and isinstance(doc["complete"], bool)
+    assert doc["schema_version"] == 2 and isinstance(doc["complete"], bool)
     assert len(doc["machines"]) <= 3 and len(doc["errors"]) <= 3
     for row in doc["machines"]:
         assert list(row) == ROW_KEYS
@@ -135,6 +137,9 @@ def envelope(out: str) -> dict:
         assert row["machine_state"] in fly_runner.MACHINE_STATES | {"absent", "unknown"}
         assert row["run_marker_present"] in (True, False, None)
         assert row["job_config_present"] in (True, False, None)
+        assert row["run_id"] is None or row["run_id"].startswith("fly-")
+        assert row["queued_count"] is None or row["queued_count"] >= 0
+        assert row["waiters"] is None or isinstance(row["waiters"], list)
     for error in doc["errors"]:
         assert list(error) == ERROR_KEYS
         assert error["provider"] in (None, *IDS)
@@ -163,14 +168,17 @@ def test_stopped_empty_and_started_with_job_project_exact_rows(env, capsys, capl
     doc = envelope(out)
     assert code == 0 and err == ""
     assert doc == {
-        "schema_version": 1, "complete": True, "errors": [],
+        "schema_version": 2, "complete": True, "errors": [],
         "machines": [
             {"provider": "claude", "machine_state": "stopped",
-             "run_marker_present": False, "job_config_present": False},
+             "run_marker_present": False, "job_config_present": False,
+             "run_id": None, "queued_count": 0, "waiters": []},
             {"provider": "codex", "machine_state": "started",
-             "run_marker_present": True, "job_config_present": True},
+             "run_marker_present": True, "job_config_present": True,
+             "run_id": None, "queued_count": 0, "waiters": []},
             {"provider": "cursor", "machine_state": "stopped",
-             "run_marker_present": False, "job_config_present": True},
+             "run_marker_present": False, "job_config_present": True,
+             "run_id": None, "queued_count": 0, "waiters": []},
         ],
     }  # fmt: skip
     for word in ("available", "clean", "released", "free"):
@@ -186,6 +194,33 @@ def test_single_provider_reads_only_that_machine(env, capsys, caplog):
     assert [r.url.path for r in fake.requests] == [
         f"/v1/apps/{APP}/machines/{IDS['cursor']}"
     ]
+
+
+def test_status_names_holding_run_and_waiting_tasks(env, capsys, caplog, monkeypatch):
+    ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
+    now = time.time()
+    ledger.queue_enter("fly-aaaaaaaaaaaaaaaa", "claude", "ent_task_a", "owner-a", now - 80)
+    ledger.queue_enter("fly-bbbbbbbbbbbbbbbb", "claude", "ent_task_b", "owner-b", now - 20)
+    holder = "fly-cccccccccccccccc"
+    fake = Fake({IDS["claude"]: _machine(
+        IDS["claude"], "started", {"env": {"ATELES_RUN_ID": holder}})})
+    code, out, _, _ = run(capsys, caplog, ["--provider", "claude"], fake)
+    assert code == 0
+    row = envelope(out)["machines"][0]
+    assert row["run_id"] == holder
+    assert row["queued_count"] == 2
+    assert {w["task_id"] for w in row["waiters"]} == {"ent_task_a", "ent_task_b"}
+    assert all(w["age_seconds"] >= 0 for w in row["waiters"])
+
+
+def test_unreadable_queue_is_unknown_in_status(env, capsys, caplog):
+    fly_runner.FlyConfig.from_env().ledger_path.write_text("{broken", encoding="utf-8")
+    fake = Fake({IDS["claude"]: _machine(IDS["claude"])})
+    code, out, _, _ = run(capsys, caplog, ["--provider", "claude"], fake)
+    row = envelope(out)["machines"][0]
+    assert code == 2
+    assert row["queued_count"] is None and row["waiters"] is None
+    assert envelope(out)["errors"][0]["code"] == "queue_unavailable"
 
 
 # 2. Sentinels everywhere reach nothing.
@@ -205,6 +240,7 @@ def test_hostile_payloads_and_error_bodies_never_reach_any_output(env, capsys, c
         "machine_state": "unknown",
         "run_marker_present": None,
         "job_config_present": None,
+        "run_id": None, "queued_count": 0, "waiters": [],
     }
     assert doc["errors"] == [
         {"provider": "codex", "code": "unrecognized_state", "http_status": None},
@@ -327,7 +363,8 @@ def test_any_bad_binding_stops_a_multi_provider_run_before_any_request(
     assert fake.requests == []
     assert doc["machines"] == [
         {"provider": p, "machine_state": "unknown",
-         "run_marker_present": None, "job_config_present": None}
+         "run_marker_present": None, "job_config_present": None,
+         "run_id": None, "queued_count": None, "waiters": None}
         for p in IDS
     ]  # fmt: skip
     assert doc["errors"] == [
@@ -377,7 +414,7 @@ def test_configuration_refusals_make_no_call(
     exit_code, out, err, logs = run(capsys, caplog, [], fake)
     doc = envelope(out)
     assert exit_code == 2 and fake.requests == []
-    assert doc == {"schema_version": 1, "complete": False, "machines": [],
+    assert doc == {"schema_version": 2, "complete": False, "machines": [],
                    "errors": [{"provider": None, "code": code, "http_status": None}]}  # fmt: skip
     assert_no_leak(out, err, logs)
 

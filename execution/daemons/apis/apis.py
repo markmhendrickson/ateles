@@ -4167,6 +4167,16 @@ async def _dispatch_task(
             )
             raise
 
+        if getattr(result, "fly_queue_skipped", False):
+            # The fresh task read after the login wait found a different or
+            # terminal task. The queue path already recorded the dated note;
+            # this stale dispatch must not replace its current lifecycle state.
+            _run_stage("assistant", result.error, stage="queue-skipped")
+            if run_session:
+                update_run_session_status(run_session, status="failed")
+            job.finished(f"task {entity_id} queued Fly run skipped")
+            return
+
         # ── Deliverable gate (ateles#1155) ───────────────────────────────────
         # A harness exiting 0 is process success, not deliverable success.
         # Cicada could exit 0 having written `[cicada] pull_request_link:
