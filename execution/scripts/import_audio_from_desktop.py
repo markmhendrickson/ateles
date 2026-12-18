@@ -273,6 +273,60 @@ LOOKUP_UNKNOWN = "unknown"
 # treating the files as processed.
 EXIT_LOOKUP_UNAVAILABLE = 75
 
+# Exit code when the local speech model cannot be found, so nothing was staged
+# or stored. 76 is already EXIT_STORE_DEFERRED, hence 77. A caller retries
+# later and tells the operator the cause rather than reading it as a failed
+# transcription.
+EXIT_SPEECH_MODEL_UNAVAILABLE = 77
+SPEECH_MODEL_UNAVAILABLE_PREFIX = "SPEECH_MODEL_UNAVAILABLE:"
+# Printed once the model check has passed and transcription starts; a caller
+# reads it as "the speech model was available for this run".
+TRANSCRIBING_LINE_PREFIX = "Transcribing "
+
+
+def _channel_count(audio_file: Path) -> int | None:
+    """The transcriber's own channel probe; None (treated as mono) if unknown."""
+    try:
+        from transcribe_audio import get_audio_channel_count
+
+        return get_audio_channel_count(audio_file)
+    except Exception:
+        return None
+
+
+def speech_model_problem(files: list[Path] | None = None) -> str | None:
+    """One fixed line naming the missing model and the folders searched, or None.
+
+    Reported only when some file would go to the local whisper backend, as
+    transcribe_audio.py routes it: a run configured for another backend, or a
+    multichannel file (FluidAudio), does not need the model. An unknown
+    channel count counts as mono, so the check errs towards reporting. Never
+    resolves to a metered fallback; it only reports.
+    """
+    import local_whisper as lw
+
+    try:
+        if lw.resolve_backend() != lw.BACKEND_LOCAL:
+            return None
+        lw.resolve_model_path()
+    except lw.LocalWhisperModelMissing as exc:
+        model, folders = exc.model_name, exc.searched
+    except lw.LocalWhisperUnavailable:
+        model, folders = lw.requested_model_name(), lw.model_search_dirs()
+    except ValueError:
+        return None  # an invalid backend name fails later, with its own message
+    else:
+        return None
+    if files is not None and not any(
+        lw.resolve_backend(channel_count=_channel_count(f)) == lw.BACKEND_LOCAL
+        for f in files
+    ):
+        return None
+    return (
+        f"{SPEECH_MODEL_UNAVAILABLE_PREFIX} model {model} not found; searched "
+        f"{', '.join(str(f) for f in folders)}. Nothing was staged or stored."
+    )
+
 
 class LookupResult(NamedTuple):
     """Outcome of the already-imported lookup for one file.
@@ -734,6 +788,13 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
         print(f"  Limiting to {args.limit} file(s) (of {len(to_import)} new).")
         to_import = to_import[: args.limit]
 
+    # Before anything is staged: without the speech model every file would
+    # fail to transcribe, and a bare "exited with code 1" hides why.
+    problem = speech_model_problem([audio_file for _, audio_file in to_import])
+    if problem:
+        print(problem, file=sys.stderr)
+        sys.exit(EXIT_SPEECH_MODEL_UNAVAILABLE)
+
     print(f"\nImporting {len(to_import)} new file(s) to {AUDIO_IMPORTS_DIR}...")
 
     # (source_dir, original_name, destination_path)
@@ -758,7 +819,7 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
         print("\n✗ No files were imported successfully. Nothing was transcribed or stored.")
         sys.exit(1)
 
-    print(f"\nTranscribing {len(moved_files)} file(s)...")
+    print(f"\n{TRANSCRIBING_LINE_PREFIX}{len(moved_files)} file(s)...")
 
     transcription_results = []
     for source_dir, original_name, audio_file in moved_files:

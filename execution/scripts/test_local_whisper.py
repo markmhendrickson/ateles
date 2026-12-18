@@ -159,6 +159,69 @@ def test_model_search_takes_the_first_directory_that_has_it(tmp_path, monkeypatc
     assert lw.resolve_model_path(env={}) == first / lw.DEFAULT_MODEL_NAME
 
 
+def test_internal_folder_is_searched_right_after_the_cache_folder():
+    assert lw.MODEL_SEARCH_DIRS[0] == Path.home() / ".cache" / "whisper-cpp"
+    assert lw.MODEL_SEARCH_DIRS[1] == lw.INTERNAL_MODEL_DIR
+    assert lw.INTERNAL_MODEL_DIR == Path.home() / ".local" / "share" / "ateles" / "whisper-cpp"
+
+
+def test_dangling_link_folder_is_skipped_for_the_internal_copy(tmp_path, monkeypatch):
+    """The external drive is not mounted: the cache folder is a dangling link."""
+    cache = tmp_path / "cache-link"
+    cache.symlink_to(tmp_path / "unmounted-drive" / "whisper-cpp")
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", (cache, internal))
+    assert lw.resolve_model_path(env={}) == internal / lw.DEFAULT_MODEL_NAME
+
+
+def test_internal_fallback_is_found_when_the_first_folder_is_absent(tmp_path, monkeypatch):
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", (tmp_path / "absent", internal))
+    assert lw.resolve_model_path(env={}) == internal / lw.DEFAULT_MODEL_NAME
+
+
+def test_a_folder_that_raises_on_access_counts_as_absent(tmp_path, monkeypatch):
+    broken, internal = tmp_path / "broken", tmp_path / "internal"
+    internal.mkdir()
+    (internal / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
+    real_is_file = Path.is_file
+
+    def is_file(self, *a, **k):
+        if self.parent == broken:
+            raise PermissionError(13, "synthetic")
+        return real_is_file(self, *a, **k)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", (broken, internal))
+    assert lw.resolve_model_path(env={}) == internal / lw.DEFAULT_MODEL_NAME
+
+
+def test_model_dir_env_is_searched_first(tmp_path, monkeypatch):
+    extra, default = tmp_path / "extra", tmp_path / "default"
+    for d in (extra, default):
+        d.mkdir()
+        (d / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", (default,))
+    env = {lw.MODEL_DIR_ENV_VAR: str(extra)}
+    assert lw.resolve_model_path(env=env) == extra / lw.DEFAULT_MODEL_NAME
+
+
+def test_missing_model_carries_the_name_and_every_folder_searched(tmp_path, monkeypatch):
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "nowhere")
+    monkeypatch.setattr(lw, "MODEL_SEARCH_DIRS", (dangling, tmp_path / "absent"))
+    with pytest.raises(lw.LocalWhisperModelMissing) as exc:
+        lw.resolve_model_path(env={lw.MODEL_NAME_ENV_VAR: "ggml-synthetic.bin"})
+    assert exc.value.model_name == "ggml-synthetic.bin"
+    assert exc.value.searched == [dangling, tmp_path / "absent"]
+    assert isinstance(exc.value, lw.LocalWhisperUnavailable)
+    assert "NOT falling back" in str(exc.value)
+
+
 # --- Binary resolution ------------------------------------------------------
 
 

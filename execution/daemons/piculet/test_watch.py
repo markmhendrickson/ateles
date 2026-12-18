@@ -658,6 +658,8 @@ def _drive_main(
     class _Done:
         def __init__(self, rc):
             self.returncode = rc
+            # The importer prints this once its speech-model check passed.
+            self.stdout = "\nTranscribing 1 file(s)...\n" if rc in (0, 76) else ""
 
     def fake_run(cmd, **_kwargs):
         assert cmd[1] == str(watch.IMPORT_SCRIPT), cmd
@@ -665,7 +667,12 @@ def _drive_main(
         assert len(files) == 1, "piculet must import one memo per run"
         name = Path(files[0]).name
         seen["imports"].append((clock["now"], name))
-        return _Done(rc_for(name))
+        rc = rc_for(name)
+        if isinstance(rc, tuple):  # (exit code, importer stdout)
+            done = _Done(rc[0])
+            done.stdout = rc[1]
+            return done
+        return _Done(rc)
 
     monkeypatch.setattr(watch.subprocess, "run", fake_run)
     monkeypatch.setattr(watch.time, "time", lambda: clock["now"])
@@ -1043,3 +1050,100 @@ def test_importer_output_is_written_to_the_daemon_log(tmp_path, monkeypatch, cap
         r.levelno for r in caplog.records
         if r.getMessage() == "[import] synthetic importer stderr line"
     ] == [logging.WARNING]
+
+
+# ── Speech model unavailable (importer exit 77) ─────────────────────────────
+
+
+def _model_missing(_name):
+    return 77  # literal: the importer contract, pinned by the parity test above
+
+
+def test_speech_model_code_and_line_match_the_importer():
+    sys.path.insert(0, str(watch.IMPORT_SCRIPT.parent))
+    import import_audio_from_desktop as iad
+
+    assert watch.IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE == iad.EXIT_SPEECH_MODEL_UNAVAILABLE
+    assert watch.SPEECH_MODEL_LINE_PREFIX == iad.SPEECH_MODEL_UNAVAILABLE_PREFIX
+    assert watch.TRANSCRIBING_LINE_PREFIX == iad.TRANSCRIBING_LINE_PREFIX
+    # Distinct from every other deferral code, so each keeps its own meaning.
+    assert len(set(watch._DEFER_REASONS)) == 3
+    assert watch._DEFER_REASONS[77] == "speech model unavailable"
+
+
+def test_missing_speech_model_leaves_memos_unheld_backs_off_and_alerts_once(
+    tmp_path, monkeypatch
+):
+    memos = ["20261218 101010-BBBB0001.m4a", "20261218 101010-BBBB0002.m4a"]
+    out = _drive_main(monkeypatch, tmp_path, memos, _model_missing, polls=10)
+    # One importer run per due poll: after a 77 the rest of the poll is
+    # deferred without relaunching it. Backoff 60, 120, 240 as for exit 75.
+    assert [t - _START for t, _ in out["imports"]] == [0, 60, 180, 420]
+    for memo in memos:
+        assert memo not in out["seen_file"]
+        assert out["deferred"][memo]["reason"] == watch.SPEECH_MODEL_REASON
+    assert out["held"] == {}
+    assert out["assessed"] == []
+    alerts = [t for t in out["telegram"] if "Speech model unavailable" in t]
+    assert len(alerts) == 1
+    assert "2 memos stay unseen and unheld" in alerts[0]
+    # Not misreported as a lookup or store outage, and nothing held.
+    assert not [t for t in out["telegram"] if "Import deferred" in t]
+    assert not [t for t in out["telegram"] if "Held " in t]
+
+
+def test_speech_model_recovery_sends_one_short_note(tmp_path, monkeypatch):
+    memo = "20261218 101010-BBBB0003.m4a"
+    state = {"down": True}
+
+    def rc(_name):
+        return 77 if state["down"] else 0
+
+    down = _drive_main(monkeypatch, tmp_path, [memo], rc, polls=1)
+    state["down"] = False
+    up = _drive_main(monkeypatch, tmp_path, [memo], rc, polls=1, start=_START + 60)
+    assert len([t for t in down["telegram"] if "Speech model unavailable" in t]) == 1
+    recovered = [t for t in up["telegram"] if "Speech model available again" in t]
+    assert len(recovered) == 1
+    assert memo in up["seen_file"]
+    assert watch.SPEECH_MODEL_ALERT_KEY not in watch._telegram_alert_state
+
+
+def test_run_import_keeps_the_importer_speech_model_line(tmp_path, monkeypatch):
+    line = (
+        "SPEECH_MODEL_UNAVAILABLE: model ggml-synthetic.bin not found; searched "
+        "/synthetic/a, /synthetic/b. Nothing was staged or stored."
+    )
+    monkeypatch.setattr(
+        watch.subprocess, "run", lambda *_a, **_k: _Ran(77, "", line + "\n")
+    )
+    warned = []
+    monkeypatch.setattr(watch, "log_warning", lambda msg: warned.append(msg))
+    monkeypatch.setattr(watch, "_speech_model_detail", None)
+    assert watch.run_import([tmp_path / "a.m4a"]) == 77
+    assert warned == []  # not the bare "exited with code" warning
+    text = watch.speech_model_alert_text(1, watch._speech_model_detail)
+    assert "ggml-synthetic.bin" in text
+    assert "/synthetic/a, /synthetic/b" in text
+    assert "1 memo stays unseen" in text
+
+
+def test_no_recovered_note_when_the_importer_never_reached_transcription(
+    tmp_path, monkeypatch
+):
+    """An "already imported" run exits 0 before the model check: it proves
+    nothing about the model, so the alert stays standing."""
+    first, second = "20261218 101010-BBBB0004.m4a", "20261218 101010-BBBB0005.m4a"
+    down = _drive_main(monkeypatch, tmp_path, [first], _model_missing, polls=1)
+    early = _drive_main(
+        monkeypatch, tmp_path, [first], lambda _n: (0, "All files already imported.\n"),
+        polls=1, start=_START + 60,
+    )
+    again = _drive_main(
+        monkeypatch, tmp_path, [second], _model_missing, polls=1, start=_START + 120
+    )
+    assert len([t for t in down["telegram"] if "Speech model unavailable" in t]) == 1
+    assert not [t for t in early["telegram"] if "available again" in t]
+    assert watch.SPEECH_MODEL_ALERT_KEY in watch._telegram_alert_state
+    # Still the same standing condition: no fresh alert inside the hour.
+    assert not [t for t in again["telegram"] if "Speech model unavailable" in t]
