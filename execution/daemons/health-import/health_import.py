@@ -551,6 +551,9 @@ class LiveNeotoma:
             {"entity_type": entity_type, "include_snapshots": True, "limit": limit, "snapshot_filters": filters},
             required,
         )
+        if entity_type == wm.BODY and len(rows) >= limit:
+            # A full page may have cut off the matching row: unknown, not absent.
+            raise ImportFailure("neotoma read possibly truncated")
         return {wm.identity({**r, "entity_type": entity_type}): r for r in rows}
 
     def existing_keys(self, entity_type: str, keys: list[str]) -> set[str]:

@@ -874,3 +874,13 @@ def test_run_refuses_without_a_timezone_setting(tmp_path, capsys, value):
     assert capsys.readouterr().out.strip() == hi.NO_TZ_LINE
     assert api.refreshes == 0 and api.data_calls == 0 and neo.store_calls == []
     assert not (tmp_path / "state").exists()
+
+
+def test_body_existence_answer_that_fills_the_limit_is_refused():
+    server = FakeNeotomaServer()
+    stamp = "2026-03-01 07:30:00"
+    for i in range(4):  # other kinds at the same instant fill the page
+        server.stored.append({"entity_type": wm.BODY, "source": "withings",
+                              "measurement_kind": f"other-{i}", "measured_at": stamp})
+    with pytest.raises(hi.ImportFailure):
+        server.live().existing_keys(wm.BODY, [f"body_measurement:withings|scale|{stamp}"])
