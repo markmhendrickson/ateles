@@ -33,7 +33,7 @@ IBAN = "ES91 1234 0418 4502 0005 1332"
 
 
 def _acct(account_id: int, iban: str) -> dict:
-    return {"id": account_id, "details": {"iban": iban}}
+    return {"id": account_id, "type": "iban", "details": {"iban": iban}}
 
 
 # ── IBAN normalisation ───────────────────────────────────────────────────────
@@ -138,15 +138,15 @@ def test_unexpected_shape_fails_closed_and_never_creates(monkeypatch):
 
 
 def test_entries_without_an_iban_are_skipped(monkeypatch):
-    """Balance accounts and other IBAN-less entries are not recipients."""
+    """Typed non-IBAN entries (e.g. balances) without an IBAN are skipped."""
     monkeypatch.setattr(
         wt,
         "_wise_get",
         lambda *a, **k: [
-            {"id": 1, "no_details": True},
-            {"id": 2, "details": None},
-            {"id": 3, "details": {}},
-            {"id": 4, "details": {"iban": None}},
+            {"id": 1, "type": "balance", "no_details": True},
+            {"id": 2, "type": "balance", "details": None},
+            {"id": 3, "type": "sort_code", "details": {}},
+            {"id": 4, "type": "aba", "details": {"iban": None}},
             _acct(555, "ES9112340418450200051332"),
         ],
     )
@@ -166,15 +166,16 @@ def test_invalid_legal_type_still_rejected(monkeypatch):
 # ── A "no match" is trusted only if the list cannot be a truncated page ──────
 #
 # Synthetic bodies in the shape the endpoint returns: a plain list of objects
-# with an integer id, a boolean active and a details object. Balance-type
-# entries carry no iban.
+# with an integer id, a type, a boolean active and a details object.
+# Balance-type entries carry no iban.
 
 MATCH_IBAN = "ES9112340418450200051332"
 
 
 def _entry(account_id: int, iban: str | None = None, active: bool = True) -> dict:
-    details = {"iban": iban} if iban else {}
-    return {"id": account_id, "active": active, "details": details}
+    if iban:
+        return {"id": account_id, "type": "iban", "active": active, "details": {"iban": iban}}
+    return {"id": account_id, "type": "balance", "active": active, "details": {}}
 
 
 def _others(count: int) -> list[dict]:
@@ -379,3 +380,48 @@ def test_preflight_holds_on_an_unreadable_entry(monkeypatch):
     with pytest.raises(wt.WiseRecipientError):
         _handler().preflight({})
     assert not posted
+
+
+# ── An IBAN or untyped entry without a readable IBAN never permits creation ──
+#
+# Each list is shorter than the page limit; skipping such an entry would read
+# as a trusted "no match" and create a recipient.
+
+_IBAN_ENTRY_UNREADABLE = {
+    "iban type, details missing": {"id": 555, "type": "iban", "active": True},
+    "iban type, details null": {"id": 555, "type": "iban", "details": None},
+    "iban type, details empty": {"id": 555, "type": "iban", "details": {}},
+    "iban type, iban null": {"id": 555, "type": "iban", "details": {"iban": None}},
+    "iban type, iban int": {"id": 555, "type": "iban", "details": {"iban": 9112}},
+    "iban type, iban list": {"id": 555, "type": "iban", "details": {"iban": [MATCH_IBAN]}},
+    "IBAN type upper-case, details missing": {"id": 555, "type": "IBAN"},
+    "no type, details missing": {"id": 555, "active": True},
+    "no type, details null": {"id": 555, "details": None},
+    "no type, iban null": {"id": 555, "details": {"iban": None}},
+    "empty type, details missing": {"id": 555, "type": ""},
+    "non-string type": {"id": 555, "type": 7},
+}
+
+
+@pytest.mark.parametrize(
+    "bad", list(_IBAN_ENTRY_UNREADABLE.values()), ids=list(_IBAN_ENTRY_UNREADABLE)
+)
+def test_iban_entry_without_readable_iban_raises_and_never_creates(monkeypatch, bad):
+    posted = _serve(monkeypatch, _others(3) + [bad])
+    with pytest.raises(wt.WiseRecipientError, match="Not creating a recipient"):
+        wt._get_or_create_recipient("tok", 9, IBAN, "Someone")
+    assert not posted
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"id": 555, "type": "balance"},
+        {"id": 555, "type": "balance", "details": None},
+        {"id": 555, "type": "sort_code", "details": {"iban": None}},
+    ],
+)
+def test_typed_non_iban_entry_without_details_is_skipped(monkeypatch, entry):
+    posted = _serve(monkeypatch, _others(3) + [entry])
+    assert wt._get_or_create_recipient("tok", 9, IBAN, "Someone") == 777
+    assert [call[1] for call in posted] == ["/v1/accounts"]

@@ -586,8 +586,10 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     ``_RECIPIENT_PAGE_LIMIT`` or more entries with no active match, because it
     may be incomplete. So does any entry that cannot be read: one that is not
     an object, ``details`` or ``iban`` of the wrong type, or an IBAN match
-    without a positive integer ``id``. Entries with no IBAN (balance accounts)
-    are skipped. Inactive accounts are ignored; more than one active match is
+    without a positive integer ``id``, and an entry whose ``type`` is
+    ``iban`` or absent but which carries no IBAN. Only entries whose ``type``
+    is present and not ``iban`` (e.g. balance accounts) may lack an IBAN and
+    are then skipped. Inactive accounts are ignored; more than one active match is
     ambiguous and raises.
     """
     try:
@@ -616,9 +618,24 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
                 f"Wise recipient list entry {index} is not an object "
                 f"({type(acct).__name__}). Not creating a recipient."
             )
+        # Only an entry whose type is present and is not "iban" is outside
+        # the IBAN-recipient set; an IBAN entry or an untyped one that lacks
+        # its IBAN cannot be ruled out as the match.
+        acct_type = acct.get("type")
+        if acct_type is not None and not isinstance(acct_type, str):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has a type of type "
+                f"{type(acct_type).__name__}. Not creating a recipient."
+            )
+        maybe_iban_entry = not acct_type or acct_type.strip().lower() == "iban"
         details = acct.get("details")
         if details is None:
-            continue  # no details: not an IBAN recipient (e.g. a balance)
+            if maybe_iban_entry:
+                raise WiseRecipientError(
+                    f"Wise recipient list entry {index} is an IBAN or untyped "
+                    "entry with no details. Not creating a recipient."
+                )
+            continue  # a typed non-IBAN entry (e.g. a balance)
         if not isinstance(details, dict):
             raise WiseRecipientError(
                 f"Wise recipient list entry {index} has details of type "
@@ -626,7 +643,12 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
             )
         entry_iban = details.get("iban")
         if entry_iban is None:
-            continue  # no IBAN: not an IBAN recipient
+            if maybe_iban_entry:
+                raise WiseRecipientError(
+                    f"Wise recipient list entry {index} is an IBAN or untyped "
+                    "entry with no IBAN. Not creating a recipient."
+                )
+            continue  # a typed non-IBAN entry
         if not isinstance(entry_iban, str):
             raise WiseRecipientError(
                 f"Wise recipient list entry {index} has an IBAN of type "
