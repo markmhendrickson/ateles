@@ -101,7 +101,7 @@ def _run_import(monkeypatch, tmp_path, outcomes):
     monkeypatch.setattr(iad, "VOICE_MEMOS_PATH", recordings)
     monkeypatch.setattr(iad, "AUDIO_IMPORTS_DIR", tmp_path / "staging")
     monkeypatch.setattr(iad, "import_status", lambda name: iad.LookupResult(iad.NOT_IMPORTED))
-    monkeypatch.setattr(iad, "speech_model_problem", lambda: None)
+    monkeypatch.setattr(iad, "speech_model_problem", lambda files=None: None)
     queue = iter(outcomes)
     monkeypatch.setattr(iad, "transcribe_file", lambda *a, **k: next(queue))
     argv = ["import_audio_from_desktop.py", "--no-analyze"]

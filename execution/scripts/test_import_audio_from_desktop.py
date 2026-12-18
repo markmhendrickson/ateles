@@ -290,7 +290,7 @@ def _wire_main(monkeypatch, tmp_path: Path, status, reason: str | None = "timeou
         return iad.LookupResult(st, reason if st == iad.LOOKUP_UNKNOWN else None)
 
     monkeypatch.setattr(iad, "import_status", fake_status)
-    monkeypatch.setattr(iad, "speech_model_problem", lambda: None)
+    monkeypatch.setattr(iad, "speech_model_problem", lambda files=None: None)
     transcribed: list[Path] = []
 
     def fake_transcribe(
@@ -358,6 +358,7 @@ def test_missing_speech_model_exits_77_and_stores_nothing(monkeypatch, tmp_path,
     recordings, staging, transcribed = _wire_main(monkeypatch, tmp_path, iad.NOT_IMPORTED)
     # _wire_main fakes the model check away; this test needs the real one.
     monkeypatch.setattr(iad, "speech_model_problem", _real_speech_model_problem)
+    monkeypatch.setattr(iad, "_channel_count", lambda _f: 1)
     folders = _no_model_anywhere(monkeypatch, tmp_path)
     [memo] = _make_library(recordings, 1, prefix="memo")
 
@@ -382,6 +383,17 @@ def test_speech_model_check_passes_when_the_internal_copy_exists(monkeypatch, tm
     folders[1].mkdir()
     (folders[1] / lw.DEFAULT_MODEL_NAME).write_bytes(b"x")
     assert _real_speech_model_problem() is None
+
+
+def test_speech_model_check_ignores_files_routed_to_fluidaudio(monkeypatch, tmp_path) -> None:
+    """A two-channel file goes to FluidAudio, which does not need the model."""
+    _no_model_anywhere(monkeypatch, tmp_path)
+    channels = {"stereo.m4a": 2, "mono.m4a": 1, "unknown.m4a": None}
+    monkeypatch.setattr(iad, "_channel_count", lambda f: channels[f.name])
+    assert _real_speech_model_problem([Path("stereo.m4a")]) is None
+    assert _real_speech_model_problem([Path("stereo.m4a"), Path("mono.m4a")])
+    # An unknown channel count is treated as mono: the check reports.
+    assert _real_speech_model_problem([Path("unknown.m4a")])
 
 
 def test_speech_model_check_is_skipped_for_another_backend(monkeypatch, tmp_path) -> None:

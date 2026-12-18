@@ -742,6 +742,11 @@ _DEFER_REASONS = {
 }
 # The importer's speech-model line from the latest run that printed one.
 _speech_model_detail: str | None = None
+# The importer prints a line starting with this once its model check has
+# passed and transcription starts (TRANSCRIBING_LINE_PREFIX there). Only such
+# a run proves the model is back; an "already imported" run exits 0 earlier.
+TRANSCRIBING_LINE_PREFIX = "Transcribing "
+_last_import_transcribed = False
 
 # At most this many new memos are imported per poll, newest first; the rest wait
 # for later polls, unseen and unheld. Bounds the load a long backlog puts on the
@@ -783,7 +788,8 @@ def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int 
 
     The daemon calls this with one memo at a time, so an exit of
     IMPORT_EXIT_LOOKUP_UNAVAILABLE speaks for exactly that memo."""
-    global _speech_model_detail
+    global _speech_model_detail, _last_import_transcribed
+    _last_import_transcribed = False
     log.info("Running import pipeline for %d memo(s)...", len(new_files))
     try:
         # No --analyze/--no-analyze flag here: import_audio_from_desktop.py
@@ -803,6 +809,8 @@ def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int 
         for line in (getattr(result, "stdout", "") or "").splitlines():
             if line.strip():
                 log.info(f"[import] {line}")
+            if line.startswith(TRANSCRIBING_LINE_PREFIX):
+                _last_import_transcribed = True
         for line in (getattr(result, "stderr", "") or "").splitlines():
             if line.strip():
                 log.warning(f"[import] {line}")
@@ -1105,6 +1113,9 @@ def process_voice_memos(
                 deferred_now.append(memo)
                 continue
             rc = run_import([memo], import_env)
+            if _last_import_transcribed:
+                # Got past the importer's model check: the model is back.
+                _note_speech_model_recovered()
             if rc in _DEFER_REASONS:
                 # Lookup unknown (75) or speech model missing (77): nothing
                 # was staged. Store unconfirmed (76): the staged copy is
@@ -1116,8 +1127,6 @@ def process_voice_memos(
             else:
                 deferred.pop(memo.name, None)
                 imported.append(memo)
-                if rc in (0, IMPORT_EXIT_STORE_DEFERRED):
-                    _note_speech_model_recovered()
         save_deferred(deferred)
         for memo in deferred_now:
             wait = int(deferred[memo.name]["next_attempt_at"] - now)

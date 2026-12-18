@@ -165,7 +165,7 @@ def _run_import(monkeypatch, tmp_path, memo_dir_is_source):
     monkeypatch.setattr(iad, "VOICE_MEMOS_PATH", memos)
     monkeypatch.setattr(iad, "AUDIO_IMPORTS_DIR", tmp_path / "imports")
     monkeypatch.setattr(iad, "import_status", lambda _n: iad.LookupResult(iad.NOT_IMPORTED, None))
-    monkeypatch.setattr(iad, "speech_model_problem", lambda: None)
+    monkeypatch.setattr(iad, "speech_model_problem", lambda files=None: None)
     commands = []
 
     class _Done:
