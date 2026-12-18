@@ -273,6 +273,40 @@ LOOKUP_UNKNOWN = "unknown"
 # treating the files as processed.
 EXIT_LOOKUP_UNAVAILABLE = 75
 
+# Exit code when the local speech model cannot be found, so nothing was staged
+# or stored. 76 is already EXIT_STORE_DEFERRED, hence 77. A caller retries
+# later and tells the operator the cause rather than reading it as a failed
+# transcription.
+EXIT_SPEECH_MODEL_UNAVAILABLE = 77
+SPEECH_MODEL_UNAVAILABLE_PREFIX = "SPEECH_MODEL_UNAVAILABLE:"
+
+
+def speech_model_problem() -> str | None:
+    """One fixed line naming the missing model and the folders searched, or None.
+
+    Checked only when the local whisper backend is the one the environment
+    selects: a run configured for another backend does not need the model.
+    Never resolves to a metered fallback; it only reports.
+    """
+    import local_whisper as lw
+
+    try:
+        if lw.resolve_backend() != lw.BACKEND_LOCAL:
+            return None
+        lw.resolve_model_path()
+    except lw.LocalWhisperModelMissing as exc:
+        model, folders = exc.model_name, exc.searched
+    except lw.LocalWhisperUnavailable:
+        model, folders = lw.requested_model_name(), lw.model_search_dirs()
+    except ValueError:
+        return None  # an invalid backend name fails later, with its own message
+    else:
+        return None
+    return (
+        f"{SPEECH_MODEL_UNAVAILABLE_PREFIX} model {model} not found; searched "
+        f"{', '.join(str(f) for f in folders)}. Nothing was staged or stored."
+    )
+
 
 class LookupResult(NamedTuple):
     """Outcome of the already-imported lookup for one file.
@@ -733,6 +767,13 @@ def _import_pairs(source_file_pairs: list[tuple[Path, Path]], args) -> None:
     if args.limit and len(to_import) > args.limit:
         print(f"  Limiting to {args.limit} file(s) (of {len(to_import)} new).")
         to_import = to_import[: args.limit]
+
+    # Before anything is staged: without the speech model every file would
+    # fail to transcribe, and a bare "exited with code 1" hides why.
+    problem = speech_model_problem()
+    if problem:
+        print(problem, file=sys.stderr)
+        sys.exit(EXIT_SPEECH_MODEL_UNAVAILABLE)
 
     print(f"\nImporting {len(to_import)} new file(s) to {AUDIO_IMPORTS_DIR}...")
 

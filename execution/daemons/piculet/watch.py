@@ -726,10 +726,22 @@ DEFERRED_REASON = "already-imported lookup unavailable"
 # Same treatment as 75: the memo stays unseen and unheld and is retried.
 IMPORT_EXIT_STORE_DEFERRED = EXIT_STORE_DEFERRED
 STORE_DEFERRED_REASON = "neotoma store unavailable"
+# The importer exits with this when the local speech model cannot be found
+# (EXIT_SPEECH_MODEL_UNAVAILABLE there), before anything is staged. Same
+# treatment as 75, plus one operator alert naming the model and the folders
+# searched: a missing model otherwise held every memo as "no transcript found".
+IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE = 77
+SPEECH_MODEL_REASON = "speech model unavailable"
+# The importer's one stderr line for that case starts with this.
+SPEECH_MODEL_LINE_PREFIX = "SPEECH_MODEL_UNAVAILABLE:"
+SPEECH_MODEL_ALERT_KEY = "piculet:speech-model-unavailable"
 _DEFER_REASONS = {
     IMPORT_EXIT_LOOKUP_UNAVAILABLE: DEFERRED_REASON,
     IMPORT_EXIT_STORE_DEFERRED: STORE_DEFERRED_REASON,
+    IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE: SPEECH_MODEL_REASON,
 }
+# The importer's speech-model line from the latest run that printed one.
+_speech_model_detail: str | None = None
 
 # At most this many new memos are imported per poll, newest first; the rest wait
 # for later polls, unseen and unheld. Bounds the load a long backlog puts on the
@@ -771,6 +783,7 @@ def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int 
 
     The daemon calls this with one memo at a time, so an exit of
     IMPORT_EXIT_LOOKUP_UNAVAILABLE speaks for exactly that memo."""
+    global _speech_model_detail
     log.info("Running import pipeline for %d memo(s)...", len(new_files))
     try:
         # No --analyze/--no-analyze flag here: import_audio_from_desktop.py
@@ -793,6 +806,8 @@ def run_import(new_files: list[Path], env: dict[str, str] | None = None) -> int 
         for line in (getattr(result, "stderr", "") or "").splitlines():
             if line.strip():
                 log.warning(f"[import] {line}")
+            if line.startswith(SPEECH_MODEL_LINE_PREFIX):
+                _speech_model_detail = line[len(SPEECH_MODEL_LINE_PREFIX):].strip()
         if result.returncode == 0:
             log.info("Import pipeline completed successfully.")
         elif result.returncode in _DEFER_REASONS:
@@ -841,6 +856,37 @@ def _warn_import_deferred(waiting: int) -> None:
     log.warning(message)
     if _telegram_send_due(DEFERRED_ALERT_KEY, f"🟡 [piculet] WARNING: {message}"):
         _notify_lib(f"piculet warning: {message}", priority="info")
+
+
+def speech_model_alert_text(waiting: int, detail: str | None) -> str:
+    detail = (detail or "the importer named no model").replace(str(Path.home()), "~")
+    return (
+        f"Speech model unavailable, voice-memo transcription is stopped: {detail} "
+        f"{waiting} memo{'s' if waiting != 1 else ''} stay unseen and unheld and "
+        "are retried with backoff (up to hourly). Mount the drive that holds the "
+        "models, or run execution/scripts/sync_whisper_models.py to keep an "
+        "internal copy."
+    )
+
+
+def _alert_speech_model_unavailable(waiting: int) -> None:
+    """Log every poll; alert the operator at most once per poll, deduplicated on
+    SPEECH_MODEL_ALERT_KEY (hourly reminder while it lasts)."""
+    message = speech_model_alert_text(waiting, _speech_model_detail)
+    log.error(message)
+    if _telegram_send_due(SPEECH_MODEL_ALERT_KEY, f"🔴 [piculet] ERROR: {message}"):
+        _notify_lib(f"piculet error: {message}", priority="blocker")
+
+
+def _note_speech_model_recovered() -> None:
+    """One short note when an import works again after a speech-model alert."""
+    if SPEECH_MODEL_ALERT_KEY not in _telegram_alert_state:
+        return
+    _telegram_clear(SPEECH_MODEL_ALERT_KEY)
+    message = "Speech model available again; voice-memo transcription resumed."
+    log.info(message)
+    _telegram(f"✅ [piculet] {message}")
+    _notify_lib(f"piculet: {message}", priority="info")
 
 
 def _sanitize_deferred(data: dict) -> dict:
@@ -988,8 +1034,11 @@ def process_voice_memos(
     """Import, gate and record the memos one poll found.
 
     Each memo is imported on its own, so its exit code decides its own state:
-    - exit 75 (lookup unknown): deferred — neither seen nor held — and retried
-      on a persisted exponential backoff;
+    - exit 75 (lookup unknown), 76 (store unconfirmed) or 77 (speech model
+      missing): deferred — neither seen nor held — and retried on a persisted
+      exponential backoff. A 77 defers the rest of the poll without running
+      the importer again and raises one operator alert; a later working
+      import sends a short recovered note;
     - anything else: through the clarity gate, then marked seen (held ones
       too, as before).
     "Importing …" is sent at most once per memo, when its first import is
@@ -1046,18 +1095,29 @@ def process_voice_memos(
 
     imported: list[Path] = []
     deferred_now: list[Path] = []
+    model_missing = False
     try:
         for memo in due:
+            if model_missing:
+                # The model is missing for every memo alike: defer the rest
+                # of this poll without relaunching the importer for each.
+                record_deferral(deferred, memo.name, now, SPEECH_MODEL_REASON)
+                deferred_now.append(memo)
+                continue
             rc = run_import([memo], import_env)
             if rc in _DEFER_REASONS:
-                # Lookup unknown (75): nothing was staged. Store unconfirmed
-                # (76): the staged copy is reused on retry and the store is
-                # idempotent. Either way: unseen, unheld, retried with backoff.
+                # Lookup unknown (75) or speech model missing (77): nothing
+                # was staged. Store unconfirmed (76): the staged copy is
+                # reused on retry and the store is idempotent. Either way:
+                # unseen, unheld, retried with backoff.
                 record_deferral(deferred, memo.name, now, _DEFER_REASONS[rc])
                 deferred_now.append(memo)
+                model_missing = rc == IMPORT_EXIT_SPEECH_MODEL_UNAVAILABLE
             else:
                 deferred.pop(memo.name, None)
                 imported.append(memo)
+                if rc in (0, IMPORT_EXIT_STORE_DEFERRED):
+                    _note_speech_model_recovered()
         save_deferred(deferred)
         for memo in deferred_now:
             wait = int(deferred[memo.name]["next_attempt_at"] - now)
@@ -1065,8 +1125,13 @@ def process_voice_memos(
                 f"Deferred {memo.name}: {deferred[memo.name]['reason']}; "
                 f"attempt {deferred[memo.name]['attempts']}, next in {wait}s."
             )
-        if deferred_now:
-            _warn_import_deferred(len(deferred))
+        speech_waiting = sum(
+            1 for e in deferred.values() if e.get("reason") == SPEECH_MODEL_REASON
+        )
+        if model_missing:
+            _alert_speech_model_unavailable(speech_waiting)
+        if any(deferred[m.name]["reason"] != SPEECH_MODEL_REASON for m in deferred_now):
+            _warn_import_deferred(len(deferred) - speech_waiting)
         elif imported:
             # The lookup answered again: a later outage alerts afresh
             # instead of being swallowed by the hourly dedup.
@@ -1130,12 +1195,16 @@ def process_voice_memos(
                     f"{len(imported) - len(clear_files)} held"
                 )
                 if deferred_now:
-                    _summary += f", {len(deferred_now)} deferred (lookup unavailable)"
+                    _summary += f", {len(deferred_now)} deferred ({deferred[deferred_now[0].name]['reason']})"
                 if entity_summary and entity_summary != "none":
                     _summary += f"; entities: {entity_summary[:80]}"
                 _job.finished(_summary)
             else:
-                _job.failed(f"{DEFERRED_REASON}; retrying with backoff")
+                reason = (
+                    deferred[deferred_now[0].name]["reason"]
+                    if deferred_now else DEFERRED_REASON
+                )
+                _job.failed(f"{reason}; retrying with backoff")
     except Exception as _exc:
         if _job:
             _job.failed(f"import pipeline error: {type(_exc).__name__}")

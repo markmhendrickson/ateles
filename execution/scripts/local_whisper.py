@@ -72,11 +72,20 @@ BACKEND_ENV_VAR = "TRANSCRIBE_BACKEND"
 # --- Model resolution -------------------------------------------------------
 # Conventional location for whisper.cpp GGML models on this platform. Checked in
 # order; the first that exists wins. TRANSCRIBE_WHISPER_MODEL overrides all of
-# them with an explicit path.
+# them with an explicit path; TRANSCRIBE_WHISPER_MODEL_DIR adds a folder searched
+# before them.
+#
+# ~/.cache/whisper-cpp may be a link to an external drive. When that drive is
+# not mounted the link dangles, so an internal-disk copy follows it: one missing
+# drive must not stop transcription. sync_whisper_models.py fills that copy.
 MODEL_ENV_VAR = "TRANSCRIBE_WHISPER_MODEL"
+MODEL_NAME_ENV_VAR = "TRANSCRIBE_WHISPER_MODEL_NAME"
+MODEL_DIR_ENV_VAR = "TRANSCRIBE_WHISPER_MODEL_DIR"
 DEFAULT_MODEL_NAME = "ggml-large-v3-turbo.bin"
+INTERNAL_MODEL_DIR = Path.home() / ".local" / "share" / "ateles" / "whisper-cpp"
 MODEL_SEARCH_DIRS = (
     Path.home() / ".cache" / "whisper-cpp",
+    INTERNAL_MODEL_DIR,
     Path("/opt/homebrew/share/whisper-cpp"),
     Path("/usr/local/share/whisper-cpp"),
 )
@@ -111,6 +120,16 @@ class LocalWhisperUnavailable(RuntimeError):
     bill the operator for a fixable local problem, so every raise site here
     names the path or binary at fault and how to fix it.
     """
+
+
+class LocalWhisperModelMissing(LocalWhisperUnavailable):
+    """The GGML model file was not found. Carries what was looked for, so a
+    caller can report it in one fixed line without parsing the message."""
+
+    def __init__(self, message: str, model_name: str, searched: list[Path]):
+        super().__init__(message)
+        self.model_name = model_name
+        self.searched = list(searched)
 
 
 def resolve_backend(
@@ -211,6 +230,41 @@ def resolve_ffmpeg(env: dict[str, str] | None = None) -> str:
     )
 
 
+def requested_model_name(env: dict[str, str] | None = None) -> str:
+    """The model file name the pipeline asks for: TRANSCRIBE_WHISPER_MODEL_NAME
+    when set, otherwise the default."""
+    env = os.environ if env is None else env
+    return (env.get(MODEL_NAME_ENV_VAR) or "").strip() or DEFAULT_MODEL_NAME
+
+
+def model_search_dirs(env: dict[str, str] | None = None) -> list[Path]:
+    """Folders searched for a model, in order: TRANSCRIBE_WHISPER_MODEL_DIR
+    (when set), then MODEL_SEARCH_DIRS."""
+    env = os.environ if env is None else env
+    dirs: list[Path] = []
+    extra = (env.get(MODEL_DIR_ENV_VAR) or "").strip()
+    if extra:
+        dirs.append(Path(extra).expanduser())
+    dirs.extend(d for d in MODEL_SEARCH_DIRS if d not in dirs)
+    return dirs
+
+
+def _readable_file(path: Path) -> bool:
+    """True only for a regular file that can be opened for reading.
+
+    A folder that is a dangling link, unreadable, or on an unmounted drive
+    counts as absent: every OS error is "not here", never a raise, so the
+    search moves on to the next folder.
+    """
+    try:
+        if not path.is_file():
+            return False
+        with open(path, "rb"):
+            return True
+    except OSError:
+        return False
+
+
 def resolve_model_path(env: dict[str, str] | None = None) -> Path:
     """Locate the GGML model, or raise naming the expected path and the fetch.
 
@@ -223,26 +277,29 @@ def resolve_model_path(env: dict[str, str] | None = None) -> Path:
     override = (env.get(MODEL_ENV_VAR) or "").strip()
     if override:
         path = Path(override).expanduser()
-        if path.is_file():
+        if _readable_file(path):
             return path
-        raise LocalWhisperUnavailable(
+        raise LocalWhisperModelMissing(
             f"{MODEL_ENV_VAR} points at {path}, which is not a readable file. "
             "Either correct it or unset it to use the default search path "
             f"({MODEL_SEARCH_DIRS[0] / DEFAULT_MODEL_NAME}). "
-            "Not falling back to a metered backend."
+            "Not falling back to a metered backend.",
+            path.name,
+            [path.parent],
         )
 
-    model_name = (env.get("TRANSCRIBE_WHISPER_MODEL_NAME") or "").strip() or DEFAULT_MODEL_NAME
+    model_name = requested_model_name(env)
+    dirs = model_search_dirs(env)
     searched: list[Path] = []
-    for directory in MODEL_SEARCH_DIRS:
+    for directory in dirs:
         candidate = directory / model_name
         searched.append(candidate)
-        if candidate.is_file():
+        if _readable_file(candidate):
             return candidate
 
     expected = searched[0]
     searched_list = "\n".join(f"      {p}" for p in searched)
-    raise LocalWhisperUnavailable(
+    raise LocalWhisperModelMissing(
         f"Local whisper model {model_name!r} not found. Searched:\n"
         f"{searched_list}\n"
         "Fetch it with:\n"
@@ -250,9 +307,13 @@ def resolve_model_path(env: dict[str, str] | None = None) -> Path:
         f"    curl -L -o {expected} \\\n"
         "      https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
         f"{model_name}\n"
-        f"Or point {MODEL_ENV_VAR} at an existing model file.\n"
+        f"Or point {MODEL_ENV_VAR} at an existing model file. If the models live "
+        "on a drive that is not mounted, mount it and run "
+        "execution/scripts/sync_whisper_models.py to keep an internal copy.\n"
         "NOT falling back to the metered OpenAI API: a missing local model is a "
-        "configuration problem to fix, not a reason to start billing."
+        "configuration problem to fix, not a reason to start billing.",
+        model_name,
+        dirs,
     )
 
 

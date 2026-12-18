@@ -288,6 +288,7 @@ def _wire_main(monkeypatch, tmp_path: Path, status, reason: str | None = "timeou
         return iad.LookupResult(st, reason if st == iad.LOOKUP_UNKNOWN else None)
 
     monkeypatch.setattr(iad, "import_status", fake_status)
+    monkeypatch.setattr(iad, "speech_model_problem", lambda: None)
     transcribed: list[Path] = []
 
     def fake_transcribe(
