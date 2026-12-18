@@ -143,6 +143,34 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
+## Adding a login machine
+
+Run the helper from a dispatcher checkout with its existing `APIS_FLY_*`
+settings loaded. It reads the app and source machine from those settings; use
+only the provider whose login machine already exists. The plan makes no Fly or
+ledger changes:
+
+```bash
+python execution/scripts/fly_add_login_machine.py plan --provider claude --count 1
+```
+
+Review the names, source image, region, volume cost and hourly job rate.
+The plan's settings line uses ID placeholders; `create` prints the actual IDs.
+Create up to four machines per invocation after checking the monthly budget
+and daily machine cap:
+
+```bash
+python execution/scripts/fly_add_login_machine.py create --provider claude --count 1 --yes
+```
+
+For each new ID, the owner runs the printed `login` command in a terminal and
+types only the Claude token at its hidden prompt. The helper sends it on SSH
+stdin, verifies the file mode and size, checks `claude auth status`, and stops
+the machine. It never copies a login between machines. Add the exact printed
+`APIS_FLY_CLAUDE_MACHINE_IDS` line to the dispatcher settings, then restart the
+dispatcher when idle. The multi-machine runner change must be deployed before
+using more than one ID for dispatch.
+
 ## Provider login and job credentials
 
 Each provider uses its own single login machine and persistent login volume;
