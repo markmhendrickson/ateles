@@ -79,13 +79,51 @@ def _run_panel(monkeypatch):
     async def not_held(self, trigger, *, source):
         return False
 
+    async def no_unverified_gates(self, repository, issue_number):
+        return set(), set()
+
+    async def no_live_gates(self, repository, issue_number):
+        return {}
+
+    async def no_fix_rounds(self, trigger):
+        return 0
+
+    async def small_diff(self, trigger):
+        return 2
+
+    async def no_carry(self, trigger, panel, review_head, *, forced):
+        return None
+
+    async def escalation_already_claimed(self, trigger):
+        return True
+
     # On the class this dispatcher really is (test_swarm_dispatch may hold an
-    # older one), so the check-state hold never reads GitHub.
-    monkeypatch.setattr(type(dispatcher), "_hold_panel_until_checks_green", not_held)
+    # older one). These first-round fixtures keep incidental gate, marker,
+    # carry and diff reads off GitHub while exercising the real launch paths.
+    dispatcher_class = type(dispatcher)
+    monkeypatch.setattr(dispatcher_class, "_hold_panel_until_checks_green", not_held)
+    monkeypatch.setattr(dispatcher_class, "_reprove_signed_off_gates", no_unverified_gates)
+    monkeypatch.setattr(dispatcher_class, "_live_gate_status", no_live_gates)
+    monkeypatch.setattr(dispatcher_class, "_fix_round_count", no_fix_rounds)
+    monkeypatch.setattr(dispatcher_class, "_diff_lines_changed", small_diff)
+    monkeypatch.setattr(dispatcher_class, "_rereview_selection", no_carry)
+    monkeypatch.setattr(
+        dispatcher_class, "_binding_review_escalation_already_claimed",
+        escalation_already_claimed,
+    )
     monkeypatch.setattr(sd, "usable_providers_async", _providers)
     monkeypatch.setattr(sd, "resolve_lens_provider", lambda *a, **k: "claude")
     launches = _record(monkeypatch)
+
+    attempted_http: list[bool] = []
+
+    def reject_http(*_args, **_kwargs):
+        attempted_http.append(True)
+        raise AssertionError("panel launch made an unexpected HTTP request")
+
+    monkeypatch.setattr(sd.httpx, "AsyncClient", reject_http)
     asyncio.run(dispatcher._handle_pr(_trigger(body="Closes #80.")))
+    assert attempted_http == []
     lenses = [item for item in launches
               if str(item[2].get("action_class", "")).startswith("lens_review:")]
     aggregation = [item for item in launches if item[0] == "vanellus"]
