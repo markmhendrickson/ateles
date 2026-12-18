@@ -121,6 +121,28 @@ def snapshot_of(row: object) -> dict | None:
     return inner if isinstance(inner, dict) else outer
 
 
+def _query_row_snapshot(row: object) -> dict | None:
+    """The field map of one flag-query row, or None when the row is not a
+    well-formed task row.
+
+    Stricter than `snapshot_of`: the query asks for snapshots, so a row with
+    no ``snapshot`` object, or whose snapshot lacks a string ``repository``
+    or a ``pr_number``, is a read that did not complete. It must never be
+    read as "this task is not a flag", which would answer public."""
+    if not isinstance(row, dict):
+        return None
+    snap = row.get("snapshot")
+    if not isinstance(snap, dict):
+        return None
+    if "snapshot" in snap:
+        snap = snap["snapshot"]
+        if not isinstance(snap, dict):
+            return None
+    if not isinstance(snap.get("repository"), str) or snap.get("pr_number") is None:
+        return None
+    return snap
+
+
 def _pr_matches(value: object, pr: int) -> bool:
     if isinstance(value, bool):
         return False
@@ -149,7 +171,7 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
     elif has_more is not False and len(rows) >= QUERY_LIMIT:
         return Answer(UNKNOWN, "flag lookup result may be truncated")
     for row in rows:
-        snap = snapshot_of(row)
+        snap = _query_row_snapshot(row)
         if snap is None:
             return Answer(UNKNOWN, "flag lookup returned a malformed row")
         if snap.get("repository") != repo or not _pr_matches(snap.get("pr_number"), pr):

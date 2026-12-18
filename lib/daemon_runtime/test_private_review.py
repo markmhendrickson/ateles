@@ -127,6 +127,44 @@ def test_truncated_or_malformed_result_is_unknown(data):
     assert answer.status == pr_mod.UNKNOWN
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        # A flag task returned without its snapshot: its fields are unread.
+        {"entity_id": "ent_flag", "repository": REPO, "pr_number": PR,
+         "tags": ["private-review"]},
+        {"entity_id": "ent_flag"},
+        {"entity_id": "ent_flag", "snapshot": None},
+        {"entity_id": "ent_flag", "snapshot": "private-review"},
+        {"entity_id": "ent_flag", "snapshot": ["private-review"]},
+        {"entity_id": "ent_flag", "snapshot": {"snapshot": None}},
+        {"entity_id": "ent_flag", "snapshot": {"pr_number": PR, "tags": ["private-review"]}},
+        {"entity_id": "ent_flag", "snapshot": {"repository": REPO, "tags": ["private-review"]}},
+        {"entity_id": "ent_flag", "snapshot": {"repository": None, "pr_number": PR}},
+        {"entity_id": "ent_flag", "snapshot": {}},
+    ],
+)
+def test_a_row_without_a_well_formed_snapshot_is_unknown(row):
+    """A returned row whose snapshot is missing, not an object, or lacks the
+    repository or PR number was not read, so it cannot vouch for public."""
+    answer = _answer([row])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_a_malformed_row_among_well_formed_ones_is_unknown():
+    assert _answer([_task(tags=("other",)), {"entity_id": "x"}]).status == pr_mod.UNKNOWN
+
+
+def test_well_formed_rows_keep_their_answer():
+    assert _answer([_task(tags=("other",))]).status == pr_mod.PUBLIC
+    assert _answer([_task(tags=None)]).status == pr_mod.PUBLIC
+    assert _answer([_task()]).status == pr_mod.PRIVATE
+    nested = {"entity_id": "ent_flag", "snapshot": {"snapshot": {
+        "repository": REPO, "pr_number": PR, "tags": ["private-review"]}}}
+    assert _answer([nested]).status == pr_mod.PRIVATE
+
+
 def test_malformed_tags_on_a_matching_task_is_unknown():
     assert _answer([_task(tags="private-review")]).status == pr_mod.UNKNOWN
 
