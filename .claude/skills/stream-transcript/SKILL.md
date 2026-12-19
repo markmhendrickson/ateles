@@ -1,6 +1,6 @@
 ---
 name: stream-transcript
-description: Start or stop a live transcript stream for an in-progress recording. On start, asks what the agent should watch for and under what write posture, launches the chunk tailer against the currently-growing Audio Hijack recording, and arms a Monitor so transcript chunks arrive in the session as they are spoken. On stop, ends the stream, reports where the live chunks and the authoritative transcript live, and offers the meeting skill selected by ATELES_MEETING_PIPELINE. Detect-only with respect to the recorder — it never starts or stops Audio Hijack itself.
+description: Start or stop a live transcript stream for an in-progress recording. On start, asks what the agent should watch for and under what write posture, launches the chunk tailer against the currently-growing Audio Hijack recording, and arms a Monitor so transcript chunks arrive in the session as they are spoken. On stop, ends the stream, reports where the live chunks and the authoritative transcript live, and offers explicit process-meeting or analyze-meeting --legacy invocation. Detect-only with respect to the recorder — it never starts or stops Audio Hijack itself.
 triggers:
   - stream transcript start
   - stream transcript stop
@@ -19,13 +19,13 @@ still happening, so the agent holds the conversation as context rather than
 reading it afterwards.
 
 This is the **live, advisory** half of meeting capture. The **authoritative**
-half is unchanged and still owned by Tyto plus the selected meeting skill
-([`process-meeting`](../process-meeting/SKILL.md) by default):
+half is owned by Tyto's existing transcription path. The operator or an agent
+can then invoke [`process-meeting`](../process-meeting/SKILL.md) explicitly:
 full-file, diarized, stored in Neotoma, reconciled against the graph.
 
 ## Relationship to the rest of the pipeline
 
-| | Live stream (this skill) | Post-hoc (Tyto → selected meeting skill) |
+| | Live stream (this skill) | Post-hoc (Tyto transcription, then explicit meeting skill) |
 |---|---|---|
 | When | While recording | After the file settles |
 | Engine | Whisper only, no diarization | Best available, diarized |
@@ -430,7 +430,7 @@ the rough live transcript, not the authoritative one.** If errors > 0, show them
 > `tyto.py`. Until that is fixed, **no recording is transcribed automatically**,
 > and the check below will keep finding nothing. Say so plainly rather than
 > reporting a transcript as merely "pending", and offer the meeting skill
-> selected by `ATELES_MEETING_PIPELINE` directly on the recording file, which
+> explicitly on the recording file, which
 > does not depend on Tyto. Tracked as task
 > `ent_ac9843d5c4807c927e02694f`. Delete this note once Tyto runs again.
 
@@ -454,16 +454,15 @@ F="<recording_path>"; s1=$(stat -f%z "$F"); sleep 4; s2=$(stat -f%z "$F")
 Never assert a transcript exists without verifying, and never fabricate an
 Inspector link.
 
-### 4. Offer the selected meeting skill
+### 4. Offer a meeting skill
 
 Once the authoritative transcript exists:
 
-> Full transcript is stored as `<entity_id>`. Run the meeting skill selected by
-> `ATELES_MEETING_PIPELINE` on `<entity_id>`?
+> Full transcript is stored as `<entity_id>`. Run `/process-meeting <entity_id>`?
 
-Offer `/analyze-meeting --legacy <entity_id>` when `ATELES_MEETING_PIPELINE=analyze-meeting`;
-otherwise offer `/process-meeting <entity_id>`. Do not auto-invoke. The operator
-decides whether to run it now.
+Offer `/analyze-meeting --legacy <entity_id>` as the lighter fallback. Do not auto-invoke.
+The operator decides whether to run a meeting skill now. Automatic routing of
+new recordings to `process-meeting` requires a later daemon change.
 
 If the write posture was **`provisional`**, say so here explicitly and list what
 was created. The selected meeting skill reconciles against existing entities;
@@ -492,5 +491,5 @@ its relationship and objection checks.
 - [`record_meeting`](../record_meeting/SKILL.md) — BlackHole capture path and the
   recording-disclosure ladder, which applies unchanged to Audio Hijack capture
   (local capture carries **no** built-in notice)
-- [`process-meeting`](../process-meeting/SKILL.md) — the default authoritative pass; [`analyze-meeting --legacy`](../analyze-meeting/SKILL.md) is the fallback selected by `ATELES_MEETING_PIPELINE=analyze-meeting`
+- [`process-meeting`](../process-meeting/SKILL.md) — the full explicit pass; [`analyze-meeting --legacy`](../analyze-meeting/SKILL.md) is the explicit lighter fallback
 - `execution/scripts/live_transcript_tail.py` — the tailer

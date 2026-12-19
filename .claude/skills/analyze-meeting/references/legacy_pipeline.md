@@ -1,4 +1,4 @@
-<!-- Legacy analyze-meeting pipeline, preserved verbatim (relative links re-rooted one level up) from the analyze-meeting skill body as it stood before process-meeting superseded it. It is loaded only as the fallback: `/analyze-meeting --legacy`, or Tyto with ATELES_MEETING_PIPELINE=analyze-meeting. The default for every new recording is process-meeting. -->
+<!-- Legacy analyze-meeting pipeline. It is loaded by explicit `/analyze-meeting --legacy` calls and by the existing recording daemon until a later routing change. -->
 
 # Analyze Meeting
 
@@ -8,7 +8,7 @@ When both skills fire on the same transcript (typical for a Neotoma evaluator ca
 
 ## When to use
 
-- Auto-invoked by [`record-meeting`](../../record_meeting/SKILL.md) after a successful stop+transcribe.
+- Available after [`record-meeting`](../../record_meeting/SKILL.md) finishes recording and transcription; the existing daemon still invokes this legacy path.
 - Invoked manually with `/analyze-meeting <source>` for an existing transcript on disk or a Neotoma `transcription` entity id.
 - Skip silently when the transcript is empty, was clearly not a meeting (e.g. solo voice memo without action content), or when `RECORD_MEETING_AUTO_ANALYZE_MEETING=0` is set in env.
 
@@ -18,7 +18,7 @@ When both skills fire on the same transcript (typical for a Neotoma evaluator ca
 /analyze-meeting <source>
 /analyze-meeting <source> --open-issues          # open real GH issues instead of staging drafts
 /analyze-meeting <source> --recap                # ALSO draft recap messages per participant (off by default)
-/analyze-meeting <source> --participants "Alice <alice@x>, Bob <bob@y>"
+/analyze-meeting <source> --participants "<participant names>"
 ```
 
 `<source>` is auto-detected:
@@ -45,8 +45,8 @@ Flags:
    - Use `gws calendar events list --timezone <timezone>`, where `<timezone>` is the `timezone` on the operator's `locale_profile` (UTC when no `locale_profile` resolves; say so in the report), to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event (title overlap with transcript topics, attendee names matching identified participants, or timing overlap).
    - If a match is found:
      - Extract attendee names and emails from the calendar event.
-     - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown.
-     - Store a `calendar_event` entity in Neotoma (`title`, `start_time`, `end_time`, `calendar_event_id`); include `{ name, email }` only for attendees who pass step 3's relationship and objection checks. Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
+     - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown. Recheck relationship and objection status for every newly identified attendee before any person-linked store or relationship.
+     - Defer the `calendar_event` store to Step 7. Include `{ name, email }` only for attendees who pass the relationship and objection checks, and link it to the `meeting_analysis` via `REFERS_TO` there.
      - Record `calendar_event_entity_id` on the `meeting_analysis`.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
 5. **Classify meeting type** based on participants + content. Pick one:
@@ -74,13 +74,13 @@ Read the full transcript. Extract the following with verbatim quotes from the tr
 1. **Summary** — 3–5 bullets capturing why the meeting happened, what was discussed, and the outcome.
 2. **Decisions made** — short list. Each decision: what was decided + who decided + verbatim quote when present.
 3. **Action items**, split three ways:
-   - **Mine** — things Mark committed to. Each item: description, target date if mentioned, related repo / project if relevant.
+   - **Mine** — things the operator committed to. Each item: description, target date if mentioned, related repo / project if relevant.
    - **Theirs** — things a participant committed to. Each item: who, description, target date if mentioned.
    - **Joint / TBD** — items raised but unowned.
 4. **Open questions** — questions left unresolved that need a future answer (mine, theirs, or shared).
 5. **Topics + key threads** — short list of topics with one-line synthesis each. Useful for searching and clustering across meetings.
 6. **Risks / blockers raised** — anything either party flagged as a concern or blocker.
-7. **Repo / project signal** — extracted mentions of repos, products, or projects (e.g. `neotoma`, `ateles`, `markmhendrickson.com`, named features). For each: which action items or open questions relate to it; whether the related work belongs in a public issue (see Step 4).
+7. **Repo / project signal** — extracted mentions of repos, products, or projects. For each: which action items or open questions relate to it; whether the related work belongs in a public issue (see Step 4).
 8. **PII inventory** — names, emails, phone numbers, employer references, internal project names, customer names, or anything else that should be scrubbed before going public. Build this list explicitly — it drives Step 3.
 
 If a section has no signal, render it as an explicit `_None._` marker rather than omitting it, so the report shape stays stable across meetings.
@@ -102,7 +102,7 @@ Any text destined for a public GitHub issue MUST be scrubbed:
 - **Verbatim quotes → reframed.** Quotes from non-public participants are reframed as observations ("Users on the evaluator track report friction around X") rather than quoted with attribution.
 - **Internal URLs / paths → removed.** Strip absolute paths, internal dashboard links, prod URLs that aren't public.
 
-If a proposed issue cannot be cleanly scrubbed (e.g. the bug is fundamentally a story about one named user's setup), demote it from `proposed_github_issue` to a Mark-internal `task` and note why in the report.
+If a proposed issue cannot be cleanly scrubbed (e.g. the bug is fundamentally a story about one named user's setup), demote it from `proposed_github_issue` to an operator-internal `task` and note why in the report.
 
 ## Step 4: Derive proposed public issues
 
@@ -123,11 +123,7 @@ For each proposed issue capture:
 - **Backed by**: which action item / open question / decision; verbatim transcript quote (kept in Neotoma entity, NOT in the issue body).
 - **Confidence**: `high` (concrete bug or explicit feature ask), `medium` (implied), `low` (speculative — usually demote to task instead).
 
-**Repo routing** (default — override via `MEETING_ANALYSIS_ALLOWED_REPOS` env, comma-separated `owner/repo`):
-- **`markmhendrickson/ateles`** — default repo for all issues unless a more specific match applies. Use for swarm tooling, skills, daemon work, and anything that doesn't clearly belong elsewhere.
-- **`markmhendrickson/neotoma`** — use when the issue is specifically about Neotoma: its MCP, schema, API, product behaviour, data model, or SDK.
-
-When the signal from Step 2 #7 points clearly to Neotoma, route there; otherwise default to `ateles`. Do not create issues for repos outside this list — note them in the report as `_Out-of-scope repo mentioned: <name> — no issue staged._`.
+**Repo routing:** use `MEETING_ANALYSIS_ALLOWED_REPOS` (comma-separated `owner/repo`) or the repositories and product areas on `product_profile` entities. Route only when the issue clearly matches an allowed product area; otherwise keep it as an operator-internal task. With no allowlist, stage no issue. For an out-of-scope repository, note `_Out-of-scope repo mentioned: <name> — no issue staged._`.
 
 ## Step 5: Draft recap messages (opt-in — only when `--recap` / `MEETING_ANALYSIS_RECAP=1`)
 
@@ -144,7 +140,7 @@ When `--recap` is active, for each external participant produce one recap. The f
   - **My action items**: short bulleted list, with target dates when committed.
   - **Their action items**: short bulleted list, framed as `Just to capture what you mentioned: …`. Soft — never demanding.
   - **Issue links**: only when issues were actually opened (`--open-issues` mode). Omit when still drafts.
-  - **Sign-off**: `Mark` (or `Best, Mark`).
+  - **Sign-off**: the operator's name from `operator_profile`; do not guess it.
 - Stage in Gmail: use `gws gmail draft create` (per the `Always use GWS CLI for Gmail` rule). On failure, record the reason in `recap_message.delivery_status` and continue.
 
 **When email is not known**:
@@ -243,7 +239,7 @@ One block per participant (or participant group).
 - Emails: <list>
 - Other sensitive: <list>
 
-## Follow-up tasks (Mark-internal)
+## Follow-up tasks (operator-internal)
 
 - <task> — due: YYYY-MM-DD (or `unspecified`) — links to: <repo, contact, etc.>
 ```
@@ -259,7 +255,7 @@ Follow Neotoma MCP turn lifecycle and `[PROVENANCE]` rules.
 Before storing, call `list_entity_types` with keywords `meeting`, `task`, `recap`, `issue`, `calendar` to check whether the following types already exist. Reuse exact strings when present; introduce only when missing:
 
 - `meeting_analysis` (this skill's primary output)
-- `task` (Mark-internal action items)
+- `task` (operator-internal action items)
 - `recap_message` (drafted recap messages — only when `--recap`; email or generic)
 - `proposed_github_issue` (drafted public issues)
 - `calendar_event` (matched Google Calendar event)
@@ -297,7 +293,7 @@ Single `store` (combined entities + relationships) call when batchable. Entities
    - `repo_signal` (array of `{ repo_or_project, related_item_refs, public_issue_candidate }`)
    - `pii_inventory` (object with `names`, `emails`, `other`)
    - `data_source` (e.g. `analyze-meeting.skill {timestamp} source=<path>`)
-4. One `task` per Mark action item, with `description`, `due_date`, `status: open`, `source: meeting_analysis`, and a `REFERS_TO` edge to the `meeting_analysis`.
+4. One `task` per operator action item, with `description`, `due_date`, `status: open`, `source: meeting_analysis`, and a `REFERS_TO` edge to the `meeting_analysis`.
 5. One `recap_message` per participant (or group) — **only when `--recap` was passed** (otherwise create none), with `to_name`, `to_email` (or null), `format` (`email` | `message`), `subject` (email only), `body`, `participant_contact_entity_id`, `delivery_channel` (`gmail` | `message`), `delivery_status` (`staged` | `failed:<reason>` | `pending_manual_send`), `gmail_draft_id` (when staged).
 6. One `proposed_github_issue` per drafted issue, with `repo`, `title`, `labels` (array), `body_scrubbed`, `confidence`, `backed_by_quote` (verbatim — private), `opened_url` (null until Step 9 runs).
 7. `calendar_event` — store when a match was found (fields: `title`, `start_time`, `end_time`, `attendees`, `calendar_event_id`). Skip if already retrieved.
@@ -320,7 +316,7 @@ Batch via `relationships` in the same `store` call where possible:
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-meeting-{timestamp_ms}`.
-- Per-meeting idempotency key for `meeting_analysis`: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>` — prevents duplicate analyses when re-run on the same transcript.
+- Per-meeting idempotency key for `meeting_analysis`: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>-<segment_id>`. Use `segment-1` for one session, or the 1-based session index in start-time order for multiple sessions. Every child key and constructed canonical name must retain the segment identifier; keep one combined report for the recording.
 
 ## Step 8: Deliver recap messages (opt-in — only when `--recap`)
 
@@ -380,7 +376,7 @@ Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, l
 - **Public issues opt-in.** Default is staging, not opening. The skill writes drafts and waits.
 - **Read contacts only.** Use `retrieve_entity_by_identifier` by name and email, then apply `process-meeting` Phase 4's relationship and objection checks before any person-linked output. This fallback writes no `contact` or `person` record.
 - **Stable shape.** Empty sections render as `_None._` in the report AND as empty arrays in the entity, so cross-meeting queries are reliable.
-- **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. The auto-invoke from `/record_meeting` checks for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
+- **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. Check for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
 - **No claims about side effects you didn't perform.** If Gmail staging failed, say so. If issues were not opened (default), say `drafted` not `opened`. If recap wasn't requested, say `not drafted` — never imply a recap exists. The summary line matches reality.
 - **Retrieve the matter, not just the recording.** Composing a meeting analysis before resolving the meeting's substantive entities (Step 1.6 — the org/counterparty, the dispute/claim/project, the property, prior meetings on the same matter) against Neotoma is forbidden. The source-file dedup and participant lookups do not satisfy this. Writing an analysis that invents generic stand-ins ("the builder", "a contractor") or forks a parallel task/claim when memory already holds the named entity and its tracked follow-ups is the failure this rule prevents.
 

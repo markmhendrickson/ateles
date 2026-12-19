@@ -13,13 +13,13 @@ deprecated: true
 
 This skill has been superseded by [`process-meeting`](../process-meeting/SKILL.md).
 
-**Do this now:** unless the arguments include `--legacy`, invoke `process-meeting` with the arguments this skill received, unchanged, and follow that skill in full. Do not perform any analysis here.
+**Do this now for an explicit operator or agent invocation:** unless the arguments include `--legacy`, invoke `process-meeting` with the arguments this skill received, unchanged, and follow that skill in full. The existing recording daemon still invokes `analyze-meeting` automatically; when its Tyto pre-analysis context is present, follow the legacy pipeline below. Automatic routing to `process-meeting` requires a later daemon change. Any calendar or person-linked write in either path must wait for that path's relationship and objection checks.
 
 ## Fallback: `--legacy`
 
 `/analyze-meeting --legacy <source> [flags]` runs the earlier analyze-meeting pipeline, kept unchanged in [`references/legacy_pipeline.md`](references/legacy_pipeline.md). Read that file and follow it, dropping `--legacy` from the arguments. It is the fallback for one recording when process-meeting is too slow or too costly for it.
 
-Tyto uses the same fallback for every new recording when `ATELES_MEETING_PIPELINE=analyze-meeting` is set in its environment, and the audio importer then names `/analyze-meeting --legacy` in its hint. Unset, or any other value, means process-meeting.
+This switch belongs to the skill invocation: `--legacy` selects the earlier pipeline for that source. Automatic selection for new recordings requires a later daemon and importer change.
 
 The legacy pipeline can stage Gmail recap drafts when `--recap` is passed; process-meeting never drafts anything outbound.
 
@@ -41,4 +41,4 @@ Consequently `process-meeting` creates **no `recap_message` entities**. Existing
 
 All other outputs are still produced (`meeting_analysis`, `task`, `proposed_github_issue`, `calendar_event`) alongside the new `transcription_profile`, `meeting_topic_read`, `participant_position`, `research_inquiry`, `research_finding`, `meeting_value_assessment`, `recommended_message`, and `recommended_rendered_page` entities.
 
-Existing `meeting_analysis` entities remain valid and are extended in place by re-runs; the per-meeting idempotency key is unchanged, so re-running `process-meeting` on a previously analyzed transcript deepens that analysis rather than duplicating it.
+Existing `meeting_analysis` entities remain valid. `process-meeting` keys each session by source and stable segment identifier, so re-running with the same session boundaries deepens that session's analysis rather than merging separate sessions from one recording.

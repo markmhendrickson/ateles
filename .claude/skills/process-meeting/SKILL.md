@@ -1,6 +1,6 @@
 ---
 name: process-meeting
-description: "Full meeting processing. Imports raw recording materials into Neotoma intact (audio, video, frames, every transcript variant), transcribes at the highest fidelity and diarization quality the available engines support, and records a reusable transcription_profile so future runs improve instead of repeating known-bad or needlessly expensive work. Then extracts every relatable fact into Neotoma against existing entities (updating them, not duplicating), files and updates swarm tasks, runs per-topic sub-analyses with strategic framing, evaluates each participant's positions and arguments for contextual force, conducts proactive external research to close open questions, and assesses the meeting's overall value and its significance to each relationship. Drafts NO outbound messages: it recommends the follow-up messages worth sending as tasks carrying intent, key points, and tone, and recommends a participant-facing recap rendered_page routed to the appropriate Neotoma instance. Supersedes analyze-meeting. Auto-invoked by the recording daemon (Tyto) and the audio importer on each new transcript; also runs standalone on any transcript, audio file, or transcription entity."
+description: "Full meeting processing for an explicitly supplied transcript, recording, or transcription entity. Preserves raw materials, transcribes when needed, reconciles the meeting against existing entities, creates tasks and analyses, and recommends follow-ups without drafting or sending messages. Supersedes analyze-meeting. Automatic routing of new recordings is a later change."
 triggers:
   - process meeting
   - process this meeting
@@ -47,10 +47,10 @@ This skill names no operator, place, plan, or rubric. Resolve each at the start 
 
 ## When to use
 
-- Auto-invoked by the Tyto daemon on each settled recording (see [`record_meeting`](../record_meeting/SKILL.md)) and by [`import-audio`](../import-audio/SKILL.md) on each imported transcript.
-- To turn the default back for new recordings, set `ATELES_MEETING_PIPELINE=analyze-meeting`; Tyto and the importer then use `/analyze-meeting --legacy`. For one recording, run `/analyze-meeting --legacy <source>` by hand.
+- Run explicitly by the operator or an agent invoking `/process-meeting <source>`. Routing new recordings here automatically requires a later daemon and importer change.
+- For an explicit fallback on one recording, run `/analyze-meeting --legacy <source>`.
 - Manually: `/process-meeting <source>` for a transcript on disk, a raw audio/video file, or a Neotoma `transcription` entity id.
-- Re-run on an already-processed meeting to deepen it — the skill is idempotent per source and will reuse rather than re-derive expensive artifacts (see [Phase 1](#phase-1-preserve-raw-materials) and [Phase 3](#phase-3-learn--record-the-transcription-profile)).
+- Re-run on an already-processed meeting to deepen it — the skill is idempotent per source and session segment and will reuse rather than re-derive expensive artifacts (see [Phase 1](#phase-1-preserve-raw-materials) and [Phase 3](#phase-3-learn--record-the-transcription-profile)).
 
 ## Invocation
 
@@ -59,7 +59,7 @@ This skill names no operator, place, plan, or rubric. Resolve each at the start 
 /process-meeting <source> --open-issues       # open real GH issues instead of staging drafts
 /process-meeting <source> --no-research       # skip Phase 9 external research
 /process-meeting <source> --retranscribe      # force re-transcription even if a good transcript exists
-/process-meeting <source> --participants "Alice <alice@x>, Bob <bob@y>"
+/process-meeting <source> --participants "<participant names>"
 /process-meeting <source> --depth quick|standard|deep    # default: standard
 ```
 
@@ -181,10 +181,16 @@ Link `PART_OF` from the profile to the `transcription`, and `SUPERSEDES` to any 
 
 When a profile is graded `poor` or `failed`, also create a `task` for fixing the underlying capture problem (Phase 10), because the fix is usually a device or env change, not a re-run.
 
+### Session boundaries and identity
+
+Before Phase 4, divide the transcript into actual meeting sessions. Use the transcript's timestamps and explicit start/stop or participant/context changes; do not split a continuous session merely because its topic changes. Sort sessions by their start time, breaking an exact tie by their order in the transcript. Assign the fixed identifier `segment-1` to a single-session recording; for multiple sessions assign `segment-1`, `segment-2`, and so on by that 1-based order. Reuse these boundaries and identifiers on a re-run of the same source. If a boundary is uncertain, report it and keep the affected span together rather than inventing a second session.
+
+Phases 4–13 and their stores run independently for each segment. Derive each segment's `meeting_analysis` key from the recording's stable transcript path or transcription entity ID **and** its `segment-N` identifier. Every per-meeting child key, correction key, task provenance key, and generated canonical name must also contain that identifier, even when it already contains the segment-specific `meeting_analysis_entity_id`. Preserve the source transcription as one recording-level entity. Phase 14 writes one combined report beside the recording for existing watchers, with a clearly labeled section for each segment. Separate per-session report files require a watcher contract change and are out of scope.
+
 ## Phase 4: Resolve participants, matter, and calendar
 
 1. **Identify participants** from: the `speaker_label_map`, name mentions, salutations and sign-offs, `--participants` overrides, and the calendar event.
-2. **Match the calendar event.** Determine the recording timestamp from the source file mtime or the `YYYY-MM-DD-HHMMSS` filename. Query `gws calendar events list --timezone <locale_profile.timezone>` for a ±90-minute window. Pick the best match by title overlap, attendee-name overlap, and timing. Use the event for participant resolution, but defer the `calendar_event` store until step 3 checks relationship and objection status. Store/reuse `title`, `start_time`, `end_time`, `calendar_event_id`, and only eligible attendees as `{ name, email }`; do not turn an unrelated attendee into a contact or person link. Record `calendar_event_entity_id` on the analysis. On no match, note `_Calendar: no matching event found._` and proceed.
+2. **Match the calendar event for this segment.** Determine its timestamp from the transcript's segment start, falling back to the source file mtime or the `YYYY-MM-DD-HHMMSS` filename. Query `gws calendar events list --timezone <locale_profile.timezone>` for a ±90-minute window. Pick the best match by title overlap, attendee-name overlap, and timing. Use the event only as read-only context for participant resolution. **Do not store or link a `calendar_event` yet.** After step 3 checks each attendee's relationship and objection status, store/reuse `title`, `start_time`, `end_time`, `calendar_event_id`, and only eligible attendees as `{ name, email }`; then record `calendar_event_entity_id` on this segment's analysis. Do not turn an unrelated attendee into a contact or person link. On no match, note `_Calendar: no matching event found._` and proceed.
 3. **Resolve each participant to an existing entity** via `retrieve_entity_by_identifier` against `contact` and `person`, by name **and** by email. Reuse aggressively — a duplicate contact fragments the relationship history that Phase 11 depends on. Before any participant-linked store or relationship, apply the [People data](#people-data-rgpd-legitimate-interest-discipline) checks: establish an actual relationship to the operator, read any existing `enrichment_objection`, and check the transcript for a new objection or access request. A person merely mentioned is not a participant and gets no profile or link. Create a stub only for a genuine participant with an actual relationship, no match, and no objection; mark it `identity_confidence: stub_from_meeting`. If an existing objection is present, do not create or enrich a profile or add a person link; surface the request through the operator task. If a new objection is raised and a contact already exists, record only the objection and the operator task, then stop person-linked writing for that participant. If no contact exists, file the operator task without creating a stub. Exclude an objecting person's name, email, and attributed remarks from derived analysis fields and recommendations; the source transcript and operator task retain the request. If relationship or objection status cannot be established, leave the person unresolved and report the gap.
 4. **Resolve the meeting's SUBSTANTIVE entities against Neotoma (required — run before any Phase 5 composition).** A transcript's real subject is rarely in the invoking text ("transcribe and analyze"); it is in the *content*. Before composing the analysis, extract the entities the meeting is *about* — not just its participants — and look each up so the analysis is written against existing memory rather than from scratch. For each that appears in the transcript, run `retrieve_entity_by_identifier` (concrete names) or `retrieve_entities` (topical search):
    - **Organizations / vendors / builders / counterparties** named or alluded to.
@@ -236,7 +242,7 @@ For each entity mention from Phase 5 step 9:
 2. **Classify the mention** as one of:
    - **Confirms** — restates what the graph already holds. Store nothing; optionally note the corroboration.
    - **Extends** — new fact about a known entity. Add via `store` as a new observation on that entity.
-   - **Contradicts** — conflicts with a stored value. Use `correct` with idempotency key `process-meeting-<meeting_slug>-<field>` and cite the transcript quote as the basis. Never silently overwrite; a correction is a claim and needs its evidence.
+   - **Contradicts** — conflicts with a stored value. Use `correct` with idempotency key `process-meeting-<meeting_slug>-<segment_id>-<field>` and cite the transcript quote as the basis. Never silently overwrite; a correction is a claim and needs its evidence.
    - **Introduces** — genuinely new entity. Create it with full provenance back to the `meeting_analysis`.
    - **Stale-marks** — reveals stored information is now out of date without stating the new value (e.g. "she's not at that company anymore"). Correct the field to reflect the uncertainty and file a Phase 10 task to establish the current value.
 3. **Update the relationship graph, not just fields.** New `works_at`, `partner_of`, `invested_in`, `manages` edges surfaced in conversation are exactly what this pass is for. Create them via `create_relationships`.
@@ -342,7 +348,7 @@ Then, for each candidate:
 
 **Task sources — sweep all of them.** The initial Phase 10 pass reconciles Phase 5 action items (mine, theirs, joint), Phase 3 capture problems graded `poor`/`failed`, Phase 6 ambiguous or stale-marked entities, and, at standard/deep depth, Phase 7 `recommended_actions`, Phase 8 internal work, and Phase 9 unresolved inquiries or findings. At quick depth those Phase 5 action items still create or update ordinary tasks. After Phase 11, reconcile any relationship action it adds; Phases 12–13 create their own companion tasks under their instructions. The final Phase 14 task list includes all of these.
 
-**Update the bound plan** in the same turn: settled decisions into `decisions`, changed blockers into `next_steps`, completed todos to `done`. Use `correct` with idempotency key `update-plan-<field>-<YYYY-MM-DD>`.
+**Update the bound plan** in the same turn: settled decisions into `decisions`, changed blockers into `next_steps`, completed todos to `done`. Use `correct` with idempotency key `update-plan-<source_digest>-<segment_id>-<field>-<YYYY-MM-DD>`.
 
 **Deduplicate before filing.** A task that restates an open task is a correction to that task, not a new entity. When in doubt about whether two tasks are the same, link them `REFERS_TO` and note the overlap rather than creating a near-duplicate.
 
@@ -505,11 +511,11 @@ Repos outside the list: `_Out-of-scope repo mentioned: <name> — no issue stage
 
 ### 14c. Write the report
 
-Output: the report sits **beside the recording**, so the watchers that announce a finished meeting find it there whatever the source was. Choose the first that applies:
+Output: one combined report sits **beside the recording**, so existing watchers that announce a finished meeting find it there whatever the source was. For multiple sessions, label each segment and keep its analysis, tasks, and recommendations distinct within this one report; separate per-session report files require a watcher contract change and are out of scope. Choose the first path that applies:
 
 1. The invocation names a `Report path:` (a daemon run does) → write exactly there.
-2. A recording file is known — a file source, or an entity source whose `transcription` or invocation names its recording file → `<recording_dir>/<recording_stem>_meeting_processed.md`. An entity-id source does not change this: the location follows the recording, not the form of the source reference.
-3. No recording file is known (a pasted transcript, an entity with no file) → `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_processed.md`, and say in the reply that no watcher will announce it.
+2. A recording file is known — a file source, or an entity source whose `transcription` or invocation names its recording file → `<recording_dir>/<recording_stem>_meeting_analysis.md`, the report path existing watchers recognize. An entity-id source does not change this: the location follows the recording, not the form of the source reference.
+3. No recording file is known (a pasted transcript, an entity with no file) → `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`, and say in the reply that no watcher will announce it.
 
 Structure (sections with no content render `_None._`):
 
@@ -550,7 +556,7 @@ Follow the Neotoma MCP turn lifecycle and `[PROVENANCE]` rules.
 
 **`recap_message` is no longer written by this skill.** Existing `recap_message` entities from prior runs stay valid and readable; this skill creates none.
 
-**Schema status.** Check with `describe_entity_type` before the first store; do not assume. The six types this skill introduces are expected to be registered as: `transcription_profile` (identity: `transcription_entity_id`), `meeting_topic_read` (identity: `meeting_analysis_entity_id` + `topic`), `participant_position` (identity: `meeting_analysis_entity_id` + `participant_name`), `meeting_value_assessment` (identity: `meeting_analysis_entity_id`), `recommended_message` (identity: `meeting_analysis_entity_id` + `recipient_name`), `recommended_rendered_page` (identity: `meeting_analysis_entity_id`). Array fields use `merge_array` reducers so a re-run accumulates rather than overwrites.
+**Schema status.** Check with `describe_entity_type` before the first store; do not assume. The six types this skill introduces are expected to be registered as: `transcription_profile` (recording-level identity: `transcription_entity_id`), `meeting_topic_read` (identity: segment-specific `meeting_analysis_entity_id` + `topic`), `participant_position` (identity: segment-specific `meeting_analysis_entity_id` + `participant_name`), `meeting_value_assessment` (identity: segment-specific `meeting_analysis_entity_id`), `recommended_message` (identity: segment-specific `meeting_analysis_entity_id` + `recipient_name`), `recommended_rendered_page` (identity: segment-specific `meeting_analysis_entity_id`). Every constructed child key and canonical name also includes `segment_id` explicitly; a recording-level transcription profile is not a per-meeting child. Array fields use `merge_array` reducers so a re-run accumulates rather than overwrites.
 
 **Two schema constraints you may hit — plan around them, do not fight them:**
 
@@ -573,8 +579,8 @@ The practical consequence: **the Phase 3 learning loop works** when `transcripti
 
 **Idempotency:**
 - Turn: `conversation-{conversation_id}-{turn_id}-process-meeting-{timestamp_ms}`.
-- Per-meeting: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>` for the `meeting_analysis`, so a re-run deepens rather than duplicates.
-- Per-phase children: `<meeting_idempotency_key>-<phase>-<slug>` (e.g. `meeting-a1b2c3d4e5f6-topic-pricing`, `meeting-a1b2c3d4e5f6-recmsg-alice`).
+- Per-meeting: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>-<segment_id>` for the `meeting_analysis`, where `segment_id` is the fixed `segment-1` for one session or the 1-based start-time index for multiple sessions. A re-run with the same boundaries deepens the same segment instead of duplicating it.
+- Per-phase children: `<meeting_idempotency_key>-<phase>-<slug>` (for example `meeting-a1b2c3d4e5f6-segment-2-topic-pricing`), with the segment identifier retained in **every** key and canonical name. This includes topic reads, positions, value assessments, research inquiries/findings, recommendations, proposed issues, and companion tasks. Where a child uses a parent entity ID as a schema identity field, keep that segment-specific parent ID and still include `segment_id` explicitly in any constructed key or canonical name. Recording-level source artifacts and the transcription profile retain their recording-level identities.
 
 ### 14e. Open GitHub issues (opt-in)
 
@@ -626,7 +632,7 @@ Do not fan out beyond the depth caps — `standard` means 3 topics and 5 inquiri
 - **Attribution confidence gates conclusions.** A `degraded` transcript cannot support a confident participant-position profile. Flag it and say so.
 - **No silent caps.** Anything skipped for depth, cost, or frame count is named in the report.
 - **Stable shape.** Empty sections render `_None._` and store as empty arrays.
-- **Skip silently on non-meetings.** Solo voice memos and accidental recordings get preservation (Phase 1) and transcription only. The auto-invoke gate requires at least one of: ≥2 distinct speakers, ≥200 words, or a second-person pronoun followed by a verb of commitment.
+- **Skip silently on non-meetings.** Solo voice memos and accidental recordings get preservation (Phase 1) and transcription only. For an explicit invocation, treat a segment as a meeting when it has at least one of: ≥2 distinct speakers, ≥200 words, or a second-person pronoun followed by a verb of commitment.
 - **No claims about side effects you did not perform.** Unopened issues are "drafted"; recommended messages are "recommended", never "drafted" or "staged".
 
 ## Out of scope

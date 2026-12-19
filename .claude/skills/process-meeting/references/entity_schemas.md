@@ -11,6 +11,8 @@
 
 Field definitions for the six entity types this skill introduces, plus the extensions it needs on existing types. For a type whose schema can be extended, register new fields with `update_schema_incremental` before the first store. The known blocked `transcription` and `meeting_analysis` extensions follow the degraded `raw_fragments` path in the main skill; verify preservation and do not treat them as queryable.
 
+**Session identity.** A recording-level `transcription` and `transcription_profile` may cover several sessions. Use `segment-1` for one session; for multiple sessions assign `segment-1`, `segment-2`, and so on by 1-based start-time order, as specified in the main skill. Each session gets its own `meeting_analysis` with a source-and-segment idempotency key and a segment-bearing `source_reference` (append `#segment-N` to the stable source reference). Every child of that analysis uses its segment-specific parent entity ID and a constructed key and canonical name containing `segment-N`; never derive a child identity from the recording path or transcription ID alone. These are storage instructions, not a claim that the blocked schema extensions are queryable. One combined report covers all sessions for existing watchers; separate reports require a watcher contract change.
+
 Always `describe_entity_type` first — these definitions are the intent, the server is the authority.
 
 ---
@@ -48,7 +50,7 @@ Intended fields for Phase 1 preservation and Phase 2 fidelity; while the blocker
 > **Blocker:** Neotoma's type-name linter rejects `meeting_analysis` as "plural" (reading `-is` as a plural ending, suggesting `meeting_analysi`), which blocks `update_schema_incremental` on that type wherever the linter is present. `force: true` is not exposed through the MCP tool. Until fixed, the added fields below land in `raw_fragments`.
 
 
-Reuse declared fields: `title`, `meeting_date`, `meeting_type`, `source_type`, `source_reference`, `report_path`, `participant_names`, `participant_contact_entity_ids`, `calendar_event_entity_id`, `summary_bullets`, `decisions`, `action_items_mine`, `action_items_theirs`, `action_items_joint`, `open_questions`, `topics`, `risks_or_blockers`, `repo_signal`, `pii_inventory`, `artifact_recommendations`, `data_source`, `tags`.
+Reuse declared fields: `title`, `meeting_date`, `meeting_type`, `source_type`, `source_reference`, `report_path`, `participant_names`, `participant_contact_entity_ids`, `calendar_event_entity_id`, `summary_bullets`, `decisions`, `action_items_mine`, `action_items_theirs`, `action_items_joint`, `open_questions`, `topics`, `risks_or_blockers`, `repo_signal`, `pii_inventory`, `artifact_recommendations`, `data_source`, `tags`. Set `source_reference` to the stable source plus `#segment-N`; include the segment identifier in any generated canonical name so two sessions in one recording cannot resolve to one analysis.
 
 **Known schema pollution:** `to_name`, `to_email`, `format`, `subject`, `body`, `participant_contact_entity_id`, `delivery_channel`, `delivery_status`, `gmail_draft_id` leaked in from `recap_message` stores and do **not** belong to `meeting_analysis` — never populate them here. `source` is mistyped as `date` (it holds a string); prefer `data_source`. `description`, `status`, `due_date`, `priority` similarly leaked from `task`.
 
@@ -56,6 +58,7 @@ Intended fields; while the blocker persists, preserve these in `raw_fragments` a
 
 | Field | Type | Notes |
 |---|---|---|
+| `segment_id` | string | Stable `segment-N` identifier for this session; if the extension is blocked, preserve in `raw_fragments` and keep it in the declared `source_reference` too |
 | `entity_mentions` | array | `{ mention, mention_type, verbatim }` — Phase 5 step 9, over-inclusive |
 | `graph_reconciliation` | array | `{ mention, resolved_entity_id, classification, action_taken, evidence_quote }`; classification ∈ `confirms` \| `extends` \| `contradicts` \| `introduces` \| `stale_marks` \| `ambiguous` |
 | `matter_entity_ids` | array | Substantive entities resolved in Phase 4 step 4 — the matter, not the people |
@@ -212,8 +215,8 @@ Phase 12. **Carries no drafted prose.** `key_points` are bullets a writer expand
 
 | Field | Type | Notes |
 |---|---|---|
-| `meeting_analysis_entity_id` | string | Identity, with `recipient_name`: one recommendation per recipient per meeting |
-| `recipient_name` | string | Identity, with `meeting_analysis_entity_id` |
+| `meeting_analysis_entity_id` | string | Segment-specific parent; identity with `recipient_name`. Constructed key and canonical name also contain `segment-N` |
+| `recipient_name` | string | Identity with the segment-specific `meeting_analysis_entity_id` |
 | `recipient_contact_entity_id` | string | |
 | `recipient_email` | string | Recorded so a later drafting run need not re-resolve. Never used to send from here |
 | `not_in_meeting` | boolean | True when the recipient was not a participant |
