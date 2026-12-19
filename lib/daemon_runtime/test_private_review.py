@@ -58,7 +58,6 @@ def test_no_flag_task_is_public():
     "row",
     [
         _task(repo="owner/app2"),
-        _task(repo="Owner/App"),
         _task(pr=PR + 1),
         _task(tags=("Private-Review",)),
         _task(tags=("private-review-later",)),
@@ -83,8 +82,65 @@ def test_query_asks_for_both_pr_number_spellings():
     assert (method, path) == ("POST", "/entities/query")
     assert body["entity_type"] == "task"
     filters = body["snapshot_filters"]
-    assert filters["repository"] == {"op": "eq", "value": REPO}
+    # No server-side repository filter: an exact match there would miss a
+    # flag stored in another case. Repository is compared locally, normalized.
+    assert "repository" not in filters
     assert filters["pr_number"] == {"op": "in", "value": [PR, str(PR)]}
+
+
+# ── repository identity: one normalized spelling ────────────────────────────
+
+
+@pytest.mark.parametrize("stored", ["Owner/App", "OWNER/APP", "owner/App", REPO])
+@pytest.mark.parametrize("asked", ["Owner/App", "OWNER/app", REPO])
+def test_case_variants_of_the_repository_name_the_same_flag(stored, asked):
+    """GitHub resolves every case variant to the same PR, so a flag stored in
+    one spelling flags the PR asked about in any other."""
+    data = {"entities": [_task(repo=stored)], "total": 1}
+    answer = pr_mod.private_review_status(asked, PR, request=lambda *a, **k: data)
+    assert answer.status == pr_mod.PRIVATE
+    assert not answer.may_post_reviewer_text
+
+
+def test_normalize_repository():
+    assert pr_mod.normalize_repository("Owner/App") == "owner/app"
+    for bad in (None, "", "owner", "a/b/c", "own er/app", 7):
+        assert pr_mod.normalize_repository(bad) is None
+
+
+@pytest.mark.parametrize("repository", ["not a repo", "a/b/c", ""])
+def test_a_row_whose_repository_does_not_normalize_is_unknown(repository):
+    assert _answer([_task(repo=repository, tags=("other",))]).status == pr_mod.UNKNOWN
+
+
+# ── completeness: public needs an explicit signal ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"entities": []},
+        {"entities": [], "has_more": None},
+        {"entities": [], "next_cursor": None},
+        {"entities": [_task(tags=("other",))]},
+    ],
+)
+def test_a_result_without_a_completeness_signal_is_unknown(data):
+    """No integer total and no has_more: false. The rows cannot establish
+    that no flag task exists, so the answer is never public."""
+    answer = pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data)
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_has_more_false_is_a_completeness_signal():
+    data = {"entities": [], "has_more": False}
+    assert pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data).status == pr_mod.PUBLIC
+
+
+def test_a_full_page_is_unknown_even_with_a_matching_total():
+    rows = [_task(repo="x/y", tags=("other",))] * pr_mod.QUERY_LIMIT
+    assert _answer(rows).status == pr_mod.UNKNOWN
 
 
 def test_lookup_error_is_unknown():

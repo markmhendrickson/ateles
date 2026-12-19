@@ -3,10 +3,19 @@ full verdict text is kept.
 
 One question, asked by every path that posts reviewer text to a PR: "is this
 PR private-review?" The flag is a Neotoma ``task`` carrying the tag
-``private-review`` with an exact ``repository`` (``owner/name``) and an
+``private-review`` with a ``repository`` (``owner/name``, compared
+case-insensitively, see below) and an
 integer ``pr_number``. It is never a
 GitHub label: a label is visible on the PR and anyone with triage rights can
 remove it.
+
+Repository identity. GitHub resolves ``Owner/App`` and ``owner/app`` to the
+same pull request, so the flag is keyed on ONE normalized spelling: lowercase
+``owner/name`` (`normalize_repository`). The lookup does not filter on
+``repository`` server-side (an exact ``eq`` would miss a flag stored in another
+case); it asks for every task with this PR number and compares each row's
+normalized repository locally. A stored repository that does not normalize is a
+malformed row: UNKNOWN.
 
 The answer has three values, and only one of them allows posting:
 
@@ -14,7 +23,9 @@ The answer has three values, and only one of them allows posting:
 * ``private`` — a flag task matches exactly. Post no reviewer text; only the
   stub `post_lens_verdict.py` composes from structured values.
 * ``unknown`` — the lookup could not be completed: no Neotoma configuration,
-  an HTTP or transport error, a timeout, a truncated or malformed result
+  an HTTP or transport error, a timeout, a truncated or malformed result, a
+  result with no completeness signal (neither an integer ``total`` equal to the
+  rows returned nor ``has_more: false``)
   (including a non-string cursor, or a row whose repository is not a string or
   whose PR number is not a strict integer), or a matching task whose tags are
   not a list of strings. Post NOTHING.
@@ -36,6 +47,13 @@ entity type, with the fields the dispatcher already writes and reads back
 a declared list field; no new schema or field is introduced. A store that
 reports any undeclared field, or whose read-back differs from what was sent,
 raises, and the caller posts nothing.
+
+Read the flag at the sink. A posting path asks again immediately before the
+call that publishes (`post_lens_verdict.post_verdict` before its POST/PATCH,
+`harness_lens_runner.post_verdict` before every attempt). The boundary that
+remains is the gap between that last read and GitHub accepting the write: a flag
+added inside it is not seen. Nothing in this module can close that gap, because
+the flag store and GitHub share no transaction.
 
 Transport is ``lib.capabilities.neotoma_http`` (no hardcoded host, never
 follows a redirect, never prints the token). Callers may pass ``request`` to
@@ -100,8 +118,23 @@ def _default_request(method: str, path: str, body: dict | None = None, **kwargs:
     return neotoma_http.request_json(method, path, body, timeout=LOOKUP_TIMEOUT_SECONDS, **kwargs)
 
 
+def normalize_repository(repo: object) -> str | None:
+    """The one spelling of a repository: lowercase ``owner/name``.
+
+    GitHub owner and repository names are case-insensitive, so every case
+    variant names the same pull request. None when *repo* is not a string of
+    the ``owner/name`` shape."""
+    if not isinstance(repo, str) or not _REPO_RE.match(repo):
+        return None
+    return repo.lower()
+
+
 def flag_query(repo: str, pr: int) -> dict:
     """The one ``/entities/query`` body that finds a PR's flag tasks.
+
+    No server-side ``repository`` filter: an exact match there would miss a flag
+    stored in a different case. Every task naming this PR number is returned and
+    `answer_from_response` compares each row's normalized repository.
 
     ``pr_number`` is asked for in both the integer and the string spelling so
     that a flag stored as a string is returned, and then read as UNKNOWN by
@@ -115,7 +148,6 @@ def flag_query(repo: str, pr: int) -> dict:
         "include_snapshots": True,
         "limit": QUERY_LIMIT,
         "snapshot_filters": {
-            "repository": {"op": "eq", "value": repo},
             "pr_number": {"op": "in", "value": [pr, str(pr)]},
         },
     }
@@ -190,13 +222,23 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
     if total is not None:
         if type(total) is not int or total != len(rows):
             return Answer(UNKNOWN, "flag lookup result is truncated or malformed (total)")
-    elif has_more is not False and len(rows) >= QUERY_LIMIT:
+    elif has_more is not False:
+        # Neither an integer total nor an explicit has_more: false. Nothing says
+        # these rows are all of them, so "no flag among them" proves nothing.
+        return Answer(UNKNOWN, "flag lookup result carries no completeness signal")
+    if len(rows) >= QUERY_LIMIT:
         return Answer(UNKNOWN, "flag lookup result may be truncated")
+    want = normalize_repository(repo)
+    if want is None:
+        return Answer(UNKNOWN, "repository is not owner/name")
     for row in rows:
         snap = _query_row_snapshot(row)
         if snap is None:
             return Answer(UNKNOWN, "flag lookup returned a malformed row")
-        if snap.get("repository") != repo or not _pr_matches(snap.get("pr_number"), pr):
+        stored = normalize_repository(snap.get("repository"))
+        if stored is None:
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
+        if stored != want or not _pr_matches(snap.get("pr_number"), pr):
             continue  # exact match only
         tags = snap.get("tags")
         if tags is None:
@@ -204,13 +246,14 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
             return Answer(UNKNOWN, "a task for this PR carries a malformed tags field")
         if PRIVATE_REVIEW_TAG in tags:
-            return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {repo}#{pr}")
+            return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {want}#{pr}")
     return Answer(PUBLIC, "no private-review task names this PR")
 
 
 def private_review_status(repo: str, pr: int, *, request: Request | None = None) -> Answer:
     """Is ``repo``#``pr`` private-review? Never raises; failure is UNKNOWN."""
-    if not isinstance(repo, str) or not _REPO_RE.match(repo):
+    repo = normalize_repository(repo)
+    if repo is None:
         return Answer(UNKNOWN, "repository is not owner/name")
     if not is_strict_int(pr) or pr < 1:
         return Answer(UNKNOWN, "PR number is not a positive integer")
@@ -278,6 +321,9 @@ def store_private_verdict(
     id, a failed read-back, or a read-back whose text, hash or identifying
     fields differ from what was sent.
     """
+    repo = normalize_repository(repo)
+    if repo is None:
+        raise PrivateReviewError("repository is not owner/name")
     if not is_strict_int(pr) or pr < 1:
         raise PrivateReviewError("PR number is not a positive integer")
     if not isinstance(head, str) or not _SHA40_RE.match(head):
@@ -313,7 +359,9 @@ def store_private_verdict(
     content = snap.get("content")
     if not isinstance(content, str) or content != body or body_sha256(content) != digest:
         raise PrivateReviewError("the private record read-back text or hash does not match")
-    for field in ("repository", "review_lens", "head_sha", "verdict"):
+    if normalize_repository(snap.get("repository")) != repo:
+        raise PrivateReviewError("the private record read-back repository does not match")
+    for field in ("review_lens", "head_sha", "verdict"):
         if snap.get(field) != entity[field]:
             raise PrivateReviewError(f"the private record read-back {field} does not match")
     if not _pr_matches(snap.get("pr_number"), pr):
