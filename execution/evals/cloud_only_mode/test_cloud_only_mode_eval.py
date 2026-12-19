@@ -216,7 +216,16 @@ def _result_facts(world, result):
 
 def _fly_fallback(world, request, monkeypatch):
     """Fly is asked to create the machine and refuses; today the run falls back."""
+    from lib.daemon_runtime import gating
+
     request.getfixturevalue("fly_env")
+    monkeypatch.setattr(
+        gating, "fetch_task_snapshot",
+        lambda task_id: {
+            "title": "Check the gates",
+            "description": "Check the gates before dispatch",
+        } if task_id == "ent_eval_fly" else None,
+    )
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
     remote = test_fly_runner.FakeFly()
     remote.create_mode = "refused"
