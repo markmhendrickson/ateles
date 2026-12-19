@@ -63,6 +63,19 @@ changed class or intervening verdict creates a new comment, preserving each
 review episode in history.
 The marker format is unchanged. The comment is read back and must match.
 
+Private reviews. Before anything is posted the PR is looked up with the shared
+`lib.daemon_runtime.private_review` helper. A lookup that cannot be completed
+posts nothing. For a PR flagged private-review the full verdict body is
+stored in Neotoma (an existing `pr_review` row, with repository, PR, head, lens
+and the body's SHA-256) and read back; only when the stored text and hash
+match is a stub posted. The stub is composed from structured values only, never
+from the reviewer's text: the head marker, the lens's attribution header, the
+same verdict token, a fixed `[BLOCKING]` line when the verdict blocks, the
+sentence "Details held privately." and `private-review sha256: <hex>`. It must
+read exactly as the full body does (`review_rounds.verdict_class`), or nothing
+is posted. A flagged PR's verdict is always a NEW comment: editing an earlier
+public verdict in place would leave its text in the comment's edit history.
+
 This tool never prints, logs, or writes a token or key. Exit 0: posted (or
 dry run clear). Exit 1: refused or failed, nothing posted unless the output
 says a post landed.
@@ -86,6 +99,7 @@ for _p in (str(_REPO_ROOT), str(_DAEMON_DIR)):
 import httpx  # noqa: E402
 
 from lib import github_app_token as _github_app_token  # noqa: E402
+from lib.daemon_runtime import private_review  # noqa: E402
 
 import lens_authors  # noqa: E402
 import review_rounds  # noqa: E402
@@ -261,6 +275,55 @@ def _agent_for(lens: str) -> str:
     return agent
 
 
+# ── private reviews ─────────────────────────────────────────────────────────
+
+PRIVATE_BLOCKING_LINE = "[BLOCKING] private-review: the finding is held privately."
+
+
+def _private_review_status(repo: str, pr: int) -> private_review.Answer:
+    """The shared flag lookup (never a GitHub label); UNKNOWN on any failure."""
+    return private_review.private_review_status(repo, pr)
+
+
+def compose_private_stub(*, lens: str, head: str, verdict: str, blocking: bool, digest: str) -> str:
+    """The public stub for a flagged PR, from structured values only."""
+    if not isinstance(verdict, str) or verdict.upper() not in swarm_dispatch.REVIEW_VERDICT_TOKENS:
+        raise Refusal(f"verdict {verdict!r} is not a known verdict token")
+    if not private_review.is_sha256_hex(digest):
+        raise Refusal("the private record's hash is not a SHA-256 hex digest")
+    agent = _agent_for(lens)
+    lines = [
+        swarm_dispatch.compose_lens_review_marker(lens, head),
+        swarm_dispatch.attribution_header(agent, f"{lens} review"),
+        f"**{verdict.upper()}**",
+        "",
+    ]
+    if blocking:
+        lines.append(PRIVATE_BLOCKING_LINE)
+    lines += [private_review.PRIVATE_DETAILS_SENTENCE, f"private-review sha256: {digest}"]
+    return "\n".join(lines) + "\n"
+
+
+def private_stub_for(composed: str, *, lens: str, head: str, verdict: str) -> tuple[str, str]:
+    """(stub, digest) for *composed*; refuse unless the stub reads as it does."""
+    digest = private_review.body_sha256(composed)
+    full_class = review_rounds.verdict_class(composed, lens)
+    stub = compose_private_stub(
+        lens=lens, head=head, verdict=verdict, blocking=full_class[1], digest=digest
+    )
+    agent = _agent_for(lens)
+    if (
+        review_rounds.verdict_class(stub, lens) != full_class
+        or swarm_dispatch.lens_own_verdict(stub, lens_agent=agent) != verdict
+        or swarm_dispatch.sign_off_is_warranted(stub, lens_agent=agent)
+        != swarm_dispatch.sign_off_is_warranted(composed, lens_agent=agent)
+    ):
+        raise Refusal(
+            "the private-review stub would not read as the full verdict does; nothing posted"
+        )
+    return stub, digest
+
+
 def check_author_admitted(identity: Identity, composed: str) -> None:
     """Refuse unless the approval tool would read this comment, from this
     identity, as a lens verdict (same resolver, same per-lens App scope)."""
@@ -365,6 +428,16 @@ def post_verdict(
     if len(composed.encode("utf-8")) > 60000:
         raise Refusal("the body is larger than a GitHub comment allows (60000 bytes)")
     verdict = check_readable(composed, lens=lens)
+    flag = _private_review_status(repo, pr)
+    if flag.status not in (private_review.PUBLIC, private_review.PRIVATE):
+        raise Refusal(
+            f"could not tell whether {repo}#{pr} is private-review ({flag.reason}); nothing posted"
+        )
+    if flag.is_private:
+        return _post_private_verdict(
+            client, repo=repo, pr=pr, lens=lens, composed=composed, verdict=verdict,
+            live=live, identity=identity, dry_run=dry_run,
+        )
     check_author_admitted(identity, composed)
     marker = swarm_dispatch.compose_lens_review_marker(lens, live)
     existing = _existing_for_head(_comments(client, repo, pr, identity), login=identity.login, marker=marker)
@@ -374,8 +447,7 @@ def post_verdict(
         or existing.get("body") != composed
     ):
         existing = None
-    if existing and (not isinstance(existing.get("id"), int) or
-                     isinstance(existing.get("id"), bool) or existing["id"] <= 0):
+    if existing and (not private_review.is_strict_int(existing.get("id")) or existing["id"] <= 0):
         raise Refusal("latest lens verdict has no usable comment id; refusing to edit")
     action = "edit" if existing else "create"
     summary = f"lens={lens} head={live} verdict={verdict} as {identity.login} ({identity.via})"
@@ -394,11 +466,58 @@ def post_verdict(
             headers=_headers(identity),
             json={"body": composed},
         )
+    row = _confirm_landed(client, resp, repo=repo, pr=pr, body=composed, identity=identity,
+                          edited_id=existing["id"] if existing else None)
+    _confirm_head_unmoved(client, repo=repo, pr=pr, live=live, identity=identity)
+    return f"{'edited' if existing else 'posted'}: {row.get('html_url') or ''} ({summary})"
+
+
+def _post_private_verdict(
+    client: httpx.Client, *, repo: str, pr: int, lens: str, composed: str, verdict: str,
+    live: str, identity: Identity, dry_run: bool,
+) -> str:
+    """Store the full text privately, confirm it, then post only the stub.
+
+    Always a new comment, never an edit: an earlier public verdict edited in
+    place would keep its text in the comment's edit history.
+    """
+    stub, digest = private_stub_for(composed, lens=lens, head=live, verdict=verdict)
+    check_author_admitted(identity, stub)
+    summary = (
+        f"lens={lens} head={live} verdict={verdict} as {identity.login} ({identity.via}); "
+        f"private-review sha256 {digest}"
+    )
+    if dry_run:
+        return f"dry run: would store the full verdict privately and create a stub comment: {summary}"
+    try:
+        _entity_id, stored = private_review.store_private_verdict(
+            repo=repo, pr=pr, head=live, lens=lens, agent=_agent_for(lens),
+            verdict=verdict, body=composed,
+        )
+    except private_review.PrivateReviewError as exc:
+        raise Refusal(f"{exc}; nothing posted") from None
+    if stored != digest:
+        raise Refusal("the private record's hash differs from the body's; nothing posted")
+    resp = client.post(
+        f"{GITHUB_API}/repos/{repo}/issues/{pr}/comments",
+        headers=_headers(identity),
+        json={"body": stub},
+    )
+    row = _confirm_landed(client, resp, repo=repo, pr=pr, body=stub, identity=identity, edited_id=None)
+    _confirm_head_unmoved(client, repo=repo, pr=pr, live=live, identity=identity)
+    return f"posted private-review stub: {row.get('html_url') or ''} ({summary})"
+
+
+def _confirm_landed(
+    client: httpx.Client, resp, *, repo: str, pr: int, body: str, identity: Identity,
+    edited_id: int | None,
+) -> dict:
+    """Read the written comment back; refuse unless it is exactly what was sent."""
     if resp.status_code >= 400:
         raise Refusal(f"posting failed (HTTP {resp.status_code}); nothing is known to have landed")
     landed = resp.json() or {}
     comment_id = landed.get("id")
-    if type(comment_id) is not int or comment_id <= 0 or (existing and comment_id != existing["id"]):
+    if type(comment_id) is not int or comment_id <= 0 or (edited_id and comment_id != edited_id):
         raise Refusal("posted, but the response has no matching positive integer comment id; verify by hand")
     # Read back; the write's own response is not proof it landed as sent.
     check = client.get(
@@ -409,7 +528,7 @@ def post_verdict(
     row = check.json() or {}
     if (
         type(row.get("id")) is not int or row["id"] != comment_id
-        or str(row.get("body") or "") != composed
+        or str(row.get("body") or "") != body
         or str((row.get("user") or {}).get("login") or "").casefold() != identity.login.casefold()
         or not isinstance(row.get("html_url"), str)
         or re.fullmatch(
@@ -418,6 +537,10 @@ def post_verdict(
         ) is None
     ):
         raise Refusal("posted, but the read-back does not match what was sent; verify by hand")
+    return row
+
+
+def _confirm_head_unmoved(client: httpx.Client, *, repo: str, pr: int, live: str, identity: Identity) -> None:
     # A push between the first read and the post would leave the verdict on a head
     # the PR has moved past: say so rather than report a clean post.
     again = _fetch_pr(client, repo, pr, identity)
@@ -429,7 +552,6 @@ def post_verdict(
             "pinned to the older head and does not cover the new one. Re-run the lens on the "
             "new head"
         )
-    return f"{'edited' if existing else 'posted'}: {row.get('html_url') or ''} ({summary})"
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────

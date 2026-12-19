@@ -1,0 +1,349 @@
+"""Tests for lib/daemon_runtime/private_review.py: the private-review flag
+lookup and the private verdict record.
+
+Every Neotoma call is a fake passed as ``request`` (or the module's default
+transport, replaced). Nothing here reaches a network.
+
+Run: pytest lib/daemon_runtime/test_private_review.py -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from lib.daemon_runtime import private_review as pr_mod
+
+REPO = "owner/app"
+PR = 12
+HEAD = "b" * 40
+BODY = "<!-- review:arch commit=" + HEAD + " -->\nfull reviewer text\n"
+
+
+def _task(*, repo=REPO, pr=PR, tags=("private-review",)):
+    snap = {"repository": repo, "pr_number": pr}
+    if tags is not None:
+        snap["tags"] = list(tags) if isinstance(tags, tuple) else tags
+    return {"entity_id": "ent_flag", "snapshot": snap}
+
+
+def _answer(rows, **extra):
+    data = {"entities": rows, "total": len(rows), **extra}
+    return pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data)
+
+
+# ── the flag lookup ─────────────────────────────────────────────────────────
+
+
+def test_flag_task_with_integer_pr_number_is_private():
+    answer = _answer([_task(pr=PR)])
+    assert answer.status == pr_mod.PRIVATE
+    assert not answer.may_post_reviewer_text
+
+
+def test_flag_task_with_string_pr_number_is_private():
+    assert _answer([_task(pr=str(PR))]).status == pr_mod.PRIVATE
+
+
+def test_no_flag_task_is_public():
+    answer = _answer([])
+    assert answer.status == pr_mod.PUBLIC
+    assert answer.may_post_reviewer_text
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _task(repo="owner/app2"),
+        _task(repo="Owner/App"),
+        _task(pr=PR + 1),
+        _task(pr=str(PR) + "0"),
+        _task(pr="0" + str(PR)),
+        _task(pr=" 12"),
+        _task(tags=("Private-Review",)),
+        _task(tags=("private-review-later",)),
+        _task(tags=("other",)),
+        _task(tags=None),
+    ],
+)
+def test_only_an_exact_match_flags(row):
+    """Another repository, another PR, a near-miss tag: not this PR's flag."""
+    assert _answer([row]).status == pr_mod.PUBLIC
+
+
+def test_query_asks_for_both_pr_number_spellings():
+    seen = []
+
+    def request(method, path, body=None, **_kw):
+        seen.append((method, path, body))
+        return {"entities": [], "total": 0}
+
+    pr_mod.private_review_status(REPO, PR, request=request)
+    method, path, body = seen[0]
+    assert (method, path) == ("POST", "/entities/query")
+    assert body["entity_type"] == "task"
+    filters = body["snapshot_filters"]
+    assert filters["repository"] == {"op": "eq", "value": REPO}
+    assert filters["pr_number"] == {"op": "in", "value": [PR, str(PR)]}
+
+
+def test_lookup_error_is_unknown():
+    def request(*_a, **_k):
+        raise TimeoutError("slow")
+
+    answer = pr_mod.private_review_status(REPO, PR, request=request)
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_missing_neotoma_configuration_is_unknown(monkeypatch):
+    """The real default transport, with no Neotoma configured: unknown, and
+    no network call is attempted."""
+    monkeypatch.delenv("NEOTOMA_BASE_URL", raising=False)
+    monkeypatch.delenv("NEOTOMA_BEARER_TOKEN", raising=False)
+    assert pr_mod.private_review_status(REPO, PR).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,
+        [],
+        {"total": 0},
+        {"entities": "nope", "total": 0},
+        {"entities": [], "total": 1},
+        {"entities": [], "total": "0"},
+        {"entities": [], "total": 0, "next_cursor": "abc"},
+        {"entities": [], "has_more": True},
+        {"entities": [], "has_more": "no"},
+        {"entities": [{"snapshot": {"repository": "x/y", "pr_number": 1}}] * pr_mod.QUERY_LIMIT},
+        {"entities": ["not a row"], "total": 1},
+    ],
+)
+def test_truncated_or_malformed_result_is_unknown(data):
+    answer = pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data)
+    assert answer.status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # A flag task returned without its snapshot: its fields are unread.
+        {"entity_id": "ent_flag", "repository": REPO, "pr_number": PR,
+         "tags": ["private-review"]},
+        {"entity_id": "ent_flag"},
+        {"entity_id": "ent_flag", "snapshot": None},
+        {"entity_id": "ent_flag", "snapshot": "private-review"},
+        {"entity_id": "ent_flag", "snapshot": ["private-review"]},
+        {"entity_id": "ent_flag", "snapshot": {"snapshot": None}},
+        {"entity_id": "ent_flag", "snapshot": {"pr_number": PR, "tags": ["private-review"]}},
+        {"entity_id": "ent_flag", "snapshot": {"repository": REPO, "tags": ["private-review"]}},
+        {"entity_id": "ent_flag", "snapshot": {"repository": None, "pr_number": PR}},
+        {"entity_id": "ent_flag", "snapshot": {}},
+    ],
+)
+def test_a_row_without_a_well_formed_snapshot_is_unknown(row):
+    """A returned row whose snapshot is missing, not an object, or lacks the
+    repository or PR number was not read, so it cannot vouch for public."""
+    answer = _answer([row])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_a_malformed_row_among_well_formed_ones_is_unknown():
+    assert _answer([_task(tags=("other",)), {"entity_id": "x"}]).status == pr_mod.UNKNOWN
+
+
+def test_well_formed_rows_keep_their_answer():
+    assert _answer([_task(tags=("other",))]).status == pr_mod.PUBLIC
+    assert _answer([_task(tags=None)]).status == pr_mod.PUBLIC
+    assert _answer([_task()]).status == pr_mod.PRIVATE
+    nested = {"entity_id": "ent_flag", "snapshot": {"snapshot": {
+        "repository": REPO, "pr_number": PR, "tags": ["private-review"]}}}
+    assert _answer([nested]).status == pr_mod.PRIVATE
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ["other", 7],
+        ["other", None],
+        [["private-review"]],
+        ["other", {"tag": "private-review"}],
+        ["private-review", None],
+        {"tags": ["private-review"]},
+        7,
+        "private-review",
+        True,
+    ],
+    ids=["non-string-element", "none-element", "nested-list", "dict-element",
+         "flag-beside-malformed-element", "dict", "number", "string", "bool"],
+)
+def test_malformed_tags_on_a_matching_task_is_unknown(tags):
+    """Every element of a matching task's tags must be a string; any other
+    shape was not read with confidence and withholds publication."""
+    answer = _answer([_task(tags=tags)])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_empty_tags_on_a_matching_task_is_public():
+    assert _answer([_task(tags=[])]).status == pr_mod.PUBLIC
+
+
+@pytest.mark.parametrize(
+    "pr_number",
+    [True, False, 12.0, None, [12], {"n": 12}],
+    ids=["true", "false", "float", "none", "list", "dict"],
+)
+def test_malformed_pr_number_is_unknown(pr_number):
+    """A PR number that is neither an integer nor a string cannot be compared
+    with confidence, so it cannot vouch for public."""
+    row = {"entity_id": "ent_flag", "snapshot": {
+        "repository": REPO, "pr_number": pr_number, "tags": ["private-review"]}}
+    assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("repository", [7, ["owner/app"], {"r": "owner/app"}, True])
+def test_malformed_repository_is_unknown(repository):
+    row = {"entity_id": "ent_flag", "snapshot": {
+        "repository": repository, "pr_number": PR, "tags": ["private-review"]}}
+    assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("cursor", [0, False, [], {}, ["abc"], 1])
+def test_malformed_next_cursor_is_unknown(cursor):
+    assert _answer([], next_cursor=cursor).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("cursor", [None, ""])
+def test_an_absent_next_cursor_keeps_the_answer(cursor):
+    assert _answer([], next_cursor=cursor).status == pr_mod.PUBLIC
+
+
+def test_flag_found_among_unrelated_rows():
+    rows = [_task(tags=("other",)), _task(repo="x/y"), _task()]
+    assert _answer(rows).status == pr_mod.PRIVATE
+
+
+@pytest.mark.parametrize("repo,pr", [("not-a-repo", PR), (REPO, 0), (REPO, "12"), (REPO, True)])
+def test_bad_inputs_are_unknown_without_a_lookup(repo, pr):
+    def request(*_a, **_k):
+        raise AssertionError("no lookup for a malformed target")
+
+    assert pr_mod.private_review_status(repo, pr, request=request).status == pr_mod.UNKNOWN
+
+
+# ── the private record ─────────────────────────────────────────────────────
+
+
+class _Store:
+    """A fake Neotoma that keeps what /store received and serves it back."""
+
+    def __init__(self, *, store_result=None, readback=None, fail=None):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.stored: dict | None = None
+        self.store_result = store_result
+        self.readback = readback
+        self.fail = fail
+
+    def __call__(self, method, path, body=None, **_kw):
+        self.calls.append((method, path, body))
+        if self.fail == (method, path):
+            raise ConnectionError("down")
+        if method == "POST" and path == "/store":
+            self.stored = dict(body["entities"][0])
+            if self.store_result is not None:
+                return self.store_result
+            return {"entities": [{"entity_id": "ent_private", "observation_index": 0}]}
+        if method == "GET" and path == "/entities/ent_private":
+            if self.readback is not None:
+                return self.readback
+            snap = {k: v for k, v in self.stored.items() if k != "entity_type"}
+            return {"entity_id": "ent_private", "snapshot": snap}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+def _store(fake):
+    return pr_mod.store_private_verdict(
+        repo=REPO, pr=PR, head=HEAD, lens="arch", agent="waxwing",
+        verdict="signed_off", body=BODY, request=fake,
+    )
+
+
+def test_store_writes_existing_type_and_confirms_text_and_hash():
+    fake = _Store()
+    entity_id, digest = _store(fake)
+    assert entity_id == "ent_private"
+    assert digest == hashlib.sha256(BODY.encode("utf-8")).hexdigest()
+    assert fake.stored["entity_type"] == "pr_review"
+    assert fake.stored["content"] == BODY
+    assert fake.stored["repository"] == REPO and fake.stored["pr_number"] == PR
+    assert fake.stored["head_sha"] == HEAD and fake.stored["review_lens"] == "arch"
+    assert fake.stored["finding_ids"] == [pr_mod.SHA256_FINDING_PREFIX + digest]
+    assert [c[:2] for c in fake.calls] == [("POST", "/store"), ("GET", "/entities/ent_private")]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"entities": [{"entity_id": "ent_private"}], "unknown_fields_count": 1},
+        {"entities": [{"entity_id": "ent_private", "unknown_fields": ["x"]}]},
+        {"success": False},
+        {"entities": []},
+        {"entities": [{"entity_id": "a"}, {"entity_id": "b"}]},
+        "not a dict",
+    ],
+)
+def test_store_refuses_a_partial_or_lossy_write(result):
+    with pytest.raises(pr_mod.PrivateReviewError):
+        _store(_Store(store_result=result))
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        {"snapshot": {"content": BODY + "x"}},
+        {"snapshot": None},
+        "nope",
+    ],
+)
+def test_store_refuses_a_readback_that_differs(readback):
+    with pytest.raises(pr_mod.PrivateReviewError):
+        _store(_Store(readback=readback))
+
+
+def test_store_refuses_a_readback_missing_the_hash():
+    fake = _Store()
+
+    def request(method, path, body=None, **kw):
+        out = fake(method, path, body, **kw)
+        if method == "GET":
+            out["snapshot"]["finding_ids"] = []
+        return out
+
+    with pytest.raises(pr_mod.PrivateReviewError):
+        _store(request)
+
+
+@pytest.mark.parametrize("where", [("POST", "/store"), ("GET", "/entities/ent_private")])
+def test_store_transport_failure_raises(where):
+    with pytest.raises(pr_mod.PrivateReviewError):
+        _store(_Store(fail=where))
+
+
+def test_store_refuses_a_short_head():
+    with pytest.raises(pr_mod.PrivateReviewError):
+        pr_mod.store_private_verdict(
+            repo=REPO, pr=PR, head="abc", lens="arch", agent="waxwing",
+            verdict="signed_off", body=BODY, request=_Store(),
+        )
+
+
+def test_a_rerun_sends_the_identical_store_payload():
+    """A crash between store and post is retried as a replay, not a conflict."""
+    first, second = _Store(), _Store()
+    _store(first)
+    _store(second)
+    assert first.calls[0] == second.calls[0]
