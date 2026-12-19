@@ -329,24 +329,29 @@ def test_second_page_failure_or_truncation_is_unknown(second):
     assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.UNKNOWN
 
 
-def test_missing_next_page_cursor_is_unknown():
+@pytest.mark.parametrize("cursor", [None, ""])
+def test_missing_next_page_cursor_is_unknown(cursor):
     rows = [_task(pr=PR + i + 1, tags=("other",))
             for i in range(pr_mod.QUERY_LIMIT)]
     for i, row in enumerate(rows):
         row["entity_id"] = f"ent_{i}"
-    data = {"entities": rows, "total": len(rows) + 1, "has_more": True}
+    data = {"entities": rows, "total": len(rows) + 1, "has_more": True,
+            "next_cursor": cursor}
     assert pr_mod.private_review_status(
         REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
 
 
-def test_complete_pages_with_only_valid_nonmatching_rows_are_public():
+@pytest.mark.parametrize("cursor", [None, ""])
+def test_complete_pages_with_only_valid_nonmatching_rows_are_public(cursor):
     second = {"entities": [_task(pr=PR + 101, tags=("other",))],
-              "total": 101, "has_more": False}
+              "total": 101, "has_more": False, "next_cursor": cursor}
     assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PUBLIC
 
 
-def test_matching_private_flag_on_second_page_is_private():
-    second = {"entities": [_task()], "total": 101, "has_more": False}
+@pytest.mark.parametrize("cursor", [None, ""])
+def test_matching_private_flag_on_second_page_is_private(cursor):
+    second = {"entities": [_task()], "total": 101, "has_more": False,
+              "next_cursor": cursor}
     assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PRIVATE
 
 

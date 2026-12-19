@@ -302,8 +302,9 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
         if has_more is not None and type(has_more) is not bool:
             return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
         next_cursor = data.get("next_cursor")
-        if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
+        if next_cursor is not None and not isinstance(next_cursor, str):
             return Answer(UNKNOWN, "flag lookup returned a malformed cursor")
+        next_cursor = next_cursor or None
         if has_more is False and next_cursor is not None:
             return Answer(UNKNOWN, "flag lookup continuation disagrees with has_more")
         for row in page:
