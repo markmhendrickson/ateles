@@ -465,3 +465,55 @@ def test_store_refuses_a_pr_number_input_that_is_not_a_positive_integer(value):
             verdict="signed_off", body=BODY, request=fake,
         )
     assert fake.calls == []
+
+
+# ── the whole response is validated before any row is classified ───────────
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"entity_id": "x"},
+        "not a row",
+        {"entity_id": "x", "snapshot": {"repository": REPO, "pr_number": "12"}},
+        {"entity_id": "x", "snapshot": {"repository": 7, "pr_number": PR}},
+        _task(tags=["private-review", 7]),
+        _task(repo="x/y", tags=[None]),
+        _task(repo="x/y", tags="private-review"),
+    ],
+    ids=["no-snapshot", "non-dict", "string-pr", "bad-repository",
+         "matching-malformed-tags", "other-row-malformed-tag-element",
+         "other-row-tags-not-a-list"],
+)
+@pytest.mark.parametrize("flag_first", [True, False], ids=["flag-first", "flag-last"])
+def test_a_flag_beside_a_malformed_row_is_unknown_in_either_order(later, flag_first):
+    """A matching flag does not short-circuit the read: a malformed row
+    anywhere in the result makes it UNKNOWN, never a PRIVATE that skipped
+    the rows after the flag."""
+    rows = [_task(), later] if flag_first else [later, _task()]
+    answer = _answer(rows)
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"entities": [_task()], "total": 2},
+        {"entities": [_task()], "total": 0},
+        {"entities": [_task()], "total": True},
+        {"entities": [_task()], "total": 1, "has_more": True},
+        {"entities": [_task()], "total": 1, "has_more": "false"},
+        {"entities": [_task()], "total": 1, "next_cursor": "abc"},
+        {"entities": [_task()]},
+        {"entities": {"0": _task()}, "total": 1},
+        {"entities": (_task(),), "total": 1},
+        {"entities": None, "total": 0},
+    ],
+    ids=["total-above-rows", "total-below-rows", "total-bool", "has-more",
+         "has-more-string", "cursor", "no-completeness-signal",
+         "entities-dict", "entities-tuple", "entities-none"],
+)
+def test_a_flag_in_an_inconsistent_envelope_is_unknown(data):
+    answer = pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data)
+    assert answer.status == pr_mod.UNKNOWN

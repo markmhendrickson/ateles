@@ -231,6 +231,10 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
     want = normalize_repository(repo)
     if want is None:
         return Answer(UNKNOWN, "repository is not owner/name")
+    # Validate every row before classifying any of them: a matching flag
+    # followed by a malformed row is still an incomplete read, so it must be
+    # UNKNOWN rather than a short-circuited PRIVATE.
+    checked: list[tuple[str, dict, list[str]]] = []
     for row in rows:
         snap = _query_row_snapshot(row)
         if snap is None:
@@ -238,13 +242,15 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         stored = normalize_repository(snap.get("repository"))
         if stored is None:
             return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
-        if stored != want or not _pr_matches(snap.get("pr_number"), pr):
-            continue  # exact match only
         tags = snap.get("tags")
         if tags is None:
-            continue
-        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
-            return Answer(UNKNOWN, "a task for this PR carries a malformed tags field")
+            tags = []
+        elif not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed tags field")
+        checked.append((stored, snap, tags))
+    for stored, snap, tags in checked:
+        if stored != want or not _pr_matches(snap.get("pr_number"), pr):
+            continue  # exact match only
         if PRIVATE_REVIEW_TAG in tags:
             return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {want}#{pr}")
     return Answer(PUBLIC, "no private-review task names this PR")
