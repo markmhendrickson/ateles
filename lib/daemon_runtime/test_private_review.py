@@ -42,8 +42,10 @@ def test_flag_task_with_integer_pr_number_is_private():
     assert not answer.may_post_reviewer_text
 
 
-def test_flag_task_with_string_pr_number_is_private():
-    assert _answer([_task(pr=str(PR))]).status == pr_mod.PRIVATE
+def test_flag_task_with_string_pr_number_is_unknown():
+    """A numeric-looking string is not compared as a number: the flag's shape
+    is unexpected, so the lookup withholds posting rather than reading public."""
+    assert _answer([_task(pr=str(PR))]).status == pr_mod.UNKNOWN
 
 
 def test_no_flag_task_is_public():
@@ -58,9 +60,6 @@ def test_no_flag_task_is_public():
         _task(repo="owner/app2"),
         _task(repo="Owner/App"),
         _task(pr=PR + 1),
-        _task(pr=str(PR) + "0"),
-        _task(pr="0" + str(PR)),
-        _task(pr=" 12"),
         _task(tags=("Private-Review",)),
         _task(tags=("private-review-later",)),
         _task(tags=("other",)),
@@ -194,12 +193,13 @@ def test_empty_tags_on_a_matching_task_is_public():
 
 @pytest.mark.parametrize(
     "pr_number",
-    [True, False, 12.0, None, [12], {"n": 12}],
-    ids=["true", "false", "float", "none", "list", "dict"],
+    [True, False, 12.0, None, [12], {"n": 12}, "12", "120", "012", " 12"],
+    ids=["true", "false", "float", "none", "list", "dict", "str", "str-near",
+         "str-zero", "str-space"],
 )
 def test_malformed_pr_number_is_unknown(pr_number):
-    """A PR number that is neither an integer nor a string cannot be compared
-    with confidence, so it cannot vouch for public."""
+    """A PR number that is not a strict integer cannot be compared with
+    confidence, so it cannot vouch for public."""
     row = {"entity_id": "ent_flag", "snapshot": {
         "repository": REPO, "pr_number": pr_number, "tags": ["private-review"]}}
     assert _answer([row]).status == pr_mod.UNKNOWN
@@ -227,7 +227,10 @@ def test_flag_found_among_unrelated_rows():
     assert _answer(rows).status == pr_mod.PRIVATE
 
 
-@pytest.mark.parametrize("repo,pr", [("not-a-repo", PR), (REPO, 0), (REPO, "12"), (REPO, True)])
+@pytest.mark.parametrize(
+    "repo,pr",
+    [("not-a-repo", PR), (REPO, 0), (REPO, "12"), (REPO, True), (REPO, 12.0), (REPO, None)],
+)
 def test_bad_inputs_are_unknown_without_a_lookup(repo, pr):
     def request(*_a, **_k):
         raise AssertionError("no lookup for a malformed target")
@@ -347,3 +350,62 @@ def test_a_rerun_sends_the_identical_store_payload():
     _store(first)
     _store(second)
     assert first.calls[0] == second.calls[0]
+
+
+# ── strict integer PR numbers on every read-back comparison ────────────────
+# PR 1 is where a boolean slips through: ``True == 1`` in Python.
+
+NOT_AN_INT = [True, "1", 1.0, None]
+NOT_AN_INT_IDS = ["bool-true", "str", "float", "none"]
+
+
+@pytest.mark.parametrize("value", NOT_AN_INT, ids=NOT_AN_INT_IDS)
+def test_pr_matches_requires_a_strict_integer(value):
+    assert pr_mod._pr_matches(1, 1)
+    assert not pr_mod._pr_matches(value, 1)
+    assert not pr_mod._pr_matches(1, value)
+
+
+@pytest.mark.parametrize("value", NOT_AN_INT, ids=NOT_AN_INT_IDS)
+def test_flag_row_for_pr_1_with_a_non_integer_number_is_unknown(value):
+    row = {"entity_id": "ent_flag", "snapshot": {
+        "repository": REPO, "pr_number": value, "tags": ["private-review"]}}
+    answer = pr_mod.private_review_status(
+        REPO, 1, request=lambda *a, **k: {"entities": [row], "total": 1})
+    assert answer.status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("value", NOT_AN_INT, ids=NOT_AN_INT_IDS)
+def test_store_refuses_a_readback_pr_number_that_is_not_a_strict_integer(value):
+    fake = _Store()
+
+    def request(method, path, body=None, **kw):
+        out = fake(method, path, body, **kw)
+        if method == "GET":
+            out["snapshot"]["pr_number"] = value
+        return out
+
+    with pytest.raises(pr_mod.PrivateReviewError, match="pr_number"):
+        pr_mod.store_private_verdict(
+            repo=REPO, pr=1, head=HEAD, lens="arch", agent="waxwing",
+            verdict="signed_off", body=BODY, request=request,
+        )
+
+
+def test_store_accepts_an_integer_readback_for_pr_1():
+    entity_id, _digest = pr_mod.store_private_verdict(
+        repo=REPO, pr=1, head=HEAD, lens="arch", agent="waxwing",
+        verdict="signed_off", body=BODY, request=_Store(),
+    )
+    assert entity_id == "ent_private"
+
+
+@pytest.mark.parametrize("value", NOT_AN_INT + [0], ids=NOT_AN_INT_IDS + ["zero"])
+def test_store_refuses_a_pr_number_input_that_is_not_a_positive_integer(value):
+    fake = _Store()
+    with pytest.raises(pr_mod.PrivateReviewError, match="PR number"):
+        pr_mod.store_private_verdict(
+            repo=REPO, pr=value, head=HEAD, lens="arch", agent="waxwing",
+            verdict="signed_off", body=BODY, request=fake,
+        )
+    assert fake.calls == []
