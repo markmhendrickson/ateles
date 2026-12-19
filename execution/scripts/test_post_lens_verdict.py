@@ -887,3 +887,36 @@ def test_private_sink_rereads_the_flag_before_posting_the_stub(monkeypatch, tmp_
     assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
     assert client.writes == []
     assert len(_queries(neotoma)) == 2
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"entity_id": "ent_bad"},
+        {"entity_id": "ent_bad", "snapshot": {"repository": REPO, "pr_number": PR,
+                                              "tags": ["private-review", 7]}},
+    ],
+    ids=["malformed-row", "malformed-matching-tags"],
+)
+@pytest.mark.parametrize("flag_first", [True, False], ids=["flag-first", "flag-last"])
+def test_a_flag_beside_a_malformed_row_posts_and_stores_nothing(
+    monkeypatch, tmp_path, malformed, flag_first,
+):
+    """The same complete response at the first read and at the sink: a matching
+    flag with a malformed row in either order is UNKNOWN, so neither the full
+    verdict nor a stub reaches GitHub and no private record is stored."""
+    client = _Client()
+    inner = _Neotoma(client, flag_pr=PR)
+
+    def neotoma(method, path, body=None, **kw):
+        data = inner(method, path, body, **kw)
+        if (method, path) == ("POST", "/entities/query"):
+            rows = list(data["entities"])
+            rows = rows + [malformed] if flag_first else [malformed] + rows
+            data = {"entities": rows, "total": len(rows)}
+        return data
+
+    monkeypatch.setattr(private_review, "_default_request", neotoma)
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert inner.stored is None
