@@ -153,7 +153,7 @@ This is the mechanism that makes future runs better and cheaper. It is not optio
 
 **Before transcribing**, retrieve prior `transcription_profile` entities matching this recording's signature and apply their lessons:
 
-- Signature fields: `capture_method`, `channel_layout`, `device_notes`, `engine`, `model_id`, `language`, and `participant_signature` (sorted contact entity ids, when known).
+- Signature fields: `capture_method`, `channel_layout`, `device_notes`, `engine`, `model_id`, `language_used`, and `participant_signature` (sorted eligible contact entity ids, when known).
 - Retrieve via `retrieve_entities` on `transcription_profile` filtered by `capture_method` + `channel_layout`, and separately by `participant_signature`.
 - Apply every `lesson` whose `applies_when` matches the current recording — e.g. "this participant's audio is low-gain; multichannel mislabels their turns as system audio; force `--mic-file` merge instead", or "auto-detect labels this recurring bilingual meeting as the wrong language; pass `--language <code>`".
 - If a prior profile records that a specific expensive operation was **useless** for this signature (e.g. frame extraction on an audio-only call, diarization on a solo memo), skip it and note that you did.
@@ -604,7 +604,7 @@ Render the `🧠 Neotoma` section per the display rule, grouping Created / Updat
 
 Phases 1–6b are sequential — everything downstream depends on preserved source, a transcript, resolved identities, and completed graph reconciliation. At standard and deep depth, dispatch Phases 7 and 8 as parallel subagents after Phase 6b (topic sub-analyses fan out one per topic). Phase 9 follows their results because its inquiry set uses their open threads and falsifiable claims; independent inquiries may run in parallel. Phase 10 reconciles Phase 5 action items plus any recommendations from Phases 7–9 after those phases finish. At quick depth, skip Phases 7–9 and run Phase 10 from Phase 5 action items directly after Phase 6b. Phase 11 follows the initial Phase 10 pass; reconcile its additional actions, then run Phases 12–13 and their companion tasks.
 
-When the run has no subagent or web tools (the Tyto daemon run has neither), run Phases 5–11 sequentially on the main thread and treat Phase 9 as `--no-research`: store each inquiry with `status: open` and list them as unresearched in the report.
+When the run has no subagent or web tools (the Tyto daemon run has neither), run the phases selected by depth sequentially on the main thread. At standard or deep depth, treat Phase 9 as `--no-research`: store each inquiry with `status: open` and list them as unresearched in the report. At quick depth, skip Phases 7–9 but still run Phase 10 from Phase 5 action items.
 
 Do not fan out beyond the depth caps — `standard` means 3 topics and 5 inquiries, and exceeding it quietly is the same failure as truncating it quietly.
 
