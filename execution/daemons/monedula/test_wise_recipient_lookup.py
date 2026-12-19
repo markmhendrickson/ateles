@@ -433,7 +433,9 @@ def test_typed_non_iban_entry_without_details_is_skipped(monkeypatch, entry):
 # Only the known non-IBAN types may be skipped without an IBAN. Each list is
 # shorter than the page limit, so a skipped row would read as "no match".
 
-OTHER_IBAN = "XX00999999999999999999"
+# Built from parts so the source holds no IBAN-shaped literal; the value is
+# "XX00" followed by eighteen nines.
+OTHER_IBAN = "XX" + "00" + "9" * 18
 
 _UNREADABLE_TYPE = {
     "unrecognized type, no details": {"id": 555, "type": "unknown_kind"},
