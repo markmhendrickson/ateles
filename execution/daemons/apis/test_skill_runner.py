@@ -7564,3 +7564,58 @@ def test_dispatch_attribution_inherits_and_overrides_task_id():
     # explicit kwarg overrides the inherited attribution.
     assert inherited == ("ent_parent", "") and same == ("ent_parent", "")
     assert overridden == ("ent_other", "")
+
+
+# ── run_skill's Fly call site: brief injected, or refused before launch ───────
+
+
+def _fly_task_run(monkeypatch, snapshot, **kw):
+    from lib.daemon_runtime import gating
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: snapshot)
+    for name in ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID"):
+        monkeypatch.delenv(name, raising=False)
+    fake = test_fly_runner._claude_fake()
+    executor, _, _ = test_fly_runner.make_executor(
+        fake, record={"exit_code": 0, "stdout": "done\n"})
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    return fake, test_fly_runner._once(
+        runner="fly", repository="owner/repo", github_token="",
+        task_entity_id="ent_task", **kw)
+
+
+@pytest.mark.parametrize("snapshot", [None, {}, {"due_date": "2026-12-20"}])
+def test_fly_no_reads_job_without_brief_is_refused_before_launch(
+    fly_env, seam, claude_login, monkeypatch, snapshot,
+):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        fake, result = _fly_task_run(monkeypatch, snapshot)
+    assert not result.ok and "none could be built" in (result.error or "")
+    assert fake.stored == [] and fake.requests == []  # no machine touched
+    assert spawned == []  # no local fallback
+
+
+def test_fly_task_id_conflict_is_refused_before_launch(fly_env, seam, claude_login, monkeypatch):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        fake, result = _fly_task_run(monkeypatch, {"title": "Do the work"},
+                                     env_extra={"TASK_ID": "ent_other"})
+    assert not result.ok and "disagree" in (result.error or "")
+    assert fake.stored == [] and fake.requests == []
+    assert spawned == []
+
+
+def test_fly_no_reads_job_carries_the_brief_to_the_machine(
+    fly_env, seam, claude_login, monkeypatch,
+):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        fake, result = _fly_task_run(monkeypatch, {"title": "Do the neutral work"})
+    assert result.ok, result.error
+    assert spawned == []
+    assert fake.stored
+    configs = [json.loads(r.content) for r in fake.requests
+               if r.method == "POST" and r.content and b"/run/job/stdin" in r.content]
+    stdin = test_fly_runner._files(configs[-1])["/run/job/stdin"].decode()
+    assert "<<<TASK_BRIEF_DATA>>>" in stdin and "Do the neutral work" in stdin
