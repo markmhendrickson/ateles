@@ -1,4 +1,4 @@
-"""Fixture tests for the daily Withings import (execution/daemons/health-import/).
+"""Fixture tests for the daily Withings scale import (execution/daemons/health-import/).
 
 They live here, not beside the job, so the existing ``execution/scripts`` CI
 step runs them. The job's folder name has a hyphen, so its modules are loaded
@@ -59,8 +59,8 @@ def _epoch(dt: datetime) -> int:
 
 
 def api_payload(days: int = DAYS, end: datetime = NOW) -> dict[str, Any]:
-    """Synthetic API-shaped data: one scale reading, workout and night per day."""
-    groups, workouts, sleep = [], [], []
+    """Synthetic API-shaped data: one scale reading per day."""
+    groups = []
     for i in range(days):
         day = (end - timedelta(days=days - i)).replace(hour=7, minute=30, second=0, microsecond=0)
         groups.append(
@@ -75,22 +75,7 @@ def api_payload(days: int = DAYS, end: datetime = NOW) -> dict[str, Any]:
                 ],
             }
         )
-        workouts.append(
-            {
-                "category": 1,
-                "startdate": _epoch(day + timedelta(hours=10)),
-                "enddate": _epoch(day + timedelta(hours=11)),
-                "data": {"calories": 100.5 + i, "steps": 3000 + i, "distance": 2000.0 + i},
-            }
-        )
-        sleep.append(
-            {
-                "startdate": _epoch(day - timedelta(hours=8)),
-                "enddate": _epoch(day - timedelta(minutes=30)),
-                "data": {"lightsleepduration": 14000 + i, "deepsleepduration": 5000, "hr_average": 55},
-            }
-        )
-    return {"measuregrps": groups, "workouts": workouts, "sleep": sleep}
+    return {"measuregrps": groups}
 
 
 class FakeNeotoma:
@@ -175,7 +160,7 @@ class FakeAlerter:
 
 
 class FakeWithings:
-    """Fake transport: a token endpoint that rotates, and the three data endpoints."""
+    """Fake transport: a token endpoint that rotates, and the scale endpoint."""
 
     def __init__(self, payload: dict[str, Any], token_file: Path | None = None, refresh_ok: bool = True,
                  secret_tag: str = "") -> None:
@@ -209,12 +194,8 @@ class FakeWithings:
         self.data_calls += 1
         if self.data_calls == 1 and self.token_file is not None:
             self.tokens_on_disk_at_first_data_call = json.loads(self.token_file.read_text())
-        if url == hi.MEASURE_URL:
+        if url == hi.MEASURE_URL and params.get("action") == "getmeas":
             return {"status": 0, "body": {"measuregrps": self.payload["measuregrps"], "more": 0}}
-        if params.get("action") == "getworkouts":
-            return {"status": 0, "body": {"series": self.payload["workouts"], "more": False}}
-        if params.get("action") == "getsummary":
-            return {"status": 0, "body": {"series": self.payload["sleep"], "more": False}}
         raise AssertionError("unexpected endpoint")
 
 
@@ -257,36 +238,6 @@ def unique_rows(payload: dict[str, Any]) -> int:
 
 
 def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
-    start = datetime(2026, 3, 1, 7, 0, tzinfo=timezone.utc)  # 08:00 local (UTC+1 in winter)
-    api_workout = {
-        "category": 1,
-        "startdate": _epoch(start),
-        "enddate": _epoch(start + timedelta(minutes=45)),
-        "data": {"calories": 120.5, "steps": 4100, "distance": 3200.0, "unknown_field": 7},
-    }
-    csv_workout = {
-        "from": "2026-03-01T08:00:00+01:00",
-        "to": "2026-03-01T08:45:00+01:00",
-        "Activity type": "Walk",
-        "Data": json.dumps({"calories": 120.5, "steps": 4100, "distance": 3200}),
-    }
-    assert wm.activity_from_api(api_workout, TZ) == wm.activity_from_csv(csv_workout, TZ)
-
-    api_sleep = {
-        "startdate": _epoch(datetime(2026, 2, 28, 22, 30, tzinfo=timezone.utc)),
-        "enddate": _epoch(datetime(2026, 3, 1, 6, 15, tzinfo=timezone.utc)),
-        "data": {"lightsleepduration": 14400, "deepsleepduration": 5400, "remsleepduration": 6000,
-                 "wakeupduration": 900, "wakeupcount": 2, "hr_average": 54, "hr_min": 48, "hr_max": 70},
-    }
-    csv_sleep = {
-        "from": "2026-02-28T23:30:00+01:00",
-        "to": "2026-03-01T07:15:00+01:00",
-        "light (s)": "14400", "deep (s)": "5400", "rem (s)": "6000", "awake (s)": "900",
-        "wake up": "2", "Average heart rate": "54", "Heart rate (min)": "48", "Heart rate (max)": "70",
-        "Snoring (s)": "",
-    }
-    assert wm.sleep_from_api(api_sleep, TZ) == wm.sleep_from_csv(csv_sleep, TZ)
-
     api_scale = {
         "date": _epoch(datetime(2026, 3, 1, 6, 30, tzinfo=timezone.utc)),
         "measures": [{"type": 1, "value": 72350, "unit": -3}, {"type": 8, "value": 1510, "unit": -2},
@@ -303,11 +254,7 @@ def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
 def test_record_key_formats():
     rows = hi.rows_from_api(api_payload(days=1), TZ)
     by_type = {r["entity_type"]: r for r in rows}
-    assert by_type[wm.EXERCISE]["record_key"].startswith("withings:activity:")
-    assert by_type[wm.EXERCISE]["record_key"].count("|") == 2
-    assert by_type[wm.EXERCISE]["record_key"].endswith("|Walk")
-    assert by_type[wm.SLEEP]["record_key"].startswith("withings:sleep:")
-    assert by_type[wm.SLEEP]["record_key"].count("|") == 1
+    assert set(by_type) == {wm.SUMMARY, wm.BODY}
     assert by_type[wm.SUMMARY]["record_key"].startswith("withings:other:")
     body = by_type[wm.BODY]
     assert "record_key" not in body
@@ -337,7 +284,7 @@ def test_first_run_writes_everything_and_second_run_writes_zero(tmp_path, capsys
 
 
 def test_crash_after_batch_resumes_at_next_batch_without_duplicates(tmp_path):
-    payload = api_payload()
+    payload = api_payload(days=120)  # two rows per reading: enough for 4+ batches
     batches = hi.make_batches(hi.rows_from_api(payload, TZ))
     assert len(batches) >= 4
     crash_id = hi.batch_id(batches[2])
@@ -598,15 +545,17 @@ def test_later_runs_ask_withings_for_updates_since_last_success(tmp_path):
     second = Recording(api_payload(days=2))
     assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=second, now=later), dry_run=False) == 0
     expected = int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
-    assert [p.get("lastupdate") for p in second.params] == [expected] * 3
+    assert [p.get("lastupdate") for p in second.params] == [expected]
 
 
 def test_unexpected_error_is_counted_and_logged_by_type_only(tmp_path, capsys):
-    payload = api_payload(days=2)
-    payload["workouts"][0]["data"] = ["not", "a", "mapping", CANARY]
+    def broken():
+        raise RuntimeError(CANARY)
+
     alerter = FakeAlerter()
     for _ in range(2):
-        env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(payload), alerter=alerter)
+        env = make_env(tmp_path, None, transport=FakeWithings(api_payload(days=2)), alerter=alerter,
+                       neotoma_factory=broken)
         assert hi.run(env, dry_run=False) == 1
     assert alerter.keys() == [hi.ALERT_REPEATED_FAILURE]
     out = capsys.readouterr()
@@ -766,53 +715,102 @@ def test_body_existence_matches_every_identity_field(tmp_path):
     assert live.existing_keys(wm.BODY, [key]) == {key}
 
 
-# C. An unreadable Withings response never advances last_update.
+# C. An unreadable Withings response never advances the checkpoint.
 
 
-class BadSleepPage(FakeWithings):
-    def __init__(self, payload, sleep_response):
+class ScalePages(FakeWithings):
+    """Answers each scale call with the next scripted response."""
+
+    def __init__(self, payload, responses):
         super().__init__(payload)
-        self.sleep_response = sleep_response
+        self.responses = list(responses)
+        self.offsets: list[Any] = []
 
     def __call__(self, url, params, headers):
-        if url != hi.TOKEN_URL and params.get("action") == "getsummary":
+        if url == hi.MEASURE_URL:
             self.data_calls += 1
-            return self.sleep_response
+            self.offsets.append(params.get("offset"))
+            return self.responses.pop(0)
         return super().__call__(url, params, headers)
 
 
+def _page(groups, **extra):
+    return {"status": 0, "body": {"measuregrps": groups, **extra}}
+
+
+LATER = NOW + timedelta(days=1)
+
+
+def _groups(days: int = 3, end: datetime = LATER) -> list[dict[str, Any]]:
+    return api_payload(days=days, end=end)["measuregrps"]
+
+
 UNREADABLE_PAGES = {
-    "body missing": {"status": 0},
-    "body not an object": {"status": 0, "body": ["series"]},
-    "records missing": {"status": 0, "body": {"more": False}},
-    "records not a list": {"status": 0, "body": {"series": {"startdate": 1}, "more": False}},
-    "record not an object": {"status": 0, "body": {"series": ["night"], "more": False}},
+    "body missing": [{"status": 0}],
+    "body not an object": [{"status": 0, "body": ["measuregrps"]}],
+    "records missing": [{"status": 0, "body": {"more": 0}}],
+    "records null": [_page(None, more=0)],
+    "records not a list": [_page({"date": 1}, more=0)],
+    "record not an object": [_page(["reading"], more=0)],
+    "more missing": [_page(_groups())],
+    "more null": [_page(_groups(), more=None)],
+    "more a string": [_page(_groups(), more="0")],
+    "more a float": [_page(_groups(), more=0.0)],
+    "next offset missing": [_page(_groups(), more=1)],
+    "next offset a string": [_page(_groups(), more=1, offset="3")],
+    "next offset not advancing": [_page(_groups(), more=1, offset=0)],
+    "second page more missing": [_page(_groups(), more=1, offset=3), _page([])],
+    "second page records missing": [_page(_groups(), more=1, offset=3), {"status": 0, "body": {"more": 0}}],
 }
 
 
-@pytest.mark.parametrize("page", UNREADABLE_PAGES.values(), ids=UNREADABLE_PAGES.keys())
-def test_unreadable_withings_page_fails_and_keeps_last_update(tmp_path, capsys, page):
-    neo = FakeNeotoma()
+def _first_successful_run(tmp_path, neo) -> bytes:
     assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2))), dry_run=False) == 0
-    before = json.loads((tmp_path / "state" / "state.json").read_text())["last_update"]
-    assert before == int(NOW.timestamp())
+    state_path = tmp_path / "state" / "state.json"
+    assert json.loads(state_path.read_text())["last_update"] == int(NOW.timestamp())
+    return state_path.read_bytes()
+
+
+def _assert_checkpoint_unmoved(tmp_path, before: bytes) -> None:
+    """Every state field is as it was, except the failure counter, which counts this run."""
+    old = json.loads(before)
+    new = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert new["consecutive_failures"] == old["consecutive_failures"] + 1
+    del old["consecutive_failures"], new["consecutive_failures"]
+    assert new == old
+    assert new["last_update"] == int(NOW.timestamp())
+
+
+@pytest.mark.parametrize("responses", UNREADABLE_PAGES.values(), ids=UNREADABLE_PAGES.keys())
+def test_unreadable_withings_page_refuses_and_leaves_the_checkpoint(tmp_path, capsys, responses):
+    neo = FakeNeotoma()
+    before = _first_successful_run(tmp_path, neo)
     calls = len(neo.store_calls)
     capsys.readouterr()
 
-    later = NOW + timedelta(days=1)
-    api = BadSleepPage(api_payload(days=3, end=later), page)
-    assert hi.run(make_env(tmp_path, neo, transport=api, now=later), dry_run=False) == 1
-    assert "reason=withings read failed" in capsys.readouterr().out
+    api = ScalePages({}, responses)
+    assert hi.run(make_env(tmp_path, neo, transport=api, now=LATER), dry_run=False) == 1
+    assert "result=failed reason=withings read failed" in capsys.readouterr().out
+    assert api.responses == [], "the run stopped before every scripted page was read"
     assert len(neo.store_calls) == calls
-    assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == before
+    _assert_checkpoint_unmoved(tmp_path, before)
+
+
+@pytest.mark.parametrize("final", [0, False], ids=["integer", "boolean"])
+def test_paged_read_follows_the_offset_to_the_final_page(tmp_path, final):
+    groups = _groups(days=4)
+    api = ScalePages({}, [_page(groups[:2], more=1, offset=2), _page(groups[2:], more=final, offset=0)])
+    client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
+                               clock=lambda: NOW, seed_refresh_token="seed")
+    assert client.fetch(NOW.date(), NOW) == {"measuregrps": groups}
+    assert api.offsets == [None, 2]
 
 
 def test_genuinely_empty_withings_page_counts_as_empty(tmp_path):
     neo = FakeNeotoma()
-    empty = {"status": 0, "body": {"series": [], "more": False}}
-    api = BadSleepPage(api_payload(days=2), empty)
+    api = ScalePages({}, [_page([], more=0)])
     assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 0
-    assert not [k for (t, k) in neo.rows if t == wm.SLEEP]
+    assert neo.rows == {}
     assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())
 
 
@@ -824,37 +822,8 @@ def _local(stamp: str) -> int:
     return int(datetime.fromisoformat(stamp).replace(tzinfo=TZ).timestamp())
 
 
-def _offset(stamp: str) -> int:
-    return int(datetime.fromisoformat(stamp).timestamp())
-
-
-# Synthetic stored values; the second and third of each cross a daylight-saving change.
-STORED_ACTIVITY = [
-    "withings:activity:2026-01-10T08:00:00+01:00|2026-01-10T08:45:00+01:00|Walk",
-    "withings:activity:2026-03-29T01:30:00+01:00|2026-03-29T03:30:00+02:00|Run",
-    "withings:activity:2026-10-25T02:30:00+02:00|2026-10-25T02:30:00+01:00|Walk",
-]
-STORED_SLEEP = [
-    "withings:sleep:2026-01-09T23:30:00+01:00|2026-01-10T07:15:00+01:00",
-    "withings:sleep:2026-03-28T23:30:00+01:00|2026-03-29T07:15:00+02:00",
-    "withings:sleep:2026-10-24T23:30:00+02:00|2026-10-25T07:15:00+01:00",
-]
+# Synthetic stored values; the second and third cross a daylight-saving change.
 STORED_SCALE_CLOCK = ["2026-01-10 07:30:00", "2026-03-29 03:30:00", "2026-10-25 07:30:00"]
-
-
-@pytest.mark.parametrize("stored", STORED_ACTIVITY)
-def test_activity_key_round_trips_from_stored_shape(stored):
-    start, end, activity = stored.removeprefix("withings:activity:").split("|")
-    category = {v: k for k, v in wm.WORKOUT_CATEGORIES.items()}[activity]
-    workout = {"category": category, "startdate": _offset(start), "enddate": _offset(end), "data": {}}
-    assert wm.activity_from_api(workout, TZ)["record_key"] == stored
-
-
-@pytest.mark.parametrize("stored", STORED_SLEEP)
-def test_sleep_key_round_trips_from_stored_shape(stored):
-    start, end = stored.removeprefix("withings:sleep:").split("|")
-    series = {"startdate": _offset(start), "enddate": _offset(end), "data": {}}
-    assert wm.sleep_from_api(series, TZ)["record_key"] == stored
 
 
 @pytest.mark.parametrize("clock", STORED_SCALE_CLOCK)
@@ -956,19 +925,18 @@ UNREADABLE_GROUPS = {
 @pytest.mark.parametrize("group", UNREADABLE_GROUPS.values(), ids=UNREADABLE_GROUPS.keys())
 def test_unreadable_measure_group_fails_and_keeps_last_update(tmp_path, capsys, group):
     neo = FakeNeotoma()
-    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2))), dry_run=False) == 0
-    before = json.loads((tmp_path / "state" / "state.json").read_text())
+    before = _first_successful_run(tmp_path, neo)
     calls = len(neo.store_calls)
     capsys.readouterr()
 
-    later = NOW + timedelta(days=1)
-    payload = api_payload(days=3, end=later)
+    payload = api_payload(days=3, end=LATER)
     payload["measuregrps"].append(group)
-    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload), now=later), dry_run=False) == 1
-    assert "result=failed reason=" in capsys.readouterr().out
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload), now=LATER), dry_run=False) == 1
+    # A group that is not an object is refused by the page reader; the rest by the mapping.
+    out = capsys.readouterr().out
+    assert "result=failed reason=mapping failed" in out or "result=failed reason=withings read failed" in out
     assert len(neo.store_calls) == calls
-    after = json.loads((tmp_path / "state" / "state.json").read_text())
-    assert after["last_update"] == before["last_update"] and after["consecutive_failures"] == 1
+    _assert_checkpoint_unmoved(tmp_path, before)
 
 
 @pytest.mark.parametrize("group", UNREADABLE_GROUPS.values(), ids=UNREADABLE_GROUPS.keys())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily local import of Withings data into Neotoma (stage 1: Withings only).
+"""Daily local import of Withings scale readings into Neotoma.
 
 Run once a day by launchd from the deployment checkout. Each run:
 
@@ -8,17 +8,21 @@ Run once a day by launchd from the deployment checkout. Each run:
    (``lib.daemon_runtime`` loads it in-process). If any is missing the run
    prints ``no credentials: waiting for consent`` at most once a day and exits
    0 without alerting.
-2. Reads the Withings Public API (read-only scopes). The first run reads a
+2. Reads scale readings (measure groups) from the Withings Public API
+   (read-only scopes). Workouts and sleep are not read. The first run reads a
    date window ending now; later runs ask for everything Withings updated
    since the last successful run (minus an overlap), so a reading that syncs
    days late is still caught. The watermark (the newest summary date already
    written) is kept in the state file for reporting and the first-run window.
-   A Withings response whose body or record list cannot be read fails the
-   run before anything is checkpointed: it is never taken as an empty page,
-   so ``last_update`` does not move and the next run reads it again.
-3. Maps every record through ``withings_mapping`` into the identity the
-   one-off CSV import stored (``record_key`` for most types; the canonical
-   name for ``body_measurement``), splits rows into batches of ``BATCH_SIZE``,
+   Every read fails closed: a Withings response whose body, record list,
+   pagination indicator or next offset cannot be read, or a measure group
+   whose measures cannot be read, fails the run before anything is
+   checkpointed. It is never taken as an empty or final page, so
+   ``last_update`` and the watermark do not move and the next run reads it
+   again.
+3. Maps every reading through ``withings_mapping`` into the identity the
+   one-off CSV import stored (``record_key`` for ``daily_health_summary``; the
+   canonical name for ``body_measurement``), splits rows into batches of ``BATCH_SIZE``,
    and for each batch: asks Neotoma which identities already exist, stores
    only the rest under a stable per-batch idempotency key, then reads a sample
    back and checks the written values are present. A 2xx alone is never taken
@@ -39,7 +43,7 @@ been used once; if that write fails the run stops. Tokens live only in
 ``<state dir>/withings_tokens.json`` (mode 0600).
 
 Timezone: the one-off import stored scale readings on the local wall clock with
-no offset, and activity and sleep with a local numeric offset. The job converts
+no offset. The job converts
 Withings epoch times into that clock using ONE explicit setting,
 ``HEALTH_IMPORT_TZ`` (an IANA name such as ``Area/City``), read from the same
 environment as the credentials. It has no default: when it is unset or unknown
@@ -102,11 +106,7 @@ REFRESH_SEED_ENV = "WITHINGS_REFRESH_TOKEN"  # gitleaks:allow — a variable nam
 WITHINGS_BASE = "https://wbsapi.withings.net"
 TOKEN_URL = f"{WITHINGS_BASE}/v2/oauth2"
 MEASURE_URL = f"{WITHINGS_BASE}/measure"
-WORKOUTS_URL = f"{WITHINGS_BASE}/v2/measure"
-SLEEP_URL = f"{WITHINGS_BASE}/v2/sleep"
 SCALE_MEASTYPES = ",".join(str(t) for t in sorted(wm.MEASURE_TYPES))
-SLEEP_DATA_FIELDS = ",".join(api for _, api, _ in wm.SLEEP_FIELDS)
-WORKOUT_DATA_FIELDS = ",".join(wm.WORKOUT_FIELDS)
 
 ALERT_STALE = f"{JOB}:stale-scale"
 ALERT_REPEATED_FAILURE = f"{JOB}:repeated-failure"
@@ -392,43 +392,43 @@ class WithingsClient:
             # records that were never read.
             if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
                 raise WithingsError("unreadable record list")
+            # Likewise an absent or non-integer ``more`` is unknown, not "no
+            # more pages": reading it as final would drop the pages after it.
+            # A JSON boolean is accepted (``bool`` is an ``int``); Withings
+            # documents ``more`` as an integer flag.
+            more = body.get("more")
+            if not isinstance(more, int):
+                raise WithingsError("unreadable pagination indicator")
             out.extend(records)
-            if not body.get("more"):
+            if not more:
                 return out
-            offset = int(body.get("offset") or 0)
+            # The next offset must be an integer past this one, or the read
+            # cannot continue from where it is.
+            next_offset = body.get("offset")
+            if isinstance(next_offset, bool) or not isinstance(next_offset, int) or next_offset <= offset:
+                raise WithingsError("unreadable pagination offset")
+            offset = next_offset
         raise WithingsError("too many pages")
 
     def fetch(
         self, start: date, end: datetime, *, updated_since: int | None = None
     ) -> dict[str, list[dict[str, Any]]]:
-        """Read all three record kinds.
+        """Read scale measure groups.
 
         With ``updated_since`` (epoch seconds) Withings returns everything
         changed since then, whenever it was measured; otherwise the date window
         ``start``..``end`` is used (the first run).
         """
         if updated_since is not None:
-            scale_window: dict[str, Any] = {"lastupdate": updated_since}
-            ymd: dict[str, Any] = {"lastupdate": updated_since}
+            window: dict[str, Any] = {"lastupdate": updated_since}
         else:
             start_dt = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
-            scale_window = {"startdate": int(start_dt.timestamp()), "enddate": int(end.timestamp())}
-            ymd = {"startdateymd": start.isoformat(), "enddateymd": end.date().isoformat()}
+            window = {"startdate": int(start_dt.timestamp()), "enddate": int(end.timestamp())}
         return {
             "measuregrps": self._paged(
                 MEASURE_URL,
-                {"action": "getmeas", "meastypes": SCALE_MEASTYPES, "category": 1, **scale_window},
+                {"action": "getmeas", "meastypes": SCALE_MEASTYPES, "category": 1, **window},
                 "measuregrps",
-            ),
-            "workouts": self._paged(
-                WORKOUTS_URL,
-                {"action": "getworkouts", "data_fields": WORKOUT_DATA_FIELDS, **ymd},
-                "series",
-            ),
-            "sleep": self._paged(
-                SLEEP_URL,
-                {"action": "getsummary", "data_fields": SLEEP_DATA_FIELDS, **ymd},
-                "series",
             ),
         }
 
@@ -445,13 +445,13 @@ def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
 
 
 def rows_from_api(payload: dict[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
+    groups = payload.get("measuregrps")
+    # Absent is unreadable, not "no readings".
+    if not isinstance(groups, list):
+        raise wm.MappingError("scale groups missing or not a list")
     rows: list[dict[str, Any]] = []
-    for group in payload.get("measuregrps") or []:
+    for group in groups:
         rows.extend(wm.scale_from_api(group, tz))
-    for workout in payload.get("workouts") or []:
-        rows.append(wm.activity_from_api(workout, tz))
-    for series in payload.get("sleep") or []:
-        rows.append(wm.sleep_from_api(series, tz))
     return rows
 
 
