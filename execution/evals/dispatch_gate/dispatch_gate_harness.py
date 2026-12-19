@@ -37,6 +37,7 @@ import producer_confidence  # noqa: E402
 from lib.daemon_runtime import action_type, gating  # noqa: E402
 from lib.capabilities import neotoma_http  # noqa: E402
 from lib.daemon_runtime.gating import ExecutionPolicy  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 MUTATIONS = ("none", "no_producer", "round_before_gate", "skip_assessment", "no_content", "raw_preview", "no_session_branch", "dispatcher_counts_as_owner", "no_prohibition_rule", "any_negation_forbids", "no_fixed_phrases")
@@ -95,7 +96,7 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
     obs: dict = {
         "briefs": [], "spawns": [], "statuses": [], "runner_calls": [],
         "notifications": [], "persisted": [], "scorer_tier": None,
-        "assessments": [], "events": [], "profile_reads": [],
+        "assessments": [], "events": [], "profile_reads": [], "field_writes": [],
     }
     config = scenario.get("config") or {}
     scorer = scenario.get("scorer") or {"kind": "none"}
@@ -158,6 +159,40 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
             return {**task, "status": getattr(status, "value", status)}
 
         mp.setattr(apis, "fetch_task_snapshot", _fetch_task_snapshot)
+
+        # The no-owner block (and the other conditional writers) read the task
+        # once with its version token, then write status and blocked_reason
+        # with set_task_field_if_version. Answer the read from the same view as
+        # above and record the writes into the same (entity_id, status, reason)
+        # entries set_task_status records, so a block is observed whichever
+        # writer lands it. The token moves on each committed write, and a write
+        # against a stale token is refused as Neotoma refuses it.
+        versions = {"current": 1}
+
+        def _fetch_task_snapshot_and_version(_id):
+            # Also the read-back after a no-owner write that did not confirm:
+            # report the blocked_reason this harness recorded for the task, so
+            # the read shows what was actually written.
+            snap = _fetch_task_snapshot(_id)
+            reason = next((r for i, _s, r in reversed(obs["statuses"]) if i == _id and r), None)
+            if reason is not None:
+                snap = {**snap, "blocked_reason": reason}
+            return snap, f"v{versions['current']}"
+
+        def _set_field_if_version(entity_id, field, value, *, expected_version, handler, key_suffix=""):
+            if expected_version != f"v{versions['current']}":
+                return FieldWrite(False, conflict=True)
+            if field == "status":
+                obs["statuses"].append((entity_id, value, None))
+            elif field == "blocked_reason" and obs["statuses"] and obs["statuses"][-1][0] == entity_id:
+                obs["statuses"][-1] = (entity_id, obs["statuses"][-1][1], value)
+            else:
+                obs["field_writes"].append((entity_id, field, value))
+            versions["current"] += 1
+            return FieldWrite(True, version=f"v{versions['current']}")
+
+        mp.setattr(apis, "fetch_task_snapshot_and_version", _fetch_task_snapshot_and_version)
+        mp.setattr(apis, "set_task_field_if_version", _set_field_if_version)
         mp.setattr(apis, "fetch_task_record", lambda _id: {"entity_id": _id})
         mp.setattr(apis, "fetch_entity_user_id", lambda _id: "usr_eval")
         mp.setattr(
