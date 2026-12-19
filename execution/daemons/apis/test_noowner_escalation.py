@@ -666,6 +666,60 @@ def test_unreadable_prewrite_reread_alerts_unknown_without_writes(monkeypatch, r
     _ledger_untouched()
 
 
+_BAD_TAG_ELEMENTS = [
+    pytest.param(value, id=name)
+    for name, value in (("dict", {"owner": "cicada"}), ("list", ["cicada"]),
+                        ("int", 1), ("none", None))
+]
+
+
+@pytest.mark.parametrize("tag", _BAD_TAG_ELEMENTS)
+def test_malformed_decision_tag_alerts_without_writes_or_ledger(monkeypatch, tag):
+    writes = _unreadable_reread(monkeypatch, ({"status": "pending", "tags": []}, "v1"))
+    n = _Notifier()
+    _dispatch("ent_bad_tag", {"title": "Unknown work", "tags": [tag]}, n)
+    assert writes == []
+    assert "the task's tags are unreadable" in _alert(n, "ent_bad_tag")
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("status", [1, ["pending"], {"value": "pending"}],
+                         ids=["int", "list", "dict"])
+def test_malformed_decision_status_alerts_without_writes_or_ledger(monkeypatch, status):
+    writes = _unreadable_reread(monkeypatch, ({"status": "pending", "tags": []}, "v1"))
+    n = _Notifier()
+    _dispatch("ent_bad_status", {"title": "Unknown work", "tags": [],
+                                  "status": status}, n)
+    assert writes == []
+    assert "the task's status is unreadable" in _alert(n, "ent_bad_status")
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("tag", _BAD_TAG_ELEMENTS)
+def test_malformed_reread_tag_alerts_without_writes_or_ledger(monkeypatch, tag):
+    writes = _unreadable_reread(
+        monkeypatch, ({"status": "pending", "tags": [tag]}, "v1"),
+    )
+    n = _Notifier()
+    _dispatch("ent_bad_reread_tag", {"title": "Unknown work", "tags": []}, n)
+    assert writes == []
+    assert "the re-read's tags are unreadable" in _alert(n, "ent_bad_reread_tag")
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("tag", _BAD_TAG_ELEMENTS)
+def test_malformed_readback_tag_reports_unknown_without_ledger(monkeypatch, tag):
+    writes = _conditional_writes(
+        monkeypatch, FieldWrite(False),
+        readback={"status": "pending", "tags": [tag]},
+    )
+    n = _Notifier()
+    _dispatch("ent_bad_readback_tag", {"title": "Unknown work", "tags": []}, n)
+    assert [field for field, _value, _version in writes] == ["status"]
+    assert "could not be read back reliably" in _alert(n, "ent_bad_readback_tag")
+    _ledger_untouched()
+
+
 # A reason, owner or assignee is present only as a string with visible text and
 # absent only as None or "". Every other value is unreadable at each read site.
 _MALFORMED_TEXT = [0, False, [], {}, "   ", ["cicada"], {"name": "cicada"}]

@@ -3134,18 +3134,32 @@ _OWNERSHIP_FIELDS = ("assigned_to", "owner", "tags")
 
 
 def _tags_readable(snapshot: dict) -> bool:
-    """False when ``tags`` holds a value `_stored_tags` would silently read as []."""
+    """Whether every stored tag is a non-empty string safe for routing."""
     tags = snapshot.get("tags")
-    if tags is None or tags == "" or isinstance(tags, list):
+    if tags is None or tags == "":
         return True
     if isinstance(tags, str):
         import json as _json
 
         try:
-            return isinstance(_json.loads(tags), list)
+            tags = _json.loads(tags)
         except (ValueError, TypeError):
             return False
-    return False
+    return isinstance(tags, list) and all(
+        isinstance(tag, str) and bool(tag.strip()) for tag in tags
+    )
+
+
+def _unreadable_noowner_decision_fields(snapshot: dict) -> list[str]:
+    """Validate fields before lifecycle normalization or routing reads them."""
+    unreadable = []
+    status = snapshot.get("status")
+    if status is not None and not isinstance(status, str):
+        unreadable.append("status")
+    unreadable.extend(_unreadable_noowner_fields(snapshot))
+    if not _tags_readable(snapshot):
+        unreadable.append("tags")
+    return unreadable
 
 
 def _has_value(snapshot: dict, field: str) -> bool:
@@ -3409,6 +3423,13 @@ async def _dispatch_task(
     """
     title = snapshot.get("title", "(untitled)")
     current_status = snapshot.get("status")
+    unreadable_fields = _unreadable_noowner_decision_fields(snapshot)
+    if unreadable_fields:
+        _report_unreadable_noowner_reread(
+            entity_id, f"the task's {', '.join(unreadable_fields)} is unreadable",
+            "no route/owner", notifier,
+        )
+        return
     correction_lifecycle = None
     lifecycle_key = f"{trigger}-{release_key}" if release_key else trigger
     if gate_override and snapshot.get("task_type") == "existing_pr_correction":
@@ -3452,25 +3473,6 @@ async def _dispatch_task(
     # either as terminal would stop the dispatcher dispatching live work, which
     # is a larger outage than the queue noise this closes.
     #
-    # An approved release reaches here behind a consumed checkpoint, so a status
-    # that cannot be read as a string must not raise below: nothing is launched,
-    # and the refusal is logged and noticed (no conditional hold can be written
-    # over a state that cannot be read).
-    if gate_override and current_status is not None and not isinstance(current_status, str):
-        why = f"the task status is unreadable ({type(current_status).__name__})"
-        log.warning(f"[{DAEMON_NAME}] dispatch (trigger={trigger}) for {entity_id}: {why} "
-                    "— not routing")
-        try:
-            notifier.send(
-                f"{entity_id}: approved release not started: {why}. Nothing was launched; "
-                "the task may still read awaiting_approval behind a consumed checkpoint. "
-                "Reconcile the record.",
-                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
-            )
-        except Exception as exc:  # noqa: BLE001 — the log above is the remaining record
-            log.error(f"[{DAEMON_NAME}] refused release of {entity_id}: the notice could not "
-                      f"be sent ({type(exc).__name__})")
-        return
     if is_terminal(current_status):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already terminal "
