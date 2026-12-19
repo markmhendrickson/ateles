@@ -112,6 +112,8 @@ ALERT_STALE = f"{JOB}:stale-scale"
 ALERT_REPEATED_FAILURE = f"{JOB}:repeated-failure"
 ALERT_TOKEN = f"{JOB}:token-refresh"
 ALERT_NO_TZ = f"{JOB}:no-timezone"
+ALERT_STATE_WRITE = f"{JOB}:state-write"
+STATE_WRITE_FAILED = "state write failed"
 
 WAITING_LINE = f"{JOB}: no credentials: waiting for consent"
 NO_TZ_LINE = f"{JOB}: no timezone setting: refusing to run"
@@ -822,6 +824,21 @@ def _window_start(state: RunState, now: datetime) -> date:
 
 def run(env: Environment, *, dry_run: bool) -> int:
     state_path = env.state_dir / "state.json"
+
+    def persist() -> bool:
+        """Save the run state. A failed write is a run failure, alerted at once.
+
+        Waiting for the repeated-failure count would not work: that count lives
+        in the very file that could not be written, so it would never reach two.
+        """
+        try:
+            state.save(state_path)
+            return True
+        except OSError:
+            print(f"{JOB}: {STATE_WRITE_FAILED}", file=sys.stderr)
+            env.alerter.alert(STATE_WRITE_FAILED, ALERT_STATE_WRITE)
+            return False
+
     try:
         state = RunState.load(state_path)
     except (OSError, ValueError, ImportFailure):
@@ -843,11 +860,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
             if state.waiting_notice_date != today:
                 print(WAITING_LINE)
                 state.waiting_notice_date = today
-                if not dry_run:
-                    try:
-                        state.save(state_path)
-                    except OSError:
-                        print(f"{JOB}: could not save state", file=sys.stderr)
+                if not dry_run and not persist():
+                    return 1
             return 0
         client = WithingsClient(
             env.transport, tokens, client_id, secret, clock=env.now, seed_refresh_token=seed
@@ -863,10 +877,7 @@ def run(env: Environment, *, dry_run: bool) -> int:
         state.consecutive_failures += 1
         if state.consecutive_failures == 2:
             env.alerter.alert("no timezone setting: refusing to run", ALERT_NO_TZ)
-        try:
-            state.save(state_path)
-        except OSError:
-            print(f"{JOB}: could not save state", file=sys.stderr)
+        persist()
         return 1
 
     counts = Counts()
@@ -875,7 +886,7 @@ def run(env: Environment, *, dry_run: bool) -> int:
         try:
             state.save(state_path)
         except OSError:
-            raise ImportFailure("state write failed") from None
+            raise ImportFailure(STATE_WRITE_FAILED) from None
 
     try:
         if client is None:
@@ -916,13 +927,12 @@ def run(env: Environment, *, dry_run: bool) -> int:
             return 1
         if isinstance(failure, TokenFailure):
             env.alerter.alert(failure.reason, ALERT_TOKEN)
+        if failure.reason == STATE_WRITE_FAILED:
+            env.alerter.alert(STATE_WRITE_FAILED, ALERT_STATE_WRITE)
         state.consecutive_failures += 1
         if state.consecutive_failures == 2:
             env.alerter.alert("run failed twice in a row", ALERT_REPEATED_FAILURE)
-        try:
-            state.save(state_path)
-        except OSError:
-            print(f"{JOB}: could not save state", file=sys.stderr)
+        persist()
         return 1
 
     state.consecutive_failures = 0
@@ -932,7 +942,11 @@ def run(env: Environment, *, dry_run: bool) -> int:
     env.alerter.clear(ALERT_REPEATED_FAILURE)
     env.alerter.clear(ALERT_TOKEN)
     env.alerter.clear(ALERT_NO_TZ)
-    save_state()
+    if not persist():
+        # The data is written, but the checkpoint is not: report the run failed.
+        print(counts.line(mode) + f" result=failed reason={STATE_WRITE_FAILED}")
+        return 1
+    env.alerter.clear(ALERT_STATE_WRITE)
     return 0
 
 

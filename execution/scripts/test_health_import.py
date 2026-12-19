@@ -471,6 +471,68 @@ def test_two_consecutive_failures_alert_once(tmp_path):
     assert state["consecutive_failures"] == 0
 
 
+def _refuse_state_writes(monkeypatch, after: int = 0) -> list[int]:
+    """Make RunState.save fail from call ``after`` on; returns the call counter."""
+    calls = [0]
+    real = hi.RunState.save
+
+    def save(self, path):
+        calls[0] += 1
+        if calls[0] > after:
+            raise OSError("read-only state dir")
+        real(self, path)
+
+    monkeypatch.setattr(hi.RunState, "save", save)
+    return calls
+
+
+def test_failed_final_checkpoint_write_fails_the_run_and_alerts_at_once(tmp_path, capsys, monkeypatch):
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2)), alerter=alerter)
+    batches = len(hi.make_batches(hi.rows_from_api(api_payload(days=2), TZ)))
+    _refuse_state_writes(monkeypatch, after=batches)  # per-batch saves pass; the final one fails
+    assert hi.run(env, dry_run=False) == 1
+    assert "result=failed reason=state write failed" in capsys.readouterr().out
+    assert alerter.sent == [("state write failed", hi.ALERT_STATE_WRITE)]
+    assert hi.ALERT_STATE_WRITE not in alerter.cleared
+
+
+def test_failed_batch_checkpoint_write_fails_the_run_and_alerts_at_once(tmp_path, capsys, monkeypatch):
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(api_payload(days=2)), alerter=alerter)
+    _refuse_state_writes(monkeypatch)
+    assert hi.run(env, dry_run=False) == 1
+    assert "result=failed reason=state write failed" in capsys.readouterr().out
+    assert hi.ALERT_STATE_WRITE in alerter.keys()
+
+
+def test_failed_state_write_without_a_timezone_alerts_at_once(tmp_path, monkeypatch):
+    environ = creds()
+    del environ[hi.TZ_ENV]
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(api_payload(days=2)), environ=environ,
+                   alerter=alerter)
+    _refuse_state_writes(monkeypatch)
+    assert hi.run(env, dry_run=False) == 1
+    assert alerter.sent == [("state write failed", hi.ALERT_STATE_WRITE)]
+
+
+def test_failed_state_write_while_waiting_for_credentials_alerts(tmp_path, monkeypatch):
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), environ={hi.TZ_ENV: TZ_NAME}, alerter=alerter)
+    _refuse_state_writes(monkeypatch)
+    assert hi.run(env, dry_run=False) == 1
+    assert alerter.sent == [("state write failed", hi.ALERT_STATE_WRITE)]
+
+
+def test_successful_run_clears_the_state_write_alert(tmp_path):
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(api_payload(days=2)), alerter=alerter)
+    assert hi.run(env, dry_run=False) == 0
+    assert hi.ALERT_STATE_WRITE in alerter.cleared
+
+
 # ── secrets never reach a log line ───────────────────────────────────────────
 
 
