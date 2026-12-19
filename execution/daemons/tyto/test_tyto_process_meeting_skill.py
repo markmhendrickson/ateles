@@ -199,3 +199,140 @@ def test_default_skill_files_exist_for_both_pipelines(monkeypatch):
     assert "## Step 1: Resolve source" in legacy
     assert "invoke `process-meeting`" in stub
     assert "references/legacy_pipeline.md" in stub
+
+
+# ── Assembled job against the real skill text ────────────────────────────────
+
+# Neotoma MCP tools a skill may name. A backticked name from this set in the
+# assembled prompt is a step the run is told to take with that tool.
+_NEOTOMA_TOOL_NAMES = {
+    "retrieve_entities", "retrieve_entity_by_identifier", "retrieve_entity_snapshot",
+    "retrieve_related_entities", "identify_entity_by_signals",
+    "list_potential_duplicates", "list_entity_types", "describe_entity_type",
+    "update_schema_incremental", "register_schema", "store", "store_structured",
+    "correct", "create_relationship", "create_relationships", "merge_entities",
+    "delete_entity", "list_observations", "list_relationships",
+}
+
+
+def _capture_real(tmp_path, monkeypatch, pipeline=None, source="ent_fixture"):
+    """Run _run_analysis against the checked-in skills, capturing the prompt
+    and the tool grant handed to the claude launcher."""
+    if pipeline:
+        monkeypatch.setenv("ATELES_MEETING_PIPELINE", pipeline)
+    mod = _reload_tyto_with_env(monkeypatch)
+    monkeypatch.setattr(mod, "agent_identity", lambda _n: {}, raising=False)
+    monkeypatch.setattr(mod, "_find_claude_bin", lambda: "/usr/bin/claude")
+    captured: dict = {}
+
+    def _fake_launch(claude_bin, allowed, **kwargs):
+        captured["allowed"] = tuple(allowed)
+        return ["claude"], {}
+
+    def _fake_run(cmd, input=None, **kwargs):
+        captured["prompt"] = input or ""
+        return MagicMock(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(mod.claude_launch, "job_launch", _fake_launch)
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    recording = tmp_path / "20260101 1200 remote.mp4"
+    mod._run_analysis(recording, source, MagicMock())
+    captured["recording"] = recording
+    captured["mod"] = mod
+    return captured
+
+
+@pytest.mark.parametrize("pipeline", [None, "analyze-meeting"])
+def test_every_neotoma_tool_the_assembled_skills_name_is_granted(
+    tmp_path, monkeypatch, pipeline
+):
+    import re
+
+    captured = _capture_real(tmp_path, monkeypatch, pipeline)
+    named = set(re.findall(r"`([a-z_]+)`", captured["prompt"])) & _NEOTOMA_TOOL_NAMES
+    granted = {
+        rule.rsplit("__", 1)[-1] for rule in captured["allowed"] if rule.startswith("mcp__")
+    }
+    assert named, "instrument check: the real skills name Neotoma tools"
+    assert named <= granted, f"skill steps with no granted tool: {sorted(named - granted)}"
+
+
+@pytest.mark.parametrize(
+    "pipeline,suffix",
+    [(None, "_meeting_processed.md"), ("analyze-meeting", "_meeting_analysis.md")],
+)
+def test_entity_id_source_reports_beside_the_recording(tmp_path, monkeypatch, pipeline, suffix):
+    """Tyto invokes with a transcription entity id; the report must still land
+    where the meeting watchers look: <recording_dir>/<stem><suffix>."""
+    captured = _capture_real(tmp_path, monkeypatch, pipeline, source="ent_fixture")
+    recording = captured["recording"]
+    expected = recording.parent / f"{recording.stem}{suffix}"
+    assert f" ent_fixture\n" in captured["prompt"]
+    assert f"Report path: {expected}\n" in captured["prompt"]
+    assert captured["mod"].analysis_report_path(recording, pipeline or "process-meeting") == expected
+
+
+def test_report_path_is_where_both_meeting_watchers_look(tmp_path):
+    """Producer and consumers share one location. Both watchers derive the
+    report as recording.parent / f"{recording.stem}_meeting_processed.md"
+    (their own test files exercise that behaviourally; importing a watcher here
+    would refresh a credential), and Tyto names exactly that path."""
+    recording = tmp_path / "20260101 1200 remote.wav"
+    assert tyto.analysis_report_path(recording, tyto.PIPELINE_PROCESS_MEETING) == (
+        recording.parent / f"{recording.stem}_meeting_processed.md"
+    )
+    for daemon in ("cyphorhinus", "piculet"):
+        source = (_DAEMON_DIR.parent / daemon / "watch.py").read_text(encoding="utf-8")
+        body = source.split("def report_meeting_recording(", 1)[1].split("\ndef ", 1)[0]
+        assert "stem = recording.stem" in body, daemon
+        assert "parent = recording.parent" in body, daemon
+        assert 'processed = parent / f"{stem}_meeting_processed.md"' in body, daemon
+
+
+def test_skill_report_location_follows_the_recording_for_entity_sources():
+    text = tyto.PROCESS_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    section = text.split("### 14c. Write the report", 1)[1].split("### 14d", 1)[0]
+    assert "`Report path:`" in section
+    assert "An entity-id source does not change this" in section
+    legacy = tyto.LEGACY_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    assert "`Report path:`" in legacy
+
+
+@pytest.mark.parametrize("pipeline", [None, "analyze-meeting"])
+def test_calendar_timezone_comes_from_locale_with_utc_fallback(tmp_path, monkeypatch, pipeline):
+    import re
+
+    prompt = _capture_real(tmp_path, monkeypatch, pipeline)["prompt"]
+    assert "--timezone <timezone>" in prompt
+    assert "`locale_profile`" in prompt and "use\n`UTC`" in prompt
+    # No fixed IANA zone anywhere in the assembled job (skills + injected text).
+    assert not re.search(r"--timezone [A-Z][a-z]+/[A-Za-z_]+", prompt)
+
+
+def test_feedback_skill_writes_are_bound_by_objection_checks(tmp_path, monkeypatch):
+    prompt = _capture_real(tmp_path, monkeypatch)["prompt"]
+    feedback = prompt.split("# Supplementary skill: /analyze-neotoma-feedback", 1)[1]
+    assert "enrichment_objection" in feedback.split("### Store", 1)[0]
+    checks = feedback.split("### People-data checks", 1)[1].split("### Store", 1)[0]
+    for phrase in ("Honour objection", "Purpose-bind", "Minimize", "relate_contact_entity_ids"):
+        assert phrase in checks
+
+
+def test_every_declared_identity_field_is_in_its_type_schema():
+    """Each introduced type's identity fields (14d "Schema status") must be
+    declared in that type's field table, or a store cannot carry its identity."""
+    import re
+
+    skill = tyto.PROCESS_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    schemas = (
+        tyto.PROCESS_MEETING_SKILL_PATH.parent / "references" / "entity_schemas.md"
+    ).read_text(encoding="utf-8")
+    status = skill.split("**Schema status.**", 1)[1].split("\n", 1)[0]
+    identities = re.findall(r"`([a-z_]+)` \(identity: ([^)]+)\)", status)
+    assert len(identities) == 6
+    for type_name, fields in identities:
+        table = schemas.split(f"## New type: `{type_name}`", 1)[1].split("\n## ", 1)[0]
+        for field in re.findall(r"`([a-z_]+)`", fields):
+            assert f"| `{field}` |" in table, f"{type_name} schema lacks identity field {field}"
+    phase12 = skill.split("`recommended_message` fields:", 1)[1].split("\n\n", 2)[1]
+    assert "`meeting_analysis_entity_id`" in phase12
