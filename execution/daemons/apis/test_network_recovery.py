@@ -120,7 +120,7 @@ def test_persistent_prelaunch_failure_is_bounded_and_routes_for_retry(world, mon
                                                   allow_recent=True))
     assert row["status"] == "routed"
     assert "lookup unavailable" in row["blocked_reason"]
-    assert len(writes) == 1
+    assert _statuses(writes) == ["routed"]
 
 
 def test_stranded_pass_requeues_once_per_hour_and_starts_no_process(world, monkeypatch):
@@ -134,7 +134,7 @@ def test_stranded_pass_requeues_once_per_hour_and_starts_no_process(world, monke
     assert first["requeued"] == 1 and row["status"] == "routed"
     row["status"] = "executing"  # a later dispatcher died before its run
     second = asyncio.run(apis.recover_stranded_tasks(notice))
-    assert second["requeued"] == 0 and len(writes) == 1
+    assert second["requeued"] == 0 and _statuses(writes) == ["routed"]
     assert len(notice.sent) == 1  # no repeated operator note for an hourly skip
 
 
@@ -144,18 +144,14 @@ def test_finished_delivered_run_is_marked_done_without_relaunch(world, monkeypat
         "task_id": TASK, "status": "opened", "run_id": "fly-done",
         "pr_number": 42,
         "pr_url": "https://github.com/owner/repo/pull/42", "readback": "passed"}
-    seen = []
-    def complete(task_id, **kwargs):
-        seen.append(kwargs["result"])
-        row["status"] = "done"
-        return True
-    monkeypatch.setattr(apis, "complete_task_with_result", complete)
     counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
     assert counts["done"] == 1 and row["status"] == "done"
-    assert seen == ["https://github.com/owner/repo/pull/42"] and writes == []
+    assert row["result"] == "https://github.com/owner/repo/pull/42"
+    assert [f for f, _ in writes] == ["result", "blocked_reason", "status"]
 
 
-def test_dead_run_owner_is_requeued_only_without_a_live_process(world, monkeypatch):
+def test_dead_run_owner_with_reservation_in_flight_is_never_requeued(world, monkeypatch):
+    """A dead dispatcher owner does not prove its Fly machine stopped."""
     row, writes, ledger = world
     ledger["deliveries"]["owner/repo#task:" + TASK] = {
         "task_id": TASK, "status": "not_delivered", "run_id": "fly-dead"}
@@ -163,11 +159,12 @@ def test_dead_run_owner_is_requeued_only_without_a_live_process(world, monkeypat
     ledger["owners"]["old-dispatcher"] = {"id": "old-dispatcher"}
     monkeypatch.setattr(fly_runner, "owner_provably_dead", lambda _: True)
     monkeypatch.setattr(fly_runner, "get_executor",
-                        lambda: SimpleNamespace(_active={"fly-dead"}))
-    assert asyncio.run(apis.recover_stranded_tasks(Notice()))["requeued"] == 0
-    assert writes == [] and row["status"] == "executing"
-    monkeypatch.setattr(fly_runner, "get_executor",
                         lambda: SimpleNamespace(_active=set()))
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["requeued"] == 0 and counts["unknown"] == 1
+    assert writes == [] and row["status"] == "executing"
+    # Once the reaper settles the reservation, the proven no-delivery receipt allows a retry.
+    del ledger["in_flight"]["fly-dead"]
     assert asyncio.run(apis.recover_stranded_tasks(Notice()))["requeued"] == 1
     assert row["status"] == "routed"
 
@@ -215,3 +212,111 @@ def test_lens_identity_is_rechecked_after_boot_failure(monkeypatch):
     assert asyncio.run(apis.retry_lens_comment_identities(
         SimpleNamespace(check_lens_comment_identities=check)))
     assert len(calls) == 2 and sleeps == [60]
+
+
+def test_unreadable_inventory_makes_no_writes_and_sends_one_notice(world, monkeypatch):
+    _, writes, _ = world
+    def broken(*args, **kwargs):
+        raise OSError("inventory unavailable")
+    monkeypatch.setattr(apis, "query_all_entities", broken)
+    notice = Notice()
+    counts = asyncio.run(apis.recover_stranded_tasks(notice))
+    assert writes == [] and counts["unknown"] == 1 and len(notice.sent) == 1
+
+
+@pytest.mark.parametrize("ledger_doc", ["raise", {"deliveries": {}},
+                                        {"deliveries": {}, "in_flight": {}},
+                                        {"in_flight": {}, "owners": {}}])
+def test_unreadable_or_partial_ledger_makes_no_writes(world, monkeypatch, ledger_doc):
+    row, writes, _ = world
+    def snapshot():
+        if ledger_doc == "raise":
+            raise OSError("ledger unavailable")
+        return ledger_doc
+    monkeypatch.setattr(build_delivery, "_delivery_ledger",
+                        lambda: SimpleNamespace(snapshot=snapshot))
+    notice = Notice()
+    counts = asyncio.run(apis.recover_stranded_tasks(notice))
+    assert writes == [] and row["status"] == "executing"
+    assert counts["unknown"] == 1 and len(notice.sent) == 1
+
+
+@pytest.mark.parametrize("read", ["raise", None, "done", "routed"])
+def test_unreadable_task_read_is_unresolved_not_requeued(world, monkeypatch, read):
+    _, writes, _ = world
+    def fetch(_):
+        if read == "raise":
+            raise OSError("task unavailable")
+        return None if read is None else {"status": read}
+    monkeypatch.setattr(apis, "fetch_task_snapshot", fetch)
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert writes == [] and counts["unknown"] == 1 and counts["requeued"] == 0
+
+
+def test_duplicate_receipts_for_one_task_are_unknown(world):
+    row, writes, ledger = world
+    for run in ("fly-a", "fly-b"):
+        ledger["deliveries"][f"owner/repo#{run}"] = {
+            "task_id": TASK, "status": "not_delivered", "run_id": run}
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert writes == [] and counts["unknown"] == 1 and row["status"] == "executing"
+
+
+@pytest.mark.parametrize("status", ["unknown", "unreported", "launching", "pr_failed",
+                                    "push_failed", "no_time", "opened", "updated",
+                                    "a-future-status", ""])
+def test_unrecognized_or_unproven_receipt_status_is_unknown(world, status):
+    row, writes, ledger = world
+    ledger["deliveries"]["owner/repo#task:" + TASK] = {
+        "task_id": TASK, "status": status, "run_id": "fly-x"}
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert writes == [] and counts["unknown"] == 1 and row["status"] == "executing"
+
+
+def test_no_delivery_receipt_with_a_commit_is_unknown(world):
+    row, writes, ledger = world
+    ledger["deliveries"]["owner/repo#task:" + TASK] = {
+        "task_id": TASK, "status": "no_changes", "run_id": "fly-x", "commit": "b" * 40}
+    assert asyncio.run(apis.recover_stranded_tasks(Notice()))["unknown"] == 1
+    assert writes == [] and row["status"] == "executing"
+
+
+def test_task_completed_between_read_and_requeue_is_not_reopened(world, monkeypatch):
+    """The recovery write is conditioned on the version read with ``executing``."""
+    row, writes, _ = world
+    real_read = apis.fetch_task_snapshot_and_version
+    def read_then_complete(task_id):
+        snap, version = real_read(task_id)
+        row["status"] = "done"  # another worker completes the task right after the read
+        return snap, version + "-stale"
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read_then_complete)
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["requeued"] == 0 and counts["unknown"] == 1
+    assert row["status"] == "done" and writes == []
+
+
+def test_task_already_terminal_at_write_time_is_never_moved(world, monkeypatch):
+    row, writes, _ = world
+    real_fetch = apis.fetch_task_snapshot
+    calls = []
+    def fetch(task_id):
+        calls.append(1)
+        snap = real_fetch(task_id)
+        row["status"] = "done"  # completed after the scan's own read
+        return snap
+    monkeypatch.setattr(apis, "fetch_task_snapshot", fetch)
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["requeued"] == 0 and row["status"] == "done" and writes == []
+
+
+def test_status_write_that_does_not_read_back_prevents_a_launch(world, monkeypatch):
+    """``set_task_status`` reports success but the read-back shows another status."""
+    row, _, _ = world
+    row["status"] = "routed"
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: True)  # nothing persisted
+    async def sleep(_):
+        pass
+    monkeypatch.setattr(apis.asyncio, "sleep", sleep)
+    assert not asyncio.run(apis._write_dispatch_status(
+        TASK, TaskStatus.EXECUTING, from_status="routed", key_suffix="synthetic"))
+    assert row["status"] == "routed"
