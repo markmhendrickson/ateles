@@ -4463,24 +4463,31 @@ async def _run_skill_once(
                     set_task_field_if_version,
                 )
 
-                def queue_note(line: str) -> bool:
+                def queue_note(line: str, expected_version: str | None) -> str | None:
+                    # Written only if the task is still at the generation the
+                    # queued run holds: a task changed by anyone else refuses
+                    # the note, and that change is then seen before launch.
+                    if not expected_version:
+                        return None
                     snapshot, version = fetch_task_snapshot_and_version(task_entity_id)
-                    if snapshot is None or not version:
-                        return False
+                    if snapshot is None or version != expected_version:
+                        return None
                     previous = snapshot.get("notes") or ""
                     if not isinstance(previous, str):
-                        return False
+                        return None
                     value = previous + ("\n" if previous else "") + line
                     written = set_task_field_if_version(
-                        task_entity_id, "notes", value, expected_version=version,
+                        task_entity_id, "notes", value, expected_version=expected_version,
                         handler="apis", key_suffix=f"fly-queue-{time.time_ns()}")
-                    if not written.ok:
-                        return False
+                    if not written.ok or not written.version:
+                        return None
                     saved = fetch_task_snapshot(task_entity_id)
-                    return isinstance(saved, dict) and saved.get("notes") == value
+                    if not (isinstance(saved, dict) and saved.get("notes") == value):
+                        return None
+                    return written.version
 
                 _fly_job.task_id = task_entity_id
-                _fly_job.queue_read = lambda: fetch_task_snapshot(task_entity_id)
+                _fly_job.queue_read = lambda: fetch_task_snapshot_and_version(task_entity_id)
                 _fly_job.queue_note = queue_note
                 _fly_job.queue_expected = queue_task_snapshot
         except fly_runner.FlyIneligible as exc:

@@ -181,6 +181,52 @@ def _queued_task_status(snapshot: dict) -> str:
     return status.lower() if isinstance(status, str) else "unrecognized"
 
 
+_QUEUE_ACCEPTED_STATES = frozenset({"executing", "running", "approved"})
+_QUEUE_SAFE_STATES = frozenset({
+    "superseded", "done", "cancelled", "failed", "blocked", "pending", "routed",
+    "awaiting_approval", "declined", "backlog", "verified",
+})
+# Fields that name the run a task is bound to. A queued run launches only if
+# every one reads the same before launch as when it was dispatched and queued.
+_QUEUE_IDENTITY_FIELDS = (
+    "title", "head_sha", "dispatch_context", "run_id",
+    "attempt", "attempt_count", "approval_status", "checkpoint_status",
+    "checkpoint_id", "step_status", "action_type", "assigned_to",
+)
+
+
+def _queued_task_change(job, entry: dict, fresh: dict, fresh_version: str) -> str | None:
+    """Why a queued run must not launch, or None when the task is unchanged.
+
+    Unchanged means: the status is one a launch accepts and equals the status
+    at queue entry; every identity field equals both the dispatch snapshot and
+    the entry read; and the lifecycle generation (``entity_version``) equals
+    the one this run holds. The generation catches a task that left its state
+    and returned while queued with every listed field the same. Anything
+    unknown (no held generation, a non-dict expected snapshot) is a change."""
+    status = _queued_task_status(fresh)
+    if status not in _QUEUE_ACCEPTED_STATES:
+        return status if status in _QUEUE_SAFE_STATES else "unrecognized"
+    expected = [entry]
+    if job.queue_expected is not None:
+        if not isinstance(job.queue_expected, dict):
+            return "assigned to a different run"
+        expected.append(job.queue_expected)
+    for snapshot in expected:
+        if any(fresh.get(field) != snapshot.get(field)
+               for field in _QUEUE_IDENTITY_FIELDS):
+            return "assigned to a different run"
+    if job.task_id and fresh.get("entity_id") not in (None, job.task_id):
+        return "assigned to a different run"
+    # The state is compared with the read taken at queue entry, not the
+    # dispatch snapshot (taken before the task entered executing).
+    if _queued_task_status(entry) != status:
+        return "no longer in the state it was queued in"
+    if not job.queue_generation or job.queue_generation != fresh_version:
+        return "no longer in the state it was queued in (changed while queued)"
+    return None
+
+
 class FlyClaimRefused(FlyRefusal):
     """A login claim given up for host capacity or because the machine did not
     keep the update (``LOGIN_CLAIM_FAILOVER_REASONS``); nothing was started.
@@ -2381,9 +2427,19 @@ class FlyJob:
     # What the record said about the delivery (DELIVERY_RESULT_FIELDS), once read.
     delivery_result: dict | None = None
     task_id: str = ""
-    queue_read: Callable[[], dict | None] | None = field(default=None, repr=False)
-    queue_note: Callable[[str], bool] | None = field(default=None, repr=False)
+    # The task record and its ``entity_version`` from one read. The version is
+    # the task's lifecycle generation: every committed write changes it, so a
+    # task that left its state and came back while queued is still detected.
+    queue_read: Callable[[], tuple[dict | None, str | None]] | None = field(
+        default=None, repr=False)
+    # Appends a line to the task's notes only if the task is still at the given
+    # version; returns the version the write committed, or None if not saved.
+    queue_note: Callable[[str, str | None], str | None] | None = field(
+        default=None, repr=False)
     queue_expected: dict | None = field(default=None, repr=False)
+    # The generation this run holds: the entry read's version, advanced only
+    # by this run's own committed queue notes.
+    queue_generation: str | None = field(default=None, repr=False)
     queue_last_note_at: float | None = None
 
     @property
@@ -3938,34 +3994,52 @@ class FlyExecutor:
                 raise FlyLaunchError(str(exc) or type(exc).__name__) from None
             raise FlyUncertainLaunch(str(exc) or type(exc).__name__) from None
 
-    async def _queued_task_read(self, job: FlyJob) -> dict | None:
-        """The task's current record; None only when the job has no task reader.
+    async def _queued_task_read(self, job: FlyJob) -> tuple[dict, str] | None:
+        """The task's current record and lifecycle generation (its
+        ``entity_version``); None only when the job has no task reader.
 
-        A failed or malformed read raises ``FlyRefusal``: whether the task
-        moved on while queued is unknown, so nothing is run."""
+        A failed or malformed read, or one without a version, raises
+        ``FlyRefusal``: whether the task moved on while queued is unknown, so
+        nothing is run."""
         if job.queue_read is None:
             return None
         try:
-            snapshot = await asyncio.to_thread(job.queue_read)
+            result = await asyncio.to_thread(job.queue_read)
         except Exception as exc:
             raise FlyRefusal(
                 f"queued task read failed ({type(exc).__name__}); whether the task "
                 "moved on is unknown; nothing was run", "") from None
+        snapshot, version = result if isinstance(result, tuple) and len(result) == 2 else (
+            None, None)
         if not isinstance(snapshot, dict):
             raise FlyRefusal("queued task read returned no task record; whether the task "
                              "moved on is unknown; nothing was run", "")
-        return snapshot
+        if not isinstance(version, str) or not version:
+            raise FlyRefusal("queued task read returned no task version; whether the task "
+                             "moved on is unknown; nothing was run", "")
+        return snapshot, version
 
-    async def _queued_task_note(self, job: FlyJob, line: str) -> None:
+    async def _queued_task_note(self, job: FlyJob, line: str,
+                                version: str | None = None) -> None:
+        """Append *line* to the task's notes, conditional on the task still
+        being at the run's generation (or at *version* when given). A committed
+        queue note advances the run's generation; anything else leaves it, so
+        a write by anyone else still reads as a changed task before launch."""
         if job.queue_note is None:
             return
         dated = f"{_render_wall(self._clock())}: {line}"
+        held = version if version is not None else job.queue_generation
         try:
-            if not await asyncio.to_thread(job.queue_note, dated):
-                log.warning("[fly] run=%s: queued task note was not saved", job.run_id)
+            committed = await asyncio.to_thread(job.queue_note, dated, held)
         except Exception as exc:
             log.warning("[fly] run=%s: queued task note failed (%s)",
                         job.run_id, type(exc).__name__)
+            return
+        if not isinstance(committed, str) or not committed:
+            log.warning("[fly] run=%s: queued task note was not saved", job.run_id)
+            return
+        if version is None and held is not None and job.queue_generation == held:
+            job.queue_generation = committed
 
     async def _queue_status(self, job: FlyJob, lock: _CrossProcessLoginLock,
                             entered: float, limit: float) -> int:
@@ -4015,7 +4089,9 @@ class FlyExecutor:
             if job.delivery is not None:
                 queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
             entered = self._clock()
-            entry_snapshot = await self._queued_task_read(job)
+            entry_read = await self._queued_task_read(job)
+            entry_snapshot = entry_read[0] if entry_read is not None else None
+            job.queue_generation = entry_read[1] if entry_read is not None else None
             registered = False
             updater = None
             stop_updates = asyncio.Event()
@@ -4062,39 +4138,22 @@ class FlyExecutor:
                                     job.run_id, type(exc).__name__)
             launch.lock = lock
             try:
-                fresh = await self._queued_task_read(job)
+                fresh_read = await self._queued_task_read(job)
             except FlyRefusal:
                 lock.release()
                 launch.lock = None
                 raise
-            if fresh is not None:
-                status = _queued_task_status(fresh)
-                identity_fields = (
-                    "title", "head_sha", "dispatch_context", "run_id",
-                    "attempt", "attempt_count", "approval_status", "checkpoint_status",
-                    "checkpoint_id", "step_status", "action_type", "assigned_to",
-                )
-                expected = job.queue_expected if job.queue_expected is not None else entry_snapshot
-                changed = (expected is not None and any(
-                    fresh.get(field) != expected.get(field) for field in identity_fields))
-                # The state is compared with the read taken at queue entry, not
-                # the dispatch snapshot (taken before the task entered
-                # executing): a move between accepted states while queued, such
-                # as running to approved, is a changed task and does not launch.
-                moved = (entry_snapshot is not None
-                         and _queued_task_status(entry_snapshot) != status)
-                if status not in {"executing", "running", "approved"} or changed or moved:
-                    safe_status = {"superseded", "done", "cancelled", "failed", "blocked",
-                                   "pending", "routed", "awaiting_approval", "declined",
-                                   "backlog", "verified"}
-                    reason = status if status in safe_status else "unrecognized"
-                    if status in {"executing", "running", "approved"}:
-                        reason = ("assigned to a different run" if changed
-                                  else "no longer in the state it was queued in")
+            if entry_read is not None:
+                # A task reader was bound at entry, so the fresh read is present
+                # (a missing or malformed one raised above).
+                fresh, fresh_version = fresh_read
+                reason = _queued_task_change(job, entry_snapshot, fresh, fresh_version)
+                if reason is not None:
                     log.info("[fly] run=%s: queued run skipped: task is %s", job.run_id, reason)
                     lock.release()
                     launch.lock = None
-                    await self._queued_task_note(job, f"queued run skipped: task is {reason}")
+                    await self._queued_task_note(
+                        job, f"queued run skipped: task is {reason}", fresh_version)
                     raise FlyQueuedSkip(f"queued run skipped: task is {reason}", "")
         # After the queue wait, before any token is minted.
         self._refuse_if_halted(job)
