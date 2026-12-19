@@ -3056,7 +3056,7 @@ def test_old_cleanup_cannot_erase_the_next_dispatchers_login_job(fly_env, monkey
     # dispatcher a lock on its own file, so only the ledger can keep B out.
     lock_dirs = iter(fly_env / f"lockdir-{i}" for i in range(1000))
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir: fly_runner._CrossProcessLoginLock(
+                        lambda provider, lock_dir, machine_id=None: fly_runner._CrossProcessLoginLock(
                             provider, next(lock_dirs)))  # fmt: skip
     a, _, _ = make_executor(fake, clock=_time.time,
                             record={"exit_code": 0, "stdout": "A done"})  # fmt: skip

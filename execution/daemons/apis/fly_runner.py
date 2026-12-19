@@ -3293,7 +3293,8 @@ class _CrossProcessLoginLock:
     def __init__(self, provider: str, lock_dir: Path, machine_id: str = ""):
         self.provider = provider
         self.lock_dir = Path(lock_dir)
-        self.path = self.lock_dir / f"fly-login-{provider}-{machine_id}.lock"
+        suffix = f"-{machine_id}" if machine_id else ""
+        self.path = self.lock_dir / f"fly-login-{provider}{suffix}.lock"
         self.review_path = self.lock_dir / f"fly-login-{provider}.review-waiting.lock"
         self._local = asyncio.Lock()
         self._fd: int | None = None

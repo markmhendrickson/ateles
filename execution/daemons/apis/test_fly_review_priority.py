@@ -277,7 +277,7 @@ def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
     fake = test_fly_runner._codex_fake(monkeypatch)
     executor, _, _ = test_fly_runner.make_executor(fake)
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir: Recording(provider, lock_dir))
+                        lambda provider, lock_dir, machine_id=None: Recording(provider, lock_dir))
     for role in ("falco", "cicada"):
         job = test_fly_runner._codex_job()
         job.role = role
@@ -331,7 +331,7 @@ def test_an_unreadable_review_marker_launches_nothing(fly_env, monkeypatch, role
     fake = test_fly_runner._codex_fake(monkeypatch)
     executor, _, _ = test_fly_runner.make_executor(fake)
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir: Denied(provider, lock_dir))
+                        lambda provider, lock_dir, machine_id=None: Denied(provider, lock_dir))
     job = test_fly_runner._codex_job()
     job.role = role
     with pytest.raises(PermissionError):
