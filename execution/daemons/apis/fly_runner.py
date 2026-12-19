@@ -170,6 +170,63 @@ class FlyRefusal(Exception):
         self.cooled_until = cooled_until
 
 
+class FlyQueuedSkip(FlyRefusal):
+    """The task moved on while queued; the old dispatch must not change it."""
+
+
+def _queued_task_status(snapshot: dict) -> str:
+    """A task record's lifecycle status, normalized for the queued-run check;
+    a missing or non-string status reads as ``unrecognized``."""
+    status = snapshot.get("status")
+    return status.lower() if isinstance(status, str) else "unrecognized"
+
+
+_QUEUE_ACCEPTED_STATES = frozenset({"executing", "running", "approved"})
+_QUEUE_SAFE_STATES = frozenset({
+    "superseded", "done", "cancelled", "failed", "blocked", "pending", "routed",
+    "awaiting_approval", "declined", "backlog", "verified",
+})
+# Fields that name the run a task is bound to. A queued run launches only if
+# every one reads the same before launch as when it was dispatched and queued.
+_QUEUE_IDENTITY_FIELDS = (
+    "title", "head_sha", "dispatch_context", "run_id",
+    "attempt", "attempt_count", "approval_status", "checkpoint_status",
+    "checkpoint_id", "step_status", "action_type", "assigned_to",
+)
+
+
+def _queued_task_change(job, entry: dict, fresh: dict, fresh_version: str) -> str | None:
+    """Why a queued run must not launch, or None when the task is unchanged.
+
+    Unchanged means: the status is one a launch accepts and equals the status
+    at queue entry; every identity field equals both the dispatch snapshot and
+    the entry read; and the lifecycle generation (``entity_version``) equals
+    the one this run holds. The generation catches a task that left its state
+    and returned while queued with every listed field the same. Anything
+    unknown (no held generation, a non-dict expected snapshot) is a change."""
+    status = _queued_task_status(fresh)
+    if status not in _QUEUE_ACCEPTED_STATES:
+        return status if status in _QUEUE_SAFE_STATES else "unrecognized"
+    expected = [entry]
+    if job.queue_expected is not None:
+        if not isinstance(job.queue_expected, dict):
+            return "assigned to a different run"
+        expected.append(job.queue_expected)
+    for snapshot in expected:
+        if any(fresh.get(field) != snapshot.get(field)
+               for field in _QUEUE_IDENTITY_FIELDS):
+            return "assigned to a different run"
+    if job.task_id and fresh.get("entity_id") not in (None, job.task_id):
+        return "assigned to a different run"
+    # The state is compared with the read taken at queue entry, not the
+    # dispatch snapshot (taken before the task entered executing).
+    if _queued_task_status(entry) != status:
+        return "no longer in the state it was queued in"
+    if not job.queue_generation or job.queue_generation != fresh_version:
+        return "no longer in the state it was queued in (changed while queued)"
+    return None
+
+
 class FlyClaimRefused(FlyRefusal):
     """A login claim given up for host capacity or because the machine did not
     keep the update (``LOGIN_CLAIM_FAILOVER_REASONS``); nothing was started.
@@ -347,9 +404,10 @@ OPTIONAL_FIELDS: dict[str, dict[str, type | tuple | str]] = {
     "ledger_entry": {"machine_id": str, "lease_nonce": str, "unconfirmed": bool,
                      "lease_expires": NULLABLE_NUMBER, "untracked": bool,
                      "unconfirmed_reason": str, "claim_write_version": NONEMPTY_STR,
-                     "claim_write_at": NUMBER},
+                     "claim_write_at": NUMBER, "provider": str, "task_id": str},
     # Every other kind declares that it has no optional fields.
-    "machine": {}, "list_entry": {}, "lease_view": {}, "lease_grant": {}, "ledger": {},
+    "machine": {}, "list_entry": {}, "lease_view": {}, "lease_grant": {},
+    "ledger": {"queue_waiters": dict, "run_durations": dict},
     "owner_record": {}, "result_record": {},
 }  # fmt: skip
 
@@ -930,6 +988,8 @@ class LedgerSnapshot:
     entries: dict[str, dict]
     owners: dict[str, dict]
     deliveries: dict[str, dict] = field(default_factory=dict)
+    queue_waiters: dict[str, dict] = field(default_factory=dict)
+    run_durations: dict[str, list[float]] = field(default_factory=dict)
 
     def outstanding_usd(self) -> float:
         """The reserved maximum cost of every reservation still held,
@@ -966,6 +1026,8 @@ class LedgerSnapshot:
             "launches_today": self.launches_today, "local_fallbacks": self.local_fallbacks,
             "in_flight": copy.deepcopy(self.entries), "owners": copy.deepcopy(self.owners),
             **({"deliveries": copy.deepcopy(self.deliveries)} if self.deliveries else {}),
+            **({"queue_waiters": copy.deepcopy(self.queue_waiters)} if self.queue_waiters else {}),
+            **({"run_durations": copy.deepcopy(self.run_durations)} if self.run_durations else {}),
         }  # fmt: skip
 
 
@@ -1081,6 +1143,27 @@ class FlyLedger:
             for key, value in deliveries.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: delivery receipts are unreadable")
+        waiters = raw.get("queue_waiters", {})
+        if not isinstance(waiters, dict) or not all(
+            isinstance(key, str) and key
+            and isinstance(value, dict)
+            and set(value) == {"provider", "task_id", "owner", "entered_at", "updated_at"}
+            and value["provider"] in LOGIN_PROVIDERS
+            and isinstance(value["task_id"], str)
+            and isinstance(value["owner"], str)
+            and _finite_number(value["entered_at"], 0, MAX_RECORD_NUMBER)
+            and _finite_number(value["updated_at"], value["entered_at"], MAX_RECORD_NUMBER)
+            for key, value in waiters.items()
+        ):
+            raise FlyLedgerError(f"Fly ledger {name}: queue waiters are unreadable")
+        durations = raw.get("run_durations", {})
+        if not isinstance(durations, dict) or not all(
+            provider in LOGIN_PROVIDERS and isinstance(values, list)
+            and len(values) <= 5 and all(_finite_number(v, 0, MAX_RECORD_NUMBER)
+                                         for v in values)
+            for provider, values in durations.items()
+        ):
+            raise FlyLedgerError(f"Fly ledger {name}: run durations are unreadable")
         period = {"month": raw["month"], "day": raw["day"], "spend_usd": raw["spend_usd"],
                   "launches_today": raw["launches_today"]}  # fmt: skip
         self._roll(period, now)  # refuses a later period; resets only on a rollover
@@ -1088,6 +1171,7 @@ class FlyLedger:
             month=period["month"], day=period["day"], spend_usd=float(period["spend_usd"]),
             launches_today=period["launches_today"], local_fallbacks=raw["local_fallbacks"],
             entries=entries, owners=owners, deliveries=copy.deepcopy(deliveries),
+            queue_waiters=copy.deepcopy(waiters), run_durations=copy.deepcopy(durations),
         )
         if admission:
             if config is None:
@@ -1342,11 +1426,57 @@ class FlyLedger:
         with self._locked():
             return self._snapshot(self._clock() if now is None else now).document()
 
+    def queue_enter(self, run_id: str, provider: str, task_id: str,
+                    owner: str, now: float) -> None:
+        """Record a waiter before it begins competing for a login machine."""
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            waiters = {rid: row for rid, row in snap.queue_waiters.items()
+                       if now - row["updated_at"] <= 1200}
+            waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
+                               "entered_at": now, "updated_at": now}
+            doc = snap.document()
+            doc["queue_waiters"] = waiters
+            self._save(doc)
+            if self._snapshot(self._clock()).queue_waiters.get(run_id) != waiters[run_id]:
+                raise FlyLedgerError("queue entry did not read back")
+
+    def queue_touch(self, run_id: str, now: float) -> None:
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            if run_id in snap.queue_waiters:
+                doc = snap.document()
+                waiter = doc["queue_waiters"][run_id]
+                waiter["updated_at"] = max(now, waiter["updated_at"])
+                self._save(doc)
+                if self._snapshot(self._clock()).queue_waiters.get(run_id) != waiter:
+                    raise FlyLedgerError("queue update did not read back")
+
+    def queue_leave(self, run_id: str) -> None:
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            if run_id in snap.queue_waiters:
+                doc = snap.document()
+                del doc["queue_waiters"][run_id]
+                self._save(doc)
+                if run_id in self._snapshot(self._clock()).queue_waiters:
+                    raise FlyLedgerError("queue removal did not read back")
+
+    def queue_snapshot(self, provider: str, now: float) -> tuple[list[dict], float | None]:
+        """Active waiters and mean of the last five completed runs."""
+        with self._locked():
+            snap = self._snapshot(now)
+        waiters = [dict(run_id=rid, **row) for rid, row in snap.queue_waiters.items()
+                   if row["provider"] == provider and now - row["updated_at"] <= 1200]
+        waiters.sort(key=lambda row: (row["entered_at"], row["run_id"]))
+        durations = snap.run_durations[provider] if provider in snap.run_durations else []
+        return waiters, sum(durations) / len(durations) if durations else None
+
     # ── decisions: each reads ONE snapshot taken under the lock ──────────
 
     def reserve(self, config: FlyConfig, *, run_id: str, owner: str, max_run_seconds: int,
                 login: bool = False, machine_id: str = "",
-                now: float | None = None) -> None:  # fmt: skip
+                now: float | None = None, provider: str = "", task_id: str = "") -> None:  # fmt: skip
         """Refuse, or reserve one launch slot for *run_id*, owned by *owner*.
 
         Admission is atomic under the ledger lock and decided ONLY from one
@@ -1403,7 +1533,9 @@ class FlyLedger:
             doc["launches_today"] = snap.launches_today + 1
             doc["in_flight"][run_id] = _new_entry(
                 {"run_id": run_id, "owner": owner, "machine_id": machine_id, "login": login,
-                 "started_at": now, "deadline": now + max_run_seconds, "max_cost_usd": worst})
+                 "started_at": now, "deadline": now + max_run_seconds, "max_cost_usd": worst,
+                 **({"provider": provider} if provider else {}),
+                 **({"task_id": task_id} if task_id else {})})
             self._save(doc)
 
     def record_untracked(self, *, machine_id: str, run_id: str, owner: str, config: FlyConfig,
@@ -1541,6 +1673,13 @@ class FlyLedger:
             doc = snap.document()
             del doc["in_flight"][run_id]
             doc["spend_usd"] = snap.spend_usd + cost
+            provider = snap.entries[run_id].get("provider")
+            if provider in LOGIN_PROVIDERS:
+                duration = max(0.0, now - snap.entries[run_id]["started_at"])
+                history = (snap.run_durations[provider]
+                           if provider in snap.run_durations else [])
+                doc["run_durations"] = {**snap.run_durations,
+                                        provider: [*history, duration][-5:]}
             self._save(doc)
             return cost
 
@@ -2287,6 +2426,21 @@ class FlyJob:
     delivery: dict | None = None
     # What the record said about the delivery (DELIVERY_RESULT_FIELDS), once read.
     delivery_result: dict | None = None
+    task_id: str = ""
+    # The task record and its ``entity_version`` from one read. The version is
+    # the task's lifecycle generation: every committed write changes it, so a
+    # task that left its state and came back while queued is still detected.
+    queue_read: Callable[[], tuple[dict | None, str | None]] | None = field(
+        default=None, repr=False)
+    # Appends a line to the task's notes only if the task is still at the given
+    # version; returns the version the write committed, or None if not saved.
+    queue_note: Callable[[str, str | None], str | None] | None = field(
+        default=None, repr=False)
+    queue_expected: dict | None = field(default=None, repr=False)
+    # The generation this run holds: the entry read's version, advanced only
+    # by this run's own committed queue notes.
+    queue_generation: str | None = field(default=None, repr=False)
+    queue_last_note_at: float | None = None
 
     @property
     def login(self) -> bool:
@@ -3271,6 +3425,20 @@ class _CrossProcessLoginLock:
         """True while a job in THIS process holds the lock."""
         return self._local.locked()
 
+    def held_elsewhere(self) -> bool:
+        """Whether the file is held while this lock has no local holder."""
+        if self._fd is not None:
+            return False
+        fd = self._open(self.path)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+        finally:
+            os.close(fd)
+
     def _open(self, path: Path) -> int:
         self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -3826,6 +3994,89 @@ class FlyExecutor:
                 raise FlyLaunchError(str(exc) or type(exc).__name__) from None
             raise FlyUncertainLaunch(str(exc) or type(exc).__name__) from None
 
+    async def _queued_task_read(self, job: FlyJob) -> tuple[dict, str] | None:
+        """The task's current record and lifecycle generation (its
+        ``entity_version``); None only when the job has no task reader.
+
+        A failed or malformed read, or one without a version, raises
+        ``FlyRefusal``: whether the task moved on while queued is unknown, so
+        nothing is run."""
+        if job.queue_read is None:
+            return None
+        try:
+            result = await asyncio.to_thread(job.queue_read)
+        except Exception as exc:
+            raise FlyRefusal(
+                f"queued task read failed ({type(exc).__name__}); whether the task "
+                "moved on is unknown; nothing was run", "") from None
+        snapshot, version = result if isinstance(result, tuple) and len(result) == 2 else (
+            None, None)
+        if not isinstance(snapshot, dict):
+            raise FlyRefusal("queued task read returned no task record; whether the task "
+                             "moved on is unknown; nothing was run", "")
+        if not isinstance(version, str) or not version:
+            raise FlyRefusal("queued task read returned no task version; whether the task "
+                             "moved on is unknown; nothing was run", "")
+        return snapshot, version
+
+    async def _queued_task_note(self, job: FlyJob, line: str,
+                                version: str | None = None) -> None:
+        """Append *line* to the task's notes, conditional on the task still
+        being at the run's generation (or at *version* when given). A committed
+        queue note advances the run's generation; anything else leaves it, so
+        a write by anyone else still reads as a changed task before launch."""
+        if job.queue_note is None:
+            return
+        dated = f"{_render_wall(self._clock())}: {line}"
+        held = version if version is not None else job.queue_generation
+        try:
+            committed = await asyncio.to_thread(job.queue_note, dated, held)
+        except Exception as exc:
+            log.warning("[fly] run=%s: queued task note failed (%s)",
+                        job.run_id, type(exc).__name__)
+            return
+        if not isinstance(committed, str) or not committed:
+            log.warning("[fly] run=%s: queued task note was not saved", job.run_id)
+            return
+        if version is None and held is not None and job.queue_generation == held:
+            job.queue_generation = committed
+
+    async def _queue_status(self, job: FlyJob, lock: _CrossProcessLoginLock,
+                            entered: float, limit: float) -> int:
+        now = self._clock()
+        waiters, average = await asyncio.to_thread(
+            self.ledger.queue_snapshot, job.provider, now)
+        ahead = sum(row["owner"] == self.instance_id for row in waiters
+                    if row["run_id"] != job.run_id and
+                    (row["entered_at"], row["run_id"]) < (entered, job.run_id))
+        elsewhere = getattr(lock, "held_elsewhere", lambda: False)()
+        position = ahead + 1
+        estimate = (f"about {int(average * (ahead + int(elsewhere)))}s"
+                    if average is not None else "unknown")
+        outside = " plus other processes" if elsewhere else ""
+        if job.queue_last_note_at is None or now - job.queue_last_note_at >= 600:
+            job.queue_last_note_at = now
+            await self._queued_task_note(
+                job, f"queued for {job.provider}: position {position} "
+                f"({ahead} waiter(s) ahead in this process{outside}); "
+                f"estimated wait {estimate}; wait limit ends {_render_wall(entered + limit)}")
+        return position
+
+    async def _queue_updates(self, job: FlyJob, lock: _CrossProcessLoginLock,
+                             entered: float, limit: float, stop: asyncio.Event) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=600)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await asyncio.to_thread(self.ledger.queue_touch, job.run_id, self._clock())
+                await self._queue_status(job, lock, entered, limit)
+            except Exception as exc:
+                log.warning("[fly] run=%s: queue update failed (%s)",
+                            job.run_id, type(exc).__name__)
+
     async def _launch(self, job: FlyJob, tokens: _TokenOwner, launch: _LaunchState) -> FlyHandle:
         await self.maybe_reap()
         max_run = job.timeout + APIS_DEADLINE_GRACE_SECONDS
@@ -3837,22 +4088,73 @@ class FlyExecutor:
             queue_wait = self.config.queue_max_wait_seconds
             if job.delivery is not None:
                 queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
+            entered = self._clock()
+            entry_read = await self._queued_task_read(job)
+            entry_snapshot = entry_read[0] if entry_read is not None else None
+            job.queue_generation = entry_read[1] if entry_read is not None else None
+            registered = False
+            updater = None
+            stop_updates = asyncio.Event()
+            entry_position = 1
             try:
+                await asyncio.to_thread(self.ledger.queue_enter, job.run_id, job.provider,
+                                        job.task_id, self.instance_id, entered)
+                registered = True
+                entry_position = await self._queue_status(job, lock, entered, queue_wait)
+                updater = asyncio.create_task(
+                    self._queue_updates(job, lock, entered, queue_wait, stop_updates))
                 # FIFO within this process (asyncio.Lock wakes waiters in
                 # arrival order); another process's job is waited out on the
                 # lock file. A lens review goes ahead of waiting builds in
                 # every process (a build that stands aside for a review queued
                 # in THIS process rejoins the back of this process's queue).
                 # Queue time does not count against the dispatch timeout.
-                await lock.acquire(timeout=queue_wait,
+                await lock.acquire(timeout=max(0.0, queue_wait - (self._clock() - entered)),
                                    review=is_lens_review_role(job.role))
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
-                    f"{queue_wait}s",
+                    f"{queue_wait}s (position {entry_position} at entry; "
+                    f"waited {int(max(0, self._clock() - entered))}s); "
+                    "the provider login machine was busy; nothing was run",
                     _render_wall(self._clock() + 300),
                 ) from None
+            except FlyLedgerError as exc:
+                # The same refusal ``reserve`` gives: an unreadable ledger
+                # launches nothing and writes nothing to the machine.
+                raise FlyRefusal(
+                    f"{exc}. The Fly ledger needs operator repair; no Fly launches "
+                    "until it is fixed (spend and caps are unknown).", "",
+                ) from None
+            finally:
+                if updater is not None:
+                    stop_updates.set()
+                    await updater
+                if registered:
+                    try:
+                        await asyncio.to_thread(self.ledger.queue_leave, job.run_id)
+                    except Exception as exc:
+                        log.warning("[fly] run=%s: queue cleanup failed (%s)",
+                                    job.run_id, type(exc).__name__)
             launch.lock = lock
+            try:
+                fresh_read = await self._queued_task_read(job)
+            except FlyRefusal:
+                lock.release()
+                launch.lock = None
+                raise
+            if entry_read is not None:
+                # A task reader was bound at entry, so the fresh read is present
+                # (a missing or malformed one raised above).
+                fresh, fresh_version = fresh_read
+                reason = _queued_task_change(job, entry_snapshot, fresh, fresh_version)
+                if reason is not None:
+                    log.info("[fly] run=%s: queued run skipped: task is %s", job.run_id, reason)
+                    lock.release()
+                    launch.lock = None
+                    await self._queued_task_note(
+                        job, f"queued run skipped: task is {reason}", fresh_version)
+                    raise FlyQueuedSkip(f"queued run skipped: task is {reason}", "")
         # After the queue wait, before any token is minted.
         self._refuse_if_halted(job)
         if job.delivery is not None:
@@ -3879,7 +4181,8 @@ class FlyExecutor:
             login_id = self.config.login_machines[job.provider] if job.login else ""
             self.ledger.reserve(self.config, run_id=job.run_id, owner=self.instance_id,
                                 max_run_seconds=max_run, login=job.login, machine_id=login_id,
-                                now=self._clock())  # fmt: skip
+                                now=self._clock(), provider=job.provider,
+                                task_id=job.task_id)  # fmt: skip
             launch.reserved = True
             launch.machine_id = login_id
             started = self._clock()

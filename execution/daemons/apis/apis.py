@@ -1652,7 +1652,7 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                 skill, fly_prompt, role=role or skill, task_entity_id=entity_id,
                 agent_session_id=run_agent_session_id or "", notifier=notifier,
                 action_class=action_class, repository=repository, runner="fly",
-                fly_delivery=plan.spec(), **extra,
+                fly_delivery=plan.spec(), queue_task_snapshot=task_snapshot, **extra,
             )  # fmt: skip
 
         refusals: list[str] = []
@@ -4166,6 +4166,16 @@ async def _dispatch_task(
                 f"task {entity_id} → {skill} dispatch failed: {type(exc).__name__}"
             )
             raise
+
+        if getattr(result, "fly_queue_skipped", False):
+            # The fresh task read after the login wait found a different or
+            # terminal task. The queue path already recorded the dated note;
+            # this stale dispatch must not replace its current lifecycle state.
+            _run_stage("assistant", result.error, stage="queue-skipped")
+            if run_session:
+                update_run_session_status(run_session, status="failed")
+            job.finished(f"task {entity_id} queued Fly run skipped")
+            return
 
         # ── Deliverable gate (ateles#1155) ───────────────────────────────────
         # A harness exiting 0 is process success, not deliverable success.
