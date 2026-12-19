@@ -3490,6 +3490,15 @@ async def _dispatch_task(
         )
         return
 
+    # A release with an unreadable status cannot establish that the task is
+    # still held. Report the unknown state before the Fly refusal path can
+    # attempt a BLOCKED write based on its separate ledger reading.
+    if current_status is not None and not isinstance(current_status, str):
+        _report_unreadable_noowner_reread(
+            entity_id, "the task's status is unreadable", "no route/owner", notifier,
+        )
+        return
+
     # A task whose Fly run is still in flight is not dispatched again, from ANY
     # entrance: SSE events, checkpoint release, deferred recovery, the watchdog
     # and the reconciler all reach here. Before every state write, so a
