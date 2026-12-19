@@ -143,6 +143,41 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
+## Planning one more Claude login machine
+
+From a dispatcher checkout with its existing `APIS_FLY_*` settings loaded, run:
+
+```bash
+python execution/scripts/fly_add_login_machine.py plan --provider claude
+```
+
+The helper reads the configured machine IDs, all current Fly machines and
+volumes, and each machine's detail. It refuses an incomplete or unexpected
+answer, or a source login volume whose attachment owner is not the source
+machine or which is mounted by another machine. It makes only
+Fly GET requests and prints no token. It creates no resource, changes no
+machine or ledger, and does not check or reserve budget capacity.
+
+Review the printed app, source image, region, machine and volume commands.
+Check the monthly cap and daily machine cap against all current resources,
+including an unconfigured new volume. The current runner's
+`FlyConfig.from_env()` reads singular login machine IDs, and
+`monthly_storage_usd()` counts only those bindings. The new machine is not
+counted by admission or the monthly cap, even if its ID is added to
+`APIS_FLY_CLAUDE_MACHINE_IDS` now.
+The operator then runs the printed commands in order, enters each new ID at
+the prompt, signs in on the new machine using the hidden token prompt, checks
+`claude auth status`, stops the machine and confirms its stopped state. If a
+command fails or the resulting state is uncertain, inspect Fly privately and
+do not continue to the next step. Do not copy the existing login volume.
+
+The plural `APIS_FLY_CLAUDE_MACHINE_IDS` setting takes effect only after the
+multi-machine runner change is deployed. Until then, keep the new machine out
+of use, or count its storage by hand against the monthly cap. Once that change
+is deployed, add the new ID to the plural setting before using it and confirm
+admission includes its storage. The operator owns the creation and sign-in
+steps; this helper does not perform them.
+
 ## Provider login and job credentials
 
 Each provider uses its own single login machine and persistent login volume;
@@ -240,7 +275,8 @@ grant must be verified before enabling dispatcher delivery routing.
 
 The [existing executor](../execution/daemons/apis/fly_runner.py) enforces numeric
 configuration bounds and a local dollar ledger. Admission counts completed
-spend, login-volume and stopped-rootfs storage, outstanding reservations and the
+spend, login-volume and stopped-rootfs storage for the singular configured
+login-machine bindings, outstanding reservations and the
 incoming job's maximum-duration cost against `APIS_FLY_MONTHLY_BUDGET_USD`
 (default 20). Daily launch and concurrent-run limits also apply. Invalid or
 unreadable ledger state refuses admission. The ledger is an estimate for this
