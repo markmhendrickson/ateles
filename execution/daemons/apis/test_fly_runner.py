@@ -2153,6 +2153,32 @@ def test_unreadable_peer_record_is_treated_as_shared(fly_env, monkeypatch, case,
     assert not fake.calls("POST", "/start")
 
 
+def test_volume_shared_after_the_precheck_is_refused_at_the_claim(fly_env, monkeypatch):
+    # The pre-check sees distinct volumes; by the claim's re-read under the
+    # lease the peer mounts the same volume. No config is written.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer_reads = []
+
+    async def get(machine_id):
+        answer = await real_get(machine_id)
+        if machine_id == "m-two":
+            peer_reads.append(machine_id)
+            if len(peer_reads) > 1:
+                answer["config"]["mounts"] = [{"volume": "vol-one", "path": "/data"}]
+        return answer
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert len(peer_reads) == 2
+    assert not fake.stored
+    assert not fake.calls("POST", "/start")
+
+
 def test_unreadable_selected_record_mounts_refuse_a_single_binding():
     with pytest.raises(fly_runner.FlyRefusal, match="m-x volume mounts are unreadable"):
         fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {"mounts": [{}]}})

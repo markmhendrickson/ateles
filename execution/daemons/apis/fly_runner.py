@@ -4436,6 +4436,8 @@ class FlyExecutor:
             machine = await read()
         if machine is None:
             raise FlyApiError(404, f"{job.provider} login machine not found")
+        # The config written below carries these mounts: check them again.
+        await self._refuse_shared_login_volume(machine_id, machine)
         self._refuse_unless_free(machine, job)
         cfg = copy.deepcopy(machine["config"])
         cfg["image"] = self.config.image
