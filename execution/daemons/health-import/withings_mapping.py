@@ -70,9 +70,16 @@ def clock_timestamp(moment: datetime, tz: tzinfo) -> str:
     return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _integer(value: Any) -> int | None:
+    """``value`` when it is a JSON integer, else None. ``bool`` is an ``int`` in Python; it is refused."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _from_epoch(value: Any) -> datetime:
+    if _integer(value) is None:
+        raise MappingError("bad epoch timestamp")
     try:
-        return datetime.fromtimestamp(int(value), tz=timezone.utc)
+        return datetime.fromtimestamp(value, tz=timezone.utc)
     except (TypeError, ValueError, OverflowError):
         raise MappingError("bad epoch timestamp") from None
 
@@ -161,14 +168,17 @@ def scale_from_api(group: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]
     for measure in measures:
         if not isinstance(measure, Mapping):
             raise MappingError("scale measure not an object")
-        name = MEASURE_TYPES.get(measure.get("type"))
+        # Withings documents type, value and unit as integers; anything else,
+        # a boolean or a numeric string included, is unreadable.
+        kind, raw, unit = (_integer(measure.get(k)) for k in ("type", "value", "unit"))
+        if kind is None:
+            raise MappingError("bad scale measure type")
+        name = MEASURE_TYPES.get(kind)
         if name is None:
             continue
-        try:
-            value = int(measure["value"]) * (10 ** int(measure["unit"]))
-        except (KeyError, TypeError, ValueError):
-            raise MappingError("bad scale measure") from None
-        fields[name] = _number(value, name)
+        if raw is None or unit is None:
+            raise MappingError("bad scale measure")
+        fields[name] = _number(raw * (10**unit), name)
     return _scale_rows(_from_epoch(group.get("date")), fields, tz)
 
 

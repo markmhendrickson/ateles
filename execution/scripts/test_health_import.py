@@ -756,6 +756,10 @@ UNREADABLE_PAGES = {
     "more null": [_page(_groups(), more=None)],
     "more a string": [_page(_groups(), more="0")],
     "more a float": [_page(_groups(), more=0.0)],
+    "more a boolean": [_page(_groups(), more=False)],
+    "status a boolean": [{"status": False, "body": {"measuregrps": _groups(), "more": 0}}],
+    "status a string": [{"status": "0", "body": {"measuregrps": _groups(), "more": 0}}],
+    "next offset a boolean": [_page(_groups(), more=1, offset=True)],
     "next offset missing": [_page(_groups(), more=1)],
     "next offset a string": [_page(_groups(), more=1, offset="3")],
     "next offset not advancing": [_page(_groups(), more=1, offset=0)],
@@ -796,10 +800,9 @@ def test_unreadable_withings_page_refuses_and_leaves_the_checkpoint(tmp_path, ca
     _assert_checkpoint_unmoved(tmp_path, before)
 
 
-@pytest.mark.parametrize("final", [0, False], ids=["integer", "boolean"])
-def test_paged_read_follows_the_offset_to_the_final_page(tmp_path, final):
+def test_paged_read_follows_the_offset_to_the_final_page(tmp_path):
     groups = _groups(days=4)
-    api = ScalePages({}, [_page(groups[:2], more=1, offset=2), _page(groups[2:], more=final, offset=0)])
+    api = ScalePages({}, [_page(groups[:2], more=1, offset=2), _page(groups[2:], more=0, offset=0)])
     client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
                                clock=lambda: NOW, seed_refresh_token="seed")
     assert client.fetch(NOW.date(), NOW) == {"measuregrps": groups}
@@ -919,6 +922,15 @@ UNREADABLE_GROUPS = {
     "measures null": {"date": 1773900000, "category": 1, "measures": None},
     "measures not a list": {"date": 1773900000, "category": 1, "measures": {"type": 1, "value": 7, "unit": 0}},
     "measure not an object": {"date": 1773900000, "category": 1, "measures": ["weight"]},
+    # Withings documents these as integers; Python would convert each of these.
+    "date a boolean": {"date": True, "category": 1, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
+    "date a string": {"date": "1773900000", "category": 1, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
+    "type a boolean": {"date": 1773900000, "category": 1, "measures": [{"type": True, "value": 70000, "unit": -3}]},
+    "type missing": {"date": 1773900000, "category": 1, "measures": [{"value": 70000, "unit": -3}]},
+    "value a boolean": {"date": 1773900000, "category": 1, "measures": [{"type": 1, "value": True, "unit": -3}]},
+    "value a string": {"date": 1773900000, "category": 1, "measures": [{"type": 1, "value": "70000", "unit": -3}]},
+    "value a float": {"date": 1773900000, "category": 1, "measures": [{"type": 1, "value": 70000.0, "unit": -3}]},
+    "unit a boolean": {"date": 1773900000, "category": 1, "measures": [{"type": 1, "value": 70000, "unit": False}]},
 }
 
 

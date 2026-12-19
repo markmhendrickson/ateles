@@ -394,10 +394,10 @@ class WithingsClient:
                 raise WithingsError("unreadable record list")
             # Likewise an absent or non-integer ``more`` is unknown, not "no
             # more pages": reading it as final would drop the pages after it.
-            # A JSON boolean is accepted (``bool`` is an ``int``); Withings
-            # documents ``more`` as an integer flag.
+            # Withings documents ``more`` as an integer flag; a JSON boolean is
+            # refused even though Python's ``bool`` is an ``int``.
             more = body.get("more")
-            if not isinstance(more, int):
+            if isinstance(more, bool) or not isinstance(more, int):
                 raise WithingsError("unreadable pagination indicator")
             out.extend(records)
             if not more:
@@ -435,8 +435,10 @@ class WithingsClient:
 
 def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
     status = response.get("status")
-    if status != 0:
-        code = status if isinstance(status, int) else None
+    # Only the integer 0 is success: ``False == 0`` in Python, so a boolean
+    # status must be refused explicitly.
+    if isinstance(status, bool) or not isinstance(status, int) or status != 0:
+        code = status if isinstance(status, int) and not isinstance(status, bool) else None
         raise WithingsError(f"withings status {code}", status=code)
     body = response.get("body")
     if not isinstance(body, dict):
