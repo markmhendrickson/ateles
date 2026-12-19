@@ -676,7 +676,7 @@ def test_flagged_pr_posts_only_a_stub_after_storing_the_full_text(monkeypatch, t
     assert (neotoma.stored["repository"], neotoma.stored["pr_number"]) == (REPO, PR)
     assert (neotoma.stored["head_sha"], neotoma.stored["review_lens"]) == (HEAD, "arch")
     digest = hashlib.sha256(full.encode("utf-8")).hexdigest()
-    assert neotoma.stored["finding_ids"] == [private_review.SHA256_FINDING_PREFIX + digest]
+    assert neotoma.stored["finding_ids"] == []
     # The stub carries no reviewer text, only structured values.
     assert REVIEWER_TEXT not in stub and "Observation" not in stub
     assert stub == target.compose_private_stub(
@@ -794,6 +794,19 @@ def test_private_record_failure_posts_nothing(monkeypatch, tmp_path, capsys, kwa
     client = _Client()
     _with_neotoma(monkeypatch, _Neotoma(client, **kwargs))
     assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert "nothing posted" in capsys.readouterr().out
+
+
+def test_one_byte_private_readback_change_posts_nothing(monkeypatch, tmp_path, capsys):
+    client = _Client()
+    full = target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+    changed = full[:-1] + ("x" if full[-1] != "x" else "y")
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, readback_content=changed))
+
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert neotoma.stored["finding_ids"] == []
+    assert ("GET", "/entities/ent_private") in neotoma.calls
     assert client.writes == []
     assert "nothing posted" in capsys.readouterr().out
 

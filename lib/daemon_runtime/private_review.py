@@ -42,11 +42,11 @@ on the field that carries the safety meaning): a lookup failure that read as
 
 The full text of a flagged PR's verdict goes into the EXISTING ``pr_review``
 entity type, with the fields the dispatcher already writes and reads back
-(``store_private_verdict``). The SHA-256 of the body rides in
-``finding_ids`` as one ``private-review-sha256:<hex>`` entry, because that is
-a declared list field; no new schema or field is introduced. A store that
-reports any undeclared field, or whose read-back differs from what was sent,
-raises, and the caller posts nothing.
+(``store_private_verdict``). ``finding_ids`` is reserved for parsed review
+findings, so this writer leaves it empty. The SHA-256 of the body is verified
+against the read-back ``content``; no new schema or field is introduced. A
+store that reports any undeclared field, or whose read-back differs from what
+was sent, raises, and the caller posts nothing.
 
 Read the flag at the sink. A posting path asks again immediately before the
 call that publishes (`post_lens_verdict.post_verdict` before its POST/PATCH,
@@ -84,7 +84,6 @@ MAX_QUERY_PAGES = 500
 MAX_PR_NUMBER = 2**53 - 1
 LOOKUP_TIMEOUT_SECONDS = 15.0
 
-SHA256_FINDING_PREFIX = "private-review-sha256:"
 PRIVATE_DETAILS_SENTENCE = "Details held privately."
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -387,8 +386,8 @@ def private_verdict_entity(
         "verdict": verdict,
         "status": "live",
         "content": body,
-        "finding_ids": [SHA256_FINDING_PREFIX + body_sha256(body)],
-        "generated_by": "post_lens_verdict",
+        "finding_ids": [],
+        "generated_by": agent,
     }
 
 
@@ -418,7 +417,9 @@ def store_private_verdict(
         body=body,
     )
     digest = body_sha256(body)
-    key = f"private-review-{repo}-{pr}-{lens}-{head[:12]}-{digest[:16]}"
+    # Keep retries of this record shape separate from earlier writes that put
+    # the digest in finding_ids under the same body-based key.
+    key = f"private-review-findings-v2-{repo}-{pr}-{lens}-{head[:12]}-{digest[:16]}"
     try:
         result = call("POST", "/store", {"entities": [entity], "idempotency_key": key})
     except Exception as exc:  # noqa: BLE001
@@ -439,18 +440,18 @@ def store_private_verdict(
     if snap is None:
         raise PrivateReviewError("the private record read-back is malformed")
     content = snap.get("content")
-    if not isinstance(content, str) or content != body or body_sha256(content) != digest:
+    if not isinstance(content, str) or body_sha256(content) != digest or content != body:
         raise PrivateReviewError("the private record read-back text or hash does not match")
     if normalize_repository(snap.get("repository")) != repo:
         raise PrivateReviewError("the private record read-back repository does not match")
-    for field in ("review_lens", "head_sha", "verdict"):
+    for field in (
+        "review_lens", "reviewer_agent", "head_sha", "verdict", "status",
+        "generated_by", "finding_ids",
+    ):
         if snap.get(field) != entity[field]:
             raise PrivateReviewError(f"the private record read-back {field} does not match")
     if not _pr_matches(snap.get("pr_number"), pr):
         raise PrivateReviewError("the private record read-back pr_number does not match")
-    ids = snap.get("finding_ids")
-    if not isinstance(ids, list) or SHA256_FINDING_PREFIX + digest not in ids:
-        raise PrivateReviewError("the private record read-back does not carry the body hash")
     return entity_id, digest
 
 

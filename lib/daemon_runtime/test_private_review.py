@@ -412,7 +412,8 @@ def test_store_writes_existing_type_and_confirms_text_and_hash():
     assert fake.stored["content"] == BODY
     assert fake.stored["repository"] == REPO and fake.stored["pr_number"] == PR
     assert fake.stored["head_sha"] == HEAD and fake.stored["review_lens"] == "arch"
-    assert fake.stored["finding_ids"] == [pr_mod.SHA256_FINDING_PREFIX + digest]
+    assert fake.stored["reviewer_agent"] == fake.stored["generated_by"] == "waxwing"
+    assert fake.stored["finding_ids"] == []
     assert [c[:2] for c in fake.calls] == [("POST", "/store"), ("GET", "/entities/ent_private")]
 
 
@@ -445,17 +446,48 @@ def test_store_refuses_a_readback_that_differs(readback):
         _store(_Store(readback=readback))
 
 
-def test_store_refuses_a_readback_missing_the_hash():
+def test_store_refuses_a_readback_with_unexpected_finding_ids():
     fake = _Store()
 
     def request(method, path, body=None, **kw):
         out = fake(method, path, body, **kw)
         if method == "GET":
-            out["snapshot"]["finding_ids"] = []
+            out["snapshot"]["finding_ids"] = ["not-a-finding"]
         return out
 
-    with pytest.raises(pr_mod.PrivateReviewError):
+    with pytest.raises(pr_mod.PrivateReviewError, match="finding_ids"):
         _store(request)
+
+
+@pytest.mark.parametrize("field", [
+    "review_lens", "reviewer_agent", "head_sha", "verdict", "status",
+    "generated_by",
+])
+def test_store_refuses_a_readback_with_a_changed_record_field(field):
+    fake = _Store()
+
+    def request(method, path, body=None, **kw):
+        out = fake(method, path, body, **kw)
+        if method == "GET":
+            out["snapshot"][field] = "changed"
+        return out
+
+    with pytest.raises(pr_mod.PrivateReviewError, match=field):
+        _store(request)
+
+
+def test_store_refuses_a_one_byte_content_change_even_with_matching_finding_ids():
+    fake = _Store()
+
+    def request(method, path, body=None, **kw):
+        out = fake(method, path, body, **kw)
+        if method == "GET":
+            out["snapshot"]["content"] = BODY[:-1] + ("x" if BODY[-1] != "x" else "y")
+        return out
+
+    with pytest.raises(pr_mod.PrivateReviewError, match="text or hash"):
+        _store(request)
+    assert fake.stored["finding_ids"] == []
 
 
 @pytest.mark.parametrize("where", [("POST", "/store"), ("GET", "/entities/ent_private")])
@@ -478,6 +510,7 @@ def test_a_rerun_sends_the_identical_store_payload():
     _store(first)
     _store(second)
     assert first.calls[0] == second.calls[0]
+    assert first.calls[0][2]["idempotency_key"].startswith("private-review-findings-v2-")
 
 
 # ── strict integer PR numbers on every read-back comparison ────────────────
