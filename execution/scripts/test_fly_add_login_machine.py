@@ -2,9 +2,11 @@
 
 import asyncio
 import copy
+import dataclasses
 import importlib.util
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -406,3 +408,85 @@ def test_flyaccess_hold_sets_and_clears_only_the_init_command():
     assert sent[1] == ("wait", "m1", "stopped")
     assert sent[2][2]["config"]["init"] == {"entrypoint": ["e"], "cmd": []}
     assert sent[2][2]["skip_launch"] is True
+
+
+class SharedVolumes(FakeAccess):
+    """Fakes sharing one Fly volume listing that includes what they create."""
+
+    def __init__(self, live, barrier):
+        super().__init__()
+        self.live = live
+        self.barrier = barrier
+
+    async def volumes(self):
+        listing = copy.deepcopy(self.live)
+        try:
+            # Let a second create read the listing before the first creates,
+            # when nothing serialises them.
+            self.barrier.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        return listing
+
+    async def create_volume(self, name, region):
+        self.made.append(("volume", name, region))
+        vid = f"vol-{name}"
+        self.live.append({"id": vid, "name": name, "size_gb": 1, "region": region,
+                          "encrypted": True})
+        return vid
+
+
+def test_concurrent_creates_admit_only_what_the_budget_allows(setup, monkeypatch):
+    # One existing volume ($0.45) plus one new one ($0.45) fits; two do not.
+    monkeypatch.setenv("APIS_FLY_MONTHLY_BUDGET_USD", "0.95")
+    live = [{"id": "vol-source", "name": "claude-old", "size_gb": 1, "region": "ams",
+             "encrypted": True}]
+    barrier = threading.Barrier(2)
+    fakes = [SharedVolumes(live, barrier) for _ in range(2)]
+    results = []
+
+    def run(fake):
+        results.append(helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                                   access=fake))
+
+    threads = [threading.Thread(target=run, args=(fake,)) for fake in fakes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert sorted(results) == [0, 1]
+    assert sum(1 for f in fakes for m in f.made if m[0] == "volume") == 1
+
+
+def test_runner_admission_after_a_create_prices_the_added_volume(setup, monkeypatch, tmp_path):
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=setup) == 0
+    config = helper.fly_runner.FlyConfig.from_env()
+    per = (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    snap = helper.fly_runner.FlyLedger(config.ledger_path).snapshot()
+    assert snap["storage"]["vol-new"]["machine_id"] == "new1"
+    worst = 60 * config.rate_per_second_usd
+    # Enough for the configured machine's storage and the job, not the new volume.
+    tight = dataclasses.replace(config, budget_usd=round(per + worst + per / 2, 4))
+    with pytest.raises(helper.fly_runner.FlyRefusal, match="budget"):
+        helper.fly_runner.FlyLedger(config.ledger_path).reserve(
+            tight, run_id="r1", owner="o1", max_run_seconds=60)
+
+
+def test_storage_commitment_is_dropped_only_when_a_read_shows_the_volume_gone(setup, tmp_path):
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=setup) == 0
+    ledger = helper.fly_runner.FlyLedger(tmp_path / "ledger.json")
+    original = FakeAccess.volumes
+
+    async def with_new(self):
+        listing = await original(self)
+        return listing + [{"id": "vol-new", "name": "n", "size_gb": 1, "region": "ams",
+                           "encrypted": True}]
+
+    setup.volumes = with_new.__get__(setup)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    assert "vol-new" in ledger.snapshot()["storage"]
+    setup.volumes = original.__get__(setup)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    assert "storage" not in ledger.snapshot()
