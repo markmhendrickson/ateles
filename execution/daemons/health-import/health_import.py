@@ -169,11 +169,33 @@ def atomic_write_json(path: Path, document: Any) -> None:
         raise
 
 
+# Returned by ``read_json`` for a file that does not exist. It is a distinct
+# object, never a JSON value, so a present file holding ``null`` (or any other
+# content) can never be mistaken for an absent one.
+ABSENT: Any = object()
+
+
 def read_json(path: Path) -> Any:
-    """``None`` if the file is absent; raises on an unreadable or malformed file."""
-    if not path.exists():
-        return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    """``ABSENT`` if the file does not exist, else its decoded JSON.
+
+    Raises OSError on an unreadable file and ValueError on malformed content.
+    Only absence is a legitimate empty start; every caller must still check the
+    decoded value's shape and refuse anything it does not recognise.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ABSENT
+    return json.loads(text)
+
+
+def _optional(value: Any, kind: type) -> bool:
+    return value is None or _is(value, kind)
+
+
+def _is(value: Any, kind: type) -> bool:
+    # bool is an int subclass; a boolean is never a valid count or timestamp.
+    return isinstance(value, kind) and not (kind is int and isinstance(value, bool))
 
 
 # ── run state ────────────────────────────────────────────────────────────────
@@ -192,17 +214,33 @@ class RunState:
 
     @classmethod
     def load(cls, path: Path) -> "RunState":
+        """A fresh state only when the file is absent. Raises on anything else
+        that is not a complete, well-typed state record (ImportFailure, OSError
+        or ValueError), so an unreadable checkpoint is never taken as a new run.
+        """
         data = read_json(path)
-        if data is None:
+        if data is ABSENT:
             return cls()
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not set(cls.__dataclass_fields__) <= set(data):
+            raise ImportFailure("state file malformed")
+        batches = data["done_batches"]
+        failures = data["consecutive_failures"]
+        if not (
+            _optional(data["watermark"], str)
+            and isinstance(batches, list)
+            and all(isinstance(b, str) for b in batches)
+            and _is(failures, int)
+            and failures >= 0
+            and _optional(data["waiting_notice_date"], str)
+            and _optional(data["last_update"], int)
+        ):
             raise ImportFailure("state file malformed")
         return cls(
-            watermark=data.get("watermark"),
-            done_batches=list(data.get("done_batches") or []),
-            consecutive_failures=int(data.get("consecutive_failures") or 0),
-            waiting_notice_date=data.get("waiting_notice_date"),
-            last_update=int(data["last_update"]) if data.get("last_update") is not None else None,
+            watermark=data["watermark"],
+            done_batches=list(batches),
+            consecutive_failures=failures,
+            waiting_notice_date=data["waiting_notice_date"],
+            last_update=data["last_update"],
         )
 
     def save(self, path: Path) -> None:
@@ -223,18 +261,36 @@ class TokenStore:
         self.path = path
 
     def load(self) -> dict[str, Any] | None:
+        """``None`` only when the file is absent. A present file that is
+        unreadable or not a well-formed token document raises TokenFailure, so
+        a configured seed token can never silently replace a stored pair.
+        """
         try:
             data = read_json(self.path)
         except (OSError, ValueError):
             raise TokenFailure("token file unreadable") from None
-        if data is None:
+        if data is ABSENT:
             return None
-        if not isinstance(data, dict) or not isinstance(data.get("current"), dict):
+        if not (
+            isinstance(data, dict)
+            and _is_token_pair(data.get("current"))
+            and (data.get("previous") is None or _is_token_pair(data.get("previous")))
+            and isinstance(data.get("current_used"), bool)
+        ):
             raise TokenFailure("token file malformed")
         return data
 
     def save(self, document: dict[str, Any]) -> None:
         atomic_write_json(self.path, document)
+
+
+def _is_token_pair(pair: Any) -> bool:
+    return (
+        isinstance(pair, dict)
+        and isinstance(pair.get("access_token"), str)
+        and isinstance(pair.get("refresh_token"), str)
+        and _is(pair.get("expires_at"), int)
+    )
 
 
 Transport = Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]]
@@ -890,8 +946,11 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
     try:
         if client is None:
-            payload = read_json(env.fixture)  # type: ignore[arg-type]
-            if not isinstance(payload, dict):
+            try:
+                payload = read_json(env.fixture)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                raise ImportFailure("fixture unreadable") from None
+            if not isinstance(payload, dict):  # ABSENT included: a named fixture must exist
                 raise ImportFailure("fixture malformed")
         else:
             try:
