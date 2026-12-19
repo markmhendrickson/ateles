@@ -1290,6 +1290,37 @@ def test_dangling_token_symlink_without_a_seed_is_not_waiting_for_consent(tmp_pa
     assert api.refreshes == 0 and api.data_calls == 0
 
 
+@pytest.mark.parametrize("credentials_present", [False, True])
+@pytest.mark.parametrize("already_waiting", [False, True])
+def test_unreadable_token_refuses_before_consent_branch(
+    tmp_path, capsys, credentials_present, already_waiting
+):
+    path = tmp_path / "state" / "withings_tokens.json"
+    _plant(path, _dangling_symlink)
+    if already_waiting:
+        hi.RunState(waiting_notice_date=NOW.date().isoformat()).save(path.parent / "state.json")
+    environ = creds() if credentials_present else {hi.TZ_ENV: TZ_NAME}
+    api = FakeWithings(api_payload(days=1))
+    alerter = FakeAlerter()
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, transport=api, environ=environ, alerter=alerter),
+                  dry_run=False) == 1
+    out = capsys.readouterr().out
+    assert hi.WAITING_LINE not in out
+    assert "reason=token file dangling symlink" in out
+    assert hi.ALERT_TOKEN in alerter.keys()
+    assert api.refreshes == api.data_calls == 0 and neo.store_calls == []
+
+
+def test_absent_token_and_missing_credentials_still_waits(tmp_path, capsys):
+    environ = {hi.TZ_ENV: TZ_NAME}
+    alerter = FakeAlerter()
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), environ=environ, alerter=alerter),
+                  dry_run=False) == 0
+    assert capsys.readouterr().out.strip() == hi.WAITING_LINE
+    assert alerter.sent == []
+
+
 @pytest.mark.parametrize("plant,reason", _cases())
 def test_run_refuses_an_unreadable_fixture_path(tmp_path, capsys, plant, reason):
     path = tmp_path / "fixture.json"

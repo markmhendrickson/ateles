@@ -975,9 +975,20 @@ def run(env: Environment, *, dry_run: bool) -> int:
         secret = (env.environ.get(CLIENT_SECRET_ENV) or "").strip()
         seed = (env.environ.get(REFRESH_SEED_ENV) or "").strip()
         tokens = TokenStore(env.state_dir / "withings_tokens.json")
-        # Anything present at the token path, a dangling symlink included,
-        # counts: TokenStore.load then refuses it rather than using the seed.
-        have_tokens = not path_absent(tokens.path) or bool(seed)
+        # Inspect the token before the consent branch: unreadable existing
+        # tokens are a failure even when client credentials are missing.
+        try:
+            stored_tokens = tokens.load()
+        except TokenFailure as failure:
+            print(f"{JOB}: mode={mode} result=failed reason={failure.reason}")
+            env.alerter.alert(failure.reason, ALERT_TOKEN)
+            if not dry_run:
+                state.consecutive_failures += 1
+                if state.consecutive_failures == 2:
+                    env.alerter.alert("run failed twice in a row", ALERT_REPEATED_FAILURE)
+                persist()
+            return 1
+        have_tokens = stored_tokens is not None or bool(seed)
         if not (client_id and secret and have_tokens) or env.transport is None:
             today = now.date().isoformat()
             if state.waiting_notice_date != today:
