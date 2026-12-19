@@ -2716,8 +2716,8 @@ async def _requeue_stranded_task(task_id: str, snapshot: dict, why: str) -> bool
                   ("status", TaskStatus.BLOCKED.value)]
         suffix = f"recovery-exhausted-{now}"
     else:
-        writes = [("blocked_reason", f"{_RECOVERY_REASON} {now}/{attempts + 1} {why}; "
-                   "routed for retry when the dispatcher is available"),
+        writes = [("blocked_reason", (f"{_RECOVERY_REASON} {now}/{attempts + 1} {why}; "
+                                      "routed for retry when the dispatcher is available")),
                   ("status", TaskStatus.ROUTED.value)]
         suffix = f"recovery-{now}-{attempts + 1}"
     return await asyncio.to_thread(_conditional_recovery_write, task_id,
@@ -2922,7 +2922,9 @@ async def resume_requeued_tasks(notifier: Notifier) -> int:
             continue
         try:
             fresh = await asyncio.to_thread(fetch_task_snapshot, task_id)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 — unreadable: not retried this pass
+            log.warning("[%s] routed task %s unreadable (%s)", DAEMON_NAME, task_id,
+                        type(exc).__name__)
             continue
         if (not isinstance(fresh, dict)
                 or normalize_status(fresh.get("status")) != TaskStatus.ROUTED.value

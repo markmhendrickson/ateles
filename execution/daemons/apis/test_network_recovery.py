@@ -109,7 +109,7 @@ def test_finished_undelivered_run_is_routed_once_per_hour_and_starts_nothing(wor
 
 
 def test_retries_are_bounded_then_the_task_is_blocked(world):
-    row, writes, ledger = world
+    row, _, ledger = world
     _no_delivery(ledger)
     row["blocked_reason"] = f"dispatch recovery: 1/{apis._RECOVERY_LIMIT} earlier"
     counts = _recover()
@@ -141,7 +141,7 @@ def test_pushed_branch_is_done_only_after_a_matching_remote_head(world, monkeypa
 
 
 def test_task_in_dispatch_here_is_left_to_that_dispatch(world, monkeypatch):
-    row, writes, ledger = world
+    _, writes, ledger = world
     _no_delivery(ledger)
     monkeypatch.setattr(apis, "_tasks_in_dispatch", {TASK: 1})
     assert _recover()["requeued"] == 0 and writes == []
@@ -365,7 +365,7 @@ def test_sequence_stops_when_a_committed_write_returns_no_version(world, monkeyp
 @pytest.mark.parametrize("prepare", [_no_delivery, _opened])
 def test_write_reported_committed_but_not_read_back_is_unknown(world, monkeypatch, prepare):
     """The status write reports success, but the read-back shows another status."""
-    row, writes, ledger = world
+    row, _, ledger = world
     prepare(ledger)
     monkeypatch.setattr(apis, "set_task_field_if_version",
                         lambda *a, **k: FieldWrite(True, version="v9"))  # nothing persisted
