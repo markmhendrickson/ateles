@@ -1494,6 +1494,36 @@ def test_queued_task_reassigned_before_entry_does_not_launch(
     assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
 
 
+@pytest.mark.parametrize("entry,after", [("running", "approved"),
+                                         ("executing", "running"),
+                                         ("approved", "executing")])
+def test_queued_task_moved_between_accepted_states_does_not_launch(
+    fly_env, claude_login, monkeypatch, entry, after,
+):
+    # Both reads are states a launch accepts and no identity field changed,
+    # but the task moved while queued: the stale run must not launch.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_moved"
+    notes = []
+    job.queue_note = lambda line: notes.append(line) or True
+    states = iter((entry, after))
+    job.queue_read = lambda: {"status": next(states), "title": "same build"}
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="no longer in the state"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert sum("queued run skipped" in note for note in notes) == 1
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
 def test_queued_running_task_continues_after_read(fly_env, claude_login):
     fake = _claude_fake()
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ran"})

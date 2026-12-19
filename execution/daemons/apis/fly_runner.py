@@ -174,6 +174,13 @@ class FlyQueuedSkip(FlyRefusal):
     """The task moved on while queued; the old dispatch must not change it."""
 
 
+def _queued_task_status(snapshot: dict) -> str:
+    """A task record's lifecycle status, normalized for the queued-run check;
+    a missing or non-string status reads as ``unrecognized``."""
+    status = snapshot.get("status")
+    return status.lower() if isinstance(status, str) else "unrecognized"
+
+
 class FlyClaimRefused(FlyRefusal):
     """A login claim given up for host capacity or because the machine did not
     keep the update (``LOGIN_CLAIM_FAILOVER_REASONS``); nothing was started.
@@ -4061,8 +4068,7 @@ class FlyExecutor:
                 launch.lock = None
                 raise
             if fresh is not None:
-                status = (fresh["status"].lower() if isinstance(fresh.get("status"), str)
-                          else "unrecognized")
+                status = _queued_task_status(fresh)
                 identity_fields = (
                     "title", "head_sha", "dispatch_context", "run_id",
                     "attempt", "attempt_count", "approval_status", "checkpoint_status",
@@ -4071,13 +4077,20 @@ class FlyExecutor:
                 expected = job.queue_expected if job.queue_expected is not None else entry_snapshot
                 changed = (expected is not None and any(
                     fresh.get(field) != expected.get(field) for field in identity_fields))
-                if status not in {"executing", "running", "approved"} or changed:
+                # The state is compared with the read taken at queue entry, not
+                # the dispatch snapshot (taken before the task entered
+                # executing): a move between accepted states while queued, such
+                # as running to approved, is a changed task and does not launch.
+                moved = (entry_snapshot is not None
+                         and _queued_task_status(entry_snapshot) != status)
+                if status not in {"executing", "running", "approved"} or changed or moved:
                     safe_status = {"superseded", "done", "cancelled", "failed", "blocked",
                                    "pending", "routed", "awaiting_approval", "declined",
                                    "backlog", "verified"}
                     reason = status if status in safe_status else "unrecognized"
-                    if changed and status in {"executing", "running", "approved"}:
-                        reason = "assigned to a different run"
+                    if status in {"executing", "running", "approved"}:
+                        reason = ("assigned to a different run" if changed
+                                  else "no longer in the state it was queued in")
                     log.info("[fly] run=%s: queued run skipped: task is %s", job.run_id, reason)
                     lock.release()
                     launch.lock = None
