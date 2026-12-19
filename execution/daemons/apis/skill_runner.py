@@ -49,6 +49,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5357,7 +5358,7 @@ def _fly_dispatch_task_id(
         (delivery, ("task_id", "task_entity_id")),
         (os.environ, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID")),
     ):
-        if isinstance(data, dict):
+        if isinstance(data, Mapping):
             candidates.extend(data.get(key) for key in keys)
     candidates.append(model_tiering.current_attribution().task_entity_id)
     candidates.extend(_FLY_TASK_MARKER.findall(prompt))
