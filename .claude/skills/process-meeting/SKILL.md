@@ -26,7 +26,7 @@ Resolve these from the operator's production Neotoma instance before Phase 1. Co
 | Workstream plan | `plan` matching the non-person matter or repo | Topic reads and tasks |
 | Priority rubric | `priority_rubric` | Task priority |
 | Repositories allowed for issues | `MEETING_ANALYSIS_ALLOWED_REPOS` or `product_profile` repositories | Phase 14 |
-| Public names and product terms | `product_profile` | Public issue scrubbing |
+| Public product and project terms | `product_profile` | Public issue scrubbing |
 | Protected task classes | `task_policy` | Phase 10 status changes |
 
 If locale is absent, auto-detect language and use UTC; report `locale_unresolved`. If no plan matches, leave `PART_OF` unset on new tasks and record `plan_unresolved`. If the rubric is absent, leave priority unset. If no repository allowlist resolves, create no issue proposal and use internal tasks. Never substitute an unrelated entity.
@@ -35,7 +35,7 @@ If locale is absent, auto-detect language and use UTC; report `locale_unresolved
 
 `/process-meeting <source> [--open-issues] [--no-research] [--retranscribe] [--depth quick|standard|deep]`
 
-`<source>` may be a recording, transcript file, `transcription` entity identifier, or pasted text. `--open-issues` opts into filing scrubbed issues; default is private proposals. `--no-research` records inquiries without web research. `--retranscribe` explicitly forces a rerun, including for a good transcript; without that flag, rerun a poor or failed result only when its profile identifies a remedy now available. Depth defaults to `standard`: three topics and five inquiries at most. `deep` covers every topic and researchable inquiry. `quick` skips topic reads and external research but still reconciles Phase 5 action items into tasks. Name everything omitted by a cap or flag. No participant-name override or drafting flag exists.
+`<source>` may be a recording, transcript file, `transcription` entity identifier, or pasted text. `--open-issues` or `MEETING_ANALYSIS_OPEN_GH_ISSUES=1` opts into filing scrubbed issues; default is private proposals. `--no-research` records inquiries without web research. `--retranscribe` explicitly forces a rerun, including for a good transcript; without that flag, rerun a poor or failed result only when its profile identifies a remedy now available. Depth defaults to `standard`: three topics and five inquiries at most. `deep` covers every topic and researchable inquiry. `quick` skips topic reads and external research but still reconciles Phase 5 action items into tasks. Name everything omitted by a cap or flag. No participant-name override or drafting flag exists.
 
 | Phase | Result |
 |---|---|
@@ -129,7 +129,7 @@ Before an issue or any public text is sent, replace people with roles or anonymo
 
 ### Proposed issues
 
-Only propose an issue when it maps to an allowlisted repository, belongs in public tracking, and its scrubbed body still states a concrete problem. Store repo, title, labels, `body_scrubbed`, sanitized evidence offset, and confidence. Do not store `backed_by_quote` if it contains person data. Demote low-confidence items to tasks. Default to `proposed_github_issue` only; `--open-issues` permits actual filing after a second scrub check. Verify the allowed repository and read back any recorded URL; a failed filing remains a draft with an error recorded. Never call an unopened issue "opened."
+Only propose an issue when it maps to an allowlisted repository, belongs in public tracking, and its scrubbed body still states a concrete problem. Store repo, title, labels, `body_scrubbed`, sanitized evidence offset, and confidence. Do not store `backed_by_quote` if it contains person data. Demote low-confidence items to tasks. Default to `proposed_github_issue` only; `--open-issues` or `MEETING_ANALYSIS_OPEN_GH_ISSUES=1` permits actual filing after a second scrub check. Verify the allowed repository and read back any recorded URL; a failed filing remains a draft with an error recorded. Never call an unopened issue "opened."
 
 ### Local combined report
 
