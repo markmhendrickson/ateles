@@ -127,7 +127,7 @@ def test_payee_identity_binds_to_the_pinned_recipient():
 
 
 def _acct(i, active=True):
-    return {"id": i, "active": active, "details": {"iban": NORM}}
+    return {"id": i, "type": "iban", "active": active, "details": {"iban": NORM}}
 
 
 def test_stale_inactive_first_match_is_never_chosen(monkeypatch):
