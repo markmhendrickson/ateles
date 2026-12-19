@@ -301,10 +301,14 @@ async def _plan_or_create_locked(args: argparse.Namespace, config: fly_runner.Fl
                                  ledger: fly_runner.FlyLedger) -> None:
     source = source_machine(await access.machine(ids[0]))
     machines = await access.machines()
-    volumes = await access.volumes()
-    reconcile_storage(ledger, volumes, time.time())
+    volumes = volume_list(await access.volumes())
     if ids[0] not in {m.get("id") for m in machines}:
         raise HelperError("provider source machine is absent from Fly listing")
+    if source["config"]["mounts"][0]["volume"] not in {v["id"] for v in volumes}:
+        # A listing without the source's own volume is not a full read; it
+        # must not erase any storage commitment.
+        raise HelperError("provider source login volume is absent from Fly listing")
+    reconcile_storage(ledger, volumes, time.time())
     # Read the full state before a create: a malformed listing is unknown.
     print("Existing provider login machines:")
     for machine in machines:

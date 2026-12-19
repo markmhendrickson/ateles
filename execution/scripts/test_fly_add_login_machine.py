@@ -490,3 +490,15 @@ def test_storage_commitment_is_dropped_only_when_a_read_shows_the_volume_gone(se
     setup.volumes = original.__get__(setup)
     assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
     assert "storage" not in ledger.snapshot()
+
+
+def test_a_listing_without_the_source_volume_keeps_storage_commitments(setup, tmp_path):
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=setup) == 0
+
+    async def empty(self):
+        return []
+
+    setup.volumes = empty.__get__(setup)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 1
+    assert "vol-new" in helper.fly_runner.FlyLedger(tmp_path / "ledger.json").snapshot()["storage"]
