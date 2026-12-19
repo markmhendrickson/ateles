@@ -5521,7 +5521,9 @@ async def run_skill(
             agent_session_id=agent_session_id, notifier=notifier,
         )
         return refused
-    if (task_entity_id and fly_runner.wants_fly(
+    # Apis delivery already embeds the task body in its prompt before it calls
+    # this router; its queue snapshot and delivery contract are handled there.
+    if (task_entity_id and fly_delivery is None and fly_runner.wants_fly(
         "fly" if fly_delivery is not None else runner, action_class
     ) and not fly_runner.cloud_web_neotoma_reads_enabled(role or skill)):
         if queue_task_snapshot is not None:
