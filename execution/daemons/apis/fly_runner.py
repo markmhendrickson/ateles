@@ -4027,6 +4027,13 @@ class FlyExecutor:
                     "the provider login machine was busy; nothing was run",
                     _render_wall(self._clock() + 300),
                 ) from None
+            except FlyLedgerError as exc:
+                # The same refusal ``reserve`` gives: an unreadable ledger
+                # launches nothing and writes nothing to the machine.
+                raise FlyRefusal(
+                    f"{exc}. The Fly ledger needs operator repair; no Fly launches "
+                    "until it is fixed (spend and caps are unknown).", "",
+                ) from None
             finally:
                 if updater is not None:
                     stop_updates.set()
