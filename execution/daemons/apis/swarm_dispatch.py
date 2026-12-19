@@ -131,6 +131,7 @@ from skill_runner import (
 from lib.daemon_runtime.checkpoint_posture import PostureOutcome, evaluate_with_posture
 from lib.daemon_runtime import label_gate as _label_gate
 from lib.daemon_runtime import neotoma_transient as _neotoma_transient
+from lib.daemon_runtime import private_review as _private_review
 from lib.daemon_runtime.gating import load_policy
 from lib.notify import Notifier, Priority
 from lib import github_app_token as _github_app_token
@@ -3506,6 +3507,36 @@ def vanellus_comment_missing(comment_bodies: list[str], head_sha: str = "") -> b
     ]
     return latest_aggregation_comment(comments, head_sha=head_sha) is None
 
+
+
+def reviewer_text_answer(repository: str, number: object) -> "_private_review.Answer":
+    """The private-review answer for ``repository``#``number``; never raises.
+
+    Every dispatcher path that publishes captured or generated reviewer text
+    asks this ONCE per publication attempt, before its first write. Only
+    PUBLIC allows reviewer text. PRIVATE, UNKNOWN, and an exception or a
+    non-Answer from the lookup all withhold it: a PR flagged private-review gets
+    its stub only from post_lens_verdict.py, which stores the full text first.
+    """
+    try:
+        answer = _private_review.private_review_status(repository, number)
+    except Exception as exc:  # noqa: BLE001 — an unreadable answer is UNKNOWN
+        return _private_review.Answer(
+            _private_review.UNKNOWN, f"flag lookup raised {type(exc).__name__}"
+        )
+    if not isinstance(answer, _private_review.Answer):
+        return _private_review.Answer(_private_review.UNKNOWN, "flag lookup gave no answer")
+    return answer
+
+
+def neutral_review_body(verdict: str | None) -> str:
+    """A formal-review body naming only the parsed verdict token: no reviewer
+    text, no finding titles, no file paths."""
+    token = verdict if verdict in ("approve", "request_changes", "comment", "blocked") else "unparseable"
+    return (
+        f"Aggregated swarm panel verdict: {token}. "
+        f"{_private_review.PRIVATE_DETAILS_SENTENCE}"
+    )
 
 def compose_vanellus_fallback_comment(
     text: str, commit_sha: str = "", block_kind: str | None = None
@@ -10449,6 +10480,11 @@ class SwarmDispatcher:
         # finding must reach reviewDecision as REQUEST_CHANGES.
         event = verdict_to_review_event(verdict, body=body)
         ref = f"{t.repository}#{t.number}"
+        # The event is read from the full body above; on a PR that is not
+        # PUBLIC the review carries only the verdict token, never its text.
+        answer = await self._reviewer_text_answer(t, "formal review body")
+        if not answer.may_post_reviewer_text:
+            body = neutral_review_body(verdict)
 
         url = f"https://api.github.com/repos/{t.repository}/pulls/{t.number}/reviews"
         # GitHub rejects a bodyless REQUEST_CHANGES/COMMENT (only APPROVE may be
@@ -16910,6 +16946,20 @@ class SwarmDispatcher:
             )
             return CombinedPassResults(held)
 
+    async def _reviewer_text_answer(
+        self, t: SwarmTrigger, what: str
+    ) -> "_private_review.Answer":
+        """Read the private-review answer for *t*'s PR once, off the loop, and
+        log when it withholds reviewer text from *what*."""
+        answer = await asyncio.to_thread(reviewer_text_answer, t.repository, t.number)
+        if not answer.may_post_reviewer_text:
+            log.warning(
+                f"[{DAEMON_NAME}] {what} on {t.repository}#{t.number}: "
+                f"private review {answer.status} ({answer.reason}) — no "
+                "reviewer text published"
+            )
+        return answer
+
     async def _post_combined_comments(
         self,
         trigger: SwarmTrigger,
@@ -16930,6 +16980,9 @@ class SwarmDispatcher:
         combined_by = next(iter(accepted.values())).skill if accepted else ""
         if not accepted or not review_head:
             return posted
+        answer = await self._reviewer_text_answer(trigger, "combined-pass comments")
+        if not answer.may_post_reviewer_text:
+            return posted
         url = (
             f"https://api.github.com/repos/{trigger.repository}/issues/"
             f"{trigger.number}/comments"
@@ -16946,7 +16999,7 @@ class SwarmDispatcher:
                         if _github_app_token.lens_has_own_app(lens):
                             if await self._post_remote_lens_verdict(
                                 client, url, trigger, lens, remote[lens],
-                                res.stdout, review_head,
+                                res.stdout, review_head, answer=answer,
                             ):
                                 posted.add(lens)
                             continue
@@ -18067,6 +18120,9 @@ class SwarmDispatcher:
             t.repository, "post missing panel comments", detail=f"{t.repository}#{t.number}"
         ):
             return
+        answer = await self._reviewer_text_answer(t, "fallback review comments")
+        if not answer.may_post_reviewer_text:
+            return
         url = (
             f"https://api.github.com/repos/{t.repository}/issues/"
             f"{t.number}/comments"
@@ -18108,7 +18164,7 @@ class SwarmDispatcher:
                         try:
                             await self._post_remote_lens_verdict(
                                 client, url, t, lens, agents.get(lens, ""),
-                                captured[lens], head_sha,
+                                captured[lens], head_sha, answer=answer,
                             )
                         except Exception as exc:  # noqa: BLE001 — lens stays pending
                             log.error(
@@ -18176,11 +18232,19 @@ class SwarmDispatcher:
 
     async def _post_remote_lens_verdict(
         self, client, url: str, t: SwarmTrigger, lens: str, agent: str,
-        text: str, head_sha: str,
+        text: str, head_sha: str, *, answer: "_private_review.Answer | None" = None,
     ) -> bool:
         """Post a return-only lens's review as that lens's own App. Fails
         closed: no declared App, no token, or a failed post leaves the lens
-        pending. Never uses the shared identity and never logs the token."""
+        pending. Never uses the shared identity and never logs the token.
+
+        ``answer`` is the caller's private-review answer for this publication
+        attempt; without one it is read here. Anything but PUBLIC posts
+        nothing."""
+        if answer is None:
+            answer = await self._reviewer_text_answer(t, f"review:{lens}")
+        if not answer.may_post_reviewer_text:
+            return False
         token = await self._lens_app_token(lens, agent, t.repository)
         if not token:
             log.error(
@@ -19315,6 +19379,9 @@ class SwarmDispatcher:
         if not await self._require_github_write_credential(
             t.repository, "post missing vanellus comment", detail=f"{t.repository}#{t.number}"
         ):
+            return
+        answer = await self._reviewer_text_answer(t, "Vanellus fallback comment")
+        if not answer.may_post_reviewer_text:
             return
 
         url = (
