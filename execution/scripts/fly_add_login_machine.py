@@ -187,8 +187,8 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print("exit")
     print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
     print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
-    print("The current runner reads singular login machine IDs, not "
-          "APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() counts only "
+    print("The current runner's FlyConfig.from_env() reads singular login machine "
+          "IDs, not APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() counts only "
           "those singular bindings. The new machine is not counted by runner "
           "admission or its monthly cap. Keep it out of use, or count its storage "
           "by hand against the monthly cap, until the multi-machine runner change "
