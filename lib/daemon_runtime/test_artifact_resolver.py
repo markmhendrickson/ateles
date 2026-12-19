@@ -53,6 +53,27 @@ def test_matching_pull_request_passes(github):
     assert read() is None
 
 
+def test_branch_recovery_requires_matching_head_and_scoped_token(monkeypatch):
+    seen = []
+    def branch(repo, name, token):
+        seen.append((repo, name, token))
+        return 0, json.dumps({"object": {"sha": COMMIT}})
+    monkeypatch.setattr(resolver, "_gh_branch_view", branch)
+    verify = lambda token: resolver.read_back_delivered_branch(
+        repo=REPO, branch=BRANCH, commit=COMMIT, token_provider=lambda _: token)
+    assert verify("scoped")
+    assert seen == [(REPO, BRANCH, "scoped")]
+    assert not verify("") and len(seen) == 1
+    monkeypatch.setattr(resolver, "_gh_branch_view",
+                        lambda *a: (0, json.dumps({"object": {"sha": "b" * 40}})))
+    assert not verify("scoped")
+    # A malformed repository or commit is refused before any token or read.
+    for repo, commit in (("owner", COMMIT), ("owner/../x", COMMIT), (REPO, "abc")):
+        assert not resolver.read_back_delivered_branch(
+            repo=repo, branch=BRANCH, commit=commit,
+            token_provider=lambda _: pytest.fail("token requested"))
+
+
 def test_same_number_but_a_different_head_commit_fails(github):
     github["answer"] = (0, json.dumps(pr(headRefOid="b" * 40)), "")
     reason = read()

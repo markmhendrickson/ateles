@@ -57,6 +57,29 @@ def _gh_branch_view(repo: str, branch: str, token: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout or ""
 
 
+def read_back_delivered_branch(*, repo: str, branch: str, commit: str,
+                               token_provider) -> bool:
+    """Prove that a reported pushed branch still points at its exact commit."""
+    if not (isinstance(repo, str) and repo.count("/") == 1
+            and all(part and part not in {".", ".."}
+                    and all(c.isascii() and (c.isalnum() or c in "._-") for c in part)
+                    for part in repo.split("/"))
+            and isinstance(branch, str) and branch
+            and isinstance(commit, str) and len(commit) == 40
+            and all(c in "0123456789abcdef" for c in commit)):
+        return False
+    try:
+        token = token_provider(repo)
+        if not isinstance(token, str) or not token:
+            return False
+        code, raw = _gh_branch_view(repo, branch, token)
+        answer = json.loads(raw) if code == 0 else None
+    except Exception:  # noqa: BLE001 - token mint or GitHub read failed
+        return False
+    return (isinstance(answer, dict) and isinstance(answer.get("object"), dict)
+            and answer["object"].get("sha") == commit)
+
+
 
 def _gh_rulesets_view(repo: str, token: str) -> tuple[int, str]:
     proc = subprocess.run(
