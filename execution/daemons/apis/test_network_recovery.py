@@ -170,12 +170,15 @@ def test_unproven_pushed_branch_is_blocked_with_the_read_back_result(world, monk
     assert f"commit {commit} recorded" in row["blocked_reason"]
 
 
-@pytest.mark.parametrize("missing", ["branch", "commit"])
+@pytest.mark.parametrize("missing", ["branch", "commit", "z" * 40, "A" * 40])
 def test_pushed_branch_with_an_absent_field_is_never_read_back(world, monkeypatch, missing):
     row, _, ledger = world
     entry = {"task_id": TASK, "status": "pr_failed", "run_id": "fly-done",
              "branch": "cicada/recovery", "commit": "a" * 40}
-    del entry[missing]
+    if missing in entry:
+        del entry[missing]
+    else:
+        entry["commit"] = missing  # present but not a full lowercase sha
     ledger["deliveries"][KEY] = entry
     monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch",
                         lambda **kw: pytest.fail("read back without a recorded field"))

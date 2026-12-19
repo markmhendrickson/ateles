@@ -2693,6 +2693,11 @@ def _conditional_recovery_write(task_id: str, expected_status: str,
     return True
 
 
+def _full_sha(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 40
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def _recorded_commit_evidence(receipt: dict) -> str:
     """What the receipt proves about a commit. Only a present ``commit`` field
     holding the empty value the ledger writes (None or "") is a recorded "no
@@ -2702,8 +2707,7 @@ def _recorded_commit_evidence(receipt: dict) -> str:
     commit = receipt["commit"]
     if commit in (None, ""):
         return "no commit recorded"
-    if isinstance(commit, str) and len(commit) == 40 and all(
-            c in "0123456789abcdef" for c in commit):
+    if _full_sha(commit):
         return f"commit {commit} recorded"
     return "commit unknown (the receipt's commit field is malformed)"
 
@@ -2815,7 +2819,7 @@ async def _recover_one(task_id: str, doc: dict) -> str:
     branch_readback = "not performed (the receipt does not report a pushed branch)"
     branch, commit = receipt.get("branch"), receipt.get("commit")
     if status == "pr_failed":
-        if not (_exact_text(branch) and isinstance(commit, str) and len(commit) == 40):
+        if not (_exact_text(branch) and _full_sha(commit)):
             branch_readback = "not performed (branch or commit absent or malformed)"
         else:
             from lib import github_app_token
