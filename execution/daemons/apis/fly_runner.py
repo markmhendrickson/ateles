@@ -4066,7 +4066,7 @@ class FlyExecutor:
                 identity_fields = (
                     "title", "head_sha", "dispatch_context", "run_id",
                     "attempt", "attempt_count", "approval_status", "checkpoint_status",
-                    "checkpoint_id", "gate_status", "action_type", "assigned_to",
+                    "checkpoint_id", "step_status", "action_type", "assigned_to",
                 )
                 expected = job.queue_expected if job.queue_expected is not None else entry_snapshot
                 changed = (expected is not None and any(
