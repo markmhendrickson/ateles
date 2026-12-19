@@ -1136,10 +1136,11 @@ def test_runstate_load_raises_on_malformed_present_file(tmp_path, content):
 def test_runstate_load_starts_fresh_only_when_the_file_is_absent(tmp_path):
     assert hi.RunState.load(tmp_path / "missing.json") == hi.RunState()
     path = tmp_path / "state.json"
-    hi.RunState(watermark="2026-03-01", done_batches=["b1"], consecutive_failures=1,
+    batch = "health-import-" + "a" * 32
+    hi.RunState(watermark="2026-03-01", done_batches=[batch], consecutive_failures=1,
                 last_update=1700000000).save(path)
     loaded = hi.RunState.load(path)
-    assert loaded.watermark == "2026-03-01" and loaded.done_batches == ["b1"]
+    assert loaded.watermark == "2026-03-01" and loaded.done_batches == [batch]
     assert loaded.consecutive_failures == 1 and loaded.last_update == 1700000000
 
 
@@ -1247,19 +1248,19 @@ def test_classifier_names_each_unreadable_present_path(tmp_path, plant, reason):
 def test_classifier_absent_only_when_nothing_is_at_the_path(tmp_path):
     assert hi.load_json_object(tmp_path / "missing.json").status == hi.ABSENT
     assert hi.path_absent(tmp_path / "missing.json")
-    assert hi.load_json_object(tmp_path / "no-dir" / "missing.json").status == hi.ABSENT
+    assert hi.load_json_object(tmp_path / "no-dir" / "missing.json").status == hi.UNREADABLE
     (tmp_path / "file").write_text("{}")
     # A parent that is a file is not absence.
     assert hi.load_json_object(tmp_path / "file" / "x.json").status == hi.UNREADABLE
     assert not hi.path_absent(tmp_path / "file" / "x.json")
 
 
-def test_classifier_reads_an_object_and_a_symlink_to_one(tmp_path):
+def test_classifier_reads_an_object_but_refuses_a_symlink_to_one(tmp_path):
     (tmp_path / "real.json").write_text('{"a": 1}')
     (tmp_path / "link.json").symlink_to(tmp_path / "real.json")
-    for name in ("real.json", "link.json"):
-        found = hi.load_json_object(tmp_path / name)
-        assert found.status == hi.READABLE and found.document == {"a": 1}
+    found = hi.load_json_object(tmp_path / "real.json")
+    assert found.status == hi.READABLE and found.document == {"a": 1}
+    assert hi.load_json_object(tmp_path / "link.json").status == hi.UNREADABLE
 
 
 @pytest.mark.parametrize("plant,reason", _cases())
@@ -1382,3 +1383,131 @@ def test_run_refuses_an_unreadable_fixture_path(tmp_path, capsys, plant, reason)
         _restore(path)
     assert f"reason=fixture {reason}" in capsys.readouterr().out
     assert neo.store_calls == []
+
+
+@pytest.mark.parametrize("value", ["not a date", "", 12345, "2026-03-21", "1999-12-31"])
+def test_invalid_saved_watermark_refuses_before_network(tmp_path, value):
+    path = tmp_path / "state" / "state.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({**_FULL_STATE, "watermark": value}))
+    api = FakeWithings(api_payload(days=1))
+    alerter = FakeAlerter()
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=api, alerter=alerter),
+                  dry_run=False) == 1
+    assert api.refreshes == api.data_calls == 0
+    assert alerter.sent
+    assert json.loads(path.read_text())["watermark"] == value
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, None), ("2026-03-19", "2026-03-19"),
+    ("2026-03-19T13:00:00Z", "2026-03-19"),
+])
+def test_valid_or_missing_saved_watermark_loads(tmp_path, value, expected):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**_FULL_STATE, "watermark": value}))
+    assert hi.RunState.load(path, now=NOW).watermark == expected
+
+
+@pytest.mark.parametrize("field,value", [
+    ("done_batches", ["unknown"]),
+    ("waiting_notice_date", "not a date"),
+    ("waiting_notice_date", "2026-03-21"),
+    ("last_update", 0),
+    ("last_update", int(NOW.timestamp()) + 1),
+])
+def test_other_malformed_saved_fields_refuse(tmp_path, field, value):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**_FULL_STATE, field: value}))
+    with pytest.raises(hi.ImportFailure, match="state file malformed"):
+        hi.RunState.load(path, now=NOW)
+
+
+@pytest.mark.parametrize("target,kind", [
+    ("state_dir", "dangling"), ("parent", "dangling"),
+    ("state_file", "dangling"), ("token_file", "dangling"),
+    ("state_dir", "loop"), ("parent", "file"), ("parent", "permission"),
+    ("state_file", "valid_symlink"), ("token_file", "valid_symlink"),
+])
+def test_unsafe_state_paths_refuse_before_any_network_call(tmp_path, target, kind):
+    api = FakeWithings(api_payload(days=1))
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), transport=api, alerter=alerter)
+    if target == "parent":
+        env.state_dir = tmp_path / "outer" / "state"
+        path = tmp_path / "outer"
+    else:
+        path = env.state_dir if target == "state_dir" else env.state_dir / (
+            "state.json" if target == "state_file" else "withings_tokens.json"
+        )
+        if target != "state_dir":
+            env.state_dir.mkdir()
+    if kind == "dangling":
+        path.symlink_to(tmp_path / "missing")
+    elif kind == "loop":
+        path.symlink_to(path)
+    elif kind == "file":
+        path.write_text("{}")
+    elif kind == "valid_symlink":
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps(_FULL_STATE if target == "state_file" else {
+            "current": _PAIR, "previous": None, "current_used": True,
+        }))
+        path.symlink_to(real)
+    else:
+        path.mkdir()
+        path.chmod(0)
+    try:
+        assert hi.run(env, dry_run=False) == 1
+    finally:
+        if kind == "permission":
+            path.chmod(0o700)
+    assert api.refreshes == api.data_calls == 0
+    assert alerter.sent
+
+
+def test_missing_state_parent_refuses_before_network(tmp_path):
+    api = FakeWithings(api_payload(days=1))
+    env = make_env(tmp_path, FakeNeotoma(), transport=api)
+    env.state_dir = tmp_path / "missing-parent" / "state"
+    assert hi.run(env, dry_run=False) == 1
+    assert api.refreshes == api.data_calls == 0
+
+
+def test_fixture_symlink_parent_refuses_before_locale_lookup(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "fixture.json").write_text(json.dumps(api_payload(days=1)))
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    called = []
+
+    def locale():
+        called.append(True)
+        raise AssertionError("locale lookup must not run")
+
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), fixture=alias / "fixture.json",
+                   locale_profile=locale, alerter=alerter)
+    assert hi.run(env, dry_run=True) == 1
+    assert called == []
+    assert alerter.sent
+
+
+def test_absent_files_under_real_state_directory_start_fresh(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    assert hi.RunState.load(state_dir / "state.json", now=NOW) == hi.RunState()
+    assert hi.TokenStore(state_dir / "withings_tokens.json").load() is None
+
+
+def test_atomic_write_refuses_symlink_destination_and_parent(tmp_path):
+    destination = tmp_path / "state.json"
+    destination.symlink_to(tmp_path / "missing")
+    with pytest.raises(OSError):
+        hi.atomic_write_json(destination, _FULL_STATE)
+    destination.unlink()
+    parent = tmp_path / "alias"
+    parent.symlink_to(tmp_path)
+    with pytest.raises(OSError):
+        hi.atomic_write_json(parent / "state.json", _FULL_STATE)

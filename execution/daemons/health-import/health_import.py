@@ -43,9 +43,9 @@ been used once; if that write fails the run stops. Tokens live only in
 ``<state dir>/withings_tokens.json`` (mode 0600).
 
 State, token and fixture files are each read through ``load_json_object``,
-which classifies the path as absent, readable or unreadable. Only an absent
-path (``os.lstat`` finds nothing, not even a symlink) starts a fresh run or
-falls back to the seed refresh token. A dangling symlink, a directory, a file
+which classifies the full path as absent, readable or unreadable. Only a
+missing final component under real readable directories starts a fresh run
+or falls back to the seed refresh token. Any symlink, unsafe directory, file
 that cannot be opened, or content that is not a JSON object refuses the run
 with a named reason before any Withings or Neotoma call, and moves no
 checkpoint.
@@ -76,6 +76,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -158,7 +159,9 @@ def default_state_dir() -> Path:
 
 def atomic_write_json(path: Path, document: Any) -> None:
     """Write JSON to ``path`` with mode 0600: temp file, fsync, rename. Raises OSError."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    reason = _inspect_parents(path)
+    if reason is not None or _inspect_final(path) is not None:
+        raise OSError(reason or "unsafe destination")
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         os.fchmod(fd, 0o600)
@@ -166,6 +169,9 @@ def atomic_write_json(path: Path, document: Any) -> None:
             json.dump(document, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
+        reason = _inspect_parents(path)
+        if reason is not None or _inspect_final(path) is not None:
+            raise OSError(reason or "unsafe destination")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -196,27 +202,108 @@ def _unreadable(reason: str) -> JsonFile:
     return JsonFile(UNREADABLE, reason=reason)
 
 
+def _inspect_parents(path: Path) -> str | None:
+    """Every ancestor must be an inspectable, real, readable directory."""
+    if ".." in path.parts:
+        return "not inspectable"
+    parent = Path(os.path.abspath(path)).parent
+    for ancestor in reversed((parent, *parent.parents)):
+        try:
+            info = os.lstat(ancestor)
+        except FileNotFoundError:
+            return "missing parent"
+        except PermissionError:
+            return "permission denied"
+        except OSError:
+            return "not inspectable"
+        if stat.S_ISLNK(info.st_mode):
+            return "symlink parent"
+        if not stat.S_ISDIR(info.st_mode):
+            return "not a directory"
+        if not (info.st_mode & 0o444 and info.st_mode & 0o111) or not os.access(
+            ancestor, os.R_OK | os.X_OK
+        ):
+            return "permission denied"
+    return None
+
+
+def _inspect_final(path: Path) -> str | None:
+    """Return a refusal reason for a present unsafe file; absence is allowed."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return _inspect_parents(path)
+    except PermissionError:
+        return "permission denied"
+    except OSError:
+        return "not inspectable"
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            return "dangling symlink"
+        except OSError:
+            return "symlink"
+        return "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return "not a regular file"
+    if not (info.st_mode & 0o444) or not os.access(path, os.R_OK):
+        return "permission denied"
+    return None
+
+
+def prepare_state_dir(path: Path) -> None:
+    """Create only the configured leaf directory, after validating its parents."""
+    reason = _inspect_parents(path)
+    if reason is not None:
+        raise ImportFailure(f"state directory {reason}")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            path.mkdir(mode=0o700)
+        except OSError:
+            raise ImportFailure("state directory not creatable") from None
+    except OSError:
+        raise ImportFailure("state directory not inspectable") from None
+    else:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ImportFailure("state directory not a real directory")
+    reason = _inspect_parents(path / "state.json")
+    if reason is not None:
+        raise ImportFailure(f"state directory {reason}")
+
+
 def load_json_object(path: Path) -> JsonFile:
     """Classify ``path`` as exactly one of ABSENT, READABLE or UNREADABLE.
 
-    ABSENT only when ``os.lstat`` finds nothing at all, not even a symlink.
-    READABLE when it is (or a symlink resolves to) a regular file holding a
+    ABSENT only when every ancestor is a real readable directory and the
+    final component is missing. READABLE when it is a regular file holding a
     JSON object. Everything else is UNREADABLE with a reason: a dangling
     symlink, a directory or other non-regular file, a permission or other OS
     error, undecodable or malformed content, or JSON that is not an object.
     Never raises; callers check the shape of a READABLE document themselves.
     """
+    reason = _inspect_parents(path)
+    if reason is not None:
+        return _unreadable(reason)
+    reason = _inspect_final(path)
+    if reason is not None:
+        return _unreadable(reason)
     try:
         os.lstat(path)
     except FileNotFoundError:
+        reason = _inspect_parents(path)
+        if reason is not None:
+            return _unreadable(reason)
         return JsonFile(ABSENT)
     except OSError:
-        return _unreadable("not inspectable")  # e.g. a parent that is a file
+        return _unreadable("not inspectable")
     try:
         # O_NONBLOCK so a FIFO planted at the path cannot hang the run.
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return _unreadable("dangling symlink")  # lstat saw a link; its target is gone
+        return _unreadable(_inspect_parents(path) or "not openable")
     except PermissionError:
         return _unreadable("permission denied")
     except OSError:
@@ -240,22 +327,30 @@ def load_json_object(path: Path) -> JsonFile:
 
 def path_absent(path: Path) -> bool:
     """True only when nothing, not even a dangling symlink, exists at ``path``."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False  # present but not inspectable: not absent
-    return False
-
-
-def _optional(value: Any, kind: type) -> bool:
-    return value is None or _is(value, kind)
+    return load_json_object(path).status == ABSENT
 
 
 def _is(value: Any, kind: type) -> bool:
     # bool is an int subclass; a boolean is never a valid count or timestamp.
     return isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+
+
+def _saved_date(value: Any, now: datetime, *, timestamp: bool = False) -> date | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        if timestamp:
+            if not re.match(r"^\d{4}-\d{2}-\d{2}T", value):
+                return None
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+        else:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                return None
+            parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    earliest = datetime.fromtimestamp(wm.EARLIEST_EPOCH, timezone.utc).date()
+    return parsed if earliest <= parsed <= now.date() else None
 
 
 # ── run state ────────────────────────────────────────────────────────────────
@@ -273,7 +368,7 @@ class RunState:
     last_update: int | None = None
 
     @classmethod
-    def load(cls, path: Path) -> "RunState":
+    def load(cls, path: Path, *, now: datetime | None = None) -> "RunState":
         """A fresh state only when the path is ABSENT. Raises ImportFailure,
         naming the reason, on anything else that is not a complete, well-typed
         state record, so an unreadable checkpoint is never taken as a new run.
@@ -284,26 +379,38 @@ class RunState:
         if found.status != READABLE or found.document is None:
             raise ImportFailure(f"state file {found.reason}")
         data = found.document
+        now = now or datetime.now(timezone.utc)
         if not set(cls.__dataclass_fields__) <= set(data):
             raise ImportFailure("state file malformed")
         batches = data["done_batches"]
         failures = data["consecutive_failures"]
+        watermark = data["watermark"]
+        parsed_watermark = None
+        if watermark is not None:
+            parsed_watermark = _saved_date(watermark, now)
+            if parsed_watermark is None:
+                parsed_watermark = _saved_date(watermark, now, timestamp=True)
+        notice = data["waiting_notice_date"]
+        updated = data["last_update"]
         if not (
-            _optional(data["watermark"], str)
+            (watermark is None or parsed_watermark is not None)
             and isinstance(batches, list)
-            and all(isinstance(b, str) for b in batches)
+            and all(isinstance(b, str) and re.fullmatch(r"health-import-[0-9a-f]{32}", b)
+                    for b in batches)
             and _is(failures, int)
             and failures >= 0
-            and _optional(data["waiting_notice_date"], str)
-            and _optional(data["last_update"], int)
+            and (notice is None or _saved_date(notice, now) is not None)
+            and (updated is None or (
+                _is(updated, int) and wm.EARLIEST_EPOCH <= updated <= int(now.timestamp())
+            ))
         ):
             raise ImportFailure("state file malformed")
         return cls(
-            watermark=data["watermark"],
+            watermark=parsed_watermark.isoformat() if parsed_watermark is not None else None,
             done_batches=list(batches),
             consecutive_failures=failures,
-            waiting_notice_date=data["waiting_notice_date"],
-            last_update=data["last_update"],
+            waiting_notice_date=notice,
+            last_update=updated,
         )
 
     def save(self, path: Path) -> None:
@@ -972,13 +1079,29 @@ def run(env: Environment, *, dry_run: bool) -> int:
             return False
 
     try:
-        state = RunState.load(state_path)
+        prepare_state_dir(env.state_dir)
+        state = RunState.load(state_path, now=env.now())
     except ImportFailure as exc:
         print(f"{JOB}: state file unreadable ({exc.reason}); refusing to run", file=sys.stderr)
         env.alerter.alert("state file unreadable", ALERT_REPEATED_FAILURE)
         return 1
     now = env.now()
     mode = "dry-run" if dry_run else "write"
+
+    fixture_found: JsonFile | None = None
+    if env.fixture is not None:
+        fixture_found = load_json_object(env.fixture)
+        if fixture_found.status != READABLE or fixture_found.document is None:
+            reason = f"fixture {fixture_found.reason or 'absent'}"
+            print(Counts().line(mode) + f" result=failed reason={reason}")
+            if fixture_found.status == UNREADABLE:
+                env.alerter.alert(reason, ALERT_REPEATED_FAILURE)
+            if not dry_run:
+                state.consecutive_failures += 1
+                if state.consecutive_failures == 2:
+                    env.alerter.alert("run failed twice in a row", ALERT_REPEATED_FAILURE)
+                persist()
+            return 1
 
     client: WithingsClient | None = None
     if env.fixture is None:
@@ -1033,11 +1156,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
     try:
         if client is None:
-            found = load_json_object(env.fixture)  # type: ignore[arg-type]
-            if found.status != READABLE or found.document is None:
-                # ABSENT included: a named fixture must exist.
-                raise ImportFailure(f"fixture {found.reason or 'absent'}")
-            payload = found.document
+            assert fixture_found is not None and fixture_found.document is not None
+            payload = fixture_found.document
         else:
             try:
                 updated_since = (
