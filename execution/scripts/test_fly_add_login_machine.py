@@ -76,6 +76,27 @@ def test_plan_prints_operator_commands_and_never_writes(setup, capsys):
     assert not (tmp_path / "ledger.json").exists()
 
 
+def test_fly_access_rejects_every_non_get_request(setup, monkeypatch):
+    fake, _ = setup
+
+    class Client:
+        def __init__(self, _config):
+            pass
+
+        async def list(self):
+            return await fake.request("GET", "/machines")
+
+        async def get(self, mid):
+            return await fake.request("GET", f"/machines/{mid}")
+
+        async def _call(self, method, path):
+            return await fake.request(method, path)
+
+    monkeypatch.setattr(helper.fly_runner, "FlyMachinesClient", Client)
+    assert helper.main(["plan", "--provider", "claude"]) == 0
+    assert fake.calls and all(method == "GET" for method, _ in fake.calls)
+
+
 @pytest.mark.parametrize("break_state,reason", [
     ("missing_volume", "source Claude volume is absent"),
     ("shared_volume", "source Claude volume is shared"),
