@@ -5284,7 +5284,7 @@ FLY_TASK_INSTRUCTION_FIELDS = (
     "acceptance_criteria", "title", "action_type", "due_date",
 )
 _TASK_CREDENTIAL_PATTERN = re.compile(
-    r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
     r"|\bAuthorization\s*[:=]\s*(?:Bearer\s+)?[^\s,;\"']+"
     r"|\bBearer\s+[A-Za-z0-9._~+/-]{8,}"
     r"|\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}"
