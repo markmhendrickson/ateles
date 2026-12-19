@@ -4729,6 +4729,36 @@ def test_a_valid_ledger_admits_within_its_caps(fly_env, tmp_path):
     assert set(after["in_flight"]) == {"r1", "r2", "new"} and after["launches_today"] == 3
 
 
+@pytest.mark.parametrize("commitment", [
+    {"volume_id": "vol-a", "name": "n", "created_at": _NOW},  # no machine_id
+    {"name": "n", "machine_id": "", "created_at": _NOW},  # no volume_id
+    {"volume_id": "vol-a", "name": "n", "machine_id": None, "created_at": _NOW},
+])
+def test_a_storage_commitment_missing_a_field_refuses_not_defaults(fly_env, tmp_path, commitment):
+    config = fly_runner.FlyConfig.from_env()
+    data = _valid_ledger(config)
+    data["storage"] = {"vol-a": commitment}
+    path = tmp_path / "l.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(fly_runner.FlyRefusal, match="needs operator repair"):
+        fly_runner.FlyLedger(path, clock=lambda: _NOW).reserve(
+            config, run_id="new", owner="t", max_run_seconds=600, now=_NOW)
+    assert json.loads(path.read_text()) == data
+
+
+def test_a_storage_commitment_before_its_machine_exists_is_counted(fly_env, tmp_path):
+    config = fly_runner.FlyConfig.from_env()
+    data = _valid_ledger(config)
+    data["storage"] = {"vol-a": {"volume_id": "vol-a", "name": "n", "machine_id": "",
+                                 "created_at": _NOW}}
+    path = tmp_path / "l.json"
+    path.write_text(json.dumps(data))
+    snap = fly_runner.FlyLedger(path, clock=lambda: _NOW)._snapshot(_NOW)
+    per = (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    assert snap.storage_usd(config) == pytest.approx(
+        max(config.monthly_storage_usd(), (len(config.login_machines) + 1) * per))
+
+
 @pytest.mark.parametrize("change", ["launch-count-below-today", "cost-below-window",
                                     "key-names-another-run", "owner-key-mismatch"])  # fmt: skip
 def test_a_stored_total_that_disagrees_with_the_reservations_refuses(fly_env, tmp_path, change):

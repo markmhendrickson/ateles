@@ -158,7 +158,10 @@ def commit_volume(ledger: fly_runner.FlyLedger, volume_id: str, name: str,
     it back. The caller holds the ledger lock."""
     doc = ledger._snapshot(now).document()
     entry = {"volume_id": volume_id, "name": name, "machine_id": machine_id, "created_at": now}
-    doc.setdefault("storage", {})[volume_id] = entry
+    # document() omits an empty storage map; the first commitment creates it.
+    if "storage" not in doc:
+        doc["storage"] = {}
+    doc["storage"][volume_id] = entry
     ledger._save(doc)
     if ledger._snapshot(now).storage.get(volume_id) != entry:
         raise HelperError(f"storage commitment for volume {volume_id} did not read back")

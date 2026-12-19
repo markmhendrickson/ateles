@@ -1098,11 +1098,19 @@ class FlyLedger:
             for key, value in deliveries.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: delivery receipts are unreadable")
-        storage = raw.get("storage", {})
+        if "storage" in raw:
+            storage = raw["storage"]
+        else:
+            # document() omits an empty storage map, so a ledger without the
+            # key is one this runner wrote holding no commitment; a present
+            # map is validated below and refuses when malformed.
+            storage = {}
         if not isinstance(storage, dict) or not all(
             isinstance(key, str) and key and isinstance(value, dict)
-            and value.get("volume_id") == key
-            and isinstance(value.get("machine_id", ""), str)
+            and "volume_id" in value and value["volume_id"] == key
+            # The helper always records machine_id ("" before the machine
+            # exists); a commitment without one is unreadable, not "no machine".
+            and "machine_id" in value and isinstance(value["machine_id"], str)
             for key, value in storage.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: storage commitments are unreadable")
