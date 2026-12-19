@@ -204,13 +204,12 @@ def creds(tag: str = "") -> dict[str, str]:
         hi.CLIENT_ID_ENV: "synthetic-client-id",
         hi.CLIENT_SECRET_ENV: f"{tag}client-secret",
         hi.REFRESH_SEED_ENV: f"{tag}seed-refresh",
-        hi.TZ_ENV: TZ_NAME,
     }
 
 
 def make_env(tmp_path: Path, neotoma: FakeNeotoma | None, transport=None, environ=None,
              alerter: FakeAlerter | None = None, fixture: Path | None = None, now: datetime = NOW,
-             neotoma_factory=None) -> hi.Environment:
+             neotoma_factory=None, locale_profile=None) -> hi.Environment:
     if neotoma_factory is None and neotoma is not None:
         neotoma_factory = lambda: neotoma  # noqa: E731
     return hi.Environment(
@@ -221,6 +220,7 @@ def make_env(tmp_path: Path, neotoma: FakeNeotoma | None, transport=None, enviro
         neotoma_factory=neotoma_factory,
         alerter=alerter or FakeAlerter(),
         fixture=fixture,
+        locale_profile=locale_profile or (lambda: {"profile_key": "default", "timezone": TZ_NAME}),
     )
 
 
@@ -510,19 +510,18 @@ def test_failed_batch_checkpoint_write_fails_the_run_and_alerts_at_once(tmp_path
 
 
 def test_failed_state_write_without_a_timezone_alerts_at_once(tmp_path, monkeypatch):
-    environ = creds()
-    del environ[hi.TZ_ENV]
     alerter = FakeAlerter()
-    env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(api_payload(days=2)), environ=environ,
-                   alerter=alerter)
+    env = make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(api_payload(days=2)),
+                   locale_profile=lambda: {"profile_key": "default"}, alerter=alerter)
     _refuse_state_writes(monkeypatch)
     assert hi.run(env, dry_run=False) == 1
-    assert alerter.sent == [("state write failed", hi.ALERT_STATE_WRITE)]
+    assert alerter.sent == [("no timezone setting: refusing to run", hi.ALERT_NO_TZ),
+                            ("state write failed", hi.ALERT_STATE_WRITE)]
 
 
 def test_failed_state_write_while_waiting_for_credentials_alerts(tmp_path, monkeypatch):
     alerter = FakeAlerter()
-    env = make_env(tmp_path, FakeNeotoma(), environ={hi.TZ_ENV: TZ_NAME}, alerter=alerter)
+    env = make_env(tmp_path, FakeNeotoma(), environ={}, alerter=alerter)
     _refuse_state_writes(monkeypatch)
     assert hi.run(env, dry_run=False) == 1
     assert alerter.sent == [("state write failed", hi.ALERT_STATE_WRITE)]
@@ -911,31 +910,68 @@ def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities(t
 
 @pytest.mark.parametrize("value", [None, "", "Not/AZone"])
 def test_run_refuses_without_a_timezone_setting(tmp_path, capsys, value):
-    environ = creds()
-    if value is None:
-        del environ[hi.TZ_ENV]
-    else:
-        environ[hi.TZ_ENV] = value
+    profile = {"profile_key": "default"}
+    if value is not None:
+        profile["timezone"] = value
     api = FakeWithings(api_payload(days=2))
     neo = FakeNeotoma()
     alerter = FakeAlerter()
-    env = make_env(tmp_path, neo, transport=api, environ=environ, alerter=alerter)
+    env = make_env(tmp_path, neo, transport=api, locale_profile=lambda: profile, alerter=alerter)
     assert hi.run(env, dry_run=False) == 1
     assert capsys.readouterr().out.strip() == hi.NO_TZ_LINE
     assert api.refreshes == 0 and api.data_calls == 0 and neo.store_calls == []
     state = json.loads((tmp_path / "state" / "state.json").read_text())
     assert state["consecutive_failures"] == 1 and state["last_update"] is None
-    assert alerter.sent == []
+    assert alerter.sent == [("no timezone setting: refusing to run", hi.ALERT_NO_TZ)]
 
     assert hi.run(env, dry_run=False) == 1
     assert hi.run(env, dry_run=False) == 1
-    assert alerter.sent == [("no timezone setting: refusing to run", hi.ALERT_NO_TZ)]
+    assert all(key == hi.ALERT_NO_TZ for _, key in alerter.sent)
     assert all(not value or value not in reason for reason, _ in alerter.sent)
 
     ok = make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2)), alerter=alerter)
     assert hi.run(ok, dry_run=False) == 0
     assert json.loads((tmp_path / "state" / "state.json").read_text())["consecutive_failures"] == 0
     assert hi.ALERT_NO_TZ in alerter.cleared
+
+
+def test_api_run_uses_locale_timezone_for_csv_identity(tmp_path, capsys):
+    moment = datetime(2026, 3, 20, 22, 30, tzinfo=timezone.utc)
+    payload = {"measuregrps": [{"date": _epoch(moment), "category": 1,
+                                 "measures": [{"type": 1, "value": 70000, "unit": -3}]}]}
+    csv_rows = wm.scale_from_csv({"Date": "2026-03-20 23:30:00", "Weight (kg)": "70"},
+                                 wm.zone("Europe/Madrid"))
+    neo = FakeNeotoma()
+    for row in csv_rows:
+        neo.rows[(row["entity_type"], wm.identity(row))] = row
+    env = make_env(tmp_path / "correct", neo, transport=FakeWithings(payload),
+                   now=moment + timedelta(hours=1),
+                   locale_profile=lambda: {"profile_key": "default", "timezone": "Europe/Madrid"})
+    assert hi.run(env, dry_run=False) == 0
+    assert "rows_written=0" in capsys.readouterr().out
+    assert {wm.identity(row) for row in csv_rows} <= set(neo.queried_keys)
+
+    wrong = FakeNeotoma()
+    for row in csv_rows:
+        wrong.rows[(row["entity_type"], wm.identity(row))] = row
+    env = make_env(tmp_path / "wrong", wrong, transport=FakeWithings(payload),
+                   now=moment + timedelta(hours=1),
+                   locale_profile=lambda: {"profile_key": "default", "timezone": "UTC"})
+    assert hi.run(env, dry_run=False) == 0
+    assert "rows_written=2" in capsys.readouterr().out
+    assert not {wm.identity(row) for row in csv_rows} & set(wrong.queried_keys)
+
+
+@pytest.mark.parametrize("profile", [None, {"profile_key": "other", "timezone": "Europe/Madrid"},
+                                     {"profile_key": "default", "timezone": "bad/zone"}])
+def test_missing_or_wrong_locale_profile_refuses_and_alerts(tmp_path, profile):
+    api = FakeWithings(api_payload(days=1))
+    alerter = FakeAlerter()
+    env = make_env(tmp_path, FakeNeotoma(), transport=api, alerter=alerter,
+                   locale_profile=lambda: profile)
+    assert hi.run(env, dry_run=False) == 1
+    assert api.refreshes == api.data_calls == 0
+    assert hi.ALERT_NO_TZ in alerter.keys()
 
 
 def test_body_existence_answer_that_fills_the_limit_is_refused():
@@ -1299,7 +1335,7 @@ def test_unreadable_token_refuses_before_consent_branch(
     _plant(path, _dangling_symlink)
     if already_waiting:
         hi.RunState(waiting_notice_date=NOW.date().isoformat()).save(path.parent / "state.json")
-    environ = creds() if credentials_present else {hi.TZ_ENV: TZ_NAME}
+    environ = creds() if credentials_present else {}
     api = FakeWithings(api_payload(days=1))
     alerter = FakeAlerter()
     neo = FakeNeotoma()
@@ -1313,7 +1349,7 @@ def test_unreadable_token_refuses_before_consent_branch(
 
 
 def test_absent_token_and_missing_credentials_still_waits(tmp_path, capsys):
-    environ = {hi.TZ_ENV: TZ_NAME}
+    environ = {}
     alerter = FakeAlerter()
     assert hi.run(make_env(tmp_path, FakeNeotoma(), environ=environ, alerter=alerter),
                   dry_run=False) == 0

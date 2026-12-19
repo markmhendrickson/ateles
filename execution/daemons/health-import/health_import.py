@@ -51,12 +51,9 @@ with a named reason before any Withings or Neotoma call, and moves no
 checkpoint.
 
 Timezone: the one-off import stored scale readings on the local wall clock with
-no offset. The job converts
-Withings epoch times into that clock using ONE explicit setting,
-``HEALTH_IMPORT_TZ`` (an IANA name such as ``Area/City``), read from the same
-environment as the credentials. It has no default: when it is unset or unknown
-the run prints ``no timezone setting: refusing to run`` and exits 1 without
-reading or writing anything.
+no offset. The job resolves the operator's IANA timezone from the matching
+``locale_profile`` at runtime. A missing, unreadable or invalid profile refuses
+the run and alerts; it never silently maps keys in UTC.
 
 Dry run (``--dry-run``) writes no health records and no run state; it may
 rewrite the token file when the provider rotates it (a live read has to keep a
@@ -107,7 +104,7 @@ HTTP_TIMEOUT = 30.0
 TOKEN_SKEW_SECONDS = 120
 
 STATE_DIR_ENV = "HEALTH_IMPORT_STATE_DIR"
-TZ_ENV = "HEALTH_IMPORT_TZ"
+LOCALE_PROFILE_KEY_ENV = "ATELES_LOCALE_PROFILE_KEY"
 CLIENT_ID_ENV = "WITHINGS_CLIENT_ID"
 CLIENT_SECRET_ENV = "WITHINGS_CLIENT_SECRET"  # gitleaks:allow — a variable name
 REFRESH_SEED_ENV = "WITHINGS_REFRESH_TOKEN"  # gitleaks:allow — a variable name
@@ -935,6 +932,20 @@ class Environment:
     neotoma_factory: Callable[[], Neotoma] | None
     alerter: Alerter
     fixture: Path | None = None
+    locale_profile: Callable[[], dict[str, Any] | None] | None = None
+
+
+def _locale_timezone(env: Environment) -> tzinfo:
+    """Use only the requested operator profile; a different profile is not a fallback."""
+    try:
+        profile = env.locale_profile() if env.locale_profile is not None else None
+    except Exception:  # noqa: BLE001 — any unreadable profile blocks key construction
+        raise wm.MappingError("locale profile unreadable") from None
+    key = env.environ.get(LOCALE_PROFILE_KEY_ENV, "default")
+    if not isinstance(profile, dict) or profile.get("profile_key") != key:
+        raise wm.MappingError("locale profile missing")
+    name = profile.get("timezone")
+    return wm.zone(name if isinstance(name, str) else "")
 
 
 def _window_start(state: RunState, now: datetime) -> date:
@@ -1002,15 +1013,13 @@ def run(env: Environment, *, dry_run: bool) -> int:
         )
 
     try:
-        tz = wm.zone((env.environ.get(TZ_ENV) or "").strip())
+        tz = _locale_timezone(env)
     except wm.MappingError:
         print(NO_TZ_LINE)
+        env.alerter.alert("no timezone setting: refusing to run", ALERT_NO_TZ)
         if dry_run:
             return 1
-        # Counted like any failed run, so a job failing daily for this alerts.
         state.consecutive_failures += 1
-        if state.consecutive_failures == 2:
-            env.alerter.alert("no timezone setting: refusing to run", ALERT_NO_TZ)
         persist()
         return 1
 
@@ -1117,6 +1126,9 @@ def main(argv: list[str] | None = None) -> int:
     import lib.daemon_runtime  # noqa: F401,E402
 
     environ = dict(os.environ)
+    sys.path.insert(0, str(repo_root / "execution" / "scripts"))
+    import session_language  # noqa: E402 — locale resolver loads the operator profile
+
     env = Environment(
         state_dir=default_state_dir(),
         now=lambda: datetime.now(timezone.utc),
@@ -1125,6 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
         neotoma_factory=(lambda: LiveNeotoma()) if environ.get("NEOTOMA_BEARER_TOKEN") else None,
         alerter=NotifierAlerter(),
         fixture=args.fixture,
+        locale_profile=lambda: session_language._fetch_locale_profile(timeout=HTTP_TIMEOUT),
     )
     return run(env, dry_run=args.dry_run)
 
