@@ -77,6 +77,47 @@ def test_fly_task_brief_redacts_known_credentials(monkeypatch):
     assert probe not in block and "redacted" in block
 
 
+def test_fly_task_brief_redacts_encoded_and_split_credentials(monkeypatch):
+    import base64
+    from urllib.parse import quote
+
+    probe = 'probe/"Ω\nvalue'
+    monkeypatch.setenv("GITHUB_TOKEN", probe)
+    forms = (
+        probe, json.dumps(probe, ensure_ascii=True)[1:-1],
+        quote(probe, safe=""), base64.b64encode(probe.encode()).decode(),
+        probe.replace("/", "\\/"), " ".join(probe),
+    )
+    for form in forms:
+        block, refusal = skill_runner._fly_task_brief(
+            "ent_task", {"body": "Review " + form, "title": "Work"}
+        )
+        assert not refusal
+        assert form not in block and "redacted" in block
+
+
+@pytest.mark.parametrize("prefix", [
+    "gh" + "p_", "github_" + "pat_", "sk" + "-",
+    "Authorization: Bearer ", "Bearer ",
+])
+def test_fly_task_brief_redacts_unknown_credential_shapes(prefix):
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"body": "Review " + prefix + "neutralvalue", "title": "Work"}
+    )
+    assert not refusal
+    assert "neutralvalue" not in block and "redacted" in block
+
+
+def test_fly_task_brief_redacts_pem_block():
+    opening = "-----BEGIN " + "PRIVATE KEY-----"
+    ending = "-----END " + "PRIVATE KEY-----"
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"body": opening + "\nneutralvalue\n" + ending}
+    )
+    assert not refusal
+    assert "neutralvalue" not in block and "redacted" in block
+
+
 @pytest.mark.parametrize("snapshot", [None, {}, {"description": "   "}])
 def test_fly_task_brief_refuses_missing_instructions(snapshot):
     block, refusal = skill_runner._fly_task_brief("ent_task", snapshot)

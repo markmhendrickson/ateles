@@ -5277,6 +5277,54 @@ FLY_TASK_INSTRUCTION_FIELDS = (
     "body", "description", "brief", "notes", "context", "objective",
     "acceptance_criteria", "title", "action_type", "due_date",
 )
+_TASK_CREDENTIAL_PATTERN = re.compile(
+    r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+    r"|\bAuthorization\s*[:=]\s*(?:Bearer\s+)?[^\s,;\"']+"
+    r"|\bBearer\s+[A-Za-z0-9._~+/-]{8,}"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+    r"|sk-[A-Za-z0-9_-]{8,})\b"
+)
+
+
+def _task_credential_forms() -> set[str]:
+    """Known values in the forms a task field or JSON encoding may carry."""
+    import base64
+    from urllib.parse import quote, quote_plus
+
+    forms: set[str] = set()
+    for value in _known_secret_values():
+        raw = value.encode("utf-8")
+        forms.update((
+            value, json.dumps(value, ensure_ascii=True)[1:-1],
+            json.dumps(value, ensure_ascii=False)[1:-1],
+            quote(value, safe=""), quote_plus(value, safe=""),
+            base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode(),
+            value.replace("/", "\\/"),
+        ))
+    return {form for form in forms if len(form) >= 8}
+
+
+def _task_text_has_credential(value: str, forms: set[str]) -> bool:
+    compact = "".join(value.split())
+    return bool(_TASK_CREDENTIAL_PATTERN.search(value) or any(
+        form in value or form in compact for form in forms
+    ))
+
+
+def _redact_task_value(value, forms: set[str]):
+    """Remove credentials in raw fields before JSON can change their spelling."""
+    if isinstance(value, str):
+        if _task_text_has_credential(value, forms):
+            return "<redacted:task-field>"
+        return _redact_output_text(value)
+    if isinstance(value, dict):
+        return {_redact_task_value(str(k), forms): _redact_task_value(v, forms)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_task_value(item, forms) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _redact_task_value(str(value), forms)
 
 
 def _fly_dispatch_task_id(
@@ -5316,11 +5364,15 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         "context", "objective", "acceptance_criteria", "tags", "repository",
         "issue_number", "plan_entity_id", "parent_entity_id",
     )
-    data = {field: snapshot[field] for field in fields if snapshot.get(field) is not None}
+    forms = _task_credential_forms()
+    data = {field: _redact_task_value(snapshot[field], forms)
+            for field in fields if snapshot.get(field) is not None}
     # JSON escapes line breaks in task text so it cannot close the data block.
     # Keep fields on separate lines so a disguised secret only removes its
     # containing field under the output redactor's whole-line fallback.
-    serialized = _redact_output_text(json.dumps(data, ensure_ascii=True, default=str, indent=2))
+    serialized = json.dumps(data, ensure_ascii=True, default=str, indent=2)
+    if _task_text_has_credential(serialized, forms):
+        return "", refusal
     truncated = len(serialized) > FLY_TASK_BRIEF_LIMIT
     if truncated:
         serialized = serialized[:FLY_TASK_BRIEF_LIMIT]
