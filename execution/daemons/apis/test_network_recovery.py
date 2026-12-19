@@ -13,7 +13,7 @@ import apis  # noqa: E402
 import build_delivery  # noqa: E402
 import fly_runner  # noqa: E402
 from lib.daemon_runtime import artifact_resolver  # noqa: E402
-from lib.daemon_runtime.task_lifecycle import TaskStatus  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite, TaskStatus  # noqa: E402
 
 TASK = "ent_synthetic_recovery"
 _REAL_STATUS_WRITE = apis._write_dispatch_status  # conftest makes it unverified for other tests
@@ -37,6 +37,7 @@ class Notice:
 def world(monkeypatch):
     row = {"status": "executing", "title": "Build", "repo": "owner/repo",
            "assigned_to": "cicada", "action_type": "open_or_merge_pr"}
+    version = {"n": 1}
     writes = []
     ledger = {"deliveries": {}, "in_flight": {}, "owners": {}}
 
@@ -49,17 +50,36 @@ def world(monkeypatch):
         row["status"] = status.value
         if kwargs.get("reason") is not None:
             row["blocked_reason"] = kwargs["reason"]
-        writes.append((status, kwargs))
+        writes.append(("status", status.value))
+        version["n"] += 1
         return True
+
+    def read_versioned(task_id):
+        return dict(row), f"v{version['n']}"
+
+    def save_if_version(task_id, field, value, *, expected_version, **kwargs):
+        assert task_id == TASK
+        if expected_version != f"v{version['n']}":
+            return FieldWrite(False, conflict=True)
+        row[field] = value
+        writes.append((field, value))
+        version["n"] += 1
+        return FieldWrite(True, version=f"v{version['n']}")
 
     monkeypatch.setattr(apis, "query_all_entities", query)
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _: dict(row))
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read_versioned)
     monkeypatch.setattr(apis, "set_task_status", save)
+    monkeypatch.setattr(apis, "set_task_field_if_version", save_if_version)
     monkeypatch.setattr(build_delivery, "_delivery_ledger",
                         lambda: SimpleNamespace(snapshot=lambda: ledger))
     monkeypatch.setattr(apis, "_tasks_in_dispatch", {})
     monkeypatch.setattr(apis, "_detached_runs_in_progress", set())
     return row, writes, ledger
+
+
+def _statuses(writes):
+    return [value for field, value in writes if field == "status"]
 
 
 def test_transient_prelaunch_failure_then_success_starts_once(monkeypatch):
