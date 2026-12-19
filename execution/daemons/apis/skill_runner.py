@@ -3390,6 +3390,7 @@ async def _run_skill_once(
     queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
+    task_brief_injected: bool = False,
 ) -> SkillResult:
     """
     Run one T4 agent to completion and return its output.
@@ -4455,7 +4456,7 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
-            if "<<<TASK_BRIEF_DATA>>>" not in prompt:
+            if not task_brief_injected:
                 fly_task_id, task_id_error = _fly_dispatch_task_id(
                     task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
                 )
@@ -5637,6 +5638,7 @@ async def run_skill(
         )
         if task_id_error:
             return SkillResult(skill, False, None, "", "", error=task_id_error)
+    task_brief_injected = False
     if task_entity_id and fly_runner.wants_fly(
         "fly" if fly_delivery is not None else runner, action_class
     ):
@@ -5653,6 +5655,7 @@ async def run_skill(
         if refusal:
             return SkillResult(skill, False, None, "", "", error=refusal)
         prompt += brief
+        task_brief_injected = True
     agent_git_env: dict[str, str] | None = None
     if agent_git_identity:
         agent_git_env = agent_git_identity_env()
@@ -5789,6 +5792,7 @@ async def run_skill(
             repository=repository,
             fly_delivery=fly_delivery,
             queue_task_snapshot=queue_task_snapshot,
+            task_brief_injected=task_brief_injected,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
