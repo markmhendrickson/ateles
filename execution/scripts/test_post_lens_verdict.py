@@ -547,3 +547,237 @@ def test_a_push_during_the_post_is_reported_not_swallowed(monkeypatch, tmp_path,
     out = capsys.readouterr().out
     assert "head moved" in out and "pinned to the older head" in out
     assert len(client.writes) == 1  # it did post; the exit code says it does not cover the new head
+
+
+# ── private reviews ─────────────────────────────────────────────────────────
+#
+# A PR flagged private-review (a Neotoma task tagged `private-review` naming
+# the exact repository and PR) gets only a stub on GitHub; the full verdict is
+# stored in Neotoma first and read back. The stub is checked with the approval
+# tool's own functions, so a change to what the gate reads breaks these.
+
+import asyncio  # noqa: E402
+import hashlib  # noqa: E402
+
+import approve_pr_as_app  # noqa: E402
+from lib.daemon_runtime import private_review  # noqa: E402
+
+# Distinctive reviewer text: it must never reach GitHub on a flagged PR.
+REVIEWER_TEXT = "the handler trusts an unchecked field from the request"
+PRIVATE_SIGNED = (
+    "**\U0001f916 Waxwing — Ateles swarm, arch review**\n**SIGNED_OFF**\n\n"
+    f"Observation: {REVIEWER_TEXT}.\n"
+)
+PRIVATE_BLOCKING = (
+    "**\U0001f916 Waxwing — Ateles swarm, arch review**\n**REQUEST_CHANGES**\n\n"
+    f"[BLOCKING] correctness: {REVIEWER_TEXT}\n"
+)
+
+
+class _Neotoma:
+    """A fake Neotoma: the flag lookup, the private-record store, its read-back."""
+
+    def __init__(self, client=None, *, flag_pr=PR, flag_error=False, store_result=None,
+                 readback_content=None):
+        self.client = client
+        self.flag_pr = flag_pr
+        self.flag_error = flag_error
+        self.store_result = store_result
+        self.readback_content = readback_content
+        self.calls: list[tuple[str, str]] = []
+        self.stored: dict | None = None
+        self.github_writes_at_store: int | None = None
+
+    def __call__(self, method, path, body=None, **_kw):
+        self.calls.append((method, path))
+        if (method, path) == ("POST", "/entities/query"):
+            if self.flag_error:
+                raise TimeoutError("lookup timed out")
+            rows = [] if self.flag_pr is None else [{
+                "entity_id": "ent_flag",
+                "snapshot": {"repository": REPO, "pr_number": self.flag_pr,
+                             "tags": ["private-review"]},
+            }]
+            return {"entities": rows, "total": len(rows)}
+        if (method, path) == ("POST", "/store"):
+            self.stored = dict(body["entities"][0])
+            if self.client is not None:
+                self.github_writes_at_store = len(self.client.writes)
+            if self.store_result is not None:
+                return self.store_result
+            return {"entities": [{"entity_id": "ent_private", "observation_index": 0}]}
+        if (method, path) == ("GET", "/entities/ent_private"):
+            snap = {k: v for k, v in self.stored.items() if k != "entity_type"}
+            if self.readback_content is not None:
+                snap["content"] = self.readback_content
+            return {"entity_id": "ent_private", "snapshot": snap}
+        raise AssertionError(f"unexpected Neotoma call {method} {path}")
+
+
+def _with_neotoma(monkeypatch, neotoma):
+    monkeypatch.setattr(private_review, "_default_request", neotoma)
+    return neotoma
+
+
+def _evaluate(comments):
+    return asyncio.run(approve_pr_as_app.evaluate_lens(
+        None, repo=REPO, pr=PR, head_sha=HEAD, comments=comments, lens="arch",
+        authors=frozenset({APP_LOGIN}),
+    ))
+
+
+@pytest.mark.parametrize("flag_pr", [str(PR), float(PR)], ids=["str", "float"])
+def test_a_flag_whose_pr_number_is_not_a_strict_integer_posts_nothing(monkeypatch, tmp_path, flag_pr):
+    """A flag stored in an unexpected shape is UNKNOWN, never public: nothing
+    reaches GitHub and nothing is stored."""
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=flag_pr))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert neotoma.stored is None
+
+
+def test_flagged_pr_posts_only_a_stub_after_storing_the_full_text(monkeypatch, tmp_path):
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=PR))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
+    assert [w[0] for w in client.writes] == ["POST"]
+    stub = client.writes[0][2]["body"]
+    # Stored privately, in full, BEFORE anything reached GitHub.
+    assert neotoma.github_writes_at_store == 0
+    assert neotoma.stored["entity_type"] == "pr_review"
+    full = neotoma.stored["content"]
+    assert REVIEWER_TEXT in full and full.startswith(
+        swarm_dispatch.compose_lens_review_marker("arch", HEAD) + "\n")
+    assert (neotoma.stored["repository"], neotoma.stored["pr_number"]) == (REPO, PR)
+    assert (neotoma.stored["head_sha"], neotoma.stored["review_lens"]) == (HEAD, "arch")
+    digest = hashlib.sha256(full.encode("utf-8")).hexdigest()
+    assert neotoma.stored["finding_ids"] == [private_review.SHA256_FINDING_PREFIX + digest]
+    # The stub carries no reviewer text, only structured values.
+    assert REVIEWER_TEXT not in stub and "Observation" not in stub
+    assert stub == target.compose_private_stub(
+        lens="arch", head=HEAD, verdict="signed_off", blocking=False, digest=digest)
+    assert "Details held privately." in stub.splitlines()
+    assert f"private-review sha256: {digest}" in stub.splitlines()
+    assert ("GET", "/entities/ent_private") in neotoma.calls
+
+
+@pytest.mark.parametrize("body,passes", [(PRIVATE_SIGNED, True), (PRIVATE_BLOCKING, False)])
+def test_stub_reads_to_the_approval_tool_as_the_full_verdict(monkeypatch, tmp_path, body, passes):
+    """Same clear/block decision and same verdict token, from the real
+    approve_pr_as_app functions, as the full body would get."""
+    public = _Client()
+    _with_neotoma(monkeypatch, _Neotoma(public, flag_pr=None))
+    assert _run(monkeypatch, tmp_path, public, body=body) == 0
+    private = _Client()
+    _with_neotoma(monkeypatch, _Neotoma(private))
+    assert _run(monkeypatch, tmp_path, private, body=body) == 0
+    stub = private.writes[0][2]["body"]
+    assert REVIEWER_TEXT not in stub
+
+    full_outcome, stub_outcome = _evaluate(public.comments), _evaluate(private.comments)
+    assert stub_outcome.head_matched and full_outcome.head_matched
+    assert stub_outcome.passed is full_outcome.passed is passes
+    assert stub_outcome.verdict == full_outcome.verdict
+    full_reason = approve_pr_as_app._objection_reason(public.comments[-1]["body"], lens_agent="waxwing")
+    stub_reason = approve_pr_as_app._objection_reason(stub, lens_agent="waxwing")
+    assert (stub_reason is None) is (full_reason is None) is passes
+    assert ("[BLOCKING]" in stub) is (not passes)
+    assert review_rounds.verdict_class(stub, "arch") == review_rounds.verdict_class(
+        public.comments[-1]["body"], "arch")
+
+
+@pytest.mark.parametrize("body", [PRIVATE_SIGNED, PRIVATE_BLOCKING])
+def test_round_count_sees_the_stub_as_it_sees_the_full_verdict(monkeypatch, tmp_path, body):
+    earlier = ["1" * 40, "2" * 40]
+
+    def prior_rows():
+        return [{"id": n, "body": swarm_dispatch.compose_lens_review_marker("arch", head)
+                 + "\n" + GOOD_BODY.replace("SIGNED_OFF", "BLOCKED"),
+                 "created_at": f"2026-11-17T00:00:0{n}Z",
+                 "user": {"login": APP_LOGIN, "type": "Bot"}}
+                for n, head in enumerate(earlier, 1)]
+
+    public = _Client(comments=prior_rows())
+    _with_neotoma(monkeypatch, _Neotoma(public, flag_pr=None))
+    assert _run(monkeypatch, tmp_path, public, body=body) == 0
+    private = _Client(comments=prior_rows())
+    _with_neotoma(monkeypatch, _Neotoma(private))
+    assert _run(monkeypatch, tmp_path, private, body=body) == 0
+
+    def rounds(comments, head):
+        return review_rounds.round_status(approve_pr_as_app.lens_records(comments), head)
+
+    for head in (HEAD, OTHER_HEAD):
+        assert rounds(private.comments, head).round_number == rounds(public.comments, head).round_number
+    records = approve_pr_as_app.lens_records(private.comments)["arch"]
+    assert [r.head for r in records] == [*earlier, HEAD]
+
+
+def test_flagged_pr_never_edits_an_earlier_public_verdict(monkeypatch, tmp_path):
+    """An identical retry on the same head would edit in place on a public PR;
+    on a flagged PR it is a new comment and the earlier one is untouched."""
+    earlier = target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+    row = {"id": 7, "body": earlier, "created_at": "2026-11-17T00:00:01Z",
+           "user": {"login": APP_LOGIN, "type": "Bot"}}
+    client = _Client(comments=[dict(row)])
+    _with_neotoma(monkeypatch, _Neotoma(client))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
+    assert [w[0] for w in client.writes] == ["POST"]
+    assert client.comments[0]["body"] == earlier
+    assert REVIEWER_TEXT not in client.comments[-1]["body"]
+
+
+def test_unflagged_pr_still_edits_an_identical_retry_in_place(monkeypatch, tmp_path):
+    earlier = target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+    row = {"id": 7, "body": earlier, "created_at": "2026-11-17T00:00:01Z",
+           "user": {"login": APP_LOGIN, "type": "Bot"}}
+    client = _Client(comments=[dict(row)])
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=None))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
+    assert [w[0] for w in client.writes] == ["PATCH"]
+    assert ("POST", "/store") not in neotoma.calls
+
+
+@pytest.mark.parametrize("flag_pr", [None, PR + 1])
+def test_unflagged_pr_posts_the_full_verdict_as_before(monkeypatch, tmp_path, flag_pr):
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=flag_pr))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
+    assert client.writes[0][2]["body"] == target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+    assert ("POST", "/store") not in neotoma.calls
+
+
+def test_unknown_flag_posts_nothing(monkeypatch, tmp_path, capsys):
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_error=True))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert ("POST", "/store") not in neotoma.calls
+    out = capsys.readouterr().out
+    assert "private-review" in out and "nothing posted" in out
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"store_result": {"entities": [{"entity_id": "ent_private"}], "unknown_fields_count": 2}},
+        {"store_result": {"entities": []}},
+        {"readback_content": "something else"},
+    ],
+)
+def test_private_record_failure_posts_nothing(monkeypatch, tmp_path, capsys, kwargs):
+    client = _Client()
+    _with_neotoma(monkeypatch, _Neotoma(client, **kwargs))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert "nothing posted" in capsys.readouterr().out
+
+
+def test_flagged_dry_run_stores_and_posts_nothing(monkeypatch, tmp_path, capsys):
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED, extra=["--dry-run"]) == 0
+    assert client.writes == []
+    assert ("POST", "/store") not in neotoma.calls
+    assert "stub" in capsys.readouterr().out
