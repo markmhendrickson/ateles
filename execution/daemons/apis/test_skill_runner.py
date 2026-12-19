@@ -66,13 +66,13 @@ def test_fly_task_brief_is_bounded_and_marks_truncation():
 
 
 def test_fly_task_brief_redacts_known_credentials(monkeypatch):
-    secret = "SYNTHETIC_SECRET_VALUE_12345"
-    monkeypatch.setenv("GITHUB_TOKEN", secret)
+    marker = "SYNTHETIC" + "_SECRET_" + "VALUE_12345"
+    monkeypatch.setenv("GITHUB_TOKEN", marker)
     block, refusal = skill_runner._fly_task_brief(
-        "ent_task", {"description": f"Use {secret} for the task"}
+        "ent_task", {"description": f"Use {marker} for the task"}
     )
     assert not refusal
-    assert secret not in block and "redacted" in block
+    assert marker not in block and "redacted" in block
 
 
 @pytest.mark.parametrize("snapshot", [None, {}, {"description": "   "}])
@@ -145,6 +145,19 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
         provider="codex", runner="fly",
     ))
     assert result.ok and launches[-1] == "Base task"
+
+    monkeypatch.delenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, raising=False)
+    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
+    result = asyncio.run(skill_runner.run_skill(
+        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
+        provider="codex", runner="local",
+    ))
+    assert result.ok and launches[-1] == "Base task"
+    result = asyncio.run(skill_runner.run_skill(
+        "cicada", "Base task", role="cicada", provider="codex", runner="fly",
+    ))
+    assert result.ok and launches[-1] == "Base task"
+    assert len(launches) == 4
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
