@@ -267,7 +267,7 @@ def test_entity_id_source_reports_beside_the_recording(tmp_path, monkeypatch, pi
     captured = _capture_real(tmp_path, monkeypatch, pipeline, source="ent_fixture")
     recording = captured["recording"]
     expected = recording.parent / f"{recording.stem}{suffix}"
-    assert f" ent_fixture\n" in captured["prompt"]
+    assert " ent_fixture\n" in captured["prompt"]
     assert f"Report path: {expected}\n" in captured["prompt"]
     assert captured["mod"].analysis_report_path(recording, pipeline or "process-meeting") == expected
 
