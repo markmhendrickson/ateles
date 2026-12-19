@@ -5384,7 +5384,10 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         "context", "objective", "acceptance_criteria", "tags", "repository",
         "issue_number", "plan_entity_id", "parent_entity_id",
     )
-    forms = _task_credential_forms()
+    try:
+        forms = _task_credential_forms()
+    except UnicodeError:
+        return "", refusal
     data = {field: _redact_task_value(snapshot[field], forms)
             for field in fields if snapshot.get(field) is not None}
     # Redact raw field values first; JSON escapes line breaks only after that,

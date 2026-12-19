@@ -90,6 +90,15 @@ def test_fly_task_brief_redacts_known_credentials(monkeypatch):
     assert probe not in block and "redacted" in block
 
 
+def test_fly_task_brief_refuses_unencodable_credential_forms(monkeypatch):
+    def unencodable():
+        raise UnicodeError("unencodable value")
+
+    monkeypatch.setattr(skill_runner, "_task_credential_forms", unencodable)
+    block, refusal = skill_runner._fly_task_brief("ent_task", {"body": "Do the work"})
+    assert not block and "none could be built" in refusal
+
+
 def test_fly_task_brief_redacts_encoded_and_split_credentials(monkeypatch):
     import base64
     from urllib.parse import quote
