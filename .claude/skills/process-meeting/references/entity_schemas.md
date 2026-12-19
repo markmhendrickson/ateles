@@ -32,13 +32,13 @@ The existing type lacks identity configuration, so `update_schema_incremental` c
 | `device_notes` | string | Sanitized capture configuration |
 | `preservation_status` | string | `complete` or `partial:<artifact class>` |
 
-`capture_method` already exists. The existing text field contains only the sanitized, anonymous transcript. There is no `speaker_label_map`.
+`capture_method` already exists. The existing text field contains only the sanitized, anonymous transcript. Use `execution/scripts/transcribe_audio.py --no-store`; its normal store path writes raw transcript and audio path fields and is outside this version's person-data boundary. Store neutral path/name metadata through the resolved entity, and leave an identifying original path out of every field. There is no `speaker_label_map`.
 
 ## Existing `meeting_analysis` type
 
 The type-name linter may reject an incremental update to `meeting_analysis` by treating the `-is` ending as plural. Do not assume an extension is queryable. Store intended fields in `raw_fragments` while blocked, verify preservation, and query declared child types by `meeting_analysis_entity_id`.
 
-Use declared fields `title`, `meeting_date`, `meeting_type`, `source_type`, `source_reference`, `report_path`, `summary_bullets`, `decisions`, `action_items_mine`, `action_items_theirs`, `action_items_joint`, `open_questions`, `topics`, `risks_or_blockers`, `repo_signal`, `pii_inventory`, `data_source`, and `tags`, only with sanitized values. Do not populate `participant_names`, `participant_contact_entity_ids`, `calendar_event_entity_id`, or `artifact_recommendations`. Legacy fields leaked from other types, including message and task fields, are not part of this skill.
+Use declared fields `title`, `meeting_date`, `meeting_type`, `source_type`, `source_reference`, `report_path`, `summary_bullets`, `decisions`, `action_items_mine`, `action_items_theirs`, `action_items_joint`, `open_questions`, `topics`, `risks_or_blockers`, `repo_signal`, `pii_inventory`, `data_source`, and `tags`, only with sanitized values. Leave `report_path` unset if the local path contains a personal identifier. Do not populate `participant_names`, `participant_contact_entity_ids`, `calendar_event_entity_id`, or `artifact_recommendations`. Legacy fields leaked from other types, including message and task fields, are not part of this skill.
 
 | Intended extension | Type | Meaning and rerun rule |
 |---|---|---|
