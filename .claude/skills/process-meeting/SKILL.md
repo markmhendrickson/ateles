@@ -1,19 +1,13 @@
 ---
 name: process-meeting
-description: "Full meeting processing for an explicitly supplied transcript, recording, or transcription entity. Preserves raw materials, transcribes when needed, reconciles the meeting against existing entities, creates tasks and analyses, and recommends follow-ups without drafting or sending messages. Supersedes analyze-meeting. Automatic routing of new recordings is a later change."
+description: "Full meeting processing for an explicitly supplied transcript, recording, or transcription entity. Preserves raw materials, transcribes when needed, reconciles the meeting against existing entities, creates tasks and analyses, and recommends follow-ups without drafting or sending messages. Invoke explicitly; routing from other skills and the recording daemon is a later change."
 triggers:
   - process meeting
   - process this meeting
   - ingest meeting
-  - analyze meeting
-  - analyze this meeting
-  - meeting analysis
-  - meeting recap
   - process meeting recording
   - /process-meeting
-  - /ingest-meeting
 user_invocable: true
-supersedes: analyze-meeting
 ---
 
 # Process Meeting
@@ -22,7 +16,7 @@ Take a meeting from raw capture to fully-metabolized memory in one pass: preserv
 
 **This skill drafts nothing outbound.** No recap emails, no messages, no Gmail drafts, no published pages. Where a message or a page is worth producing, it says so as a task carrying the intent, the points to cover, and the register — and leaves the writing to the operator or a later drafting run. See [Phase 12](#phase-12-recommend-follow-up-communications) and [Phase 13](#phase-13-recommend-the-recap-rendered-page).
 
-This skill **supersedes** `analyze-meeting`, which now forwards here. Complement to [`analyze-neotoma-feedback`](../analyze-neotoma-feedback/SKILL.md): that skill is Neotoma-customer-development-specific; this one handles any meeting and owns processing plus follow-through. When both fire on the same transcript, they cross-link via the shared `transcription` and `contact` entities and do not duplicate each other.
+This skill runs only when explicitly invoked. Existing meeting skills and the Tyto recording daemon continue to use their current paths; routing or forwarding to this skill is a later change. [`analyze-neotoma-feedback`](../analyze-neotoma-feedback/SKILL.md) remains a separate customer-development analysis. If both skills are explicitly run on the same transcript, reuse the shared `transcription` and eligible `contact` entities rather than duplicating them.
 
 ## Context entities (resolve before Phase 1)
 
@@ -47,8 +41,7 @@ This skill names no operator, place, plan, or rubric. Resolve each at the start 
 
 ## When to use
 
-- Run explicitly by the operator or an agent invoking `/process-meeting <source>`. Routing new recordings here automatically requires a later daemon and importer change.
-- For an explicit fallback on one recording, run `/analyze-meeting --legacy <source>`.
+- Run explicitly by the operator or an agent invoking `/process-meeting <source>`. Routing from other skills, importers, and the Tyto daemon requires a later change with the daemon eligibility gates.
 - Manually: `/process-meeting <source>` for a transcript on disk, a raw audio/video file, or a Neotoma `transcription` entity id.
 - Re-run on an already-processed meeting to deepen it — the skill is idempotent per source and session segment and will reuse rather than re-derive expensive artifacts (see [Phase 1](#phase-1-preserve-raw-materials) and [Phase 3](#phase-3-learn--record-the-transcription-profile)).
 
@@ -518,7 +511,7 @@ Repos outside the list: `_Out-of-scope repo mentioned: <name> — no issue stage
 
 Output: one combined report sits **beside the recording**, so existing watchers that announce a finished meeting find it there whatever the source was. For multiple sessions, label each segment and keep its analysis, tasks, and recommendations distinct within this one report; separate per-session report files require a watcher contract change and are out of scope. Choose the first path that applies:
 
-1. The invocation names a `Report path:` (a daemon run does) → write exactly there.
+1. The explicit invocation names a `Report path:` → write exactly there.
 2. A recording file is known — a file source, or an entity source whose `transcription` or invocation names its recording file → `<recording_dir>/<recording_stem>_meeting_analysis.md`, the report path existing watchers recognize. An entity-id source does not change this: the location follows the recording, not the form of the source reference.
 3. No recording file is known (a pasted transcript, an entity with no file) → `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`, and say in the reply that no watcher will announce it.
 
@@ -617,7 +610,7 @@ Render the `🧠 Neotoma` section per the display rule, grouping Created / Updat
 
 Phases 1–6b are sequential — everything downstream depends on preserved source, a transcript, resolved identities, and completed graph reconciliation. At standard and deep depth, dispatch Phases 7 and 8 as parallel subagents after Phase 6b (topic sub-analyses fan out one per topic). Phase 9 follows their results because its inquiry set uses their open threads and falsifiable claims; independent inquiries may run in parallel. Phase 10 reconciles Phase 5 action items plus any recommendations from Phases 7–9 after those phases finish. At quick depth, skip Phases 7–9 and run Phase 10 from Phase 5 action items directly after Phase 6b. Phase 11 follows the initial Phase 10 pass; reconcile its additional actions, then run Phases 12–13 and their companion tasks.
 
-When the run has no subagent or web tools (the Tyto daemon run has neither), run the phases selected by depth sequentially on the main thread. At standard or deep depth, treat Phase 9 as `--no-research`: store each inquiry with `status: open` and list them as unresearched in the report. At quick depth, skip Phases 7–9 but still run Phase 10 from Phase 5 action items.
+When the run has no subagent or web tools, run the phases selected by depth sequentially on the main thread. At standard or deep depth, treat Phase 9 as `--no-research`: store each inquiry with `status: open` and list them as unresearched in the report. At quick depth, skip Phases 7–9 but still run Phase 10 from Phase 5 action items.
 
 Do not fan out beyond the depth caps — `standard` means 3 topics and 5 inquiries, and exceeding it quietly is the same failure as truncating it quietly.
 
@@ -648,6 +641,6 @@ Do not fan out beyond the depth caps — `standard` means 3 topics and 5 inquiri
 - **Building or publishing the recap page** — Phase 13 recommends; [`draft-rendered-page`](../draft-rendered-page/SKILL.md) builds it, mints the guest link, and owns the page's design rules.
 - Sending anything, ever.
 - Closing the loop on action items — other workflows own completion.
-- The Neotoma customer-development analysis — [`analyze-neotoma-feedback`](../analyze-neotoma-feedback/SKILL.md) owns it; both fire when the Neotoma heuristic in [`record_meeting`](../record_meeting/SKILL.md) triggers.
+- The Neotoma customer-development analysis — [`analyze-neotoma-feedback`](../analyze-neotoma-feedback/SKILL.md) owns it. This skill does not change that skill's invocation path.
 - Diarization repair beyond `speaker_label_map` and `--participants` — deeper repair lives in `transcribe_audio.py`.
 - Recording itself, and the consent guardrail that governs it — [`record_meeting`](../record_meeting/SKILL.md) owns both. Recording a call the operator is not a party to remains a hard refusal.

@@ -85,9 +85,9 @@ These files are consulted only to ground the "Proposed website changes" section 
 ## Step 2: Resolve the source + extract verbatim quotes
 
 1. Resolve per input mode above and capture the raw content.
-2. Identify the source's channel and date. For a non-meeting source, identify an eligible contact by name or email and resolve an existing `contact` or `person`; only then consider the Step 5 creation path. For a meeting source, leave person identification and all person-data writes to [`process-meeting` Phase 4 and Phase 6b](../process-meeting/SKILL.md); this skill stores product signal without person attribution.
+2. Identify the contact: name, channel, date. If the contact exists as a `contact` or `person` in Neotoma, capture their `entity_id`; otherwise plan to create one in Step 5.
 3. Identify any pre-existing `product_feedback` or `conversation` entity for this item via `retrieve_entity_by_identifier` / `retrieve_entities`. Reuse if present.
-4. For a non-meeting source, pull verbatim quotes. Never paraphrase into quote syntax — paraphrased content must be labeled as such. For a meeting source, use only unattributed paraphrases in the report and stored analysis; leave person-specific vocabulary or quote fields empty.
+4. Pull verbatim quotes from the source. Never paraphrase into quote syntax — paraphrased content must be labeled as such.
 
 ## Step 3: Score axes
 
@@ -249,7 +249,7 @@ One entry per proposal. If no concrete site change is warranted, render `_No web
 
 ## Follow-up tasks
 
-- At most 3 highest-leverage actions. Link to the contact only for an eligible non-meeting source; meeting-sourced actions stay unattributed.
+- At most 3 highest-leverage actions. Each links to the contact.
 ```
 
 Axes not substantively covered render as:
@@ -273,14 +273,13 @@ The active schema is **v1.1** (registered 2026-05-15) and supports 32 fields inc
 
 ### Link meeting audio → evaluator graph (recording pipeline)
 
-When the source is a WAV produced by ``/record_meeting``, a sidecar next to
-the audio **before** stop/transcribe (or env in ``.env``) may link the new
-``transcription`` to the unattributed ``feedback_analysis`` row for that call.
-Do not add a contact id in this skill; ``process-meeting`` owns meeting
-participant links after relationship and objection checks:
+When the source is a WAV produced by ``/record_meeting``, drop a sidecar next to
+the audio **before** stop/transcribe (or set env in ``.env``) so
+``transcribe_audio.py`` can attach ``REFERS_TO`` from the new ``transcription`` to
+the evaluator ``contact`` and the ``feedback_analysis`` row for that call:
 
 - File: ``<stem>_neotoma_relations.json`` beside the ``.wav`` (see ``record_meeting`` skill).
-- Key: ``relate_feedback_analysis_entity_id``. Do not set ``relate_contact_entity_ids`` here.
+- Example keys: ``relate_contact_entity_ids``, ``relate_feedback_analysis_entity_id``.
 
 ### Retrieve first
 
@@ -288,19 +287,9 @@ participant links after relationship and objection checks:
 - Any pre-existing `product_feedback` for this item (by identifier or recent listing).
 - `conversation` entity if the source is a chat, meeting, or email thread that is already stored.
 
-### People-data checks (before any write about a person)
-
-Run these after retrieval and before the first store. They bind every record this skill writes that names, quotes, or links a person: `feedback_analysis`, `product_feedback`, any `contact` touch, the relations sidecar, and every relationship to a `contact`.
-
-- **Honour objection.** Read the retrieved `contact` for an `enrichment_objection`. When one is present (or the person asks in the source not to be tracked, or asks what is held about them), write nothing derived about them: no `contact_name`, quotes, or attributed axes on `feedback_analysis`, no `REFERS_TO` to their `contact`, no `relate_contact_entity_ids` entry. Record an objection the source raises as `enrichment_objection: { raised_at, request: no_tracking | access_request, quote }` on their `contact`, file an operator task surfacing it, and never argue the person down. The product signal may still be stored unattributed, as `contact_name: null` with paraphrased observations.
-- **Purpose-bind.** Attribute feedback only to a person who has a relationship with the operator (a participant, evaluator, customer, or partner). Someone merely mentioned gets no profile and no `contact` link.
-- **Minimize.** Incidental sensitive disclosures (health, finances, family, political or religious views) stay out of every derived field and quote.
-
-**Meeting-source rule:** When the source is a meeting transcript or recording, this skill writes only unattributed product signal: no new or updated `contact`/`person`, no person-linked sidecar, field, note, quote, or relationship. This rule overrides person-attributed report templates, task links, and store fields below. Use `contact_name: null`, omit contact ids, and paraphrase product observations without identifying a speaker. Route any objection or access request to `process-meeting` Phase 4 for the existing-contact objection record and operator task; do not make a second person-data write here. If `process-meeting` was skipped or disabled, leave the person unresolved and surface the need for its checked person-data path. The non-meeting people-data checks above remain in force for non-meeting sources.
-
 ### Store
 
-Single `store` call when batchable. Entities (in order of typical indices):
+Single `store_structured` call when batchable. Entities (in order of typical indices):
 
 1. `conversation` — the current chat conversation (per turn lifecycle).
 2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`.
@@ -341,18 +330,18 @@ Single `store` call when batchable. Entities (in order of typical indices):
      - `gate4_trust_barrier` — `blocked` | `friction` | `resolved` | `not_applicable`; supply-chain / security concerns blocked or slowed adoption?
      - `gate4_prior_bad_experience` — `blocked` | `friction` | `resolved` | `not_applicable`; prior bad experience with fuzzy / native memory created distrust?
 4. `product_feedback` — create only if none exists; reuse the retrieved one otherwise.
-5. `contact` — for non-meeting sources only, create when an eligible contact does not exist. Never create or update one for a meeting source.
+5. `contact` — create only if the contact does not exist.
 
 Attach the raw source via `file_path` (for file input) or `file_content` + `mime_type` (for pasted text) on the combined store path, so the raw artifact is preserved per `[PROVENANCE]`. URLs capture the scraper response payload in `api_response_data` or as a saved scrape artifact passed via `file_path`.
 
 ### Relationships
 
-Batch in the same `store` call via `relationships` when possible:
+Batch in the same `store_structured` call via `relationships` when possible:
 
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
 - `REFERS_TO`: `feedback_analysis` → `product_feedback`.
-- `REFERS_TO`: `feedback_analysis` → `contact` for eligible non-meeting sources only; never for a meeting source.
+- `REFERS_TO`: `feedback_analysis` → `contact`.
 - `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation).
 - `EMBEDS`: `agent_message` → file asset returned by the unstructured path (call `create_relationship` after the combined store, using `unstructured.asset_entity_id`).
 
@@ -369,13 +358,13 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 
 Reply with:
 - One-line headline (strongest signal in this feedback).
-- Top 3 follow-up actions, linked to the contact only for an eligible non-meeting source.
+- Top 3 follow-up actions, each linked to the contact.
 - Absolute report path.
 - Any proposed ICP or positioning doc edits.
 - Memetic shortlist: up to 3 verbatim phrases/frames + the single surface to ship each on next (empty list if the source yielded no memetic signal).
 - Proposed website changes: up to 3 highest-leverage site changes — each as `<surface_type> @ <route>` with the exact source file and a one-line change summary (empty list if none warranted).
 
-Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing the `feedback_analysis` and any created `product_feedback` entities under Created (plus any retrieved entities under Retrieved). List a created `contact` only for an eligible non-meeting source; meeting-source contact writes belong to `process-meeting`.
+Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing the `feedback_analysis` and any created `product_feedback` / `contact` entities under Created (plus any retrieved entities under Retrieved).
 
 ## Behavior rules
 
@@ -406,8 +395,6 @@ Entity types in scope by default (reflect Neotoma-specific feedback signal captu
 For each type, call `retrieve_entities` with `include_snapshots: true`, paginated by `limit` + `offset`, sorted by `last_observation_at desc`. Cap total items examined at 300 unless the user explicitly raises the cap — this keeps one run bounded.
 
 For each item capture: `entity_id`, `entity_type`, `canonical_name`, `snapshot` fields (`title`, `summary`, `feedback_text`, `content`, `key_themes`, `topic`, `feature`, `source`, `feedback_channel`, `feedback_date`, `full_content`, `observations`, `tags`). Record `last_observation_at` for recency weighting.
-
-Apply the [people-data checks](#people-data-checks-before-any-write-about-a-person) to the corpus: an item linked to a `contact` carrying an `enrichment_objection` contributes its product signal unattributed — no name, no verbatim quote, no `contact` link in the aggregate.
 
 ### Step B: Cluster + synthesize
 
@@ -559,7 +546,7 @@ Reuse the `feedback_aggregate_analysis` entity type if one already exists (check
 - `corpus_index` (array of `{ entity_id, entity_type, title, date, primary_axis }`)
 - `data_source` (for tool-sourced data per `[PROVENANCE]`)
 
-Relationships: `REFERS_TO` from `feedback_aggregate_analysis` to every entity listed in `corpus_index`, batched via `create_relationship` after the initial `store`. If the corpus exceeds ~50 items, link only the top ~25 by signal (those cited in themes, outliers, vocabulary, or deep-dive candidates) and record the remaining entity_ids inside `corpus_index` — this keeps the graph compact without losing provenance.
+Relationships: `REFERS_TO` from `feedback_aggregate_analysis` to every entity listed in `corpus_index`, batched via `create_relationship` after the initial `store_structured`. If the corpus exceeds ~50 items, link only the top ~25 by signal (those cited in themes, outliers, vocabulary, or deep-dive candidates) and record the remaining entity_ids inside `corpus_index` — this keeps the graph compact without losing provenance.
 
 Also `REFERS_TO` from the current user `agent_message` to the `feedback_aggregate_analysis`.
 
