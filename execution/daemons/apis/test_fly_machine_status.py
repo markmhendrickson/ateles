@@ -86,6 +86,63 @@ def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
     assert len(fake.requests) == 2
 
 
+@pytest.mark.parametrize("answer,state,run_id,exit_code,error_code", [
+    (_machine("m-one", "started", {"env": {"ATELES_RUN_ID": "job"}}),
+     "started", "job", 0, None),
+    (httpx.Response(404, json={"error": SENTINEL}), "absent", None, 0, None),
+    (httpx.Response(503, json={"error": SENTINEL}),
+     "unknown", None, 2, "request_failed"),
+])
+def test_one_id_plural_binding_keeps_plural_row(
+    env, monkeypatch, capsys, caplog, answer, state, run_id, exit_code, error_code
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one")
+    fake = Fake({"m-one": answer})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    doc = envelope(out)
+    assert code == exit_code and err == ""
+    assert doc["machines"] == [{
+        "provider": "codex", "machine_state": state,
+        "run_marker_present": True if state == "started" else None,
+        "job_config_present": True if state == "started" else None,
+        "machine_id": "m-one", "job_run_id": run_id,
+    }]
+    assert doc["errors"] == ([] if error_code is None else [
+        {"provider": "codex", "code": error_code, "http_status": 503}
+    ])
+    assert len(fake.requests) == 1
+    assert_no_leak(err, logs)
+
+
+def test_one_id_plural_binding_timeout_keeps_plural_row(
+    env, monkeypatch, capsys, caplog
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one")
+    monkeypatch.setattr(fly_machine_status, "DEADLINE_SECONDS", 0.2)
+
+    class Slow(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await asyncio.sleep(30)
+            raise AssertionError("unreachable")
+
+    caplog.set_level(logging.DEBUG)
+    code = fly_machine_status.main(["--provider", "codex"], transport=Slow())
+    out, err = capsys.readouterr()
+    doc = envelope(out)
+    assert code == 2 and err == ""
+    assert doc["machines"] == [{
+        "provider": "codex", "machine_state": "unknown",
+        "run_marker_present": None, "job_config_present": None,
+        "machine_id": "m-one", "job_run_id": None,
+    }]
+    assert doc["errors"] == [
+        {"provider": "codex", "code": "timed_out", "http_status": None}
+    ]
+    assert_no_leak(err, caplog.text)
+
+
 def _hostile(mid: str, state: str = "started") -> dict:
     big = SENTINEL + "x" * (1024 * 1024)
     encoded = base64.b64encode(SENTINEL.encode()).decode()

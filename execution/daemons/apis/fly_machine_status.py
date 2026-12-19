@@ -331,13 +331,17 @@ async def collect(providers: tuple[str, ...], *,
         return _envelope([_unknown(p) for p in providers], binding_errors)
     bindings = [(provider, mid) for provider in providers
                 for mid in fly_runner.login_machine_ids(config.login_machines[provider])]
+    plural_bindings = {
+        provider: isinstance(config.login_machines[provider], tuple)
+        for provider in providers
+    }
     rows: dict[tuple[str, str], dict] = {}
     errors: list[dict] = []
     client = fly_runner.FlyMachinesClient(config, transport=transport)
     reads: dict[tuple[str, str], asyncio.Task] = {
         (provider, mid): asyncio.ensure_future(_read(
             client, provider, mid,
-            plural=len(fly_runner.login_machine_ids(config.login_machines[provider])) > 1))
+            plural=plural_bindings[provider]))
         for provider, mid in bindings
     }
     read_budget = max(0.0, deadline - _cleanup_seconds() - time.monotonic())
@@ -352,8 +356,8 @@ async def collect(providers: tuple[str, ...], *,
         if task in pending:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved so it is never logged; not printed
-            rows[(provider, mid)] = _row(provider, mid, None, plural=len(
-                fly_runner.login_machine_ids(config.login_machines[provider])) > 1)
+            rows[(provider, mid)] = _row(provider, mid, None,
+                                         plural=plural_bindings[provider])
             errors.append(_error(provider, TIMED_OUT))
             continue
         exc = task.exception() if not task.cancelled() else TimeoutError()
@@ -365,8 +369,8 @@ async def collect(providers: tuple[str, ...], *,
                 # its vocabulary.
                 errors.append(_error(provider, UNRECOGNIZED_STATE))
             continue
-        rows[(provider, mid)] = _row(provider, mid, None, plural=len(
-            fly_runner.login_machine_ids(config.login_machines[provider])) > 1)
+        rows[(provider, mid)] = _row(provider, mid, None,
+                                     plural=plural_bindings[provider])
         code, status = _failure_code(exc)
         errors.append(_error(provider, code, status))
     machines = [rows[binding] for binding in bindings]
