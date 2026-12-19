@@ -463,14 +463,14 @@ def test_runner_admission_after_a_create_prices_the_added_volume(setup, monkeypa
                        access=setup) == 0
     config = helper.fly_runner.FlyConfig.from_env()
     per = (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
-    snap = helper.fly_runner.FlyLedger(config.ledger_path).snapshot()
-    assert snap["storage"]["vol-new"]["machine_id"] == "new1"
     worst = 60 * config.rate_per_second_usd
     # Enough for the configured machine's storage and the job, not the new volume.
     tight = dataclasses.replace(config, budget_usd=round(per + worst + per / 2, 4))
     with pytest.raises(helper.fly_runner.FlyRefusal, match="budget"):
         helper.fly_runner.FlyLedger(config.ledger_path).reserve(
             tight, run_id="r1", owner="o1", max_run_seconds=60)
+    snap = helper.fly_runner.FlyLedger(config.ledger_path).snapshot()
+    assert snap["storage"]["vol-new"]["machine_id"] == "new1"
 
 
 def test_storage_commitment_is_dropped_only_when_a_read_shows_the_volume_gone(setup, tmp_path):
