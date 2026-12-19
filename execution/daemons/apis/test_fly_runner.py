@@ -2073,6 +2073,92 @@ def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
     assert not fake.calls("POST", "/start")
 
 
+def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
+    fake = FakeFly()
+    for mid, vols in volumes.items():
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": {"mounts": [{"volume": v, "path": "/data"}
+                                                    for v in vols]}}  # fmt: skip
+    return fake
+
+
+def test_shared_volume_between_two_peers_refuses_the_distinct_selected_machine(
+        fly_env, monkeypatch):  # fmt: skip
+    # The selected (first free) machine has its own volume; the OTHER two
+    # share one. Every pair is checked, so nothing is admitted.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["shared"], "m-three": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume.*m-three"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+    assert not fake.calls("POST", "/lease")
+
+
+def test_shared_volume_across_providers_refuses_a_single_binding(fly_env, monkeypatch):
+    # codex has ONE machine (single binding); cursor's machine mounts the
+    # same volume. The configured set spans every provider.
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
+    fake = _volume_fake({"m-codex": ["shared"], "m-cursor": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_distinct_volumes_across_three_machines_admit(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["v1"], "m-two": ["v2"], "m-three": []})
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    asyncio.run(executor.run(_codex_job()))
+    assert fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("absent", "m-two is absent"),
+    ("error", "m-two could not be read"),
+    ("no_config", "m-two has no readable configuration"),
+    ("bad_mounts", "m-two volume mounts are unreadable"),
+    ("no_volume", "m-two volume mounts are unreadable"),
+    ("other_id", "m-two answered with an unexpected record"),
+])
+def test_unreadable_peer_record_is_treated_as_shared(fly_env, monkeypatch, case, reason):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer = {"id": "m-two", "state": "stopped", "instance_id": "v1"}
+    answers = {
+        "absent": None,
+        "no_config": peer,
+        "bad_mounts": {**peer, "config": {"mounts": "vol-two"}},
+        "no_volume": {**peer, "config": {"mounts": [{"path": "/data"}]}},
+        "other_id": {**peer, "id": "m-one", "config": {"mounts": []}},
+    }
+
+    async def get(machine_id):
+        if machine_id != "m-two":
+            return await real_get(machine_id)
+        if case == "error":
+            raise fly_runner.FlyApiError(500, "boom")
+        return answers[case]
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match=reason):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_selected_record_mounts_refuse_a_single_binding():
+    with pytest.raises(fly_runner.FlyRefusal, match="m-x volume mounts are unreadable"):
+        fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {"mounts": [{}]}})
+    assert fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {}}) == set()
+
+
 def test_multiple_login_machine_queue_serves_waiting_review_first(fly_env, tmp_path):
     async def go():
         provider, mids = "codex", ("m-one", "m-two")

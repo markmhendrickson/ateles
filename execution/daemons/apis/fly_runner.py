@@ -4068,30 +4068,35 @@ class FlyExecutor:
             ) from None
 
     async def _refuse_shared_login_volume(self, machine_id: str, machine: dict) -> None:
-        """Never run two configured login machines with the same volume."""
-        ids = configured_login_ids(self.config)
-        if len(ids) == 1:
-            return
+        """Never admit a job while ANY two configured login machines (of any
+        provider, the selected one included or not) mount the same volume.
 
-        def volumes(record: dict) -> set[str]:
-            if "mounts" not in record["config"]:
-                return set()  # a machine with no mounts shares no volume
-            mounts = record["config"]["mounts"]
-            if not isinstance(mounts, list) or any(
-                    not isinstance(m, dict) or not isinstance(m.get("volume"), str)
-                    or not m["volume"] for m in mounts):
-                raise FlyRefusal("login machine volume mounts are unreadable", "")
-            return {m["volume"] for m in mounts}
-
-        own = volumes(machine)
-        for other_id in ids:
-            if other_id == machine_id:
-                continue
-            other = await self.client.get(other_id)
-            if other is None:
-                raise FlyRefusal("configured login machine is absent", "")
-            if own & volumes(other):
-                raise FlyRefusal("listed login machines share a volume", "")
+        Every configured machine is read and every pair compared, not only
+        the selected machine against its peers. A record that cannot be read,
+        is absent, or is not the shape expected is treated as possibly
+        shared: admission is refused, naming the machine and the reason."""
+        ids = sorted(configured_login_ids(self.config) | {machine_id})
+        owner: dict[str, str] = {}
+        for mid in ids:
+            if mid == machine_id:
+                record = machine
+            else:
+                try:
+                    record = await self.client.get(mid)
+                except FlyPausedError:
+                    raise  # a pause, not a refusal: run() reports it as one
+                except (FlyApiError, httpx.HTTPError) as exc:
+                    raise FlyRefusal(
+                        f"configured login machine {mid} could not be read "
+                        f"({type(exc).__name__}); treated as sharing a volume", "",
+                    ) from None
+            for volume in _login_machine_volumes(mid, record):
+                if volume in owner:
+                    raise FlyRefusal(
+                        f"listed login machines share a volume "
+                        f"({owner[volume]} and {mid})", "",
+                    )
+                owner[volume] = mid
 
     def _refuse_unless_free(self, machine: dict, job: FlyJob) -> None:
         refusal = _login_admission_refusal(machine, job.run_id)
@@ -5343,6 +5348,31 @@ def _start_not_ready(exc: "FlyApiError") -> bool:
 
 def _lease_description(run_id: str) -> str:
     return f"ateles-fly-runner {run_id}"
+
+
+def _login_machine_volumes(machine_id: str, record: object) -> set[str]:
+    """The volumes a configured login machine mounts. A record that is
+    absent, of another machine, or not readable as mounts raises FlyRefusal:
+    an unknown is never "shares nothing"."""
+    if record is None:
+        raise FlyRefusal(f"configured login machine {machine_id} is absent; "
+                         f"treated as sharing a volume", "")
+    if not isinstance(record, dict) or record.get("id", machine_id) != machine_id:
+        raise FlyRefusal(f"configured login machine {machine_id} answered with an "
+                         f"unexpected record; treated as sharing a volume", "")
+    config = record.get("config")
+    if not isinstance(config, dict):
+        raise FlyRefusal(f"configured login machine {machine_id} has no readable "
+                         f"configuration; treated as sharing a volume", "")
+    if "mounts" not in config:
+        return set()  # a machine with no mounts shares no volume
+    mounts = config["mounts"]
+    if not isinstance(mounts, list) or any(
+            not isinstance(m, dict) or not isinstance(m.get("volume"), str)
+            or not m["volume"] for m in mounts):
+        raise FlyRefusal(f"configured login machine {machine_id} volume mounts are "
+                         f"unreadable; treated as sharing a volume", "")
+    return {m["volume"] for m in mounts}
 
 
 def _login_machine_problem(machine: dict) -> str:
