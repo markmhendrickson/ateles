@@ -43,9 +43,11 @@ been used once; if that write fails the run stops. Tokens live only in
 ``<state dir>/withings_tokens.json`` (mode 0600).
 
 State, token and fixture files are each read through ``load_json_object``,
-which classifies the full path as absent, readable or unreadable. Only a
-missing final component under real readable directories starts a fresh run
-or falls back to the seed refresh token. Any symlink, unsafe directory, file
+which classifies the full path as absent, readable or unreadable. A path is
+absent when every ancestor that exists is a real readable directory and the
+rest is missing; that starts a fresh run or falls back to the seed refresh
+token. Missing directories are created (mode 0700, one ``mkdir`` per level)
+only at the first real write, never in a dry run. Any symlink, unsafe directory, file
 that cannot be opened, or content that is not a JSON object refuses the run
 with a named reason before any Withings or Neotoma call, and moves no
 checkpoint.
@@ -162,6 +164,10 @@ def atomic_write_json(path: Path, document: Any) -> None:
     reason = _inspect_parents(path)
     if reason is not None or _inspect_final(path) is not None:
         raise OSError(reason or "unsafe destination")
+    _create_missing_dirs(path.parent)
+    reason = _inspect_parents(path)
+    if reason is not None or _inspect_final(path) is not None:
+        raise OSError(reason or "unsafe destination")
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         os.fchmod(fd, 0o600)
@@ -202,8 +208,33 @@ def _unreadable(reason: str) -> JsonFile:
     return JsonFile(UNREADABLE, reason=reason)
 
 
+def _create_missing_dirs(directory: Path) -> None:
+    """Create each missing level of ``directory`` with mode 0700.
+
+    Called only at the first real write. Each level is made with ``mkdir``,
+    which never follows a symlink; a level that exists afterwards as anything
+    but a real directory raises OSError.
+    """
+    absolute = Path(os.path.abspath(directory))
+    for level in reversed((absolute, *absolute.parents)):
+        try:
+            info = os.lstat(level)
+        except FileNotFoundError:
+            try:
+                os.mkdir(level, 0o700)
+            except FileExistsError:
+                pass
+            info = os.lstat(level)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise OSError("not a real directory")
+
+
 def _inspect_parents(path: Path) -> str | None:
-    """Every ancestor must be an inspectable, real, readable directory."""
+    """Every EXISTING ancestor must be an inspectable, real, readable directory.
+
+    Walking down from the root, the first ancestor that does not exist ends
+    the check: the missing remainder is absent (a fresh run), not unsafe.
+    """
     if ".." in path.parts:
         return "not inspectable"
     parent = Path(os.path.abspath(path)).parent
@@ -211,7 +242,7 @@ def _inspect_parents(path: Path) -> str | None:
         try:
             info = os.lstat(ancestor)
         except FileNotFoundError:
-            return "missing parent"
+            return None
         except PermissionError:
             return "permission denied"
         except OSError:
@@ -253,17 +284,18 @@ def _inspect_final(path: Path) -> str | None:
 
 
 def prepare_state_dir(path: Path) -> None:
-    """Create only the configured leaf directory, after validating its parents."""
+    """Validate the state directory without creating anything.
+
+    A missing directory (or missing ancestors) is the normal first run; it is
+    created at the first real write by :func:`atomic_write_json`.
+    """
     reason = _inspect_parents(path)
     if reason is not None:
         raise ImportFailure(f"state directory {reason}")
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        try:
-            path.mkdir(mode=0o700)
-        except OSError:
-            raise ImportFailure("state directory not creatable") from None
+        return
     except OSError:
         raise ImportFailure("state directory not inspectable") from None
     else:

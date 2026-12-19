@@ -1248,7 +1248,9 @@ def test_classifier_names_each_unreadable_present_path(tmp_path, plant, reason):
 def test_classifier_absent_only_when_nothing_is_at_the_path(tmp_path):
     assert hi.load_json_object(tmp_path / "missing.json").status == hi.ABSENT
     assert hi.path_absent(tmp_path / "missing.json")
-    assert hi.load_json_object(tmp_path / "no-dir" / "missing.json").status == hi.UNREADABLE
+    # Missing directories under real ones are absence too (a fresh run).
+    assert hi.load_json_object(tmp_path / "no-dir" / "deeper" / "missing.json").status == hi.ABSENT
+    assert not (tmp_path / "no-dir").exists()
     (tmp_path / "file").write_text("{}")
     # A parent that is a file is not absence.
     assert hi.load_json_object(tmp_path / "file" / "x.json").status == hi.UNREADABLE
@@ -1466,12 +1468,19 @@ def test_unsafe_state_paths_refuse_before_any_network_call(tmp_path, target, kin
     assert alerter.sent
 
 
-def test_missing_state_parent_refuses_before_network(tmp_path):
-    api = FakeWithings(api_payload(days=1))
-    env = make_env(tmp_path, FakeNeotoma(), transport=api)
-    env.state_dir = tmp_path / "missing-parent" / "state"
-    assert hi.run(env, dry_run=False) == 1
-    assert api.refreshes == api.data_calls == 0
+def test_missing_multi_level_state_dir_is_a_fresh_run(tmp_path):
+    root = tmp_path / "missing-parent"
+    neo = FakeNeotoma()
+    env = make_env(tmp_path, neo, fixture=fixture_file(tmp_path))
+    env.state_dir = root / "deeper" / "state"
+    assert hi.run(env, dry_run=True) == 0
+    assert not root.exists()
+    assert hi.run(env, dry_run=False) == 0
+    assert neo.store_calls
+    for level in (root, root / "deeper", env.state_dir):
+        assert level.is_dir() and not level.is_symlink()
+        assert level.stat().st_mode & 0o777 == 0o700
+    assert (env.state_dir / "state.json").is_file()
 
 
 def test_fixture_symlink_parent_refuses_before_locale_lookup(tmp_path):
