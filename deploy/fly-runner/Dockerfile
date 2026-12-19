@@ -97,7 +97,7 @@ RUN set -eux; \
     cd /tmp/ateles-lock; \
     UV_PYTHON_INSTALL_DIR=/opt/ateles-python UV_PROJECT_ENVIRONMENT=/opt/ateles-venv \
     UV_PYTHON_PREFERENCE=only-managed UV_NO_CACHE=1 UV_LINK_MODE=copy \
-        "/tmp/uv-${UV_ARCH}-unknown-linux-gnu/uv" sync --frozen --extra dev --no-install-project \
+        "/tmp/uv-${UV_ARCH}-unknown-linux-gnu/uv" sync --locked --extra dev --no-install-project \
         --python "${ATELES_TEST_PYTHON}"; \
     cd /; \
     rm -rf /tmp/ateles-lock /tmp/uv-*; \

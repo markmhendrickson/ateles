@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -196,13 +197,47 @@ class TestLockedTestEnvironment:
 
     def test_the_locked_dev_environment_is_installed_to_a_fixed_location(self):
         sync = self._sync()
-        for part in ("--frozen", "--extra dev", "--no-install-project",
+        for part in ("--locked", "--extra dev", "--no-install-project",
                      '--python "${ATELES_TEST_PYTHON}"',
                      "UV_PROJECT_ENVIRONMENT=/opt/ateles-venv",
                      "UV_PYTHON_INSTALL_DIR=/opt/ateles-python",
                      "UV_PYTHON_PREFERENCE=only-managed",
                      "/opt/ateles-venv/bin/python -m pytest --version"):
             assert part in sync, part
+
+    def test_the_image_sync_rejects_a_stale_lockfile(self, tmp_path):
+        uv = shutil.which("uv")
+        assert uv is not None, "the CI test environment must provide uv"
+
+        # A dependency-free project locks offline. Adding a dev dependency
+        # afterwards makes its lock stale while frozen sync still succeeds.
+        project = tmp_path / "pyproject.toml"
+        project.write_text(
+            '[project]\nname = "lock-check"\nversion = "0.1.0"\n'
+            'requires-python = ">=3.13"\ndependencies = []\n'
+            '[project.optional-dependencies]\ndev = []\n'
+        )
+        locked = subprocess.run(
+            [uv, "lock", "--offline"], cwd=tmp_path, capture_output=True, text=True
+        )
+        assert locked.returncode == 0, locked.stderr
+        project.write_text(project.read_text().replace("dev = []", 'dev = ["pytest>=8.0"]'))
+
+        mode = re.search(r'/uv" sync (--(?:locked|frozen))\b', self._sync())
+        assert mode is not None, "expected the image's uv sync lock mode"
+        sync = [
+            uv, "sync", mode.group(1), "--extra", "dev", "--no-install-project",
+            "--no-default-groups", "--python", sys.executable, "--offline",
+        ]
+        env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(tmp_path / "venv")}
+        frozen = subprocess.run(
+            [*sync[:2], "--frozen", *sync[3:]], cwd=tmp_path, env=env,
+            capture_output=True, text=True,
+        )
+        assert frozen.returncode == 0, frozen.stderr
+        result = subprocess.run(sync, cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert result.returncode != 0, "the image's sync mode accepted a stale lockfile"
+        assert "lockfile" in result.stderr.lower(), result.stderr
 
     def test_the_environment_is_root_owned_and_agent_readable(self):
         sync = self._sync()
