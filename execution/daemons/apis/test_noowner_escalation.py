@@ -666,6 +666,75 @@ def test_unreadable_prewrite_reread_alerts_unknown_without_writes(monkeypatch, r
     _ledger_untouched()
 
 
+# A reason, owner or assignee is present only as a string with visible text and
+# absent only as None or "". Every other value is unreadable at each read site.
+_MALFORMED_TEXT = [0, False, [], {}, "   ", ["cicada"], {"name": "cicada"}]
+_MALFORMED_IDS = ["zero", "false", "empty-list", "empty-dict", "whitespace",
+                  "list", "dict"]
+_MALFORMED_CASES = [
+    pytest.param(field, value, id=f"{field}-{vid}")
+    for field in ("blocked_reason", "owner", "assigned_to")
+    for value, vid in zip(_MALFORMED_TEXT, _MALFORMED_IDS)
+]
+
+
+@pytest.mark.parametrize("field,value", _MALFORMED_CASES)
+def test_malformed_field_in_decision_snapshot_alerts_unknown_without_writes(
+    monkeypatch, field, value,
+):
+    """Decision snapshot: a wrong-type field is not a hold or an absence; it is alerted."""
+    writes = _unreadable_reread(monkeypatch, ({"status": "pending", "tags": []}, "v1"))
+    n = _Notifier()
+    _dispatch("ent_bad_snapshot", {"title": "Unknown work", "tags": [], field: value}, n)
+    assert writes == [], "nothing is written on a snapshot that could not be read"
+    alert = _alert(n, "ent_bad_snapshot")
+    assert "no-owner block not written" in alert
+    assert f"the task's {field} is unreadable" in alert
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("field,value", _MALFORMED_CASES)
+def test_malformed_field_in_prewrite_reread_alerts_unknown_without_writes(
+    monkeypatch, field, value,
+):
+    """Pre-write re-read: a wrong-type field is unreadable, alerted, nothing written."""
+    writes = _unreadable_reread(
+        monkeypatch, ({"status": "pending", "tags": [], field: value}, "v1"),
+    )
+    n = _Notifier()
+    _dispatch("ent_bad_reread", {"title": "Unknown work", "tags": []}, n)
+    assert writes == []
+    alert = _alert(n, "ent_bad_reread")
+    assert "no-owner block not written" in alert
+    assert f"the re-read's {field} is unreadable" in alert
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("field,value", _MALFORMED_CASES)
+def test_malformed_field_in_readback_alerts_unknown_without_ledger(monkeypatch, field, value):
+    """Read-back: a wrong-type field shows nothing reliable; no status or reason is named."""
+    _conditional_writes(monkeypatch, FieldWrite(False),
+                        readback={"status": "blocked", "tags": [], field: value})
+    n = _Notifier()
+    _dispatch("ent_bad_readback", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_bad_readback")
+    assert "could not be read back reliably" in alert
+    assert "status is" not in alert and "no blocked_reason recorded" not in alert
+    _ledger_untouched()
+
+
+def test_empty_string_fields_are_absent_and_the_block_is_written(monkeypatch):
+    """An empty reason and owner are absence: the no-owner block still lands."""
+    writes = _conditional_writes(
+        monkeypatch, FieldWrite(True, version="v2"), FieldWrite(True, version="v3"),
+    )
+    n = _Notifier()
+    _dispatch("ent_empty_fields", {"title": "Unknown work", "tags": [],
+                                   "blocked_reason": "", "owner": ""}, n)
+    assert [f for f, _v, _ in writes] == ["status", "blocked_reason"]
+    assert not [m for m in n.sent if "ownership unknown" in m], n.sent
+
+
 def test_readably_changed_prewrite_reread_is_left_as_filed_quietly(monkeypatch):
     """A readable re-read showing the task moved on is a known outcome: no alert, no write."""
     monkeypatch.setattr(apis, "_task_status_still", _REAL_STATUS_REREAD)
