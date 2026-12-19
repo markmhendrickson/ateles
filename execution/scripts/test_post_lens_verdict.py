@@ -552,7 +552,7 @@ def test_a_push_during_the_post_is_reported_not_swallowed(monkeypatch, tmp_path,
 # ── private reviews ─────────────────────────────────────────────────────────
 #
 # A PR flagged private-review (a Neotoma task tagged `private-review` naming
-# the exact repository and PR) gets only a stub on GitHub; the full verdict is
+# the repository, in any case, and the PR) gets only a stub on GitHub; the full verdict is
 # stored in Neotoma first and read back. The stub is checked with the approval
 # tool's own functions, so a change to what the gate reads breaks these.
 
