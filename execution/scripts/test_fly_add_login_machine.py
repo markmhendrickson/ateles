@@ -327,7 +327,8 @@ def test_machine_failure_after_volume_names_created_ids_and_no_retry(setup, caps
     assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"], access=setup) == 1
     err = capsys.readouterr().err
     assert ("machine creation failed after volume vol-new was created; created so far: "
-            "volumes vol-new, machines none; creation is not retried") in err
+            "volumes vol-new, machines none; its storage commitment stays recorded; "
+            "creation is not retried") in err
     assert "private-detail" not in err
 
 
@@ -502,3 +503,107 @@ def test_a_listing_without_the_source_volume_keeps_storage_commitments(setup, tm
     setup.volumes = empty.__get__(setup)
     assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 1
     assert "vol-new" in helper.fly_runner.FlyLedger(tmp_path / "ledger.json").snapshot()["storage"]
+
+
+class SentButUnconfirmed(FakeAccess):
+    """Runs the real FlyAccess create paths against a client whose create
+    POST is accepted (the resource exists) but whose response or read-back
+    does not confirm it."""
+
+    def __init__(self, broken):
+        super().__init__()
+        self.broken = broken
+        self.client = self
+
+    async def _call(self, method, path, body=None):
+        if method == "POST" and path == "/volumes":
+            self.made.append(("volume", body["name"], body["region"]))
+            return {} if self.broken == "volume-response" else {"id": "vol-new"}
+        if method == "GET" and path == "/volumes/vol-new":
+            # The read-back reports a different size than was requested.
+            return {"id": "vol-new", "name": "other", "region": "ams", "size_gb": 3,
+                    "encrypted": True}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    async def create_volume(self, name, region):
+        if self.broken == "machine-response":
+            return await super().create_volume(name, region)
+        return await helper.FlyAccess.create_volume(self, name, region)
+
+    async def create(self, body):
+        self.made.append(("machine", body["name"]))
+        return {"state": "created"}  # accepted, but no id in the response
+
+    async def create_machine(self, name, region, source, volume_id):
+        return await helper.FlyAccess.create_machine(self, name, region, source, volume_id)
+
+
+def _admission_refused(tmp_path, extra_commitments):
+    """The runner's admission with room for the configured machine, a job,
+    and fewer than *extra_commitments* further login volumes."""
+    config = helper.fly_runner.FlyConfig.from_env()
+    per = (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    worst = 60 * config.rate_per_second_usd
+    tight = dataclasses.replace(
+        config, budget_usd=round(per + worst + per * (extra_commitments - 0.5), 4))
+    with pytest.raises(helper.fly_runner.FlyRefusal, match="budget"):
+        helper.fly_runner.FlyLedger(tmp_path / "ledger.json").reserve(
+            tight, run_id="r1", owner="o1", max_run_seconds=60)
+
+
+@pytest.mark.parametrize("broken", ["volume-response", "volume-readback"])
+def test_volume_sent_but_unconfirmed_keeps_its_storage_commitment(setup, tmp_path, capsys, broken):
+    fake = SentButUnconfirmed(broken)
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=fake) == 1
+    assert fake.made and fake.made[0][0] == "volume"
+    name = fake.made[0][1]
+    storage = helper.fly_runner.FlyLedger(tmp_path / "ledger.json").snapshot()["storage"]
+    assert list(storage) == [f"requested:{name}"]
+    assert storage[f"requested:{name}"]["outcome"] == "requested"
+    assert f"volume {name} creation outcome is unknown" in capsys.readouterr().err
+    _admission_refused(tmp_path, 1)
+
+
+def test_machine_sent_but_unconfirmed_keeps_its_storage_commitment(setup, tmp_path, capsys):
+    fake = SentButUnconfirmed("machine-response")
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=fake) == 1
+    assert [m[0] for m in fake.made] == ["volume", "machine"]
+    storage = helper.fly_runner.FlyLedger(tmp_path / "ledger.json").snapshot()["storage"]
+    assert list(storage) == ["vol-new"]
+    assert storage["vol-new"]["machine_id"] == ""
+    assert storage["vol-new"]["machine_name"] == fake.made[1][1]
+    _admission_refused(tmp_path, 1)
+
+
+def _requested_ledger(setup, tmp_path):
+    fake = SentButUnconfirmed("volume-response")
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"],
+                       access=fake) == 1
+    return fake.made[0][1], helper.fly_runner.FlyLedger(tmp_path / "ledger.json")
+
+
+def test_requested_commitment_rebinds_to_the_listed_volume_of_its_name(setup, tmp_path):
+    name, ledger = _requested_ledger(setup, tmp_path)
+    original = FakeAccess.volumes
+
+    async def with_new(self):
+        return await original(self) + [{"id": "vol-late", "name": name, "size_gb": 1,
+                                         "region": "ams", "encrypted": True}]
+
+    setup.volumes = with_new.__get__(setup)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    storage = ledger.snapshot()["storage"]
+    assert list(storage) == ["vol-late"] and storage["vol-late"]["outcome"] == "recovered"
+
+
+def test_requested_commitment_absent_from_listing_is_kept_until_grace(setup, tmp_path, monkeypatch):
+    name, ledger = _requested_ledger(setup, tmp_path)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    assert f"requested:{name}" in ledger.snapshot()["storage"]
+    later = helper.time.time() + helper.REQUESTED_GRACE_S + 1
+    monkeypatch.setattr(helper.time, "time", lambda: later)
+    monkeypatch.setattr(helper.fly_runner.time, "time", lambda: later)
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    assert "storage" not in ledger.snapshot()

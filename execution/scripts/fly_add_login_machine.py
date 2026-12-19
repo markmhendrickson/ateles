@@ -137,34 +137,96 @@ def clean_config(source: dict, volume_id: str) -> dict:
     return config
 
 
+# A commitment recorded before a volume create request is keyed by this prefix
+# and the requested name, since Fly assigns the id only in its response. It
+# is priced like any other commitment until a later full listing settles it.
+REQUESTED_PREFIX = "requested:"
+# A requested commitment whose name no full listing shows is released only
+# after this long, so a listing that lags a fresh create cannot release it.
+REQUESTED_GRACE_S = 3600
+
+
 def reconcile_storage(ledger: fly_runner.FlyLedger, volumes: list[dict], now: float) -> None:
-    """Drop a storage commitment only when this listing shows its volume gone.
-    The caller holds the ledger lock and read *volumes* under it."""
+    """Settle storage commitments against a full volume listing. The caller
+    holds the ledger lock and read *volumes* under it.
+
+    A commitment for a known volume id is dropped only when the listing shows
+    that volume gone. A requested commitment (outcome unknown) is rebound to
+    every listed volume carrying its name, and released only when no volume
+    carries its name and it is older than ``REQUESTED_GRACE_S``."""
     snap = ledger._snapshot(now)
     live = {v["id"] for v in volumes}
-    gone = [vid for vid in snap.storage if vid not in live]
-    if gone:
-        doc = snap.document()
-        for vid in gone:
-            del doc["storage"][vid]
-        if not doc["storage"]:
-            del doc["storage"]
+    doc = snap.document()
+    storage = doc.get("storage", {})
+    changed = False
+    for key, entry in list(storage.items()):
+        if not key.startswith(REQUESTED_PREFIX):
+            if key not in live:
+                del storage[key]
+                changed = True
+            continue
+        matches = [v["id"] for v in volumes if v["name"] == entry.get("name")]
+        if matches:
+            for vid in matches:
+                if vid not in storage:
+                    storage[vid] = {**entry, "volume_id": vid, "outcome": "recovered"}
+                    print(f"Storage commitment for requested volume {entry.get('name')} "
+                          f"is now held against volume {vid}")
+            del storage[key]
+            changed = True
+        elif not (isinstance(entry.get("created_at"), (int, float))
+                  and now - entry["created_at"] < REQUESTED_GRACE_S):
+            del storage[key]
+            changed = True
+            print(f"Released storage commitment for requested volume {entry.get('name')}: "
+                  "no volume of that name exists")
+    if changed:
+        if storage:
+            doc["storage"] = storage
+        else:
+            doc.pop("storage", None)
         ledger._save(doc)
 
 
-def commit_volume(ledger: fly_runner.FlyLedger, volume_id: str, name: str,
-                  machine_id: str, now: float) -> None:
-    """Record a created login volume as a durable storage commitment and read
-    it back. The caller holds the ledger lock."""
+def _write_commitment(ledger: fly_runner.FlyLedger, key: str, entry: dict, now: float,
+                      replaces: str = "") -> None:
+    """Write one storage commitment (dropping *replaces* in the same save) and
+    read it back. The caller holds the ledger lock."""
     doc = ledger._snapshot(now).document()
-    entry = {"volume_id": volume_id, "name": name, "machine_id": machine_id, "created_at": now}
     # document() omits an empty storage map; the first commitment creates it.
     if "storage" not in doc:
         doc["storage"] = {}
-    doc["storage"][volume_id] = entry
+    if replaces and replaces != key:
+        doc["storage"].pop(replaces, None)
+    doc["storage"][key] = entry
     ledger._save(doc)
-    if ledger._snapshot(now).storage.get(volume_id) != entry:
-        raise HelperError(f"storage commitment for volume {volume_id} did not read back")
+    stored = ledger._snapshot(now).storage
+    if stored.get(key) != entry or (replaces and replaces != key and replaces in stored):
+        raise HelperError(f"storage commitment for {key} did not read back")
+
+
+def request_volume(ledger: fly_runner.FlyLedger, name: str, now: float) -> str:
+    """Record a storage commitment BEFORE the volume create request is sent,
+    so a request whose outcome is never confirmed is still priced. Returns
+    the commitment key. The caller holds the ledger lock."""
+    key = REQUESTED_PREFIX + name
+    _write_commitment(ledger, key, {"volume_id": key, "name": name, "machine_id": "",
+                                    "created_at": now, "outcome": "requested"}, now)
+    return key
+
+
+def commit_volume(ledger: fly_runner.FlyLedger, volume_id: str, name: str,
+                  machine_id: str, now: float, replaces: str = "",
+                  machine_name: str = "") -> None:
+    """Record a confirmed login volume as a durable storage commitment,
+    replacing its requested commitment in the same write, and read it back.
+    *machine_name* marks a machine create request sent with no confirmed id.
+    The caller holds the ledger lock."""
+    entry = {"volume_id": volume_id, "name": name, "machine_id": machine_id, "created_at": now,
+             "outcome": "confirmed"}
+    if machine_name:
+        entry["machine_name"] = machine_name
+    _write_commitment(ledger, volume_id, entry, now, replaces=replaces)
 
 
 def claim_capacity(config: fly_runner.FlyConfig, ledger: fly_runner.FlyLedger, count: int,
@@ -341,21 +403,36 @@ async def _plan_or_create_locked(args: argparse.Namespace, config: fly_runner.Fl
     claim_capacity(config, ledger, args.count, volumes, time.time())
     created: list[str] = []
     volumes_made: list[str] = []
+
+    def shown(made: list[str]) -> str:
+        return ", ".join(i for i in made if SAFE_ID.fullmatch(i)) or "none"
+
     for volume_name, machine_name in names:
         print(f"Creating volume {volume_name} and machine {machine_name}")
-        volume_id = await access.create_volume(volume_name, region)
+        # The commitment is written before the request: once the request is
+        # sent the volume may exist whatever the response says, so a failure
+        # after this point leaves the commitment recorded, never released.
+        requested = request_volume(ledger, volume_name, time.time())
+        try:
+            volume_id = await access.create_volume(volume_name, region)
+        except Exception:
+            raise HelperError(
+                f"volume {volume_name} creation outcome is unknown; its storage commitment "
+                f"stays recorded; created so far: volumes {shown(volumes_made)}, "
+                f"machines {shown(created)}; creation is not retried") from None
         volumes_made.append(volume_id)
         print(f"Created volume {volume_id}")
-        commit_volume(ledger, volume_id, volume_name, "", time.time())
+        # The machine request is recorded on the volume's commitment before it
+        # is sent; the commitment already prices the machine's root disk.
+        commit_volume(ledger, volume_id, volume_name, "", time.time(), replaces=requested,
+                      machine_name=machine_name)
         try:
             mid = await access.create_machine(machine_name, region, source, volume_id)
         except Exception:
-            def shown(made: list[str]) -> str:
-                return ", ".join(i for i in made if SAFE_ID.fullmatch(i)) or "none"
             raise HelperError(
                 f"machine creation failed after volume {volume_id} was created; "
                 f"created so far: volumes {shown(volumes_made)}, machines {shown(created)}; "
-                "creation is not retried") from None
+                "its storage commitment stays recorded; creation is not retried") from None
         print(f"Machine returned id {mid}")
         commit_volume(ledger, volume_id, volume_name, mid, time.time())
         observed = await access.machine(mid)
