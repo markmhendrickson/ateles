@@ -2772,7 +2772,18 @@ def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
     ``--post``. Publication still validates the strict identity fields it needs
     to preserve every changed conclusion in the review history. Posts nothing
     on a PR flagged private-review or whose flag cannot be read.
+
+    The flag is read before any work and AGAIN immediately before every write
+    attempt, so a flag added while comments were read, or between retries,
+    stops the next write. The remaining window is between that last read and
+    GitHub accepting the write. The repository is handled in one spelling,
+    lowercase ``owner/name``.
     """
+    normalized = private_review.normalize_repository(repo)
+    if normalized is None:
+        raise PrivateReviewWithheld(
+            private_review.Answer(private_review.UNKNOWN, "repository is not owner/name"))
+    repo = normalized
     require_public_review(repo=repo, pr=pr)
     lens, attribution = _verdict_identity(verdict_text)
     last_error: Exception | None = None
@@ -2814,6 +2825,8 @@ def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
                 "-",
             ]
             run_kwargs = {"input": json.dumps({"body": verdict_text})}
+        # The read at the sink: never reuse the answer from before the loop.
+        require_public_review(repo=repo, pr=pr)
         try:
             subprocess.run(
                 command,
@@ -2834,7 +2847,7 @@ def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
             url = str(landed.get("html_url") or "")
             if (type(landed_id) is not int or landed_id <= 0
                     or re.fullmatch(
-                        rf"https://github\.com/{re.escape(repo)}/pull/{pr}#issuecomment-{landed_id}",
+                        rf"https://github\.com/(?i:{re.escape(repo)})/pull/{pr}#issuecomment-{landed_id}",
                         url,
                     ) is None):
                 raise RuntimeError(f"review:{lens} write read back without a matching id and PR-local URL")
