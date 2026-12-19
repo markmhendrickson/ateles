@@ -108,7 +108,7 @@ logs its counts, every skip logs a reason at task granularity, and the reasons
 are a closed vocabulary (SkipReason) so they can be counted and alerted on.
 
 Environment:
-  APIS_RECONCILE_ENABLED           "0" to disable the sweep (default: "1" — on).
+  APIS_RECONCILE_ENABLED           "1" to run the sweep (default: "0" — off).
   APIS_RECONCILE_INTERVAL_SECONDS  Sweep cadence (default: 900).
   APIS_RECONCILE_MAX_PER_SWEEP     Max dispatch attempts per pass (default: 5).
   APIS_RECONCILE_GRACE_SECONDS     Min task age before eligible (default: 900).
@@ -151,7 +151,7 @@ NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
 # Off by default. See module docstring + the PR: the first pass runs against a
 # ~100-task backlog, so the operator turns this on deliberately, watches one
 # pass, and leaves it on.
-ENABLED = os.environ.get("APIS_RECONCILE_ENABLED", "1") == "1"
+ENABLED = os.environ.get("APIS_RECONCILE_ENABLED", "0") == "1"
 
 # Sweep cadence. Slower than the watchdog (300s): this is a backstop for a rare
 # failure, not a hot loop, and every pass costs a full task query.

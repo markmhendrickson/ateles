@@ -79,9 +79,9 @@ Environment variables:
   ATELES_REPO_PATH            Local path to ateles clone (default: ~/repos/ateles)
 
 Task reconciliation sweep (ateles#586 — see task_reconciler.py):
-  APIS_RECONCILE_ENABLED      "0" disables the level-triggered sweep that
-                              dispatches `pending` tasks missed by SSE.
-                              Default 1 (on), including cloud-only mode.
+  APIS_RECONCILE_ENABLED      "1" runs the level-triggered sweep that dispatches
+                              `pending` tasks the SSE create path never saw.
+                              Default 0 (off) — the first pass meets a backlog.
   APIS_RECONCILE_INTERVAL_SECONDS  Sweep cadence (default: 900)
   APIS_RECONCILE_MAX_PER_SWEEP     Max dispatches per pass (default: 5)
   APIS_RECONCILE_GRACE_SECONDS     Min task age before eligible (default: 900)
@@ -3376,7 +3376,7 @@ _PRELAUNCH_BACKOFFS_S = (10, 20, 40, 80, 150)
 def _transient_prelaunch_refusal(result: SkillResult) -> bool:
     if neotoma_read_failure_is_transient(result):
         return True
-    error = (result.error or "").lower()
+    error = (getattr(result, "error", None) or "").lower()
     return bool(getattr(result, "fly_nothing_launched", False)
                 and getattr(result, "fly_ineligible_before_launch", False)
                 and "delivery token mint failed" in error

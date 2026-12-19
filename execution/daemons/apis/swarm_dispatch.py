@@ -3680,7 +3680,7 @@ def neotoma_read_failure_is_transient(result: SkillResult) -> bool:
     other code (not_found, refused_status, bad_response, rejected, ...) is a
     real answer from Neotoma and stays fail-closed.
     """
-    error = result.error or ""
+    error = getattr(result, "error", None) or ""
     if not (
         getattr(result, "policy_unavailable", False)
         or getattr(result, "definition_unavailable", False)
