@@ -147,8 +147,8 @@ takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
 Run the helper from a dispatcher checkout with its existing `APIS_FLY_*`
 settings loaded. It reads the app and source machine from those settings; use
-only the provider whose login machine already exists. The plan makes no Fly or
-ledger changes:
+only the provider whose login machine already exists. The plan makes no Fly
+changes; in the ledger it only drops records of login volumes it finds gone:
 
 ```bash
 python execution/scripts/fly_add_login_machine.py plan --provider claude --count 1
