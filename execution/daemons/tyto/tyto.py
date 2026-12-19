@@ -566,6 +566,13 @@ close them.
         invocation_flags = " --legacy"
         daemon_limits = ""
 
+    calendar_draft_instruction = (
+        "Do not stage participant Gmail drafts or draft participant-facing message bodies here."
+        if pipeline == PIPELINE_PROCESS_MEETING
+        else "Follow the legacy skill's recap opt-in rule: stage a Gmail draft only "
+             "when --recap or MEETING_ANALYSIS_RECAP=1 expressly requests one."
+    )
+
     # Additional Tyto-specific instructions injected ahead of the invocation.
     tyto_instructions = f"""
 ## Tyto pre-analysis instructions
@@ -610,9 +617,9 @@ For each matched calendar event:
 - Cross-reference attendees with speaker labels in the transcript to resolve real names
   for diarized [Speaker_0], [Speaker_1], etc. labels.
 - Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
-- Resolve attendee emails onto `contact` / `calendar_event` entities. Do not
-  stage participant Gmail drafts and do not draft participant-facing message
-  bodies here.
+- Use attendee emails to look up existing `contact` records under the selected
+  skill's people-data rules; do not create or enrich contacts in this calendar
+  pre-step. {calendar_draft_instruction}
 
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.

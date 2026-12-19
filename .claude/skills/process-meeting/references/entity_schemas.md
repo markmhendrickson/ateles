@@ -9,7 +9,7 @@
 >
 > The type was named `meeting_topic_read` rather than `meeting_topic_analysis` because Neotoma's type-name linter rejects every `*_analysis` name as plural.
 
-Field definitions for the six entity types this skill introduces, plus the extensions it needs on existing types. Register new fields with `update_schema_incremental` before the first store so data lands in declared fields rather than raw fragments.
+Field definitions for the six entity types this skill introduces, plus the extensions it needs on existing types. For a type whose schema can be extended, register new fields with `update_schema_incremental` before the first store. The known blocked `transcription` and `meeting_analysis` extensions follow the degraded `raw_fragments` path in the main skill; verify preservation and do not treat them as queryable.
 
 Always `describe_entity_type` first — these definitions are the intent, the server is the authority.
 
@@ -22,7 +22,7 @@ Always `describe_entity_type` first — these definitions are the intent, the se
 > **Blocker:** `update_schema_incremental` returns `ERR_SCHEMA_MISSING_IDENTITY_CONFIG` — the existing schema declares neither `canonical_name_fields` nor `identity_opt_out`. Adding these fields requires re-registering the full schema for a type with many live entities, which changes its identity rule and must not be done casually. Until then these fields land in `raw_fragments`.
 
 
-Add for Phase 1 preservation and Phase 2 fidelity:
+Intended fields for Phase 1 preservation and Phase 2 fidelity; while the blocker persists, preserve these in `raw_fragments` and report that they are unqueryable:
 
 | Field | Type | Notes |
 |---|---|---|
@@ -52,7 +52,7 @@ Reuse declared fields: `title`, `meeting_date`, `meeting_type`, `source_type`, `
 
 **Known schema pollution:** `to_name`, `to_email`, `format`, `subject`, `body`, `participant_contact_entity_id`, `delivery_channel`, `delivery_status`, `gmail_draft_id` leaked in from `recap_message` stores and do **not** belong to `meeting_analysis` — never populate them here. `source` is mistyped as `date` (it holds a string); prefer `data_source`. `description`, `status`, `due_date`, `priority` similarly leaked from `task`.
 
-Add:
+Intended fields; while the blocker persists, preserve these in `raw_fragments` and query declared child entities instead:
 
 | Field | Type | Notes |
 |---|---|---|
@@ -266,4 +266,4 @@ Phase 13. **Carries no `html_body` and no guest token.** Section briefs only; [`
 - **`research_finding`** (v1.1, 19 fields) — use declared fields: `title`, `subject`, `method`, `summary`, `conclusion`, `confidence`, `sources`, `options`, `researched_date`. Ignore the legacy `q1_git_granularity` / `q2_concurrency` / `q3_regex_edges` / `positioning_impact` / `risk_rating` fields — retained for old entities only.
 - **`task`** — per `update-tasks` skill. `priority` maps through the resolved `priority_rubric` (unset, with the gap named, when none resolves). `PART_OF` the bound plan. Every Phase 12/13 recommendation gets one.
 - **`proposed_github_issue`**, **`calendar_event`** — unchanged from the prior skill.
-- **`contact`** — existing fields, plus `enrichment_objection` (object, optional): `{ raised_at, request: no_tracking | access_request, quote }`, recorded when a participant objects to tracking or asks what is held. While present, Phases 6b (enrichment), 8, 9 and 11 skip that person. Phase 6b writes `notes` (one dated line per fact, `YYYY-MM-DD: <short fact> (source: <transcription entity id>)`, read-append-write-read back because `notes` replaces on write), `enriched_at`, `enrichment_source` (`meeting:<transcription entity id>`), and the structured fields `title`, `company`, `role`, `location`, `linkedin_url`, `x_handle`, `github_handle`, `website` only when clearly more current. It does not use `enrichment_notes`, `enrichment_confidence` or `persona_tags`. Enrichment keeps role, background, interests, commitments and connections only; never a sensitive disclosure.
+- **`contact`** — existing fields, plus `enrichment_objection` (object, optional): `{ raised_at, request: no_tracking | access_request, quote }`, recorded on an existing contact when a participant objects to tracking or asks what is held. While present, Phases 4–13 make no further person-linked write for that participant; Phase 4 files an operator task and never creates a stub to record the objection. For eligible participants only, Phase 6b writes `notes` (one dated line per fact, `YYYY-MM-DD: <short fact> (source: <transcription entity id>)`, read-append-write-read back because `notes` replaces on write), `enriched_at`, `enrichment_source` (`meeting:<transcription entity id>`), and the structured fields `title`, `company`, `role`, `location`, `linkedin_url`, `x_handle`, `github_handle`, `website` only when clearly more current. It does not use `enrichment_notes`, `enrichment_confidence` or `persona_tags`. Enrichment keeps role, background, interests, commitments and connections only; never a sensitive disclosure.

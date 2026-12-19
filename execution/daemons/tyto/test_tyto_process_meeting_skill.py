@@ -160,6 +160,7 @@ def test_default_runs_process_meeting_without_gmail_grant(tmp_path, monkeypatch)
     assert "# process-meeting fixture" in captured["prompt"]
     assert "# legacy analyze-meeting fixture" not in captured["prompt"]
     assert "/process-meeting --no-research ent_fixture" in captured["prompt"]
+    assert "Do not stage participant Gmail drafts" in captured["prompt"]
     assert not any("gmail" in rule for rule in captured["allowed"])
     assert captured["timeout"] == tyto.ANALYSIS_TIMEOUT_SECS["process-meeting"]
 
@@ -171,6 +172,8 @@ def test_switch_falls_back_to_legacy_analyze_meeting(tmp_path, monkeypatch):
     assert "# legacy analyze-meeting fixture" in captured["prompt"]
     assert "# process-meeting fixture" not in captured["prompt"]
     assert "/analyze-meeting --legacy ent_fixture" in captured["prompt"]
+    assert "Do not stage participant Gmail drafts" not in captured["prompt"]
+    assert "MEETING_ANALYSIS_RECAP=1 expressly requests one" in captured["prompt"]
     assert "Bash(gws gmail users drafts create:*)" in captured["allowed"]
     assert captured["timeout"] == tyto.ANALYSIS_TIMEOUT_SECS["analyze-meeting"]
 

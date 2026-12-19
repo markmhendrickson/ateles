@@ -36,25 +36,25 @@ Flags:
 1. Resolve the source per the input modes above. Capture raw transcript text.
 2. Resolve associated `transcription` entity (when the source is a file produced by `transcribe_audio.py`, search Neotoma by `audio_file_path` per `is_already_transcribed` in `execution/scripts/transcribe_audio.py`). Reuse if present; otherwise note that no `transcription` entity is linked (skill still proceeds — meeting_analysis stands alone).
 3. **Identify participants:**
-   - Speaker labels in diarized transcripts (`[Speaker 1]`, `[Mark]`, `[System]`/`[Mic]`).
+   - Speaker labels in diarized transcripts (`[Speaker 1]`, `[Operator]`, `[System]`/`[Mic]`).
    - Name mentions in transcript ("Thanks, Alice"), salutations, sign-offs.
    - Honor `--participants` flag overrides.
-   - For each non-`Mark` participant, resolve via `retrieve_entity_by_identifier` against `contact` / `person`. Capture `entity_id` and `email` when present.
+   - Resolve participants by name and email against existing `contact` / `person` records, read-only. Before using a record in any person-linked output, apply the relationship and existing/new objection checks in [`process-meeting` Phase 4 and its People data rules](../../process-meeting/SKILL.md). If a participant merely appears in the transcript, has no relationship to the operator, has objected to tracking, or the checks cannot be completed, leave the person unresolved and omit person-linked output. The legacy fallback never creates or updates a person profile; an operator who needs participant contact creation or enrichment runs `process-meeting` for that recording.
 4. **Resolve missing emails via Google Calendar** (run after step 3, before moving on):
    - Determine the recording timestamp from the transcript source file's mtime or filename (format `YYYY-MM-DD-HHMMSS`).
    - Use `gws calendar events list --timezone <timezone>`, where `<timezone>` is the `timezone` on the operator's `locale_profile` (UTC when no `locale_profile` resolves; say so in the report), to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event (title overlap with transcript topics, attendee names matching identified participants, or timing overlap).
    - If a match is found:
      - Extract attendee names and emails from the calendar event.
      - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown.
-     - Store a `calendar_event` entity in Neotoma (fields: `title`, `start_time`, `end_time`, `attendees` as array of `{ name, email }`; `calendar_event_id` from the API). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
+     - Store a `calendar_event` entity in Neotoma (`title`, `start_time`, `end_time`, `calendar_event_id`); include `{ name, email }` only for attendees who pass step 3's relationship and objection checks. Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
      - Record `calendar_event_entity_id` on the `meeting_analysis`.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
 5. **Classify meeting type** based on participants + content. Pick one:
    - `customer_call` — external customer/evaluator/prospect call (Neotoma or other product feedback).
    - `partner_call` — external partner or vendor.
    - `1_on_1` — peer / advisor / mentor / friend conversation.
-   - `internal` — multi-party Mark-internal meeting (rare; flag explicitly).
-   - `interview` — Mark interviewing or being interviewed.
+   - `internal` — multi-party operator-internal meeting (rare; flag explicitly).
+   - `interview` — the operator interviewing or being interviewed.
    - `other` — anything else; explain.
 
 If classification is ambiguous, pick the most defensible and explain in the report. Do not refuse.
@@ -87,10 +87,7 @@ If a section has no signal, render it as an explicit `_None._` marker rather tha
 
 ### Data minimization (RGPD legitimate-interest discipline)
 
-See CLAUDE.md "People-data processing". Neotoma's storage of meeting participants and transcripts runs under RGPD Art. 6(1)(f) legitimate interest, **not** the household exemption, because the data drives professional action. When extracting people into durable `contact`/`person` profiles:
-
-- Keep relationship-relevant facts (role, context, commitments, follow-ups).
-- Do NOT persist incidental Art. 9 sensitive disclosures (health, finances, family situations, political/religious views) into contact profiles unless directly relevant to a stored task — summarize rather than store verbatim when a sensitive detail is incidental.
+See [`process-meeting` People data](../../process-meeting/SKILL.md) for the meeting person-data rules. This fallback reads eligible existing contacts only; it creates and enriches no `contact` or `person` profile, notes, or person-linked relationships. Preserve the source transcript, but keep incidental health, financial, family, political, and religious disclosures out of derived writing. If a sensitive detail is directly relevant to a task, summarize it in the task's notes without a verbatim quote.
 
 This governs what **enters** the graph (inbound). It is in addition to Step 3's PII scrubbing, which governs what **leaves** for public issues (outbound). The two are complementary, not duplicative.
 
@@ -266,7 +263,7 @@ Before storing, call `list_entity_types` with keywords `meeting`, `task`, `recap
 - `recap_message` (drafted recap messages — only when `--recap`; email or generic)
 - `proposed_github_issue` (drafted public issues)
 - `calendar_event` (matched Google Calendar event)
-- `contact` (participants — reuse existing only; create stubs only when no match)
+- `contact` (eligible participants — read existing only; never create stubs here)
 
 ### Retrieve first
 
@@ -304,7 +301,7 @@ Single `store` (combined entities + relationships) call when batchable. Entities
 5. One `recap_message` per participant (or group) — **only when `--recap` was passed** (otherwise create none), with `to_name`, `to_email` (or null), `format` (`email` | `message`), `subject` (email only), `body`, `participant_contact_entity_id`, `delivery_channel` (`gmail` | `message`), `delivery_status` (`staged` | `failed:<reason>` | `pending_manual_send`), `gmail_draft_id` (when staged).
 6. One `proposed_github_issue` per drafted issue, with `repo`, `title`, `labels` (array), `body_scrubbed`, `confidence`, `backed_by_quote` (verbatim — private), `opened_url` (null until Step 9 runs).
 7. `calendar_event` — store when a match was found (fields: `title`, `start_time`, `end_time`, `attendees`, `calendar_event_id`). Skip if already retrieved.
-8. `contact` — create stubs only for participants with no existing match; reuse retrieved entity_ids otherwise.
+8. `contact` — read only. Do not create or update a stub, profile, note, or relationship here; omit unresolved or objecting participants from person-linked outputs.
 
 Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]`.
 
@@ -316,9 +313,8 @@ Batch via `relationships` in the same `store` call where possible:
 - `REFERS_TO`: `agent_message` → `meeting_analysis`.
 - `REFERS_TO`: `meeting_analysis` → `transcription` (when linked).
 - `REFERS_TO`: `meeting_analysis` → `calendar_event` (when matched).
-- `REFERS_TO`: `meeting_analysis` → each participant `contact`.
-- `REFERS_TO`: each `task` → `meeting_analysis` (and to the relevant `contact` when the task is owed to a specific person).
-- `REFERS_TO`: each `recap_message` (when `--recap`) → `meeting_analysis` + the recipient `contact` + the `transcription`.
+- `REFERS_TO`: each `task` → `meeting_analysis`.
+- `REFERS_TO`: each `recap_message` (when `--recap`) → `meeting_analysis` + the `transcription`.
 - `REFERS_TO`: each `proposed_github_issue` → `meeting_analysis` (NOT to `contact` directly, to keep public-issue → person attribution one hop away).
 
 ### Idempotency
@@ -382,7 +378,7 @@ Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, l
 - **Recap messages are never auto-sent.** When drafted (`--recap`), email recaps wait in Gmail Drafts for explicit user review. Generic message recaps are surfaced as copy-paste text only.
 - **Email only when address is known.** If a participant's email cannot be resolved from Neotoma, the transcript, or Google Calendar, always fall back to generic message format — never guess an address.
 - **Public issues opt-in.** Default is staging, not opening. The skill writes drafts and waits.
-- **Reuse contacts.** Never create duplicate `contact` entities for participants who already exist in Neotoma. Use `retrieve_entity_by_identifier` first.
+- **Read contacts only.** Use `retrieve_entity_by_identifier` by name and email, then apply `process-meeting` Phase 4's relationship and objection checks before any person-linked output. This fallback writes no `contact` or `person` record.
 - **Stable shape.** Empty sections render as `_None._` in the report AND as empty arrays in the entity, so cross-meeting queries are reliable.
 - **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. The auto-invoke from `/record_meeting` checks for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
 - **No claims about side effects you didn't perform.** If Gmail staging failed, say so. If issues were not opened (default), say `drafted` not `opened`. If recap wasn't requested, say `not drafted` — never imply a recap exists. The summary line matches reality.

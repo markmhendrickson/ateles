@@ -1,6 +1,6 @@
 ---
 name: stream-transcript
-description: Start or stop a live transcript stream for an in-progress recording. On start, asks what the agent should watch for and under what write posture, launches the chunk tailer against the currently-growing Audio Hijack recording, and arms a Monitor so transcript chunks arrive in the session as they are spoken. On stop, ends the stream, reports where the live chunks and the authoritative transcript live, and offers to run /process-meeting. Detect-only with respect to the recorder — it never starts or stops Audio Hijack itself.
+description: Start or stop a live transcript stream for an in-progress recording. On start, asks what the agent should watch for and under what write posture, launches the chunk tailer against the currently-growing Audio Hijack recording, and arms a Monitor so transcript chunks arrive in the session as they are spoken. On stop, ends the stream, reports where the live chunks and the authoritative transcript live, and offers the meeting skill selected by ATELES_MEETING_PIPELINE. Detect-only with respect to the recorder — it never starts or stops Audio Hijack itself.
 triggers:
   - stream transcript start
   - stream transcript stop
@@ -19,12 +19,13 @@ still happening, so the agent holds the conversation as context rather than
 reading it afterwards.
 
 This is the **live, advisory** half of meeting capture. The **authoritative**
-half is unchanged and still owned by Tyto + [`process-meeting`](../process-meeting/SKILL.md):
+half is unchanged and still owned by Tyto plus the selected meeting skill
+([`process-meeting`](../process-meeting/SKILL.md) by default):
 full-file, diarized, stored in Neotoma, reconciled against the graph.
 
 ## Relationship to the rest of the pipeline
 
-| | Live stream (this skill) | Post-hoc (Tyto → `process-meeting`) |
+| | Live stream (this skill) | Post-hoc (Tyto → selected meeting skill) |
 |---|---|---|
 | When | While recording | After the file settles |
 | Engine | Whisper only, no diarization | Best available, diarized |
@@ -138,8 +139,12 @@ the transcript as context, surface nothing unprompted.
 
 - **`surface-only`** (default) — never writes to Neotoma. Surfaces observations
   in-session.
-- **`provisional`** — may create entities *explicitly marked provisional* and may
-  *propose* corrections to existing ones. Reconciled at stop by `process-meeting`.
+- **`provisional`** — may create non-person entities *explicitly marked provisional* and may
+  *propose* corrections to existing non-person ones. Never create or update a
+  `contact` or `person`, a person profile or note, or a person-linked relationship
+  from a live chunk. Meeting person-data writes belong to `process-meeting`
+  Phase 4 and Phase 6b after its relationship and objection checks. Reconcile
+  provisional non-person rows through the selected meeting skill after stop.
 
 Under **neither** posture may a live chunk silently overwrite an established
 field on an existing entity. Neotoma is append-only, so a wrong value is
@@ -240,7 +245,7 @@ transcript continues in the same JSONL — no new session, no manual restart.
 | Break ends | `{"event": "resumed", "t": …, "file": …}` | The operator is back |
 
 **Treat `paused` as a break, not as the meeting ending.** Do not run the `stop`
-sequence, do not offer `process-meeting`, do not summarize as though it is over.
+sequence, do not offer a meeting skill, do not summarize as though it is over.
 Hold context and wait. On `resumed`, carry on with the same watch list and write
 posture — the operator should be able to just start talking.
 
@@ -356,7 +361,7 @@ On a terminal state, tell the operator streaming ended because recording stopped
 the auto-stop: the operator stops Audio Hijack and the handoff happens on its
 own, rather than the feed dying silently mid-meeting.
 
-Do not auto-run `process-meeting` — stopping is mechanical, but spending a heavy
+Do not auto-run a meeting skill — stopping is mechanical, but spending a heavy
 multi-phase analysis is the operator's call.
 
 ### 5. Confirm
@@ -424,8 +429,9 @@ the rough live transcript, not the authoritative one.** If errors > 0, show them
 > — a kwarg that never existed on that method, present in both checkouts'
 > `tyto.py`. Until that is fixed, **no recording is transcribed automatically**,
 > and the check below will keep finding nothing. Say so plainly rather than
-> reporting a transcript as merely "pending", and offer to run `/process-meeting`
-> directly on the recording file, which does not depend on Tyto. Tracked as task
+> reporting a transcript as merely "pending", and offer the meeting skill
+> selected by `ATELES_MEETING_PIPELINE` directly on the recording file, which
+> does not depend on Tyto. Tracked as task
 > `ent_ac9843d5c4807c927e02694f`. Delete this note once Tyto runs again.
 
 Tyto waits `SETTLE_SECS` (default 8) after the file stops growing, then
@@ -448,20 +454,21 @@ F="<recording_path>"; s1=$(stat -f%z "$F"); sleep 4; s2=$(stat -f%z "$F")
 Never assert a transcript exists without verifying, and never fabricate an
 Inspector link.
 
-### 4. Offer `process-meeting`
+### 4. Offer the selected meeting skill
 
 Once the authoritative transcript exists:
 
-> Full transcript is stored as `<entity_id>`. Run `/process-meeting <entity_id>`
-> to metabolize it — graph reconciliation, tasks, sub-analyses, follow-up
-> recommendations?
+> Full transcript is stored as `<entity_id>`. Run the meeting skill selected by
+> `ATELES_MEETING_PIPELINE` on `<entity_id>`?
 
-Offer; do not auto-invoke. `process-meeting` is a heavy, multi-phase run and it
-is the operator's call whether to spend it now.
+Offer `/analyze-meeting --legacy <entity_id>` when `ATELES_MEETING_PIPELINE=analyze-meeting`;
+otherwise offer `/process-meeting <entity_id>`. Do not auto-invoke. The operator
+decides whether to run it now.
 
 If the write posture was **`provisional`**, say so here explicitly and list what
-was created. `process-meeting` Phase 6 reconciles against existing entities and
-is the right place for those provisional rows to be confirmed or corrected.
+was created. The selected meeting skill reconciles against existing entities;
+for person records, only `process-meeting` Phase 4 and Phase 6b may write after
+its relationship and objection checks.
 
 ---
 
@@ -485,5 +492,5 @@ is the right place for those provisional rows to be confirmed or corrected.
 - [`record_meeting`](../record_meeting/SKILL.md) — BlackHole capture path and the
   recording-disclosure ladder, which applies unchanged to Audio Hijack capture
   (local capture carries **no** built-in notice)
-- [`process-meeting`](../process-meeting/SKILL.md) — the authoritative pass
+- [`process-meeting`](../process-meeting/SKILL.md) — the default authoritative pass; [`analyze-meeting --legacy`](../analyze-meeting/SKILL.md) is the fallback selected by `ATELES_MEETING_PIPELINE=analyze-meeting`
 - `execution/scripts/live_transcript_tail.py` — the tailer

@@ -36,20 +36,20 @@ Use this skill when:
    - Voice Memos files are **copied** (system-managed; do not move).
 3. **Transcribe** using OpenAI Whisper via `execution/scripts/transcribe_audio.py`, or run the full pipeline with `execution/scripts/import_audio_from_desktop.py`.
 4. **Store** transcriptions: Neotoma MCP first per migration rules; if transcriptions still in Parquet, use `$DATA_DIR/transcriptions/transcriptions.parquet` via Parquet MCP.
-5. **Auto-invoke [`/process-meeting`](../process-meeting/SKILL.md)** on each successfully transcribed file. The process-meeting skill's own "skip silently" rule (≥2 speakers OR ≥200 words AND a commitment verb) handles non-meeting audio (voice memos, lectures, ambient recordings) so unrelated audio does not produce spurious tasks or issues. Note that process-meeting drafts no emails or messages — it recommends follow-ups as tasks — so a misfire cannot produce a stray draft. Disable per-run with `--no-analyze`.
+5. **Follow `ATELES_MEETING_PIPELINE` for each successfully transcribed file.** When its value is `analyze-meeting`, invoke [`/analyze-meeting --legacy`](../analyze-meeting/SKILL.md); when unset or any other value, invoke [`/process-meeting`](../process-meeting/SKILL.md). Use the same selection as the importer's emitted hint. The selected skill's non-meeting gate handles voice memos, lectures, and ambient recordings. The default process-meeting path drafts no outbound messages; the legacy path stages a recap draft only on an express `--recap` request or `MEETING_ANALYSIS_RECAP=1`. Disable analysis per run with `--no-analyze`.
 6. **Link continuations**: After all transcriptions are stored, review the batch for recordings that are continuations of each other (same topic, recorded within minutes, or explicitly referencing a previous memo). Create a `continues` relationship between them in Neotoma (earlier → later).
-7. **Extract and relate entities**: For each transcription, identify mentioned entities — people, places, organizations, topics, tasks, decisions, feedback items, etc. — and create or update corresponding Neotoma entities. Then relate each transcription to every entity it produced or updated using a `mentions` relationship (transcription → entity).
+7. **Extract and relate non-person entities only for non-meeting audio.** For a meeting routed through step 5, the selected meeting skill owns extraction and relationships; do not run a second extraction pass. With `--no-analyze`, defer meeting extraction until the operator explicitly invokes a meeting skill. For a non-meeting memo, identify places, organizations, topics, tasks, decisions, and feedback without person attribution; resolve existing entities before writing and link the transcription to each non-person entity produced or updated. Never create or update a `person` or `contact`, a person profile or note, or a person-linked `mentions` relationship from this importer. Meeting participant writes belong only to [`process-meeting` Phase 4 and Phase 6b](../process-meeting/SKILL.md), under its relationship and objection checks; the legacy fallback reads existing contacts without writing them.
 
 ## Entity Extraction Guidelines
 
-- **People**: anyone named or clearly referenced (first name + context is enough). Entity type: `person`.
-- **Feedback**: any opinion, reaction, or evaluation of a product/feature. Entity type: `feedback`. Include `source` (person name) and `subject` (product/feature).
+- **People**: do not create, update, or link a `person` or `contact` here, including when a name appears in a transcription. Meeting participant resolution belongs to `process-meeting`; the legacy fallback uses existing contacts read-only.
+- **Feedback**: any opinion, reaction, or evaluation of a product/feature in a non-meeting memo. Entity type: `feedback`. Include `subject` (product/feature); do not add a person's name to `source` here.
 - **Tasks / to-dos**: anything actionable the speaker intends to do. Entity type: `task`. Mark `status: open`.
 - **Decisions**: resolved choices stated as facts ("we decided to…"). Entity type: `decision`.
 - **Places**: locations mentioned in context (addresses, named places). Entity type: `place`.
 - **Topics / themes**: recurring subjects that don't fit a narrower type. Entity type: `topic`.
 - Always search Neotoma first (`retrieve_entities` / `retrieve_entity_by_identifier`) before creating — update existing entities rather than duplicating.
-- Relate the transcription to each created/updated entity: `mcp__mcpsrv_neotoma__create_relationship` with predicate `mentions`.
+- Relate the transcription to each non-person entity created or updated here: `mcp__mcpsrv_neotoma__create_relationship` with predicate `mentions`.
 
 ## Continuation Detection
 
@@ -64,8 +64,8 @@ Use this skill when:
 - Store transcriptions in Neotoma first; only then use Parquet if the data type still uses Parquet.
 - Prefer `import_audio_from_desktop.py` when running the full workflow from repo root (scans both Desktop and Voice Memos by default).
 - To scan a specific source only: `import_audio_from_desktop.py --source ~/Desktop`
-- Always perform entity extraction and continuation linking after the transcription step — do not skip even if the transcript is short.
-- Analysis is LLM-driven via `/process-meeting`; the old `--analyze` keyword-count flag has been removed.
+- Always perform continuation linking after transcription. Run the non-person extraction in step 7 for non-meeting audio, even when short; a meeting's extraction belongs to the selected meeting skill.
+- Analysis is LLM-driven via the selected meeting skill; the old `--analyze` keyword-count flag has been removed.
 
 ## Related Rules
 
