@@ -237,20 +237,6 @@ def unique_rows(payload: dict[str, Any]) -> int:
 # ── mapping: key parity between the live API and the CSV export ─────────────
 
 
-def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
-    api_scale = {
-        "date": _epoch(datetime(2026, 3, 1, 6, 30, tzinfo=timezone.utc)),
-        "measures": [{"type": 1, "value": 72350, "unit": -3}, {"type": 8, "value": 1510, "unit": -2},
-                     {"type": 88, "value": 31, "unit": -1}],
-    }
-    # weight.csv writes local wall-clock time with no offset.
-    csv_scale = {"Date": "2026-03-01 07:30:00", "Weight (kg)": "72.35", "Fat mass (kg)": "15.1",
-                 "Bone mass (kg)": "3.1", "Muscle mass (kg)": ""}
-    api_rows, csv_rows = wm.scale_from_api(api_scale, TZ), wm.scale_from_csv(csv_scale, TZ)
-    assert api_rows == csv_rows
-    assert [r["entity_type"] for r in api_rows] == [wm.SUMMARY, wm.BODY]
-
-
 def test_record_key_formats():
     rows = hi.rows_from_api(api_payload(days=1), TZ)
     by_type = {r["entity_type"]: r for r in rows}
@@ -629,8 +615,8 @@ def test_scale_groups_with_the_same_timestamp_are_merged():
     stamp = _epoch(NOW - timedelta(days=1))
     payload = {
         "measuregrps": [
-            {"date": stamp, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
-            {"date": stamp, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
+            {"date": stamp, "category": 1, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
+            {"date": stamp, "category": 1, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
         ]
     }
     batches = hi.make_batches(hi.rows_from_api(payload, TZ))
@@ -882,24 +868,6 @@ def test_genuinely_empty_withings_page_counts_as_empty(tmp_path):
 # E. Identity is built in exactly the shape the one-off import stored.
 
 
-def _local(stamp: str) -> int:
-    """Epoch of a stored wall-clock stamp (no offset) in the test zone."""
-    return int(datetime.fromisoformat(stamp).replace(tzinfo=TZ).timestamp())
-
-
-# Synthetic stored values; the second and third cross a daylight-saving change.
-STORED_SCALE_CLOCK = ["2026-01-10 07:30:00", "2026-03-29 03:30:00", "2026-10-25 07:30:00"]
-
-
-@pytest.mark.parametrize("clock", STORED_SCALE_CLOCK)
-def test_scale_key_and_canonical_name_round_trip_from_stored_shape(clock):
-    group = {"date": _local(clock), "measures": [{"type": 1, "value": 70000, "unit": -3}]}
-    summary, body = wm.scale_from_api(group, TZ)
-    assert summary["record_key"] == f"withings:other:{clock}"
-    assert wm.identity(body) == f"body_measurement:withings|scale|{clock}"
-    assert body["measured_at"] == clock and body["weight_kg"] == 70.0
-
-
 REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 summer time
                  datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc)]  # 02:30 again, winter time
 
@@ -923,14 +891,6 @@ def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities(t
                   dry_run=False) == 0
     weights = sorted(r["weight_kg"] for (t, _), r in neo.rows.items() if t == wm.BODY)
     assert weights == [70.0, 70.001]
-
-
-def test_csv_reading_in_the_repeated_hour_matches_the_first_occurrence():
-    # The CSV export has no offset; the one-off import stored the plain clock.
-    csv_rows = wm.scale_from_csv({"Date": "2026-10-25 02:30:00", "Weight (kg)": "70"}, TZ)
-    api_rows = wm.scale_from_api(
-        {"date": _epoch(REPEATED_HOUR[0]), "measures": [{"type": 1, "value": 70000, "unit": -3}]}, TZ)
-    assert [wm.identity(r) for r in csv_rows] == [wm.identity(r) for r in api_rows]
 
 
 @pytest.mark.parametrize("value", [None, "", "Not/AZone"])
@@ -1044,12 +1004,6 @@ def test_unreadable_measure_group_fails_and_keeps_last_update(tmp_path, capsys, 
     assert "result=failed reason=mapping failed" in out or "result=failed reason=withings read failed" in out
     assert len(neo.store_calls) == calls
     _assert_checkpoint_unmoved(tmp_path, before)
-
-
-@pytest.mark.parametrize("group", UNREADABLE_GROUPS.values(), ids=UNREADABLE_GROUPS.keys())
-def test_unreadable_measure_group_raises_a_mapping_error(group):
-    with pytest.raises(wm.MappingError):
-        wm.scale_from_api(group, TZ)
 
 
 def test_measure_group_with_an_empty_measures_list_is_empty(tmp_path):

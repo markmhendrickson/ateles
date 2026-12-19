@@ -505,14 +505,9 @@ def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
 
 
 def rows_from_api(payload: dict[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
-    groups = payload.get("measuregrps")
-    # Absent is unreadable, not "no readings".
-    if not isinstance(groups, list):
-        raise wm.MappingError("scale groups missing or not a list")
-    rows: list[dict[str, Any]] = []
-    for group in groups:
-        rows.extend(wm.scale_from_api(group, tz))
-    return rows
+    # An absent or unreadable group list raises MappingError; a user objective
+    # or an unknown measure type is skipped by the mapping, never stored.
+    return wm.scale_from_api_groups(payload.get("measuregrps"), tz).rows
 
 
 # ── Neotoma ──────────────────────────────────────────────────────────────────
