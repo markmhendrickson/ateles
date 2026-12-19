@@ -3391,7 +3391,6 @@ async def _run_skill_once(
     queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
-    task_brief_injected: bool = False,
 ) -> SkillResult:
     """
     Run one T4 agent to completion and return its output.
@@ -4457,28 +4456,14 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
-            if not task_brief_injected:
-                fly_task_id, task_id_error = _fly_dispatch_task_id(
-                    task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
-                )
-                if task_id_error:
-                    raise fly_runner.FlyIneligible(task_id_error)
-                read_rules = {
-                    f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__{name}"
-                    for name in ("retrieve_entities", "retrieve_entity_by_identifier",
-                                 "retrieve_entity_snapshot")
-                }
-                role_rules = {t for t in (agent_def.tools or ()) if isinstance(t, str)}
-                reads_shipped = (
-                    not _fly_job.neotoma_tools_unavailable
-                    and bool(role_rules & read_rules or
-                             f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__*" in role_rules)
-                )
-                if fly_task_id and not reads_shipped:
-                    raise fly_runner.FlyIneligible(
-                        f"task {fly_task_id}: a Fly job without Neotoma reads needs "
-                        "the brief injected, and none could be built"
-                    )
+            fly_task_id, task_id_error = _fly_dispatch_task_id(
+                task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
+            )
+            if task_id_error:
+                raise fly_runner.FlyIneligible(task_id_error)
+            await _prepare_fly_task_brief(
+                _fly_job, fly_task_id, agent_def.tools, queue_task_snapshot,
+            )
             if fly_delivery is not None and task_entity_id:
                 from lib.daemon_runtime.gating import (  # noqa: PLC0415
                     fetch_task_snapshot, fetch_task_snapshot_and_version,
@@ -5291,6 +5276,56 @@ _TASK_CREDENTIAL_PATTERN = re.compile(
     r"|\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}"
     r"|sk-[A-Za-z0-9_-]{8,})\b"
 )
+_TASK_CREDENTIAL_KEYS = (
+    "secret", "password", "passwd", "passphrase", "token", "credential",
+    "authorization", "auth", "cookie", "session", "bearer", "apikey",
+    "privatekey", "signature", "signing", "webhook", "dsn", "connection",
+)
+_TASK_TEXT_PAIR = re.compile(r"(?<!\w)([A-Za-z][A-Za-z0-9_ -]{0,80}?)\s*([=:])\s*([^\s,;]+)")
+_TASK_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_TASK_REDACTED = "<redacted:task-field>"
+
+
+def _task_credential_key(key: str) -> bool:
+    normalized = re.sub(r"[-_\s]", "", key).lower()
+    return any(part in normalized for part in _TASK_CREDENTIAL_KEYS) or normalized.endswith(
+        ("key", "pwd", "pw")
+    )
+
+
+def _redact_task_url(match: re.Match) -> str:
+    from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+    original = match.group()
+    try:
+        parts = urlsplit(original)
+        netloc = ("<redacted:task-field>@" + parts.netloc.rsplit("@", 1)[1]
+                  if "@" in parts.netloc else parts.netloc)
+        query_parts = []
+        for item in parts.query.split("&"):
+            if "=" not in item:
+                query_parts.append(item)
+                continue
+            key, value = item.split("=", 1)
+            query_parts.append(
+                key + "=" + (
+                    _TASK_REDACTED if _task_credential_key(unquote_plus(key)) else value
+                )
+            )
+        query = "&".join(query_parts)
+        return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    except ValueError:
+        return _TASK_REDACTED
+
+
+def _redact_task_text(value: str) -> str:
+    value = _TASK_URL.sub(_redact_task_url, value)
+    return _TASK_TEXT_PAIR.sub(
+        lambda match: (
+            match.group(1) + match.group(2) + _TASK_REDACTED
+            if _task_credential_key(match.group(1)) else match.group()
+        ), value,
+    )
 
 
 def _task_credential_forms() -> set[str]:
@@ -5322,13 +5357,13 @@ def _redact_task_value(value, forms: set[str]):
     """Remove credentials in raw fields before JSON can change their spelling."""
     if isinstance(value, str):
         if _task_text_has_credential(value, forms):
-            return "<redacted:task-field>"
-        return _redact_output_text(value)
+            return _TASK_REDACTED
+        return _redact_output_text(_redact_task_text(value))
     if isinstance(value, dict):
         return {
             _redact_task_value(str(k), forms): (
-                "<redacted:authorization>"
-                if str(k).strip().lower() in {"authorization", "proxy-authorization"}
+                _TASK_REDACTED
+                if _task_credential_key(str(k))
                 else _redact_task_value(v, forms)
             )
             for k, v in value.items()
@@ -5340,6 +5375,46 @@ def _redact_task_value(value, forms: set[str]):
     # A non-JSON object may stringify with an encoding the known-value forms
     # do not cover. Task snapshots should be JSON; fail closed for any outlier.
     return "<redacted:unsupported-task-value>"
+
+
+def _fly_job_has_task_reads(job, role_tools) -> bool:
+    """Use the built job's actual MCP grant, including provider restrictions."""
+    if job.neotoma_tools_unavailable:
+        return False
+    prefix = f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__"
+    reads = fly_runner.CLOUD_NEOTOMA_READ_TOOLS
+    grant = job.neotoma_tool_allowlist
+    if isinstance(grant, tuple):
+        return any(name.removeprefix(prefix) in reads for name in grant)
+    rules = {tool for tool in (role_tools or ()) if isinstance(tool, str)}
+    return prefix + "*" in rules or any(prefix + name in rules for name in reads)
+
+
+async def _prepare_fly_task_brief(
+    job, task_id: str, role_tools, snapshot: dict | None,
+) -> None:
+    """Inject task data only when this built Fly job lacks task-read tools."""
+    if not task_id or _fly_job_has_task_reads(job, role_tools):
+        return
+    if snapshot is None:
+        from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: PLC0415
+
+        try:
+            snapshot = await asyncio.to_thread(fetch_task_snapshot, task_id)
+        except Exception:  # noqa: BLE001 — no reads means no launch
+            snapshot = None
+    brief, refusal = _fly_task_brief(task_id, snapshot)
+    if refusal:
+        raise fly_runner.FlyIneligible(refusal, never_local=True)
+    # The builder replaced the policy block and checked its original input.
+    # Check the added data with that same cloud rule set before launch.
+    from lib.daemon_runtime import cloud_rule_set  # noqa: PLC0415
+
+    try:
+        cloud_rule_set.check_no_foreign_rules([brief], labels=["task brief"])
+    except cloud_rule_set.CloudRuleSetError as exc:
+        raise fly_runner.FlyIneligible(f"cloud rule set: {exc}", never_local=True) from None
+    job.stdin += brief.encode()
 
 
 def _task_field_has_text(value) -> bool:
@@ -5653,33 +5728,6 @@ async def run_skill(
             agent_session_id=agent_session_id, notifier=notifier,
         )
         return refused
-    # A role setting cannot prove that the selected provider receives read
-    # tools. Resolve the task from all dispatch carriers and supply its data
-    # before provider selection; a later Codex fallback is then safe too.
-    if fly_runner.wants_fly("fly" if fly_delivery is not None else runner, action_class):
-        task_entity_id, task_id_error = _fly_dispatch_task_id(
-            task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
-        )
-        if task_id_error:
-            return SkillResult(skill, False, None, "", "", error=task_id_error)
-    task_brief_injected = False
-    if task_entity_id and fly_runner.wants_fly(
-        "fly" if fly_delivery is not None else runner, action_class
-    ):
-        if queue_task_snapshot is not None:
-            brief_snapshot = queue_task_snapshot
-        else:
-            from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: PLC0415
-
-            try:
-                brief_snapshot = await asyncio.to_thread(fetch_task_snapshot, task_entity_id)
-            except Exception:  # noqa: BLE001 — unreadable tasks must not launch
-                brief_snapshot = None
-        brief, refusal = _fly_task_brief(task_entity_id, brief_snapshot)
-        if refusal:
-            return SkillResult(skill, False, None, "", "", error=refusal)
-        prompt += brief
-        task_brief_injected = True
     agent_git_env: dict[str, str] | None = None
     if agent_git_identity:
         agent_git_env = agent_git_identity_env()
@@ -5816,7 +5864,6 @@ async def run_skill(
             repository=repository,
             fly_delivery=fly_delivery,
             queue_task_snapshot=queue_task_snapshot,
-            task_brief_injected=task_brief_injected,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running

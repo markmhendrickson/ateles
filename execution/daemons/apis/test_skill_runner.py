@@ -155,17 +155,140 @@ def test_fly_task_brief_refuses_missing_instructions(snapshot):
     assert "ent_task" in refusal and "none could be built" in refusal
 
 
-def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
+def test_fly_task_brief_redacts_nested_fields_and_text():
+    probe = "probe" + "value"
+    snapshot = {
+        "body": "Do the work",
+        "context": {"one": {"two": {"private-key": probe}},
+                    "items": [{"Session Token": probe}, {"aPi_KeY": probe}]},
+        "notes": "signing_key=" + probe,
+        "description": "password: " + probe,
+        "title": "Credential=" + probe,
+        "tags": ["auth=" + probe],
+        "repository": ("https://user:" + probe +
+                       "@example.test/path?api%5Fkey=" + probe),
+    }
+    block, refusal = skill_runner._fly_task_brief("ent_task", snapshot)
+    assert not refusal
+    assert probe not in block
+    assert "<redacted:task-field>" in block
+    assert "example.test/path" in block
+
+
+@pytest.mark.parametrize("key", [
+    "API KEY", "private_key", "db-pwd", "connection string", "web hook token",
+    "Session-Cookie", "signing_key", "AUTHORIZATION", "passphrase",
+])
+def test_fly_task_brief_redacts_credential_key_variants(key):
+    probe = "probe" + "value"
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"body": "Do the work", "context": [{key: probe}]}
+    )
+    assert not refusal and probe not in block
+
+
+@pytest.mark.parametrize("field", [
+    "title", "notes", "tags", "repository", "body", "description", "context",
+    "objective", "acceptance_criteria", "brief", "action_type",
+])
+def test_fly_task_brief_redacts_every_serialized_text_field(field):
+    probe = "probe" + "value"
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"body": "Do the work", field: "webhook-secret=" + probe}
+    )
+    assert not refusal and probe not in block
+
+
+def test_fly_brief_follows_actual_provider_grant(monkeypatch):
+    from types import SimpleNamespace
     from lib.daemon_runtime import gating
 
-    launches = []
+    probe = {"body": "Do the work"}
     reads = []
-    snapshot = {"title": "Research", "description": "Find the outcome"}
-    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: reads.append(task_id) or snapshot)
-    monkeypatch.setattr(skill_runner.fly_runner, "wants_fly", lambda runner, action: runner == "fly")
-    monkeypatch.setattr(skill_runner, "_fly_routing", lambda runner, action: (frozenset({"codex"}), ()))
-    monkeypatch.setattr(skill_runner, "_tier_bound_binaries", lambda *a, **k: {"codex": "codex"})
-    monkeypatch.setattr(skill_runner, "_provider_binaries", lambda: {"codex": "codex"})
+    monkeypatch.setattr(gating, "fetch_task_snapshot",
+                        lambda task_id: reads.append(task_id) or probe)
+    role_tools = ["mcp__mcpsrv_neotoma__retrieve_entity_by_identifier"]
+
+    def job(reads_shipped):
+        return SimpleNamespace(
+            neotoma_tools_unavailable=not reads_shipped,
+            neotoma_tool_allowlist=None,
+            stdin=b"Base task", argv=[], system_prompt="",
+        )
+
+    # Planned provider has reads, fallback does not.
+    first = job(True)
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        first, "ent_task", role_tools, None
+    ))
+    assert first.stdin == b"Base task" and not reads
+    fallback = job(False)
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        fallback, "ent_task", role_tools, None
+    ))
+    assert b"<<<TASK_BRIEF_DATA>>>" in fallback.stdin and reads == ["ent_task"]
+
+    # Planned provider lacks reads, fallback receives them.
+    reads.clear()
+    second = job(False)
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        second, "ent_task", role_tools, probe
+    ))
+    assert b"<<<TASK_BRIEF_DATA>>>" in second.stdin and not reads
+    reverse_fallback = job(True)
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        reverse_fallback, "ent_task", role_tools, None
+    ))
+    assert reverse_fallback.stdin == b"Base task" and not reads
+
+
+@pytest.mark.parametrize("snapshot", [None, {}])
+def test_fly_brief_readable_job_survives_unusable_snapshot(monkeypatch, snapshot):
+    from types import SimpleNamespace
+    from lib.daemon_runtime import gating
+
+    def unreadable(_task_id):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
+    job = SimpleNamespace(neotoma_tools_unavailable=False,
+                          neotoma_tool_allowlist=("retrieve_entity_by_identifier",),
+                          stdin=b"Base task", argv=[], system_prompt="")
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        job, "ent_task", [], snapshot
+    ))
+    assert job.stdin == b"Base task"
+
+
+@pytest.mark.parametrize("snapshot", [None, {}])
+def test_fly_brief_unreadable_no_reads_refuses(monkeypatch, snapshot):
+    from types import SimpleNamespace
+    from lib.daemon_runtime import gating
+
+    def unreadable(_task_id):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
+    job = SimpleNamespace(neotoma_tools_unavailable=True,
+                          neotoma_tool_allowlist=None,
+                          stdin=b"Base task", argv=[], system_prompt="")
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible,
+                       match="without Neotoma reads needs the brief"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(
+            job, "ent_task", [], snapshot
+        ))
+    assert job.stdin == b"Base task"
+
+
+def test_local_run_does_not_fetch_task_brief(monkeypatch):
+    from lib.daemon_runtime import gating
+
+    def unreadable(_task_id):
+        raise AssertionError("local run fetched task")
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
+    monkeypatch.setattr(skill_runner.fly_runner, "wants_fly", lambda runner, action: False)
+    launches = []
 
     async def launch(skill, prompt, **kwargs):
         launches.append(prompt)
@@ -176,104 +299,11 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
 
     monkeypatch.setattr(skill_runner, "_run_skill_once", launch)
     monkeypatch.setattr(skill_runner, "_run_provider_attempts", select)
-    monkeypatch.delenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, raising=False)
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
-        provider="codex", runner="fly",
-    ))
-    assert result.ok and reads == ["ent_task"]
-    assert "Find the outcome" in launches[0]
-    assert launches[0].index("Base task") < launches[0].index("<<<TASK_BRIEF_DATA>>>")
-
-    # Each carrier reaches the same prelaunch guard, including a delivery.
-    for prompt, extra in (
-        ("Task ent_task (trigger=created): Research", {}),
-        ("task_entity_id: ent_task", {}),
-        ("Base task", {"env_extra": {"TASK_ENTITY_ID": "ent_task"}}),
-        ("Base task", {"queue_task_snapshot": {"entity_id": "ent_task", "body": "Do it"}}),
-        ("Base task", {"fly_delivery": {"task_id": "ent_task"}}),
-    ):
-        result = asyncio.run(skill_runner.run_skill(
-            "cicada", prompt, role="cicada", provider="codex", runner="fly", **extra
-        ))
-        assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
-    monkeypatch.setenv("ATELES_TASK_ENTITY_ID", "ent_task")
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", provider="codex", runner="fly"
-    ))
-    assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
-    monkeypatch.delenv("ATELES_TASK_ENTITY_ID")
-    attribution = skill_runner.model_tiering.DispatchAttribution(task_entity_id="ent_task")
-    token = skill_runner.model_tiering.bind_attribution(attribution)
-    try:
-        result = asyncio.run(skill_runner.run_skill(
-            "cicada", "Base task", role="cicada", provider="codex", runner="fly"
-        ))
-    finally:
-        skill_runner.model_tiering.reset_attribution(token)
-    assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
-
-    snapshot = {"description": "", "body": "", "title": ""}
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
-        provider="codex", runner="fly",
-    ))
-    assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 8
-
-    for prompt, extra in (
-        ("Task ent_task (trigger=created): Research", {}),
-        ("task_entity_id: ent_task", {}),
-        ("Base task", {"env_extra": {"TASK_ENTITY_ID": "ent_task"}}),
-        ("Base task", {"queue_task_snapshot": {"entity_id": "ent_task"}}),
-        ("Base task", {"fly_delivery": {"task_id": "ent_task"}}),
-    ):
-        refused = asyncio.run(skill_runner.run_skill(
-            "cicada", prompt, role="cicada", provider="codex", runner="fly", **extra
-        ))
-        assert not refused.ok and "none could be built" in refused.error
-    assert len(launches) == 8
-
-    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: None)
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
-        provider="codex", runner="fly",
-    ))
-    assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 8
-
-    def unreadable(_task_id):
-        raise OSError("read failed")
-
-    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
-        provider="codex", runner="fly",
-    ))
-    assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 8
-
-    monkeypatch.setenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, "cicada")
-    snapshot = {"body": "Find the outcome"}
-    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda _task_id: snapshot)
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", task_entity_id="ent_task",
-        provider="codex", runner="fly",
-    ))
-    assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
-
-    monkeypatch.delenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, raising=False)
-    monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
     result = asyncio.run(skill_runner.run_skill(
         "cicada", "Base task", role="cicada", task_entity_id="ent_task",
         provider="codex", runner="local",
     ))
-    assert result.ok and launches[-1] == "Base task"
-    result = asyncio.run(skill_runner.run_skill(
-        "cicada", "Base task", role="cicada", provider="codex", runner="fly",
-    ))
-    assert result.ok and launches[-1] == "Base task"
-    assert len(launches) == 11
+    assert result.ok and launches == ["Base task"]
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
