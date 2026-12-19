@@ -60,6 +60,7 @@ class _Notifier:
 class _SpawnResult:
     ok = True
     pr_url = None
+    error = None
     detail = "stubbed"
 
 

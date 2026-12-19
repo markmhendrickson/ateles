@@ -945,10 +945,11 @@ def test_a_fix_round_is_recorded_before_the_run_with_the_mode_off(
 # ── Start-up and periodic catch-up ────────────────────────────────────────────
 
 CATCH_UPS = {
-    "watchdog", "reconciler", "deferred_recovery", "unlaunched_fly",
+    "watchdog", "deferred_recovery", "reconciler", "unlaunched_fly",
     "resume_pipelines", "labelled_panels", "repeating_panels", "closed_markers",
     "review_sweep", "held_checkpoints",
 }
+RECOVERY = {"routed_recovery"}
 LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
 
 
@@ -971,7 +972,8 @@ def _run_main(monkeypatch, tmp_path):
         _clear_closed_issue_markers = staticmethod(rec("closed_markers", 0))
         resume_labelled_panels = staticmethod(rec("labelled_panels"))
         check_workflow_owner_drift = staticmethod(rec("drift"))
-        check_lens_comment_identities = staticmethod(rec("lens_ids"))
+        check_lens_comment_identities = staticmethod(
+            rec("lens_ids", SimpleNamespace(authors={"agent"}, failed=())))
         keep_github_app_token_warm = staticmethod(rec("keepalive"))
 
     def held(**kw):
@@ -996,7 +998,8 @@ def _run_main(monkeypatch, tmp_path):
     monkeypatch.setattr(apis.TaskReconciler, "sweep", rec("reconciler"))
     monkeypatch.setattr(sys.modules[apis.TaskReconciler.__module__], "ENABLED", True)
     monkeypatch.setattr(apis, "start_deferred_recovery", rec("deferred_recovery"))
-    monkeypatch.setattr(apis, "recover_unlaunched_fly_tasks", rec("unlaunched_fly"))
+    monkeypatch.setattr(apis, "recover_stranded_tasks", rec("unlaunched_fly"))
+    monkeypatch.setattr(apis, "resume_requeued_tasks", rec("routed_recovery"))
     monkeypatch.setattr(apis, "repeating_panel_sweep", rec("repeating_panels"))
     monkeypatch.setattr(apis, "deferred_review_sweep_pass", rec("review_sweep"))
     monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", held)
@@ -1015,7 +1018,7 @@ def _run_main(monkeypatch, tmp_path):
 def test_start_up_runs_every_catch_up_with_the_mode_off(monkeypatch, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         called, notifier = _run_main(monkeypatch, tmp_path)
-    assert called == CATCH_UPS | LIVE
+    assert called == CATCH_UPS | LIVE | RECOVERY
     assert "CLOUD-ONLY" not in caplog.text and MARK not in caplog.text
     assert notifier.sent == ["apis started (task dispatch, dry_run=False)"] or (
         len(notifier.sent) == 1 and MARK not in notifier.sent[0]
@@ -1025,7 +1028,7 @@ def test_start_up_runs_every_catch_up_with_the_mode_off(monkeypatch, tmp_path, c
 def test_start_up_runs_no_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):
     with caplog.at_level(logging.WARNING):
         called, notifier = _run_main(monkeypatch, tmp_path)
-    assert called == LIVE
+    assert called == LIVE | RECOVERY
     assert "CLOUD-ONLY MODE IS ON" in caplog.text
     for line in (*cloud_only.LAUNCHES_REFUSED, *cloud_only.CATCH_UP_SWITCHED_OFF):
         assert line in caplog.text

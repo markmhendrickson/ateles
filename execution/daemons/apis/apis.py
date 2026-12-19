@@ -704,7 +704,8 @@ from skill_runner import (  # noqa: E402
     run_skill,
     write_dispatch_failure_log,
 )
-from swarm_dispatch import SwarmDispatcher, _token_for_agent_on_repo  # noqa: E402
+from swarm_dispatch import (SwarmDispatcher, _token_for_agent_on_repo,
+                            neotoma_read_failure_is_transient)  # noqa: E402
 from task_reconciler import TaskReconciler  # noqa: E402
 from unroutable_ledger import shared_ledger  # noqa: E402
 
@@ -1921,8 +1922,8 @@ def _scoring_summary(
 # no trace. The deferral is therefore written on the task itself (existing task
 # fields, see build_delivery) and a bounded sweep, run at startup and whenever a
 # build's claim is released, re-dispatches exactly the tasks this mechanism marked
-# whose build is no longer running. General reconciliation stays off and the
-# historical backlog is never read for dispatch.
+# whose build is no longer running. General reconciliation has its own bounded
+# pass and does not own these marked deferrals.
 
 # Bounds on the recovery sweep. Every marked task is examined in every run; a run
 # is a trigger (startup or a build release) plus its continuations:
@@ -2624,6 +2625,211 @@ async def _redispatch_deferred(
 # Task ids inside ``dispatch_task`` in this process: the sweep leaves them to
 # the dispatch already running (an event can arrive while the sweep runs).
 _tasks_in_dispatch: dict[str, int] = {}
+_RECOVERY_REASON = "dispatch recovery:"
+_RECOVERY_MARKER = re.compile(r"^dispatch recovery: (\d+)/(\d+) ")
+_RECOVERY_LIMIT = 6
+_RECOVERY_INTERVAL_S = 300
+
+
+def _recovery_state(snapshot: dict) -> tuple[int, int]:
+    match = _RECOVERY_MARKER.match(str(snapshot.get("blocked_reason") or ""))
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+async def _requeue_stranded_task(task_id: str, snapshot: dict, why: str, *,
+                                 allow_recent: bool = False) -> bool:
+    """Use the task's existing reason field for a durable retry limit."""
+    previous, attempts = _recovery_state(snapshot)
+    now = int(time.time())
+    if attempts >= _RECOVERY_LIMIT:
+        if not allow_recent:
+            return False
+        return await _write_dispatch_status(
+            task_id, TaskStatus.BLOCKED, from_status=snapshot.get("status"),
+            reason=f"dispatch recovery exhausted after {_RECOVERY_LIMIT} attempts: {why}",
+            key_suffix=f"recovery-exhausted-{now}")
+    if previous and now - previous < 3600:
+        if not allow_recent:
+            return False
+    reason = (f"{_RECOVERY_REASON} {now}/{attempts + 1} {why}; "
+              "routed for retry when the dispatcher is available")
+    return await _write_dispatch_status(
+        task_id, TaskStatus.ROUTED, from_status=snapshot.get("status"),
+        reason=reason, key_suffix=f"recovery-{now}-{attempts + 1}")
+
+
+def _task_receipts(doc: dict, task_id: str) -> list[dict]:
+    """Find all delivery receipts explicitly naming this exact task."""
+    return [entry for key, entry in doc["deliveries"].items()
+            if entry.get("task_id") == task_id or key.endswith(f"#task:{task_id}")]
+
+
+async def recover_stranded_tasks(notifier: Notifier) -> dict:
+    """Read all executing tasks and requeue only runs proven unowned.
+
+    This pass never launches a child or writes to Fly. An unreadable inventory
+    or ledger is unknown, not an empty set of runs.
+    """
+    counts = {"scanned": 0, "requeued": 0, "done": 0, "unknown": 0,
+              "deferred": 0}
+    try:
+        import fly_runner
+        rows = await asyncio.to_thread(
+            query_all_entities, "task",
+            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.EXECUTING.value}},
+            strict=True)
+        doc = await asyncio.to_thread(build_delivery._delivery_ledger().snapshot)
+        if not isinstance(rows, list) or not isinstance(doc, dict):
+            raise ValueError("incomplete inventory or ledger")
+        for field in ("deliveries", "in_flight", "owners"):
+            if not isinstance(doc.get(field), dict):
+                raise ValueError(f"missing {field}")
+    except Exception as exc:  # noqa: BLE001
+        log.error("[%s] stranded-task inventory unknown (%s)", DAEMON_NAME,
+                  type(exc).__name__)
+        notifier.send("Executing-task recovery could not read the full task inventory "
+                      "and Fly ledger; outcomes remain unknown.",
+                      priority=Priority.WARN, handler=DAEMON_NAME)
+        counts["unknown"] += 1
+        return counts
+    for row in rows:
+        counts["scanned"] += 1
+        task_id = row.get("entity_id") if isinstance(row, dict) else None
+        if not _exact_text(task_id):
+            counts["unknown"] += 1
+            continue
+        if task_id in _tasks_in_dispatch or task_id in _detached_runs_in_progress:
+            continue
+        try:
+            fresh = await asyncio.to_thread(fetch_task_snapshot, task_id)
+        except Exception:  # noqa: BLE001
+            counts["unknown"] += 1
+            continue
+        if not isinstance(fresh, dict) or normalize_status(fresh.get("status")) != TaskStatus.EXECUTING.value:
+            counts["unknown"] += 1
+            continue
+        try:
+            assigned = _canonical_assignee(fresh.get("assigned_to"))
+            skill = _resolve_skill(_routing_tags(fresh), assigned_to=assigned,
+                                   owner=fresh.get("owner"))
+        except Exception:  # noqa: BLE001
+            counts["unknown"] += 1
+            continue
+        if skill not in set(_DOMAIN_ROUTES.values()):
+            continue
+        receipts = _task_receipts(doc, task_id)
+        if len(receipts) > 1:
+            counts["unknown"] += 1
+            continue
+        receipt = receipts[0] if receipts else None
+        if receipt is not None:
+            run_id = receipt.get("run_id")
+            if run_id in doc["in_flight"]:
+                entry = doc["in_flight"][run_id]
+                owner = doc["owners"].get(entry.get("owner"))
+                if not fly_runner.owner_provably_dead(owner):
+                    continue
+                if run_id in fly_runner.get_executor()._active:
+                    continue
+            repo = _dispatch_repo_from_snapshot(fresh)
+            pr_number = receipt.get("pr_number")
+            expected_url = (f"https://github.com/{repo}/pull/{pr_number}"
+                            if _well_formed_repository(repo)
+                            and isinstance(pr_number, int) and pr_number > 0 else "")
+            if (receipt.get("status") in {"opened", "updated"}
+                    and expected_url and receipt.get("pr_url") == expected_url
+                    and receipt.get("readback") == "passed"):
+                result = str(receipt["pr_url"])
+                outcome = complete_task_with_result(
+                    task_id, handler=DAEMON_NAME, result=result,
+                    fetch_snapshot=fetch_task_snapshot,
+                    from_status=TaskStatus.EXECUTING.value,
+                    key_suffix=f"recovery-delivered-{run_id}")
+                if outcome:
+                    counts["done"] += 1
+                else:
+                    counts["unknown"] += 1
+                continue
+            if (receipt.get("status") == "pr_failed" and receipt.get("branch")
+                    and receipt.get("commit")):
+                from lib import github_app_token
+                from lib.daemon_runtime.artifact_resolver import read_back_delivered_branch
+                verified = await asyncio.to_thread(
+                    read_back_delivered_branch, repo=repo, branch=receipt["branch"],
+                    commit=receipt["commit"],
+                    token_provider=lambda target: github_app_token.identity_token(
+                        "pr_opener", target))
+                if verified:
+                    result = f"https://github.com/{repo}/commit/{receipt['commit']}"
+                    outcome = complete_task_with_result(
+                        task_id, handler=DAEMON_NAME, result=result,
+                        fetch_snapshot=fetch_task_snapshot,
+                        from_status=TaskStatus.EXECUTING.value,
+                        key_suffix=f"recovery-branch-{run_id}")
+                    if outcome:
+                        counts["done"] += 1
+                        continue
+            if receipt.get("status") in {"unknown", "unreported", "launching", "pr_failed",
+                                         "opened", "updated"}:
+                counts["unknown"] += 1
+                continue
+        else:
+            # A live legacy receipt without a task id could be this run.
+            state, _ = _fly_run_state(fresh, task_id)
+            if state is not False:
+                counts["unknown"] += 1
+                continue
+        if _recovery_state(fresh)[0] and time.time() - _recovery_state(fresh)[0] < 3600:
+            counts["deferred"] += 1
+            continue
+        if await _requeue_stranded_task(task_id, fresh, "no live run owns this task"):
+            counts["requeued"] += 1
+        else:
+            counts["unknown"] += 1
+    if counts["requeued"] or counts["done"] or counts["unknown"]:
+        notifier.send(
+            f"Executing-task recovery batch: {counts['requeued']} routed for retry, "
+            f"{counts['done']} confirmed delivered, {counts['unknown']} unknown, "
+            f"{counts['deferred']} within the hourly limit; "
+            "no run was started by the recovery scan.",
+            priority=Priority.WARN, handler=DAEMON_NAME)
+    return counts
+
+
+async def resume_requeued_tasks(notifier: Notifier) -> int:
+    """Feed durable recovery markers through the ordinary dispatch entrance."""
+    try:
+        rows = await asyncio.to_thread(
+            query_all_entities, "task",
+            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.ROUTED.value}},
+            strict=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] routed recovery inventory unavailable (%s)",
+                    DAEMON_NAME, type(exc).__name__)
+        return 0
+    if not isinstance(rows, list):
+        return 0
+    dispatched = 0
+    for row in rows:
+        task_id = row.get("entity_id") if isinstance(row, dict) else None
+        if not _exact_text(task_id) or task_id in _tasks_in_dispatch:
+            continue
+        try:
+            fresh = await asyncio.to_thread(fetch_task_snapshot, task_id)
+        except Exception:  # noqa: BLE001
+            continue
+        if (not isinstance(fresh, dict)
+                or normalize_status(fresh.get("status")) != TaskStatus.ROUTED.value
+                or not _RECOVERY_MARKER.match(str(fresh.get("blocked_reason") or ""))):
+            continue
+        if _fly_run_state(fresh, task_id)[0] is not False:
+            continue
+        await dispatch_task(task_id, fresh, "recovery_retry", notifier=notifier,
+                            snapshot_hydrated=True)
+        dispatched += 1
+        if dispatched >= 5:
+            break
+    return dispatched
 
 
 _REPO_ROUTING_FIELDS = ("repo", "dispatch_repo", "github_repo", "repository")
@@ -3135,6 +3341,64 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
     return True
 
 
+async def _write_dispatch_status(entity_id: str, status: TaskStatus, *,
+                                 from_status: str | None, key_suffix: str,
+                                 reason: str | None = None) -> bool:
+    """Bound and verify the two status writes which precede a child launch."""
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(min(2 ** attempt, 4))
+        try:
+            saved = await asyncio.to_thread(
+                set_task_status, entity_id, status, handler=DAEMON_NAME,
+                from_status=from_status, reason=reason, key_suffix=key_suffix)
+            fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] %s status write/read failed for %s (%s)",
+                        DAEMON_NAME, status.value, entity_id, type(exc).__name__)
+            continue
+        if saved and isinstance(fresh, dict) and normalize_status(fresh.get("status")) == status.value:
+            if reason is None or fresh.get("blocked_reason") == reason:
+                return True
+        if isinstance(fresh, dict):
+            observed = normalize_status(fresh.get("status"))
+            if is_terminal(observed) or (from_status is not None and observed not in
+                                          {normalize_status(from_status), status.value}):
+                break
+    log.error("[%s] could not verify %s status for %s; no run will start",
+              DAEMON_NAME, status.value, entity_id)
+    return False
+
+
+_PRELAUNCH_BACKOFFS_S = (10, 20, 40, 80, 150)
+
+
+def _transient_prelaunch_refusal(result: SkillResult) -> bool:
+    if neotoma_read_failure_is_transient(result):
+        return True
+    error = (getattr(result, "error", None) or "").lower()
+    return bool(getattr(result, "fly_nothing_launched", False)
+                and getattr(result, "fly_ineligible_before_launch", False)
+                and "delivery token mint failed" in error
+                and any(token in error for token in
+                        ("nodename nor servname", "no route to host", "timed out",
+                         "temporary failure", "name resolution", "network is unreachable",
+                         "connection error")))
+
+
+async def _spawn_with_prelaunch_retry(spawn) -> SkillResult:
+    """Retry only refusals that prove no child or Fly run started."""
+    for attempt, delay in enumerate((0, *_PRELAUNCH_BACKOFFS_S)):
+        if delay:
+            await asyncio.sleep(delay)
+        result = await spawn()
+        if not _transient_prelaunch_refusal(result):
+            return result
+        log.warning("[%s] transient prelaunch refusal (attempt %d/%d)",
+                    DAEMON_NAME, attempt + 1, len(_PRELAUNCH_BACKOFFS_S) + 1)
+    return result
+
+
 async def dispatch_task(entity_id: str, *args, **kwargs) -> bool | None:
     """``_dispatch_task`` (its docstring has the contract), with the task held
     in ``_tasks_in_dispatch`` until it returns, so the restart-recovery sweep
@@ -3515,12 +3779,9 @@ async def _dispatch_task(
         # `tags=[]` at 16:25:25 right after a 502. Defer instead; the reconciler
         # sweep re-examines tasks left `pending`, so deferring loses nothing.
         if snapshot_hydrated is False:
-            # Deferring must not mean dropping. The reconciler sweep that would
-            # otherwise re-examine a `pending` task is DEFAULT-OFF
-            # (APIS_RECONCILE_ENABLED, and it is off in production today), so
-            # "leave it pending" would put the task on the floor — the silence
-            # failure this whole change exists to avoid. Record it so the count
-            # is reported, and page once if a task never becomes readable.
+            # Record an unread streak even though the default-on reconciler
+            # re-examines pending tasks: it can be disabled or temporarily
+            # unable to query, and this condition must remain visible.
             log.warning(
                 f"[{DAEMON_NAME}] task {entity_id!r} could not be hydrated "
                 f"(trigger={trigger}) — NOT escalating 'no owner' on an unread "
@@ -3671,11 +3932,11 @@ async def _dispatch_task(
         if not await _task_status_still(entity_id, current_status, "routed write"):
             job.failed(f"task {entity_id} changed before routing — not routed")
             return
-        set_task_status(
-            entity_id, TaskStatus.ROUTED, handler=DAEMON_NAME,
-            from_status=current_status, reason="" if gate_override else None,
-            key_suffix=lifecycle_key,
-        )
+        if not await _write_dispatch_status(
+                entity_id, TaskStatus.ROUTED, from_status=current_status,
+                reason="" if gate_override else None, key_suffix=lifecycle_key):
+            job.failed(f"task {entity_id} routed status could not be verified")
+            return
     if gate_override and not _release_lifecycle_proven(entity_id, TaskStatus.ROUTED):
         log.warning(
             f"[{DAEMON_NAME}] approved task {entity_id} did not read back as "
@@ -4027,10 +4288,21 @@ async def _dispatch_task(
             job.failed(f"task {entity_id} executing handoff was not qualified")
             return
     else:
-        set_task_status(
-            entity_id, TaskStatus.EXECUTING, handler=DAEMON_NAME,
-            from_status=TaskStatus.ROUTED.value, key_suffix=lifecycle_key,
-        )
+        if not await _write_dispatch_status(
+                entity_id, TaskStatus.EXECUTING,
+                from_status=TaskStatus.ROUTED.value, key_suffix=lifecycle_key):
+            try:
+                fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+            except Exception:  # noqa: BLE001
+                fresh = None
+            if (isinstance(fresh, dict) and not is_terminal(fresh.get("status"))
+                    and normalize_status(fresh.get("status")) in
+                    {TaskStatus.ROUTED.value, TaskStatus.EXECUTING.value}):
+                await _requeue_stranded_task(
+                    entity_id, fresh, "executing status could not be verified",
+                    allow_recent=True)
+            job.failed(f"task {entity_id} executing status could not be verified")
+            return
     if gate_override and not _release_lifecycle_proven(entity_id, TaskStatus.EXECUTING):
         log.warning(
             f"[{DAEMON_NAME}] approved task {entity_id} did not read back as "
@@ -4041,6 +4313,12 @@ async def _dispatch_task(
             priority=Priority.BLOCKER,
             handler=DAEMON_NAME,
         )
+        fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+        if (isinstance(fresh, dict)
+                and normalize_status(fresh.get("status")) == TaskStatus.EXECUTING.value):
+            await _requeue_stranded_task(
+                entity_id, fresh, "approved release did not verify before launch",
+                allow_recent=True)
         return
 
     completed = False
@@ -4133,17 +4411,25 @@ async def _dispatch_task(
                 dispatch_snapshot = json.loads(correction_lifecycle.snapshot_json)
                 lifecycle_binding["_lifecycle_version"] = correction_lifecycle.version
                 lifecycle_binding["_lifecycle_provenance"] = correction_lifecycle
-            result = await _spawn_harness_skill(
-                skill,
-                entity_id,
-                dispatch_snapshot,
-                trigger,
-                notifier,
-                role=role,
-                run_conversation_id=run_conversation_id,
-                run_agent_session_id=run_agent_session_id,
-                **lifecycle_binding,
-            )
+            async def _spawn_attempt():
+                return await _spawn_harness_skill(
+                    skill, entity_id, dispatch_snapshot, trigger, notifier,
+                    role=role, run_conversation_id=run_conversation_id,
+                    run_agent_session_id=run_agent_session_id, **lifecycle_binding)
+            result = await _spawn_with_prelaunch_retry(_spawn_attempt)
+            if _transient_prelaunch_refusal(result):
+                reason = ("launch not started: transient lookup or delivery token failure "
+                          "after 6 attempts; retry after network recovery")
+                fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+                if isinstance(fresh, dict):
+                    await _requeue_stranded_task(entity_id, fresh, reason,
+                                                 allow_recent=True)
+                if run_session:
+                    update_run_session_status(run_session, status="failed")
+                notifier.send(f"{skill} not started on {entity_id}: {reason}",
+                              priority=Priority.WARN, handler=DAEMON_NAME)
+                job.failed(f"task {entity_id} launch deferred after transient failure")
+                return
         except Exception as exc:
             # Unexpected crash in the spawn machinery itself → record as a
             # failed run.
@@ -6954,6 +7240,21 @@ async def repeating_panel_sweep(dispatcher: SwarmDispatcher, interval_s: int) ->
             )
 
 
+async def retry_lens_comment_identities(dispatcher: SwarmDispatcher) -> bool:
+    """Recheck a boot-time identity lookup for at most ten minutes."""
+    for attempt in range(10):
+        try:
+            resolution = await dispatcher.check_lens_comment_identities()
+            if resolution.authors and not resolution.failed:
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log.error("[%s] lens-comment identity check failed (%s)",
+                      DAEMON_NAME, type(exc).__name__)
+        if attempt < 9:
+            await asyncio.sleep(60)
+    return False
+
+
 async def deferred_review_sweep_pass(dispatcher: SwarmDispatcher) -> None:
     """One pass of Apis's periodic review sweep (``main``'s
     ``deferred_review_sweep`` runs it every APIS_DEFERRED_REVIEW_SWEEP_SECONDS).
@@ -7220,19 +7521,24 @@ async def main() -> None:
     #     This sweep re-examines existing `pending` tasks and dispatches the
     #     stranded ones through dispatch_task — no gate_override, so the same
     #     confidence x blast-radius gate applies and high-blast work still holds
-    #     for an operator checkpoint. Bounded per pass and default-OFF; see
+    #     for an operator checkpoint. Bounded per pass and default-ON; see
     #     task_reconciler.py for the three-layer double-dispatch argument.
     reconciler = TaskReconciler()
 
     async def reconcile_dispatch(task_id: str, snapshot: dict, trigger: str) -> None:
         await dispatch_task(task_id, snapshot, trigger, notifier=notifier)
 
+    async def reconciliation_sweep() -> None:
+        if cloud_only.skip_catch_up("pending-task reconciliation", log):
+            return
+        await reconciler.run(reconcile_dispatch)
+
     # 6c. Deferred-task recovery (ateles#1448): tasks deferred behind a running
     #     build are marked on the task itself. Run the sweep for them now — a
     #     restart is exactly when no in-process state survives — and again on
     #     every build release. ON by default and narrow: it selects only tasks
-    #     the deferral mechanism marked, never the general backlog (the
-    #     reconciler above stays opt-in). Fire-and-forget, never blocks boot.
+    #     the deferral mechanism marked, never the general backlog. Fire-and-
+    #     forget, never blocks boot.
     async def deferred_recovery_sweep() -> None:
         if cloud_only.skip_catch_up(
             "deferred-build recovery sweep", log
@@ -7246,22 +7552,26 @@ async def main() -> None:
                 exc_info=True,
             )
 
-    # 6d. Fly deliveries cut off before launch: a task dispatched to Fly is
-    #     EXECUTING before its ledger receipt exists, so a restart in that
-    #     window strands it with nothing to resume it (2026-11-06). Report
-    #     those once, at startup; see recover_unlaunched_fly_tasks.
+    # 6d. Reconcile executing tasks independently of the watchdog.
     async def unlaunched_fly_recovery_sweep() -> None:
-        if cloud_only.skip_catch_up(
-            "report of Fly deliveries cut off before launch", log
-        ):
+        if cloud_only.skip_catch_up("stranded-task recovery", log):
             return
-        try:
-            await recover_unlaunched_fly_tasks(notifier)
-        except Exception as exc:  # noqa: BLE001 — never let recovery kill startup
-            log.error(
-                f"[{DAEMON_NAME}] unlaunched Fly task recovery failed: {exc}",
-                exc_info=True,
-            )
+        while True:
+            try:
+                await recover_stranded_tasks(notifier)
+            except Exception as exc:  # noqa: BLE001
+                log.error("[%s] stranded-task recovery failed (%s)",
+                          DAEMON_NAME, type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
+
+    async def routed_recovery_sweep() -> None:
+        while True:
+            try:
+                await resume_requeued_tasks(notifier)
+            except Exception as exc:  # noqa: BLE001
+                log.error("[%s] routed-task retry failed (%s)",
+                          DAEMON_NAME, type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`
     #    work left mid-flight by a restart, but the GitHub issue pipeline
@@ -7359,13 +7669,7 @@ async def main() -> None:
     #     leave a misconfigured deployment looking idle. Fire-and-forget and
     #     fail-open like the checks around it.
     async def lens_identity_check() -> None:
-        try:
-            await dispatcher.check_lens_comment_identities()
-        except Exception as exc:  # never let a config check kill startup
-            log.error(
-                f"[{DAEMON_NAME}] lens-comment identity check failed: {exc}",
-                exc_info=True,
-            )
+        await retry_lens_comment_identities(dispatcher)
 
     # 7d. Fly runner limits (ateles#1456). With any class opted onto Fly,
     #     validate its cost, capacity and time settings once at boot and log
@@ -7446,9 +7750,10 @@ async def main() -> None:
         sse.stream(dispatch),
         github_gateway.serve(gateway_app, GITHUB_WEBHOOK_PORT),
         watchdog.run(notifier, watchdog_dispatch),
-        reconciler.run(reconcile_dispatch),
+        reconciliation_sweep(),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
+        routed_recovery_sweep(),
         resume_sweep(),
         labelled_panel_sweep(),
         clear_closed_issue_markers_sweep(),

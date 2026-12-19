@@ -6,8 +6,9 @@ With ``APIS_CLOUD_ONLY`` on, this dispatcher
   refuses before it spawns, and a Fly run that would have fallen back to the
   host is refused too. Fly launches are otherwise unchanged, with their own
   gates;
-* runs none of its start-up or periodic catch-up and clean-up. Live events are
-  still handled.
+* runs routed retry while pending-task reconciliation, executing-task recovery
+  and other catch-up remain off. Local child launch remains prohibited. Live
+  events are handled.
 
 Off means the variable is unset or exactly ``""``, ``"0"`` or ``"false"``. Any
 other value turns the mode on, so a mistyped value restricts rather than
@@ -46,9 +47,9 @@ LAUNCHES_REFUSED = (
 
 CATCH_UP_SWITCHED_OFF = (
     "task watchdog (retries, verified-run reconcile, escalations)",
-    "task reconciliation sweep",
+    "pending-task reconciliation",
+    "stranded-task recovery",
     "deferred-build recovery, at start-up and on build release",
-    "report of Fly deliveries cut off before launch",
     "issue-pipeline resume",
     "closed-issue marker clean-up",
     "labelled-PR review panel restore and its repeating sweep",

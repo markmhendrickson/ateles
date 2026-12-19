@@ -347,6 +347,28 @@ def _gate_reread_sees_no_change(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _dispatch_status_write_is_unverified(monkeypatch):
+    """The ROUTED/EXECUTING writes go through `_write_dispatch_status`, which
+    reads the task back after `set_task_status` and retries with real sleeps.
+    Most dispatch-test fakes record the write but do not model the stored task,
+    so the read-back fails closed and no dispatch reaches the gate. Dispatch
+    tests exercise routing and gating, not that guard: here the write still
+    goes through the test's `set_task_status` fake and is trusted, as before
+    the helper. test_network_recovery.py restores the real one and owns its tests.
+    """
+    import apis
+
+    async def _write(entity_id, status, *, from_status, key_suffix, reason=None):
+        apis.set_task_status(
+            entity_id, status, handler=apis.DAEMON_NAME, from_status=from_status,
+            reason=reason, key_suffix=key_suffix,
+        )
+        return True
+
+    monkeypatch.setattr(apis, "_write_dispatch_status", _write)
+
+
+@pytest.fixture(autouse=True)
 def _ownership_recheck_is_off(monkeypatch):
     """The no-ownership re-check schedules a delayed background re-read. Dispatch
     tests judge the snapshot they pass; the race tests switch it back on."""

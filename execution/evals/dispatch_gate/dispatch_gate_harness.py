@@ -113,6 +113,7 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
         # operator or a sibling test directory's autouse fixtures.
         mp.setenv("OPERATOR_NAME", "Eval Operator")
         mp.setenv("APIS_OPERATOR_LOGIN", "eval-operator")
+        mp.setenv("APIS_FLY_LEDGER_FILE", str(_tmp_ledger()))
 
         def _profile_read(method, path, body=None, **kwargs):
             if (method, path, body, kwargs) != (
@@ -141,6 +142,8 @@ def run_scenario(scenario: dict, base_task: dict, *, mutation: str = "none") -> 
 
         def _set_status(entity_id, status, **kw):
             obs["statuses"].append((entity_id, status, kw.get("reason")))
+            if kw.get("reason") is not None:
+                task["blocked_reason"] = kw["reason"]
             return True
 
         mp.setattr(apis, "set_task_status", _set_status)
