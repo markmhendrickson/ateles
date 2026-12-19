@@ -974,6 +974,20 @@ def test_missing_or_wrong_locale_profile_refuses_and_alerts(tmp_path, profile):
     assert hi.ALERT_NO_TZ in alerter.keys()
 
 
+def test_unreadable_locale_profile_refuses_and_alerts(tmp_path):
+    api = FakeWithings(api_payload(days=1))
+    alerter = FakeAlerter()
+
+    def unreadable():
+        raise OSError("synthetic locale read failure")
+
+    env = make_env(tmp_path, FakeNeotoma(), transport=api, alerter=alerter,
+                   locale_profile=unreadable)
+    assert hi.run(env, dry_run=False) == 1
+    assert api.refreshes == api.data_calls == 0
+    assert hi.ALERT_NO_TZ in alerter.keys()
+
+
 def test_body_existence_answer_that_fills_the_limit_is_refused():
     server = FakeNeotomaServer()
     stamp = "2026-03-01 07:30:00"
