@@ -3425,13 +3425,9 @@ async def _dispatch_task(
     """
     title = snapshot.get("title", "(untitled)")
     current_status = snapshot.get("status")
-    unreadable_fields = _unreadable_noowner_decision_fields(snapshot)
-    if unreadable_fields:
-        _report_unreadable_noowner_reread(
-            entity_id, f"the task's {_unreadable_field_phrase(unreadable_fields)}",
-            "no route/owner", notifier,
-        )
-        return
+    # Keep the existing guards ahead of decision-field validation. A malformed
+    # status cannot be normalized, and is reported after those guards run.
+    guard_status = current_status if isinstance(current_status, str) else None
     correction_lifecycle = None
     lifecycle_key = f"{trigger}-{release_key}" if release_key else trigger
     if gate_override and snapshot.get("task_type") == "existing_pr_correction":
@@ -3475,7 +3471,7 @@ async def _dispatch_task(
     # either as terminal would stop the dispatcher dispatching live work, which
     # is a larger outage than the queue noise this closes.
     #
-    if is_terminal(current_status):
+    if is_terminal(guard_status):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already terminal "
             f"(status={normalize_status(current_status)!r}, trigger={trigger}) "
@@ -3487,7 +3483,7 @@ async def _dispatch_task(
     # run's terminal provenance remains unresolved. Re-entering normal dispatch
     # here would repeat the completed effect; the watchdog owns reconciliation
     # of this state and never calls the executor for it.
-    if normalize_status(current_status) == TaskStatus.VERIFIED.value:
+    if normalize_status(guard_status) == TaskStatus.VERIFIED.value:
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} has a completed effect with "
             f"pending provenance (trigger={trigger}) — not dispatching"
@@ -3527,7 +3523,7 @@ async def _dispatch_task(
         trigger != "build_released"
         and not gate_override
         and snapshot.get("disposition") == build_delivery.DEFERRED_DISPOSITION
-        and normalize_status(current_status) == TaskStatus.PENDING.value
+        and normalize_status(guard_status) == TaskStatus.PENDING.value
     ):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is deferred behind a build and "
@@ -3551,7 +3547,7 @@ async def _dispatch_task(
     # which does not enter dispatch_task.
     if (
         not gate_override
-        and normalize_status(current_status) == TaskStatus.AWAITING_APPROVAL.value
+        and normalize_status(guard_status) == TaskStatus.AWAITING_APPROVAL.value
     ):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already held for operator "
@@ -3563,6 +3559,14 @@ async def _dispatch_task(
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} already has a detached run in "
             f"progress (trigger={trigger}) — not starting a second run"
+        )
+        return
+
+    unreadable_fields = _unreadable_noowner_decision_fields(snapshot)
+    if unreadable_fields:
+        _report_unreadable_noowner_reread(
+            entity_id, f"the task's {_unreadable_field_phrase(unreadable_fields)}",
+            "no route/owner", notifier,
         )
         return
 

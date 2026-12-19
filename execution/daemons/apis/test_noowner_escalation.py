@@ -633,7 +633,7 @@ def test_nonlist_tags_in_readback_keep_readable_state(monkeypatch, tags):
     n = _Notifier()
     _dispatch("ent_nonlist_readback", {"title": "Unknown work", "tags": []}, n)
     alert = _alert(n, "ent_nonlist_readback")
-    assert "read-back shows status is 'pending'; no blocked_reason recorded" in alert
+    assert "read-back shows status is 'pending', not blocked; no blocked_reason recorded" in alert
     _ledger_untouched()
 
 
