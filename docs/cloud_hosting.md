@@ -253,6 +253,12 @@ and `APIS_FLY_QUEUE_MAX_WAIT_SECONDS` (default 1800 seconds). Lens reviews
 and other jobs retain the ordinary queue limit. Invalid values disable Fly
 admission before a delivery token is minted. The task watchdog covers the
 longer queue wait before treating an in-flight build as stalled.
+Task-routed builds append a queue position and estimated wait from the last
+five completed runs to the task at
+entry and no more often than every ten minutes. After the wait, a fresh task
+read skips a build whose status or run identity changed. A queue timeout says
+how long it waited, its entry position, and that nothing ran; it remains a
+retryable refusal.
 
 Fly jobs may have their own execution timeout, `APIS_FLY_DISPATCH_TIMEOUT`
 (seconds), without widening `APIS_DISPATCH_TIMEOUT`, which every local run
@@ -476,28 +482,30 @@ reports the faulty bindings. Otherwise it makes one `GET` per requested login
 machine through the existing Machines client. The whole run, including
 cancelling unfinished reads and closing the client, ends within one 10-second
 deadline; a read still unfinished then reports `timed_out`. It takes no lease,
-starts, stops, updates or destroys nothing, and touches no ledger, executor or
-Neotoma record. It only calls the official Machines API base, so a configured
+starts, stops, updates or destroys nothing, and reads the local ledger without
+writing it. It touches no executor or Neotoma record. It only calls the official Machines API base, so a configured
 override is refused. The HTTP client's own loggers, including their child
 loggers, are silenced while it runs.
 
-The output is always one JSON object of at most 4 KiB:
+The output is always one JSON object of at most 16 KiB (schema version 2):
 
 - `machines`: per provider, `machine_state` (a Fly machine state, `absent` for
   an explicit 404, or `unknown`) and whether a run marker or any job config is
-  present (`true`/`false`, or `null` when it could not be read).
+  present (`true`/`false`, or `null` when it could not be read), the current
+  `run_id` when it has the runner's fixed shape, and `queued_count` plus up to
+  32 waiters with task ids and ages in seconds.
 - `errors`: per provider (or `null` for the whole command), a fixed `code` and,
   for an HTTP failure, its numeric status. The codes are `missing_configuration`,
   `invalid_configuration`, `missing_binding`, `invalid_binding`,
   `duplicate_binding`, `request_failed`, `malformed_response`,
   `unrecognized_state`, `timed_out`, `invalid_arguments`, `interrupted` and
-  `unexpected_error`. A well-formed machine whose state the command does not
+  `unexpected_error` and `queue_unavailable`. A well-formed machine whose state the command does not
   recognize reads `unknown` with `unrecognized_state`, not
   `malformed_response`: the response was fine, the state is new to the command.
-- `complete`: every requested machine was read. Exit 0 only when complete;
+- `complete`: every requested machine and the queue ledger were read. Exit 0 only when complete;
   otherwise exit 2.
 
-It never prints machine or app names, machine or run IDs, versions, files, env,
+It never prints machine or app names, machine IDs, versions, files, env,
 metadata, error text, URLs or argument values. A complete status is an
 observation, not a release: `stopped` with no job config does not mean the
 machine is free or may be reused, `absent` does not mean capacity is available,

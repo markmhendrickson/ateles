@@ -2166,6 +2166,7 @@ class SkillResult:
     # Fly refused or failed this attempt with nothing run (an eligibility,
     # cost, queue or claim refusal, or a launch that provably did not start).
     fly_nothing_launched: bool = False
+    fly_queue_skipped: bool = False
     # The host-wide Fly pause (fly_pause) refused this attempt: nothing ran,
     # here or on Fly. A structured signal that ends the whole dispatch BEFORE
     # any failure text is classified: no cooldown, no failover, no local run.
@@ -3386,6 +3387,7 @@ async def _run_skill_once(
     repository: str = "",
     local_fallback_check=None,
     fly_delivery: dict | None = None,
+    queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
 ) -> SkillResult:
@@ -4453,6 +4455,41 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
+            if fly_delivery is not None and task_entity_id:
+                from lib.daemon_runtime.gating import (  # noqa: PLC0415
+                    fetch_task_snapshot, fetch_task_snapshot_and_version,
+                )
+                from lib.daemon_runtime.task_lifecycle import (  # noqa: PLC0415
+                    set_task_field_if_version,
+                )
+
+                def queue_note(line: str, expected_version: str | None) -> str | None:
+                    # Written only if the task is still at the generation the
+                    # queued run holds: a task changed by anyone else refuses
+                    # the note, and that change is then seen before launch.
+                    if not expected_version:
+                        return None
+                    snapshot, version = fetch_task_snapshot_and_version(task_entity_id)
+                    if snapshot is None or version != expected_version:
+                        return None
+                    previous = snapshot.get("notes") or ""
+                    if not isinstance(previous, str):
+                        return None
+                    value = previous + ("\n" if previous else "") + line
+                    written = set_task_field_if_version(
+                        task_entity_id, "notes", value, expected_version=expected_version,
+                        handler="apis", key_suffix=f"fly-queue-{time.time_ns()}")
+                    if not written.ok or not written.version:
+                        return None
+                    saved = fetch_task_snapshot(task_entity_id)
+                    if not (isinstance(saved, dict) and saved.get("notes") == value):
+                        return None
+                    return written.version
+
+                _fly_job.task_id = task_entity_id
+                _fly_job.queue_read = lambda: fetch_task_snapshot_and_version(task_entity_id)
+                _fly_job.queue_note = queue_note
+                _fly_job.queue_expected = queue_task_snapshot
         except fly_runner.FlyIneligible as exc:
             _fly_reason = f"not eligible for Fly: {exc}"
             _fly_provider_specific = exc.provider_specific
@@ -4674,6 +4711,7 @@ async def _run_skill_once(
                         skill, False, None, "", "", error=msg, provider=provider,
                         cooled_until=exc.cooled_until, fly_run_id=_fly_job.run_id,
                         fly_nothing_launched=True,
+                        fly_queue_skipped=isinstance(exc, fly_runner.FlyQueuedSkip),
                         # Not for a forced Fly run (a delivery is one).
                         fly_claim_failover=(
                             not _fly_forced
@@ -5310,6 +5348,7 @@ async def run_skill(
     runner: str | None = None,
     repository: str = "",
     fly_delivery: dict | None = None,
+    queue_task_snapshot: dict | None = None,
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
@@ -5583,6 +5622,7 @@ async def run_skill(
             runner=runner,
             repository=repository,
             fly_delivery=fly_delivery,
+            queue_task_snapshot=queue_task_snapshot,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
@@ -6145,6 +6185,8 @@ async def _run_provider_attempts(
         # its text: no cooldown, no failover to another provider, no retry,
         # even when an infrastructure message resembles a provider failure.
         if result.remote_outcome_unknown:
+            return result
+        if result.fly_queue_skipped:
             return result
         # The host-wide Fly pause: a structured refusal, ended here BEFORE any
         # classification, so no reason text can cool or fail over a provider.
