@@ -2678,40 +2678,61 @@ def _conditional_recovery_write(task_id: str, expected_status: str,
     status as it was. A terminal or unreadable task is never written. True only
     when a final read-back shows every written value.
     """
+    return _conditional_write_sequence(task_id, expected_status, writes,
+                                       key_suffix) == "written"
+
+
+def _conditional_write_sequence(task_id: str, expected_status: str,
+                                writes: list[tuple[str, str]], key_suffix: str) -> str:
+    """One versioned write sequence: ``written``, ``refused`` or ``failed``.
+
+    The version is read once, with the expected status, and every later write
+    is conditioned on the version the previous committed write returned. A
+    committed write that returns no version ends the sequence as ``refused``:
+    the writer documents that a caller must stop there, and re-reading would
+    condition the next write on a state this sequence never validated.
+    ``refused`` (changed task, version conflict, lost version proof, read-back
+    mismatch) must not be retried; ``failed`` (an unreadable task or a write
+    that neither committed nor conflicted) proved nothing was replaced, so a
+    caller may start a new sequence, which re-reads and re-checks the status.
+    """
     if is_terminal(expected_status):
-        return False
-    version = None
-    for field, value in writes:
+        return "refused"
+    try:
+        snap, version = fetch_task_snapshot_and_version(task_id)
+    except Exception:  # noqa: BLE001 — unreadable: write nothing
+        return "failed"
+    if not isinstance(snap, dict) or not version:
+        return "failed"
+    if normalize_status(snap.get("status")) != expected_status:
+        log.warning("[%s] write to %s refused: the task no longer reads %s",
+                    DAEMON_NAME, task_id, expected_status)
+        return "refused"
+    for index, (field, value) in enumerate(writes):
         if not version:
-            try:
-                snap, version = fetch_task_snapshot_and_version(task_id)
-            except Exception:  # noqa: BLE001 — unreadable: write nothing further
-                return False
-            if (not isinstance(snap, dict) or not version
-                    or normalize_status(snap.get("status")) != expected_status):
-                log.warning("[%s] recovery write to %s refused: the task no longer reads %s",
-                            DAEMON_NAME, task_id, expected_status)
-                return False
+            log.warning("[%s] write sequence on %s stopped: a committed write "
+                        "returned no version", DAEMON_NAME, task_id)
+            return "refused"
         write = set_task_field_if_version(
             task_id, field, value, expected_version=version, handler=DAEMON_NAME,
             key_suffix=f"{key_suffix}-{field}")
         if not write.ok:
-            log.warning("[%s] recovery write of %s to %s refused or failed (conflict=%s)",
+            log.warning("[%s] write of %s to %s refused or failed (conflict=%s)",
                         DAEMON_NAME, field, task_id, write.conflict)
-            return False
+            return "refused" if write.conflict or index else "failed"
         version = write.version
     try:
         fresh = fetch_task_snapshot(task_id)
     except Exception:  # noqa: BLE001
-        return False
+        return "refused"
     if not isinstance(fresh, dict):
-        return False
+        return "refused"
     for field, value in writes:
         held = (normalize_status(fresh.get(field)) if field == "status"
                 else (fresh.get(field) or ""))
         if held != value:
-            return False
-    return True
+            return "refused"
+    return "written"
 
 
 # Settled delivery receipts whose runner reported that nothing was pushed
@@ -2720,10 +2741,32 @@ def _conditional_recovery_write(task_id: str, expected_status: str,
 _RECOVERY_NO_DELIVERY_STATUSES = frozenset({"not_delivered", "no_changes", "clone_failed"})
 
 
-def _task_receipts(doc: dict, task_id: str) -> list[dict]:
-    """Find all delivery receipts explicitly naming this exact task."""
-    return [entry for key, entry in doc["deliveries"].items()
-            if entry.get("task_id") == task_id or key.endswith(f"#task:{task_id}")]
+def _task_receipts(doc: dict, task_id: str) -> list[tuple[str, dict]]:
+    """Find all delivery receipts whose key or ``task_id`` names this task.
+
+    Either identifier is enough to be FOUND (a receipt that names the task in
+    one place could be its run); only ``_receipt_owned`` makes one PROOF.
+    """
+    return [(key, entry) for key, entry in doc["deliveries"].items()
+            if (isinstance(entry, dict) and entry.get("task_id") == task_id)
+            or str(key).endswith(f"#task:{task_id}")]
+
+
+def _receipt_owned(key: str, entry: dict, task_id: str, snapshot: dict) -> bool:
+    """A receipt is this task's only when every identifier it records agrees.
+
+    Its ``task_id`` must be exactly the task, and its key must be exactly the
+    key the spawn derives for this task (which carries the task's repository).
+    A missing, malformed or disagreeing identifier is not proof of anything.
+    """
+    if not isinstance(entry, dict) or entry.get("task_id") != task_id:
+        return False
+    try:
+        expected = _fly_receipt_key(snapshot, task_id)
+        return bool(expected) and (build_delivery.canonical_key(key)
+                                   == build_delivery.canonical_key(expected))
+    except Exception:  # noqa: BLE001 — underivable key: not proof
+        return False
 
 
 async def recover_stranded_tasks(notifier: Notifier) -> dict:
@@ -2783,8 +2826,15 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
         if len(receipts) > 1:
             counts["unknown"] += 1
             continue
-        receipt = receipts[0] if receipts else None
+        receipt = receipts[0][1] if receipts else None
         if receipt is not None:
+            if not _receipt_owned(receipts[0][0], receipt, task_id, fresh):
+                # A receipt that names this task in one place but records
+                # another task, key or repository proves nothing either way.
+                log.warning("[%s] receipt for %s has disagreeing identifiers; "
+                            "left as unknown", DAEMON_NAME, task_id)
+                counts["unknown"] += 1
+                continue
             run_id = receipt.get("run_id")
             if run_id in doc["in_flight"]:
                 # A reservation still in flight is a run whose settlement the
@@ -3419,27 +3469,37 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
 async def _write_dispatch_status(entity_id: str, status: TaskStatus, *,
                                  from_status: str | None, key_suffix: str,
                                  reason: str | None = None) -> bool:
-    """Bound and verify the two status writes which precede a child launch."""
+    """Bound and verify the two status writes which precede a child launch.
+
+    Each attempt is a versioned sequence (``_conditional_write_sequence``): it
+    writes only while the task still reads ``from_status`` at the version read
+    with it, so a task another worker moved during a backoff (to ``done``, say)
+    is never overwritten. A refused sequence stops at once: no further attempt
+    and no launch. Only an attempt that proved nothing was written is retried.
+    """
+    if from_status is None:
+        log.error("[%s] %s write for %s has no observed status to condition on; "
+                  "no run will start", DAEMON_NAME, status.value, entity_id)
+        return False
+    expected = normalize_status(getattr(from_status, "value", from_status))
+    writes = [("status", status.value)]
+    if reason is not None:
+        writes.append(("blocked_reason", reason))
     for attempt in range(3):
         if attempt:
             await asyncio.sleep(min(2 ** attempt, 4))
         try:
-            saved = await asyncio.to_thread(
-                set_task_status, entity_id, status, handler=DAEMON_NAME,
-                from_status=from_status, reason=reason, key_suffix=key_suffix)
-            fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+            outcome = await asyncio.to_thread(
+                _conditional_write_sequence, entity_id, expected, writes,
+                f"{key_suffix}-{status.value}-{attempt}")
         except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] %s status write/read failed for %s (%s)",
+            log.warning("[%s] %s status write failed for %s (%s)",
                         DAEMON_NAME, status.value, entity_id, type(exc).__name__)
-            continue
-        if saved and isinstance(fresh, dict) and normalize_status(fresh.get("status")) == status.value:
-            if reason is None or fresh.get("blocked_reason") == reason:
-                return True
-        if isinstance(fresh, dict):
-            observed = normalize_status(fresh.get("status"))
-            if is_terminal(observed) or (from_status is not None and observed not in
-                                          {normalize_status(from_status), status.value}):
-                break
+            outcome = "refused"
+        if outcome == "written":
+            return True
+        if outcome == "refused":
+            break
     log.error("[%s] could not verify %s status for %s; no run will start",
               DAEMON_NAME, status.value, entity_id)
     return False

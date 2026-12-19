@@ -189,7 +189,7 @@ def test_pushed_branch_is_done_only_after_a_matching_remote_head(world, monkeypa
 def test_failed_executing_write_prevents_a_launch(world, monkeypatch):
     row, _, _ = world
     row["status"] = "routed"
-    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: False)
+    monkeypatch.setattr(apis, "set_task_field_if_version", lambda *a, **k: FieldWrite(False))
     async def sleep(_):
         pass
     monkeypatch.setattr(apis.asyncio, "sleep", sleep)
@@ -310,13 +310,154 @@ def test_task_already_terminal_at_write_time_is_never_moved(world, monkeypatch):
 
 
 def test_status_write_that_does_not_read_back_prevents_a_launch(world, monkeypatch):
-    """``set_task_status`` reports success but the read-back shows another status."""
+    """The write reports success but the read-back shows another status."""
     row, _, _ = world
     row["status"] = "routed"
-    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: True)  # nothing persisted
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: FieldWrite(True, version="v9"))  # nothing persisted
     async def sleep(_):
         pass
     monkeypatch.setattr(apis.asyncio, "sleep", sleep)
     assert not asyncio.run(apis._write_dispatch_status(
         TASK, TaskStatus.EXECUTING, from_status="routed", key_suffix="synthetic"))
     assert row["status"] == "routed"
+
+
+def _no_sleep(monkeypatch):
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(apis.asyncio, "sleep", sleep)
+    return sleeps
+
+
+def test_prelaunch_write_is_conditional_and_reads_back(world, monkeypatch):
+    row, writes, _ = world
+    row["status"] = "routed"
+    _no_sleep(monkeypatch)
+    assert asyncio.run(apis._write_dispatch_status(
+        TASK, TaskStatus.EXECUTING, from_status="routed", key_suffix="synthetic"))
+    assert row["status"] == "executing" and writes == [("status", "executing")]
+
+
+@pytest.mark.parametrize("target,observed", [(TaskStatus.EXECUTING, "routed"),
+                                             (TaskStatus.ROUTED, "pending")])
+def test_task_completed_during_prelaunch_backoff_is_never_reopened(world, monkeypatch,
+                                                                   target, observed):
+    """A failed attempt, then another worker completes the task during the backoff:
+    the retry must not overwrite ``done``, and no launch may follow."""
+    row, writes, _ = world
+    row["status"] = observed
+    real_write = apis.set_task_field_if_version
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return FieldWrite(False)  # transport failure: nothing written
+        return real_write(*args, **kwargs)
+
+    async def complete_during_backoff(_):
+        row["status"] = "done"
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", fail_once)
+    monkeypatch.setattr(apis.asyncio, "sleep", complete_during_backoff)
+    assert not asyncio.run(apis._write_dispatch_status(
+        TASK, target, from_status=observed, key_suffix="synthetic"))
+    assert row["status"] == "done" and writes == [] and len(attempts) == 1
+
+
+def test_prelaunch_version_conflict_stops_without_retry(world, monkeypatch):
+    row, writes, _ = world
+    row["status"] = "routed"
+    sleeps = _no_sleep(monkeypatch)
+    calls = []
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: calls.append(1) or FieldWrite(False, conflict=True))
+    assert not asyncio.run(apis._write_dispatch_status(
+        TASK, TaskStatus.EXECUTING, from_status="routed", key_suffix="synthetic"))
+    assert len(calls) == 1 and sleeps == [] and row["status"] == "routed"
+
+
+def test_prelaunch_write_without_observed_status_writes_nothing(world, monkeypatch):
+    row, writes, _ = world
+    row["status"] = "routed"
+    _no_sleep(monkeypatch)
+    assert not asyncio.run(apis._write_dispatch_status(
+        TASK, TaskStatus.EXECUTING, from_status=None, key_suffix="synthetic"))
+    assert writes == [] and row["status"] == "routed"
+
+
+def test_routed_write_stops_when_a_committed_write_returns_no_version(world, monkeypatch):
+    """The routed write that also clears a hold reason is a two-write sequence; a
+    committed status write with no version must end it, not re-read and continue."""
+    row, writes, _ = world
+    row["status"] = "awaiting_approval"
+    row["blocked_reason"] = "held"
+    sleeps = _no_sleep(monkeypatch)
+
+    def no_version(task_id, field, value, *, expected_version, **kwargs):
+        row[field] = value
+        writes.append((field, value))
+        return FieldWrite(True, version=None)
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", no_version)
+    assert not asyncio.run(apis._write_dispatch_status(
+        TASK, TaskStatus.ROUTED, from_status="awaiting_approval", reason="",
+        key_suffix="synthetic"))
+    assert writes == [("status", "routed")] and row["blocked_reason"] == "held"
+    assert sleeps == []
+
+
+def test_recovery_sequence_stops_when_a_committed_write_returns_no_version(world, monkeypatch):
+    """A later write is never conditioned on a re-read made after the version proof
+    was lost, even when the task still reads ``executing``."""
+    row, writes, ledger = world
+    ledger["deliveries"]["owner/repo#task:" + TASK] = {
+        "task_id": TASK, "status": "opened", "run_id": "fly-done", "pr_number": 42,
+        "pr_url": "https://github.com/owner/repo/pull/42", "readback": "passed"}
+
+    def no_version(task_id, field, value, *, expected_version, **kwargs):
+        row[field] = value
+        writes.append((field, value))
+        return FieldWrite(True, version=None)
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", no_version)
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["done"] == 0 and counts["unknown"] == 1
+    assert [f for f, _ in writes] == ["result"] and row["status"] == "executing"
+
+
+@pytest.mark.parametrize("key,entry_task", [
+    ("owner/repo#task:" + TASK, "ent_another_task"),      # key names us, receipt another task
+    ("owner/repo#task:" + TASK, None),                      # receipt records no task
+    ("other/repo#task:" + TASK, TASK),                      # another repository's key
+    ("owner/repo#task:ent_another_task", TASK),             # key for another task
+    ("owner/repo#7", TASK),                                 # issue key this task does not derive
+])
+def test_receipt_with_disagreeing_identifiers_is_not_delivery_proof(world, key, entry_task):
+    row, writes, ledger = world
+    entry = {"status": "opened", "run_id": "fly-other", "pr_number": 42,
+             "pr_url": "https://github.com/owner/repo/pull/42", "readback": "passed"}
+    if entry_task is not None:
+        entry["task_id"] = entry_task
+    ledger["deliveries"][key] = entry
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["done"] == 0 and counts["requeued"] == 0 and counts["unknown"] == 1
+    assert writes == [] and row["status"] == "executing"
+
+
+@pytest.mark.parametrize("entry_task", ["ent_another_task", None])
+def test_receipt_with_disagreeing_identifiers_never_proves_a_branch(world, monkeypatch,
+                                                                    entry_task):
+    row, writes, ledger = world
+    entry = {"status": "pr_failed", "run_id": "fly-x", "branch": "b", "commit": "c" * 40}
+    if entry_task:
+        entry["task_id"] = entry_task
+    ledger["deliveries"]["owner/repo#task:" + TASK] = entry
+    monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch",
+                        lambda **kw: pytest.fail("a foreign receipt was used as proof"))
+    counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
+    assert counts["unknown"] == 1 and writes == [] and row["status"] == "executing"
