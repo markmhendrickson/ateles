@@ -4988,7 +4988,7 @@ def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r
         assert (method, path) == ("POST", "/entities/query")
         if error:
             raise TimeoutError("lookup timed out")
-        rows = [{"snapshot": {"repository": repo, "pr_number": pr,
+        rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
                               "tags": ["private-review"]}}] if flagged else []
         return {"entities": rows, "total": len(rows)}
 
@@ -5009,6 +5009,24 @@ def test_post_verdict_posts_nothing_on_a_flagged_or_unknown_pr(monkeypatch, flag
         hlr.post_verdict(repo="o/r", pr=1, verdict_text=SIGNED_OFF_VERDICT)
     expected = private_review.PRIVATE if flagged else private_review.UNKNOWN
     assert caught.value.answer.status == expected
+
+
+@pytest.mark.parametrize("bad_pr", [True, 1.0, None, "12 ", ["12"], 10**30])
+def test_post_verdict_withholds_a_malformed_flag_hidden_by_server_filter(monkeypatch, bad_pr):
+    from lib.daemon_runtime import private_review
+
+    def request(method, path, body=None, **_kw):
+        assert (method, path) == ("POST", "/entities/query")
+        row = {"entity_id": "ent_flag", "snapshot": {
+            "repository": "o/r", "pr_number": bad_pr, "tags": ["private-review"]}}
+        rows = [row] if "snapshot_filters" not in body else []
+        return {"entities": rows, "total": len(rows)}
+
+    monkeypatch.setattr(private_review, "_default_request", request)
+    monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
+    with pytest.raises(hlr.PrivateReviewWithheld) as caught:
+        hlr.post_verdict(repo="o/r", pr=12, verdict_text=SIGNED_OFF_VERDICT)
+    assert caught.value.answer.status == private_review.UNKNOWN
 
 
 def test_post_verdict_flag_on_another_pr_does_not_apply(monkeypatch):
@@ -5042,7 +5060,7 @@ def _flag_sequence(answers, *, repo="o/r", pr=1):
             raise TimeoutError("lookup timed out")
         if answer == "incomplete":
             return {"entities": []}
-        rows = [{"snapshot": {"repository": repo, "pr_number": pr,
+        rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
                               "tags": ["private-review"]}}] if answer is True else []
         return {"entities": rows, "total": len(rows)}
 

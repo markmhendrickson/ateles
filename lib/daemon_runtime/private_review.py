@@ -13,9 +13,9 @@ Repository identity. GitHub resolves ``Owner/App`` and ``owner/app`` to the
 same pull request, so the flag is keyed on ONE normalized spelling: lowercase
 ``owner/name`` (`normalize_repository`). The lookup does not filter on
 ``repository`` server-side (an exact ``eq`` would miss a flag stored in another
-case); it asks for every task with this PR number and compares each row's
-normalized repository locally. A stored repository that does not normalize is a
-malformed row: UNKNOWN.
+case); it reads task pages without snapshot filters and compares each row's
+normalized repository and PR number locally. A stored repository that does not
+normalize is a malformed row: UNKNOWN.
 
 The answer has three values, and only one of them allows posting:
 
@@ -24,8 +24,8 @@ The answer has three values, and only one of them allows posting:
   stub `post_lens_verdict.py` composes from structured values.
 * ``unknown`` — the lookup could not be completed: no Neotoma configuration,
   an HTTP or transport error, a timeout, a truncated or malformed result, a
-  result with no completeness signal (neither an integer ``total`` equal to the
-  rows returned nor ``has_more: false``)
+  result with no completeness signal (neither a consistent integer ``total``
+  nor ``has_more: false``)
   (including a non-string cursor, or a row whose repository is not a string or
   whose PR number is not a strict integer), or a matching task whose tags are
   not a list of strings. Post NOTHING.
@@ -74,9 +74,14 @@ PUBLIC = "public"
 PRIVATE = "private"
 UNKNOWN = "unknown"
 
-# Far above the number of tasks one PR carries; a result this long is read as
-# possibly truncated, never as complete.
+# Neotoma's query page size. A full page needs a continuation or a total that
+# proves the read complete.
 QUERY_LIMIT = 100
+# An unbounded or cyclic continuation must never keep a posting path waiting.
+MAX_QUERY_PAGES = 500
+# Above JSON's interoperable integer range, a numeric identity is not safe to
+# compare across the Neotoma and GitHub surfaces.
+MAX_PR_NUMBER = 2**53 - 1
 LOOKUP_TIMEOUT_SECONDS = 15.0
 
 SHA256_FINDING_PREFIX = "private-review-sha256:"
@@ -130,26 +135,11 @@ def normalize_repository(repo: object) -> str | None:
 
 
 def flag_query(repo: str, pr: int) -> dict:
-    """The one ``/entities/query`` body that finds a PR's flag tasks.
-
-    No server-side ``repository`` filter: an exact match there would miss a flag
-    stored in a different case. Every task naming this PR number is returned and
-    `answer_from_response` compares each row's normalized repository.
-
-    ``pr_number`` is asked for in both the integer and the string spelling so
-    that a flag stored as a string is returned, and then read as UNKNOWN by
-    `answer_from_response` (which accepts only a strict integer) rather than
-    missed and read as public. The server's filter only narrows the read; every
-    row is re-checked exactly, so a looser server-side match cannot flag a
-    different PR.
-    """
+    """Unfiltered task query; no server predicate may hide a malformed flag."""
     return {
         "entity_type": "task",
         "include_snapshots": True,
         "limit": QUERY_LIMIT,
-        "snapshot_filters": {
-            "pr_number": {"op": "in", "value": [pr, str(pr)]},
-        },
     }
 
 
@@ -165,14 +155,7 @@ def snapshot_of(row: object) -> dict | None:
 
 
 def _query_row_snapshot(row: object) -> dict | None:
-    """The field map of one flag-query row, or None when the row is not a
-    well-formed task row.
-
-    Stricter than `snapshot_of`: the query asks for snapshots, so a row with
-    no ``snapshot`` object, or whose snapshot lacks a string ``repository``
-    or a strict-integer ``pr_number``, is a read that did not
-    complete. It must never be read as "this task is not a flag", which would
-    answer public."""
+    """The field map of a query row, or None when the snapshot is unreadable."""
     if not isinstance(row, dict):
         return None
     snap = row.get("snapshot")
@@ -182,11 +165,19 @@ def _query_row_snapshot(row: object) -> dict | None:
         snap = snap["snapshot"]
         if not isinstance(snap, dict):
             return None
-    if not isinstance(snap.get("repository"), str):
-        return None
-    if not is_strict_int(snap.get("pr_number")):
-        return None
     return snap
+
+
+def _unrelated_task(snap: dict) -> bool:
+    """A task with no flag identity and valid non-flag tags cannot flag a PR."""
+    tags = snap.get("tags", [])
+    return (
+        "repository" not in snap
+        and "pr_number" not in snap
+        and isinstance(tags, list)
+        and all(isinstance(tag, str) for tag in tags)
+        and PRIVATE_REVIEW_TAG not in tags
+    )
 
 
 def is_strict_int(value: object) -> bool:
@@ -194,12 +185,16 @@ def is_strict_int(value: object) -> bool:
     return type(value) is int
 
 
+def _valid_pr_number(value: object) -> bool:
+    return is_strict_int(value) and 1 <= value <= MAX_PR_NUMBER
+
+
 def _pr_matches(value: object, pr: int) -> bool:
     """An exact PR-number match on a value read back from Neotoma.
 
     ``True == 1`` and ``1.0 == 1`` in Python, and ``"1"`` is the same number
     to a reader, so each is refused rather than compared."""
-    return is_strict_int(value) and is_strict_int(pr) and value == pr
+    return _valid_pr_number(value) and _valid_pr_number(pr) and value == pr
 
 
 def answer_from_response(repo: str, pr: int, data: object) -> Answer:
@@ -226,7 +221,7 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         # Neither an integer total nor an explicit has_more: false. Nothing says
         # these rows are all of them, so "no flag among them" proves nothing.
         return Answer(UNKNOWN, "flag lookup result carries no completeness signal")
-    if len(rows) >= QUERY_LIMIT:
+    if len(rows) >= QUERY_LIMIT and total is None:
         return Answer(UNKNOWN, "flag lookup result may be truncated")
     want = normalize_repository(repo)
     if want is None:
@@ -239,9 +234,13 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         snap = _query_row_snapshot(row)
         if snap is None:
             return Answer(UNKNOWN, "flag lookup returned a malformed row")
+        if _unrelated_task(snap):
+            continue
         stored = normalize_repository(snap.get("repository"))
         if stored is None:
             return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
+        if not _valid_pr_number(snap.get("pr_number")):
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed PR number")
         tags = snap.get("tags")
         if tags is None:
             tags = []
@@ -261,14 +260,90 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
     repo = normalize_repository(repo)
     if repo is None:
         return Answer(UNKNOWN, "repository is not owner/name")
-    if not is_strict_int(pr) or pr < 1:
+    if not _valid_pr_number(pr):
         return Answer(UNKNOWN, "PR number is not a positive integer")
     call = request or _default_request
-    try:
-        data = call("POST", "/entities/query", flag_query(repo, pr))
-    except Exception as exc:  # noqa: BLE001 — any failure is unknown, never public
-        return Answer(UNKNOWN, f"flag lookup failed ({type(exc).__name__})")
-    return answer_from_response(repo, pr, data)
+    rows: list = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    expected_total: int | None = None
+    page_count = 0
+    while True:
+        page_count += 1
+        if page_count > MAX_QUERY_PAGES:
+            return Answer(UNKNOWN, "flag lookup exceeded the page budget")
+        body = flag_query(repo, pr)
+        if cursor is not None:
+            body["cursor"] = cursor
+        try:
+            data = call("POST", "/entities/query", body)
+        except Exception as exc:  # noqa: BLE001 — any failed page is unknown
+            return Answer(UNKNOWN, f"flag lookup failed ({type(exc).__name__})")
+        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+            return Answer(UNKNOWN, "flag lookup returned a malformed page")
+        page = data["entities"]
+        if len(page) > QUERY_LIMIT or (
+            data.get("truncated") is not None and data["truncated"] is not False
+        ):
+            return Answer(UNKNOWN, "flag lookup returned a truncated page")
+        if data.get("complete") is not None and data["complete"] is not True:
+            return Answer(UNKNOWN, "flag lookup returned an incomplete page")
+        total = data.get("total")
+        if total is not None:
+            if (
+                type(total) is not int
+                or total < 0
+                or (expected_total is not None and total != expected_total)
+            ):
+                return Answer(UNKNOWN, "flag lookup returned an inconsistent total")
+            expected_total = total
+        has_more = data.get("has_more")
+        if has_more is not None and type(has_more) is not bool:
+            return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
+        next_cursor = data.get("next_cursor")
+        if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
+            return Answer(UNKNOWN, "flag lookup returned a malformed cursor")
+        if has_more is False and next_cursor is not None:
+            return Answer(UNKNOWN, "flag lookup continuation disagrees with has_more")
+        for row in page:
+            if not isinstance(row, dict) or row.get("entity_type", "task") != "task":
+                return Answer(UNKNOWN, "flag lookup returned a non-task row")
+            snap = _query_row_snapshot(row)
+            if snap is None:
+                return Answer(UNKNOWN, "flag lookup returned a malformed row")
+            if not _unrelated_task(snap):
+                if (
+                    normalize_repository(snap.get("repository")) is None
+                    or not _valid_pr_number(snap.get("pr_number"))
+                ):
+                    return Answer(UNKNOWN, "flag lookup returned a malformed flag identity")
+                tags = snap.get("tags", [])
+                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                    return Answer(UNKNOWN, "flag lookup returned a malformed tags field")
+            row_id = row.get("entity_id")
+            if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
+                return Answer(UNKNOWN, "flag lookup returned a missing or repeated row identity")
+            seen_ids.add(row_id)
+        rows.extend(page)
+        if expected_total is not None and len(rows) > expected_total:
+            return Answer(UNKNOWN, "flag lookup returned more rows than total")
+        more_by_total = expected_total is not None and len(rows) < expected_total
+        if has_more is not None and expected_total is not None and has_more != more_by_total:
+            return Answer(UNKNOWN, "flag lookup continuation disagrees with total")
+        if next_cursor is not None and expected_total is not None and not more_by_total:
+            return Answer(UNKNOWN, "flag lookup cursor exceeds total")
+        more = has_more is True or more_by_total or next_cursor is not None
+        if not more:
+            if expected_total is None and has_more is not False:
+                return Answer(UNKNOWN, "flag lookup has no completeness signal")
+            if len(page) == QUERY_LIMIT and expected_total is None:
+                return Answer(UNKNOWN, "flag lookup may be truncated")
+            return answer_from_response(repo, pr, {"entities": rows, "total": len(rows)})
+        if next_cursor is None or next_cursor in seen_cursors or not page:
+            return Answer(UNKNOWN, "flag lookup continuation is missing or repeated")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
 
 
 # ── the private record ─────────────────────────────────────────────────────
@@ -330,7 +405,7 @@ def store_private_verdict(
     repo = normalize_repository(repo)
     if repo is None:
         raise PrivateReviewError("repository is not owner/name")
-    if not is_strict_int(pr) or pr < 1:
+    if not _valid_pr_number(pr):
         raise PrivateReviewError("PR number is not a positive integer")
     if not isinstance(head, str) or not _SHA40_RE.match(head):
         raise PrivateReviewError("head is not a full 40-hex commit SHA")

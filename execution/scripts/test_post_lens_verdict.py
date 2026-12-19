@@ -579,9 +579,10 @@ class _Neotoma:
 
     def __init__(self, client=None, *, flag_pr=PR, flag_error=False, store_result=None,
                  readback_content=None, flag_repo=REPO, flag_sequence=None,
-                 completeness=None):
+                 completeness=None, flag_row_present=False):
         self.client = client
         self.flag_pr = flag_pr
+        self.flag_row_present = flag_row_present
         self.flag_repo = flag_repo
         # One flag_pr value per lookup, in order (the last repeats): a flag
         # that changes between the first read and the read at the sink.
@@ -605,11 +606,16 @@ class _Neotoma:
                 flag_pr = self.flag_sequence.pop(0) if len(self.flag_sequence) > 1 else self.flag_sequence[0]
             if flag_pr == "error":
                 raise TimeoutError("lookup timed out")
-            rows = [] if flag_pr is None else [{
+            rows = [] if flag_pr is None and not self.flag_row_present else [{
                 "entity_id": "ent_flag",
                 "snapshot": {"repository": self.flag_repo, "pr_number": flag_pr,
                              "tags": ["private-review"]},
             }]
+            if body is not None and "snapshot_filters" in body:
+                # The old PR-number predicate hid malformed flag identities.
+                allowed = body["snapshot_filters"].get("pr_number", {}).get("value", [])
+                if str(flag_pr) not in {str(value) for value in allowed}:
+                    rows = []
             if self.completeness is not None:
                 return {"entities": rows, **self.completeness}
             return {"entities": rows, "total": len(rows)}
@@ -640,12 +646,16 @@ def _evaluate(comments):
     ))
 
 
-@pytest.mark.parametrize("flag_pr", [str(PR), float(PR)], ids=["str", "float"])
+@pytest.mark.parametrize(
+    "flag_pr", [True, 1.0, None, "12 ", ["12"], 10**30, str(PR), float(PR)],
+    ids=["bool", "float-one", "none", "padded", "list", "huge", "str", "float-pr"],
+)
 def test_a_flag_whose_pr_number_is_not_a_strict_integer_posts_nothing(monkeypatch, tmp_path, flag_pr):
     """A flag stored in an unexpected shape is UNKNOWN, never public: nothing
     reaches GitHub and nothing is stored."""
     client = _Client()
-    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=flag_pr))
+    neotoma = _with_neotoma(
+        monkeypatch, _Neotoma(client, flag_pr=flag_pr, flag_row_present=True))
     assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
     assert client.writes == []
     assert neotoma.stored is None

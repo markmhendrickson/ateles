@@ -70,7 +70,7 @@ def test_only_an_exact_match_flags(row):
     assert _answer([row]).status == pr_mod.PUBLIC
 
 
-def test_query_asks_for_both_pr_number_spellings():
+def test_query_has_no_snapshot_filter_that_can_hide_a_malformed_flag():
     seen = []
 
     def request(method, path, body=None, **_kw):
@@ -81,11 +81,9 @@ def test_query_asks_for_both_pr_number_spellings():
     method, path, body = seen[0]
     assert (method, path) == ("POST", "/entities/query")
     assert body["entity_type"] == "task"
-    filters = body["snapshot_filters"]
-    # No server-side repository filter: an exact match there would miss a
-    # flag stored in another case. Repository is compared locally, normalized.
-    assert "repository" not in filters
-    assert filters["pr_number"] == {"op": "in", "value": [PR, str(PR)]}
+    assert "snapshot_filters" not in body
+    assert "search" not in body
+    assert "status" not in body
 
 
 # ── repository identity: one normalized spelling ────────────────────────────
@@ -195,7 +193,6 @@ def test_truncated_or_malformed_result_is_unknown(data):
         {"entity_id": "ent_flag", "snapshot": {"pr_number": PR, "tags": ["private-review"]}},
         {"entity_id": "ent_flag", "snapshot": {"repository": REPO, "tags": ["private-review"]}},
         {"entity_id": "ent_flag", "snapshot": {"repository": None, "pr_number": PR}},
-        {"entity_id": "ent_flag", "snapshot": {}},
     ],
 )
 def test_a_row_without_a_well_formed_snapshot_is_unknown(row):
@@ -208,6 +205,11 @@ def test_a_row_without_a_well_formed_snapshot_is_unknown(row):
 
 def test_a_malformed_row_among_well_formed_ones_is_unknown():
     assert _answer([_task(tags=("other",)), {"entity_id": "x"}]).status == pr_mod.UNKNOWN
+
+
+def test_an_ordinary_task_without_flag_fields_is_not_a_flag():
+    row = {"entity_id": "ordinary", "snapshot": {"title": "other work", "tags": []}}
+    assert _answer([row]).status == pr_mod.PUBLIC
 
 
 def test_well_formed_rows_keep_their_answer():
@@ -249,9 +251,9 @@ def test_empty_tags_on_a_matching_task_is_public():
 
 @pytest.mark.parametrize(
     "pr_number",
-    [True, False, 12.0, None, [12], {"n": 12}, "12", "120", "012", " 12"],
+    [True, False, 12.0, None, [12], {"n": 12}, "12", "120", "012", " 12", 10**30],
     ids=["true", "false", "float", "none", "list", "dict", "str", "str-near",
-         "str-zero", "str-space"],
+         "str-zero", "str-space", "huge"],
 )
 def test_malformed_pr_number_is_unknown(pr_number):
     """A PR number that is not a strict integer cannot be compared with
@@ -280,7 +282,72 @@ def test_an_absent_next_cursor_keeps_the_answer(cursor):
 
 def test_flag_found_among_unrelated_rows():
     rows = [_task(tags=("other",)), _task(repo="x/y"), _task()]
+    for i, row in enumerate(rows):
+        row["entity_id"] = f"ent_{i}"
     assert _answer(rows).status == pr_mod.PRIVATE
+
+
+@pytest.mark.parametrize("bad_pr", [True, 1.0, None, "12 ", ["12"], 10**30])
+def test_server_filter_cannot_turn_a_malformed_flag_into_public(bad_pr):
+    row = _task(pr=bad_pr)
+
+    def request(method, path, body=None, **_kw):
+        # Neotoma applies text snapshot filters before returning rows. This
+        # models a flag that the old PR-number predicate hid entirely.
+        rows = [row] if "snapshot_filters" not in body else []
+        return {"entities": rows, "total": len(rows)}
+
+    answer = pr_mod.private_review_status(REPO, PR, request=request)
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def _paged_request(second):
+    first = [_task(repo=REPO, pr=PR + i + 1, tags=("other",))
+             for i in range(pr_mod.QUERY_LIMIT)]
+    for i, row in enumerate(first):
+        row["entity_id"] = f"ent_{i}"
+
+    def request(method, path, body=None, **_kw):
+        assert "snapshot_filters" not in body
+        if "cursor" not in body:
+            return {"entities": first, "total": 101, "has_more": True,
+                    "next_cursor": "page-2"}
+        assert body["cursor"] == "page-2"
+        if isinstance(second, Exception):
+            raise second
+        return second
+
+    return request
+
+
+@pytest.mark.parametrize("second", [TimeoutError("page failed"),
+                                  {"entities": [], "total": 101, "has_more": False},
+                                  {"entities": [_task(pr=PR + 101, tags=("other",))],
+                                   "total": 101, "truncated": True}])
+def test_second_page_failure_or_truncation_is_unknown(second):
+    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.UNKNOWN
+
+
+def test_missing_next_page_cursor_is_unknown():
+    rows = [_task(pr=PR + i + 1, tags=("other",))
+            for i in range(pr_mod.QUERY_LIMIT)]
+    for i, row in enumerate(rows):
+        row["entity_id"] = f"ent_{i}"
+    data = {"entities": rows, "total": len(rows) + 1, "has_more": True}
+    assert pr_mod.private_review_status(
+        REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
+
+
+def test_complete_pages_with_only_valid_nonmatching_rows_are_public():
+    second = {"entities": [_task(pr=PR + 101, tags=("other",))],
+              "total": 101, "has_more": False}
+    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PUBLIC
+
+
+def test_matching_private_flag_on_second_page_is_private():
+    second = {"entities": [_task()], "total": 101, "has_more": False}
+    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PRIVATE
 
 
 @pytest.mark.parametrize(
