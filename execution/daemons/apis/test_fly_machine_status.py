@@ -350,6 +350,21 @@ def test_any_bad_binding_stops_a_multi_provider_run_before_any_request(
     assert_no_leak(out, err, logs)
 
 
+def test_plural_binding_sharing_a_machine_flags_only_the_sharing_providers(
+    env, capsys, caplog, monkeypatch
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,aaaa1111")
+    fake = Fake({mid: _machine(mid) for mid in (*IDS.values(), "m-one")})
+    exit_code, out, err, logs = run(capsys, caplog, [], fake)
+    doc = envelope(out)
+    assert exit_code == 2 and fake.requests == []
+    assert doc["errors"] == [
+        {"provider": p, "code": "duplicate_binding", "http_status": None}
+        for p in ("claude", "codex")
+    ]
+
+
 def _fake_macaroon():
     # Built at runtime so no literal looks like a real secret.
     return "FlyV1 " + ",".join("fm2_" + "x" * 6 + str(i) for i in range(2))

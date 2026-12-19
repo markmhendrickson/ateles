@@ -253,9 +253,16 @@ def _binding_problem(config: fly_runner.FlyConfig, provider: str) -> str:
     ids = fly_runner.login_machine_ids(value)
     if not 1 <= len(ids) <= 8 or any(not _MACHINE_ID_RE.fullmatch(mid) for mid in ids):
         return INVALID_BINDING
-    all_ids = [mid for value in config.login_machines.values()
-               for mid in fly_runner.login_machine_ids(value)]
-    return DUPLICATE_BINDING if len(set(all_ids)) != len(all_ids) else ""
+    # A machine listed twice in this binding, or also bound to another
+    # provider, is a duplicate for this provider only.
+    other_ids = {
+        mid
+        for p, other in config.login_machines.items()
+        if p != provider
+        for mid in fly_runner.login_machine_ids(other)
+    }
+    shared = len(set(ids)) != len(ids) or any(mid in other_ids for mid in ids)
+    return DUPLICATE_BINDING if shared else ""
 
 
 def _failure_code(exc: BaseException) -> tuple[str, int | None]:
