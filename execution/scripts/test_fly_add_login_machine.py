@@ -217,3 +217,192 @@ def test_create_counts_its_own_launches_against_next_invocation(setup, monkeypat
     assert helper.main(args, access=setup) == 0
     assert helper.main(args, access=setup) == 1
     assert len([item for item in setup.made if item[0] == "machine"]) == 1
+
+
+def _login_ready(setup):
+    for key in ("env", "files", "metadata"):
+        setup.source["config"].pop(key)
+
+
+def _fake_ssh(token, seen, auth_rc=0):
+    def fake(config, mid, command, data=b""):
+        seen.append((mid, command, data))
+        if data:
+            return subprocess.CompletedProcess([], 0, b"", b"")
+        if "os.stat" in command:
+            return subprocess.CompletedProcess([], 0, f"600:{len(token)}\n".encode(), b"")
+        return subprocess.CompletedProcess([], auth_rc, b"", b"")
+    return fake
+
+
+@pytest.mark.parametrize("argv", [
+    ["plan", "--provider", "claude", "--count", "1"],
+    ["create", "--provider", "claude", "--count", "1", "--yes"],
+    ["login", "--provider", "claude", "--machine", "new1"],
+])
+def test_changed_api_base_refuses_every_command_and_sends_nothing(setup, monkeypatch, capsys, argv):
+    monkeypatch.setenv("APIS_FLY_API_BASE", "https://elsewhere.example/v1")
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: pytest.fail("must not prompt"))
+    assert helper.main(argv, access=setup) == 1
+    assert not setup.reads and not setup.made and not setup.calls
+    assert "APIS_FLY_API_BASE is not the Fly Machines API; nothing was sent" in capsys.readouterr().err
+
+
+def test_failed_auth_verification_exits_nonzero_with_next_step(setup, monkeypatch, capsys, caplog):
+    _login_ready(setup)
+    token = "private-oauth-token"
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: token)
+    seen = []
+    monkeypatch.setattr(helper, "ssh", _fake_ssh(token, seen, auth_rc=1))
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
+    captured = capsys.readouterr()
+    assert "claude auth status: failed" in captured.out
+    assert ("rerun login; do not add this machine id to APIS_FLY_CLAUDE_MACHINE_IDS"
+            in captured.err)
+    assert setup.calls == HELD_LOGIN
+    auth_command = seen[2][1]
+    assert seen[2][2] == b"" and "CLAUDE_CODE_OAUTH_TOKEN" in auth_command
+    for text in (captured.out, captured.err, caplog.text, repr(seen[1:]), seen[0][1]):
+        assert token not in text
+
+
+def test_remote_auth_passes_stored_token_only_in_child_env(tmp_path):
+    token = "private-oauth-token"
+    token_file = tmp_path / "oauth_token"
+    token_file.write_text(token + "\n")
+    record = tmp_path / "record"
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text("#!/usr/bin/env python3\nimport os, sys\n"
+                    f"open({str(record)!r}, 'w').write(repr(sys.argv) + '|' + "
+                    "os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', ''))\n")
+    fake.chmod(0o755)
+    script = helper.REMOTE_AUTH.replace(repr(helper.fly_runner.CLAUDE_TOKEN_FILE), repr(str(token_file)))
+    child_path = {"PATH": f"{fake.parent}:{os.path.dirname(helper.sys.executable)}:/usr/bin:/bin"}
+    result = subprocess.run([helper.sys.executable, "-c", script], env=child_path,
+                            capture_output=True, check=False)
+    assert result.returncode == 0
+    assert token not in (result.stdout + result.stderr).decode()
+    argv, child_token = record.read_text().split("|")
+    assert child_token == token and token not in argv
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["create", "--provider", "claude", "--count", "1"], "create requires --yes"),
+    (["create", "--provider", "claude", "--count", "0", "--yes"], "count must be between 1 and 4"),
+    (["create", "--provider", "claude", "--count", "5", "--yes"], "count must be between 1 and 4"),
+])
+def test_refusals_print_their_own_message(setup, capsys, argv, message):
+    assert helper.main(argv, access=setup) == 1
+    assert f"Fly login helper failed: {message}" in capsys.readouterr().err
+    assert not setup.made
+
+
+def test_cap_and_budget_messages_say_nothing_was_consumed(setup, monkeypatch, capsys):
+    monkeypatch.setenv("APIS_FLY_MAX_MACHINES_PER_DAY", "1")
+    assert helper.main(["create", "--provider", "claude", "--count", "2", "--yes"], access=setup) == 1
+    assert ("APIS_FLY_MAX_MACHINES_PER_DAY would be exceeded; nothing was created and no "
+            "capacity was consumed") in capsys.readouterr().err
+    monkeypatch.setenv("APIS_FLY_MAX_MACHINES_PER_DAY", "50")
+    monkeypatch.setenv("APIS_FLY_MONTHLY_BUDGET_USD", "0.01")
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"], access=setup) == 1
+    assert ("APIS_FLY_MONTHLY_BUDGET_USD would be exceeded; nothing was created and no "
+            "capacity was consumed") in capsys.readouterr().err
+
+
+def test_unreadable_source_and_volume_listing_messages(setup, capsys):
+    setup.bad_volumes = True
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 1
+    assert "Fly login helper failed: Fly volume listing has an invalid record" in capsys.readouterr().err
+    setup.bad_volumes = False
+    setup.source["config"].pop("image")
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 1
+    assert "Fly login helper failed: source machine config is unreadable" in capsys.readouterr().err
+
+
+def test_machine_failure_after_volume_names_created_ids_and_no_retry(setup, capsys):
+    setup.fail_machine = True
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"], access=setup) == 1
+    err = capsys.readouterr().err
+    assert ("machine creation failed after volume vol-new was created; created so far: "
+            "volumes vol-new, machines none; creation is not retried") in err
+    assert "private-detail" not in err
+
+
+def test_unconfirmed_stop_after_token_write_says_token_stored(setup, monkeypatch, capsys):
+    _login_ready(setup)
+    token = "private-oauth-token"
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: token)
+    monkeypatch.setattr(helper, "ssh", _fake_ssh(token, []))
+    setup.fail_stop = True
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
+    err = capsys.readouterr().err
+    assert "the token was stored but the machine's stopped state is unconfirmed" in err
+    assert "private-detail" not in err and token not in err
+    assert setup.calls[-1] == ("release", "new1")
+
+
+@pytest.mark.parametrize("token", ["", "has space", "x" * 4097, "tab\tin"])
+def test_invalid_token_message_does_not_echo_it(setup, monkeypatch, capsys, token):
+    _login_ready(setup)
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: token)
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
+    err = capsys.readouterr().err
+    assert ("the entered token is invalid (empty, over 4096 bytes, or non-printable) "
+            "and was not stored") in err
+    assert not token or token not in err
+    assert not setup.calls
+
+
+def test_plan_notes_ids_come_from_create_and_create_ends_with_next_step(setup, capsys):
+    assert helper.main(["plan", "--provider", "claude", "--count", "1"], access=setup) == 0
+    assert "note: machine ids are assigned by create" in capsys.readouterr().out
+    assert helper.main(["create", "--provider", "claude", "--count", "1", "--yes"], access=setup) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out[-1] == "next: run each login command, then add the settings line"
+
+
+def test_hold_precedes_start_and_cleanup_clears_it_on_failure(setup, monkeypatch):
+    _login_ready(setup)
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: "private-oauth-token")
+    monkeypatch.setattr(helper, "ssh", lambda *a, **k: subprocess.CompletedProcess([], 1, b"", b""))
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
+    assert setup.calls == HELD_LOGIN
+
+
+def test_machine_left_with_only_the_hold_is_not_busy(setup, monkeypatch):
+    _login_ready(setup)
+    setup.source["config"]["init"] = {"cmd": list(helper.HOLD_COMMAND)}
+    token = "private-oauth-token"
+    monkeypatch.setattr(helper.getpass, "getpass", lambda _: token)
+    monkeypatch.setattr(helper, "ssh", _fake_ssh(token, []))
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 0
+    setup.calls.clear()
+    setup.source["config"]["env"] = {"JOB": "x"}
+    assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
+    assert not setup.calls
+
+
+def test_flyaccess_hold_sets_and_clears_only_the_init_command():
+    sent = []
+
+    class Client:
+        async def get(self, mid):
+            return {"id": mid, "state": "stopped",
+                    "config": {"image": "i", "init": {"entrypoint": ["e"]}}}
+
+        async def update(self, mid, body, *, nonce=""):
+            sent.append(("update", mid, copy.deepcopy(body), nonce))
+
+        async def wait(self, mid, *, state, timeout_s=60):
+            sent.append(("wait", mid, state))
+
+    access = helper.FlyAccess.__new__(helper.FlyAccess)
+    access.client = Client()
+    asyncio.run(access.hold("m1", "n"))
+    asyncio.run(access.clear_hold("m1", "n"))
+    assert sent[0] == ("update", "m1", {"config": {"image": "i", "init": {
+        "entrypoint": ["e"], "cmd": ["sleep", "900"]}}, "skip_launch": True}, "n")
+    assert sent[1] == ("wait", "m1", "stopped")
+    assert sent[2][2]["config"]["init"] == {"entrypoint": ["e"], "cmd": []}
+    assert sent[2][2]["skip_launch"] is True
