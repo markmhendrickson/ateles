@@ -5270,7 +5270,9 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
     )
     data = {field: snapshot[field] for field in fields if snapshot.get(field) is not None}
     # JSON escapes line breaks in task text so it cannot close the data block.
-    serialized = _redact_output_text(json.dumps(data, ensure_ascii=True, default=str))
+    # Keep fields on separate lines so a disguised secret only removes its
+    # containing field under the output redactor's whole-line fallback.
+    serialized = _redact_output_text(json.dumps(data, ensure_ascii=True, default=str, indent=2))
     truncated = len(serialized) > FLY_TASK_BRIEF_LIMIT
     if truncated:
         serialized = serialized[:FLY_TASK_BRIEF_LIMIT]
