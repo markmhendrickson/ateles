@@ -724,8 +724,8 @@ class FlyConfig:
         for provider in sorted(LOGIN_PROVIDERS):
             name = login_machine_setting(provider)
             plural = login_machines_setting(provider)
-            single_value = env.get(name, "").strip()
-            plural_value = env.get(plural, "").strip()
+            single_value = env[name].strip() if name in env else None
+            plural_value = env[plural].strip() if plural in env else None
             if single_value and plural_value:
                 problems.append(f"{name} and {plural} cannot both be set")
             if plural_value:
@@ -3277,7 +3277,8 @@ class _CrossProcessLoginLock:
     login machine. An ``asyncio.Lock`` alone queues only one process's jobs,
     so the other process reached the ledger's busy check and failed its task.
     This holds the in-process lock AND an exclusive ``flock`` on
-    ``<lock_dir>/fly-login-<provider>-<machine>.lock`` (across processes).
+    ``<lock_dir>/fly-login-<provider>.lock`` (across processes), or
+    ``fly-login-<provider>-<machine>.lock`` per machine of a plural binding.
 
     A waiting lens review is served before any waiting build, in any process.
     While it waits, a review holds a SHARED ``flock`` on
@@ -3498,17 +3499,24 @@ _LOGIN_QUEUES: dict[tuple[str, Path], asyncio.Lock] = {}
 _LOGIN_WAITERS: dict[tuple[str, Path], list[tuple[object, bool]]] = {}
 
 
-def _login_lock(provider: str, lock_dir: Path, machine_id: str | None = None) -> _CrossProcessLoginLock:
-    """One lock per provider, machine and ledger directory per process."""
-    if machine_id is None:
-        machine_id = os.environ.get(login_machine_setting(provider), "").strip()
-        if not machine_id:
-            machine_id = os.environ.get(login_machines_setting(provider), "").split(",")[0].strip()
+def _login_lock(provider: str, lock_dir: Path, machine_id: str = "") -> _CrossProcessLoginLock:
+    """One lock per provider, machine and ledger directory per process.
+
+    *machine_id* is empty for a provider bound to one login machine, so its
+    lock keeps the file every running process already shares
+    (``fly-login-<provider>.lock``); see ``_login_lock_machine``."""
     key = (provider, machine_id, Path(lock_dir))
     lock = _LOGIN_LOCKS.get(key)
     if lock is None:
         lock = _LOGIN_LOCKS[key] = _CrossProcessLoginLock(provider, Path(lock_dir), machine_id)
     return lock
+
+
+def _login_lock_machine(binding: str | tuple[str, ...], machine_id: str) -> str:
+    """The machine part of a login lock: only a plural binding locks per
+    machine, so a single-machine provider and an older process still exclude
+    each other on the provider-wide lock file."""
+    return machine_id if len(login_machine_ids(binding)) > 1 else ""
 
 
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
@@ -3517,13 +3525,18 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     key = (provider, Path(lock_dir))
-    queue = _LOGIN_QUEUES.setdefault(key, asyncio.Lock())
-    locks = [_login_lock(provider, lock_dir, mid) for mid in machine_ids]
+    if key not in _LOGIN_QUEUES:
+        _LOGIN_QUEUES[key] = asyncio.Lock()
+    queue = _LOGIN_QUEUES[key]
+    locks = [_login_lock(provider, lock_dir, _login_lock_machine(machine_ids, mid))
+             for mid in machine_ids]
     if len(locks) == 1:
         await locks[0].acquire(timeout=timeout, review=review)
         return machine_ids[0], locks[0]
     ticket = object()
-    waiters = _LOGIN_WAITERS.setdefault(key, [])
+    if key not in _LOGIN_WAITERS:
+        _LOGIN_WAITERS[key] = []
+    waiters = _LOGIN_WAITERS[key]
     waiters.append((ticket, review))
     marker = None
     try:
@@ -4061,7 +4074,9 @@ class FlyExecutor:
             return
 
         def volumes(record: dict) -> set[str]:
-            mounts = record["config"].get("mounts", [])
+            if "mounts" not in record["config"]:
+                return set()  # a machine with no mounts shares no volume
+            mounts = record["config"]["mounts"]
             if not isinstance(mounts, list) or any(
                     not isinstance(m, dict) or not isinstance(m.get("volume"), str)
                     or not m["volume"] for m in mounts):
@@ -4359,7 +4374,7 @@ class FlyExecutor:
         if (self._clock() if now is None else now) >= deadline:
             # Every caller is a login claim, so the provider has a login
             # machine; an absent one is named as absent, not as a machine.
-            machine_id = job.machine_id or None
+            machine_id = job.machine_id
             reason = f" (last claim attempt: reason {label})" if label else ""
             raise self._claim_refusal_class(label)(
                 f"{job.provider} login machine claim reached the run's deadline before "
@@ -5127,8 +5142,8 @@ class FlyExecutor:
                 continue
             provider = next((p for p, ids in self.config.login_machines.items()
                              if entry.get("machine_id") in login_machine_ids(ids)), "")  # fmt: skip
-            if provider and _login_lock(provider, self.config.ledger_path.parent,
-                                        entry["machine_id"]).locked():
+            if provider and _login_lock(provider, self.config.ledger_path.parent, _login_lock_machine(
+                    self.config.login_machines[provider], entry["machine_id"])).locked():
                 continue  # a job holds that machine; its launch reconciles first
             if await self._settle_locked(run_id):  # admission is held
                 settled.append(run_id)
@@ -5189,7 +5204,9 @@ class FlyExecutor:
 
         The clear itself is ``_scrub_login_machine``: re-read under the lease,
         the same run only, version-checked, and read back."""
-        with _login_lock(provider, self.config.ledger_path.parent, machine_id).held_if_idle() as idle:
+        lock = _login_lock(provider, self.config.ledger_path.parent,
+                           _login_lock_machine(self.config.login_machines[provider], machine_id))
+        with lock.held_if_idle() as idle:
             if not idle:
                 return
             machine = await self.client.get(machine_id)
@@ -5251,8 +5268,8 @@ class FlyExecutor:
                     continue
                 provider = next((p for p, ids in self.config.login_machines.items()
                                  if entry.get("machine_id") in login_machine_ids(ids)), "")  # fmt: skip
-                if provider and _login_lock(provider, self.config.ledger_path.parent,
-                                            entry["machine_id"]).locked():
+                if provider and _login_lock(provider, self.config.ledger_path.parent, _login_lock_machine(
+                        self.config.login_machines[provider], entry["machine_id"])).locked():
                     continue  # a job holds that machine; its launch reconciles first
                 if await self._settle_locked(run_id):  # admission is held
                     settled.append(run_id)
