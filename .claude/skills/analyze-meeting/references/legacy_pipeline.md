@@ -42,7 +42,7 @@ Flags:
    - For each non-`Mark` participant, resolve via `retrieve_entity_by_identifier` against `contact` / `person`. Capture `entity_id` and `email` when present.
 4. **Resolve missing emails via Google Calendar** (run after step 3, before moving on):
    - Determine the recording timestamp from the transcript source file's mtime or filename (format `YYYY-MM-DD-HHMMSS`).
-   - Use `gws calendar events list --timezone Europe/Madrid` to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event (title overlap with transcript topics, attendee names matching identified participants, or timing overlap).
+   - Use `gws calendar events list --timezone <timezone>`, where `<timezone>` is the `timezone` on the operator's `locale_profile` (UTC when no `locale_profile` resolves; say so in the report), to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event (title overlap with transcript topics, attendee names matching identified participants, or timing overlap).
    - If a match is found:
      - Extract attendee names and emails from the calendar event.
      - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown.
@@ -162,10 +162,11 @@ Each recap is stored in Neotoma as a `recap_message` entity (not `email_draft`) 
 
 ## Step 6: Write the report
 
-Output location: alongside the transcript when the source is a file, otherwise under `data/imports/audio/`:
+Output location: beside the recording, so the watchers that announce a finished meeting find it whatever the source was. Choose the first that applies:
 
-- File source: `<transcript_dir>/<transcript_stem>_meeting_analysis.md`
-- Entity / paste source: `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`
+- The invocation names a `Report path:` (a daemon run does): write exactly there.
+- A recording file is known (a file source, or an entity source naming its recording file): `<recording_dir>/<recording_stem>_meeting_analysis.md`
+- No recording file is known (a pasted transcript): `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`
 
 Template:
 

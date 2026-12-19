@@ -420,6 +420,37 @@ def meeting_pipeline() -> str:
     return PIPELINE_PROCESS_MEETING
 
 
+# Every Neotoma tool the meeting skills (and the supplementary feedback skill)
+# tell the run to call. A skill step whose tool is missing here cannot run.
+ANALYSIS_NEOTOMA_TOOLS = (
+    "retrieve_entities",
+    "retrieve_entity_by_identifier",
+    "retrieve_entity_snapshot",
+    "retrieve_related_entities",
+    "identify_entity_by_signals",
+    "list_potential_duplicates",
+    "list_entity_types",
+    "describe_entity_type",
+    "update_schema_incremental",
+    "store",
+    "correct",
+    "create_relationship",
+    "create_relationships",
+)
+
+
+def analysis_report_path(remote_path: Path, pipeline: str) -> Path:
+    """Where the run writes its report: beside the recording, named by its
+    stem, which is where the meeting watchers look for it. Passed to the run
+    explicitly, so a transcription-entity source still lands here."""
+    suffix = (
+        "_meeting_processed.md"
+        if pipeline == PIPELINE_PROCESS_MEETING
+        else "_meeting_analysis.md"
+    )
+    return remote_path.parent / f"{remote_path.stem}{suffix}"
+
+
 def _analysis_tools(
     recording_dir: Path, pipeline: str = PIPELINE_PROCESS_MEETING
 ) -> tuple[str, ...]:
@@ -445,16 +476,7 @@ def _analysis_tools(
             if pipeline == PIPELINE_ANALYZE_MEETING
             else ()
         ),
-        *claude_launch.neotoma_tools(
-            "retrieve_entities",
-            "retrieve_entity_by_identifier",
-            "retrieve_entity_snapshot",
-            "retrieve_related_entities",
-            "list_entity_types",
-            "store",
-            "correct",
-            "create_relationship",
-        ),
+        *claude_launch.neotoma_tools(*ANALYSIS_NEOTOMA_TOOLS),
     )
 
 
@@ -520,7 +542,10 @@ def _run_analysis(
             "where the primary topic is Neotoma's data model, schema, API, product behaviour, "
             "MCP, SDK, or customer development), ALSO run the following skill in the same turn, "
             "producing both a meeting_analysis AND a feedback_analysis entity linked via the "
-            "shared transcription and contact entities.\n\n"
+            "shared transcription and contact entities. Its writes are bound by the same "
+            "people-data rules as /process-meeting: before any record that names, quotes, or "
+            "links a participant, check their contact for an enrichment_objection and honour "
+            "it, and attribute nothing to a person with no relationship to the operator.\n\n"
             + neotoma_content
         )
 
@@ -573,8 +598,11 @@ Rules:
 
 The recording file was created at: **{recording_ts_str}** (UTC).
 
-In {context_step} of /{pipeline}, use `gws calendar events list --timezone Europe/Madrid`
-to query events in a **±90-minute window** around this timestamp. Do this for EACH
+In {context_step} of /{pipeline}, use `gws calendar events list --timezone <timezone>`
+to query events in a **±90-minute window** around this timestamp. `<timezone>` is
+the `timezone` on the operator's `locale_profile`, resolved from Neotoma before
+this step. When no `locale_profile` resolves, or it carries no timezone, use
+`UTC`, record `locale_unresolved` in the report, and say so; never assume one. Do this for EACH
 detected meeting segment (if multiple), using the segment's approximate start time.
 
 For each matched calendar event:
@@ -601,6 +629,7 @@ If no calendar event matches within the ±90-minute window, note
         f"Recording file: {remote_path}\n"
         f"Recording timestamp: {recording_ts_str} UTC\n"
         f"Transcription entity: {transcription_entity_id or '(not stored — use file path)'}\n"
+        f"Report path: {analysis_report_path(remote_path, pipeline)}\n"
     )
 
     log.info(

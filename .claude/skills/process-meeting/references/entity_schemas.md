@@ -212,7 +212,8 @@ Phase 12. **Carries no drafted prose.** `key_points` are bullets a writer expand
 
 | Field | Type | Notes |
 |---|---|---|
-| `recipient_name` | string | |
+| `meeting_analysis_entity_id` | string | Identity, with `recipient_name`: one recommendation per recipient per meeting |
+| `recipient_name` | string | Identity, with `meeting_analysis_entity_id` |
 | `recipient_contact_entity_id` | string | |
 | `recipient_email` | string | Recorded so a later drafting run need not re-resolve. Never used to send from here |
 | `not_in_meeting` | boolean | True when the recipient was not a participant |

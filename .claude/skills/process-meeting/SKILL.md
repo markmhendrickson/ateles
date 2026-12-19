@@ -347,7 +347,7 @@ Use the [`update-tasks`](../update-tasks/SKILL.md) and [`update-plan`](../update
 
 ## Phase 11: Meeting value and relationship significance
 
-One `meeting_value_assessment` entity per meeting. This is the synthesis phase — it runs last among the analytical phases because it reads the others' outputs, and Phases 12–13 read it.
+One `meeting_value_assessment` entity per meeting, stored with `meeting_analysis_entity_id` (its identity). This is the synthesis phase — it runs last among the analytical phases because it reads the others' outputs, and Phases 12–13 read it.
 
 **Overall value:**
 
@@ -395,7 +395,8 @@ For each communication worth sending, create one `recommended_message` entity **
 
 `recommended_message` fields:
 
-- `recipient_name`, `recipient_contact_entity_id`, `recipient_email` (when known — recorded so the drafting run does not have to re-resolve it; never used to send anything here)
+- `meeting_analysis_entity_id` and `recipient_name` — together the identity: one recommendation per recipient per meeting, so a re-run updates it rather than adding a second
+- `recipient_contact_entity_id`, `recipient_email` (when known — recorded so the drafting run does not have to re-resolve it; never used to send anything here)
 - `channel` — `email` | `message` | `call` | `in_person` | `none`. `none` is a legitimate output: see "When to recommend nothing".
 - `channel_rationale` — why that channel fits this recipient and this content, grounded in how they have actually corresponded (Phase 4 `relationship_prior`), not a default.
 - `intent` — one sentence: what this message is *for*. Not "recap the meeting" but the actual job, e.g. "confirm the two dates they committed to before their team's planning cycle closes" or "give them the comparison they asked for so the evaluation can proceed".
@@ -444,6 +445,7 @@ Recommend **against** one (`recommended: false`, with the reason recorded) for a
 
 ### `recommended_rendered_page` fields
 
+- `meeting_analysis_entity_id` — the identity: one recommendation per meeting.
 - `recommended` — boolean; `recommendation_rationale` — why, against the criteria above.
 - `audience` — array of `{ name, contact_entity_id, organization }`: exactly who this page is for. Drives what may appear on it.
 - `audience_register` — one shared page must be written for its widest reader. Name the register and the constraint it imposes.
@@ -500,7 +502,11 @@ Repos outside the list: `_Out-of-scope repo mentioned: <name> — no issue stage
 
 ### 14c. Write the report
 
-Output: `<transcript_dir>/<transcript_stem>_meeting_processed.md` for file sources, else `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_processed.md`.
+Output: the report sits **beside the recording**, so the watchers that announce a finished meeting find it there whatever the source was. Choose the first that applies:
+
+1. The invocation names a `Report path:` (a daemon run does) → write exactly there.
+2. A recording file is known — a file source, or an entity source whose `transcription` or invocation names its recording file → `<recording_dir>/<recording_stem>_meeting_processed.md`. An entity-id source does not change this: the location follows the recording, not the form of the source reference.
+3. No recording file is known (a pasted transcript, an entity with no file) → `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_processed.md`, and say in the reply that no watcher will announce it.
 
 Structure (sections with no content render `_None._`):
 

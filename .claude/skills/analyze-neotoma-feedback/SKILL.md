@@ -287,9 +287,19 @@ the evaluator ``contact`` and the ``feedback_analysis`` row for that call:
 - Any pre-existing `product_feedback` for this item (by identifier or recent listing).
 - `conversation` entity if the source is a chat, meeting, or email thread that is already stored.
 
+### People-data checks (before any write about a person)
+
+Run these after retrieval and before the first store. They bind every record this skill writes that names, quotes, or links a person: `feedback_analysis`, `product_feedback`, any `contact` touch, the relations sidecar, and every relationship to a `contact`.
+
+- **Honour objection.** Read the retrieved `contact` for an `enrichment_objection`. When one is present (or the person asks in the source not to be tracked, or asks what is held about them), write nothing derived about them: no `contact_name`, quotes, or attributed axes on `feedback_analysis`, no `REFERS_TO` to their `contact`, no `relate_contact_entity_ids` entry. Record an objection the source raises as `enrichment_objection: { raised_at, request: no_tracking | access_request, quote }` on their `contact`, file an operator task surfacing it, and never argue the person down. The product signal may still be stored unattributed, as `contact_name: null` with paraphrased observations.
+- **Purpose-bind.** Attribute feedback only to a person who has a relationship with the operator (a participant, evaluator, customer, or partner). Someone merely mentioned gets no profile and no `contact` link.
+- **Minimize.** Incidental sensitive disclosures (health, finances, family, political or religious views) stay out of every derived field and quote.
+
+When this skill runs inside a `process-meeting` run, those checks are the same ones `process-meeting` applies to its participants; an objection found by either covers both.
+
 ### Store
 
-Single `store_structured` call when batchable. Entities (in order of typical indices):
+Single `store` call when batchable. Entities (in order of typical indices):
 
 1. `conversation` — the current chat conversation (per turn lifecycle).
 2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`.
@@ -336,7 +346,7 @@ Attach the raw source via `file_path` (for file input) or `file_content` + `mime
 
 ### Relationships
 
-Batch in the same `store_structured` call via `relationships` when possible:
+Batch in the same `store` call via `relationships` when possible:
 
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
@@ -395,6 +405,8 @@ Entity types in scope by default (reflect Neotoma-specific feedback signal captu
 For each type, call `retrieve_entities` with `include_snapshots: true`, paginated by `limit` + `offset`, sorted by `last_observation_at desc`. Cap total items examined at 300 unless the user explicitly raises the cap — this keeps one run bounded.
 
 For each item capture: `entity_id`, `entity_type`, `canonical_name`, `snapshot` fields (`title`, `summary`, `feedback_text`, `content`, `key_themes`, `topic`, `feature`, `source`, `feedback_channel`, `feedback_date`, `full_content`, `observations`, `tags`). Record `last_observation_at` for recency weighting.
+
+Apply the [people-data checks](#people-data-checks-before-any-write-about-a-person) to the corpus: an item linked to a `contact` carrying an `enrichment_objection` contributes its product signal unattributed — no name, no verbatim quote, no `contact` link in the aggregate.
 
 ### Step B: Cluster + synthesize
 
@@ -546,7 +558,7 @@ Reuse the `feedback_aggregate_analysis` entity type if one already exists (check
 - `corpus_index` (array of `{ entity_id, entity_type, title, date, primary_axis }`)
 - `data_source` (for tool-sourced data per `[PROVENANCE]`)
 
-Relationships: `REFERS_TO` from `feedback_aggregate_analysis` to every entity listed in `corpus_index`, batched via `create_relationship` after the initial `store_structured`. If the corpus exceeds ~50 items, link only the top ~25 by signal (those cited in themes, outliers, vocabulary, or deep-dive candidates) and record the remaining entity_ids inside `corpus_index` — this keeps the graph compact without losing provenance.
+Relationships: `REFERS_TO` from `feedback_aggregate_analysis` to every entity listed in `corpus_index`, batched via `create_relationship` after the initial `store`. If the corpus exceeds ~50 items, link only the top ~25 by signal (those cited in themes, outliers, vocabulary, or deep-dive candidates) and record the remaining entity_ids inside `corpus_index` — this keeps the graph compact without losing provenance.
 
 Also `REFERS_TO` from the current user `agent_message` to the `feedback_aggregate_analysis`.
 
