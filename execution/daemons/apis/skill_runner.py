@@ -5325,8 +5325,14 @@ def _redact_task_value(value, forms: set[str]):
             return "<redacted:task-field>"
         return _redact_output_text(value)
     if isinstance(value, dict):
-        return {_redact_task_value(str(k), forms): _redact_task_value(v, forms)
-                for k, v in value.items()}
+        return {
+            _redact_task_value(str(k), forms): (
+                "<redacted:authorization>"
+                if str(k).strip().lower() in {"authorization", "proxy-authorization"}
+                else _redact_task_value(v, forms)
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_redact_task_value(item, forms) for item in value]
     if value is None or isinstance(value, (bool, int, float)):

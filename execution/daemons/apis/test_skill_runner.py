@@ -130,6 +130,14 @@ def test_fly_task_brief_redacts_unknown_credential_shapes(prefix):
     assert "neutralvalue" not in block and "redacted" in block
 
 
+def test_fly_task_brief_redacts_structured_authorization_header():
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"context": {"Authorization": "neutralvalue"}, "body": "Do it"}
+    )
+    assert not refusal
+    assert "neutralvalue" not in block and "redacted" in block
+
+
 @pytest.mark.parametrize("ending", ["-----END " + "PRIVATE KEY-----", ""])
 def test_fly_task_brief_redacts_pem_block(ending):
     opening = "-----BEGIN " + "PRIVATE KEY-----"
