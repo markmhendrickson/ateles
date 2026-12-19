@@ -578,9 +578,16 @@ class _Neotoma:
     """A fake Neotoma: the flag lookup, the private-record store, its read-back."""
 
     def __init__(self, client=None, *, flag_pr=PR, flag_error=False, store_result=None,
-                 readback_content=None):
+                 readback_content=None, flag_repo=REPO, flag_sequence=None,
+                 completeness=None):
         self.client = client
         self.flag_pr = flag_pr
+        self.flag_repo = flag_repo
+        # One flag_pr value per lookup, in order (the last repeats): a flag
+        # that changes between the first read and the read at the sink.
+        self.flag_sequence = list(flag_sequence) if flag_sequence else None
+        # Replaces {"total": n}; {} is a result with no completeness signal.
+        self.completeness = completeness
         self.flag_error = flag_error
         self.store_result = store_result
         self.readback_content = readback_content
@@ -593,11 +600,18 @@ class _Neotoma:
         if (method, path) == ("POST", "/entities/query"):
             if self.flag_error:
                 raise TimeoutError("lookup timed out")
-            rows = [] if self.flag_pr is None else [{
+            flag_pr = self.flag_pr
+            if self.flag_sequence:
+                flag_pr = self.flag_sequence.pop(0) if len(self.flag_sequence) > 1 else self.flag_sequence[0]
+            if flag_pr == "error":
+                raise TimeoutError("lookup timed out")
+            rows = [] if flag_pr is None else [{
                 "entity_id": "ent_flag",
-                "snapshot": {"repository": REPO, "pr_number": self.flag_pr,
+                "snapshot": {"repository": self.flag_repo, "pr_number": flag_pr,
                              "tags": ["private-review"]},
             }]
+            if self.completeness is not None:
+                return {"entities": rows, **self.completeness}
             return {"entities": rows, "total": len(rows)}
         if (method, path) == ("POST", "/store"):
             self.stored = dict(body["entities"][0])
@@ -781,3 +795,95 @@ def test_flagged_dry_run_stores_and_posts_nothing(monkeypatch, tmp_path, capsys)
     assert client.writes == []
     assert ("POST", "/store") not in neotoma.calls
     assert "stub" in capsys.readouterr().out
+
+
+# ── round 2: completeness, repository identity, the read at the sink ────────
+
+
+def _queries(neotoma):
+    return [c for c in neotoma.calls if c == ("POST", "/entities/query")]
+
+
+@pytest.mark.parametrize("completeness", [{}, {"has_more": None}])
+def test_a_flag_lookup_without_a_completeness_signal_posts_nothing(monkeypatch, tmp_path, capsys,
+                                                                    completeness):
+    """{"entities": []} with neither total nor has_more cannot show that no
+    flag exists: nothing is posted, nothing is stored."""
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=None, completeness=completeness))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert ("POST", "/store") not in neotoma.calls
+    assert "nothing posted" in capsys.readouterr().out
+
+
+def test_has_more_false_still_posts_publicly(monkeypatch, tmp_path):
+    client = _Client()
+    _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=None, completeness={"has_more": False}))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
+    assert client.writes[0][2]["body"] == target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+
+
+@pytest.mark.parametrize(
+    "asked,stored",
+    [(REPO.upper(), REPO), (REPO, "Owner/Private-App"), ("Owner/private-APP", "OWNER/private-app")],
+)
+def test_a_case_variant_of_the_repository_finds_the_flag(monkeypatch, tmp_path, asked, stored):
+    """GitHub resolves every case variant to the same PR: a flag stored in one
+    spelling holds back the full verdict asked for in another."""
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_repo=stored))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED, extra=["--repo", asked]) == 0
+    assert [w[0] for w in client.writes] == ["POST"]
+    assert REVIEWER_TEXT not in client.writes[0][2]["body"]
+    assert neotoma.stored["repository"] == REPO.lower()
+
+
+def test_post_verdict_refuses_a_malformed_repository_before_any_lookup(monkeypatch):
+    client = _Client()
+    seen = []
+
+    def neotoma(method, path, body=None, **kw):
+        seen.append(body)
+        return _Neotoma(client)(method, path, body, **kw)
+
+    monkeypatch.setattr(private_review, "_default_request", neotoma)
+    with pytest.raises(target.Refusal):
+        target.post_verdict(client, repo="Owner/Private-App!", pr=PR, lens="arch",
+                            body_text=PRIVATE_SIGNED, expected_head=HEAD,
+                            identity=target.Identity(APP_TOKEN, APP_LOGIN, "app"))
+    assert seen == [] and client.writes == []
+
+
+@pytest.mark.parametrize("later", [PR, "error"], ids=["flagged", "unreadable"])
+def test_public_sink_rereads_the_flag_before_posting(monkeypatch, tmp_path, capsys, later):
+    """Public at the first read, then flagged (or unreadable) by the time of the
+    POST: the full verdict is not posted."""
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_sequence=[None, later]))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert len(_queries(neotoma)) == 2
+    assert "immediately before posting" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("later", [PR, "error"], ids=["flagged", "unreadable"])
+def test_public_edit_sink_rereads_the_flag_before_patching(monkeypatch, tmp_path, later):
+    earlier = target.compose_body(PRIVATE_SIGNED, lens="arch", head=HEAD)
+    row = {"id": 7, "body": earlier, "created_at": "2026-11-17T00:00:01Z",
+           "user": {"login": APP_LOGIN, "type": "Bot"}}
+    client = _Client(comments=[dict(row)])
+    _with_neotoma(monkeypatch, _Neotoma(client, flag_sequence=[None, later]))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+
+
+@pytest.mark.parametrize("later", [None, "error"], ids=["unflagged", "unreadable"])
+def test_private_sink_rereads_the_flag_before_posting_the_stub(monkeypatch, tmp_path, later):
+    """Flagged at the first read; at the sink the flag no longer reads PRIVATE.
+    The stub is not posted: the run's premise changed under it."""
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_sequence=[PR, later]))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert len(_queries(neotoma)) == 2

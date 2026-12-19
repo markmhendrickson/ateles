@@ -76,6 +76,15 @@ read exactly as the full body does (`review_rounds.verdict_class`), or nothing
 is posted. A flagged PR's verdict is always a NEW comment: editing an earlier
 public verdict in place would leave its text in the comment's edit history.
 
+The flag is read twice: once to choose the path, and again immediately before
+the call that publishes (`_require_flag_at_sink`). The full verdict is posted
+only when that last read is still PUBLIC; the stub only when it is still
+PRIVATE. Anything else, an unreadable flag included, posts nothing. The
+remaining window is between that last read and GitHub accepting the write.
+The repository is handled in one spelling, lowercase ``owner/name``
+(`private_review.normalize_repository`), since GitHub resolves every case
+variant to the same pull request.
+
 This tool never prints, logs, or writes a token or key. Exit 0: posted (or
 dry run clear). Exit 1: refused or failed, nothing posted unless the output
 says a post landed.
@@ -285,6 +294,18 @@ def _private_review_status(repo: str, pr: int) -> private_review.Answer:
     return private_review.private_review_status(repo, pr)
 
 
+def _require_flag_at_sink(repo: str, pr: int, expected: str) -> None:
+    """Re-read the flag immediately before publishing; refuse unless it still
+    reads *expected*. A flag added, removed or made unreadable after the first
+    read posts nothing."""
+    again = _private_review_status(repo, pr)
+    if again.status != expected:
+        raise Refusal(
+            f"the private-review flag for {repo}#{pr} read {again.status!r} immediately "
+            f"before posting, not {expected!r} as at first ({again.reason}); nothing posted"
+        )
+
+
 def compose_private_stub(*, lens: str, head: str, verdict: str, blocking: bool, digest: str) -> str:
     """The public stub for a flagged PR, from structured values only."""
     if not isinstance(verdict, str) or verdict.upper() not in swarm_dispatch.REVIEW_VERDICT_TOKENS:
@@ -409,6 +430,10 @@ def post_verdict(
     dry_run: bool = False,
 ) -> str:
     """Validate, then post a new episode or edit the latest verdict retry."""
+    normalized = private_review.normalize_repository(repo)
+    if normalized is None:
+        raise Refusal(f"--repo {repo!r} is not owner/name")
+    repo = normalized
     pr_data = _fetch_pr(client, repo, pr, identity)
     state = str(pr_data.get("state") or "").lower()
     if state != "open" or pr_data.get("merged_at"):
@@ -454,6 +479,7 @@ def post_verdict(
     if dry_run:
         return f"dry run: would {action} a verdict comment: {summary}"
 
+    _require_flag_at_sink(repo, pr, private_review.PUBLIC)
     if existing is None:
         resp = client.post(
             f"{GITHUB_API}/repos/{repo}/issues/{pr}/comments",
@@ -498,6 +524,7 @@ def _post_private_verdict(
         raise Refusal(f"{exc}; nothing posted") from None
     if stored != digest:
         raise Refusal("the private record's hash differs from the body's; nothing posted")
+    _require_flag_at_sink(repo, pr, private_review.PRIVATE)
     resp = client.post(
         f"{GITHUB_API}/repos/{repo}/issues/{pr}/comments",
         headers=_headers(identity),
@@ -532,7 +559,7 @@ def _confirm_landed(
         or str((row.get("user") or {}).get("login") or "").casefold() != identity.login.casefold()
         or not isinstance(row.get("html_url"), str)
         or re.fullmatch(
-            rf"https://github\.com/{re.escape(repo)}/pull/{pr}#issuecomment-{comment_id}",
+            rf"https://github\.com/(?i:{re.escape(repo)})/pull/{pr}#issuecomment-{comment_id}",
             row["html_url"],
         ) is None
     ):
