@@ -3134,20 +3134,20 @@ _OWNERSHIP_FIELDS = ("assigned_to", "owner", "tags")
 
 
 def _tags_readable(snapshot: dict) -> bool:
-    """Whether every stored tag is a non-empty string safe for routing."""
-    tags = snapshot.get("tags")
-    if tags is None or tags == "":
-        return True
-    if isinstance(tags, str):
-        import json as _json
-
-        try:
-            tags = _json.loads(tags)
-        except (ValueError, TypeError):
-            return False
-    return isinstance(tags, list) and all(
+    """Whether every tag used by routing is a non-empty string."""
+    # Routing has always treated a non-list value (including invalid JSON) as
+    # no tags. Validate the same parsed list, so only malformed list elements
+    # make the task unreadable.
+    tags = _stored_tags(snapshot)
+    return all(
         isinstance(tag, str) and bool(tag.strip()) for tag in tags
     )
+
+
+def _unreadable_field_phrase(fields: list[str]) -> str:
+    """Describe one or more unreadable no-owner fields with correct agreement."""
+    verb = "are" if len(fields) > 1 or fields == ["tags"] else "is"
+    return f"{', '.join(fields)} {verb} unreadable"
 
 
 def _unreadable_noowner_decision_fields(snapshot: dict) -> list[str]:
@@ -3163,6 +3163,8 @@ def _unreadable_noowner_decision_fields(snapshot: dict) -> list[str]:
 
 
 def _has_value(snapshot: dict, field: str) -> bool:
+    if field == "tags":
+        return bool(_stored_tags(snapshot))
     return snapshot.get(field) not in (None, "", [])
 
 
@@ -3172,8 +3174,8 @@ def _ownership_reread_problem(fresh: dict, expected: dict) -> str | None:
     A field carrying a value in the decision snapshot is needed: a fresh read
     without that key cannot show it unchanged, so it refuses rather than
     reading absence as "same". A field absent or empty in both reads is the
-    recorded no-owner state itself and is compared as such. Tags that cannot
-    be parsed on either side are unreadable, never an empty list.
+    recorded no-owner state itself and is compared as such. Non-list tags use
+    routing's empty-list interpretation; malformed list elements are unreadable.
     """
     missing = [f for f in _OWNERSHIP_FIELDS if _has_value(expected, f) and f not in fresh]
     if missing:
@@ -3263,8 +3265,8 @@ def _describe_noowner_readback(fresh, intended_reason: str) -> str:
 
     Says only what the read shows. A read that failed, returned no dict, or
     returned a status that is present but not a string, a blocked_reason, owner
-    or assigned_to that is unreadable (see `_text_field_state`), or tags that
-    cannot be parsed, shows nothing reliable: no status or reason is named then.
+    or assigned_to that is unreadable (see `_text_field_state`), or a malformed
+    tag list, shows nothing reliable: no status or reason is named then.
     """
     # The raw values' types are checked before an absent value is read as
     # empty: a falsy non-string (0, False, [], {}) is malformed, not absent.
@@ -3326,7 +3328,7 @@ def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
 
     None when the re-read is usable. A failed read, a missing version, a status
     present but not a string, a blocked_reason, owner or assigned_to that is
-    unreadable (see `_text_field_state`), or tags that cannot be parsed leave the task's
+    unreadable (see `_text_field_state`), or malformed tag list elements leave the task's
     state unknown, which is a different outcome from a task that is readably
     changed (`_task_status_still` leaves that one as filed).
     """
@@ -3339,7 +3341,7 @@ def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
         return "the re-read's status is unreadable"
     unreadable = _unreadable_noowner_fields(fresh)
     if unreadable:
-        return f"the re-read's {', '.join(unreadable)} is unreadable"
+        return f"the re-read's {_unreadable_field_phrase(unreadable)}"
     if not _tags_readable(fresh) or not _tags_readable(expected):
         return "the re-read's tags are unreadable"
     return None
@@ -3426,7 +3428,7 @@ async def _dispatch_task(
     unreadable_fields = _unreadable_noowner_decision_fields(snapshot)
     if unreadable_fields:
         _report_unreadable_noowner_reread(
-            entity_id, f"the task's {', '.join(unreadable_fields)} is unreadable",
+            entity_id, f"the task's {_unreadable_field_phrase(unreadable_fields)}",
             "no route/owner", notifier,
         )
         return
@@ -3764,7 +3766,7 @@ async def _dispatch_task(
         )
         if unreadable_fields:
             _report_unreadable_noowner_reread(
-                entity_id, f"the task's {', '.join(unreadable_fields)} is unreadable",
+                entity_id, f"the task's {_unreadable_field_phrase(unreadable_fields)}",
                 no_owner_reason, notifier,
             )
             return

@@ -601,8 +601,8 @@ def test_unreadable_readback_alerts_unknown_without_ledger(monkeypatch, readback
 @pytest.mark.parametrize("readback", [
     {"status": 7, "tags": []},
     {"status": ["blocked"], "tags": []},
-    {"status": "blocked", "tags": "not json ["},
-    {"status": "pending", "tags": 42},
+    {"status": "blocked", "tags": [None]},
+    {"status": "pending", "tags": [{}]},
     {"status": 0, "tags": []},
     {"status": False, "tags": []},
     {"status": [], "tags": []},
@@ -610,7 +610,7 @@ def test_unreadable_readback_alerts_unknown_without_ledger(monkeypatch, readback
     {"status": "blocked", "blocked_reason": 0, "tags": []},
     {"status": "blocked", "blocked_reason": False, "tags": []},
     {"status": "blocked", "blocked_reason": [], "tags": []},
-], ids=["status-int", "status-list", "tags-garbled", "tags-int",
+], ids=["status-int", "status-list", "tags-null-element", "tags-dict-element",
         "status-zero", "status-false", "status-empty-list", "status-empty-dict",
         "reason-zero", "reason-false", "reason-empty-list"])
 def test_malformed_readback_alerts_unknown_without_ledger(monkeypatch, readback):
@@ -621,6 +621,19 @@ def test_malformed_readback_alerts_unknown_without_ledger(monkeypatch, readback)
     alert = _alert(n, "ent_malformed")
     assert "could not be read back reliably" in alert
     assert "status is" not in alert
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
+def test_nonlist_tags_in_readback_keep_readable_state(monkeypatch, tags):
+    _conditional_writes(
+        monkeypatch, FieldWrite(False),
+        readback={"status": "pending", "blocked_reason": "", "tags": tags},
+    )
+    n = _Notifier()
+    _dispatch("ent_nonlist_readback", {"title": "Unknown work", "tags": []}, n)
+    alert = _alert(n, "ent_nonlist_readback")
+    assert "read-back shows status is 'pending'; no blocked_reason recorded" in alert
     _ledger_untouched()
 
 
@@ -650,10 +663,10 @@ def _unreadable_reread(monkeypatch, reread):
     (({"status": 0, "tags": []}, "v1"), "the re-read's status is unreadable"),
     (({"status": False, "tags": []}, "v1"), "the re-read's status is unreadable"),
     (({"status": ["pending"], "tags": []}, "v1"), "the re-read's status is unreadable"),
-    (({"status": "pending", "tags": "not json ["}, "v1"), "the re-read's tags are unreadable"),
-    (({"status": "pending", "tags": 42}, "v1"), "the re-read's tags are unreadable"),
+    (({"status": "pending", "tags": [42]}, "v1"), "the re-read's tags are unreadable"),
+    (({"status": "pending", "tags": [{}]}, "v1"), "the re-read's tags are unreadable"),
 ], ids=["raises", "empty", "no-version", "empty-version", "status-zero",
-        "status-false", "status-list", "tags-garbled", "tags-int"])
+        "status-false", "status-list", "tags-int-element", "tags-dict-element"])
 def test_unreadable_prewrite_reread_alerts_unknown_without_writes(monkeypatch, reread, why):
     """A refused no-owner block on an unreadable re-read is reported unknown, never silent."""
     writes = _unreadable_reread(monkeypatch, reread)

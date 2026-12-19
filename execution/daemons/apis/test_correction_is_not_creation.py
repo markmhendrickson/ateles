@@ -172,10 +172,12 @@ def test_tagged_unroutable_task_unchanged_on_reread_still_blocks(monkeypatch):
     # The decision rested on these tags; a re-read without the key cannot
     # show them unchanged.
     ({k: v for k, v in UNROUTABLE_TAGGED.items() if k != "tags"}, False),
-    # Unparseable or wrongly typed tags are unreadable, not an empty list: the
-    # refusal reports the outcome unknown.
-    ({**UNROUTABLE_TAGGED, "tags": "not json"}, True),
-    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, True),
+    # A malformed list element is unreadable, so the refusal reports unknown.
+    ({**UNROUTABLE_TAGGED, "tags": ["misc", None]}, True),
+    ({**UNROUTABLE_TAGGED, "tags": [{"misc": True}]}, True),
+    # A non-list re-read has no tags and visibly differs from this tagged decision.
+    ({**UNROUTABLE_TAGGED, "tags": "not json"}, False),
+    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, False),
     # Changed tags.
     ({**UNROUTABLE_TAGGED, "tags": ["misc"]}, False),
 ])
@@ -222,10 +224,23 @@ def test_reason_added_on_reread_refuses_the_write(monkeypatch):
 
 
 def test_unreadable_decision_tags_refuse_the_write(monkeypatch):
-    snap = {**UNROUTABLE, "tags": "not json"}
+    snap = {**UNROUTABLE, "tags": [None]}
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: dict(snap))
     assert asyncio.run(apis._task_status_still(
         "ent_t", "pending", "no-owner block", expected_ownership=snap)) is False
+
+
+@pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
+@pytest.mark.parametrize("omit_on_reread", [False, True])
+def test_nonlist_tags_remain_no_tags_on_no_owner_path(monkeypatch, tags, omit_on_reread):
+    snap = {**UNROUTABLE, "tags": tags}
+    fresh = {**UNROUTABLE, "tags": tags}
+    if omit_on_reread:
+        fresh.pop("tags")
+    calls: list = []
+    n = _run_dispatch(monkeypatch, snap, fresh, status_calls=calls)
+    assert [c[1].value for c in calls] == ["blocked"]
+    assert not any("ownership unknown" in message for message in n.sent)
 
 
 def test_absent_in_both_reads_is_the_no_owner_state_and_still_blocks(monkeypatch):
