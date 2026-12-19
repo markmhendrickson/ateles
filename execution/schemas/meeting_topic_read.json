@@ -1,0 +1,117 @@
+{
+  "entity_type": "meeting_topic_read",
+  "schema_version": "1.0",
+  "schema_definition": {
+    "canonical_name_fields": [
+      {
+        "composite": [
+          "meeting_analysis_entity_id",
+          "topic"
+        ]
+      }
+    ],
+    "canonical_name_strict": true,
+    "fields": {
+      "topic": {
+        "type": "string",
+        "required": true,
+        "description": "Sanitized topic; identity with meeting_analysis_entity_id."
+      },
+      "meeting_analysis_entity_id": {
+        "type": "string",
+        "required": true,
+        "description": "Segment-specific analysis entity ID; identity with topic."
+      },
+      "synthesis": {
+        "type": "string",
+        "required": false,
+        "description": "Sanitized synthesis and evidence offset."
+      },
+      "affected_entities": {
+        "type": "array",
+        "required": false,
+        "description": "Current non-person affected entities; replace on rerun."
+      },
+      "strategic_read": {
+        "type": "string",
+        "required": false,
+        "description": "Read grounded in matched plan."
+      },
+      "implications": {
+        "type": "array",
+        "required": false,
+        "description": "Current implications; replace on rerun."
+      },
+      "changes_our_position": {
+        "type": "boolean",
+        "required": false,
+        "description": "Whether strategy changes."
+      },
+      "changes_our_position_explanation": {
+        "type": "string",
+        "required": false,
+        "description": "Evidence for strategy change assessment."
+      },
+      "contradicts": {
+        "type": "array",
+        "required": false,
+        "description": "Current contradictions; replace on rerun."
+      },
+      "open_threads": {
+        "type": "array",
+        "required": false,
+        "description": "Current open questions; replace on rerun."
+      },
+      "recommended_actions": {
+        "type": "array",
+        "required": false,
+        "description": "Current internal actions; replace on rerun."
+      },
+      "strategic_weight": {
+        "type": "number",
+        "required": false,
+        "description": "Current topic ranking."
+      }
+    }
+  },
+  "reducer_config": {
+    "merge_policies": {
+      "topic": {
+        "strategy": "last_write"
+      },
+      "meeting_analysis_entity_id": {
+        "strategy": "last_write"
+      },
+      "synthesis": {
+        "strategy": "last_write"
+      },
+      "affected_entities": {
+        "strategy": "last_write"
+      },
+      "strategic_read": {
+        "strategy": "last_write"
+      },
+      "implications": {
+        "strategy": "last_write"
+      },
+      "changes_our_position": {
+        "strategy": "last_write"
+      },
+      "changes_our_position_explanation": {
+        "strategy": "last_write"
+      },
+      "contradicts": {
+        "strategy": "last_write"
+      },
+      "open_threads": {
+        "strategy": "last_write"
+      },
+      "recommended_actions": {
+        "strategy": "last_write"
+      },
+      "strategic_weight": {
+        "strategy": "last_write"
+      }
+    }
+  }
+}

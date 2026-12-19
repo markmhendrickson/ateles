@@ -1,10 +1,10 @@
 # Entity schemas for process-meeting version 1
 
-The live Neotoma schema is authoritative. Call `list_entity_types` and `describe_entity_type` before storing. Register missing fields on extendable types and read the schema back. The known `transcription` and `meeting_analysis` extension blockers below require verified `raw_fragments` preservation. A raw fragment is preserved but not queryable.
+The live Neotoma schema is authoritative. Never print raw speech or raw command stderr to tool output; inspect only bounded, redacted excerpts from private capture files. Exact versioned definitions for the two new types live in `execution/schemas/transcription_profile.json` and `execution/schemas/meeting_topic_read.json`; those files are the single source of their identity, fields, and reducer policies. Call `list_entity_types` and `describe_entity_type` before storing. Register missing fields on extendable types and read the schema back. The known `transcription` and `meeting_analysis` extension blockers below require verified `raw_fragments` preservation. A raw fragment is preserved but not queryable.
 
-**Person-data boundary.** No new field, record, array entry, key, relationship, quote, URL, or free-text value contains a real person's name, email, handle, phone number, or contact link. Use `Speaker 1`, `Speaker 2`, and so on for attribution. Do not store a speaker-to-name map. Do not write `contact`, `person`, `participant_position`, `meeting_value_assessment`, `recommended_message`, `recommended_rendered_page`, or `recap_message`. Do not populate legacy participant, contact, calendar, relationship-significance, communication, or audience fields on `meeting_analysis`. Original spoken words may be retained only in uploaded source audio/transcript artifacts; the transcription text field and all derived values are sanitized. A relations sidecar is uploaded only after its person/contact values are removed from a temporary copy. This version creates no person records, so an objection check cannot be bypassed. Meeting-to-person links and recommendations about people require a later reviewed version.
+**Person-data boundary.** No new field, record, array entry, key, relationship, quote, URL, or free-text value contains a real person's name, email, handle, phone number, or contact link. Use `Speaker 1`, `Speaker 2`, and so on for attribution. Do not store a speaker-to-name map. Do not write `contact`, `person`, `participant_position`, `meeting_value_assessment`, `recommended_message`, `recommended_rendered_page`, or `recap_message`. Do not populate legacy participant, contact, calendar, relationship-significance, communication, or audience fields on `meeting_analysis`. Original spoken words may be retained only in uploaded source audio/transcript artifacts and private capture files; the transcription text field and all derived values are sanitized. A relations sidecar is uploaded only after its person/contact values are removed from a temporary copy. This version creates no person records, so an objection check cannot be bypassed. Meeting-to-person links and recommendations about people require a later reviewed version.
 
-**Array semantics.** `frame_source_ids` and `raw_transcript_source_ids` on `transcription` are append-only evidence: union confirmed artifact IDs on rerun, deduplicate by ID, and keep prior IDs. Historical source artifacts and prior finding entities are separate append-only evidence records. Every other array in this reference is a fully replaced current-state value on rerun. Read the prior entity, calculate the complete current set, write the entire array, and verify by readback. Never use `merge_array` for a current-state array. If an array on a reused legacy record contains person data, write the complete sanitized replacement or stop if a safe replacement cannot be established.
+**Array semantics.** `frame_source_ids` and `raw_transcript_source_ids` on `transcription` are append-only evidence: union confirmed artifact IDs on rerun, deduplicate by ID, and keep prior IDs. Historical source artifacts and prior finding entities are separate append-only evidence records. Every other array in this reference is intended as a fully replaced current-state value on rerun. For a reused type, verify the live reducer policy supports replacement before writing; if it does not or cannot be read, stop that write and report the field as unsupported. Read the prior entity, calculate the complete current set, write the entire array, and verify by readback. Never use `merge_array` for a current-state array. If an array on a reused legacy record contains person data, write the complete sanitized replacement or stop if a safe replacement cannot be established.
 
 ## Session and child identity
 
@@ -32,7 +32,7 @@ The existing type lacks identity configuration, so `update_schema_incremental` c
 | `device_notes` | string | Sanitized capture configuration |
 | `preservation_status` | string | `complete` or `partial:<artifact class>` |
 
-`capture_method` already exists. The existing text field contains only the sanitized, anonymous transcript. For audio requiring transcription, use `execution/scripts/transcribe_audio.py --no-store`; its normal store path writes raw transcript and audio path fields and is outside this version's person-data boundary. For a transcript file or pasted text, preserve the unmodified text as a verified uploaded artifact, sanitize it, and write the text field without invoking the audio script. Store neutral path/name metadata through the resolved entity, and leave an identifying original path out of every field. There is no `speaker_label_map`.
+`capture_method` already exists. The existing text field contains only the sanitized, anonymous transcript. For audio requiring transcription, use `execution/scripts/transcribe_audio.py --no-store` with stdout and stderr redirected to private files in the recording working folder, as Phase 2 specifies; its normal store path writes raw transcript and audio path fields and is outside this version's person-data boundary. For a transcript file or pasted text, preserve the unmodified text as a verified uploaded artifact, sanitize it, and write the text field without invoking the audio script. Store neutral path/name metadata through the resolved entity, and leave an identifying original path out of every field. There is no `speaker_label_map`.
 
 ## Existing `meeting_analysis` type
 
@@ -59,49 +59,11 @@ Declared `summary_bullets`, `decisions`, `action_items_mine`, `action_items_thei
 
 ## New `transcription_profile` type
 
-Identity rule: exactly one mutable profile per source-level `transcription_entity_id`. Upsert that entity on every processed run, including supplied text, and read back its current fields. A rerun replaces its current metrics and arrays; it does not create a same-source historical profile or a `SUPERSEDES` link. Uploaded raw sources retain evidence across runs. Before audio transcription, retrieve profiles for other sources by capture method and channel layout; compare device, engine, model, and language for applicable lessons. Never use a participant signature.
-
-| Field | Type | Meaning and rerun rule |
-|---|---|---|
-| `transcription_entity_id` | string | Identity |
-| `capture_method` | string | Capture signature |
-| `channel_layout` | string | Capture signature |
-| `device_notes` | string | Sanitized device configuration |
-| `engine` | string | Engine used |
-| `model_id` | string | Model used |
-| `mode` | string | `multichannel`, `diarized`, `two_file_merge`, `whisper_plain`, or `supplied_text` |
-| `language_used` | string | Explicit language or auto |
-| `language_detected` | string | Engine result |
-| `quality_grade` | string | `excellent`, `good`, `degraded`, `poor`, or `failed` |
-| `quality_metrics` | object | Word count, anonymous speaker count, unlabeled ratio, confidence, inaudible count |
-| `duration_seconds` | number | Recording duration |
-| `wall_clock_seconds` | number | Processing duration |
-| `estimated_cost_usd` | number | When derivable |
-| `problems` | array | Sanitized `{symptom, likely_cause, evidence_or_offset}`; **replace** |
-| `lessons` | array | `{lesson, applies_when, action}` with executable action; **replace** |
-| `operations_skipped` | array | `{operation, reason, prior_profile_entity_id}`; **replace** |
-| `researched_date` | date | Profile date |
-
-Link the profile `PART_OF` its transcription. Profiles for other sources may inform processing, but no prior same-source profile is retained by this identity rule.
+`execution/schemas/transcription_profile.json` defines the source-level identity, declared fields, and replacement reducer for every current field, including the metrics object and the `problems`, `lessons`, and `operations_skipped` arrays. Upsert the registered entity on each processed run, including supplied text, and read back its current fields. Keep uploaded raw sources as separate evidence; do not make a same-source historical profile or `SUPERSEDES` link. Before audio transcription, retrieve profiles for other sources by capture method and channel layout; compare device, engine, model, and language for applicable lessons. Never use a participant signature. Link the profile `PART_OF` its transcription.
 
 ## New `meeting_topic_read` type
 
-Identity: segment-specific `meeting_analysis_entity_id` plus `topic`. Constructed key/name also contains `segment-N`. No affected entity or relationship may be a person/contact.
-
-| Field | Type | Meaning and rerun rule |
-|---|---|---|
-| `topic` | string | Sanitized topic |
-| `meeting_analysis_entity_id` | string | Segment parent |
-| `synthesis` | string | Sanitized account and evidence offset |
-| `affected_entities` | array | Non-person `{entity_id, entity_type, how_affected}`; **replace** |
-| `strategic_read` | string | Grounded in matched plan |
-| `implications` | array | `{implication, confidence, horizon}`; **replace** |
-| `changes_our_position` | boolean | Whether strategy changes |
-| `changes_our_position_explanation` | string | Evidence |
-| `contradicts` | array | `{entity_id, stored_assumption, meeting_evidence_or_offset}`; **replace** |
-| `open_threads` | array | Questions feeding Phase 9; **replace** |
-| `recommended_actions` | array | Internal work feeding Phase 10; **replace** |
-| `strategic_weight` | number | Topic ranking |
+`execution/schemas/meeting_topic_read.json` defines the segment-and-topic identity, declared fields, and replacement reducer for every current field, including `affected_entities`, `implications`, `contradicts`, `open_threads`, and `recommended_actions`. Upsert one registered entity per topic in each segment and read back its current fields and arrays. Constructed keys and names contain `segment-N`; no affected entity or relationship may be a person/contact.
 
 ## Reused types and link limits
 

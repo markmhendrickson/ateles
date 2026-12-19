@@ -1,0 +1,160 @@
+{
+  "entity_type": "transcription_profile",
+  "schema_version": "1.0",
+  "schema_definition": {
+    "canonical_name_fields": [
+      "transcription_entity_id"
+    ],
+    "canonical_name_strict": true,
+    "fields": {
+      "transcription_entity_id": {
+        "type": "string",
+        "required": true,
+        "description": "Source-level transcription entity ID; sole identity field."
+      },
+      "capture_method": {
+        "type": "string",
+        "required": false,
+        "description": "Capture method without personal identifiers."
+      },
+      "channel_layout": {
+        "type": "string",
+        "required": false,
+        "description": "Audio channel layout."
+      },
+      "device_notes": {
+        "type": "string",
+        "required": false,
+        "description": "Sanitized device configuration."
+      },
+      "engine": {
+        "type": "string",
+        "required": false,
+        "description": "Transcription engine used."
+      },
+      "model_id": {
+        "type": "string",
+        "required": false,
+        "description": "Transcription model used."
+      },
+      "mode": {
+        "type": "string",
+        "required": false,
+        "description": "Processing mode."
+      },
+      "language_used": {
+        "type": "string",
+        "required": false,
+        "description": "Explicit language or auto."
+      },
+      "language_detected": {
+        "type": "string",
+        "required": false,
+        "description": "Language reported by the engine."
+      },
+      "quality_grade": {
+        "type": "string",
+        "required": false,
+        "description": "Current quality grade."
+      },
+      "quality_metrics": {
+        "type": "object",
+        "required": false,
+        "description": "Current word count, anonymous speaker count, unlabeled ratio, confidence, and inaudible count."
+      },
+      "duration_seconds": {
+        "type": "number",
+        "required": false,
+        "description": "Recording duration."
+      },
+      "wall_clock_seconds": {
+        "type": "number",
+        "required": false,
+        "description": "Processing duration."
+      },
+      "estimated_cost_usd": {
+        "type": "number",
+        "required": false,
+        "description": "Estimated cost when derivable."
+      },
+      "problems": {
+        "type": "array",
+        "required": false,
+        "description": "Current sanitized problems; replace on rerun."
+      },
+      "lessons": {
+        "type": "array",
+        "required": false,
+        "description": "Current actionable lessons; replace on rerun."
+      },
+      "operations_skipped": {
+        "type": "array",
+        "required": false,
+        "description": "Current skipped operations; replace on rerun."
+      },
+      "researched_date": {
+        "type": "date",
+        "required": false,
+        "description": "Profile date."
+      }
+    }
+  },
+  "reducer_config": {
+    "merge_policies": {
+      "transcription_entity_id": {
+        "strategy": "last_write"
+      },
+      "capture_method": {
+        "strategy": "last_write"
+      },
+      "channel_layout": {
+        "strategy": "last_write"
+      },
+      "device_notes": {
+        "strategy": "last_write"
+      },
+      "engine": {
+        "strategy": "last_write"
+      },
+      "model_id": {
+        "strategy": "last_write"
+      },
+      "mode": {
+        "strategy": "last_write"
+      },
+      "language_used": {
+        "strategy": "last_write"
+      },
+      "language_detected": {
+        "strategy": "last_write"
+      },
+      "quality_grade": {
+        "strategy": "last_write"
+      },
+      "quality_metrics": {
+        "strategy": "last_write"
+      },
+      "duration_seconds": {
+        "strategy": "last_write"
+      },
+      "wall_clock_seconds": {
+        "strategy": "last_write"
+      },
+      "estimated_cost_usd": {
+        "strategy": "last_write"
+      },
+      "problems": {
+        "strategy": "last_write"
+      },
+      "lessons": {
+        "strategy": "last_write"
+      },
+      "operations_skipped": {
+        "strategy": "last_write"
+      },
+      "researched_date": {
+        "strategy": "last_write"
+      }
+    }
+  }
+}
