@@ -143,10 +143,16 @@ def test_changed_status_on_reread_is_not_overwritten(monkeypatch, snap):
 
 @pytest.mark.parametrize("snap", [UNROUTABLE, ROUTABLE])
 def test_unreadable_task_fails_closed(monkeypatch, snap):
+    """No write on an unread state. A refused no-owner block reports its outcome
+    unknown, since nothing else re-examines the task; a routable task stays quiet."""
     calls: list = []
     n = _run_dispatch(monkeypatch, snap, None, status_calls=calls)
     assert calls == []
-    assert n.sent == []
+    if snap is UNROUTABLE:
+        assert len(n.sent) == 1 and "ownership unknown" in n.sent[0], n.sent
+        assert "no-owner block not written (the re-read failed)" in n.sent[0]
+    else:
+        assert n.sent == []
 
 
 UNROUTABLE_TAGGED = {
@@ -162,21 +168,27 @@ def test_tagged_unroutable_task_unchanged_on_reread_still_blocks(monkeypatch):
     assert [c[1].value for c in calls] == ["blocked"]
 
 
-@pytest.mark.parametrize("fresh", [
+@pytest.mark.parametrize("fresh,unknown", [
     # The decision rested on these tags; a re-read without the key cannot
     # show them unchanged.
-    {k: v for k, v in UNROUTABLE_TAGGED.items() if k != "tags"},
-    # Unparseable or wrongly typed tags are unreadable, not an empty list.
-    {**UNROUTABLE_TAGGED, "tags": "not json"},
-    {**UNROUTABLE_TAGGED, "tags": {"misc": True}},
+    ({k: v for k, v in UNROUTABLE_TAGGED.items() if k != "tags"}, False),
+    # Unparseable or wrongly typed tags are unreadable, not an empty list: the
+    # refusal reports the outcome unknown.
+    ({**UNROUTABLE_TAGGED, "tags": "not json"}, True),
+    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, True),
     # Changed tags.
-    {**UNROUTABLE_TAGGED, "tags": ["misc"]},
+    ({**UNROUTABLE_TAGGED, "tags": ["misc"]}, False),
 ])
-def test_missing_unreadable_or_changed_tags_on_reread_refuse_the_write(monkeypatch, fresh):
+def test_missing_unreadable_or_changed_tags_on_reread_refuse_the_write(
+    monkeypatch, fresh, unknown,
+):
     calls: list = []
     n = _run_dispatch(monkeypatch, UNROUTABLE_TAGGED, fresh, status_calls=calls)
     assert calls == [], "a no-owner block landed on unconfirmed tags"
-    assert n.sent == []
+    if unknown:
+        assert len(n.sent) == 1 and "re-read's tags are unreadable" in n.sent[0], n.sent
+    else:
+        assert n.sent == []
 
 
 @pytest.mark.parametrize("field,value", [
