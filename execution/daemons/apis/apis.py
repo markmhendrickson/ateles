@@ -2633,7 +2633,8 @@ _tasks_in_dispatch: dict[str, int] = {}
 # reconciliation, with the evidence that was read written into its reason.
 # Recovery never routes a task for another run: a retry would need a ledger
 # transition that keeps the settled receipt as evidence and reserves a new
-# attempt, which this code does not have. A task with no settled, owned receipt
+# attempt, which this code does not have; automatic retry and that transition
+# are deferred to markmhendrickson/ateles#1967. A task with no settled, owned receipt
 # is left alone and reported. Every status write is conditioned on the version
 # read with the expected status, so a task another worker moved meanwhile is
 # never overwritten, and a terminal task is never written at all.
