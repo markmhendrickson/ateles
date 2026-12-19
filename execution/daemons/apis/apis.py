@@ -3521,11 +3521,22 @@ def _transient_prelaunch_refusal(result: SkillResult) -> bool:
                          "connection error")))
 
 
-async def _spawn_with_prelaunch_retry(spawn) -> SkillResult:
-    """Retry only refusals that prove no child or Fly run started."""
+async def _spawn_with_prelaunch_retry(spawn, still_executing=None) -> SkillResult:
+    """Retry only refusals that prove no child or Fly run started.
+
+    Before each retry after a backoff, ``still_executing`` (when given) must
+    confirm the task still reads ``executing``; a task another worker moved
+    during the backoff (to ``done``, say) is never launched, and the last
+    refusal is returned for the caller's conditional requeue, which leaves a
+    terminal task alone.
+    """
     for attempt, delay in enumerate((0, *_PRELAUNCH_BACKOFFS_S)):
         if delay:
             await asyncio.sleep(delay)
+            if still_executing is not None and not await still_executing():
+                log.warning("[%s] task changed during the prelaunch backoff; "
+                            "not retrying the launch", DAEMON_NAME)
+                return result
         result = await spawn()
         if not _transient_prelaunch_refusal(result):
             return result
@@ -4552,7 +4563,10 @@ async def _dispatch_task(
                     skill, entity_id, dispatch_snapshot, trigger, notifier,
                     role=role, run_conversation_id=run_conversation_id,
                     run_agent_session_id=run_agent_session_id, **lifecycle_binding)
-            result = await _spawn_with_prelaunch_retry(_spawn_attempt)
+            async def _still_executing():
+                return await _task_status_still(
+                    entity_id, TaskStatus.EXECUTING, "prelaunch retry")
+            result = await _spawn_with_prelaunch_retry(_spawn_attempt, _still_executing)
             if _transient_prelaunch_refusal(result):
                 reason = ("launch not started: transient lookup or delivery token failure "
                           "after 6 attempts; retry after network recovery")

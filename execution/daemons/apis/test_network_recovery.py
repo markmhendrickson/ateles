@@ -461,3 +461,22 @@ def test_receipt_with_disagreeing_identifiers_never_proves_a_branch(world, monke
                         lambda **kw: pytest.fail("a foreign receipt was used as proof"))
     counts = asyncio.run(apis.recover_stranded_tasks(Notice()))
     assert counts["unknown"] == 1 and writes == [] and row["status"] == "executing"
+
+
+def test_prelaunch_launch_retry_stops_when_the_task_changed_during_backoff(monkeypatch):
+    """A transient refusal, then the task is completed during the backoff: no relaunch."""
+    attempts = []
+    _no_sleep(monkeypatch)
+
+    async def spawn():
+        attempts.append(1)
+        return SimpleNamespace(error="agent_policy unavailable: agent_policy for 'cicada' "
+                               "is unavailable (query, transport_error)",
+                               policy_unavailable=True, definition_unavailable=False,
+                               fly_nothing_launched=False)
+
+    async def changed():
+        return False
+
+    result = asyncio.run(apis._spawn_with_prelaunch_retry(spawn, changed))
+    assert len(attempts) == 1 and apis._transient_prelaunch_refusal(result)
