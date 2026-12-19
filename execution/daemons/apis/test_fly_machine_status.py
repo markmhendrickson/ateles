@@ -657,7 +657,11 @@ def test_only_gets_of_known_machine_paths_and_no_other_effect(
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(fly_runner, "get_executor", forbidden)
-    monkeypatch.setattr(fly_runner.FlyLedger, "__init__", forbidden)
+    # The queue view reads the ledger file (``_snapshot``) and nothing more:
+    # every ledger write and the lock go through these, so each is forbidden.
+    for name in ("_locked", "_save", "heartbeat", "snapshot", "queue_enter",
+                 "queue_touch", "queue_leave", "reserve"):
+        monkeypatch.setattr(fly_runner.FlyLedger, name, forbidden)
     for name in (
         "create",
         "update",
@@ -682,6 +686,8 @@ def test_only_gets_of_known_machine_paths_and_no_other_effect(
     }
     assert all(r.content == b"" for r in fake.requests)
     assert list(env.iterdir()) == []
+    ledger = Path(os.environ["APIS_FLY_LEDGER_FILE"])
+    assert list(ledger.parent.glob(ledger.name + "*")) == []
 
 
 # 6. Lifecycle consumers keep the rich objects.
