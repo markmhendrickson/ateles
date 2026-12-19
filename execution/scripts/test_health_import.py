@@ -838,6 +838,39 @@ def test_scale_key_and_canonical_name_round_trip_from_stored_shape(clock):
     assert body["measured_at"] == clock and body["weight_kg"] == 70.0
 
 
+REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 summer time
+                 datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc)]  # 02:30 again, winter time
+
+
+def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities(tmp_path):
+    groups = [{"date": _epoch(m), "category": 1, "measures": [{"type": 1, "value": 70000 + i, "unit": -3}]}
+              for i, m in enumerate(REPEATED_HOUR)]
+    rows = hi.rows_from_api({"measuregrps": groups}, TZ)
+    first, second = rows[:2], rows[2:]
+    # The first occurrence keeps the stored plain clock; the second carries its offset.
+    assert first[0]["record_key"] == "withings:other:2026-10-25 02:30:00"
+    assert second[0]["record_key"] == "withings:other:2026-10-25 02:30:00+01:00"
+    assert wm.identity(second[1]) == "body_measurement:withings|scale|2026-10-25 02:30:00+01:00"
+    assert wm.summary_date(second[1]) == "2026-10-25"
+    batches = hi.make_batches(rows)
+    assert sum(len(b) for b in batches) == 4, "a separate reading was merged away"
+
+    neo = FakeNeotoma()
+    payload = {"measuregrps": groups}
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload), now=REPEATED_HOUR[1] + timedelta(hours=1)),
+                  dry_run=False) == 0
+    weights = sorted(r["weight_kg"] for (t, _), r in neo.rows.items() if t == wm.BODY)
+    assert weights == [70.0, 70.001]
+
+
+def test_csv_reading_in_the_repeated_hour_matches_the_first_occurrence():
+    # The CSV export has no offset; the one-off import stored the plain clock.
+    csv_rows = wm.scale_from_csv({"Date": "2026-10-25 02:30:00", "Weight (kg)": "70"}, TZ)
+    api_rows = wm.scale_from_api(
+        {"date": _epoch(REPEATED_HOUR[0]), "measures": [{"type": 1, "value": 70000, "unit": -3}]}, TZ)
+    assert [wm.identity(r) for r in csv_rows] == [wm.identity(r) for r in api_rows]
+
+
 @pytest.mark.parametrize("value", [None, "", "Not/AZone"])
 def test_run_refuses_without_a_timezone_setting(tmp_path, capsys, value):
     environ = creds()

@@ -21,6 +21,14 @@ and no offset (``YYYY-MM-DD HH:MM:SS``), written by :func:`clock_timestamp`.
 "Local" is the one timezone the caller passes in (the job's timezone setting);
 this module never guesses one. Change the format there and only there.
 
+The one exception is the hour a daylight-saving change repeats: the same wall
+clock names two instants there. The first occurrence keeps the plain clock,
+which is the stamp the one-off CSV import stored (its export times carry no
+offset, so they resolve to the first occurrence); that is the explicit match
+path for rows it already wrote. The second occurrence appends its UTC offset
+(``YYYY-MM-DD HH:MM:SS+01:00``), so two separate readings in that hour keep
+two identities instead of merging into one.
+
 Nothing in this module reads a file, the network or the environment.
 """
 
@@ -64,10 +72,18 @@ class MappingError(ValueError):
 
 
 def clock_timestamp(moment: datetime, tz: tzinfo) -> str:
-    """Scale stamps: local wall clock in ``tz``, space separator, seconds, no offset."""
+    """Scale stamps: local wall clock in ``tz``, space separator, seconds, no offset.
+
+    The second occurrence of a repeated daylight-saving hour carries its UTC
+    offset as well, so it never collides with the first (see module docstring).
+    """
     if moment.tzinfo is None:
         raise MappingError("naive timestamp reached clock_timestamp")
-    return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+    local = moment.astimezone(tz)
+    clock = local.strftime("%Y-%m-%d %H:%M:%S")
+    if local.fold and local.utcoffset() != local.replace(fold=0).utcoffset():
+        clock += local.isoformat()[19:]  # "+HH:MM", the offset only
+    return clock
 
 
 def _integer(value: Any) -> int | None:
