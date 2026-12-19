@@ -46,6 +46,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, tzinfo
+from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -129,6 +130,8 @@ def _number(value: Any, field: str) -> float | None:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
         raise MappingError(f"non-numeric value for {field}") from None
+    if not isfinite(num):
+        raise MappingError(f"non-numeric value for {field}")
     return round(num, 3)
 
 
@@ -224,6 +227,19 @@ def _group_epoch(value: Any) -> datetime:
     return _from_epoch(epoch)
 
 
+def _scaled_number(raw: int, unit: int, field: str) -> float:
+    # A large JSON integer can overflow when Python converts it to a float for
+    # a negative exponent, before _number gets a chance to check the result.
+    try:
+        scaled = raw * (10**unit)
+    except (ArithmeticError, TypeError, ValueError):
+        raise MappingError(f"non-numeric value for {field}") from None
+    number = _number(scaled, field)
+    if number is None:
+        raise MappingError(f"non-numeric value for {field}")
+    return number
+
+
 def _scale_fields(group: Any) -> tuple[datetime, dict[str, Any], int]:
     """Validate every field of one ``getmeas`` group that mapping uses.
 
@@ -236,9 +252,7 @@ def _scale_fields(group: Any) -> tuple[datetime, dict[str, Any], int]:
     # Withings documents category as an integer; a boolean, a numeric string,
     # a float, null or an absent key is unreadable, not a measurement.
     category = _integer(group.get("category"))
-    if category == CATEGORY_OBJECTIVE:
-        raise SkippedGroup("objective group")
-    if category != CATEGORY_MEASURE:
+    if category not in (CATEGORY_MEASURE, CATEGORY_OBJECTIVE):
         raise MappingError("bad scale group category")
     moment = _group_epoch(group.get("date"))
     # Only a present, empty measures list is an empty group; any other
@@ -258,10 +272,13 @@ def _scale_fields(group: Any) -> tuple[datetime, dict[str, Any], int]:
         if kind is None or raw is None or unit is None or unit not in UNIT_RANGE:
             raise MappingError("bad scale measure")
         name = MEASURE_TYPES.get(kind)
+        value = _scaled_number(raw, unit, name or "scale measure")
         if name is None:
             unknown += 1  # a type this module does not map; counted, not stored
             continue
-        fields[name] = _number(raw * (10**unit), name)
+        fields[name] = value
+    if category == CATEGORY_OBJECTIVE:
+        raise SkippedGroup("objective group")
     return moment, fields, unknown
 
 

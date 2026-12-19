@@ -188,6 +188,56 @@ def test_unreadable_group_in_a_page_maps_nothing(group):
     assert not isinstance(raised.value, wm.SkippedGroup)
 
 
+UNREADABLE_OBJECTIVES = {
+    "date missing": _without(_group(category=wm.CATEGORY_OBJECTIVE), "date"),
+    "date malformed": _group(category=wm.CATEGORY_OBJECTIVE, date="yesterday"),
+    "measures missing": _without(_group(category=wm.CATEGORY_OBJECTIVE), "measures"),
+    "measures malformed": _group(category=wm.CATEGORY_OBJECTIVE, measures={}),
+    "measure malformed": _group(category=wm.CATEGORY_OBJECTIVE, measures=[_measure(value=None)]),
+    "unknown measure malformed": _group(category=wm.CATEGORY_OBJECTIVE,
+                                         measures=[_measure(type=999, unit="0")]),
+    "measure overflows": _group(category=wm.CATEGORY_OBJECTIVE,
+                                measures=[_measure(value=10**400)]),
+}
+
+
+@pytest.mark.parametrize("group", UNREADABLE_OBJECTIVES.values(), ids=UNREADABLE_OBJECTIVES.keys())
+def test_unreadable_objective_fails_the_whole_page(group):
+    with pytest.raises(wm.MappingError) as raised:
+        wm.scale_from_api_groups([_group(), group], TZ)
+    assert not isinstance(raised.value, wm.SkippedGroup)
+
+
+BAD_NUMERIC_MEASURES = {
+    "raw integer overflows scaling": _measure(value=10**400),
+    "unknown type raw integer overflows scaling": _measure(type=999, value=10**400),
+    "unit far too large": _measure(unit=10**400),
+    "unit boolean": _measure(unit=True),
+    "unit NaN": _measure(unit=float("nan")),
+    "unit numeric string": _measure(unit="-3"),
+    "unit null": _measure(unit=None),
+    "unit nested list": _measure(unit=[-3]),
+    "value boolean": _measure(value=True),
+    "value NaN": _measure(value=float("nan")),
+    "value numeric string": _measure(value="70000"),
+    "value null": _measure(value=None),
+    "value nested list": _measure(value=[70000]),
+}
+
+
+@pytest.mark.parametrize("measure", BAD_NUMERIC_MEASURES.values(), ids=BAD_NUMERIC_MEASURES.keys())
+def test_bad_numeric_measure_fails_the_page_with_only_mapping_error(measure):
+    with pytest.raises(wm.MappingError) as raised:
+        wm.scale_from_api_groups([_group(), _group(measures=[measure])], TZ)
+    assert type(raised.value) is wm.MappingError
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_csv_measure_is_a_mapping_error(value):
+    with pytest.raises(wm.MappingError):
+        wm.scale_from_csv({"Date": "2026-03-19 07:00:00", "Weight (kg)": value}, TZ)
+
+
 def test_objective_group_is_never_mapped_as_a_reading():
     with pytest.raises(wm.SkippedGroup):
         wm.scale_from_api(_group(category=wm.CATEGORY_OBJECTIVE), TZ)
