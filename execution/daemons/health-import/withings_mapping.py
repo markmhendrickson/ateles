@@ -29,11 +29,20 @@ path for rows it already wrote. The second occurrence appends its UTC offset
 (``YYYY-MM-DD HH:MM:SS+01:00``), so two separate readings in that hour keep
 two identities instead of merging into one.
 
+Every field of an API group that mapping uses is checked before anything is
+mapped: the group's category, its date and each measure's type, value and
+unit must be plain integers (a boolean, numeric string or float is refused).
+A user objective (category 2) is skipped and counted, as is a measure of a
+type this module does not map; anything unreadable raises
+:class:`MappingError`.
+
 Nothing in this module reads a file, the network or the environment.
 """
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone, tzinfo
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -172,30 +181,114 @@ def _scale_rows(moment: datetime, fields: Mapping[str, Any], tz: tzinfo) -> list
 # ── live API shapes ──────────────────────────────────────────────────────────
 
 
-def scale_from_api(group: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
-    # Only a present, empty measures list is an empty group; any other
-    # unreadable shape fails the run so the checkpoint cannot pass it.
+# ``getmeas`` group categories. Only a real measurement is mapped; a user
+# objective (a target weight, say) is skipped and counted, never stored as a
+# reading. Any other value is unreadable.
+CATEGORY_MEASURE = 1
+CATEGORY_OBJECTIVE = 2
+
+# Sane bounds for a group's ``date`` (epoch seconds): 2000-01-01 up to, not
+# including, 2100-01-01 UTC. Fixed, so this module never reads a clock.
+EARLIEST_EPOCH = 946_684_800
+LATEST_EPOCH = 4_102_444_800
+
+
+class SkippedGroup(MappingError):
+    """A well-formed group that is not a scale reading (a user objective).
+
+    A subclass of :class:`MappingError`, so a caller that does not count
+    skips fails closed rather than mapping the group.
+    """
+
+
+@dataclass
+class ApiScaleMapping:
+    """Rows mapped from a ``getmeas`` page and what was skipped, by reason."""
+
+    rows: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    skipped_groups: Counter[str] = dataclass_field(default_factory=Counter)
+    skipped_measures: int = 0
+
+
+def _group_epoch(value: Any) -> datetime:
+    epoch = _integer(value)
+    if epoch is None or not EARLIEST_EPOCH <= epoch < LATEST_EPOCH:
+        raise MappingError("bad epoch timestamp")
+    return _from_epoch(epoch)
+
+
+def _scale_fields(group: Any) -> tuple[datetime, dict[str, Any], int]:
+    """Validate every field of one ``getmeas`` group that mapping uses.
+
+    Returns the reading's moment, its mapped fields and how many measures of
+    an unknown type were skipped. Raises :class:`SkippedGroup` for a user
+    objective and :class:`MappingError` for anything unreadable.
+    """
     if not isinstance(group, Mapping):
         raise MappingError("scale group not an object")
+    # Withings documents category as an integer; a boolean, a numeric string,
+    # a float, null or an absent key is unreadable, not a measurement.
+    category = _integer(group.get("category"))
+    if category == CATEGORY_OBJECTIVE:
+        raise SkippedGroup("objective group")
+    if category != CATEGORY_MEASURE:
+        raise MappingError("bad scale group category")
+    moment = _group_epoch(group.get("date"))
+    # Only a present, empty measures list is an empty group; any other
+    # unreadable shape fails the run so the checkpoint cannot pass it.
     measures = group.get("measures")
     if not isinstance(measures, list):
         raise MappingError("scale group measures missing or not a list")
     fields: dict[str, Any] = {}
+    unknown = 0
     for measure in measures:
         if not isinstance(measure, Mapping):
             raise MappingError("scale measure not an object")
         # Withings documents type, value and unit as integers; anything else,
-        # a boolean or a numeric string included, is unreadable.
+        # a boolean or a numeric string included, is unreadable. All three are
+        # checked before the type decides whether the measure is mapped.
         kind, raw, unit = (_integer(measure.get(k)) for k in ("type", "value", "unit"))
-        if kind is None:
-            raise MappingError("bad scale measure type")
+        if kind is None or raw is None or unit is None:
+            raise MappingError("bad scale measure")
         name = MEASURE_TYPES.get(kind)
         if name is None:
+            unknown += 1  # a type this module does not map; counted, not stored
             continue
-        if raw is None or unit is None:
-            raise MappingError("bad scale measure")
         fields[name] = _number(raw * (10**unit), name)
-    return _scale_rows(_from_epoch(group.get("date")), fields, tz)
+    return moment, fields, unknown
+
+
+def scale_from_api(group: Mapping[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
+    """Rows for one ``getmeas`` group.
+
+    Raises :class:`SkippedGroup` for a user objective and :class:`MappingError`
+    for an unreadable group; measures of an unknown type are left out. Use
+    :func:`scale_from_api_groups` to map a page and count what was skipped.
+    """
+    moment, fields, _unknown = _scale_fields(group)
+    return _scale_rows(moment, fields, tz)
+
+
+def scale_from_api_groups(groups: Any, tz: tzinfo) -> ApiScaleMapping:
+    """Map every group of a ``getmeas`` page, skipping and counting non-readings.
+
+    A user objective is skipped and counted by reason; a measure of an unknown
+    type is skipped and counted. Anything unreadable raises
+    :class:`MappingError`, so nothing from the page is mapped.
+    """
+    # Absent is unreadable, not "no readings".
+    if not isinstance(groups, list):
+        raise MappingError("scale groups missing or not a list")
+    result = ApiScaleMapping()
+    for group in groups:
+        try:
+            moment, fields, unknown = _scale_fields(group)
+        except SkippedGroup as skip:
+            result.skipped_groups[str(skip)] += 1
+            continue
+        result.skipped_measures += unknown
+        result.rows.extend(_scale_rows(moment, fields, tz))
+    return result
 
 
 # ── CSV export shapes ────────────────────────────────────────────────────────
