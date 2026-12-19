@@ -4988,7 +4988,7 @@ def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r
         assert (method, path) == ("POST", "/entities/query")
         if error:
             raise TimeoutError("lookup timed out")
-        rows = [{"snapshot": {"repository": repo, "pr_number": str(pr),
+        rows = [{"snapshot": {"repository": repo, "pr_number": pr,
                               "tags": ["private-review"]}}] if flagged else []
         return {"entities": rows, "total": len(rows)}
 
