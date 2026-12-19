@@ -2025,7 +2025,7 @@ def test_multiple_login_machines_run_two_jobs_and_queue_third(fly_env, monkeypat
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
     fake = FakeFly()
     for mid in ("m-one", "m-two"):
-        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+        fake.machines[mid] = {"id": mid, "state": "stopped", "login": True, "instance_id": "v1",
                               "config": {"mounts": [{"volume": "vol-" + mid,
                                                       "path": "/data"}]}}  # fmt: skip
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
