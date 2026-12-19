@@ -945,11 +945,11 @@ def test_a_fix_round_is_recorded_before_the_run_with_the_mode_off(
 # ── Start-up and periodic catch-up ────────────────────────────────────────────
 
 CATCH_UPS = {
-    "watchdog", "deferred_recovery",
+    "watchdog", "deferred_recovery", "reconciler", "unlaunched_fly",
     "resume_pipelines", "labelled_panels", "repeating_panels", "closed_markers",
     "review_sweep", "held_checkpoints",
 }
-RECOVERY = {"reconciler", "unlaunched_fly", "routed_recovery"}
+RECOVERY = {"routed_recovery"}
 LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
 
 

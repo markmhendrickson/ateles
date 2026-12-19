@@ -7528,6 +7528,11 @@ async def main() -> None:
     async def reconcile_dispatch(task_id: str, snapshot: dict, trigger: str) -> None:
         await dispatch_task(task_id, snapshot, trigger, notifier=notifier)
 
+    async def reconciliation_sweep() -> None:
+        if cloud_only.skip_catch_up("pending-task reconciliation", log):
+            return
+        await reconciler.run(reconcile_dispatch)
+
     # 6c. Deferred-task recovery (ateles#1448): tasks deferred behind a running
     #     build are marked on the task itself. Run the sweep for them now — a
     #     restart is exactly when no in-process state survives — and again on
@@ -7547,9 +7552,10 @@ async def main() -> None:
                 exc_info=True,
             )
 
-    # 6d. Reconcile executing tasks independently of the watchdog. It runs in
-    #     cloud-only mode too, and never starts a process itself.
+    # 6d. Reconcile executing tasks independently of the watchdog.
     async def unlaunched_fly_recovery_sweep() -> None:
+        if cloud_only.skip_catch_up("stranded-task recovery", log):
+            return
         while True:
             try:
                 await recover_stranded_tasks(notifier)
@@ -7744,7 +7750,7 @@ async def main() -> None:
         sse.stream(dispatch),
         github_gateway.serve(gateway_app, GITHUB_WEBHOOK_PORT),
         watchdog.run(notifier, watchdog_dispatch),
-        reconciler.run(reconcile_dispatch),
+        reconciliation_sweep(),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
         routed_recovery_sweep(),
