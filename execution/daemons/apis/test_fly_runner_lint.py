@@ -40,6 +40,12 @@ ALLOWLIST: dict[str, str] = {
         'legacy receipt owns its primary key without aliases; present malformed associations refuse before superseding',
     "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('deliveries', {})":
         'an older pre-delivery ledger has no bindings; present malformed bindings fail closed',
+    "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('queue_waiters', {})":
+        'an older pre-queue ledger has no waiters; present malformed waiters fail closed',
+    "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('run_durations', {})":
+        'an older pre-queue ledger has no run history; present malformed history fails closed',
+    'execution/daemons/apis/fly_runner.py:_CrossProcessLoginLock.held_elsewhere:return True':
+        "only BlockingIOError: the kernel's positive answer that another process holds it",
 
     'execution/daemons/apis/fly_runner.py:FlyExecutor._lease_for_cleanup:return None':
         'None is "no usable lease": the machine is left alone and the reservation kept',

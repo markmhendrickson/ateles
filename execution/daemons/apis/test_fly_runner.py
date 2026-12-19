@@ -1494,9 +1494,7 @@ def test_queued_task_reassigned_before_entry_does_not_launch(
     assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
 
 
-@pytest.mark.parametrize("read_fails", [False, True])
-def test_queued_running_task_continues_after_read(fly_env, claude_login,
-                                                   caplog, read_fails):
+def test_queued_running_task_continues_after_read(fly_env, claude_login):
     fake = _claude_fake()
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ran"})
     job = _job()
@@ -1505,8 +1503,6 @@ def test_queued_running_task_continues_after_read(fly_env, claude_login,
 
     def read():
         reads.append(1)
-        if read_fails:
-            raise OSError("synthetic read failure")
         return {"status": "executing", "title": "same build"}
 
     job.queue_read = read
@@ -1514,8 +1510,41 @@ def test_queued_running_task_continues_after_read(fly_env, claude_login,
     assert rc == 0 and b"ran" in out
     assert len(fake.calls("POST", "/start")) == 1
     assert len(reads) == 2
-    if read_fails:
-        assert "queued task read failed (OSError); continuing launch" in caplog.text
+
+
+@pytest.mark.parametrize("failing_read", [1, 2])
+@pytest.mark.parametrize("failure", ["raises", "not_a_record"])
+def test_queued_task_read_failure_runs_nothing(fly_env, claude_login, monkeypatch,
+                                                failing_read, failure):
+    # An unreadable task record means whether the task moved on is unknown:
+    # nothing is launched and the login lock is not left held.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_unreadable"
+    reads = []
+
+    def read():
+        reads.append(1)
+        if len(reads) == failing_read:
+            if failure == "raises":
+                raise OSError("synthetic read failure")
+            return None
+        return {"status": "executing", "title": "same build"}
+
+    job.queue_read = read
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyRefusal, match="nothing was run"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert len(reads) == failing_read
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
 
 def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):

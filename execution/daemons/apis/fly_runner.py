@@ -1377,22 +1377,23 @@ class FlyLedger:
                     owner: str, now: float) -> None:
         """Record a waiter before it begins competing for a login machine."""
         with self._locked():
-            doc = self._load()
-            waiters = doc.setdefault("queue_waiters", {})
-            for old_id in [rid for rid, row in waiters.items()
-                           if now - row["updated_at"] > 1200]:
-                del waiters[old_id]
+            snap = self._snapshot(self._clock())
+            waiters = {rid: row for rid, row in snap.queue_waiters.items()
+                       if now - row["updated_at"] <= 1200}
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
                                "entered_at": now, "updated_at": now}
+            doc = snap.document()
+            doc["queue_waiters"] = waiters
             self._save(doc)
             if self._snapshot(self._clock()).queue_waiters.get(run_id) != waiters[run_id]:
                 raise FlyLedgerError("queue entry did not read back")
 
     def queue_touch(self, run_id: str, now: float) -> None:
         with self._locked():
-            doc = self._load()
-            waiter = doc.get("queue_waiters", {}).get(run_id)
-            if waiter is not None:
+            snap = self._snapshot(self._clock())
+            if run_id in snap.queue_waiters:
+                doc = snap.document()
+                waiter = doc["queue_waiters"][run_id]
                 waiter["updated_at"] = max(now, waiter["updated_at"])
                 self._save(doc)
                 if self._snapshot(self._clock()).queue_waiters.get(run_id) != waiter:
@@ -1400,20 +1401,22 @@ class FlyLedger:
 
     def queue_leave(self, run_id: str) -> None:
         with self._locked():
-            doc = self._load()
-            if doc.get("queue_waiters", {}).pop(run_id, None) is not None:
+            snap = self._snapshot(self._clock())
+            if run_id in snap.queue_waiters:
+                doc = snap.document()
+                del doc["queue_waiters"][run_id]
                 self._save(doc)
                 if run_id in self._snapshot(self._clock()).queue_waiters:
                     raise FlyLedgerError("queue removal did not read back")
 
     def queue_snapshot(self, provider: str, now: float) -> tuple[list[dict], float | None]:
         """Active waiters and mean of the last five completed runs."""
-        doc = self.snapshot(now)
-        waiters = [dict(run_id=rid, **row) for rid, row in
-                   doc.get("queue_waiters", {}).items()
+        with self._locked():
+            snap = self._snapshot(now)
+        waiters = [dict(run_id=rid, **row) for rid, row in snap.queue_waiters.items()
                    if row["provider"] == provider and now - row["updated_at"] <= 1200]
         waiters.sort(key=lambda row: (row["entered_at"], row["run_id"]))
-        durations = doc.get("run_durations", {}).get(provider, [])
+        durations = snap.run_durations[provider] if provider in snap.run_durations else []
         return waiters, sum(durations) / len(durations) if durations else None
 
     # ── decisions: each reads ONE snapshot taken under the lock ──────────
@@ -1620,9 +1623,10 @@ class FlyLedger:
             provider = snap.entries[run_id].get("provider")
             if provider in LOGIN_PROVIDERS:
                 duration = max(0.0, now - snap.entries[run_id]["started_at"])
-                history = doc.setdefault("run_durations", {}).setdefault(provider, [])
-                history.append(duration)
-                del history[:-5]
+                history = (snap.run_durations[provider]
+                           if provider in snap.run_durations else [])
+                doc["run_durations"] = {**snap.run_durations,
+                                        provider: [*history, duration][-5:]}
             self._save(doc)
             return cost
 
@@ -3928,17 +3932,22 @@ class FlyExecutor:
             raise FlyUncertainLaunch(str(exc) or type(exc).__name__) from None
 
     async def _queued_task_read(self, job: FlyJob) -> dict | None:
+        """The task's current record; None only when the job has no task reader.
+
+        A failed or malformed read raises ``FlyRefusal``: whether the task
+        moved on while queued is unknown, so nothing is run."""
         if job.queue_read is None:
             return None
         try:
             snapshot = await asyncio.to_thread(job.queue_read)
-            if not isinstance(snapshot, dict):
-                raise ValueError("task read returned no snapshot")
-            return snapshot
         except Exception as exc:
-            log.warning("[fly] run=%s: queued task read failed (%s); continuing launch",
-                        job.run_id, type(exc).__name__)
-            return None
+            raise FlyRefusal(
+                f"queued task read failed ({type(exc).__name__}); whether the task "
+                "moved on is unknown; nothing was run", "") from None
+        if not isinstance(snapshot, dict):
+            raise FlyRefusal("queued task read returned no task record; whether the task "
+                             "moved on is unknown; nothing was run", "")
+        return snapshot
 
     async def _queued_task_note(self, job: FlyJob, line: str) -> None:
         if job.queue_note is None:
@@ -4045,9 +4054,15 @@ class FlyExecutor:
                         log.warning("[fly] run=%s: queue cleanup failed (%s)",
                                     job.run_id, type(exc).__name__)
             launch.lock = lock
-            fresh = await self._queued_task_read(job)
+            try:
+                fresh = await self._queued_task_read(job)
+            except FlyRefusal:
+                lock.release()
+                launch.lock = None
+                raise
             if fresh is not None:
-                status = str(fresh.get("status") or "").lower()
+                status = (fresh["status"].lower() if isinstance(fresh.get("status"), str)
+                          else "unrecognized")
                 identity_fields = (
                     "title", "head_sha", "dispatch_context", "run_id",
                     "attempt", "attempt_count", "approval_status", "checkpoint_status",
