@@ -556,4 +556,4 @@ def test_an_unreadable_task_status_on_release_is_noticed_not_raised(held, status
                                    gate_override=True))
     assert spawns == [] and writes == []
     sent = notifier.sent[-1][0][0]
-    assert "approved release not started" in sent and "status is unreadable" in sent
+    assert "ownership unknown" in sent and "status is unreadable" in sent

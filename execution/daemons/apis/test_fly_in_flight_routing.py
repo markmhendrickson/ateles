@@ -127,7 +127,7 @@ def test_launched_receipt_naming_a_run_still_in_flight_does_not_route(env):
 @pytest.fixture
 def real_dispatch(tmp_path, monkeypatch):
     """The real dispatch_task, with every state write and spawn recorded, and a
-    sentinel on the first step after the in-flight check (``_stored_tags``) so a
+    sentinel on the first tag decision after the in-flight check (``_noowner_tags``) so a
     test can see dispatch went past it without running the rest."""
     ledger = tmp_path / "fly-ledger.json"
     monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(ledger))
@@ -150,7 +150,7 @@ def real_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
     monkeypatch.setattr(apis, "_spawn_harness_skill", _spawn)
     monkeypatch.setattr(apis, "run_skill", _spawn)
-    monkeypatch.setattr(apis, "_stored_tags", _proceeded)
+    monkeypatch.setattr(apis, "_noowner_tags", _proceeded)
     return ledger, writes, spawns, _Proceeded
 
 
@@ -359,7 +359,7 @@ def test_receipt_with_no_task_id_still_matches_by_key(real_dispatch):
 
 def test_other_tasks_run_defers_and_own_run_writes_nothing(real_dispatch, monkeypatch):
     ledger, writes, spawns, _ = real_dispatch
-    monkeypatch.setattr(apis, "_stored_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_noowner_tags", lambda snapshot: [])
     deferred: list = []
 
     async def _record(entity_id, snapshot, claim, notifier):
@@ -402,7 +402,7 @@ def _created_through_handle_event(monkeypatch, task):
 
 def _deferral_setup(real_dispatch, monkeypatch):
     ledger, writes, spawns, _ = real_dispatch
-    monkeypatch.setattr(apis, "_stored_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_noowner_tags", lambda snapshot: [])
     deferred: list = []
 
     async def _record(entity_id, snapshot, claim, notifier):
