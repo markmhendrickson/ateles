@@ -4361,10 +4361,14 @@ async def _dispatch_task(
                 log.error(
                     f"[{DAEMON_NAME}] task {entity_id} {reason} — not spawning"
                 )
-                fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
-                if isinstance(fresh, dict):
-                    await _requeue_stranded_task(entity_id, fresh, reason,
-                                                 allow_recent=True)
+                set_task_status(
+                    entity_id,
+                    TaskStatus.FAILED,
+                    handler=DAEMON_NAME,
+                    from_status=TaskStatus.EXECUTING.value,
+                    reason=reason,
+                    key_suffix=trigger,
+                )
                 notifier.send(
                     f"{skill} not started on {entity_id}: {reason}",
                     priority=Priority.BLOCKER,
