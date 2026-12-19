@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -127,6 +128,8 @@ class TestImageContext:
             "deploy/fly-runner/run_job.py",
             "deploy/fly-runner/repo_delivery.py",
             "deploy/fly-runner/neotoma_proxy.py",
+            "pyproject.toml",
+            "uv.lock",
         }
 
     def test_every_copy_source_is_in_the_context(self):
@@ -153,6 +156,109 @@ class TestImageContext:
         bad = "RUN curl -o /usr/local/bin/sops https://example.invalid/sops"
         assert any(p.search(bad) for p in FORBIDDEN_CONTEXT_PATTERNS)
         assert any(p.search("COPY deploy/cloud/entrypoint.sh /x") for p in FORBIDDEN_CONTEXT_PATTERNS)
+
+
+def _run_blocks(path: Path) -> list[str]:
+    """Each Dockerfile instruction as one string, continuation lines joined."""
+    blocks, current = [], ""
+    for line in _instruction_lines(path):
+        current += " " + line.strip().rstrip("\\").strip()
+        if not line.rstrip().endswith("\\"):
+            blocks.append(current.strip())
+            current = ""
+    return blocks
+
+
+class TestLockedTestEnvironment:
+    """A builder job has no network, so the image must already hold the
+    repository's locked dev environment for ``python -m pytest`` to run."""
+
+    def _blocks(self) -> list[str]:
+        return _run_blocks(_RUNNER_DIR / "Dockerfile")
+
+    def _sync(self) -> str:
+        syncs = [b for b in self._blocks() if '/uv" sync' in b]
+        assert len(syncs) == 1, "expected exactly one locked-environment install step"
+        return syncs[0]
+
+    def test_the_lock_inputs_are_copied_but_not_the_repository(self):
+        copies = [b.split()[1:-1] for b in self._blocks() if b.startswith("COPY")]
+        sources = {src for srcs in copies for src in srcs}
+        assert {"pyproject.toml", "uv.lock"} <= sources
+        assert not sources & {".", "./", "*"}
+
+    def test_uv_and_its_python_are_pinned_and_uv_is_checksum_verified(self):
+        blocks = self._blocks()
+        assert any(re.fullmatch(r"ARG UV_VERSION=\d+\.\d+\.\d+", b) for b in blocks)
+        assert any(re.fullmatch(r"ARG ATELES_TEST_PYTHON=3\.13\.\d+", b) for b in blocks)
+        sync = self._sync()
+        assert "releases/download/${UV_VERSION}/" in sync
+        assert "sha256sum -c" in sync
+
+    def test_the_locked_dev_environment_is_installed_to_a_fixed_location(self):
+        sync = self._sync()
+        for part in ("--locked", "--extra dev", "--no-install-project",
+                     '--python "${ATELES_TEST_PYTHON}"',
+                     "UV_PROJECT_ENVIRONMENT=/opt/ateles-venv",
+                     "UV_PYTHON_INSTALL_DIR=/opt/ateles-python",
+                     "UV_PYTHON_PREFERENCE=only-managed",
+                     "/opt/ateles-venv/bin/python -m pytest --version"):
+            assert part in sync, part
+
+    def test_the_image_sync_rejects_a_stale_lockfile(self, tmp_path):
+        uv = shutil.which("uv")
+        assert uv is not None, "the CI test environment must provide uv"
+
+        # A dependency-free project locks offline. Changing requires-python
+        # afterwards makes its lock stale while frozen sync still succeeds.
+        project = tmp_path / "pyproject.toml"
+        project.write_text(
+            '[project]\nname = "lock-check"\nversion = "0.1.0"\n'
+            'requires-python = ">=3.13"\ndependencies = []\n'
+            '[project.optional-dependencies]\ndev = []\n'
+        )
+        locked = subprocess.run(
+            [uv, "lock", "--offline"], cwd=tmp_path, capture_output=True, text=True
+        )
+        assert locked.returncode == 0, locked.stderr
+        project.write_text(
+            project.read_text().replace('requires-python = ">=3.13"',
+                                        'requires-python = ">=3.12"')
+        )
+
+        mode = re.search(r'/uv" sync (--(?:locked|frozen))\b', self._sync())
+        assert mode is not None, "expected the image's uv sync lock mode"
+        sync = [
+            uv, "sync", mode.group(1), "--extra", "dev", "--no-install-project",
+            "--no-default-groups", "--python", sys.executable, "--offline",
+        ]
+        env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(tmp_path / "venv")}
+        frozen = subprocess.run(
+            [*sync[:2], "--frozen", *sync[3:]], cwd=tmp_path, env=env,
+            capture_output=True, text=True,
+        )
+        assert frozen.returncode == 0, frozen.stderr
+        result = subprocess.run(sync, cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert result.returncode != 0, "the image's sync mode accepted a stale lockfile"
+        assert "lockfile" in result.stderr.lower(), result.stderr
+
+    def test_the_environment_is_root_owned_and_agent_readable(self):
+        sync = self._sync()
+        assert "chown -R root:root /opt/ateles-python /opt/ateles-venv" in sync
+        assert "chmod -R a+rX,go-w /opt/ateles-python /opt/ateles-venv" in sync
+
+    def test_the_child_path_starts_with_the_environment(self):
+        envs = [b for b in self._blocks() if b.startswith("ENV")]
+        assert any('PATH="/opt/ateles-venv/bin:${PATH}"' in b for b in envs), envs
+        # PATH reaches the CLI child only because it is on the runner's subset.
+        assert "PATH" in allow.RUNNER_ENVIRONMENT_NAMES
+
+    def test_the_runner_stays_on_the_system_interpreter(self):
+        # With the environment first on PATH, a bare `python3` would run the
+        # root-held runner under the test interpreter instead.
+        cmds = [b for b in self._blocks() if b.startswith("CMD")]
+        assert len(cmds) == 1
+        assert json.loads(cmds[0][len("CMD"):]) == ["/usr/local/bin/python3", "/opt/ateles/run_job.py"]
 
 
 # ── The child environment allowlist ──────────────────────────────────────────

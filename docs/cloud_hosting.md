@@ -50,7 +50,7 @@ unknown; this generic guide cannot supply them.
 
 | File | Responsibility |
 |---|---|
-| [`deploy/fly-runner/Dockerfile`](../deploy/fly-runner/Dockerfile) | Pinned CLI/runtime image with a narrow build context; no SOPS, age key, private secrets repository or daemon snapshot entrypoint. |
+| [`deploy/fly-runner/Dockerfile`](../deploy/fly-runner/Dockerfile) | Pinned CLI/runtime image with a narrow build context, plus the repository's locked test environment (from `pyproject.toml` and `uv.lock` only) at `/opt/ateles-venv`, first on the job's `PATH`, so a builder with no network can run `python -m pytest`; no SOPS, age key, private secrets repository or daemon snapshot entrypoint. |
 | [`deploy/fly-runner/fly.toml`](../deploy/fly-runner/fly.toml) | Generic image-build configuration with placeholder app and region, no public services or app-level secrets. |
 | [`deploy/fly-runner/run_job.py`](../deploy/fly-runner/run_job.py) | Validates one job, prepares its constrained child, records the outcome and clears job material. |
 | [`execution/daemons/apis/fly_runner.py`](../execution/daemons/apis/fly_runner.py) | Eligibility, Fly API lifecycle, login queues, budget ledger and result collection. |
