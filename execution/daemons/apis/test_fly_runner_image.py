@@ -209,7 +209,7 @@ class TestLockedTestEnvironment:
         uv = shutil.which("uv")
         assert uv is not None, "the CI test environment must provide uv"
 
-        # A dependency-free project locks offline. Adding a dev dependency
+        # A dependency-free project locks offline. Changing requires-python
         # afterwards makes its lock stale while frozen sync still succeeds.
         project = tmp_path / "pyproject.toml"
         project.write_text(
@@ -221,7 +221,10 @@ class TestLockedTestEnvironment:
             [uv, "lock", "--offline"], cwd=tmp_path, capture_output=True, text=True
         )
         assert locked.returncode == 0, locked.stderr
-        project.write_text(project.read_text().replace("dev = []", 'dev = ["pytest>=8.0"]'))
+        project.write_text(
+            project.read_text().replace('requires-python = ">=3.13"',
+                                        'requires-python = ">=3.12"')
+        )
 
         mode = re.search(r'/uv" sync (--(?:locked|frozen))\b', self._sync())
         assert mode is not None, "expected the image's uv sync lock mode"
