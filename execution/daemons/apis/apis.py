@@ -2937,6 +2937,31 @@ def _no_existing_block_reason(snapshot: dict) -> bool:
     return value is None or value == ""
 
 
+# The text fields the no-owner path decides on. Each is read the same way on
+# the decision snapshot, the pre-write re-read and the read-back.
+_NOOWNER_TEXT_FIELDS = ("blocked_reason", "owner", "assigned_to")
+
+
+def _text_field_state(value) -> str:
+    """'absent', 'present' or 'unreadable' for a text field of a task record.
+
+    Only None or an empty string is absent and only a string with visible text
+    is present. Anything else (0, False, a list, an object, whitespace alone) is
+    unreadable: it is neither a reason or owner nor their absence.
+    """
+    if value is None or value == "":
+        return "absent"
+    if isinstance(value, str) and value.strip():
+        return "present"
+    return "unreadable"
+
+
+def _unreadable_noowner_fields(snapshot: dict) -> list[str]:
+    """The no-owner text fields whose value is neither present nor absent."""
+    return [f for f in _NOOWNER_TEXT_FIELDS
+            if _text_field_state(snapshot.get(f)) == "unreadable"]
+
+
 def _stored_tags(snapshot: dict) -> list:
     """The tags the task itself carries (set by neotoma-agent hygiene)."""
     tags = snapshot.get("tags", []) or []
@@ -3223,9 +3248,9 @@ def _describe_noowner_readback(fresh, intended_reason: str) -> str:
     """What the read-back after an unconfirmed no-owner write shows, as alert detail.
 
     Says only what the read shows. A read that failed, returned no dict, or
-    returned a status or blocked_reason that is present but not a string, or
-    tags that cannot be parsed, shows nothing reliable: no status or reason is
-    named then.
+    returned a status that is present but not a string, a blocked_reason, owner
+    or assigned_to that is unreadable (see `_text_field_state`), or tags that
+    cannot be parsed, shows nothing reliable: no status or reason is named then.
     """
     # The raw values' types are checked before an absent value is read as
     # empty: a falsy non-string (0, False, [], {}) is malformed, not absent.
@@ -3234,7 +3259,7 @@ def _describe_noowner_readback(fresh, intended_reason: str) -> str:
     if (
         not isinstance(fresh, dict)
         or not (raw_status is None or isinstance(raw_status, str))
-        or not (raw_reason is None or isinstance(raw_reason, str))
+        or _unreadable_noowner_fields(fresh)
         or not _tags_readable(fresh)
     ):
         return ("the task could not be read back reliably, so neither its status "
@@ -3286,7 +3311,8 @@ def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
     """Why the versioned re-read before a no-owner block shows nothing reliable.
 
     None when the re-read is usable. A failed read, a missing version, a status
-    present but not a string, or tags that cannot be parsed leave the task's
+    present but not a string, a blocked_reason, owner or assigned_to that is
+    unreadable (see `_text_field_state`), or tags that cannot be parsed leave the task's
     state unknown, which is a different outcome from a task that is readably
     changed (`_task_status_still` leaves that one as filed).
     """
@@ -3297,6 +3323,9 @@ def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
     status = fresh.get("status")
     if status is not None and not isinstance(status, str):
         return "the re-read's status is unreadable"
+    unreadable = _unreadable_noowner_fields(fresh)
+    if unreadable:
+        return f"the re-read's {', '.join(unreadable)} is unreadable"
     if not _tags_readable(fresh) or not _tags_readable(expected):
         return "the re-read's tags are unreadable"
     return None
@@ -3305,7 +3334,7 @@ def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
 def _report_unreadable_noowner_reread(
     entity_id: str, why: str, intended_reason: str, notifier,
 ) -> None:
-    """Alert that a no-owner block was refused on a re-read that could not be read.
+    """Alert that a no-owner block was refused on a snapshot or re-read that could not be read.
 
     Nothing was written, so the task stays as filed; `task.created` is delivered
     once and the reconciler sweep is default-off, so without this alert nothing
@@ -3724,6 +3753,19 @@ async def _dispatch_task(
         # its reason; writing "no route/owner" over it erases that state. The
         # unroutable ledger is left as it is, so a task already reported keeps
         # its place in the standing-backlog re-report.
+        no_owner_reason = f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})"
+        # A reason, owner or assignee of the wrong type on a newly filed task is
+        # neither a hold nor an absence: the task's state is unknown, and
+        # nothing else re-examines it, so it is alerted rather than left.
+        unreadable_fields = (
+            _unreadable_noowner_fields(snapshot) if _never_started(current_status) else []
+        )
+        if unreadable_fields:
+            _report_unreadable_noowner_reread(
+                entity_id, f"the task's {', '.join(unreadable_fields)} is unreadable",
+                no_owner_reason, notifier,
+            )
+            return
         if not _never_started(current_status) or not _no_existing_block_reason(snapshot):
             log.info(
                 f"[{DAEMON_NAME}] task {entity_id!r} has no route but is not newly "
@@ -3786,7 +3828,6 @@ async def _dispatch_task(
             )
         except Exception:  # noqa: BLE001 — cannot tell what the task is: write nothing
             fresh, version = None, None
-        no_owner_reason = f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})"
         # An unreadable re-read writes nothing and reports the outcome unknown;
         # a readable re-read showing the task changed is left as filed below.
         unreadable = _noowner_reread_unreadable(fresh, version, snapshot)
