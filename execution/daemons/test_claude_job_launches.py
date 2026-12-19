@@ -155,10 +155,14 @@ def test_meeting_deep_prep_gets_search_mail_reading_and_sender_rules(monkeypatch
     assert "Planning call" in prompt
 
 
-def test_meeting_analysis_gets_scoped_files_calendar_and_draft_rules(monkeypatch, tmp_path):
+def _run_meeting_analysis(monkeypatch, tmp_path, pipeline, *, draft_rule):
     module = load("tyto/tyto.py")
     neotoma_repo = tmp_path / "neotoma"
     monkeypatch.setenv("NEOTOMA_REPO_PATH", str(neotoma_repo))
+    if pipeline is None:
+        monkeypatch.delenv("ATELES_MEETING_PIPELINE", raising=False)
+    else:
+        monkeypatch.setenv("ATELES_MEETING_PIPELINE", pipeline)
     monkeypatch.setattr(module, "_find_claude_bin", lambda: "/bin/claude")
     calls = capture_run(monkeypatch, module, stdout="done")
     recording = tmp_path / "recordings" / "20300102 0900 remote.m4a"
@@ -172,15 +176,28 @@ def test_meeting_analysis_gets_scoped_files_calendar_and_draft_rules(monkeypatch
         f"Edit(/{recordings}/**)",
         "Edit(./data/imports/**)",
         "Bash(gws calendar events list:*)",
-        "Bash(gws gmail users drafts create:*)",
+        *(["Bash(gws gmail users drafts create:*)"] if draft_rule else []),
         *neotoma(
             "retrieve_entities", "retrieve_entity_by_identifier", "retrieve_entity_snapshot",
-            "retrieve_related_entities", "list_entity_types", "store", "correct",
-            "create_relationship",
+            "retrieve_related_entities", "identify_entity_by_signals",
+            "list_potential_duplicates", "list_entity_types", "describe_entity_type",
+            "update_schema_incremental", "store", "correct", "create_relationship",
+            "create_relationships",
         ),
     ]
     check(cmd, kwargs["env"], allowed, "Read,Grep,Glob,Write,Bash")
     assert "ent_transcript" in kwargs["input"]
+
+
+def test_meeting_analysis_gets_scoped_files_calendar_and_no_draft_rule(monkeypatch, tmp_path):
+    # The default process-meeting pipeline drafts nothing outbound, so its job
+    # gets no Gmail grant at all.
+    _run_meeting_analysis(monkeypatch, tmp_path, None, draft_rule=False)
+
+
+def test_legacy_meeting_analysis_keeps_scoped_draft_rule(monkeypatch, tmp_path):
+    # The analyze-meeting fallback still stages recap drafts (no send rule).
+    _run_meeting_analysis(monkeypatch, tmp_path, "analyze-meeting", draft_rule=True)
 
 
 # ── dispatched roles ───────────────────────────────────────────────────────

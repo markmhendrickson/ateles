@@ -123,7 +123,7 @@ SPEECH_PRESENT_DBFS = float(os.environ.get("STREAM_TRANSCRIPT_SPEECH_DBFS", "-50
 #
 # Reconnecting closes that gap. The socket is the only thing torn down: the
 # ffmpeg capture and its single durable recording live ACROSS reconnects, so a
-# recovery never fragments the .m4a that Tyto and analyze-meeting consume.
+# recovery never fragments the .m4a that Tyto and process-meeting consume.
 RECONNECT_ENABLED = os.environ.get("STREAM_TRANSCRIPT_RECONNECT", "1") != "0"
 
 # Bounded, because a reconnect loop against a genuinely down API is a different
@@ -1309,7 +1309,7 @@ async def stream_session(
     # ONE capture, outside the reconnect loop. The socket is the thing that
     # fails and the only thing torn down; restarting ffmpeg would start a new
     # .m4a per reconnect and fragment the recording that Tyto and
-    # analyze-meeting later consume. The recording is never sacrificed to fix
+    # process-meeting later consume. The recording is never sacrificed to fix
     # the stream.
     proc = await asyncio.create_subprocess_exec(
         *build_capture_command(device, recording_path),

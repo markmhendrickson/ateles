@@ -18,7 +18,7 @@ entity_id: ent_b0976fda824a000ee984a5da
 
 Use this skill when the user wants command-style control of meeting recording.
 
-Recording runs through **Audio Hijack**. Start and stop the configured recording session in Audio Hijack's UI; the previously documented `execution/scripts/audio_hijack_control.sh` is not present in the supported repository and must not be invoked or described as installed. Audio Hijack writes paired `*remote*`/`*mic*` files into its output folder, and the **Tyto daemon** watches that folder and performs transcription + `/analyze-meeting` automatically. Do not infer a working chat or Strix control integration from this skill.
+Recording runs through **Audio Hijack**. Start and stop the configured recording session in Audio Hijack's UI; the previously documented `execution/scripts/audio_hijack_control.sh` is not present in the supported repository and must not be invoked or described as installed. Audio Hijack writes paired `*remote*`/`*mic*` files into its output folder, and the **Tyto daemon** watches that folder and performs transcription + [`/process-meeting`](../process-meeting/SKILL.md) automatically. Do not infer a working chat or Strix control integration from this skill.
 
 ## Default (no argument)
 
@@ -70,13 +70,15 @@ This controller launches `record_meeting_audio.py`; it does not control Audio Hi
 
 - `toggle` (default) — use the verified visible Audio Hijack recording control if supported app control is available.
 - `start` — start the Audio Hijack session (begin recording). Print the consent reminder above.
-- `stop` — stop the Audio Hijack session. Audio Hijack finalizes the `*remote*`/`*mic*` files; the **Tyto daemon** then transcribes (`transcribe_audio.py`, using local FluidAudio diarization under agent_policy `ent_1cf60379aaf1537787e571a5`) and auto-invokes `/analyze-meeting`. This skill does not transcribe inline.
+- `stop` — stop the Audio Hijack session. Audio Hijack finalizes the `*remote*`/`*mic*` files; the **Tyto daemon** then transcribes (`transcribe_audio.py`, using local FluidAudio diarization under agent_policy `ent_1cf60379aaf1537787e571a5`) and auto-invokes `/process-meeting`. This skill does not transcribe inline.
 - `status` — inspect and report the Audio Hijack session's actual recording state.
 
 ### Downstream (handled by Tyto, not this skill)
 
 - Tyto watches `TYTO_RECORDINGS_DIR` (Audio Hijack output, stamped `capture_method=audio_hijack_system`) and optionally `TYTO_NATIVE_RECORDINGS_DIR` (Zoom/Meet/Teams native recordings, stamped `capture_method=platform_native`).
-- On a settled recording, Tyto runs `transcribe_audio.py` (passing `--capture-method`) → stores a Neotoma `transcription` entity → auto-invokes `/analyze-meeting`.
+- On a settled recording, Tyto runs `transcribe_audio.py` (passing `--capture-method`) → stores a Neotoma `transcription` entity → auto-invokes [`/process-meeting`](../process-meeting/SKILL.md).
+- `process-meeting` drafts and sends nothing outbound: no recap emails, messages, Gmail drafts or rendered pages. Where a follow-up or a participant-facing recap page is worth producing, it files a recommendation plus a task carrying intent, key points and tone; the writing stays with the operator.
+- To turn the default back to the earlier, lighter pipeline, set `ATELES_MEETING_PIPELINE=analyze-meeting` in Tyto's environment; Tyto then runs `/analyze-meeting --legacy` (see [`analyze-meeting`](../analyze-meeting/SKILL.md)). Unset, or any other value, runs `/process-meeting`.
 - The `transcription` entity ID and prod Inspector link (`http://localhost:3180/inspector/entities/<entity_id>`) come from Tyto's run, not from this skill.
 
 ## Setup (macOS)

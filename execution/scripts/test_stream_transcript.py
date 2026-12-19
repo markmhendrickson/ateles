@@ -1821,7 +1821,7 @@ def test_reconnecting_clears_the_stall_so_it_does_not_immediately_refire():
 def test_the_capture_is_not_restarted_by_a_reconnect(tmp_path, monkeypatch):
     """One recording across reconnects — a new .m4a per stall would fragment it.
 
-    Tyto and analyze-meeting consume the recording afterwards; splitting it to
+    Tyto and process-meeting consume the recording afterwards; splitting it to
     fix the stream would trade one defect for another.
     """
     starts = []
