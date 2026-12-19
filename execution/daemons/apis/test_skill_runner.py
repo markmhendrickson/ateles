@@ -240,6 +240,11 @@ def test_fly_brief_follows_actual_provider_grant(monkeypatch):
         reverse_fallback, "ent_task", role_tools, None, ""
     ))
     assert reverse_fallback.stdin == b"Base task" and not reads
+    no_task = job(False)
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        no_task, "", role_tools, None, ""
+    ))
+    assert no_task.stdin == b"Base task" and not reads
 
 
 @pytest.mark.parametrize("snapshot", [None, {}])
