@@ -1577,6 +1577,67 @@ def test_queued_task_read_failure_runs_nothing(fly_env, claude_login, monkeypatc
     assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
 
+def _ledger_with(executor, mutate) -> None:
+    """Seed one valid waiter, then corrupt the ledger file with *mutate*."""
+    now = executor._clock()
+    executor.ledger.queue_enter("fly-good0000000000", "claude", "ent_good", "owner-a", now)
+    path = executor.config.ledger_path
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    mutate(doc, now)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _drop_owner(doc, now):
+    doc["queue_waiters"]["fly-bad00000000000"] = {
+        "provider": "claude", "task_id": "ent_bad", "entered_at": now, "updated_at": now}
+
+
+def _non_finite_entry(doc, now):
+    doc["queue_waiters"]["fly-bad00000000000"] = {
+        "provider": "claude", "task_id": "ent_bad", "owner": "owner-b",
+        "entered_at": float("nan"), "updated_at": now}
+
+
+def _six_durations(doc, now):
+    doc["run_durations"] = {"claude": [10, 20, 30, 40, 50, 60]}
+
+
+_BAD_LEDGER_ROWS = [_drop_owner, _non_finite_entry, _six_durations]
+
+
+@pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
+def test_malformed_queue_ledger_row_refuses_launch(fly_env, claude_login, monkeypatch, mutate):
+    # A bad waiter or duration row makes the ledger unreadable: the launch
+    # path refuses for operator repair, sends nothing and holds no lock.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _ledger_with(executor, mutate)
+    job = _job()
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyRefusal, match="needs operator repair") as exc:
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert not isinstance(exc.value, fly_runner.FlyQueuedSkip)
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+
+
+@pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
+def test_one_malformed_queue_row_makes_the_whole_ledger_unreadable(fly_env, claude_login, mutate):
+    # The valid waiter beside the bad row is not returned on its own: the
+    # whole set is unknown rather than filtered down to its readable rows.
+    executor, _, _ = make_executor(FakeFly())
+    _ledger_with(executor, mutate)
+    with pytest.raises(fly_runner.FlyLedgerError, match="unreadable"):
+        executor.ledger.snapshot()
+    with pytest.raises(fly_runner.FlyLedgerError, match="unreadable"):
+        executor.ledger.queue_snapshot("claude", executor._clock())
+
+
 def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):
     clock = Clock()
     executor, _, _ = make_executor(FakeFly(), clock=clock)
