@@ -4460,9 +4460,10 @@ async def _run_skill_once(
                 task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
             )
             if task_id_error:
-                raise fly_runner.FlyIneligible(task_id_error)
+                raise fly_runner.FlyIneligible(task_id_error, never_local=True)
             await _prepare_fly_task_brief(
                 _fly_job, fly_task_id, agent_def.tools, queue_task_snapshot,
+                policy_prompt,
             )
             if fly_delivery is not None and task_entity_id:
                 from lib.daemon_runtime.gating import (  # noqa: PLC0415
@@ -5391,7 +5392,7 @@ def _fly_job_has_task_reads(job, role_tools) -> bool:
 
 
 async def _prepare_fly_task_brief(
-    job, task_id: str, role_tools, snapshot: dict | None,
+    job, task_id: str, role_tools, snapshot: dict | None, policy_prompt: str,
 ) -> None:
     """Inject task data only when this built Fly job lacks task-read tools."""
     if not task_id or _fly_job_has_task_reads(job, role_tools):
@@ -5412,6 +5413,14 @@ async def _prepare_fly_task_brief(
 
     try:
         cloud_rule_set.check_no_foreign_rules([brief], labels=["task brief"])
+        if policy_prompt and any(
+            line in brief for line in cloud_rule_set._fragments(
+                policy_prompt.strip(), cloud_rule_set.render(cloud_rule_set.load())
+            )
+        ):
+            raise cloud_rule_set.CloudRuleSetError(
+                "the task brief contains a fragment of the full rule block"
+            )
     except cloud_rule_set.CloudRuleSetError as exc:
         raise fly_runner.FlyIneligible(f"cloud rule set: {exc}", never_local=True) from None
     job.stdin += brief.encode()

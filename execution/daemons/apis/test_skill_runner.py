@@ -219,12 +219,12 @@ def test_fly_brief_follows_actual_provider_grant(monkeypatch):
     # Planned provider has reads, fallback does not.
     first = job(True)
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        first, "ent_task", role_tools, None
+        first, "ent_task", role_tools, None, ""
     ))
     assert first.stdin == b"Base task" and not reads
     fallback = job(False)
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        fallback, "ent_task", role_tools, None
+        fallback, "ent_task", role_tools, None, ""
     ))
     assert b"<<<TASK_BRIEF_DATA>>>" in fallback.stdin and reads == ["ent_task"]
 
@@ -232,12 +232,12 @@ def test_fly_brief_follows_actual_provider_grant(monkeypatch):
     reads.clear()
     second = job(False)
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        second, "ent_task", role_tools, probe
+        second, "ent_task", role_tools, probe, ""
     ))
     assert b"<<<TASK_BRIEF_DATA>>>" in second.stdin and not reads
     reverse_fallback = job(True)
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        reverse_fallback, "ent_task", role_tools, None
+        reverse_fallback, "ent_task", role_tools, None, ""
     ))
     assert reverse_fallback.stdin == b"Base task" and not reads
 
@@ -255,7 +255,7 @@ def test_fly_brief_readable_job_survives_unusable_snapshot(monkeypatch, snapshot
                           neotoma_tool_allowlist=("retrieve_entity_by_identifier",),
                           stdin=b"Base task", argv=[], system_prompt="")
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        job, "ent_task", [], snapshot
+        job, "ent_task", [], snapshot, ""
     ))
     assert job.stdin == b"Base task"
 
@@ -275,7 +275,7 @@ def test_fly_brief_unreadable_no_reads_refuses(monkeypatch, snapshot):
     with pytest.raises(skill_runner.fly_runner.FlyIneligible,
                        match="without Neotoma reads needs the brief"):
         asyncio.run(skill_runner._prepare_fly_task_brief(
-            job, "ent_task", [], snapshot
+            job, "ent_task", [], snapshot, ""
         ))
     assert job.stdin == b"Base task"
 
