@@ -27,8 +27,13 @@ class FakeAccess:
         }
         self.made = []
         self.calls = []
+        self.reads = []
+        self.bad_volumes = False
+        self.fail_machine = False
+        self.fail_stop = False
 
     async def machine(self, mid):
+        self.reads.append(("machine", mid))
         if mid not in ("source1", "new1"):
             return None
         machine = copy.deepcopy(self.source)
@@ -37,9 +42,13 @@ class FakeAccess:
         return machine
 
     async def machines(self):
+        self.reads.append(("machines",))
         return [{"id": "source1", "state": "stopped", "config": self.source["config"]}]
 
     async def volumes(self):
+        self.reads.append(("volumes",))
+        if self.bad_volumes:
+            return helper.volume_list([{"id": "vol-source"}])
         return [{"id": "vol-source", "name": "claude-old", "size_gb": 1,
                  "region": "ams", "encrypted": True}]
 
@@ -48,6 +57,8 @@ class FakeAccess:
         return "vol-new"
 
     async def create_machine(self, name, region, source, volume_id):
+        if self.fail_machine:
+            raise RuntimeError("fly said: private-detail")
         self.made.append(("machine", name, region, helper.clean_config(source, volume_id)))
         return "new1"
 
@@ -63,6 +74,18 @@ class FakeAccess:
 
     async def stop(self, mid, nonce=""):
         self.calls.append(("stop", mid))
+        if self.fail_stop:
+            raise RuntimeError("fly said: private-detail")
+
+    async def hold(self, mid, nonce):
+        self.calls.append(("hold", mid))
+
+    async def clear_hold(self, mid, nonce):
+        self.calls.append(("clear_hold", mid))
+
+
+HELD_LOGIN = [("acquire", "new1"), ("hold", "new1"), ("start", "new1"),
+              ("stop", "new1"), ("clear_hold", "new1"), ("release", "new1")]
 
 
 @pytest.fixture
@@ -141,11 +164,10 @@ def test_login_writes_stdin_only_verifies_mode_and_size_and_stops(setup, monkeyp
 
     monkeypatch.setattr(helper, "ssh", fake_ssh)
     assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 0
-    assert setup.calls == [("acquire", "new1"), ("start", "new1"),
-                           ("stop", "new1"), ("release", "new1")]
+    assert setup.calls == HELD_LOGIN
     assert len(seen) == 3 and seen[0][2] == token.encode()
     assert "os.stat" in seen[1][1] and seen[1][2] == b""
-    assert seen[2][1] == "claude auth status" and seen[2][2] == b""
+    assert seen[2][1] == f"python3 -c {helper.shlex.quote(helper.REMOTE_AUTH)}" and seen[2][2] == b""
     assert all(token not in command and token not in mid for mid, command, _ in seen)
     out = capsys.readouterr().out
     assert token not in out and "file mode 600" in out and "auth status: ok" in out
@@ -185,8 +207,7 @@ def test_login_stops_and_releases_when_ssh_fails(setup, monkeypatch, capsys):
     monkeypatch.setattr(helper.getpass, "getpass", lambda _: "private-oauth-token")
     monkeypatch.setattr(helper, "ssh", lambda *a, **k: subprocess.CompletedProcess([], 1, b"", b"secret text"))
     assert helper.main(["login", "--provider", "claude", "--machine", "new1"], access=setup) == 1
-    assert setup.calls == [("acquire", "new1"), ("start", "new1"),
-                           ("stop", "new1"), ("release", "new1")]
+    assert setup.calls == HELD_LOGIN
     assert "private-oauth-token" not in capsys.readouterr().err
 
 

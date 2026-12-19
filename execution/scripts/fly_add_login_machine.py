@@ -45,6 +45,41 @@ if not stat.S_ISREG(s.st_mode):
     raise SystemExit(1)
 print(f'{stat.S_IMODE(s.st_mode):03o}:{s.st_size}')
 """.replace("__TOKEN_PATH__", repr(fly_runner.CLAUDE_TOKEN_FILE))
+# The job runner reads the token from the volume as root and hands it to the
+# CLI child in that child's environment alone; verify the same way, so the
+# token never travels in argv, output, or this helper's process.
+REMOTE_AUTH = """import os
+import subprocess
+p = __TOKEN_PATH__
+with open(p, 'rb') as f:
+    tok = f.read(4097).strip()
+if not tok or len(tok) > 4096 or not all(0x21 <= b <= 0x7e for b in tok):
+    raise SystemExit(1)
+env = {k: v for k, v in os.environ.items()
+       if k not in (__TOKEN_NAME__, 'ANTHROPIC_API_KEY')}
+env[__TOKEN_NAME__] = tok.decode('ascii')
+r = subprocess.run(['claude', 'auth', 'status'], env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+raise SystemExit(0 if r.returncode == 0 else 1)
+""".replace("__TOKEN_PATH__", repr(fly_runner.CLAUDE_TOKEN_FILE)).replace(
+    "__TOKEN_NAME__", repr(fly_runner.CLAUDE_TOKEN_NAME))
+# A login machine has no job configuration, so started bare it exits at once.
+# This command holds it up for the login and is cleared before it is released.
+HOLD_COMMAND = ["sleep", "900"]
+AUTH_NEXT_STEP = "rerun login; do not add this machine id to APIS_FLY_CLAUDE_MACHINE_IDS"
+GENERIC_FAILURE = "Fly login helper failed; inspect configuration and remote state privately"
+
+
+class HelperError(ValueError):
+    """A failure whose message is authored here. It never carries a Fly
+    response, a token, or a setting value, so main() may print it."""
+
+
+def require_fly_destination(config: fly_runner.FlyConfig) -> None:
+    """The deploy token goes only to the official Machines API, the same check
+    fly_machine_status applies; refused before any client call."""
+    if config.api_base != fly_runner.FLY_API_BASE_DEFAULT:
+        raise HelperError("APIS_FLY_API_BASE is not the Fly Machines API; nothing was sent")
 
 
 def settings_line(provider: str, ids: list[str]) -> str:
@@ -56,19 +91,19 @@ def current_ids(config: fly_runner.FlyConfig, provider: str) -> list[str]:
     raw = os.environ.get(f"APIS_FLY_{provider.upper()}_MACHINE_IDS", "")
     parts = raw.split(",") if raw else []
     if any(not part.strip() for part in parts):
-        raise ValueError("provider machine id setting is malformed")
+        raise HelperError("provider machine id setting is malformed")
     ids = [part.strip() for part in parts]
     legacy = config.login_machines.get(provider, "")
     if legacy and legacy not in ids:
         ids.insert(0, legacy)
     if not ids or len(ids) != len(set(ids)) or any(not SAFE_ID.fullmatch(mid) for mid in ids):
-        raise ValueError("a valid provider source machine setting is required")
+        raise HelperError("a valid provider source machine setting is required")
     return ids
 
 
 def volume_list(data: object) -> list[dict]:
     if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
-        raise ValueError("Fly volume listing is unreadable")
+        raise HelperError("Fly volume listing is unreadable")
     ids: list[str] = []
     for volume in data:
         if (not isinstance(volume.get("id"), str) or not volume["id"]
@@ -76,10 +111,10 @@ def volume_list(data: object) -> list[dict]:
                 or not isinstance(volume.get("region"), str)
                 or type(volume.get("size_gb")) is not int or volume["size_gb"] < 1
                 or type(volume.get("encrypted")) is not bool):
-            raise ValueError("Fly volume listing has an invalid record")
+            raise HelperError("Fly volume listing has an invalid record")
         ids.append(volume["id"])
     if len(set(ids)) != len(ids):
-        raise ValueError("Fly volume listing has repeated ids")
+        raise HelperError("Fly volume listing has repeated ids")
     return data
 
 
@@ -87,12 +122,12 @@ def volume_list(data: object) -> list[dict]:
 def clean_config(source: dict, volume_id: str) -> dict:
     original = source.get("config")
     if not isinstance(original, dict) or not isinstance(original.get("image"), str) or not original["image"]:
-        raise ValueError("source machine config is unreadable")
+        raise HelperError("source machine config is unreadable")
     mounts = original.get("mounts")
     if not isinstance(mounts, list) or len(mounts) != 1 or not isinstance(mounts[0], dict):
-        raise ValueError("source machine must have one login volume")
+        raise HelperError("source machine must have one login volume")
     if mounts[0].get("path") != "/data":
-        raise ValueError("source machine login volume must mount at /data")
+        raise HelperError("source machine login volume must mount at /data")
     config = {key: copy.deepcopy(original[key]) for key in COPY_CONFIG_FIELDS if key in original}
     config["mounts"] = [{"volume": volume_id, "path": "/data"}]
     config["guest"] = {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
@@ -109,7 +144,8 @@ def claim_capacity(config: fly_runner.FlyConfig, count: int, volumes: list[dict]
     with ledger._locked():
         snap = ledger._snapshot(now, config, admission=True)
         if snap.launches_today + count > config.max_per_day:
-            raise ValueError("APIS_FLY_MAX_MACHINES_PER_DAY would be exceeded")
+            raise HelperError("APIS_FLY_MAX_MACHINES_PER_DAY would be exceeded; "
+                              "nothing was created and no capacity was consumed")
         # Count every live volume in the app, including a volume left by a
         # failed earlier invocation; it must never vanish from the estimate.
         existing_storage = max(config.monthly_storage_usd(),
@@ -119,7 +155,8 @@ def claim_capacity(config: fly_runner.FlyConfig, count: int, volumes: list[dict]
         added_storage = count * (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
         committed = snap.spend_usd + snap.outstanding_usd() + existing_storage
         if committed + added_storage > config.budget_usd:
-            raise ValueError("APIS_FLY_MONTHLY_BUDGET_USD would be exceeded")
+            raise HelperError("APIS_FLY_MONTHLY_BUDGET_USD would be exceeded; "
+                              "nothing was created and no capacity was consumed")
         doc = snap.document()
         doc["launches_today"] = snap.launches_today + count
         ledger._save(doc)
@@ -144,14 +181,14 @@ class FlyAccess:
             "name": name, "region": region, "size_gb": 1, "encrypted": True,
         })
         if not isinstance(result, dict) or not isinstance(result.get("id"), str) or not result["id"]:
-            raise ValueError("Fly volume creation could not be confirmed")
+            raise HelperError("Fly volume creation could not be confirmed")
         print(f"Volume returned id {result['id']}")
         observed = await self.client._call("GET", f"/volumes/{result['id']}")
         checked = volume_list([observed])[0]
         if (checked["id"] != result["id"] or checked["name"] != name
                 or checked["region"] != region or checked["size_gb"] != 1
                 or not checked["encrypted"]):
-            raise ValueError("Fly volume creation did not read back as requested")
+            raise HelperError("Fly volume creation did not read back as requested")
         return result["id"]
 
     async def create_machine(self, name: str, region: str, source: dict, volume_id: str) -> str:
@@ -160,7 +197,7 @@ class FlyAccess:
             "skip_launch": True,
         })
         if not isinstance(result.get("id"), str) or not result["id"]:
-            raise ValueError("Fly machine creation could not be confirmed")
+            raise HelperError("Fly machine creation could not be confirmed")
         return result["id"]
 
     async def start(self, mid: str, nonce: str = "") -> None:
@@ -168,6 +205,25 @@ class FlyAccess:
 
     async def stop(self, mid: str, nonce: str = "") -> None:
         await self.client.stop(mid, nonce=nonce)
+
+    async def set_command(self, mid: str, cmd: list[str], nonce: str) -> None:
+        """Replace only the machine's init command, leaving it not started."""
+        if not cmd:
+            # A config update is refused while the machine is still stopping.
+            await self.client.wait(mid, state="stopped", timeout_s=60)
+        machine = await self.client.get(mid)
+        if machine is None or not isinstance(machine.get("config"), dict):
+            raise HelperError("login machine config is unreadable")
+        config = copy.deepcopy(machine["config"])
+        init = config.get("init") if isinstance(config.get("init"), dict) else {}
+        config["init"] = {**init, "cmd": list(cmd)}
+        await self.client.update(mid, {"config": config, "skip_launch": True}, nonce=nonce)
+
+    async def hold(self, mid: str, nonce: str) -> None:
+        await self.set_command(mid, HOLD_COMMAND, nonce)
+
+    async def clear_hold(self, mid: str, nonce: str) -> None:
+        await self.set_command(mid, [], nonce)
 
     async def acquire(self, mid: str) -> str:
         nonce, _ = await self.client.acquire_lease(mid, ttl=600,
@@ -191,7 +247,7 @@ def ssh(config: fly_runner.FlyConfig, mid: str, command: str, data: bytes = b"")
 
 def source_machine(source: dict | None) -> dict:
     if source is None or not isinstance(source.get("region"), str) or not source["region"]:
-        raise ValueError("provider source machine is unreadable")
+        raise HelperError("provider source machine is unreadable")
     clean_config(source, "placeholder")
     return source
 
@@ -200,16 +256,16 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
                          access: FlyAccess) -> None:
     ids = current_ids(config, args.provider)
     if args.count < 1 or args.count > MAX_CREATE:
-        raise ValueError("count must be between 1 and 4")
+        raise HelperError("count must be between 1 and 4")
     if args.command == "create" and not args.yes:
-        raise ValueError("create requires --yes")
+        raise HelperError("create requires --yes")
     if not config.app or not config.api_token:
-        raise ValueError("APIS_FLY_APP and APIS_FLY_API_TOKEN are required")
+        raise HelperError("APIS_FLY_APP and APIS_FLY_API_TOKEN are required")
     source = source_machine(await access.machine(ids[0]))
     machines = await access.machines()
     volumes = await access.volumes()
     if ids[0] not in {m.get("id") for m in machines}:
-        raise ValueError("provider source machine is absent from Fly listing")
+        raise HelperError("provider source machine is absent from Fly listing")
     # Read the full state before a create: a malformed listing is unknown.
     print("Existing provider login machines:")
     for machine in machines:
@@ -234,14 +290,25 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
         print(f"Added fixed volume cost: ${args.count * fly_runner.DEFAULT_STORAGE_GB_MONTH_USD:.2f}/month")
         print(f"Job compute: ${fly_runner.DEFAULT_RATE_PER_HOUR_USD:.4f} per hour × job hours")
         print(settings_line(args.provider, ids + [f"<new-id-{i+1}>" for i in range(args.count)]))
+        print("note: machine ids are assigned by create; <new-id-N> stands for each one")
         return
     claim_capacity(config, args.count, volumes, time.time())
     created: list[str] = []
+    volumes_made: list[str] = []
     for volume_name, machine_name in names:
         print(f"Creating volume {volume_name} and machine {machine_name}")
         volume_id = await access.create_volume(volume_name, region)
+        volumes_made.append(volume_id)
         print(f"Created volume {volume_id}")
-        mid = await access.create_machine(machine_name, region, source, volume_id)
+        try:
+            mid = await access.create_machine(machine_name, region, source, volume_id)
+        except Exception:
+            def shown(made: list[str]) -> str:
+                return ", ".join(i for i in made if SAFE_ID.fullmatch(i)) or "none"
+            raise HelperError(
+                f"machine creation failed after volume {volume_id} was created; "
+                f"created so far: volumes {shown(volumes_made)}, machines {shown(created)}; "
+                "creation is not retried") from None
         print(f"Machine returned id {mid}")
         observed = await access.machine(mid)
         if observed is not None and observed.get("state") == "created":
@@ -252,59 +319,77 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
             await access.stop(mid)
             observed = await access.machine(mid)
         if observed is None or observed.get("state") != "stopped":
-            raise ValueError("new machine is not confirmed stopped")
+            raise HelperError("new machine is not confirmed stopped")
         created.append(mid)
         print(f"Created machine {mid}")
         print(f"python execution/scripts/fly_add_login_machine.py login --provider {args.provider} --machine {mid}")
     print(settings_line(args.provider, ids + created))
+    print("next: run each login command, then add the settings line")
 
 
 async def login(args: argparse.Namespace, config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     if not config.app or not config.api_token:
-        raise ValueError("APIS_FLY_APP and APIS_FLY_API_TOKEN are required")
+        raise HelperError("APIS_FLY_APP and APIS_FLY_API_TOKEN are required")
     if not SAFE_ID.fullmatch(args.machine):
-        raise ValueError("invalid machine id")
+        raise HelperError("invalid machine id")
     known = args.machine in current_ids(config, args.provider)
 
     def require_free(machine: dict | None) -> None:
         machine = source_machine(machine)
         if not known and not str(machine.get("name", "")).startswith(f"{args.provider}-login-"):
-            raise ValueError("machine is not a provider login machine")
+            raise HelperError("machine is not a provider login machine")
         if machine.get("state") != "stopped" or fly_runner._has_job_config(machine["config"]):
-            raise ValueError("machine is busy or holds a job")
+            raise HelperError("machine is busy or holds a job")
 
     require_free(await access.machine(args.machine))
     token = getpass.getpass("Claude token: ").encode()
     if not token or len(token) > 4096 or any(byte < 0x21 or byte > 0x7e for byte in token):
-        raise ValueError("invalid Claude token refused")
+        raise HelperError("the entered token is invalid (empty, over 4096 bytes, or "
+                          "non-printable) and was not stored")
+    unconfirmed = HelperError("the token was stored but the machine's stopped state is "
+                              "unconfirmed; check the machine before adding it")
     nonce = await access.acquire(args.machine)
-    started = False
+    held = started = written = False
     try:
-        require_free(await access.machine(args.machine))  # state can change while the owner types
-        started = True  # a lost start response may still have started the machine
-        await access.start(args.machine, nonce)
-        result = ssh(config, args.machine, f"python3 -c {shlex.quote(REMOTE_WRITE)}", token)
-        if result.returncode != 0:
-            raise ValueError("remote token write failed")
-        stat_result = ssh(config, args.machine, f"python3 -c {shlex.quote(REMOTE_STAT)}")
-        if stat_result.returncode != 0:
-            raise ValueError("remote file verification failed")
-        reported = stat_result.stdout.decode("ascii", errors="strict").strip()
-        if reported != f"600:{len(token)}":
-            raise ValueError("remote file mode or size did not verify")
-        auth = ssh(config, args.machine, "claude auth status")
-        auth_ok = auth.returncode == 0
-    finally:
         try:
-            if started:
-                await access.stop(args.machine, nonce)
+            require_free(await access.machine(args.machine))  # state can change while the owner types
+            held = True  # a lost update response may still have applied the hold
+            await access.hold(args.machine, nonce)
+            started = True  # a lost start response may still have started the machine
+            await access.start(args.machine, nonce)
+            result = ssh(config, args.machine, f"python3 -c {shlex.quote(REMOTE_WRITE)}", token)
+            if result.returncode != 0:
+                raise HelperError("remote token write failed")
+            written = True
+            stat_result = ssh(config, args.machine, f"python3 -c {shlex.quote(REMOTE_STAT)}")
+            if stat_result.returncode != 0:
+                raise HelperError("remote file verification failed")
+            reported = stat_result.stdout.decode("ascii", errors="replace").strip()
+            if reported != f"600:{len(token)}":
+                raise HelperError("remote file mode or size did not verify")
+            auth = ssh(config, args.machine, f"python3 -c {shlex.quote(REMOTE_AUTH)}")
+            auth_ok = auth.returncode == 0
         finally:
-            await access.release(args.machine, nonce)
+            # Stop, then return the machine to its no-job-config state.
+            try:
+                if started:
+                    await access.stop(args.machine, nonce)
+                if held:
+                    await access.clear_hold(args.machine, nonce)
+            except Exception:
+                if written:
+                    raise unconfirmed from None
+                raise
+    finally:
+        await access.release(args.machine, nonce)
     settled = await access.machine(args.machine)
     if settled is None or settled.get("state") != "stopped":
-        raise ValueError("machine stop could not be confirmed")
+        raise unconfirmed
     print(f"login stored for {args.machine}: file mode 600, {len(token)} bytes")
-    print("claude auth status: " + ("ok" if auth_ok else "failed"))
+    if not auth_ok:
+        print("claude auth status: failed")
+        raise HelperError("the stored token did not verify; " + AUTH_NEXT_STEP)
+    print("claude auth status: ok")
 
 
 
@@ -323,10 +408,15 @@ def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> i
     args = parser.parse_args(argv)
     config = fly_runner.FlyConfig.from_env()
     try:
-        asyncio.run(login(args, config, access or FlyAccess(config)) if args.command == "login"
-                    else plan_or_create(args, config, access or FlyAccess(config)))
+        require_fly_destination(config)
+        access = access or FlyAccess(config)
+        asyncio.run(login(args, config, access) if args.command == "login"
+                    else plan_or_create(args, config, access))
+    except HelperError as exc:  # authored text: no Fly response, setting, or token
+        print(f"Fly login helper failed: {exc}", file=sys.stderr)
+        return 1
     except Exception:  # no Fly response, setting, or token is safe to echo
-        print("Fly login helper failed; inspect configuration and remote state privately", file=sys.stderr)
+        print(GENERIC_FAILURE, file=sys.stderr)
         return 1
     return 0
 
