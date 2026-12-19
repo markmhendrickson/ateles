@@ -1058,3 +1058,112 @@ def test_measure_group_with_an_empty_measures_list_is_empty(tmp_path):
     assert wm.scale_from_api(payload["measuregrps"][-1], TZ) == []
     assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=FakeWithings(payload)), dry_run=False) == 0
     assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())
+
+
+# ── Round 3: an absent file is a fresh start; malformed present content refuses ─
+
+_FULL_STATE = {"watermark": None, "done_batches": [], "consecutive_failures": 0,
+               "waiting_notice_date": None, "last_update": None}
+_PAIR = {"access_token": "", "refresh_token": "stored-refresh", "expires_at": 0}
+
+MALFORMED_STATE = [
+    "null", "42", '"text"', "true", "[]", "{}", "{not json",
+    json.dumps({k: v for k, v in _FULL_STATE.items() if k != "done_batches"}),
+    json.dumps({**_FULL_STATE, "done_batches": "2026-01"}),
+    json.dumps({**_FULL_STATE, "done_batches": [1, 2]}),
+    json.dumps({**_FULL_STATE, "consecutive_failures": "3"}),
+    json.dumps({**_FULL_STATE, "consecutive_failures": True}),
+    json.dumps({**_FULL_STATE, "consecutive_failures": -1}),
+    json.dumps({**_FULL_STATE, "watermark": 20260101}),
+    json.dumps({**_FULL_STATE, "last_update": "1700000000"}),
+]
+
+MALFORMED_TOKENS = [
+    "null", "42", '"text"', "[]", "{}", "{not json",
+    json.dumps({"current": None, "previous": None, "current_used": False}),
+    json.dumps({"current": {"access_token": ""}, "previous": None, "current_used": False}),
+    json.dumps({"current": {**_PAIR, "expires_at": "0"}, "previous": None, "current_used": False}),
+    json.dumps({"current": _PAIR, "previous": "older", "current_used": False}),
+    json.dumps({"current": _PAIR, "previous": None}),
+    json.dumps({"current": _PAIR, "previous": None, "current_used": "no"}),
+]
+
+
+@pytest.mark.parametrize("content", MALFORMED_STATE)
+def test_malformed_present_state_file_refuses_before_any_call(tmp_path, capsys, content):
+    state_file = tmp_path / "state" / "state.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(content)
+    api = FakeWithings(api_payload(days=2))
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    assert hi.run(make_env(tmp_path, neo, transport=api, alerter=alerter), dry_run=False) == 1
+    assert "state file unreadable; refusing to run" in capsys.readouterr().err
+    assert neo.store_calls == [] and api.refreshes == 0 and api.data_calls == 0
+    assert state_file.read_text() == content  # the checkpoint is not advanced or replaced
+    assert alerter.sent
+
+
+@pytest.mark.parametrize("content", MALFORMED_STATE)
+def test_runstate_load_raises_on_malformed_present_file(tmp_path, content):
+    path = tmp_path / "state.json"
+    path.write_text(content)
+    with pytest.raises((hi.ImportFailure, ValueError)):
+        hi.RunState.load(path)
+
+
+def test_runstate_load_starts_fresh_only_when_the_file_is_absent(tmp_path):
+    assert hi.RunState.load(tmp_path / "missing.json") == hi.RunState()
+    path = tmp_path / "state.json"
+    hi.RunState(watermark="2026-03-01", done_batches=["b1"], consecutive_failures=1,
+                last_update=1700000000).save(path)
+    loaded = hi.RunState.load(path)
+    assert loaded.watermark == "2026-03-01" and loaded.done_batches == ["b1"]
+    assert loaded.consecutive_failures == 1 and loaded.last_update == 1700000000
+
+
+def test_read_json_distinguishes_absent_from_a_present_null(tmp_path):
+    assert hi.read_json(tmp_path / "missing.json") is hi.ABSENT
+    (tmp_path / "null.json").write_text("null")
+    assert hi.read_json(tmp_path / "null.json") is None
+
+
+@pytest.mark.parametrize("content", MALFORMED_TOKENS)
+def test_malformed_present_token_file_refuses_even_with_a_seed(tmp_path, content):
+    token_file = tmp_path / "state" / "withings_tokens.json"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text(content)
+    api = FakeWithings(api_payload(days=2))
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    assert creds()[hi.REFRESH_SEED_ENV]  # a seed is configured, and must not be used
+    assert hi.run(make_env(tmp_path, neo, transport=api, alerter=alerter), dry_run=False) == 1
+    assert api.refreshes == 0 and api.data_calls == 0
+    assert neo.store_calls == []
+    assert token_file.read_text() == content
+    assert hi.ALERT_TOKEN in alerter.keys()
+
+
+@pytest.mark.parametrize("content", MALFORMED_TOKENS)
+def test_token_store_load_raises_on_malformed_present_file(tmp_path, content):
+    path = tmp_path / "withings_tokens.json"
+    path.write_text(content)
+    with pytest.raises(hi.TokenFailure):
+        hi.TokenStore(path).load()
+
+
+def test_token_store_load_returns_none_only_when_absent(tmp_path):
+    assert hi.TokenStore(tmp_path / "missing.json").load() is None
+    doc = {"current": _PAIR, "previous": None, "current_used": True}
+    hi.atomic_write_json(tmp_path / "t.json", doc)
+    assert hi.TokenStore(tmp_path / "t.json").load() == doc
+
+
+@pytest.mark.parametrize("content", [None, "null", "[]", "{not json"])
+def test_absent_or_malformed_fixture_refuses_without_writes(tmp_path, content):
+    fixture = tmp_path / "fixture.json"
+    if content is not None:
+        fixture.write_text(content)
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, fixture=fixture), dry_run=False) == 1
+    assert neo.store_calls == []
