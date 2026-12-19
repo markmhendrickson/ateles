@@ -114,13 +114,45 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
     assert "Find the outcome" in launches[0]
     assert launches[0].index("Base task") < launches[0].index("<<<TASK_BRIEF_DATA>>>")
 
+    # Each carrier reaches the same prelaunch guard, including a delivery.
+    for prompt, extra in (
+        ("Task ent_task (trigger=created): Research", {}),
+        ("task_entity_id: ent_task", {}),
+        ("Base task", {"env_extra": {"TASK_ENTITY_ID": "ent_task"}}),
+        ("Base task", {"queue_task_snapshot": {"entity_id": "ent_task", "body": "Do it"}}),
+        ("Base task", {"fly_delivery": {"task_id": "ent_task"}}),
+    ):
+        result = asyncio.run(skill_runner.run_skill(
+            "cicada", prompt, role="cicada", provider="codex", runner="fly", **extra
+        ))
+        assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
+    monkeypatch.setenv("ATELES_TASK_ENTITY_ID", "ent_task")
+    result = asyncio.run(skill_runner.run_skill(
+        "cicada", "Base task", role="cicada", provider="codex", runner="fly"
+    ))
+    assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
+    monkeypatch.delenv("ATELES_TASK_ENTITY_ID")
+
     snapshot = {"description": "", "body": "", "title": ""}
     result = asyncio.run(skill_runner.run_skill(
         "cicada", "Base task", role="cicada", task_entity_id="ent_task",
         provider="codex", runner="fly",
     ))
     assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 1
+    assert len(launches) == 7
+
+    for prompt, extra in (
+        ("Task ent_task (trigger=created): Research", {}),
+        ("task_entity_id: ent_task", {}),
+        ("Base task", {"env_extra": {"TASK_ENTITY_ID": "ent_task"}}),
+        ("Base task", {"queue_task_snapshot": {"entity_id": "ent_task"}}),
+        ("Base task", {"fly_delivery": {"task_id": "ent_task"}}),
+    ):
+        refused = asyncio.run(skill_runner.run_skill(
+            "cicada", prompt, role="cicada", provider="codex", runner="fly", **extra
+        ))
+        assert not refused.ok and "none could be built" in refused.error
+    assert len(launches) == 7
 
     monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: None)
     result = asyncio.run(skill_runner.run_skill(
@@ -128,7 +160,7 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
         provider="codex", runner="fly",
     ))
     assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 1
+    assert len(launches) == 7
 
     def unreadable(_task_id):
         raise OSError("read failed")
@@ -139,14 +171,16 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
         provider="codex", runner="fly",
     ))
     assert not result.ok and "ent_task" in result.error
-    assert len(launches) == 1
+    assert len(launches) == 7
 
     monkeypatch.setenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, "cicada")
+    snapshot = {"body": "Find the outcome"}
+    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda _task_id: snapshot)
     result = asyncio.run(skill_runner.run_skill(
         "cicada", "Base task", role="cicada", task_entity_id="ent_task",
         provider="codex", runner="fly",
     ))
-    assert result.ok and launches[-1] == "Base task"
+    assert result.ok and "<<<TASK_BRIEF_DATA>>>" in launches[-1]
 
     monkeypatch.delenv(skill_runner.fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV, raising=False)
     monkeypatch.setattr(gating, "fetch_task_snapshot", unreadable)
@@ -159,7 +193,7 @@ def test_fly_dispatch_injects_brief_or_refuses_before_launch(monkeypatch):
         "cicada", "Base task", role="cicada", provider="codex", runner="fly",
     ))
     assert result.ok and launches[-1] == "Base task"
-    assert len(launches) == 4
+    assert len(launches) == 10
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────

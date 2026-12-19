@@ -4455,6 +4455,23 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
+            if task_entity_id and "<<<TASK_BRIEF_DATA>>>" not in prompt:
+                read_rules = {
+                    f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__{name}"
+                    for name in ("retrieve_entities", "retrieve_entity_by_identifier",
+                                 "retrieve_entity_snapshot")
+                }
+                role_rules = {t for t in (agent_def.tools or ()) if isinstance(t, str)}
+                reads_shipped = (
+                    not _fly_job.neotoma_tools_unavailable
+                    and bool(role_rules & read_rules or
+                             f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__*" in role_rules)
+                )
+                if not reads_shipped:
+                    raise fly_runner.FlyIneligible(
+                        f"task {task_entity_id}: a Fly job without Neotoma reads needs "
+                        "the brief injected, and none could be built"
+                    )
             if fly_delivery is not None and task_entity_id:
                 from lib.daemon_runtime.gating import (  # noqa: PLC0415
                     fetch_task_snapshot, fetch_task_snapshot_and_version,
@@ -5252,10 +5269,35 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
 
 
 FLY_TASK_BRIEF_LIMIT = 12_000
+_FLY_TASK_MARKER = re.compile(
+    r"(?m)(?:^Task\s+|\btask_entity_id\s*[:=]\s*|\btask_id\s*[:=]\s*)"
+    r"(ent_[A-Za-z0-9_]+)\b"
+)
 FLY_TASK_INSTRUCTION_FIELDS = (
     "body", "description", "brief", "notes", "context", "objective",
     "acceptance_criteria", "title", "action_type", "due_date",
 )
+
+
+def _fly_dispatch_task_id(
+    explicit: str, prompt: str, env_extra: dict | None,
+    snapshot: dict | None, delivery: dict | None,
+) -> tuple[str, str]:
+    """Resolve every task identifier carried by a dispatch; refuse conflicts."""
+    candidates = [explicit]
+    for data, keys in (
+        (env_extra, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID", "task_entity_id")),
+        (snapshot, ("entity_id", "task_entity_id")),
+        (delivery, ("task_id", "task_entity_id")),
+        (os.environ, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID")),
+    ):
+        if isinstance(data, dict):
+            candidates.extend(data.get(key) for key in keys)
+    candidates.extend(_FLY_TASK_MARKER.findall(prompt))
+    ids = {value.strip() for value in candidates if isinstance(value, str) and value.strip()}
+    if len(ids) > 1:
+        return "", "Fly task identifiers disagree; no job was launched"
+    return next(iter(ids), ""), ""
 
 
 def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, str]:
@@ -5530,11 +5572,18 @@ async def run_skill(
             agent_session_id=agent_session_id, notifier=notifier,
         )
         return refused
-    # Apis delivery already embeds the task body in its prompt before it calls
-    # this router; its queue snapshot and delivery contract are handled there.
-    if (task_entity_id and fly_delivery is None and fly_runner.wants_fly(
+    # A role setting cannot prove that the selected provider receives read
+    # tools. Resolve the task from all dispatch carriers and supply its data
+    # before provider selection; a later Codex fallback is then safe too.
+    if fly_runner.wants_fly("fly" if fly_delivery is not None else runner, action_class):
+        task_entity_id, task_id_error = _fly_dispatch_task_id(
+            task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
+        )
+        if task_id_error:
+            return SkillResult(skill, False, None, "", "", error=task_id_error)
+    if task_entity_id and fly_runner.wants_fly(
         "fly" if fly_delivery is not None else runner, action_class
-    ) and not fly_runner.cloud_web_neotoma_reads_enabled(role or skill)):
+    ):
         if queue_task_snapshot is not None:
             brief_snapshot = queue_task_snapshot
         else:
