@@ -21,7 +21,7 @@ materialization entrypoint.
 | Dispatcher routing for builder delivery | Merged in [#1475](https://github.com/markmhendrickson/ateles/pull/1475) (2026-10-20, `8656c9a2`). It adds the explicit `open_or_merge_pr` opt-in; merging it does not enable it, and this guide does not enable it. A delivery counts as verified only after the pull request is read back from GitHub and matches the runner's reported repository, base, branch and commit. |
 
 The design starts at [#1456](https://github.com/markmhendrickson/ateles/issues/1456).
-Later accepted rulings use a single login machine per provider, stopped between
+Later accepted rulings use a separate login per machine, stopped between
 jobs, including Claude. Earlier per-job Claude and API-key recommendations
 must not be treated as the current activation instructions.
 
@@ -145,9 +145,12 @@ takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
 ## Provider login and job credentials
 
-Each provider uses its own single login machine and persistent login volume;
-jobs queue for that provider and the machine stops between jobs. Do not copy
-one login across concurrent machines. Codex retains its own ChatGPT login,
+Each provider can use one to eight login machines, each with its own persistent
+login volume and its own sign-in. Set `APIS_FLY_<PROVIDER>_MACHINE_IDS` to a
+comma-separated list, or keep the existing single `MACHINE_ID` setting; setting
+both is an error. The owner signs in on each machine separately. Jobs take the
+first free machine and wait when all are busy; the machine stops between jobs.
+Do not copy one login across concurrent machines. Codex retains its own ChatGPT login,
 Cursor its own plan login, and Claude its supplied OAuth token. Claude's token
 belongs only on its Fly login volume as a mode-0600 file at
 `/data/claude/oauth_token`; it must not be copied into the dispatcher's env file.
@@ -247,6 +250,8 @@ unreadable ledger state refuses admission. The ledger is an estimate for this
 dispatcher, not a provider invoice or proof that a billing alert exists.
 A provider billing alert is a separate backstop, not the admission mechanism.
 
+Jobs take the first unlocked machine for their provider. A waiting lens review
+precedes a waiting build, and queued jobs keep arrival order within one process.
 Delivering builds may wait for a login machine for up to the larger of
 `APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS` (default 21600 seconds, range 1–86400)
 and `APIS_FLY_QUEUE_MAX_WAIT_SECONDS` (default 1800 seconds). Lens reviews
@@ -463,7 +468,8 @@ ATELES_SKIP_DOTENV=1 .venv/bin/python execution/daemons/apis/fly_machine_status.
 ```
 
 Run it from the dispatcher's dedicated checkout with that process's existing
-`APIS_FLY_APP`, `APIS_FLY_API_TOKEN` and `APIS_FLY_<PROVIDER>_MACHINE_ID`
+`APIS_FLY_APP`, `APIS_FLY_API_TOKEN` and either `APIS_FLY_<PROVIDER>_MACHINE_ID`
+or `APIS_FLY_<PROVIDER>_MACHINE_IDS`
 bindings. It loads no env or key file. `--provider` takes `all`, `claude`,
 `codex` or `cursor`, and defaults to `all` when omitted; `--help` is static.
 There are no other options. The token may be a plain token or a Fly macaroon
@@ -473,7 +479,8 @@ stray spaces are refused.
 It checks every requested binding before any request: if one is missing,
 malformed or shared with another provider, it reads no machine at all and
 reports the faulty bindings. Otherwise it makes one `GET` per requested login
-machine through the existing Machines client. The whole run, including
+machine through the existing Machines client. With several machines the output
+contains one row per machine, ordered as configured within each provider. The whole run, including
 cancelling unfinished reads and closing the client, ends within one 10-second
 deadline; a read still unfinished then reports `timed_out`. It takes no lease,
 starts, stops, updates or destroys nothing, and touches no ledger, executor or
@@ -481,11 +488,13 @@ Neotoma record. It only calls the official Machines API base, so a configured
 override is refused. The HTTP client's own loggers, including their child
 loggers, are silenced while it runs.
 
-The output is always one JSON object of at most 4 KiB:
+The output is always one JSON object of at most 8 KiB:
 
 - `machines`: per provider, `machine_state` (a Fly machine state, `absent` for
   an explicit 404, or `unknown`) and whether a run marker or any job config is
-  present (`true`/`false`, or `null` when it could not be read).
+  present (`true`/`false`, or `null` when it could not be read). With a plural
+  binding each row also gives its configured `machine_id` and a validated
+  `job_run_id` when the machine carries one.
 - `errors`: per provider (or `null` for the whole command), a fixed `code` and,
   for an HTTP failure, its numeric status. The codes are `missing_configuration`,
   `invalid_configuration`, `missing_binding`, `invalid_binding`,
@@ -497,8 +506,9 @@ The output is always one JSON object of at most 4 KiB:
 - `complete`: every requested machine was read. Exit 0 only when complete;
   otherwise exit 2.
 
-It never prints machine or app names, machine or run IDs, versions, files, env,
-metadata, error text, URLs or argument values. A complete status is an
+Apart from the configured machine ID and validated run ID for plural bindings,
+it never prints machine or app names, versions, files, env, metadata, error
+text, URLs or argument values. A complete status is an
 observation, not a release: `stopped` with no job config does not mean the
 machine is free or may be reused, `absent` does not mean capacity is available,
 and nothing in the output authorizes a release or clears a receipt. `absent` is
