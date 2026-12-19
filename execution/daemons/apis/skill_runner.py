@@ -5264,8 +5264,9 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
             or not snapshot["description"].strip():
         return "", refusal
     fields = (
-        "title", "description", "notes", "due_date", "action_type",
-        "context", "objective", "acceptance_criteria", "repository", "issue_number",
+        "title", "description", "body", "notes", "due_date", "action_type",
+        "context", "objective", "acceptance_criteria", "tags", "repository",
+        "issue_number", "plan_entity_id", "parent_entity_id",
     )
     data = {field: snapshot[field] for field in fields if snapshot.get(field) is not None}
     # JSON escapes line breaks in task text so it cannot close the data block.
