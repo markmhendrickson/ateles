@@ -57,6 +57,19 @@ def test_fly_task_brief_is_delimited_data(snapshot, expected):
     assert block.splitlines().count("<<<END_TASK_BRIEF_DATA>>>") == 1
 
 
+@pytest.mark.parametrize("field", skill_runner.FLY_TASK_INSTRUCTION_FIELDS)
+def test_fly_task_brief_accepts_each_instruction_field(field):
+    block, refusal = skill_runner._fly_task_brief("ent_task", {field: "Do the work"})
+    assert not refusal and "Do the work" in block
+
+
+def test_fly_task_brief_accepts_structured_context():
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"context": {"instructions": ["Do the work"]}}
+    )
+    assert not refusal and "Do the work" in block
+
+
 def test_fly_task_brief_is_bounded_and_marks_truncation():
     block, refusal = skill_runner._fly_task_brief(
         "ent_task", {"description": "x" * 30_000}

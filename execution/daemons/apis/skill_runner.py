@@ -5335,6 +5335,16 @@ def _redact_task_value(value, forms: set[str]):
     return "<redacted:unsupported-task-value>"
 
 
+def _task_field_has_text(value) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return any(_task_field_has_text(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_task_field_has_text(item) for item in value)
+    return False
+
+
 def _fly_dispatch_task_id(
     explicit: str, prompt: str, env_extra: dict | None,
     snapshot: dict | None, delivery: dict | None,
@@ -5363,7 +5373,7 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         "injected, and none could be built"
     )
     if not isinstance(snapshot, dict) or not any(
-        isinstance(snapshot.get(field), str) and snapshot[field].strip()
+        _task_field_has_text(snapshot.get(field))
         for field in FLY_TASK_INSTRUCTION_FIELDS
     ):
         return "", refusal
