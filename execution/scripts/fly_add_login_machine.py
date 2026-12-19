@@ -137,29 +137,56 @@ def clean_config(source: dict, volume_id: str) -> dict:
     return config
 
 
-def claim_capacity(config: fly_runner.FlyConfig, count: int, volumes: list[dict], now: float) -> None:
-    """Count planned creations against the runner's existing daily ledger."""
-    config.require_valid_limits()
-    ledger = fly_runner.FlyLedger(config.ledger_path)
-    with ledger._locked():
-        snap = ledger._snapshot(now, config, admission=True)
-        if snap.launches_today + count > config.max_per_day:
-            raise HelperError("APIS_FLY_MAX_MACHINES_PER_DAY would be exceeded; "
-                              "nothing was created and no capacity was consumed")
-        # Count every live volume in the app, including a volume left by a
-        # failed earlier invocation; it must never vanish from the estimate.
-        existing_storage = max(config.monthly_storage_usd(),
-                               (sum(v["size_gb"] for v in volumes)
-                                + len(volumes) * config.rootfs_gb)
-                               * config.storage_gb_month_usd)
-        added_storage = count * (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
-        committed = snap.spend_usd + snap.outstanding_usd() + existing_storage
-        if committed + added_storage > config.budget_usd:
-            raise HelperError("APIS_FLY_MONTHLY_BUDGET_USD would be exceeded; "
-                              "nothing was created and no capacity was consumed")
+def reconcile_storage(ledger: fly_runner.FlyLedger, volumes: list[dict], now: float) -> None:
+    """Drop a storage commitment only when this listing shows its volume gone.
+    The caller holds the ledger lock and read *volumes* under it."""
+    snap = ledger._snapshot(now)
+    live = {v["id"] for v in volumes}
+    gone = [vid for vid in snap.storage if vid not in live]
+    if gone:
         doc = snap.document()
-        doc["launches_today"] = snap.launches_today + count
+        for vid in gone:
+            del doc["storage"][vid]
+        if not doc["storage"]:
+            del doc["storage"]
         ledger._save(doc)
+
+
+def commit_volume(ledger: fly_runner.FlyLedger, volume_id: str, name: str,
+                  machine_id: str, now: float) -> None:
+    """Record a created login volume as a durable storage commitment and read
+    it back. The caller holds the ledger lock."""
+    doc = ledger._snapshot(now).document()
+    entry = {"volume_id": volume_id, "name": name, "machine_id": machine_id, "created_at": now}
+    doc.setdefault("storage", {})[volume_id] = entry
+    ledger._save(doc)
+    if ledger._snapshot(now).storage.get(volume_id) != entry:
+        raise HelperError(f"storage commitment for volume {volume_id} did not read back")
+
+
+def claim_capacity(config: fly_runner.FlyConfig, ledger: fly_runner.FlyLedger, count: int,
+                   volumes: list[dict], now: float) -> None:
+    """Count planned creations against the runner's ledger. The caller holds
+    the ledger lock from before the volume listing through the commitments."""
+    config.require_valid_limits()
+    snap = ledger._snapshot(now, config, admission=True)
+    if snap.launches_today + count > config.max_per_day:
+        raise HelperError("APIS_FLY_MAX_MACHINES_PER_DAY would be exceeded; "
+                          "nothing was created and no capacity was consumed")
+    # Count every live volume in the app, including a volume left by a
+    # failed earlier invocation; it must never vanish from the estimate.
+    existing_storage = max(snap.storage_usd(config),
+                           (sum(v["size_gb"] for v in volumes)
+                            + len(volumes) * config.rootfs_gb)
+                           * config.storage_gb_month_usd)
+    added_storage = count * (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    committed = snap.spend_usd + snap.outstanding_usd() + existing_storage
+    if committed + added_storage > config.budget_usd:
+        raise HelperError("APIS_FLY_MONTHLY_BUDGET_USD would be exceeded; "
+                          "nothing was created and no capacity was consumed")
+    doc = snap.document()
+    doc["launches_today"] = snap.launches_today + count
+    ledger._save(doc)
 
 
 
@@ -261,9 +288,21 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
         raise HelperError("create requires --yes")
     if not config.app or not config.api_token:
         raise HelperError("APIS_FLY_APP and APIS_FLY_API_TOKEN are required")
+    ledger = fly_runner.FlyLedger(config.ledger_path)
+    # The lock is taken BEFORE the volume listing and held through the budget
+    # check and every storage commitment, so two creates cannot both pass on
+    # the same listing.
+    with ledger._locked():
+        await _plan_or_create_locked(args, config, access, ids, ledger)
+
+
+async def _plan_or_create_locked(args: argparse.Namespace, config: fly_runner.FlyConfig,
+                                 access: FlyAccess, ids: list[str],
+                                 ledger: fly_runner.FlyLedger) -> None:
     source = source_machine(await access.machine(ids[0]))
     machines = await access.machines()
     volumes = await access.volumes()
+    reconcile_storage(ledger, volumes, time.time())
     if ids[0] not in {m.get("id") for m in machines}:
         raise HelperError("provider source machine is absent from Fly listing")
     # Read the full state before a create: a malformed listing is unknown.
@@ -292,7 +331,7 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
         print(settings_line(args.provider, ids + [f"<new-id-{i+1}>" for i in range(args.count)]))
         print("note: machine ids are assigned by create; <new-id-N> stands for each one")
         return
-    claim_capacity(config, args.count, volumes, time.time())
+    claim_capacity(config, ledger, args.count, volumes, time.time())
     created: list[str] = []
     volumes_made: list[str] = []
     for volume_name, machine_name in names:
@@ -300,6 +339,7 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
         volume_id = await access.create_volume(volume_name, region)
         volumes_made.append(volume_id)
         print(f"Created volume {volume_id}")
+        commit_volume(ledger, volume_id, volume_name, "", time.time())
         try:
             mid = await access.create_machine(machine_name, region, source, volume_id)
         except Exception:
@@ -310,6 +350,7 @@ async def plan_or_create(args: argparse.Namespace, config: fly_runner.FlyConfig,
                 f"created so far: volumes {shown(volumes_made)}, machines {shown(created)}; "
                 "creation is not retried") from None
         print(f"Machine returned id {mid}")
+        commit_volume(ledger, volume_id, volume_name, mid, time.time())
         observed = await access.machine(mid)
         if observed is not None and observed.get("state") == "created":
             await access.start(mid)

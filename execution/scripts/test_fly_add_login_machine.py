@@ -106,7 +106,7 @@ def test_plan_lists_source_cost_and_setting_without_writes(setup, capsys, tmp_pa
     assert "1 GB encrypted, region ams" in out and "registry/image:1" in out
     assert "$0.30/month" in out and "per hour × job hours" in out
     assert "APIS_FLY_CLAUDE_MACHINE_IDS=source1," in out
-    assert not setup.made and not list(tmp_path.iterdir())
+    assert not setup.made and not (tmp_path / "ledger.json").exists()
 
 
 @pytest.mark.parametrize("argv", [

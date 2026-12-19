@@ -930,6 +930,22 @@ class LedgerSnapshot:
     entries: dict[str, dict]
     owners: dict[str, dict]
     deliveries: dict[str, dict] = field(default_factory=dict)
+    # Login volumes the add-login helper created, keyed by volume id: durable
+    # storage commitments kept across rollovers. One is dropped only when a
+    # later helper read of the Fly volume listing shows the volume gone.
+    storage: dict[str, dict] = field(default_factory=dict)
+
+    def storage_usd(self, config: FlyConfig) -> float:
+        """Monthly storage of the login machines: the configured machines plus
+        every committed login volume whose machine is not already configured
+        (a volume with no machine yet still counts). Never less than
+        ``config.monthly_storage_usd()``."""
+        configured = set(config.login_machines.values())
+        extra = sum(1 for c in self.storage.values()
+                    if not c.get("machine_id") or c["machine_id"] not in configured)
+        n = len(config.login_machines) + extra
+        return max(config.monthly_storage_usd(),
+                   n * (config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd)
 
     def outstanding_usd(self) -> float:
         """The reserved maximum cost of every reservation still held,
@@ -966,6 +982,7 @@ class LedgerSnapshot:
             "launches_today": self.launches_today, "local_fallbacks": self.local_fallbacks,
             "in_flight": copy.deepcopy(self.entries), "owners": copy.deepcopy(self.owners),
             **({"deliveries": copy.deepcopy(self.deliveries)} if self.deliveries else {}),
+            **({"storage": copy.deepcopy(self.storage)} if self.storage else {}),
         }  # fmt: skip
 
 
@@ -1081,6 +1098,14 @@ class FlyLedger:
             for key, value in deliveries.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: delivery receipts are unreadable")
+        storage = raw.get("storage", {})
+        if not isinstance(storage, dict) or not all(
+            isinstance(key, str) and key and isinstance(value, dict)
+            and value.get("volume_id") == key
+            and isinstance(value.get("machine_id", ""), str)
+            for key, value in storage.items()
+        ):
+            raise FlyLedgerError(f"Fly ledger {name}: storage commitments are unreadable")
         period = {"month": raw["month"], "day": raw["day"], "spend_usd": raw["spend_usd"],
                   "launches_today": raw["launches_today"]}  # fmt: skip
         self._roll(period, now)  # refuses a later period; resets only on a rollover
@@ -1088,6 +1113,7 @@ class FlyLedger:
             month=period["month"], day=period["day"], spend_usd=float(period["spend_usd"]),
             launches_today=period["launches_today"], local_fallbacks=raw["local_fallbacks"],
             entries=entries, owners=owners, deliveries=copy.deepcopy(deliveries),
+            storage=copy.deepcopy(storage),
         )
         if admission:
             if config is None:
@@ -1377,7 +1403,7 @@ class FlyLedger:
             if run_id in snap.entries:
                 raise FlyRefusal(f"Fly run {run_id} already holds a reservation", "")
             worst = max_run_seconds * config.rate_per_second_usd
-            committed = snap.spend_usd + config.monthly_storage_usd() + snap.outstanding_usd()
+            committed = snap.spend_usd + snap.storage_usd(config) + snap.outstanding_usd()
             if not (worst > 0 and committed + worst <= config.budget_usd):
                 raise FlyRefusal(
                     f"Fly monthly budget: ${committed:.4f} spent, stored or reserved "
