@@ -42,9 +42,11 @@ Nothing in this module reads a file, the network or the environment.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field as dataclass_field
-from datetime import datetime, timezone, tzinfo
-from typing import Any, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from datetime import UTC, datetime, tzinfo
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SOURCE = "withings"
@@ -104,7 +106,7 @@ def _from_epoch(value: Any) -> datetime:
     if _integer(value) is None:
         raise MappingError("bad epoch timestamp")
     try:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        return datetime.fromtimestamp(value, tz=UTC)
     except (TypeError, ValueError, OverflowError):
         raise MappingError("bad epoch timestamp") from None
 
@@ -114,7 +116,7 @@ def _from_csv_time(value: Any, tz: tzinfo) -> datetime:
     if not text:
         raise MappingError("empty CSV timestamp")
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text)  # accepts a trailing "Z" on Python 3.11+
     except ValueError:
         raise MappingError("bad CSV timestamp") from None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=tz)
@@ -125,7 +127,7 @@ def _number(value: Any, field: str) -> float | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise MappingError(f"non-numeric value for {field}") from None
     return round(num, 3)
 
@@ -192,6 +194,11 @@ CATEGORY_OBJECTIVE = 2
 EARLIEST_EPOCH = 946_684_800
 LATEST_EPOCH = 4_102_444_800
 
+# Withings scales a measure's value by 10**unit; documented units are small
+# negative powers. A unit outside this range is unreadable, and refusing it
+# also keeps the scaling from overflowing a float.
+UNIT_RANGE = range(-12, 13)
+
 
 class SkippedGroup(MappingError):
     """A well-formed group that is not a scale reading (a user objective).
@@ -248,7 +255,7 @@ def _scale_fields(group: Any) -> tuple[datetime, dict[str, Any], int]:
         # a boolean or a numeric string included, is unreadable. All three are
         # checked before the type decides whether the measure is mapped.
         kind, raw, unit = (_integer(measure.get(k)) for k in ("type", "value", "unit"))
-        if kind is None or raw is None or unit is None:
+        if kind is None or raw is None or unit is None or unit not in UNIT_RANGE:
             raise MappingError("bad scale measure")
         name = MEASURE_TYPES.get(kind)
         if name is None:

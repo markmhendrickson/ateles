@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -65,7 +65,7 @@ def _without(mapping: dict[str, Any], key: str) -> dict[str, Any]:
 
 def test_api_and_csv_give_same_keys_and_values_for_overlapping_data():
     api_scale = {
-        "date": _epoch(datetime(2026, 3, 1, 6, 30, tzinfo=timezone.utc)),
+        "date": _epoch(datetime(2026, 3, 1, 6, 30, tzinfo=UTC)),
         "category": 1,
         "measures": [{"type": 1, "value": 72350, "unit": -3}, {"type": 8, "value": 1510, "unit": -2},
                      {"type": 88, "value": 31, "unit": -1}],
@@ -109,8 +109,8 @@ def test_scale_key_and_canonical_name_round_trip_from_stored_shape(clock):
     assert body["measured_at"] == clock and body["weight_kg"] == 70.0
 
 
-REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 summer time
-                 datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc)]  # 02:30 again, winter time
+REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=UTC),  # 02:30 summer time
+                 datetime(2026, 10, 25, 1, 30, tzinfo=UTC)]  # 02:30 again, winter time
 
 
 def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities():
@@ -160,6 +160,9 @@ UNREADABLE_GROUPS: dict[str, Any] = {
     "date before 2000": _group(date=wm.EARLIEST_EPOCH - 1),
     "date from 2100": _group(date=wm.LATEST_EPOCH),
     "date out of any range": _group(date=10**20),
+    # unit: a power of ten Withings could plausibly send; a huge one would overflow
+    "measure unit far too large": _group(measures=[_measure(value=1, unit=400)]),
+    "measure unit far too small": _group(measures=[_measure(value=1, unit=-400)]),
 }
 for _field in ("type", "value", "unit"):
     for _label, _bad in BAD_INTEGERS.items():
