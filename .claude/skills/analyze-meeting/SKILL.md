@@ -41,4 +41,4 @@ Consequently `process-meeting` creates **no `recap_message` entities**. Existing
 
 All other outputs are still produced (`meeting_analysis`, `task`, `proposed_github_issue`, `calendar_event`) alongside the new `transcription_profile`, `meeting_topic_read`, `participant_position`, `research_inquiry`, `research_finding`, `meeting_value_assessment`, `recommended_message`, and `recommended_rendered_page` entities.
 
-Existing `meeting_analysis` entities remain valid. `process-meeting` keys each session by source and stable segment identifier, so re-running with the same session boundaries deepens that session's analysis rather than merging separate sessions from one recording.
+Existing `meeting_analysis` entities remain valid. `process-meeting` resolves the recording-level transcription before deriving a segment key, then reuses or migrates a matching source-only analysis and its children on the existing entity IDs. A legacy analysis spanning multiple sessions requires a boundary and migration decision before per-meeting writes. Re-running with the same boundaries deepens the same segment rather than merging separate sessions from one recording.
