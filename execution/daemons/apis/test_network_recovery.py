@@ -16,6 +16,13 @@ from lib.daemon_runtime import artifact_resolver  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import TaskStatus  # noqa: E402
 
 TASK = "ent_synthetic_recovery"
+_REAL_STATUS_WRITE = apis._write_dispatch_status  # conftest makes it unverified for other tests
+
+
+@pytest.fixture(autouse=True)
+def _real_dispatch_status_write(monkeypatch):
+    monkeypatch.setattr(apis, "_write_dispatch_status", _REAL_STATUS_WRITE)
+
 
 
 class Notice:
