@@ -5330,7 +5330,9 @@ def _redact_task_value(value, forms: set[str]):
         return [_redact_task_value(item, forms) for item in value]
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return _redact_task_value(str(value), forms)
+    # A non-JSON object may stringify with an encoding the known-value forms
+    # do not cover. Task snapshots should be JSON; fail closed for any outlier.
+    return "<redacted:unsupported-task-value>"
 
 
 def _fly_dispatch_task_id(
