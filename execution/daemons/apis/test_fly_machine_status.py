@@ -130,7 +130,7 @@ def envelope(out: str) -> dict:
     doc = json.loads(out)
     assert list(doc) == ["schema_version", "complete", "machines", "errors"]
     assert doc["schema_version"] == 2 and isinstance(doc["complete"], bool)
-    assert len(doc["machines"]) <= 3 and len(doc["errors"]) <= 3
+    assert len(doc["machines"]) <= 3 and len(doc["errors"]) <= 4
     for row in doc["machines"]:
         assert list(row) == ROW_KEYS
         assert row["provider"] in IDS
@@ -221,6 +221,21 @@ def test_unreadable_queue_is_unknown_in_status(env, capsys, caplog):
     assert code == 2
     assert row["queued_count"] is None and row["waiters"] is None
     assert envelope(out)["errors"][0]["code"] == "queue_unavailable"
+
+
+def test_unreadable_queue_keeps_its_cause_beside_three_machine_errors(env, capsys, caplog):
+    # Every machine read fails AND the ledger is unreadable: the queue's
+    # unknown state must still carry its cause, not be cut off after three.
+    fly_runner.FlyConfig.from_env().ledger_path.write_text("{broken", encoding="utf-8")
+    fake = Fake({mid: httpx.Response(500, json={"error": SENTINEL}) for mid in IDS.values()})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "all"], fake)
+    doc = envelope(out)
+    assert code == 2 and doc["complete"] is False
+    assert all(r["queued_count"] is None and r["waiters"] is None for r in doc["machines"])
+    assert [(e["provider"], e["code"]) for e in doc["errors"]][-1] == (None, "queue_unavailable")
+    assert len(doc["errors"]) == 4
+    assert [e["provider"] for e in doc["errors"][:3]] == list(IDS)
+    assert_no_leak(out, err, logs)
 
 
 # 2. Sentinels everywhere reach nothing.

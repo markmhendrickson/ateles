@@ -51,6 +51,9 @@ DEADLINE_SECONDS = 10.0
 CLEANUP_SECONDS = 0.5
 MAX_OUTPUT_BYTES = 16384
 PROVIDERS: tuple[str, ...] = ("claude", "codex", "cursor")
+# One error per provider plus the queue ledger's own: a failed ledger read
+# must never be cut off by the provider errors it arrives with.
+MAX_ERRORS = len(PROVIDERS) + 1
 EXIT_COMPLETE = 0
 EXIT_INCOMPLETE = 2
 
@@ -181,7 +184,7 @@ def _envelope(machines: list[dict], errors: list[dict]) -> dict:
         and all(m["machine_state"] != "unknown" for m in machines)
     )
     return {"schema_version": SCHEMA_VERSION, "complete": complete,
-            "machines": machines[:len(PROVIDERS)], "errors": errors[:len(PROVIDERS)]}  # fmt: skip
+            "machines": machines[:len(PROVIDERS)], "errors": errors[:MAX_ERRORS]}  # fmt: skip
 
 
 _ROW_KEYS = ("provider", "machine_state", "run_marker_present", "job_config_present",
@@ -205,7 +208,7 @@ def _check_envelope(envelope: Any) -> None:
         and type(envelope["machines"]) is list
         and len(envelope["machines"]) <= len(PROVIDERS)
         and type(envelope["errors"]) is list
-        and len(envelope["errors"]) <= len(PROVIDERS)
+        and len(envelope["errors"]) <= MAX_ERRORS
     )
     if ok:
         for row in envelope["machines"]:
