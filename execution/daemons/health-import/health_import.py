@@ -71,6 +71,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -169,24 +170,78 @@ def atomic_write_json(path: Path, document: Any) -> None:
         raise
 
 
-# Returned by ``read_json`` for a file that does not exist. It is a distinct
-# object, never a JSON value, so a present file holding ``null`` (or any other
-# content) can never be mistaken for an absent one.
-ABSENT: Any = object()
+# The three states a state, token or fixture path can be in. Only ABSENT may
+# start a fresh run or fall back to a configured seed; every other present
+# path that cannot be read as a JSON object refuses with a named reason.
+ABSENT = "absent"
+READABLE = "readable"
+UNREADABLE = "unreadable"
 
 
-def read_json(path: Path) -> Any:
-    """``ABSENT`` if the file does not exist, else its decoded JSON.
+@dataclass(frozen=True)
+class JsonFile:
+    """What :func:`load_json_object` found at a path."""
 
-    Raises OSError on an unreadable file and ValueError on malformed content.
-    Only absence is a legitimate empty start; every caller must still check the
-    decoded value's shape and refuse anything it does not recognise.
+    status: str
+    document: dict[str, Any] | None = None
+    reason: str | None = None
+
+
+def _unreadable(reason: str) -> JsonFile:
+    return JsonFile(UNREADABLE, reason=reason)
+
+
+def load_json_object(path: Path) -> JsonFile:
+    """Classify ``path`` as exactly one of ABSENT, READABLE or UNREADABLE.
+
+    ABSENT only when ``os.lstat`` finds nothing at all, not even a symlink.
+    READABLE when it is (or a symlink resolves to) a regular file holding a
+    JSON object. Everything else is UNREADABLE with a reason: a dangling
+    symlink, a directory or other non-regular file, a permission or other OS
+    error, undecodable or malformed content, or JSON that is not an object.
+    Never raises; callers check the shape of a READABLE document themselves.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        os.lstat(path)
     except FileNotFoundError:
-        return ABSENT
-    return json.loads(text)
+        return JsonFile(ABSENT)
+    except OSError:
+        return _unreadable("not inspectable")  # e.g. a parent that is a file
+    try:
+        # O_NONBLOCK so a FIFO planted at the path cannot hang the run.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return _unreadable("dangling symlink")  # lstat saw a link; its target is gone
+    except PermissionError:
+        return _unreadable("permission denied")
+    except OSError:
+        return _unreadable("not openable")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return _unreadable("not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return _unreadable("read failed")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _unreadable("malformed")
+    if not isinstance(document, dict):
+        return _unreadable("not a JSON object")
+    return JsonFile(READABLE, document=document)
+
+
+def path_absent(path: Path) -> bool:
+    """True only when nothing, not even a dangling symlink, exists at ``path``."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # present but not inspectable: not absent
+    return False
 
 
 def _optional(value: Any, kind: type) -> bool:
@@ -214,14 +269,17 @@ class RunState:
 
     @classmethod
     def load(cls, path: Path) -> "RunState":
-        """A fresh state only when the file is absent. Raises on anything else
-        that is not a complete, well-typed state record (ImportFailure, OSError
-        or ValueError), so an unreadable checkpoint is never taken as a new run.
+        """A fresh state only when the path is ABSENT. Raises ImportFailure,
+        naming the reason, on anything else that is not a complete, well-typed
+        state record, so an unreadable checkpoint is never taken as a new run.
         """
-        data = read_json(path)
-        if data is ABSENT:
+        found = load_json_object(path)
+        if found.status == ABSENT:
             return cls()
-        if not isinstance(data, dict) or not set(cls.__dataclass_fields__) <= set(data):
+        if found.status != READABLE or found.document is None:
+            raise ImportFailure(f"state file {found.reason}")
+        data = found.document
+        if not set(cls.__dataclass_fields__) <= set(data):
             raise ImportFailure("state file malformed")
         batches = data["done_batches"]
         failures = data["consecutive_failures"]
@@ -261,19 +319,19 @@ class TokenStore:
         self.path = path
 
     def load(self) -> dict[str, Any] | None:
-        """``None`` only when the file is absent. A present file that is
-        unreadable or not a well-formed token document raises TokenFailure, so
-        a configured seed token can never silently replace a stored pair.
+        """``None`` only when the path is ABSENT. A present path that is
+        unreadable or not a well-formed token document raises TokenFailure
+        naming the reason, so a configured seed token can never silently
+        replace a stored pair.
         """
-        try:
-            data = read_json(self.path)
-        except (OSError, ValueError):
-            raise TokenFailure("token file unreadable") from None
-        if data is ABSENT:
+        found = load_json_object(self.path)
+        if found.status == ABSENT:
             return None
+        if found.status != READABLE or found.document is None:
+            raise TokenFailure(f"token file {found.reason}")
+        data = found.document
         if not (
-            isinstance(data, dict)
-            and _is_token_pair(data.get("current"))
+            _is_token_pair(data.get("current"))
             and (data.get("previous") is None or _is_token_pair(data.get("previous")))
             and isinstance(data.get("current_used"), bool)
         ):
@@ -892,8 +950,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
     try:
         state = RunState.load(state_path)
-    except (OSError, ValueError, ImportFailure):
-        print(f"{JOB}: state file unreadable; refusing to run", file=sys.stderr)
+    except ImportFailure as exc:
+        print(f"{JOB}: state file unreadable ({exc.reason}); refusing to run", file=sys.stderr)
         env.alerter.alert("state file unreadable", ALERT_REPEATED_FAILURE)
         return 1
     now = env.now()
@@ -905,7 +963,9 @@ def run(env: Environment, *, dry_run: bool) -> int:
         secret = (env.environ.get(CLIENT_SECRET_ENV) or "").strip()
         seed = (env.environ.get(REFRESH_SEED_ENV) or "").strip()
         tokens = TokenStore(env.state_dir / "withings_tokens.json")
-        have_tokens = tokens.path.exists() or bool(seed)
+        # Anything present at the token path, a dangling symlink included,
+        # counts: TokenStore.load then refuses it rather than using the seed.
+        have_tokens = not path_absent(tokens.path) or bool(seed)
         if not (client_id and secret and have_tokens) or env.transport is None:
             today = now.date().isoformat()
             if state.waiting_notice_date != today:
@@ -941,12 +1001,11 @@ def run(env: Environment, *, dry_run: bool) -> int:
 
     try:
         if client is None:
-            try:
-                payload = read_json(env.fixture)  # type: ignore[arg-type]
-            except (OSError, ValueError):
-                raise ImportFailure("fixture unreadable") from None
-            if not isinstance(payload, dict):  # ABSENT included: a named fixture must exist
-                raise ImportFailure("fixture malformed")
+            found = load_json_object(env.fixture)  # type: ignore[arg-type]
+            if found.status != READABLE or found.document is None:
+                # ABSENT included: a named fixture must exist.
+                raise ImportFailure(f"fixture {found.reason or 'absent'}")
+            payload = found.document
         else:
             try:
                 updated_since = (

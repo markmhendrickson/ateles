@@ -1052,7 +1052,8 @@ def test_malformed_present_state_file_refuses_before_any_call(tmp_path, capsys, 
     neo = FakeNeotoma()
     alerter = FakeAlerter()
     assert hi.run(make_env(tmp_path, neo, transport=api, alerter=alerter), dry_run=False) == 1
-    assert "state file unreadable; refusing to run" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "state file unreadable (" in err and "refusing to run" in err
     assert neo.store_calls == [] and api.refreshes == 0 and api.data_calls == 0
     assert state_file.read_text() == content  # the checkpoint is not advanced or replaced
     assert alerter.sent
@@ -1074,12 +1075,6 @@ def test_runstate_load_starts_fresh_only_when_the_file_is_absent(tmp_path):
     loaded = hi.RunState.load(path)
     assert loaded.watermark == "2026-03-01" and loaded.done_batches == ["b1"]
     assert loaded.consecutive_failures == 1 and loaded.last_update == 1700000000
-
-
-def test_read_json_distinguishes_absent_from_a_present_null(tmp_path):
-    assert hi.read_json(tmp_path / "missing.json") is hi.ABSENT
-    (tmp_path / "null.json").write_text("null")
-    assert hi.read_json(tmp_path / "null.json") is None
 
 
 @pytest.mark.parametrize("content", MALFORMED_TOKENS)
@@ -1120,4 +1115,173 @@ def test_absent_or_malformed_fixture_refuses_without_writes(tmp_path, content):
         fixture.write_text(content)
     neo = FakeNeotoma()
     assert hi.run(make_env(tmp_path, neo, fixture=fixture), dry_run=False) == 1
+    assert neo.store_calls == []
+
+
+# ── Part 2: one classifier for every loader; only ABSENT starts fresh ───────
+
+# Each case plants something present but unreadable at the path a loader reads.
+# os.lstat sees every one of them, so none may be taken as an absent file.
+
+
+def _dangling_symlink(path: Path) -> None:
+    path.symlink_to(path.parent / "gone.json")
+
+
+def _directory(path: Path) -> None:
+    path.mkdir()
+
+
+def _no_permission(path: Path) -> None:
+    path.write_text("{}")
+    path.chmod(0)
+
+
+UNREADABLE_PATHS = {
+    "dangling symlink": (_dangling_symlink, "dangling symlink"),
+    "directory": (_directory, "not a regular file"),
+    "unreadable permissions": (_no_permission, "permission denied"),
+    "empty file": (lambda p: p.write_text(""), "malformed"),
+    "scalar JSON": (lambda p: p.write_text("42"), "not a JSON object"),
+    "list JSON": (lambda p: p.write_text("[]"), "not a JSON object"),
+}
+
+skip_if_root = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                                  reason="root reads a mode-000 file")
+
+
+def _cases() -> list[Any]:
+    return [pytest.param(plant, reason, id=name,
+                         marks=[skip_if_root] if name == "unreadable permissions" else [])
+            for name, (plant, reason) in UNREADABLE_PATHS.items()]
+
+
+def _plant(path: Path, plant) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant(path)
+
+
+def _restore(path: Path) -> None:
+    if not path.is_symlink() and path.is_file():
+        path.chmod(0o600)  # so pytest can clean up the temp dir
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_classifier_names_each_unreadable_present_path(tmp_path, plant, reason):
+    path = tmp_path / "x.json"
+    _plant(path, plant)
+    try:
+        found = hi.load_json_object(path)
+        assert found.status == hi.UNREADABLE and found.reason == reason
+        assert not hi.path_absent(path)
+    finally:
+        _restore(path)
+
+
+def test_classifier_absent_only_when_nothing_is_at_the_path(tmp_path):
+    assert hi.load_json_object(tmp_path / "missing.json").status == hi.ABSENT
+    assert hi.path_absent(tmp_path / "missing.json")
+    assert hi.load_json_object(tmp_path / "no-dir" / "missing.json").status == hi.ABSENT
+    (tmp_path / "file").write_text("{}")
+    # A parent that is a file is not absence.
+    assert hi.load_json_object(tmp_path / "file" / "x.json").status == hi.UNREADABLE
+    assert not hi.path_absent(tmp_path / "file" / "x.json")
+
+
+def test_classifier_reads_an_object_and_a_symlink_to_one(tmp_path):
+    (tmp_path / "real.json").write_text('{"a": 1}')
+    (tmp_path / "link.json").symlink_to(tmp_path / "real.json")
+    for name in ("real.json", "link.json"):
+        found = hi.load_json_object(tmp_path / name)
+        assert found.status == hi.READABLE and found.document == {"a": 1}
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_runstate_load_refuses_an_unreadable_present_path(tmp_path, plant, reason):
+    path = tmp_path / "state.json"
+    _plant(path, plant)
+    try:
+        with pytest.raises(hi.ImportFailure) as raised:
+            hi.RunState.load(path)
+        assert raised.value.reason == f"state file {reason}"
+    finally:
+        _restore(path)
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_run_refuses_an_unreadable_state_path_before_any_call(tmp_path, capsys, plant, reason):
+    path = tmp_path / "state" / "state.json"
+    _plant(path, plant)
+    api = FakeWithings(api_payload(days=2))
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    try:
+        assert hi.run(make_env(tmp_path, neo, transport=api, alerter=alerter), dry_run=False) == 1
+    finally:
+        _restore(path)
+    assert f"state file unreadable (state file {reason}); refusing to run" in capsys.readouterr().err
+    assert neo.store_calls == [] and api.refreshes == 0 and api.data_calls == 0
+    assert alerter.sent
+    # No checkpoint was written over what was there, and no token file appeared.
+    assert sorted(p.name for p in path.parent.iterdir()) == ["state.json"]
+    assert os.path.lexists(path)
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_token_store_load_refuses_an_unreadable_present_path(tmp_path, plant, reason):
+    path = tmp_path / "withings_tokens.json"
+    _plant(path, plant)
+    try:
+        with pytest.raises(hi.TokenFailure) as raised:
+            hi.TokenStore(path).load()
+        assert raised.value.reason == f"token file {reason}"
+    finally:
+        _restore(path)
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_run_refuses_an_unreadable_token_path_even_with_a_seed(tmp_path, capsys, plant, reason):
+    path = tmp_path / "state" / "withings_tokens.json"
+    _plant(path, plant)
+    api = FakeWithings(api_payload(days=2))
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    assert creds()[hi.REFRESH_SEED_ENV]  # a seed is configured, and must not be used
+    try:
+        assert hi.run(make_env(tmp_path, neo, transport=api, alerter=alerter), dry_run=False) == 1
+    finally:
+        _restore(path)
+    assert f"reason=token file {reason}" in capsys.readouterr().out
+    assert api.refreshes == 0 and api.data_calls == 0
+    assert neo.store_calls == []
+    assert hi.ALERT_TOKEN in alerter.keys()
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["last_update"] is None and state["watermark"] is None and state["done_batches"] == []
+
+
+def test_dangling_token_symlink_without_a_seed_is_not_waiting_for_consent(tmp_path, capsys):
+    path = tmp_path / "state" / "withings_tokens.json"
+    _plant(path, _dangling_symlink)
+    environ = {k: v for k, v in creds().items() if k != hi.REFRESH_SEED_ENV}
+    neo = FakeNeotoma()
+    alerter = FakeAlerter()
+    api = FakeWithings(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, neo, transport=api, environ=environ, alerter=alerter),
+                  dry_run=False) == 1
+    out = capsys.readouterr().out
+    assert hi.WAITING_LINE not in out and "reason=token file dangling symlink" in out
+    assert hi.ALERT_TOKEN in alerter.keys() and neo.store_calls == []
+    assert api.refreshes == 0 and api.data_calls == 0
+
+
+@pytest.mark.parametrize("plant,reason", _cases())
+def test_run_refuses_an_unreadable_fixture_path(tmp_path, capsys, plant, reason):
+    path = tmp_path / "fixture.json"
+    _plant(path, plant)
+    neo = FakeNeotoma()
+    try:
+        assert hi.run(make_env(tmp_path, neo, fixture=path), dry_run=True) == 1
+    finally:
+        _restore(path)
+    assert f"reason=fixture {reason}" in capsys.readouterr().out
     assert neo.store_calls == []
