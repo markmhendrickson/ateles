@@ -14,8 +14,10 @@ The answer has three values, and only one of them allows posting:
 * ``private`` — a flag task matches exactly. Post no reviewer text; only the
   stub `post_lens_verdict.py` composes from structured values.
 * ``unknown`` — the lookup could not be completed: no Neotoma configuration,
-  an HTTP or transport error, a timeout, a truncated or malformed result, or a
-  malformed tag field on a matching task. Post NOTHING.
+  an HTTP or transport error, a timeout, a truncated or malformed result
+  (including a non-string cursor, or a row whose repository is not a string or
+  whose PR number is neither an integer nor a string), or a matching task
+  whose tags are not a list of strings. Post NOTHING.
 
 Unknown is never treated as public (docs/foundation/principles.md, fail closed
 on the field that carries the safety meaning): a lookup failure that read as
@@ -127,8 +129,9 @@ def _query_row_snapshot(row: object) -> dict | None:
 
     Stricter than `snapshot_of`: the query asks for snapshots, so a row with
     no ``snapshot`` object, or whose snapshot lacks a string ``repository``
-    or a ``pr_number``, is a read that did not complete. It must never be
-    read as "this task is not a flag", which would answer public."""
+    or a ``pr_number`` that is an integer or a string, is a read that did not
+    complete. It must never be read as "this task is not a flag", which would
+    answer public."""
     if not isinstance(row, dict):
         return None
     snap = row.get("snapshot")
@@ -138,14 +141,15 @@ def _query_row_snapshot(row: object) -> dict | None:
         snap = snap["snapshot"]
         if not isinstance(snap, dict):
             return None
-    if not isinstance(snap.get("repository"), str) or snap.get("pr_number") is None:
+    if not isinstance(snap.get("repository"), str):
+        return None
+    pr_number = snap.get("pr_number")
+    if isinstance(pr_number, bool) or not isinstance(pr_number, (int, str)):
         return None
     return snap
 
 
-def _pr_matches(value: object, pr: int) -> bool:
-    if isinstance(value, bool):
-        return False
+def _pr_matches(value: int | str, pr: int) -> bool:
     if isinstance(value, int):
         return value == pr
     return isinstance(value, str) and value == str(pr)
@@ -161,7 +165,10 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         return Answer(UNKNOWN, "flag lookup returned no entity list")
     total = data.get("total")
     has_more = data.get("has_more")
-    if data.get("next_cursor") or has_more is True:
+    next_cursor = data.get("next_cursor")
+    if next_cursor is not None and not isinstance(next_cursor, str):
+        return Answer(UNKNOWN, "flag lookup result is malformed (next_cursor)")
+    if next_cursor or has_more is True:
         return Answer(UNKNOWN, "flag lookup result is truncated")
     if has_more is not None and type(has_more) is not bool:
         return Answer(UNKNOWN, "flag lookup result is malformed (has_more)")
@@ -179,7 +186,7 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         tags = snap.get("tags")
         if tags is None:
             continue
-        if not isinstance(tags, list):
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
             return Answer(UNKNOWN, "a task for this PR carries a malformed tags field")
         if PRIVATE_REVIEW_TAG in tags:
             return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {repo}#{pr}")

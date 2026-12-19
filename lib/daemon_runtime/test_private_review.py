@@ -61,7 +61,6 @@ def test_no_flag_task_is_public():
         _task(pr=str(PR) + "0"),
         _task(pr="0" + str(PR)),
         _task(pr=" 12"),
-        _task(pr=True),
         _task(tags=("Private-Review",)),
         _task(tags=("private-review-later",)),
         _task(tags=("other",)),
@@ -165,8 +164,62 @@ def test_well_formed_rows_keep_their_answer():
     assert _answer([nested]).status == pr_mod.PRIVATE
 
 
-def test_malformed_tags_on_a_matching_task_is_unknown():
-    assert _answer([_task(tags="private-review")]).status == pr_mod.UNKNOWN
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ["other", 7],
+        ["other", None],
+        [["private-review"]],
+        ["other", {"tag": "private-review"}],
+        ["private-review", None],
+        {"tags": ["private-review"]},
+        7,
+        "private-review",
+        True,
+    ],
+    ids=["non-string-element", "none-element", "nested-list", "dict-element",
+         "flag-beside-malformed-element", "dict", "number", "string", "bool"],
+)
+def test_malformed_tags_on_a_matching_task_is_unknown(tags):
+    """Every element of a matching task's tags must be a string; any other
+    shape was not read with confidence and withholds publication."""
+    answer = _answer([_task(tags=tags)])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_empty_tags_on_a_matching_task_is_public():
+    assert _answer([_task(tags=[])]).status == pr_mod.PUBLIC
+
+
+@pytest.mark.parametrize(
+    "pr_number",
+    [True, False, 12.0, None, [12], {"n": 12}],
+    ids=["true", "false", "float", "none", "list", "dict"],
+)
+def test_malformed_pr_number_is_unknown(pr_number):
+    """A PR number that is neither an integer nor a string cannot be compared
+    with confidence, so it cannot vouch for public."""
+    row = {"entity_id": "ent_flag", "snapshot": {
+        "repository": REPO, "pr_number": pr_number, "tags": ["private-review"]}}
+    assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("repository", [7, ["owner/app"], {"r": "owner/app"}, True])
+def test_malformed_repository_is_unknown(repository):
+    row = {"entity_id": "ent_flag", "snapshot": {
+        "repository": repository, "pr_number": PR, "tags": ["private-review"]}}
+    assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("cursor", [0, False, [], {}, ["abc"], 1])
+def test_malformed_next_cursor_is_unknown(cursor):
+    assert _answer([], next_cursor=cursor).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("cursor", [None, ""])
+def test_an_absent_next_cursor_keeps_the_answer(cursor):
+    assert _answer([], next_cursor=cursor).status == pr_mod.PUBLIC
 
 
 def test_flag_found_among_unrelated_rows():
