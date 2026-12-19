@@ -669,7 +669,8 @@ def test_unreadable_prewrite_reread_alerts_unknown_without_writes(monkeypatch, r
 _BAD_TAG_ELEMENTS = [
     pytest.param(value, id=name)
     for name, value in (("dict", {"owner": "cicada"}), ("list", ["cicada"]),
-                        ("int", 1), ("none", None))
+                        ("int", 1), ("none", None), ("empty", ""),
+                        ("whitespace", "   "))
 ]
 
 
