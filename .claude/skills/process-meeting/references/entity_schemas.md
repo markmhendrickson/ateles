@@ -59,6 +59,8 @@ Intended fields; while the blocker persists, preserve these in `raw_fragments` a
 | Field | Type | Notes |
 |---|---|---|
 | `segment_id` | string | Stable `segment-N` identifier for this session; if the extension is blocked, preserve in `raw_fragments` and keep it in the declared `source_reference` too |
+| `segment_start_approx` | string | Transcript offset or timestamp used to check the same boundary on re-run; preserved in `raw_fragments` while blocked |
+| `segment_end_approx` | string | Transcript offset or timestamp used to check the same boundary on re-run; preserved in `raw_fragments` while blocked |
 | `entity_mentions` | array | `{ mention, mention_type, verbatim }` — Phase 5 step 9, over-inclusive |
 | `graph_reconciliation` | array | `{ mention, resolved_entity_id, classification, action_taken, evidence_quote }`; classification ∈ `confirms` \| `extends` \| `contradicts` \| `introduces` \| `stale_marks` \| `ambiguous` |
 | `matter_entity_ids` | array | Substantive entities resolved in Phase 4 step 4 — the matter, not the people |

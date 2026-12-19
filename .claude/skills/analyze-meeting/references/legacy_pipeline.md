@@ -47,7 +47,7 @@ Flags:
      - Extract attendee names and emails from the calendar event.
      - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown. Recheck relationship and objection status for every newly identified attendee before any person-linked store or relationship.
      - Defer the `calendar_event` store to Step 7. Include `{ name, email }` only for attendees who pass the relationship and objection checks, and link it to the `meeting_analysis` via `REFERS_TO` there.
-     - Record `calendar_event_entity_id` on the `meeting_analysis`.
+     - After the Step 7 store succeeds, record `calendar_event_entity_id` on the `meeting_analysis`.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
 5. **Classify meeting type** based on participants + content. Pick one:
    - `customer_call` — external customer/evaluator/prospect call (Neotoma or other product feedback).
@@ -278,7 +278,7 @@ Single `store` (combined entities + relationships) call when batchable. Entities
 3. `meeting_analysis` with fields:
    - `title`, `meeting_date`, `meeting_type`
    - `source_type` (file | entity | text)
-   - `source_reference` (path or entity_id)
+   - `source_reference` (path or entity_id plus `#segment-N`; never use the recording-level reference alone for a per-meeting analysis)
    - `report_path` (absolute path to written markdown)
    - `participant_names` (array), `participant_contact_entity_ids` (array)
    - `calendar_event_entity_id` (when matched; otherwise null)

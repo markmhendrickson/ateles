@@ -183,7 +183,7 @@ When a profile is graded `poor` or `failed`, also create a `task` for fixing the
 
 ### Session boundaries and identity
 
-Before Phase 4, divide the transcript into actual meeting sessions. Use the transcript's timestamps and explicit start/stop or participant/context changes; do not split a continuous session merely because its topic changes. Sort sessions by their start time, breaking an exact tie by their order in the transcript. Assign the fixed identifier `segment-1` to a single-session recording; for multiple sessions assign `segment-1`, `segment-2`, and so on by that 1-based order. Reuse these boundaries and identifiers on a re-run of the same source. If a boundary is uncertain, report it and keep the affected span together rather than inventing a second session.
+Before Phase 4, divide the transcript into actual meeting sessions. Use the transcript's timestamps and explicit start/stop or participant/context changes; do not split a continuous session merely because its topic changes. Sort sessions by their start time, breaking an exact tie by their order in the transcript. Assign the fixed identifier `segment-1` to a single-session recording; for multiple sessions assign `segment-1`, `segment-2`, and so on by that 1-based order. Before writing, look up existing `meeting_analysis` records for the same source and compare their segment references and recorded boundaries. Reuse those boundaries and identifiers on a re-run. If a boundary is uncertain, report it and keep the affected span together rather than inventing a second session. If the new segmentation conflicts with an existing analysis, stop per-meeting writes and report the conflict for resolution; do not silently merge or create a competing analysis.
 
 Phases 4–13 and their stores run independently for each segment. Derive each segment's `meeting_analysis` key from the recording's stable transcript path or transcription entity ID **and** its `segment-N` identifier. Every per-meeting child key, correction key, task provenance key, and generated canonical name must also contain that identifier, even when it already contains the segment-specific `meeting_analysis_entity_id`. Preserve the source transcription as one recording-level entity. Phase 14 writes one combined report beside the recording for existing watchers, with a clearly labeled section for each segment. Separate per-session report files require a watcher contract change and are out of scope.
 
@@ -518,6 +518,8 @@ Output: one combined report sits **beside the recording**, so existing watchers 
 3. No recording file is known (a pasted transcript, an entity with no file) → `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`, and say in the reply that no watcher will announce it.
 
 Structure (sections with no content render `_None._`):
+
+For multiple sessions, repeat this structure under `## Meeting 1 of N (segment-1)`, `## Meeting 2 of N (segment-2)`, and so on in the one combined report. Do not mix participants, tasks, or recommendations across those sections.
 
 ```markdown
 # Meeting: <short title>
