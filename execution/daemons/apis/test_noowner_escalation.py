@@ -624,8 +624,10 @@ def test_malformed_readback_alerts_unknown_without_ledger(monkeypatch, readback)
     _ledger_untouched()
 
 
-@pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
-def test_nonlist_tags_in_readback_keep_readable_state(monkeypatch, tags):
+@pytest.mark.parametrize("tags", [
+    "not json", "7", '"a"', {"x": 1}, 7, True, ["a", 1], '{"x": 1}',
+])
+def test_unreadable_tags_in_readback_hide_unconfirmed_state(monkeypatch, tags):
     _conditional_writes(
         monkeypatch, FieldWrite(False),
         readback={"status": "pending", "blocked_reason": "", "tags": tags},
@@ -633,7 +635,8 @@ def test_nonlist_tags_in_readback_keep_readable_state(monkeypatch, tags):
     n = _Notifier()
     _dispatch("ent_nonlist_readback", {"title": "Unknown work", "tags": []}, n)
     alert = _alert(n, "ent_nonlist_readback")
-    assert "read-back shows status is 'pending', not blocked; no blocked_reason recorded" in alert
+    assert "could not be read back reliably" in alert
+    assert "status is" not in alert
     _ledger_untouched()
 
 
@@ -679,11 +682,24 @@ def test_unreadable_prewrite_reread_alerts_unknown_without_writes(monkeypatch, r
     _ledger_untouched()
 
 
+@pytest.mark.parametrize("tags", [
+    "not json", "7", '"a"', {"x": 1}, 7, True, ["a", 1], '{"x": 1}',
+])
+def test_unreadable_tags_only_on_reread_alert_without_writes(monkeypatch, tags):
+    writes = _unreadable_reread(
+        monkeypatch, ({"status": "pending", "tags": tags}, "v1"),
+    )
+    n = _Notifier()
+    _dispatch("ent_bad_reread_tags", {"title": "Unknown work", "tags": []}, n)
+    assert writes == []
+    assert "the re-read's tags are unreadable" in _alert(n, "ent_bad_reread_tags")
+    _ledger_untouched()
+
+
 _BAD_TAG_ELEMENTS = [
     pytest.param(value, id=name)
     for name, value in (("dict", {"owner": "cicada"}), ("list", ["cicada"]),
-                        ("int", 1), ("none", None), ("empty", ""),
-                        ("whitespace", "   "))
+                        ("int", 1), ("none", None))
 ]
 
 

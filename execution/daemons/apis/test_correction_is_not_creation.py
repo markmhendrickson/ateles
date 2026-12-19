@@ -175,9 +175,9 @@ def test_tagged_unroutable_task_unchanged_on_reread_still_blocks(monkeypatch):
     # A malformed list element is unreadable, so the refusal reports unknown.
     ({**UNROUTABLE_TAGGED, "tags": ["misc", None]}, True),
     ({**UNROUTABLE_TAGGED, "tags": [{"misc": True}]}, True),
-    # A non-list re-read has no tags and visibly differs from this tagged decision.
-    ({**UNROUTABLE_TAGGED, "tags": "not json"}, False),
-    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, False),
+    # A present non-list re-read is unknown, even when routing would see no tags.
+    ({**UNROUTABLE_TAGGED, "tags": "not json"}, True),
+    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, True),
     # Changed tags.
     ({**UNROUTABLE_TAGGED, "tags": ["misc"]}, False),
 ])
@@ -230,17 +230,39 @@ def test_unreadable_decision_tags_refuse_the_write(monkeypatch):
         "ent_t", "pending", "no-owner block", expected_ownership=snap)) is False
 
 
-@pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
+@pytest.mark.parametrize("tags", [
+    "not json", "7", '"a"', {"x": 1}, 7, True, ["a", 1], '{"x": 1}',
+])
 @pytest.mark.parametrize("omit_on_reread", [False, True])
-def test_nonlist_tags_remain_no_tags_on_no_owner_path(monkeypatch, tags, omit_on_reread):
+def test_unreadable_decision_tags_alert_without_no_owner_write(
+    monkeypatch, tags, omit_on_reread,
+):
     snap = {**UNROUTABLE, "tags": tags}
     fresh = {**UNROUTABLE, "tags": tags}
     if omit_on_reread:
         fresh.pop("tags")
     calls: list = []
     n = _run_dispatch(monkeypatch, snap, fresh, status_calls=calls)
+    assert calls == []
+    assert len(n.sent) == 1 and "ownership unknown" in n.sent[0]
+    assert "the task's tags are unreadable" in n.sent[0]
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+@pytest.mark.parametrize("tags", [None, "", [], '["a"]', ["a"], [""], ["   "]])
+def test_readable_decision_tags_keep_no_owner_write(monkeypatch, tags):
+    snap = {**UNROUTABLE, "tags": tags}
+    calls: list = []
+    n = _run_dispatch(monkeypatch, snap, dict(snap), status_calls=calls)
     assert [c[1].value for c in calls] == ["blocked"]
     assert not any("ownership unknown" in message for message in n.sent)
+
+
+def test_unreadable_expected_tags_cannot_be_omitted_on_reread():
+    expected = {**UNROUTABLE, "tags": "not json"}
+    fresh = {k: v for k, v in expected.items() if k != "tags"}
+    assert apis._has_value(expected, "tags")
+    assert apis._ownership_reread_problem(fresh, expected) == "re-read is missing tags"
 
 
 def test_absent_in_both_reads_is_the_no_owner_state_and_still_blocks(monkeypatch):
