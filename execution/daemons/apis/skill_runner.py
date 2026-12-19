@@ -5252,6 +5252,10 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
 
 
 FLY_TASK_BRIEF_LIMIT = 12_000
+FLY_TASK_INSTRUCTION_FIELDS = (
+    "body", "description", "brief", "notes", "context", "objective",
+    "acceptance_criteria", "title", "action_type", "due_date",
+)
 
 
 def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, str]:
@@ -5260,11 +5264,13 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         f"task {task_entity_id}: a Fly job without Neotoma reads needs the brief "
         "injected, and none could be built"
     )
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("description"), str) \
-            or not snapshot["description"].strip():
+    if not isinstance(snapshot, dict) or not any(
+        isinstance(snapshot.get(field), str) and snapshot[field].strip()
+        for field in FLY_TASK_INSTRUCTION_FIELDS
+    ):
         return "", refusal
     fields = (
-        "title", "description", "body", "notes", "due_date", "action_type",
+        "title", "description", "body", "brief", "notes", "due_date", "action_type",
         "context", "objective", "acceptance_criteria", "tags", "repository",
         "issue_number", "plan_entity_id", "parent_entity_id",
     )
