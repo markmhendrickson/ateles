@@ -66,7 +66,7 @@ def test_fly_task_brief_is_bounded_and_marks_truncation():
 
 
 def test_fly_task_brief_redacts_known_credentials(monkeypatch):
-    marker = "SYNTHETIC" + "_SECRET_" + "VALUE_12345"
+    marker = "_".join(("SYNTHETIC", "SECRET", "VALUE", "12345"))
     monkeypatch.setenv("GITHUB_TOKEN", marker)
     block, refusal = skill_runner._fly_task_brief(
         "ent_task", {"description": f"Use {marker} for the task"}
