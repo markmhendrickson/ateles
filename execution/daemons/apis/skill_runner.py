@@ -4455,7 +4455,12 @@ async def _run_skill_once(
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
-            if task_entity_id and "<<<TASK_BRIEF_DATA>>>" not in prompt:
+            if "<<<TASK_BRIEF_DATA>>>" not in prompt:
+                fly_task_id, task_id_error = _fly_dispatch_task_id(
+                    task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
+                )
+                if task_id_error:
+                    raise fly_runner.FlyIneligible(task_id_error)
                 read_rules = {
                     f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__{name}"
                     for name in ("retrieve_entities", "retrieve_entity_by_identifier",
@@ -4467,9 +4472,9 @@ async def _run_skill_once(
                     and bool(role_rules & read_rules or
                              f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__*" in role_rules)
                 )
-                if not reads_shipped:
+                if fly_task_id and not reads_shipped:
                     raise fly_runner.FlyIneligible(
-                        f"task {task_entity_id}: a Fly job without Neotoma reads needs "
+                        f"task {fly_task_id}: a Fly job without Neotoma reads needs "
                         "the brief injected, and none could be built"
                     )
             if fly_delivery is not None and task_entity_id:
@@ -5367,9 +5372,8 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
     forms = _task_credential_forms()
     data = {field: _redact_task_value(snapshot[field], forms)
             for field in fields if snapshot.get(field) is not None}
-    # JSON escapes line breaks in task text so it cannot close the data block.
-    # Keep fields on separate lines so a disguised secret only removes its
-    # containing field under the output redactor's whole-line fallback.
+    # Redact raw field values first; JSON escapes line breaks only after that,
+    # so a serialized spelling cannot hide a known credential from the check.
     serialized = json.dumps(data, ensure_ascii=True, default=str, indent=2)
     if _task_text_has_credential(serialized, forms):
         return "", refusal
