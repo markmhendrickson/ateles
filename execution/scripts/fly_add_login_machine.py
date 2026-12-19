@@ -100,7 +100,9 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
         raise PlanError("Fly machine listing is missing or unreadable")
     machine_ids = []
     for item in listed:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not SAFE_ID.fullmatch(item["id"]):
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not SAFE_ID.fullmatch(item["id"])
+                or not isinstance(item.get("state"), str) or not item["state"]):
             raise PlanError("Fly machine listing contains an invalid record")
         machine_ids.append(item["id"])
     if len(machine_ids) != len(set(machine_ids)):
@@ -111,7 +113,9 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     machines = {}
     for mid in machine_ids:
         machine = await access.machine(mid)
-        if not isinstance(machine, dict) or machine.get("id") != mid:
+        if (not isinstance(machine, dict) or machine.get("id") != mid
+                or not isinstance(machine.get("state"), str) or not machine["state"]
+                or not isinstance(machine.get("config"), dict)):
             raise PlanError("Fly machine detail is missing or mismatched")
         machines[mid] = machine
     source = machines[source_id]
@@ -159,7 +163,9 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print("umask 077; read -r -s -p 'Claude token: ' CLAUDE_TOKEN; printf '\\n'")
     print("printf '%s' \"$CLAUDE_TOKEN\" > /data/claude/oauth_token; unset CLAUDE_TOKEN")
     print("chmod 600 /data/claude/oauth_token")
-    print("CLAUDE_CODE_OAUTH_TOKEN=\"$(cat /data/claude/oauth_token)\" claude auth status")
+    print("unset ANTHROPIC_API_KEY")
+    print("export CLAUDE_CODE_OAUTH_TOKEN=\"$(cat /data/claude/oauth_token)\"")
+    print("claude auth status; unset CLAUDE_CODE_OAUTH_TOKEN")
     print("exit")
     print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
     print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
@@ -167,7 +173,8 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
           "before using it, so runner admission prices every configured machine. "
           "The current singular-ID runner cannot dispatch to multiple machines; "
           "keep the new one inactive until multi-machine admission is deployed.")
-    print(f"Current IDs: {','.join(ids)}; append $NEW_MACHINE_ID after verifying sign-in and stopped state.")
+    print(f"Current IDs: {','.join(ids)}; append $NEW_MACHINE_ID after verifying "
+          "sign-in and stopped state.")
     print("New volume storage plus rootfs must fit the monthly cap; Fly creation is manual.")
 
 
@@ -183,7 +190,8 @@ def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> i
         print(f"Fly login plan refused: {exc}", file=sys.stderr)
         return 1
     except Exception:
-        print("Fly login plan refused: Fly read failed or returned unexpected data", file=sys.stderr)
+        print("Fly login plan refused: Fly read failed or returned unexpected data",
+              file=sys.stderr)
         return 1
     return 0
 

@@ -24,13 +24,16 @@ class FakeFly:
         self.volume_records = [{"id": "vol_source", "name": "claude_login", "region": "ams",
                                 "size_gb": 1, "encrypted": True}]
         self.calls = []
+        self.bad_machine_list = False
 
     async def request(self, method, path):
         self.calls.append((method, path))
         if method != "GET":
             raise AssertionError("the plan attempted a Fly write")
         if path == "/machines":
-            return [{"id": mid} for mid in self.records]
+            if self.bad_machine_list:
+                return [{"id": "source1"}]
+            return [{"id": mid, "state": "stopped"} for mid in self.records]
         if path == "/volumes":
             return copy.deepcopy(self.volume_records)
         if path.startswith("/machines/"):
@@ -79,6 +82,7 @@ def test_plan_prints_operator_commands_and_never_writes(setup, capsys):
     ("bad_mount", "invalid mount"),
     ("missing_detail", "detail is missing"),
     ("bad_volume_row", "invalid record"),
+    ("bad_machine_list", "machine listing contains an invalid record"),
     ("busy_source", "not stopped and free"),
     ("missing_image", "image is unreadable"),
 ])
@@ -95,6 +99,8 @@ def test_plan_refuses_incomplete_or_unexpected_state(setup, capsys, break_state,
         fake.records["other1"] = None
     elif break_state == "bad_volume_row":
         fake.volume_records.append({"id": "vol_broken"})
+    elif break_state == "bad_machine_list":
+        fake.bad_machine_list = True
     elif break_state == "busy_source":
         fake.records["source1"]["config"]["files"] = [{"guest_path": "/run/job/x"}]
     elif break_state == "missing_image":
