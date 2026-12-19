@@ -59,7 +59,14 @@ def _gh_branch_view(repo: str, branch: str, token: str) -> tuple[int, str]:
 
 def read_back_delivered_branch(*, repo: str, branch: str, commit: str,
                                token_provider) -> bool:
-    """Prove that a reported pushed branch still points at its exact commit."""
+    """Prove that a reported pushed branch still points at its exact commit.
+
+    True only when one GitHub read answers with an object whose ``ref`` is
+    exactly ``refs/heads/<branch>``, whose ``object.type`` is ``commit`` and
+    whose ``object.sha`` is *commit*: the same three fields the correction
+    source check requires. Any other shape, including a list (GitHub's answer
+    for a prefix of several refs), a longer branch name or a tag, is not proof.
+    """
     if not (isinstance(repo, str) and repo.count("/") == 1
             and all(part and part not in {".", ".."}
                     and all(c.isascii() and (c.isalnum() or c in "._-") for c in part)
@@ -76,8 +83,10 @@ def read_back_delivered_branch(*, repo: str, branch: str, commit: str,
         answer = json.loads(raw) if code == 0 else None
     except Exception:  # noqa: BLE001 - token mint or GitHub read failed
         return False
-    return (isinstance(answer, dict) and isinstance(answer.get("object"), dict)
-            and answer["object"].get("sha") == commit)
+    obj = answer.get("object") if isinstance(answer, dict) else None
+    return (isinstance(answer, dict) and answer.get("ref") == f"refs/heads/{branch}"
+            and isinstance(obj, dict) and obj.get("type") == "commit"
+            and obj.get("sha") == commit)
 
 
 
