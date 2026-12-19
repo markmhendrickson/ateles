@@ -20,3 +20,24 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if item.path.name == _NEEDS_REAL_SOPS:
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _no_private_review_flag(monkeypatch):
+    """Script tests never read the live private-review flag from Neotoma.
+
+    The shared lookup (`lib.daemon_runtime.private_review`) answers "unknown"
+    without Neotoma configuration, and unknown posts nothing. Here it reads an
+    empty, complete result instead, so a verdict poster under test behaves as it
+    does for an unflagged PR. Any other Neotoma call (a private-record store)
+    fails, so nothing can be written by accident. Tests of the private path
+    replace this fake after the fixture runs.
+    """
+    from lib.daemon_runtime import private_review
+
+    def _inert(method, path, body=None, **_kwargs):
+        if method == "POST" and path == "/entities/query":
+            return {"entities": [], "total": 0}
+        raise RuntimeError("no Neotoma in script tests")
+
+    monkeypatch.setattr(private_review, "_default_request", _inert)
