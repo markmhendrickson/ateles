@@ -7372,3 +7372,195 @@ def test_queued_skip_from_the_executor_is_reported_and_never_runs_locally(
     assert result.fly_queue_skipped is True and not result.ok
     assert result.cooled_until == "" and not result.fly_claim_failover
     assert spawned == []  # no local fallback
+
+
+# ── PR 1968 round 2: task-read grant, brief validity, redaction, task ids ─────
+
+_NEO = "mcp__mcpsrv_neotoma__"
+
+
+def _grant_job(allowlist):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(neotoma_tools_unavailable=False, neotoma_tool_allowlist=allowlist,
+                           stdin=b"Base task", argv=[], system_prompt="")
+
+
+@pytest.mark.parametrize("names, expected", [
+    ((), False),
+    (("list_entity_types",), False),
+    (("get_session_identity",), False),
+    (("list_entity_types", "get_session_identity"), False),
+    (("get_entity_type_counts", "list_relationship_types"), False),
+    (("retrieve_entity_by_identifier",), True),
+    (("retrieve_entity_snapshot",), True),
+    (("retrieve_entities", "list_entity_types"), True),
+])
+def test_fly_task_reads_need_an_entity_reading_grant(names, expected):
+    # The provider's shipped grant (a tuple of bare or prefixed names).
+    assert skill_runner._fly_job_has_task_reads(_grant_job(tuple(names)), None) is expected
+    assert skill_runner._fly_job_has_task_reads(
+        _grant_job(tuple(_NEO + n for n in names)), None) is expected
+    # The fallback provider variant: no shipped tuple, the role's rules decide.
+    assert skill_runner._fly_job_has_task_reads(
+        _grant_job(None), [_NEO + n for n in names]) is expected
+    assert skill_runner._fly_job_has_task_reads(
+        _grant_job("tools_only"), [_NEO + n for n in names]) is expected
+
+
+def test_fly_task_read_subset_derives_from_the_cloud_reads():
+    reads = skill_runner.fly_runner.CLOUD_NEOTOMA_TASK_READ_TOOLS
+    assert reads and reads <= skill_runner.fly_runner.CLOUD_NEOTOMA_READ_TOOLS
+    assert not reads & {"list_entity_types", "get_session_identity"}
+    assert skill_runner._fly_job_has_task_reads(_grant_job(None), [_NEO + "*"])
+
+
+def test_fly_session_identity_only_job_gets_the_brief(monkeypatch):
+    job = _grant_job(("get_session_identity",))
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        job, "ent_task", None, {"title": "Do the work"}, ""))
+    assert b"<<<TASK_BRIEF_DATA>>>" in job.stdin
+
+
+@pytest.mark.parametrize("snapshot", [
+    {"due_date": "2026-12-20"},
+    {"action_type": "research"},
+    {"due_date": "2026-12-20", "action_type": "research"},
+    {"title": "   \n\t"},
+    {"title": "gh" + "p_" + "neutralvalue1234"},
+])
+def test_fly_task_brief_needs_actionable_text_after_redaction(snapshot):
+    block, refusal = skill_runner._fly_task_brief("ent_task", snapshot)
+    assert not block and "none could be built" in refusal
+
+
+def test_fly_task_brief_valid_title_is_built():
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "due_date": "2026-12-20"})
+    assert not refusal and "Do the work" in block
+
+
+def _probe() -> str:
+    return "neutral" + "probe" + "7731"
+
+
+@pytest.mark.parametrize("text", [
+    # multi-word keyed value
+    lambda p: "pass" + "word: alpha " + p + " omega",
+    lambda p: "notes: see below; tok" + "en = first " + p + " last",
+    # mixed case key
+    lambda p: "ApI_KeY = one " + p,
+    # full-width key and separator
+    lambda p: "ｐａｓｓｗｏｒｄ：" + p,
+    # combining characters and zero-width characters inside the key
+    lambda p: "pásśword=" + p,
+    lambda p: "pass​word=" + p,
+    # double-encoded query key, and a key only in the fragment
+    lambda p: "https://example.test/x?api%255F" + "key=" + p,
+    lambda p: "https://example.test/x#access_" + "token=" + p,
+    lambda p: "https://example.test/x#a=1&pass%2577ord=" + p,
+])
+def test_fly_task_brief_redacts_keyed_values_whole(text):
+    probe = _probe()
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": text(probe)})
+    assert not refusal and "Do the work" in block
+    assert probe not in block and "<redacted:task-field>" in block
+
+
+def test_fly_task_brief_keeps_following_plain_pairs():
+    probe = _probe()
+    block, _ = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": "tok" + "en=a " + probe + "; mode=fast"})
+    assert probe not in block and "mode=fast" in block
+
+
+@pytest.mark.parametrize("key", ["ＡＰＩ＿ＫＥＹ", "Pássword", "to​ken", "SESSION"])
+def test_task_credential_key_normalizes_unicode(key):
+    assert skill_runner._task_credential_key(key)
+
+
+# ── _fly_dispatch_task_id ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def _no_ambient_task(monkeypatch):
+    for name in ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_conflict_refuses():
+    task_id, error = skill_runner._fly_dispatch_task_id(
+        "ent_a", "Base", {"TASK_ID": "ent_b"}, None, None)
+    assert task_id == "" and "disagree" in error
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_agreeing_sources_return_one_id():
+    assert skill_runner._fly_dispatch_task_id(
+        "ent_a", "Task ent_a", {"TASK_ENTITY_ID": "ent_a"},
+        {"entity_id": "ent_a"}, {"task_id": "ent_a"}) == ("ent_a", "")
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+@pytest.mark.parametrize("prompt", [
+    "Task ent_x", "Context\ntask_id: ent_x", "run with task_entity_id=ent_x now",
+])
+def test_fly_dispatch_task_id_reads_prompt_markers(prompt):
+    assert skill_runner._fly_dispatch_task_id("", prompt, None, None, None) == ("ent_x", "")
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_none_found():
+    assert skill_runner._fly_dispatch_task_id("", "Base", None, None, None) == ("", "")
+
+
+def test_fly_dispatch_task_id_ambient_env_conflict_refuses(monkeypatch, _no_ambient_task):
+    monkeypatch.setenv("TASK_ENTITY_ID", "ent_env")
+    task_id, error = skill_runner._fly_dispatch_task_id("ent_a", "Base", None, None, None)
+    assert task_id == "" and "disagree" in error
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_inherited_attribution_conflict_refuses():
+    model_tiering = skill_runner.model_tiering
+    token = model_tiering.bind_attribution(
+        model_tiering.resolve_attribution(task_entity_id="ent_parent"))
+    try:
+        task_id, error = skill_runner._fly_dispatch_task_id(
+            "ent_a", "Base", None, None, None)
+        same = skill_runner._fly_dispatch_task_id("ent_parent", "Base", None, None, None)
+    finally:
+        model_tiering.reset_attribution(token)
+    assert task_id == "" and "disagree" in error
+    assert same == ("ent_parent", "")
+
+
+# ── Attribution wrapper inherits the parent's task id ─────────────────────────
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_dispatch_attribution_inherits_and_overrides_task_id():
+    model_tiering = skill_runner.model_tiering
+    seen = []
+
+    @skill_runner._with_dispatch_attribution
+    async def child(**kwargs):
+        seen.append(model_tiering.current_attribution().task_entity_id)
+        return skill_runner._fly_dispatch_task_id(
+            kwargs.get("task_entity_id") or "", "Base", None, None, None)
+
+    @skill_runner._with_dispatch_attribution
+    async def parent(**kwargs):
+        inherited = await child()
+        overridden = await child(task_entity_id="ent_other")
+        same = await child(task_entity_id="ent_parent")
+        return inherited, overridden, same
+
+    inherited, overridden, same = asyncio.run(parent(task_entity_id="ent_parent"))
+    assert seen == ["ent_parent", "ent_other", "ent_parent"]
+    # Inherited and same-id nested calls resolve to one id, no conflict; an
+    # explicit kwarg overrides the inherited attribution.
+    assert inherited == ("ent_parent", "") and same == ("ent_parent", "")
+    assert overridden == ("ent_other", "")
