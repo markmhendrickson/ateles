@@ -1,6 +1,7 @@
 """Synthetic executing-task recovery checks: no network or child process is used."""
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,31 +91,51 @@ def _recover(notice=None):
 
 # --- positive evidence -------------------------------------------------------
 
-def test_finished_undelivered_run_is_routed_once_per_hour_and_starts_nothing(world, monkeypatch):
+def test_finished_undelivered_run_is_blocked_for_reconciliation_and_starts_nothing(
+        world, monkeypatch):
     row, writes, ledger = world
-    _no_delivery(ledger)
+    _no_delivery(ledger, commit=None)
 
     async def forbidden(*args, **kwargs):
         raise AssertionError("recovery started a process")
     monkeypatch.setattr(apis, "_spawn_harness_skill", forbidden)
     monkeypatch.setattr(apis, "dispatch_task", forbidden)
     notice = Notice()
-    assert _recover(notice)["requeued"] == 1
-    assert row["status"] == "routed" and row["blocked_reason"].startswith("dispatch recovery: ")
+    assert _recover(notice)["blocked"] == 1
+    assert row["status"] == "blocked"
+    assert row["blocked_reason"].startswith(apis._RECOVERY_RECONCILE_NOTE)
+    assert "receipt status not_delivered" in row["blocked_reason"]
+    assert "no commit recorded" in row["blocked_reason"]
+    assert "branch read-back: not performed" in row["blocked_reason"]
     assert [f for f, _ in writes] == ["blocked_reason", "status"]  # status last
-    row["status"] = "executing"  # its retry was stranded again within the hour
-    second = _recover(notice)
-    assert second["requeued"] == 0 and second["deferred"] == 1
-    assert _statuses(writes) == ["routed"] and len(notice.sent) == 1
+    assert "automatic retry is not part of this change" in notice.sent[0]
+    # Blocked is not executing: the next pass writes nothing more.
+    assert _recover(notice)["blocked"] == 0 and len(writes) == 2
 
 
-def test_retries_are_bounded_then_the_task_is_blocked(world):
+def test_recovery_has_no_retry_entrance():
+    assert not hasattr(apis, "resume_requeued_tasks")
+    assert not hasattr(apis, "_requeue_stranded_task")
+
+
+@pytest.mark.parametrize("receipt_commit,evidence", [
+    ("absent", "commit unknown (the receipt has no commit field)"),
+    ("", "no commit recorded"),
+    (None, "no commit recorded"),
+    ("b" * 40, "commit " + "b" * 40 + " recorded"),
+    ("not-a-sha", "commit unknown (the receipt's commit field is malformed)"),
+])
+def test_omitted_commit_is_recorded_as_unknown_never_as_no_commit(world, receipt_commit,
+                                                                   evidence):
     row, _, ledger = world
-    _no_delivery(ledger)
-    row["blocked_reason"] = f"dispatch recovery: 1/{apis._RECOVERY_LIMIT} earlier"
-    counts = _recover()
-    assert counts["blocked"] == 1 and counts["requeued"] == 0
-    assert row["status"] == "blocked" and "exhausted" in row["blocked_reason"]
+    if receipt_commit == "absent":
+        _no_delivery(ledger)
+    else:
+        _no_delivery(ledger, commit=receipt_commit)
+    assert _recover()["blocked"] == 1
+    assert evidence in row["blocked_reason"]
+    if receipt_commit == "absent":
+        assert "no commit recorded" not in row["blocked_reason"]
 
 
 def test_finished_delivered_run_is_marked_done_without_relaunch(world):
@@ -130,21 +151,43 @@ def test_pushed_branch_is_done_only_after_a_matching_remote_head(world, monkeypa
     commit = "a" * 40
     ledger["deliveries"][KEY] = {"task_id": TASK, "status": "pr_failed", "run_id": "fly-done",
                                  "branch": "cicada/recovery", "commit": commit}
-    answers = [False, True]
     calls = []
     monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch",
-                        lambda **kw: calls.append(kw["commit"]) or answers.pop(0))
-    assert _recover()["unknown"] == 1 and row["status"] == "executing"
+                        lambda **kw: calls.append(kw["commit"]) or True)
     assert _recover()["done"] == 1 and row["status"] == "done"
     assert row["result"] == f"https://github.com/owner/repo/commit/{commit}"
-    assert calls == [commit, commit]
+    assert calls == [commit]
+
+
+def test_unproven_pushed_branch_is_blocked_with_the_read_back_result(world, monkeypatch):
+    row, _, ledger = world
+    commit = "a" * 40
+    ledger["deliveries"][KEY] = {"task_id": TASK, "status": "pr_failed", "run_id": "fly-done",
+                                 "branch": "cicada/recovery", "commit": commit}
+    monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch", lambda **kw: False)
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
+    assert "branch read-back: not proven" in row["blocked_reason"]
+    assert f"commit {commit} recorded" in row["blocked_reason"]
+
+
+@pytest.mark.parametrize("missing", ["branch", "commit"])
+def test_pushed_branch_with_an_absent_field_is_never_read_back(world, monkeypatch, missing):
+    row, _, ledger = world
+    entry = {"task_id": TASK, "status": "pr_failed", "run_id": "fly-done",
+             "branch": "cicada/recovery", "commit": "a" * 40}
+    del entry[missing]
+    ledger["deliveries"][KEY] = entry
+    monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch",
+                        lambda **kw: pytest.fail("read back without a recorded field"))
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
+    assert "branch read-back: not performed" in row["blocked_reason"]
 
 
 def test_task_in_dispatch_here_is_left_to_that_dispatch(world, monkeypatch):
     _, writes, ledger = world
     _no_delivery(ledger)
     monkeypatch.setattr(apis, "_tasks_in_dispatch", {TASK: 1})
-    assert _recover()["requeued"] == 0 and writes == []
+    assert _recover()["blocked"] == 0 and writes == []
 
 
 # --- no positive evidence: leave the task alone, one notice ----------------
@@ -165,7 +208,7 @@ def test_an_unchanged_outcome_is_not_resent_every_pass(world):
 
 
 @pytest.mark.parametrize("dead,expected", [(True, "unknown"), (False, None)])
-def test_reservation_in_flight_is_never_requeued(world, monkeypatch, dead, expected):
+def test_reservation_in_flight_is_never_moved(world, monkeypatch, dead, expected):
     """A dead dispatcher owner does not prove its Fly machine stopped."""
     row, writes, ledger = world
     _no_delivery(ledger)
@@ -174,12 +217,12 @@ def test_reservation_in_flight_is_never_requeued(world, monkeypatch, dead, expec
     monkeypatch.setattr(fly_runner, "owner_provably_dead", lambda _: dead)
     notice = Notice()
     counts = _recover(notice)
-    assert counts["requeued"] == 0 and writes == [] and row["status"] == "executing"
+    assert counts["blocked"] == 0 and writes == [] and row["status"] == "executing"
     assert counts["unknown"] == (1 if expected else 0)
     assert len(notice.sent) == (1 if expected else 0)
-    # Once the reaper settles the reservation, the no-delivery receipt allows a retry.
+    # Once the reaper settles the reservation, the task is blocked for reconciliation.
     del ledger["in_flight"]["fly-x"]
-    assert _recover()["requeued"] == 1 and row["status"] == "routed"
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
 
 
 def test_strict_inventory_read_raising_makes_no_writes_and_one_notice(world, monkeypatch):
@@ -229,7 +272,7 @@ def test_unreadable_task_read_is_left_alone(world, monkeypatch, read):
         return None if read is None else {"status": read}
     monkeypatch.setattr(apis, "fetch_task_snapshot", fetch)
     counts = _recover()
-    assert writes == [] and counts["unknown"] == 1 and counts["requeued"] == 0
+    assert writes == [] and counts["unknown"] == 1 and counts["blocked"] == 0
 
 
 def test_duplicate_receipts_for_one_task_are_unknown(world):
@@ -240,17 +283,28 @@ def test_duplicate_receipts_for_one_task_are_unknown(world):
     assert _recover()["unknown"] == 1 and writes == [] and row["status"] == "executing"
 
 
-@pytest.mark.parametrize("status", ["unknown", "unreported", "launching", "pr_failed",
-                                    "push_failed", "no_time", "opened", "updated",
-                                    "a-future-status", ""])
-def test_unrecognized_or_unproven_receipt_status_is_unknown(world, status):
+@pytest.mark.parametrize("status", ["unknown", "unreported", "launching",
+                                    "a-future-status", "", None, "absent"])
+def test_unsettled_or_unrecognized_receipt_status_is_left_alone(world, status):
     row, writes, ledger = world
-    ledger["deliveries"][KEY] = {"task_id": TASK, "status": status, "run_id": "fly-x"}
+    entry = {"task_id": TASK, "status": status, "run_id": "fly-x"}
+    if status == "absent":
+        del entry["status"]
+    ledger["deliveries"][KEY] = entry
     assert _recover()["unknown"] == 1 and writes == [] and row["status"] == "executing"
 
 
-@pytest.mark.parametrize("extra", [{"commit": "b" * 40}, {"run_id": None}, {"run_id": ["x"]}])
-def test_no_delivery_receipt_with_a_commit_or_bad_run_id_is_unknown(world, extra):
+@pytest.mark.parametrize("status", ["pr_failed", "push_failed", "no_time", "opened",
+                                    "updated", "no_changes", "clone_failed"])
+def test_settled_receipt_without_proof_is_blocked_with_its_status(world, status):
+    row, _, ledger = world
+    ledger["deliveries"][KEY] = {"task_id": TASK, "status": status, "run_id": "fly-x"}
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
+    assert f"receipt status {status};" in row["blocked_reason"]
+
+
+@pytest.mark.parametrize("extra", [{"run_id": None}, {"run_id": ["x"]}])
+def test_no_delivery_receipt_with_a_bad_run_id_is_unknown(world, extra):
     row, writes, ledger = world
     _no_delivery(ledger, **extra)
     assert _recover()["unknown"] == 1 and writes == [] and row["status"] == "executing"
@@ -274,7 +328,7 @@ def test_receipt_with_disagreeing_identifiers_is_not_proof(world, key, entry_tas
         entry["task_id"] = entry_task
     ledger["deliveries"][key] = entry
     counts = _recover()
-    assert counts["done"] == 0 and counts["requeued"] == 0 and counts["unknown"] == 1
+    assert counts["done"] == 0 and counts["blocked"] == 0 and counts["unknown"] == 1
     assert writes == [] and row["status"] == "executing"
 
 
@@ -285,9 +339,11 @@ def test_receipt_with_disagreeing_identifiers_is_not_proof(world, key, entry_tas
     {"readback": "failed"}, {"pr_url": None},
 ])
 def test_delivery_receipt_with_disagreeing_pull_request_is_not_proof(world, extra):
-    row, writes, ledger = world
+    row, _, ledger = world
     _opened(ledger, **extra)
-    assert _recover()["unknown"] == 1 and writes == [] and row["status"] == "executing"
+    counts = _recover()
+    assert counts["done"] == 0 and counts["blocked"] == 1 and row["status"] == "blocked"
+    assert "result" not in row
 
 
 @pytest.mark.parametrize("entry_task", ["ent_another_task", None])
@@ -318,7 +374,7 @@ def test_task_completed_between_read_and_write_is_not_reopened(world, monkeypatc
         return snap, version + "-stale"
     monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read_then_complete)
     counts = _recover()
-    assert counts["requeued"] == 0 and counts["done"] == 0 and counts["unknown"] == 1
+    assert counts["blocked"] == 0 and counts["done"] == 0 and counts["unknown"] == 1
     assert row["status"] == "done" and writes == []
 
 
@@ -333,7 +389,7 @@ def test_task_terminal_at_write_time_is_never_moved(world, monkeypatch):
         return snap
     monkeypatch.setattr(apis, "fetch_task_snapshot", fetch)
     counts = _recover()
-    assert counts["requeued"] == 0 and row["status"] == "done" and writes == []
+    assert counts["blocked"] == 0 and row["status"] == "done" and writes == []
 
 
 @pytest.mark.parametrize("status", ["done", "declined", "superseded", "completed"])
@@ -358,7 +414,7 @@ def test_sequence_stops_when_a_committed_write_returns_no_version(world, monkeyp
         return FieldWrite(True, version=None)
     monkeypatch.setattr(apis, "set_task_field_if_version", no_version)
     counts = _recover()
-    assert counts["done"] == 0 and counts["requeued"] == 0 and counts["unknown"] == 1
+    assert counts["done"] == 0 and counts["blocked"] == 0 and counts["unknown"] == 1
     assert len(writes) == 1 and row["status"] == "executing"
 
 
@@ -371,25 +427,60 @@ def test_write_reported_committed_but_not_read_back_is_unknown(world, monkeypatc
                         lambda *a, **k: FieldWrite(True, version="v9"))  # nothing persisted
     notice = Notice()
     counts = _recover(notice)
-    assert counts["requeued"] == 0 and counts["done"] == 0 and counts["unknown"] == 1
+    assert counts["blocked"] == 0 and counts["done"] == 0 and counts["unknown"] == 1
     assert row["status"] == "executing" and TASK in notice.sent[0]
 
 
-# --- retry through the ordinary entrance ------------------------------------
+# --- end to end on a real ledger file ---------------------------------------
 
-def test_routed_recovery_marker_is_dispatched_through_the_entrance(world, monkeypatch):
-    row, _, ledger = world
-    dispatched = []
+def _real_ledger(tmp_path, monkeypatch, settled: dict) -> None:
+    """Reserve and settle one receipt through the FlyLedger the dispatcher uses."""
+    ledger = fly_runner.FlyLedger(tmp_path / "fly_ledger.json")
+    assert ledger.reserve_delivery(KEY, {"status": "launching", "branch": "cicada/recovery",
+                                         "run_id": "", "token": "t1", "task_id": TASK})
+    assert ledger.settle_delivery(KEY, "t1", {"token": "t1", "run_id": "fly-real",
+                                              "branch": "cicada/recovery", **settled})
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
 
-    async def dispatch(task_id, snapshot, trigger, **kwargs):
-        dispatched.append((task_id, trigger))
-    monkeypatch.setattr(apis, "dispatch_task", dispatch)
-    row["status"] = "routed"
-    row["blocked_reason"] = "held for review"  # routed, but not by recovery
-    assert asyncio.run(apis.resume_requeued_tasks(Notice())) == 0
-    row["blocked_reason"] = "dispatch recovery: 1/1 its Fly run finished without delivering"
-    ledger["deliveries"]["owner/repo#9"] = {"status": "launching"}  # live, no task id
-    assert asyncio.run(apis.resume_requeued_tasks(Notice())) == 0
-    del ledger["deliveries"]["owner/repo#9"]
-    assert asyncio.run(apis.resume_requeued_tasks(Notice())) == 1
-    assert dispatched == [(TASK, "recovery_retry")]
+
+def test_real_ledger_pushed_branch_proven_is_done(world, tmp_path, monkeypatch):
+    row, _, _ = world
+    commit = "c" * 40
+    _real_ledger(tmp_path, monkeypatch, {"status": "pr_failed", "commit": commit})
+    reads = []
+
+    def branch_view(repo, branch, token):
+        reads.append((repo, branch))
+        return 0, json.dumps({"ref": "refs/heads/cicada/recovery",
+                              "object": {"type": "commit", "sha": commit}})
+    monkeypatch.setattr(artifact_resolver, "_gh_branch_view", branch_view)
+    from lib import github_app_token
+    monkeypatch.setattr(github_app_token, "identity_token", lambda *a: "scoped")
+    assert _recover()["done"] == 1 and row["status"] == "done"
+    assert row["result"] == f"https://github.com/owner/repo/commit/{commit}"
+    assert reads == [("owner/repo", "cicada/recovery")]
+
+
+def test_real_ledger_prefix_ref_answer_is_blocked_not_done(world, tmp_path, monkeypatch):
+    row, _, _ = world
+    commit = "c" * 40
+    _real_ledger(tmp_path, monkeypatch, {"status": "pr_failed", "commit": commit})
+    monkeypatch.setattr(artifact_resolver, "_gh_branch_view", lambda *a: (
+        0, json.dumps([{"ref": "refs/heads/cicada/recovery-2",
+                        "object": {"type": "commit", "sha": commit}}])))
+    from lib import github_app_token
+    monkeypatch.setattr(github_app_token, "identity_token", lambda *a: "scoped")
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
+    assert "branch read-back: not proven" in row["blocked_reason"]
+
+
+def test_real_ledger_not_delivered_is_blocked_with_its_evidence(world, tmp_path, monkeypatch):
+    row, _, _ = world
+    _real_ledger(tmp_path, monkeypatch, {"status": "not_delivered", "commit": None})
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("recovery dispatched the task again")
+    monkeypatch.setattr(apis, "dispatch_task", forbidden)
+    assert _recover()["blocked"] == 1 and row["status"] == "blocked"
+    assert "Fly run fly-real settled with receipt status not_delivered" in row["blocked_reason"]
+    assert "no commit recorded" in row["blocked_reason"]

@@ -2626,32 +2626,23 @@ async def _redispatch_deferred(
 _tasks_in_dispatch: dict[str, int] = {}
 
 # Executing-task recovery after a restart or network loss. A task left
-# EXECUTING is requeued only on positive evidence from the Fly ledger that its
-# run for exactly this task finished without delivering, and is marked done
-# only on a receipt that proves its delivery. Everything else is left alone
-# and reported. Every status write is conditioned on the version read with
-# the expected status, so a task another worker moved meanwhile is never
-# overwritten, and a terminal task is never written at all.
-_RECOVERY_REASON = "dispatch recovery:"
-_RECOVERY_MARKER = re.compile(r"^dispatch recovery: (\d+)/(\d+) ")
-_RECOVERY_LIMIT = 6
-_RECOVERY_SPACING_S = 3600
+# EXECUTING whose Fly run for exactly this task has settled in the ledger has
+# exactly two outcomes: it is marked done only on a receipt that proves its
+# delivery (a read-back pull request, or a pushed branch whose ref GitHub reads
+# back with the recorded commit), and otherwise it is blocked as needing
+# reconciliation, with the evidence that was read written into its reason.
+# Recovery never routes a task for another run: a retry would need a ledger
+# transition that keeps the settled receipt as evidence and reserves a new
+# attempt, which this code does not have. A task with no settled, owned receipt
+# is left alone and reported. Every status write is conditioned on the version
+# read with the expected status, so a task another worker moved meanwhile is
+# never overwritten, and a terminal task is never written at all.
 _RECOVERY_INTERVAL_S = 300
-
-# Settled delivery receipts whose runner reported that nothing was pushed
-# (``build_delivery._FLY_STATUS_TEXT``). ``push_failed`` and ``no_time`` are
-# excluded: either may have pushed a branch.
-_RECOVERY_NO_DELIVERY_STATUSES = frozenset({"not_delivered", "no_changes", "clone_failed"})
+_RECOVERY_RECONCILE_NOTE = "needs reconciliation; automatic retry is not part of this change"
 
 # The last recovery notice sent by this process: an unchanged outcome is not
 # re-sent every pass.
 _last_recovery_notice: list[str] = [""]
-
-
-def _recovery_state(snapshot: dict) -> tuple[int, int]:
-    """``(last_attempt_epoch, attempts)`` from the recovery marker, else (0, 0)."""
-    match = _RECOVERY_MARKER.match(str(snapshot.get("blocked_reason") or ""))
-    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
 
 
 def _conditional_recovery_write(task_id: str, expected_status: str,
@@ -2702,26 +2693,32 @@ def _conditional_recovery_write(task_id: str, expected_status: str,
     return True
 
 
-async def _requeue_stranded_task(task_id: str, snapshot: dict, why: str) -> bool:
-    """Route an executing task for retry, counting attempts in its reason field.
+def _recorded_commit_evidence(receipt: dict) -> str:
+    """What the receipt proves about a commit. Only a present ``commit`` field
+    holding the empty value the ledger writes (None or "") is a recorded "no
+    commit"; an absent field or any other value is not proof of either."""
+    if "commit" not in receipt:
+        return "commit unknown (the receipt has no commit field)"
+    commit = receipt["commit"]
+    if commit in (None, ""):
+        return "no commit recorded"
+    if isinstance(commit, str) and len(commit) == 40 and all(
+            c in "0123456789abcdef" for c in commit):
+        return f"commit {commit} recorded"
+    return "commit unknown (the receipt's commit field is malformed)"
 
-    After ``_RECOVERY_LIMIT`` attempts the task is blocked instead. Both
-    writes are conditional on the task still reading ``executing``.
-    """
-    _, attempts = _recovery_state(snapshot)
-    now = int(time.time())
-    if attempts >= _RECOVERY_LIMIT:
-        writes = [("blocked_reason",
-                   f"dispatch recovery exhausted after {_RECOVERY_LIMIT} attempts: {why}"),
-                  ("status", TaskStatus.BLOCKED.value)]
-        suffix = f"recovery-exhausted-{now}"
-    else:
-        writes = [("blocked_reason", (f"{_RECOVERY_REASON} {now}/{attempts + 1} {why}; "
-                                      "routed for retry when the dispatcher is available")),
-                  ("status", TaskStatus.ROUTED.value)]
-        suffix = f"recovery-{now}-{attempts + 1}"
-    return await asyncio.to_thread(_conditional_recovery_write, task_id,
-                                   TaskStatus.EXECUTING.value, writes, suffix)
+
+async def _block_for_reconciliation(task_id: str, run_id: str, status: str,
+                                    receipt: dict, branch_readback: str) -> bool:
+    """Block an executing task whose settled run did not prove its delivery,
+    recording the evidence that was read. Conditional on ``executing``."""
+    reason = (f"{_RECOVERY_RECONCILE_NOTE}: Fly run {run_id} settled with receipt "
+              f"status {status}; {_recorded_commit_evidence(receipt)}; "
+              f"branch read-back: {branch_readback}")
+    return await asyncio.to_thread(
+        _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
+        [("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
+        f"recovery-reconcile-{run_id}")
 
 
 def _task_receipts(doc: dict, task_id: str) -> list[tuple[str, dict]]:
@@ -2754,8 +2751,9 @@ def _receipt_owned(key: str, entry: dict, task_id: str, snapshot: dict) -> bool:
 
 
 async def _recover_one(task_id: str, doc: dict) -> str:
-    """Judge one listed executing task: ``requeued``, ``done``, ``blocked``,
-    ``deferred``, ``skipped`` (not recovery's) or ``unknown`` (left alone)."""
+    """Judge one listed executing task: ``done`` (delivery proven), ``blocked``
+    (settled without proof; needs reconciliation), ``skipped`` (not recovery's)
+    or ``unknown`` (left alone)."""
     import fly_runner
 
     try:
@@ -2797,7 +2795,11 @@ async def _recover_one(task_id: str, doc: dict) -> str:
         except Exception:  # noqa: BLE001
             return "unknown"
         return "unknown" if dead else "skipped"
+    # Only a settled status is judged; a missing, unsettled or unrecognized
+    # one may belong to a run whose effects are still landing.
     status = receipt.get("status")
+    if not (isinstance(status, str) and status in build_delivery._SETTLED_RECEIPT_STATUSES):
+        return "unknown"
     repo = _dispatch_repo_from_snapshot(fresh)
     pr_number = receipt.get("pr_number")
     expected_url = (f"https://github.com/{repo}/pull/{pr_number}"
@@ -2810,31 +2812,28 @@ async def _recover_one(task_id: str, doc: dict) -> str:
             [("result", expected_url), ("blocked_reason", ""),
              ("status", TaskStatus.DONE.value)], f"recovery-delivered-{run_id}")
         return "done" if done else "unknown"
-    if status == "pr_failed" and receipt.get("branch") and receipt.get("commit"):
-        from lib import github_app_token
-        from lib.daemon_runtime.artifact_resolver import read_back_delivered_branch
-        verified = await asyncio.to_thread(
-            read_back_delivered_branch, repo=repo, branch=receipt["branch"],
-            commit=receipt["commit"],
-            token_provider=lambda target: github_app_token.identity_token("pr_opener", target))
-        if not verified:
-            return "unknown"
-        done = await asyncio.to_thread(
-            _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
-            [("result", f"https://github.com/{repo}/commit/{receipt['commit']}"),
-             ("blocked_reason", ""), ("status", TaskStatus.DONE.value)],
-            f"recovery-branch-{run_id}")
-        return "done" if done else "unknown"
-    # Only a settled receipt that proves nothing was delivered allows a retry;
-    # any other status, including one this code does not recognize, is unknown.
-    if status not in _RECOVERY_NO_DELIVERY_STATUSES or receipt.get("commit"):
+    branch_readback = "not performed (the receipt does not report a pushed branch)"
+    branch, commit = receipt.get("branch"), receipt.get("commit")
+    if status == "pr_failed":
+        if not (_exact_text(branch) and isinstance(commit, str) and len(commit) == 40):
+            branch_readback = "not performed (branch or commit absent or malformed)"
+        else:
+            from lib import github_app_token
+            from lib.daemon_runtime.artifact_resolver import read_back_delivered_branch
+            verified = await asyncio.to_thread(
+                read_back_delivered_branch, repo=repo, branch=branch, commit=commit,
+                token_provider=lambda target: github_app_token.identity_token("pr_opener", target))
+            if verified is True:
+                done = await asyncio.to_thread(
+                    _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
+                    [("result", f"https://github.com/{repo}/commit/{commit}"),
+                     ("blocked_reason", ""), ("status", TaskStatus.DONE.value)],
+                    f"recovery-branch-{run_id}")
+                return "done" if done else "unknown"
+            branch_readback = f"not proven (refs/heads/{branch} at {commit} was not read back)"
+    if not await _block_for_reconciliation(task_id, run_id, status, receipt, branch_readback):
         return "unknown"
-    previous, attempts = _recovery_state(fresh)
-    if attempts < _RECOVERY_LIMIT and previous and time.time() - previous < _RECOVERY_SPACING_S:
-        return "deferred"
-    if not await _requeue_stranded_task(task_id, fresh, "its Fly run finished without delivering"):
-        return "unknown"
-    return "blocked" if attempts >= _RECOVERY_LIMIT else "requeued"
+    return "blocked"
 
 
 def _recovery_notice(notifier: Notifier, message: str) -> None:
@@ -2850,8 +2849,7 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
     ledger missing any of its sections is unknown, not an empty set of runs:
     nothing is written and one notice says so.
     """
-    counts = {"scanned": 0, "requeued": 0, "done": 0, "blocked": 0, "deferred": 0,
-              "unknown": 0}
+    counts = {"scanned": 0, "done": 0, "blocked": 0, "unknown": 0}
     try:
         rows = await asyncio.to_thread(
             query_all_entities, "task",
@@ -2890,54 +2888,16 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
             counts[outcome] += 1
         if outcome == "unknown":
             unknown_ids.append(task_id)
-    if counts["requeued"] or counts["done"] or counts["blocked"] or unknown_ids:
+    if counts["done"] or counts["blocked"] or unknown_ids:
         named = ", ".join(unknown_ids[:10]) + (" and more" if len(unknown_ids) > 10 else "")
         _recovery_notice(
             notifier,
-            f"Executing-task recovery: {counts['requeued']} routed for retry, "
-            f"{counts['done']} confirmed delivered, {counts['blocked']} blocked after "
-            f"{_RECOVERY_LIMIT} attempts, {counts['unknown']} left unchanged because "
+            f"Executing-task recovery: {counts['done']} confirmed delivered, "
+            f"{counts['blocked']} blocked as {_RECOVERY_RECONCILE_NOTE}, "
+            f"{counts['unknown']} left unchanged because "
             f"their run's outcome is not proven{': ' + named if named else ''}. "
             "No run was started by this pass.")
     return counts
-
-
-async def resume_requeued_tasks(notifier: Notifier) -> int:
-    """Feed tasks recovery routed through the ordinary dispatch entrance."""
-    try:
-        rows = await asyncio.to_thread(
-            query_all_entities, "task",
-            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.ROUTED.value}},
-            strict=True)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] routed recovery inventory unavailable (%s)",
-                    DAEMON_NAME, type(exc).__name__)
-        return 0
-    if not isinstance(rows, list):
-        return 0
-    dispatched = 0
-    for row in rows:
-        task_id = row.get("entity_id") if isinstance(row, dict) else None
-        if not _exact_text(task_id) or task_id in _tasks_in_dispatch:
-            continue
-        try:
-            fresh = await asyncio.to_thread(fetch_task_snapshot, task_id)
-        except Exception as exc:  # noqa: BLE001 — unreadable: not retried this pass
-            log.warning("[%s] routed task %s unreadable (%s)", DAEMON_NAME, task_id,
-                        type(exc).__name__)
-            continue
-        if (not isinstance(fresh, dict)
-                or normalize_status(fresh.get("status")) != TaskStatus.ROUTED.value
-                or not _RECOVERY_MARKER.match(str(fresh.get("blocked_reason") or ""))):
-            continue
-        if _fly_run_state(fresh, task_id)[0] is not False:
-            continue
-        await dispatch_task(task_id, fresh, "recovery_retry", notifier=notifier,
-                            snapshot_hydrated=True)
-        dispatched += 1
-        if dispatched >= 5:
-            break
-    return dispatched
 
 
 _REPO_ROUTING_FIELDS = ("repo", "dispatch_repo", "github_repo", "repository")
@@ -7575,8 +7535,8 @@ async def main() -> None:
     #     window strands it with nothing to resume it (2026-11-06). Report
     #     those once, at startup; see recover_unlaunched_fly_tasks. Then, every
     #     _RECOVERY_INTERVAL_S, recover executing tasks whose Fly run the
-    #     ledger proves finished (recover_stranded_tasks) and feed the tasks it
-    #     routed for retry through the ordinary dispatch entrance.
+    #     ledger proves settled (recover_stranded_tasks): done on proven
+    #     delivery, otherwise blocked for reconciliation. Nothing is relaunched.
     async def unlaunched_fly_recovery_sweep() -> None:
         if cloud_only.skip_catch_up(
             "report of Fly deliveries cut off before launch", log
@@ -7590,12 +7550,11 @@ async def main() -> None:
                 exc_info=True,
             )
         while True:
-            for sweep in (recover_stranded_tasks, resume_requeued_tasks):
-                try:
-                    await sweep(notifier)
-                except Exception as exc:  # noqa: BLE001 — never stop the loop
-                    log.error("[%s] %s failed (%s)", DAEMON_NAME, sweep.__name__,
-                              type(exc).__name__)
+            try:
+                await recover_stranded_tasks(notifier)
+            except Exception as exc:  # noqa: BLE001 — never stop the loop
+                log.error("[%s] recover_stranded_tasks failed (%s)", DAEMON_NAME,
+                          type(exc).__name__)
             await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`
