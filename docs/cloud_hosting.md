@@ -171,6 +171,40 @@ the machine. It never copies a login between machines. Add the exact printed
 dispatcher when idle. The multi-machine runner change must be deployed before
 using more than one ID for dispatch.
 
+The Claude token comes from the owner's own computer: run `claude setup-token`
+there, signed in to the Claude subscription the swarm uses, and paste the
+token it prints at the helper's hidden prompt. Do not save it anywhere else.
+
+Rerunning `login` for the same machine is safe: it replaces the token file and
+checks it again. A new machine stays stopped, and the dispatcher does not use
+it, until its ID is in the settings line; add the ID only after `login` prints
+`claude auth status: ok`.
+
+`claude auth status: failed` means the token was stored but Claude did not
+accept it (for example, it was mistyped, expired or revoked). The machine is
+stopped. Create a fresh token with `claude setup-token`, rerun the same
+`login` command, and do not add the ID until it prints `ok`.
+
+`create` holds the dispatcher's ledger lock while it reads the volume list,
+checks the budget and creates, so Fly job launches wait until it finishes.
+Each created login volume is recorded in the ledger, and job admissions count
+its storage against the monthly budget.
+
+If `create` stops part way, its error lists the volume and machine IDs it
+created. A listed machine is stopped and can be finished with `login`, or
+removed. To remove an orphan, list what the app holds and destroy the
+leftover by ID:
+
+```bash
+fly volumes list -a "$APIS_FLY_APP"
+fly machine destroy <machine-id> -a "$APIS_FLY_APP"
+fly volumes destroy <volume-id> -a "$APIS_FLY_APP"
+```
+
+Destroy the machine before its volume. The ledger keeps counting a removed
+volume's storage until the next `plan` or `create` reads the volume list and
+finds it gone; run `plan` afterwards to clear it.
+
 ## Provider login and job credentials
 
 Each provider uses its own single login machine and persistent login volume;
