@@ -469,9 +469,13 @@ def test_gate_context_names_the_skill_dispatch_runs(world, task, skill):
 
 
 @pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
-def test_tags_that_are_not_a_list_read_as_no_tags(world, tags):
-    # They used to raise when the words were added, losing the dispatch event.
+def test_nonlist_tags_are_permissive_only_for_display(world, tags):
+    # The display reader stays permissive; a routing decision must alert and
+    # leave the task untouched instead of inferring an owner from its words.
     snapshot = _guessed(tags=tags)
-    assert apis._task_gate_context(snapshot)[0] == "fringilla"
+    assert apis._stored_tags(snapshot) == []
+    with pytest.raises(ValueError, match="stored tags are unreadable"):
+        apis._task_gate_context(snapshot)
     notifier = _run(snapshot)
-    _nothing_happened(world, notifier)
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert len(notifier.sent) == 1 and "ownership unknown" in notifier.sent[0]

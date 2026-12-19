@@ -2679,10 +2679,13 @@ def _fly_routed_delivery(snapshot: object) -> tuple[bool | None, str]:
     for key in _OPTIONAL_ROUTING_FIELDS:
         if key in snapshot and not _exact_text(snapshot.get(key)):
             return None, f"its {key} field is empty or malformed"
+    # DECISION: an unreadable stored tag makes Fly classification unknown.
+    if _noowner_tags(snapshot) is None:
+        return None, "its stored tags are unreadable; ownership unknown"
     try:
         import fly_runner
 
-        tags = _routing_tags(snapshot)
+        tags = _routing_tags(snapshot)  # DECISION: strict stored tags.
         assigned = _canonical_assignee(assignee)
         # dispatch_task ignores ``owner`` for some lifecycles (a correction, a
         # released build), so the class is judged both ways and the task is a
@@ -2963,7 +2966,7 @@ def _unreadable_noowner_fields(snapshot: dict) -> list[str]:
 
 
 def _stored_tags(snapshot: dict) -> list:
-    """The tags the task itself carries (set by neotoma-agent hygiene)."""
+    """Permissive tags for display/noise only; never use for a decision."""
     tags = snapshot.get("tags", []) or []
     if isinstance(tags, str):
         import json as _json
@@ -2976,11 +2979,7 @@ def _stored_tags(snapshot: dict) -> list:
 
 
 def _noowner_tags(snapshot: dict) -> list[str] | None:
-    """Read tags for a no-owner decision; None means the field is unreadable.
-
-    Routing deliberately treats malformed non-list values as no tags. A
-    no-owner write needs stronger evidence that the stored field says no tags.
-    """
+    """Strict stored tags for every decision; None means unreadable."""
     tags = snapshot.get("tags")
     if tags is None or tags == "":
         return []
@@ -3016,7 +3015,10 @@ def _routing_tags(snapshot: dict) -> list:
     the inferred ones so an explicit routable tag always keeps precedence, and
     so the escalation reason still reports what the task actually carried.
     """
-    tags = _stored_tags(snapshot)
+    # DECISION: malformed stored tags cannot be replaced by inferred tags.
+    tags = _noowner_tags(snapshot)
+    if tags is None:
+        raise ValueError("stored tags are unreadable")
     if any(tag in _DOMAIN_ROUTES for tag in tags):
         return tags
     title = snapshot.get("title", "(untitled)")
@@ -3091,10 +3093,12 @@ def _ownership_signal(snapshot: dict) -> bool:
 
     Assignee is read in its canonical form, so the "unassigned" placeholder
     family counts as absence, exactly as the router reads it."""
+    # DECISION: a malformed stored tag is never evidence of ownership; the
+    # settled snapshot is validated by dispatch before it can route.
     return bool(
         _canonical_assignee(snapshot.get("assigned_to"))
         or snapshot.get("owner")
-        or _stored_tags(snapshot)
+        or _noowner_tags(snapshot)
     )
 
 
@@ -3155,12 +3159,9 @@ _OWNERSHIP_FIELDS = ("assigned_to", "owner", "tags")
 
 
 def _tags_readable(snapshot: dict) -> bool:
-    """Whether every parsed tag used by routing is a string."""
-    # Routing has always treated a non-list value (including invalid JSON) as
-    # no tags. Validate the same parsed list, so only malformed list elements
-    # make the task unreadable.
-    tags = _stored_tags(snapshot)
-    return all(isinstance(tag, str) for tag in tags)
+    """Whether the strict stored-tag decision reader can read every tag."""
+    # DECISION: use the same reader as routing, re-read and read-back.
+    return _noowner_tags(snapshot) is not None
 
 
 def _unreadable_field_phrase(fields: list[str]) -> str:
@@ -3200,6 +3201,7 @@ def _ownership_reread_problem(fresh: dict, expected: dict) -> str | None:
     missing = [f for f in _OWNERSHIP_FIELDS if _has_value(expected, f) and f not in fresh]
     if missing:
         return f"re-read is missing {', '.join(missing)}"
+    # DECISION: a re-read cannot confirm ownership with unreadable tags.
     fresh_tags = _noowner_tags(fresh)
     expected_tags = _noowner_tags(expected)
     if fresh_tags is None or expected_tags is None:
@@ -3298,7 +3300,7 @@ def _describe_noowner_readback(fresh, intended_reason: str) -> str:
         not isinstance(fresh, dict)
         or not (raw_status is None or isinstance(raw_status, str))
         or _unreadable_noowner_fields(fresh)
-        or _noowner_tags(fresh) is None
+        or _noowner_tags(fresh) is None  # DECISION: read-back must be reliable.
     ):
         return ("the task could not be read back reliably, so neither its status "
                 "nor its blocked_reason is known")
@@ -3608,8 +3610,9 @@ async def _dispatch_task(
         _unroutable.clear_unreadable(entity_id)
 
     # What the task itself carried, before inference adds guesses (guard B below).
-    stored_routable_tag = any(tag in _DOMAIN_ROUTES for tag in _stored_tags(snapshot))
-    existing_tags = _routing_tags(snapshot)
+    # DECISION: the readability guard above has already checked these tags.
+    stored_routable_tag = any(tag in _DOMAIN_ROUTES for tag in _noowner_tags(snapshot))
+    existing_tags = _routing_tags(snapshot)  # DECISION: strict routing tags.
 
     # An explicit assigned_to (set by Sylvia/Turdus) wins over tag inference.
     # Canonicalize first: a stored value may carry capitalization, whitespace,
@@ -3799,6 +3802,7 @@ async def _dispatch_task(
         unreadable_fields = (
             _unreadable_noowner_fields(snapshot) if _never_started(current_status) else []
         )
+        # DECISION: keep the no-owner re-read on the shared strict reader.
         if _never_started(current_status) and _noowner_tags(snapshot) is None:
             unreadable_fields.append("tags")
         if unreadable_fields:
@@ -5567,8 +5571,11 @@ def _gate_skill(task_snapshot: dict) -> str | None:
     checkpoint. A task assigned to the dispatcher names no owner, so its tags and
     words decide here as they do there.
     """
+    # DECISION: even an explicit assignee cannot mask unreadable stored tags.
+    if _noowner_tags(task_snapshot) is None:
+        raise ValueError("stored tags are unreadable; ownership unknown")
     assignee = _deciding_assignee(task_snapshot.get("assigned_to"))
-    return assignee or _resolve_skill(_routing_tags(task_snapshot))
+    return assignee or _resolve_skill(_routing_tags(task_snapshot))  # DECISION.
 
 
 def _task_gate_context(task_snapshot: dict, *, bound_confidence: float | None = None):
@@ -5685,6 +5692,12 @@ def _require_fresh_release_authority(
     reason: str,
 ) -> str | None:
     """Create replacement authority before retiring the stale approval."""
+    # DECISION: a replacement must not be based on guessed routing tags.
+    if _noowner_tags(task_snapshot) is None:
+        _report_unreadable_noowner_reread(
+            task_id, "the task's tags are unreadable", "checkpoint replacement", notifier,
+        )
+        return None
     if not _checkpoint_may_take_ordinary_effects(
         checkpoint_id,
         effect="ordinary replacement and retirement",
@@ -5843,8 +5856,12 @@ def _checkpoint_authority_state(checkpoint_id: str, task_record: dict) -> str:
         return "stale"
     # The task is as it was.  Whether the brief is still current now depends on
     # the policy and action context release would judge it against.
+    task_snapshot = _record_snapshot(task_record) or {}
+    # DECISION: an unreadable task cannot prove a pending approval current.
+    if _noowner_tags(task_snapshot) is None:
+        return "unreadable"
     _skill, action_type, policy, decision = _task_gate_context(
-        _record_snapshot(task_record) or {},
+        task_snapshot,
         bound_confidence=_bound_hold_confidence(authority),
     )
     if not policy.loaded:
@@ -6127,6 +6144,9 @@ def reissue_held_task_checkpoint(
     status = normalize_status(snapshot.get("status"))
     if status != TaskStatus.AWAITING_APPROVAL.value:
         return ReissueResult(task_id, "skipped", f"not held (status={status or 'unset'})")
+    # DECISION: do not retire or replace a brief when stored tags are unknown.
+    if _noowner_tags(snapshot) is None:
+        return ReissueResult(task_id, "failed", "task ownership unknown: tags unreadable")
 
     # A blanket run decides "retired or lost" from these rows, so it reads them
     # strictly: a malformed row fails the whole read instead of vanishing.
@@ -6495,6 +6515,9 @@ def _reconcile_missing_checkpoint(
     observation_id = (first.get("provenance") or {}).get("blocked_reason")
     if not isinstance(reason, str) or not reason or not isinstance(observation_id, str) or not observation_id:
         return unknown("hold_observation_missing")
+    # DECISION: an unreadable held task cannot reconstruct its gate context.
+    if _noowner_tags(snapshot) is None:
+        return unknown("task_tags_unreadable")
     skill, action_type, policy, decision = _task_gate_context(snapshot)
     action_resolution = _resolve_gate_action_type(skill or "", snapshot, policy)
     if action_resolution.note and decision.action != GateAction.AUTO_EXECUTE:
@@ -6891,6 +6914,13 @@ async def handle_checkpoint_brief(
             GateAction.CHECKPOINT.value,
             GateAction.CHECKPOINT_WITH_ALTERNATIVES.value,
         }
+        # DECISION: no gate skill or release action can be resolved from
+        # unreadable stored tags, even when assigned_to names a valid agent.
+        if _noowner_tags(task_snapshot) is None:
+            _report_unreadable_noowner_reread(
+                task_id, "the task's tags are unreadable", "checkpoint release", notifier,
+            )
+            return False
         # Judge the task under the skill and policy `dispatch_task` held it under.
         safety_skill = _gate_skill(task_snapshot)
         current_policy = resolve_policy_for_agent(safety_skill)

@@ -3232,6 +3232,32 @@ def test_failed_replacement_leaves_ordinary_approval_retriable(
     assert any("retry" in m.lower() for m in notifier.sent)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", ["not json", "7", '{"x": 1}', 7, True, ["a", 1]])
+async def test_held_task_with_unreadable_tags_cannot_resolve_gate_skill(
+    neotoma, tags,
+):
+    _add_checkpoint(neotoma, "ent_cp", "ent_task_1", neotoma.policy)
+    neotoma.entities["ent_task_1"]["snapshot"]["tags"] = tags
+    notifier = _Notifier()
+
+    released = await apis.handle_checkpoint_brief(
+        "ent_cp", neotoma.entities["ent_cp"]["snapshot"], notifier,
+    )
+
+    assert released is False
+    assert neotoma.corrections == [] and neotoma.stored == []
+    assert neotoma.status("ent_cp") == "approved"
+    assert len(notifier.sent) == 1 and "ownership unknown" in notifier.sent[0]
+
+
+@pytest.mark.parametrize("tag_fields", [{}, {"tags": None}, {"tags": ""},
+                                       {"tags": []}, {"tags": '["a"]'}])
+def test_held_task_with_readable_tags_keeps_assigned_skill(tag_fields):
+    task = {"assigned_to": "cicada", "title": "Neutral task", **tag_fields}
+    assert apis._gate_skill(task) == "cicada"
+
+
 def test_same_id_replacement_is_not_retired(neotoma, monkeypatch):
     _add_checkpoint(neotoma, "ent_cp", "ent_task_1", neotoma.policy)
     monkeypatch.setattr(apis, "write_checkpoint_brief", lambda **kw: "ent_cp")

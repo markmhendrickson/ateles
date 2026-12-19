@@ -315,6 +315,29 @@ def test_repository_exactly_owner_name_on_a_non_fly_task_is_silent(env, repo):
     assert counts["not_fly"] == 1 and counts["unrecovered"] == 0
 
 
+@pytest.mark.parametrize("tags", ["not json", "7", '{"x": 1}', 7, True, ["a", 1]])
+def test_unreadable_stored_tags_make_fly_classification_unknown(env, tags):
+    _, state, effects = env
+    state["task"] = _task(assigned_to="pavo", action_type="analysis", tags=tags)
+    notifier = _Notifier()
+    counts = asyncio.run(apis.recover_unlaunched_fly_tasks(notifier))
+    assert effects == []
+    assert len(notifier.sent) == 1
+    assert "ownership unknown" in notifier.sent[0]
+    assert counts["unrecovered"] == 1 and counts["not_fly"] == 0
+
+
+@pytest.mark.parametrize("tag_fields", [{}, {"tags": None}, {"tags": ""},
+                                       {"tags": []}, {"tags": '["a"]'}])
+def test_readable_stored_tags_keep_non_fly_classification(env, tag_fields):
+    _, state, effects = env
+    state["task"] = _task(assigned_to="pavo", action_type="analysis", **tag_fields)
+    notifier = _Notifier()
+    counts = asyncio.run(apis.recover_unlaunched_fly_tasks(notifier))
+    assert effects == [] and notifier.sent == []
+    assert counts["not_fly"] == 1 and counts["unrecovered"] == 0
+
+
 @pytest.mark.parametrize("drop,over,phrase", [
     ("repo", {}, "no repository field"),
     (None, {"repo": ""}, "its repo field is not exactly owner/name"),

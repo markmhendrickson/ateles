@@ -539,6 +539,45 @@ def _ledger_untouched():
 _REASON = "no route/owner (tags=[], assigned_to=None)"
 
 
+_BAD_STORED_TAGS = ["not json", "7", '{"x": 1}', 7, True, ["a", 1]]
+_GOOD_STORED_TAGS = [{}, {"tags": None}, {"tags": ""},
+                     {"tags": []}, {"tags": '["a"]'}]
+
+
+@pytest.mark.parametrize("tags", _BAD_STORED_TAGS)
+def test_assigned_task_with_unreadable_tags_never_reaches_routing(monkeypatch, tags):
+    writes = []
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "_resolve_skill",
+                        lambda *a, **k: pytest.fail("unreadable tags reached routing"))
+    notifier = _Notifier()
+    _dispatch("ent_bad_assigned_tags", {
+        "title": "Neutral task", "status": "pending", "assigned_to": "cicada",
+        "tags": tags,
+    }, notifier)
+    assert writes == []
+    assert "the task's tags are unreadable" in _alert(notifier, "ent_bad_assigned_tags")
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("tag_fields", _GOOD_STORED_TAGS)
+def test_assigned_task_with_readable_tags_reaches_routing(monkeypatch, tag_fields):
+    class ReachedRouting(Exception):
+        pass
+
+    def routed(*args, **kwargs):
+        raise ReachedRouting()
+
+    monkeypatch.setattr(apis, "_resolve_skill", routed)
+    with pytest.raises(ReachedRouting):
+        _dispatch("ent_readable_assigned_tags", {
+            "title": "Neutral task", "status": "pending", "assigned_to": "cicada",
+            **tag_fields,
+        }, _Notifier())
+
+
 def test_failed_noowner_write_alerts_unknown_without_ledger(monkeypatch):
     """A failed status write: one 'ownership unknown' alert, no ledger entry, no reason write."""
     writes = _conditional_writes(
