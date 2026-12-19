@@ -3914,9 +3914,10 @@ async def _dispatch_task(
         # `tags=[]` at 16:25:25 right after a 502. Defer instead; the reconciler
         # sweep re-examines tasks left `pending`, so deferring loses nothing.
         if snapshot_hydrated is False:
-            # Record an unread streak even though the default-on reconciler
-            # re-examines pending tasks: it can be disabled or temporarily
-            # unable to query, and this condition must remain visible.
+            # Record an unread streak: the pending-task reconciler that could
+            # re-examine this task is OFF by default (APIS_RECONCILE_ENABLED;
+            # turning it on is a separate operator decision), and even when on
+            # it can be unable to query, so this condition must remain visible.
             log.warning(
                 f"[{DAEMON_NAME}] task {entity_id!r} could not be hydrated "
                 f"(trigger={trigger}) — NOT escalating 'no owner' on an unread "
@@ -7656,8 +7657,11 @@ async def main() -> None:
     #     This sweep re-examines existing `pending` tasks and dispatches the
     #     stranded ones through dispatch_task — no gate_override, so the same
     #     confidence x blast-radius gate applies and high-blast work still holds
-    #     for an operator checkpoint. Bounded per pass and default-ON; see
-    #     task_reconciler.py for the three-layer double-dispatch argument.
+    #     for an operator checkpoint. Bounded per pass and OFF by default
+    #     (APIS_RECONCILE_ENABLED=1 turns it on; enabling it is a separate
+    #     operator decision, so nothing here relies on it to retry a lost
+    #     status write); see task_reconciler.py for the three-layer
+    #     double-dispatch argument.
     reconciler = TaskReconciler()
 
     async def reconcile_dispatch(task_id: str, snapshot: dict, trigger: str) -> None:

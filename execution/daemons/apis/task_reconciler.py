@@ -148,9 +148,10 @@ NEOTOMA_BASE_URL = os.environ.get(
 )
 NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
 
-# Off by default. See module docstring + the PR: the first pass runs against a
-# ~100-task backlog, so the operator turns this on deliberately, watches one
-# pass, and leaves it on.
+# Off by default, and deliberately so: turning it on for every task is a
+# separate operator decision (the first pass runs against a ~100-task backlog,
+# so the operator turns this on deliberately and watches one pass). Pinned by
+# test_task_reconciler.py.
 ENABLED = os.environ.get("APIS_RECONCILE_ENABLED", "0") == "1"
 
 # Sweep cadence. Slower than the watchdog (300s): this is a backstop for a rare

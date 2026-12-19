@@ -19,6 +19,8 @@ import os
 import sys
 import time
 
+import pytest
+
 # This daemon module imports siblings by bare name and `lib.*` absolutely; put
 # both the daemon dir and the repo root on the path so the test runs from
 # anywhere (mirrors how apis.py bootstraps at runtime).
@@ -946,3 +948,34 @@ def test_pending_task_beyond_the_first_query_page_reaches_dispatch(monkeypatch):
     ]
     assert writes[0] == ("ent_stranded_after_500", apis.TaskStatus.ROUTED)
     assert counts["dispatched"] == 1
+
+
+# ── Default: the reconciler is OFF unless explicitly enabled ─────────────────
+
+
+def _fresh_reconciler_module(monkeypatch, value):
+    """Load task_reconciler anew (under its own name, leaving `tr` untouched)
+    with APIS_RECONCILE_ENABLED set to *value*, or unset when *value* is None."""
+    import importlib.util
+
+    if value is None:
+        monkeypatch.delenv("APIS_RECONCILE_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("APIS_RECONCILE_ENABLED", value)
+    spec = importlib.util.spec_from_file_location(
+        "task_reconciler_default_probe", tr.__file__)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # dataclasses look it up
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_reconciler_is_off_when_the_variable_is_unset(monkeypatch):
+    """Enabling the pending-task sweep is a separate operator decision."""
+    assert _fresh_reconciler_module(monkeypatch, None).ENABLED is False
+
+
+@pytest.mark.parametrize("value,enabled", [("1", True), ("0", False), ("", False),
+                                           ("true", False)])
+def test_reconciler_turns_on_only_for_explicit_one(monkeypatch, value, enabled):
+    assert _fresh_reconciler_module(monkeypatch, value).ENABLED is enabled
