@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import subprocess
+import unicodedata
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,17 @@ from .payment_profile import PaymentProfile
 log = logging.getLogger(__name__)
 
 WISE_BASE_URL = "https://api.transferwise.com"
+
+# A recipient list this long may be one truncated page, so "no match" in it is
+# not proof that the recipient does not exist. Whether /v1/accounts is capped,
+# and how it would be paged, is not established; Wise documents 20 as the page
+# maximum for recipient lists.
+_RECIPIENT_PAGE_LIMIT = 20
+
+# Recipient types that are not IBAN accounts, as Wise returns them. Only an
+# entry of one of these exact types may lack an IBAN and be skipped; any other
+# type the lookup cannot read, so it never treats that entry as "no match".
+_NON_IBAN_RECIPIENT_TYPES = frozenset({"balance", "sort_code", "aba"})
 
 
 class WiseRecipientError(RuntimeError):
@@ -198,8 +210,9 @@ class WiseTransferHandler(PaymentHandler):
 
         Raises :class:`WiseRecipientError` when the payee cannot be paid
         safely: token missing, payee unresolved, the pinned recipient
-        unknown/inactive, or an IBAN lookup that failed or is ambiguous. No
-        money has moved and nothing was recorded, so it is retried once fixed.
+        unknown/inactive, or an IBAN lookup that failed, is ambiguous, or found
+        no match in a list that may be incomplete. No money has moved and
+        nothing was recorded, so it is retried once fixed.
         """
         token = os.environ.get("WISE_API_TOKEN", "").strip()
         if not token:
@@ -214,8 +227,9 @@ class WiseTransferHandler(PaymentHandler):
                 "payee unresolved: profile has neither wise_recipient_id nor a "
                 "complete wise_iban + wise_recipient_name"
             )
-        # Lookup errors and ambiguity raise; a clean no-match is allowed (the
-        # recipient is created only on this no-recipient-id path).
+        # Lookup errors, ambiguity and a possibly incomplete list raise; a
+        # trusted no-match is allowed (the recipient is created only on this
+        # no-recipient-id path).
         _find_existing_recipient(token, _get_wise_profile_id(token), contact["iban"])
 
     def execute(self, match: dict) -> dict[str, Any]:
@@ -569,12 +583,22 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     account-holder name is a label that varies in spacing, accents and
     abbreviation between what a payee tells you and what their bank stores.
 
-    None means a lookup that SUCCEEDED and found no active match: the only
-    case in which the caller may create a recipient. A failed lookup (HTTP
-    error, unexpected shape) raises :class:`WiseRecipientError` — it used to
+    None means a lookup that SUCCEEDED, returned a list shorter than
+    ``_RECIPIENT_PAGE_LIMIT`` and found no active match: the only case in which
+    the caller may create a recipient. A failed lookup (HTTP error, or any body
+    that is not a plain list) raises :class:`WiseRecipientError` — it used to
     read as "not found" and fall through to creating a recipient, which is how
-    a 401 turned into new recipients. Inactive accounts are ignored; more than
-    one active match is ambiguous and raises.
+    a 401 turned into new recipients. So does a list of
+    ``_RECIPIENT_PAGE_LIMIT`` or more entries with no active match, because it
+    may be incomplete. So does any entry that cannot be read: one that is not
+    an object, ``details`` or ``iban`` of the wrong type, or an IBAN match
+    without a positive integer ``id``, an entry whose ``type`` is ``iban`` or
+    absent but which carries no IBAN, and an entry whose ``type`` it cannot
+    read: not a string, empty, not a known type, or a spelling that only
+    equals ``iban`` once normalized. Only entries of a known non-IBAN type
+    (``_NON_IBAN_RECIPIENT_TYPES``, e.g. balance accounts) may lack an IBAN and
+    are then skipped. Inactive accounts are ignored; more than one active match
+    is ambiguous and raises.
     """
     try:
         accounts = _wise_get(token, f"/v1/accounts?profile={profile_id}&currency=EUR")
@@ -584,8 +608,8 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
             "Not creating a recipient."
         ) from exc
 
-    if isinstance(accounts, dict):
-        accounts = accounts.get("content") or accounts.get("accounts") or []
+    # Only a plain list is understood. A wrapper object could carry paging
+    # state this code does not follow, so it is never read as empty.
     if not isinstance(accounts, list):
         raise WiseRecipientError(
             f"Wise /v1/accounts returned an unexpected shape ({type(accounts).__name__}). "
@@ -594,17 +618,77 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
 
     want = _normalize_iban(iban)
     active: list[int] = []
-    for acct in accounts:
+    for index, acct in enumerate(accounts):
+        # An entry that cannot be read might be the match, so it never reads
+        # as "no match": skipping it would permit creating a recipient.
         if not isinstance(acct, dict):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} is not an object "
+                f"({type(acct).__name__}). Not creating a recipient."
+            )
+        # Only an entry of a known non-IBAN type is outside the IBAN-recipient
+        # set; an IBAN entry or an untyped one that lacks its IBAN cannot be
+        # ruled out as the match, and a type that cannot be read rules out
+        # nothing.
+        acct_type = acct.get("type")
+        if acct_type is not None and not isinstance(acct_type, str):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has a type of type "
+                f"{type(acct_type).__name__}. Not creating a recipient."
+            )
+        if (
+            acct_type is not None
+            and acct_type != "iban"
+            and acct_type not in _NON_IBAN_RECIPIENT_TYPES
+        ):
+            folded = _normalize_iban(unicodedata.normalize("NFKC", acct_type))
+            kind = "an unreadable spelling of iban" if folded == "IBAN" else "unrecognized"
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has a type that is {kind}. "
+                "Not creating a recipient."
+            )
+        maybe_iban_entry = acct_type is None or acct_type == "iban"
+        details = acct.get("details")
+        if details is None:
+            if maybe_iban_entry:
+                raise WiseRecipientError(
+                    f"Wise recipient list entry {index} is an IBAN or untyped "
+                    "entry with no details. Not creating a recipient."
+                )
+            continue  # a typed non-IBAN entry (e.g. a balance)
+        if not isinstance(details, dict):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has details of type "
+                f"{type(details).__name__}. Not creating a recipient."
+            )
+        entry_iban = details.get("iban")
+        if entry_iban is None:
+            if maybe_iban_entry:
+                raise WiseRecipientError(
+                    f"Wise recipient list entry {index} is an IBAN or untyped "
+                    "entry with no IBAN. Not creating a recipient."
+                )
+            continue  # a typed non-IBAN entry
+        if not isinstance(entry_iban, str):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} has an IBAN of type "
+                f"{type(entry_iban).__name__}. Not creating a recipient."
+            )
+        if _normalize_iban(entry_iban) != want:
             continue
-        details = acct.get("details") or {}
-        if _normalize_iban(str(details.get("iban") or "")) != want:
-            continue
+        account_id = acct.get("id")
+        if (
+            isinstance(account_id, bool)
+            or not isinstance(account_id, int)
+            or account_id <= 0
+        ):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} matches this IBAN but has no "
+                "valid id. Not creating or reusing a recipient."
+            )
         if acct.get("active") is False:
             continue  # an inactive account is never a payable recipient
-        account_id = acct.get("id")
-        if account_id:
-            active.append(int(account_id))
+        active.append(account_id)
     if len(active) > 1:
         raise WiseRecipientError(
             f"{len(active)} active Wise recipients match this IBAN — ambiguous, "
@@ -613,6 +697,14 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     if active:
         log.info(f"Reusing existing Wise recipient {active[0]} for this IBAN")
         return active[0]
+    if len(accounts) >= _RECIPIENT_PAGE_LIMIT:
+        raise WiseRecipientError(
+            "No active match for this IBAN, but the Wise recipient list has "
+            f"{_RECIPIENT_PAGE_LIMIT} or more entries and may be incomplete. "
+            "Not creating a recipient. Make sure the recipient exists in Wise, "
+            "then set wise_recipient_id on the payment profile (pinned "
+            "recipients skip the lookup)."
+        )
     return None
 
 
@@ -629,8 +721,9 @@ def _get_or_create_recipient(
 
     * ``recipient_id`` set: use EXACTLY that account. It must exist and be
       active, else :class:`WiseRecipientError`. Never creates.
-    * otherwise: look up by IBAN (active accounts only). A failed or ambiguous
-      lookup raises. Only a successful lookup with no match creates one.
+    * otherwise: look up by IBAN (active accounts only). A failed, ambiguous or
+      possibly incomplete lookup raises. Only a trusted no-match creates one
+      (see :func:`_find_existing_recipient`).
 
     legal_type must be PRIVATE (individual) or BUSINESS (company). Sending
     PRIVATE for a company-held account risks the transfer being returned on a
