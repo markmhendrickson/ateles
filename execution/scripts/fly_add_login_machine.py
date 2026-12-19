@@ -61,7 +61,11 @@ def checked_volumes(data: object) -> dict[str, dict]:
                 or not isinstance(item.get("region"), str)
                 or not SAFE_REGION.fullmatch(item["region"])
                 or type(item.get("size_gb")) is not int or item["size_gb"] < 1
-                or type(item.get("encrypted")) is not bool):
+                or type(item.get("encrypted")) is not bool
+                or "attached_machine_id" not in item
+                or (item["attached_machine_id"] is not None
+                    and (not isinstance(item["attached_machine_id"], str)
+                         or not SAFE_ID.fullmatch(item["attached_machine_id"])))):
             raise PlanError("Fly volume listing contains an invalid record")
         if item["id"] in volumes:
             raise PlanError("Fly volume listing repeats an ID")
@@ -73,7 +77,7 @@ def mounts_for(machine: dict) -> list[dict]:
     config = machine.get("config")
     if not isinstance(config, dict):
         raise PlanError("Fly machine config is unreadable")
-    mounts = config.get("mounts", [])
+    mounts = config.get("mounts")
     if not isinstance(mounts, list):
         raise PlanError("Fly machine mounts are unreadable")
     for mount in mounts:
@@ -107,7 +111,8 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     for item in listed:
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
                 or not SAFE_ID.fullmatch(item["id"])
-                or not isinstance(item.get("state"), str) or not item["state"]):
+                or not isinstance(item.get("state"), str)
+                or not SAFE_ID.fullmatch(item["state"])):
             raise PlanError("Fly machine listing contains an invalid record")
         machine_ids.append(item["id"])
     if len(machine_ids) != len(set(machine_ids)):
@@ -116,10 +121,12 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
         raise PlanError("a configured Claude machine is absent from Fly listing")
     volumes = checked_volumes(await access.volumes())
     machines = {}
+    listed_states = {item["id"]: item["state"] for item in listed}
     for mid in machine_ids:
         machine = await access.machine(mid)
         if (not isinstance(machine, dict) or machine.get("id") != mid
-                or not isinstance(machine.get("state"), str) or not machine["state"]
+                or not isinstance(machine.get("state"), str)
+                or machine["state"] != listed_states[mid]
                 or not isinstance(machine.get("config"), dict)):
             raise PlanError("Fly machine detail is missing or mismatched")
         machines[mid] = machine
@@ -134,6 +141,11 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     source_volume = mounts[0]["volume"]
     if source_volume not in volumes:
         raise PlanError("source Claude volume is absent from Fly listing")
+    owner = volumes[source_volume]["attached_machine_id"]
+    if owner is None:
+        raise PlanError("source Claude volume attachment owner is missing")
+    if owner != source_id:
+        raise PlanError("source Claude volume is attached to another machine")
     if any(source_volume == mount["volume"] for mid, machine in machines.items()
            if mid != source_id for mount in mounts_for(machine)):
         raise PlanError("source Claude volume is shared with another machine")
@@ -175,16 +187,22 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print("exit")
     print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
     print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
-    print("Add the new machine ID to APIS_FLY_CLAUDE_MACHINE_IDS in dispatcher settings "
-          "before using it, so runner admission prices every configured machine. "
-          "The current singular-ID runner cannot dispatch to multiple machines; "
-          "keep the new one inactive until multi-machine admission is deployed.")
-    print(f"Current IDs: {','.join(ids)}; append $NEW_MACHINE_ID after verifying "
-          "sign-in and stopped state.")
-    print("New volume storage plus rootfs must fit the monthly cap; Fly creation is manual.")
-    print("Additional configured storage: "
+    print("The current runner reads singular login machine IDs, not "
+          "APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() counts only "
+          "those singular bindings. The new machine is not counted by runner "
+          "admission or its monthly cap. Keep it out of use, or count its storage "
+          "by hand against the monthly cap, until the multi-machine runner change "
+          "is deployed. Only then add its ID to APIS_FLY_CLAUDE_MACHINE_IDS "
+          "before using it.")
+    print(f"IDs checked by this helper: {','.join(ids)}. After the multi-machine "
+          "runner change is deployed and sign-in and stopped state are verified, "
+          "append $NEW_MACHINE_ID to the plural setting.")
+    print("Check new volume storage plus rootfs against the monthly cap by hand; "
+          "Fly creation is manual.")
+    print("Additional storage to count by hand: "
           f"${(config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd:.2f}"
-          "/month at the dispatcher rate, before any job compute.")
+          "/month at the dispatcher rate, before any job compute; the current "
+          "runner does not include this amount in admission.")
 
 
 def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> int:

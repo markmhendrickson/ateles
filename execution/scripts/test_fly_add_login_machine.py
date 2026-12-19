@@ -22,15 +22,19 @@ class FakeFly:
                        "config": {"image": "registry.fly.io/runner:one", "mounts": []}},
         }
         self.volume_records = [{"id": "vol_source", "name": "claude_login", "region": "ams",
-                                "size_gb": 1, "encrypted": True}]
+                                "size_gb": 1, "encrypted": True,
+                                "attached_machine_id": "source1"}]
         self.calls = []
         self.bad_machine_list = False
+        self.machine_list_response = None
 
     async def request(self, method, path):
         self.calls.append((method, path))
         if method != "GET":
             raise AssertionError("the plan attempted a Fly write")
         if path == "/machines":
+            if self.machine_list_response is not None:
+                return copy.deepcopy(self.machine_list_response)
             if self.bad_machine_list:
                 return [{"id": "source1"}]
             return [{"id": mid, "state": "stopped"} for mid in self.records]
@@ -72,7 +76,8 @@ def test_plan_prints_operator_commands_and_never_writes(setup, capsys):
     assert "fly ssh console" in out
     assert "CLAUDE_CODE_OAUTH_TOKEN=" in out
     assert "APIS_FLY_CLAUDE_MACHINE_IDS" in out
-    assert "before using it" in out
+    assert "not counted by runner admission or its monthly cap" in out
+    assert "until the multi-machine runner change is deployed" in out
     assert fake.calls == [("GET", "/machines"), ("GET", "/volumes"),
                           ("GET", "/machines/source1"), ("GET", "/machines/other1")]
     assert not (tmp_path / "ledger.json").exists()
@@ -108,6 +113,20 @@ def test_fly_access_rejects_every_non_get_request(setup, monkeypatch):
     ("bad_machine_list", "machine listing contains an invalid record"),
     ("busy_source", "not stopped and free"),
     ("missing_image", "image is unreadable"),
+    ("missing_mounts", "mounts are unreadable"),
+    ("mismatched_detail_state", "detail is missing or mismatched"),
+    ("conflicting_attachment", "attached to another machine"),
+    ("unattached_source", "attachment owner is missing"),
+    ("missing_attachment", "invalid record"),
+    ("invalid_attachment", "invalid record"),
+    ("unreadable_volume_list", "volume listing is unreadable"),
+    ("duplicate_volume", "volume listing repeats an ID"),
+    ("bad_detail_id", "detail is missing or mismatched"),
+    ("bad_detail_config", "detail is missing or mismatched"),
+    ("bad_source_region", "source region or image is unreadable"),
+    ("bad_mounts_type", "mounts are unreadable"),
+    ("bad_mount_volume", "invalid mount"),
+    ("bad_mount_path", "invalid mount"),
 ])
 def test_plan_refuses_incomplete_or_unexpected_state(setup, capsys, break_state, reason):
     fake, _ = setup
@@ -128,11 +147,75 @@ def test_plan_refuses_incomplete_or_unexpected_state(setup, capsys, break_state,
         fake.records["source1"]["config"]["files"] = [{"guest_path": "/run/job/x"}]
     elif break_state == "missing_image":
         del fake.records["source1"]["config"]["image"]
+    elif break_state == "missing_mounts":
+        del fake.records["other1"]["config"]["mounts"]
+    elif break_state == "mismatched_detail_state":
+        fake.records["other1"]["state"] = "started"
+    elif break_state == "conflicting_attachment":
+        fake.volume_records[0]["attached_machine_id"] = "other1"
+    elif break_state == "unattached_source":
+        fake.volume_records[0]["attached_machine_id"] = None
+    elif break_state == "missing_attachment":
+        del fake.volume_records[0]["attached_machine_id"]
+    elif break_state == "invalid_attachment":
+        fake.volume_records[0]["attached_machine_id"] = ["source1"]
+    elif break_state == "unreadable_volume_list":
+        fake.volume_records = {"volumes": []}
+    elif break_state == "duplicate_volume":
+        fake.volume_records.append(copy.deepcopy(fake.volume_records[0]))
+    elif break_state == "bad_detail_id":
+        fake.records["other1"]["id"] = "wrong"
+    elif break_state == "bad_detail_config":
+        fake.records["other1"]["config"] = []
+    elif break_state == "bad_source_region":
+        fake.records["source1"]["region"] = 1
+    elif break_state == "bad_mounts_type":
+        fake.records["other1"]["config"]["mounts"] = {}
+    elif break_state == "bad_mount_volume":
+        fake.records["other1"]["config"]["mounts"] = [
+            {"volume": 1, "path": "/data"}]
+    elif break_state == "bad_mount_path":
+        fake.records["other1"]["config"]["mounts"] = [
+            {"volume": "vol_other", "path": 1}]
     assert helper.main(["plan", "--provider", "claude"], access=fake) == 1
     captured = capsys.readouterr()
     assert not captured.out
     assert reason in captured.err
     assert all(method == "GET" for method, _ in fake.calls)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", None),
+    ("name", 3),
+    ("region", "unexpected"),
+    ("size_gb", True),
+    ("encrypted", "true"),
+    ("attached_machine_id", "bad id"),
+])
+def test_plan_refuses_malformed_volume_fields(setup, capsys, field, value):
+    fake, _ = setup
+    fake.volume_records[0][field] = value
+    assert helper.main(["plan", "--provider", "claude"], access=fake) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "volume listing contains an invalid record" in captured.err
+
+
+@pytest.mark.parametrize("listing,reason", [
+    ({"machines": []}, "listing is missing or unreadable"),
+    ([{"id": "source1", "state": None}], "listing contains an invalid record"),
+    ([{"id": "bad id", "state": "stopped"}], "listing contains an invalid record"),
+    ([{"id": "source1", "state": "bad state"}], "listing contains an invalid record"),
+    ([{"id": "source1", "state": "stopped"},
+      {"id": "source1", "state": "stopped"}], "listing repeats an ID"),
+])
+def test_plan_refuses_malformed_machine_listing(setup, capsys, listing, reason):
+    fake, _ = setup
+    fake.machine_list_response = listing
+    assert helper.main(["plan", "--provider", "claude"], access=fake) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert reason in captured.err
 
 
 def test_plan_refuses_alternate_api_base_before_any_request(setup, monkeypatch, capsys):
