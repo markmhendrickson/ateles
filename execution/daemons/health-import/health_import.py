@@ -570,10 +570,10 @@ def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
-def rows_from_api(payload: dict[str, Any], tz: tzinfo) -> list[dict[str, Any]]:
+def rows_from_api(payload: dict[str, Any], tz: tzinfo) -> wm.ApiScaleMapping:
     # An absent or unreadable group list raises MappingError; a user objective
     # or an unknown measure type is skipped by the mapping, never stored.
-    return wm.scale_from_api_groups(payload.get("measuregrps"), tz).rows
+    return wm.scale_from_api_groups(payload.get("measuregrps"), tz)
 
 
 # ── Neotoma ──────────────────────────────────────────────────────────────────
@@ -826,13 +826,17 @@ class Counts:
     read: int = 0
     written: int = 0
     skipped: int = 0
+    objective_groups_skipped: int = 0
+    unknown_measures_skipped: int = 0
     batches: int = 0
     readback: str = "not-run"
 
     def line(self, mode: str) -> str:
         return (
             f"{JOB}: mode={mode} rows_read={self.read} rows_written={self.written} "
-            f"rows_skipped={self.skipped} batches={self.batches} readback={self.readback}"
+            f"rows_skipped={self.skipped} objective_groups_skipped={self.objective_groups_skipped} "
+            f"unknown_measures_skipped={self.unknown_measures_skipped} "
+            f"batches={self.batches} readback={self.readback}"
         )
 
 
@@ -1023,10 +1027,13 @@ def run(env: Environment, *, dry_run: bool) -> int:
             except WithingsError:
                 raise ImportFailure("withings read failed") from None
         try:
-            rows = rows_from_api(payload, tz)
+            mapped = rows_from_api(payload, tz)
         except wm.MappingError:
             raise ImportFailure("mapping failed") from None
+        rows = mapped.rows
         counts.read = len(rows)
+        counts.objective_groups_skipped = mapped.skipped_groups["objective group"]
+        counts.unknown_measures_skipped = mapped.skipped_measures
         batches = make_batches(rows)
         neotoma: Neotoma | None = None
         if env.neotoma_factory is not None:

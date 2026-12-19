@@ -231,14 +231,14 @@ def fixture_file(tmp_path: Path, payload: dict[str, Any] | None = None) -> Path:
 
 
 def unique_rows(payload: dict[str, Any]) -> int:
-    return len({(r["entity_type"], wm.identity(r)) for r in hi.rows_from_api(payload, TZ)})
+    return len({(r["entity_type"], wm.identity(r)) for r in hi.rows_from_api(payload, TZ).rows})
 
 
 # ── mapping: key parity between the live API and the CSV export ─────────────
 
 
 def test_record_key_formats():
-    rows = hi.rows_from_api(api_payload(days=1), TZ)
+    rows = hi.rows_from_api(api_payload(days=1), TZ).rows
     by_type = {r["entity_type"]: r for r in rows}
     assert set(by_type) == {wm.SUMMARY, wm.BODY}
     assert by_type[wm.SUMMARY]["record_key"].startswith("withings:other:")
@@ -246,6 +246,22 @@ def test_record_key_formats():
     assert "record_key" not in body
     assert body["measurement_kind"] == "scale" and body["source"] == "withings"
     assert wm.identity(body) == f"body_measurement:withings|scale|{body['measured_at']}"
+
+
+@pytest.mark.parametrize("fixture_mode", [False, True])
+def test_run_reports_mapping_skips_separately_from_existing_rows(tmp_path, capsys, fixture_mode):
+    payload = api_payload(days=1)
+    objective = dict(payload["measuregrps"][0], category=wm.CATEGORY_OBJECTIVE)
+    payload["measuregrps"].append(objective)
+    fixture = fixture_file(tmp_path, payload) if fixture_mode else None
+    api = None if fixture_mode else FakeWithings(payload)
+    env = make_env(tmp_path, None, transport=api, fixture=fixture)
+    assert hi.run(env, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "rows_read=2" in out
+    assert "rows_skipped=0" in out
+    assert "objective_groups_skipped=1" in out
+    assert "unknown_measures_skipped=1" in out
 
 
 # ── writes: idempotency, resume, read-back, concurrency ──────────────────────
@@ -271,7 +287,7 @@ def test_first_run_writes_everything_and_second_run_writes_zero(tmp_path, capsys
 
 def test_crash_after_batch_resumes_at_next_batch_without_duplicates(tmp_path):
     payload = api_payload(days=120)  # two rows per reading: enough for 4+ batches
-    batches = hi.make_batches(hi.rows_from_api(payload, TZ))
+    batches = hi.make_batches(hi.rows_from_api(payload, TZ).rows)
     assert len(batches) >= 4
     crash_id = hi.batch_id(batches[2])
     neo = FakeNeotoma(fail_store_on={crash_id})
@@ -476,7 +492,7 @@ def test_failed_final_checkpoint_write_fails_the_run_and_alerts_at_once(tmp_path
     neo = FakeNeotoma()
     alerter = FakeAlerter()
     env = make_env(tmp_path, neo, transport=FakeWithings(api_payload(days=2)), alerter=alerter)
-    batches = len(hi.make_batches(hi.rows_from_api(api_payload(days=2), TZ)))
+    batches = len(hi.make_batches(hi.rows_from_api(api_payload(days=2), TZ).rows))
     _refuse_state_writes(monkeypatch, after=batches)  # per-batch saves pass; the final one fails
     assert hi.run(env, dry_run=False) == 1
     assert "result=failed reason=state write failed" in capsys.readouterr().out
@@ -619,7 +635,7 @@ def test_scale_groups_with_the_same_timestamp_are_merged():
             {"date": stamp, "category": 1, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
         ]
     }
-    batches = hi.make_batches(hi.rows_from_api(payload, TZ))
+    batches = hi.make_batches(hi.rows_from_api(payload, TZ).rows)
     rows = [r for b in batches for r in b]
     assert len(rows) == 2  # one summary and one body measurement
     for row in rows:
@@ -875,7 +891,7 @@ REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 su
 def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities(tmp_path):
     groups = [{"date": _epoch(m), "category": 1, "measures": [{"type": 1, "value": 70000 + i, "unit": -3}]}
               for i, m in enumerate(REPEATED_HOUR)]
-    rows = hi.rows_from_api({"measuregrps": groups}, TZ)
+    rows = hi.rows_from_api({"measuregrps": groups}, TZ).rows
     first, second = rows[:2], rows[2:]
     # The first occurrence keeps the stored plain clock; the second carries its offset.
     assert first[0]["record_key"] == "withings:other:2026-10-25 02:30:00"
