@@ -179,8 +179,10 @@ def _run_meeting_analysis(monkeypatch, tmp_path, pipeline, *, draft_rule):
         *(["Bash(gws gmail users drafts create:*)"] if draft_rule else []),
         *neotoma(
             "retrieve_entities", "retrieve_entity_by_identifier", "retrieve_entity_snapshot",
-            "retrieve_related_entities", "list_entity_types", "store", "correct",
-            "create_relationship",
+            "retrieve_related_entities", "identify_entity_by_signals",
+            "list_potential_duplicates", "list_entity_types", "describe_entity_type",
+            "update_schema_incremental", "store", "correct", "create_relationship",
+            "create_relationships",
         ),
     ]
     check(cmd, kwargs["env"], allowed, "Read,Grep,Glob,Write,Bash")
