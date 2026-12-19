@@ -2568,6 +2568,11 @@ CLOUD_NEOTOMA_READ_TOOLS = frozenset({
     "list_observations", "list_relationships", "get_relationship_snapshot",
     "list_relationship_types", "list_timeline_events", "list_recent_changes",
     "get_session_identity"})
+# The subset of those reads that can fetch one task entity by its id. A job
+# holding only the other reads (type listings, session identity, counts) cannot
+# read its task, so the dispatcher must inject the task brief or refuse.
+CLOUD_NEOTOMA_TASK_READ_TOOLS = CLOUD_NEOTOMA_READ_TOOLS & frozenset({
+    "retrieve_entities", "retrieve_entity_by_identifier", "retrieve_entity_snapshot"})
 _CLOUD_NEOTOMA_PREFIX = f"mcp__{CODEX_NEOTOMA_SERVER}__"
 _CLOUD_NEOTOMA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 

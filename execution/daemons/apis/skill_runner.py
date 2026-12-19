@@ -5266,9 +5266,11 @@ _FLY_TASK_MARKER = re.compile(
     r"(?m)(?:^Task\s+|\btask_entity_id\s*[:=]\s*|\btask_id\s*[:=]\s*)"
     r"(ent_[A-Za-z0-9_]+)\b"
 )
+# Fields that tell a job what to do. ``action_type`` and ``due_date`` are
+# carried in the brief but are not instructions on their own.
 FLY_TASK_INSTRUCTION_FIELDS = (
     "body", "description", "brief", "notes", "context", "objective",
-    "acceptance_criteria", "title", "action_type", "due_date",
+    "acceptance_criteria", "title",
 )
 _TASK_CREDENTIAL_PATTERN = re.compile(
     r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
@@ -5282,51 +5284,113 @@ _TASK_CREDENTIAL_KEYS = (
     "authorization", "auth", "cookie", "session", "bearer", "apikey",
     "privatekey", "signature", "signing", "webhook", "dsn", "connection",
 )
-_TASK_TEXT_PAIR = re.compile(r"(?<!\w)([A-Za-z][A-Za-z0-9_ -]{0,80}?)\s*([=:])\s*([^\s,;]+)")
+# A key: a letter, then word characters, spaces, hyphens, zero-width and
+# combining characters (Unicode-aware; text is NFKC-normalized first).
+_TASK_KEY = (
+    r"[^\W\d_](?:[\w \-\u200b-\u200f\u2060\ufeff\u0300-\u036f\u1ab0-\u1aff"
+    r"\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]){0,80}?"
+)
+_TASK_TEXT_PAIR = re.compile(rf"(?<!\w)({_TASK_KEY})\s*([=:])")
+# Where a redacted value ends early: a list delimiter followed by another key.
+_TASK_NEXT_PAIR = re.compile(rf"[,;]\s*{_TASK_KEY}\s*[=:]")
 _TASK_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _TASK_REDACTED = "<redacted:task-field>"
+_TASK_DECODE_LIMIT = 8
+
+
+def _task_normalize_text(value: str) -> str:
+    """NFKC with format (zero-width) characters removed, before any matching."""
+    import unicodedata
+
+    value = unicodedata.normalize("NFKC", value)
+    return "".join(ch for ch in value if unicodedata.category(ch) != "Cf")
 
 
 def _task_credential_key(key: str) -> bool:
-    normalized = re.sub(r"[-_\s]", "", key).lower()
+    import unicodedata
+
+    folded = unicodedata.normalize("NFD", _task_normalize_text(key))
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    normalized = re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", folded.casefold()))
     return any(part in normalized for part in _TASK_CREDENTIAL_KEYS) or normalized.endswith(
         ("key", "pwd", "pw")
     )
 
 
+def _task_decode(value: str) -> str | None:
+    """Percent-decode to a fixed point; ``None`` when it never settles."""
+    from urllib.parse import unquote_plus
+
+    for _ in range(_TASK_DECODE_LIMIT):
+        decoded = unquote_plus(value)
+        if decoded == value:
+            return value
+        value = decoded
+    return None
+
+
+def _task_pairs_have_credential(value: str) -> bool:
+    return any(_task_credential_key(m.group(1)) for m in _TASK_TEXT_PAIR.finditer(value))
+
+
+def _redact_task_url_part(part: str) -> str:
+    """Redact credential-keyed items of a query string or fragment."""
+    items = []
+    for item in part.split("&"):
+        key, sep, value = item.partition("=")
+        decoded_key = _task_decode(key)
+        decoded_value = _task_decode(value)
+        if decoded_key is None or decoded_value is None:
+            items.append(_TASK_REDACTED)
+            continue
+        decoded_key = _task_normalize_text(decoded_key)
+        decoded_value = _task_normalize_text(decoded_value)
+        if not sep:
+            # A bare fragment or item can still carry a nested key=value.
+            items.append(_TASK_REDACTED if _task_pairs_have_credential(decoded_key) else item)
+        elif _task_credential_key(decoded_key) or _task_pairs_have_credential(decoded_value):
+            items.append(key + "=" + _TASK_REDACTED)
+        else:
+            items.append(item)
+    return "&".join(items)
+
+
 def _redact_task_url(match: re.Match) -> str:
-    from urllib.parse import unquote_plus, urlsplit, urlunsplit
+    from urllib.parse import urlsplit, urlunsplit
 
     original = match.group()
     try:
         parts = urlsplit(original)
         netloc = ("<redacted:task-field>@" + parts.netloc.rsplit("@", 1)[1]
                   if "@" in parts.netloc else parts.netloc)
-        query_parts = []
-        for item in parts.query.split("&"):
-            if "=" not in item:
-                query_parts.append(item)
-                continue
-            key, value = item.split("=", 1)
-            query_parts.append(
-                key + "=" + (
-                    _TASK_REDACTED if _task_credential_key(unquote_plus(key)) else value
-                )
-            )
-        query = "&".join(query_parts)
-        return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        query = _redact_task_url_part(parts.query) if parts.query else ""
+        fragment = _redact_task_url_part(parts.fragment) if parts.fragment else ""
+        return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
     except ValueError:
         return _TASK_REDACTED
 
 
+def _redact_task_pairs(line: str) -> str:
+    """Replace the whole value of each credential-keyed pair on one line: up to
+    a list delimiter that starts another key, otherwise to the end of the line."""
+    out: list[str] = []
+    pos = 0
+    while (match := _TASK_TEXT_PAIR.search(line, pos)) is not None:
+        if not _task_credential_key(match.group(1)):
+            out.append(line[pos:match.end()])
+            pos = match.end()
+            continue
+        following = _TASK_NEXT_PAIR.search(line, match.end())
+        end = following.start() if following else len(line.rstrip("\r\n"))
+        out.append(line[pos:match.end()] + _TASK_REDACTED)
+        pos = max(end, match.end())
+    out.append(line[pos:])
+    return "".join(out)
+
+
 def _redact_task_text(value: str) -> str:
-    value = _TASK_URL.sub(_redact_task_url, value)
-    return _TASK_TEXT_PAIR.sub(
-        lambda match: (
-            match.group(1) + match.group(2) + _TASK_REDACTED
-            if _task_credential_key(match.group(1)) else match.group()
-        ), value,
-    )
+    value = _TASK_URL.sub(_redact_task_url, _task_normalize_text(value))
+    return "".join(_redact_task_pairs(line) for line in value.splitlines(keepends=True))
 
 
 def _task_credential_forms() -> set[str]:
@@ -5383,7 +5447,8 @@ def _fly_job_has_task_reads(job, role_tools) -> bool:
     if job.neotoma_tools_unavailable:
         return False
     prefix = f"mcp__{fly_runner.CODEX_NEOTOMA_SERVER}__"
-    reads = fly_runner.CLOUD_NEOTOMA_READ_TOOLS
+    # Only a grant that can fetch the task entity counts as a task read.
+    reads = fly_runner.CLOUD_NEOTOMA_TASK_READ_TOOLS
     grant = job.neotoma_tool_allowlist
     if isinstance(grant, tuple):
         return any(name.removeprefix(prefix) in reads for name in grant)
@@ -5426,9 +5491,12 @@ async def _prepare_fly_task_brief(
     job.stdin += brief.encode()
 
 
+_TASK_REDACTION_MARKER = re.compile(r"<redacted:[^>]*>")
+
+
 def _task_field_has_text(value) -> bool:
     if isinstance(value, str):
-        return bool(value.strip())
+        return bool(_TASK_REDACTION_MARKER.sub("", value).strip())
     if isinstance(value, dict):
         return any(_task_field_has_text(item) for item in value.values())
     if isinstance(value, (list, tuple)):
@@ -5464,10 +5532,7 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         f"task {task_entity_id}: a Fly job without Neotoma reads needs the brief "
         "injected, and none could be built"
     )
-    if not isinstance(snapshot, dict) or not any(
-        _task_field_has_text(snapshot.get(field))
-        for field in FLY_TASK_INSTRUCTION_FIELDS
-    ):
+    if not isinstance(snapshot, dict):
         return "", refusal
     fields = (
         "title", "description", "body", "brief", "notes", "due_date", "action_type",
@@ -5480,6 +5545,10 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         return "", refusal
     data = {field: _redact_task_value(snapshot[field], forms)
             for field in fields if snapshot.get(field) is not None}
+    # Actionable text must survive redaction: a brief of only a date, an action
+    # type or redaction markers does not tell the job what to do.
+    if not any(_task_field_has_text(data.get(field)) for field in FLY_TASK_INSTRUCTION_FIELDS):
+        return "", refusal
     # Redact raw field values first; JSON escapes line breaks only after that,
     # so a serialized spelling cannot hide a known credential from the check.
     serialized = json.dumps(data, ensure_ascii=True, default=str, indent=2)
