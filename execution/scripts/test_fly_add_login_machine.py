@@ -67,6 +67,8 @@ def test_plan_prints_operator_commands_and_never_writes(setup, capsys):
     assert "fly volumes create claude_login_new" in out
     assert "fly machine create registry.fly.io/runner:one sleep 900" in out
     assert "${NEW_VOLUME_ID}:/data" in out
+    assert "--rootfs-size 2" in out
+    assert "$0.45/month" in out
     assert "fly ssh console" in out
     assert "CLAUDE_CODE_OAUTH_TOKEN=" in out
     assert "APIS_FLY_CLAUDE_MACHINE_IDS" in out

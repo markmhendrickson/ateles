@@ -93,6 +93,11 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
         raise PlanError("APIS_FLY_API_BASE is not the Fly Machines API")
     if not SAFE_APP.fullmatch(config.app) or not config.api_token:
         raise PlanError("APIS_FLY_APP or APIS_FLY_API_TOKEN is missing or invalid")
+    if config.limit_problems():
+        raise PlanError("Fly budget or storage settings are invalid")
+    if (config.login_volume_gb != int(config.login_volume_gb)
+            or config.rootfs_gb != int(config.rootfs_gb)):
+        raise PlanError("Fly login volume or rootfs size is not a whole GB")
     ids = configured_ids(config)
     source_id = ids[0]
     listed = await access.machines()
@@ -146,13 +151,14 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print(f"Source: machine {source_id}, volume {source_volume}, region {region}, image {image}")
     print("Run these commands in order after reviewing the monthly budget and daily machine cap:")
     print(command("fly", "volumes", "create", volume_name, "--app", app,
-                  "--region", region, "--size", "1"))
-    print("Read the new volume ID from the command output, then enter it without echo:")
+                  "--region", region, "--size", str(int(config.login_volume_gb))))
+    print("Read the new volume ID from the command output, then enter it:")
     print('read -r -p "New volume ID: " NEW_VOLUME_ID')
     print(command("fly", "machine", "create", image, "sleep", "900", "--app", app,
                   "--region", region, "--name", machine_name, "--volume")
           + ' "${NEW_VOLUME_ID}:/data" --vm-cpu-kind shared --vm-cpus 2'
-          + ' --vm-memory 2048 --restart no --rootfs-persist always')
+          + ' --vm-memory 2048 --restart no --rootfs-persist always'
+          + f' --rootfs-size {int(config.rootfs_gb)}')
     print("Read the new machine ID from the command output, then enter it:")
     print('read -r -p "New machine ID: " NEW_MACHINE_ID')
     print(command("fly", "machine", "start", "--app", app) + ' "$NEW_MACHINE_ID"')
@@ -176,6 +182,9 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print(f"Current IDs: {','.join(ids)}; append $NEW_MACHINE_ID after verifying "
           "sign-in and stopped state.")
     print("New volume storage plus rootfs must fit the monthly cap; Fly creation is manual.")
+    print("Additional configured storage: "
+          f"${(config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd:.2f}"
+          "/month at the dispatcher rate, before any job compute.")
 
 
 def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> int:
