@@ -5355,10 +5355,11 @@ def _fly_dispatch_task_id(
         (env_extra, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID", "task_entity_id")),
         (snapshot, ("entity_id", "task_entity_id")),
         (delivery, ("task_id", "task_entity_id")),
-        (os.environ, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID")),
+        (os.environ, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID")),
     ):
         if isinstance(data, dict):
             candidates.extend(data.get(key) for key in keys)
+    candidates.append(model_tiering.current_attribution().task_entity_id)
     candidates.extend(_FLY_TASK_MARKER.findall(prompt))
     ids = {value.strip() for value in candidates if isinstance(value, str) and value.strip()}
     if len(ids) > 1:
@@ -5451,11 +5452,12 @@ def _with_dispatch_attribution(func):
                       pr: object = None, **kwargs):
         token = None
         try:
+            inherited_task_id = model_tiering.current_attribution().task_entity_id
             token = model_tiering.bind_attribution(
                 model_tiering.resolve_attribution(
                     caller=caller,
                     caller_kind=caller_kind,
-                    task_entity_id=kwargs.get("task_entity_id") or "",
+                    task_entity_id=kwargs.get("task_entity_id") or inherited_task_id or "",
                     pr=pr,
                 )
             )
