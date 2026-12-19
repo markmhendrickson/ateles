@@ -727,10 +727,6 @@ def load_agent_definition_or_exit(
             f"({exc.code}, {exc.attempts} attempt(s)). The status check could not "
             "run. Exiting so the service manager restarts the daemon."
         )
-        if exc.code in _RETRYABLE_LOAD_CODES:
-            # Keep the service manager from spinning on a network outage.
-            # The authority refusal still exits non-zero after the pause.
-            _sleep(60.0)
         sys.exit(1)
 
 

@@ -930,7 +930,7 @@ def test_startup_that_never_gets_an_answer_refuses_after_the_longer_budget(monke
     assert raised.value.code == 1
     # 30 + 1 + 30 + 2 + 30 + 4 + 30 + 8 = 135 s, then the 15 s that are left.
     assert [t for t, _ in clock.launched] == [30.0, 30.0, 30.0, 30.0, 15.0]
-    assert clock.elapsed == pytest.approx(210.0)  # includes the restart backoff
+    assert clock.elapsed == pytest.approx(150.0)
 
 
 def test_a_load_outside_startup_keeps_the_25_second_deadline(monkeypatch):
