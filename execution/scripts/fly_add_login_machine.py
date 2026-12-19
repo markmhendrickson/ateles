@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Read Fly state and print an operator-run plan for one Claude login machine."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis"))
+import fly_runner  # noqa: E402
+
+SAFE_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
+SAFE_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+SAFE_REGION = re.compile(r"[a-z]{3}\Z")
+
+
+class PlanError(ValueError):
+    """An authored refusal safe to print without a Fly response body."""
+
+
+class FlyAccess:
+    def __init__(self, config: fly_runner.FlyConfig):
+        self.client = fly_runner.FlyMachinesClient(config)
+
+    async def machines(self) -> list[dict]:
+        return await self.client.list()
+
+    async def machine(self, machine_id: str) -> dict | None:
+        return await self.client.get(machine_id)
+
+    async def volumes(self) -> object:
+        return await self.client._call("GET", "/volumes")
+
+
+def configured_ids(config: fly_runner.FlyConfig) -> list[str]:
+    singular = config.login_machines.get("claude", "")
+    plural = os.environ.get("APIS_FLY_CLAUDE_MACHINE_IDS", "")
+    ids = plural.split(",") if plural else []
+    if singular:
+        ids = [singular, *(mid for mid in ids if mid != singular)]
+    if not ids or any(not SAFE_ID.fullmatch(mid) for mid in ids) or len(ids) != len(set(ids)):
+        raise PlanError("Claude machine ID settings are missing or malformed")
+    if singular and plural and singular not in plural.split(","):
+        raise PlanError("Claude singular and plural machine ID settings disagree")
+    return ids
+
+
+def checked_volumes(data: object) -> dict[str, dict]:
+    if not isinstance(data, list):
+        raise PlanError("Fly volume listing is unreadable")
+    volumes = {}
+    for item in data:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not SAFE_ID.fullmatch(item["id"])
+                or not isinstance(item.get("name"), str) or not item["name"]
+                or not isinstance(item.get("region"), str)
+                or not SAFE_REGION.fullmatch(item["region"])
+                or type(item.get("size_gb")) is not int or item["size_gb"] < 1
+                or type(item.get("encrypted")) is not bool):
+            raise PlanError("Fly volume listing contains an invalid record")
+        if item["id"] in volumes:
+            raise PlanError("Fly volume listing repeats an ID")
+        volumes[item["id"]] = item
+    return volumes
+
+
+def mounts_for(machine: dict) -> list[dict]:
+    config = machine.get("config")
+    if not isinstance(config, dict):
+        raise PlanError("Fly machine config is unreadable")
+    mounts = config.get("mounts", [])
+    if not isinstance(mounts, list):
+        raise PlanError("Fly machine mounts are unreadable")
+    for mount in mounts:
+        if (not isinstance(mount, dict) or not isinstance(mount.get("volume"), str)
+                or not SAFE_ID.fullmatch(mount["volume"])
+                or not isinstance(mount.get("path"), str) or not mount["path"]):
+            raise PlanError("Fly machine has an invalid mount")
+    return mounts
+
+
+def command(*args: str) -> str:
+    return shlex.join(args)
+
+
+async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
+    if config.api_base != fly_runner.FLY_API_BASE_DEFAULT:
+        raise PlanError("APIS_FLY_API_BASE is not the Fly Machines API")
+    if not SAFE_APP.fullmatch(config.app) or not config.api_token:
+        raise PlanError("APIS_FLY_APP or APIS_FLY_API_TOKEN is missing or invalid")
+    ids = configured_ids(config)
+    source_id = ids[0]
+    listed = await access.machines()
+    if not isinstance(listed, list) or not listed:
+        raise PlanError("Fly machine listing is missing or unreadable")
+    machine_ids = []
+    for item in listed:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not SAFE_ID.fullmatch(item["id"]):
+            raise PlanError("Fly machine listing contains an invalid record")
+        machine_ids.append(item["id"])
+    if len(machine_ids) != len(set(machine_ids)):
+        raise PlanError("Fly machine listing repeats an ID")
+    if source_id not in machine_ids or any(mid not in machine_ids for mid in ids):
+        raise PlanError("a configured Claude machine is absent from Fly listing")
+    volumes = checked_volumes(await access.volumes())
+    machines = {}
+    for mid in machine_ids:
+        machine = await access.machine(mid)
+        if not isinstance(machine, dict) or machine.get("id") != mid:
+            raise PlanError("Fly machine detail is missing or mismatched")
+        machines[mid] = machine
+    source = machines[source_id]
+    if not isinstance(source.get("config"), dict):
+        raise PlanError("source Claude machine config is unreadable")
+    if source.get("state") != "stopped" or fly_runner._has_job_config(source["config"]):
+        raise PlanError("source Claude machine is not stopped and free")
+    mounts = mounts_for(source)
+    if len(mounts) != 1 or mounts[0]["path"] != "/data":
+        raise PlanError("source Claude machine needs one /data login volume")
+    source_volume = mounts[0]["volume"]
+    if source_volume not in volumes:
+        raise PlanError("source Claude volume is absent from Fly listing")
+    if any(source_volume == mount["volume"] for mid, machine in machines.items()
+           if mid != source_id for mount in mounts_for(machine)):
+        raise PlanError("source Claude volume is shared with another machine")
+    region = source.get("region")
+    image = source["config"].get("image")
+    if (not isinstance(region, str) or not SAFE_REGION.fullmatch(region)
+            or volumes[source_volume]["region"] != region
+            or not isinstance(image, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*", image)):
+        raise PlanError("source region or image is unreadable or unexpected")
+
+    app = config.app
+    volume_name = "claude_login_new"
+    machine_name = "claude-login-new"
+    print(f"Source: machine {source_id}, volume {source_volume}, region {region}, image {image}")
+    print("Run these commands in order after reviewing the monthly budget and daily machine cap:")
+    print(command("fly", "volumes", "create", volume_name, "--app", app,
+                  "--region", region, "--size", "1"))
+    print("Read the new volume ID from the command output, then enter it without echo:")
+    print('read -r -p "New volume ID: " NEW_VOLUME_ID')
+    print(command("fly", "machine", "create", image, "sleep", "900", "--app", app,
+                  "--region", region, "--name", machine_name, "--volume")
+          + ' "${NEW_VOLUME_ID}:/data" --vm-cpu-kind shared --vm-cpus 2'
+          + ' --vm-memory 2048 --restart no --rootfs-persist always')
+    print("Read the new machine ID from the command output, then enter it:")
+    print('read -r -p "New machine ID: " NEW_MACHINE_ID')
+    print(command("fly", "machine", "start", "--app", app) + ' "$NEW_MACHINE_ID"')
+    print(command("fly", "ssh", "console", "--app", app, "--machine")
+          + ' "$NEW_MACHINE_ID" --command bash')
+    print("On the new machine, use the authorized Claude sign-in token and run:")
+    print("install -d -m 700 /data/claude")
+    print("umask 077; read -r -s -p 'Claude token: ' CLAUDE_TOKEN; printf '\\n'")
+    print("printf '%s' \"$CLAUDE_TOKEN\" > /data/claude/oauth_token; unset CLAUDE_TOKEN")
+    print("chmod 600 /data/claude/oauth_token")
+    print("CLAUDE_CODE_OAUTH_TOKEN=\"$(cat /data/claude/oauth_token)\" claude auth status")
+    print("exit")
+    print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
+    print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
+    print("Add the new machine ID to APIS_FLY_CLAUDE_MACHINE_IDS in dispatcher settings "
+          "before using it, so runner admission prices every configured machine. "
+          "The current singular-ID runner cannot dispatch to multiple machines; "
+          "keep the new one inactive until multi-machine admission is deployed.")
+    print(f"Current IDs: {','.join(ids)}; append $NEW_MACHINE_ID after verifying sign-in and stopped state.")
+    print("New volume storage plus rootfs must fit the monthly cap; Fly creation is manual.")
+
+
+def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["plan"])
+    parser.add_argument("--provider", choices=["claude"], required=True)
+    args = parser.parse_args(argv)
+    config = fly_runner.FlyConfig.from_env()
+    try:
+        asyncio.run(plan(config, access or FlyAccess(config)))
+    except PlanError as exc:
+        print(f"Fly login plan refused: {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Fly login plan refused: Fly read failed or returned unexpected data", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

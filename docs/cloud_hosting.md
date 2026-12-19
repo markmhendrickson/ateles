@@ -143,6 +143,39 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
+## Planning one more Claude login machine
+
+From a dispatcher checkout with its existing `APIS_FLY_*` settings loaded, run:
+
+```bash
+python execution/scripts/fly_add_login_machine.py plan --provider claude
+```
+
+The helper reads the configured machine IDs, all current Fly machines and
+volumes, and each machine's detail. It refuses an incomplete or unexpected
+answer, or a source login volume mounted by another machine. It makes only
+Fly GET requests and prints no token. It creates no resource, changes no
+machine or ledger, and does not check or reserve budget capacity.
+
+Review the printed app, source image, region, machine and volume commands.
+Check the monthly cap and daily machine cap against all current resources,
+including an unconfigured new volume; the dispatcher prices configured login
+machines at admission, so it cannot account for a dormant, unconfigured one.
+The operator then runs the printed commands in order, enters each new ID at
+the prompt, signs in on the new machine using the hidden token prompt, checks
+`claude auth status`, stops the machine and confirms its stopped state. If a
+command fails or the resulting state is uncertain, inspect Fly privately and
+do not continue to the next step. Do not copy the existing login volume.
+
+After sign-in is verified, add the new ID to
+`APIS_FLY_CLAUDE_MACHINE_IDS` in the dispatcher settings before it is used,
+so runner admission can price every configured machine. The current runner
+reads the singular `APIS_FLY_CLAUDE_MACHINE_ID`; it cannot dispatch to more
+than one Claude machine until multi-machine admission is deployed. Keep the
+new machine inactive until that change is active and the monthly cap includes
+it. The operator owns the creation and sign-in steps; this helper does not
+perform them.
+
 ## Provider login and job credentials
 
 Each provider uses its own single login machine and persistent login volume;
