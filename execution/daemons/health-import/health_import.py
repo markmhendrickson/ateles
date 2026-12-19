@@ -42,6 +42,14 @@ file BEFORE it is used, and the previous pair is kept until the new one has
 been used once; if that write fails the run stops. Tokens live only in
 ``<state dir>/withings_tokens.json`` (mode 0600).
 
+State, token and fixture files are each read through ``load_json_object``,
+which classifies the path as absent, readable or unreadable. Only an absent
+path (``os.lstat`` finds nothing, not even a symlink) starts a fresh run or
+falls back to the seed refresh token. A dangling symlink, a directory, a file
+that cannot be opened, or content that is not a JSON object refuses the run
+with a named reason before any Withings or Neotoma call, and moves no
+checkpoint.
+
 Timezone: the one-off import stored scale readings on the local wall clock with
 no offset. The job converts
 Withings epoch times into that clock using ONE explicit setting,
