@@ -339,7 +339,7 @@ def test_unconfirmed_stop_after_token_write_says_token_stored(setup, monkeypatch
     err = capsys.readouterr().err
     assert "the token was stored but the machine's stopped state is unconfirmed" in err
     assert "private-detail" not in err and token not in err
-    assert setup.calls[-1] == ("release", "new1")
+    assert setup.calls == HELD_LOGIN  # the hold is cleared even though the stop failed
 
 
 @pytest.mark.parametrize("token", ["", "has space", "x" * 4097, "tab\tin"])

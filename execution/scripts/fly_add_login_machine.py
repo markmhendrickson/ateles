@@ -371,15 +371,22 @@ async def login(args: argparse.Namespace, config: fly_runner.FlyConfig, access: 
             auth_ok = auth.returncode == 0
         finally:
             # Stop, then return the machine to its no-job-config state.
-            try:
-                if started:
+            # The clear is attempted even when the stop fails.
+            cleanup_error: Exception | None = None
+            if started:
+                try:
                     await access.stop(args.machine, nonce)
-                if held:
+                except Exception as exc:
+                    cleanup_error = exc
+            if held:
+                try:
                     await access.clear_hold(args.machine, nonce)
-            except Exception:
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
+            if cleanup_error is not None:
                 if written:
                     raise unconfirmed from None
-                raise
+                raise cleanup_error
     finally:
         await access.release(args.machine, nonce)
     settled = await access.machine(args.machine)
