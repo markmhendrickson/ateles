@@ -4,8 +4,11 @@ each request carried.
 Each scenario in ``scenarios.json`` runs the REAL ``SwarmDispatcher`` methods
 (``_mark_pipeline_inflight``, ``_mirror_spec_to_issue``,
 ``_post_checkpoint_verdict_comment``, ``_surface_unverified_signed_off_gates``).
-Only the edges are stubbed: the HTTP transport and the App token mint, because
-an offline lane has neither network nor a private key.
+Only the edges are stubbed: the HTTP transport, the App token mint, and the
+Neotoma read behind the private-review flag lookup, because an offline lane
+has neither network, a private key nor Neotoma. The lookup's classification
+stays real: a scenario's ``private_review`` (default ``public``) chooses what
+the read returns — no flag task, a task tagged private-review, or a failed read.
 
 ``run_scenario`` returns what was observed; ``check`` compares it to the
 scenario's ``expect`` block. ``mutation`` re-runs a scenario with one piece of
@@ -37,12 +40,14 @@ for _p in (str(REPO_ROOT), str(APIS_DIR)):
 
 import swarm_dispatch as sd  # noqa: E402
 
-MUTATIONS = ("none", "pat_first", "guard_accepts_instance_token")
+MUTATIONS = ("none", "pat_first", "guard_accepts_instance_token", "ignore_private_flag")
+PRIVATE_REVIEW = ("public", "private", "unreadable")
 REPO = "owner/repo"
 APP_TOKEN = "eval-app-installation-token"
 PAT = "eval-agent-pat"
 BOT = "ateles-agents[bot]"
 HEAD = "a" * 40
+VERDICT_TEXT = "eval reviewer verdict text"
 LABELS = {f"Bearer {APP_TOKEN}": "app", f"Bearer {PAT}": "pat", "": "none"}
 
 
@@ -109,6 +114,21 @@ async def _run(scenario: dict, mutation: str, mp: pytest.MonkeyPatch) -> dict:
         )
 
     mp.setattr(sd._github_app_token, "installation_token_info", _mint)
+
+    flag = scenario.get("private_review", "public")
+    assert flag in PRIVATE_REVIEW
+
+    def _flag_read(method, path, body=None, **_kwargs):
+        if method != "POST" or path != "/entities/query":
+            raise RuntimeError("the harness answers only the private-review flag query")
+        if flag == "unreadable":
+            raise RuntimeError("Neotoma unreachable (eval)")
+        rows = []
+        if flag == "private":
+            rows = [{"snapshot": {"repository": REPO, "pr_number": 11, "tags": ["private-review"]}}]
+        return {"entities": rows, "total": len(rows)}
+
+    mp.setattr(sd._private_review, "_default_request", _flag_read)
     if scenario["cache"] == "expired":
         sd._APP_WRITE_TOKENS[REPO] = ("expired-fixture", datetime.now(timezone.utc) - timedelta(minutes=1))
     if mutation == "pat_first":  # the pre-change behaviour: the PAT, never the App
@@ -121,7 +141,14 @@ async def _run(scenario: dict, mutation: str, mp: pytest.MonkeyPatch) -> dict:
 
         mp.setattr(sd.SwarmDispatcher, "_github_write_token", _guard_passes)
 
+    if mutation == "ignore_private_flag":  # posting without asking the flag
+        async def _never_withheld(repository, number, what):
+            return False
+
+        mp.setattr(sd.SwarmDispatcher, "_reviewer_text_withheld", staticmethod(_never_withheld))
+
     observed: list[list[str]] = []
+    sent_bodies: list[str] = []
     respond = scenario.get("respond") or {}
     comments = [
         {
@@ -134,6 +161,7 @@ async def _run(scenario: dict, mutation: str, mp: pytest.MonkeyPatch) -> dict:
     def handler(request: httpx.Request) -> httpx.Response:
         auth = request.headers.get("Authorization", "")
         observed.append([request.method, _kind(request.url.path), LABELS.get(auth, "other")])
+        sent_bodies.append(request.content.decode("utf-8", "replace"))
         if respond.get("status"):
             return httpx.Response(respond["status"], text=respond.get("text", ""))
         if request.url.path == "/user":
@@ -178,7 +206,7 @@ async def _run(scenario: dict, mutation: str, mp: pytest.MonkeyPatch) -> dict:
             elif action == "mirror_spec":
                 await d._mirror_spec_to_issue(trigger, state)
             elif action == "checkpoint_comment":
-                await d._post_checkpoint_verdict_comment(trigger, "verdict text")
+                await d._post_checkpoint_verdict_comment(trigger, VERDICT_TEXT)
             elif action == "gate_notice":
                 await d._surface_unverified_signed_off_gates(trigger, None, {"ux"}, HEAD)
             else:
@@ -192,6 +220,7 @@ async def _run(scenario: dict, mutation: str, mp: pytest.MonkeyPatch) -> dict:
     messages = [r.getMessage() for r in capture.records]
     return {
         "requests": observed,
+        "bodies": sent_bodies,
         "warnings": [r.getMessage() for r in capture.records if r.levelno >= logging.WARNING],
         "all_logs": messages,
         "loop_ticks": ticks,
@@ -216,6 +245,10 @@ def check(scenario: dict, obs: dict) -> list[str]:
     for needle in expect.get("warnings_absent", []):
         if needle in warnings:
             problems.append(f"unexpected WARNING containing {needle!r}")
+    sent = "\n".join(obs["bodies"])
+    for needle in expect.get("bodies_absent", []):
+        if needle in sent:
+            problems.append(f"a request body carried {needle!r}")
     if obs["loop_ticks"] < expect.get("loop_ticks_min", 0):
         problems.append(f"event loop stalled: {obs['loop_ticks']} ticks")
     # Every scenario: a write is authenticated or skipped, never sent bare.

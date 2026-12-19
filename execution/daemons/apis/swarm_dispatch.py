@@ -131,6 +131,7 @@ from skill_runner import (
 from lib.daemon_runtime.checkpoint_posture import PostureOutcome, evaluate_with_posture
 from lib.daemon_runtime import label_gate as _label_gate
 from lib.daemon_runtime import neotoma_transient as _neotoma_transient
+from lib.daemon_runtime import private_review as _private_review
 from lib.daemon_runtime.gating import load_policy
 from lib.notify import Notifier, Priority
 from lib import github_app_token as _github_app_token
@@ -7233,7 +7234,11 @@ class SwarmDispatcher:
         review_signals = await self._review_signals(
             trigger, changed_files=changed_files
         )
-        return_only = _lens_return_only_on_fly(lens)
+        # Classified before launch, as in the panel loop.
+        withheld = await self._launch_posting_withheld(
+            trigger, f"direct posting by the re-dispatched {lens.lens} lens"
+        )
+        return_only = _lens_return_only_on_fly(lens) or withheld
         try:
             result = await run_skill(
                 lens.agent,
@@ -7250,8 +7255,8 @@ class SwarmDispatcher:
                 github_read_only=True,
                 action_class=model_tiering.lens_review_class(lens.lens),
                 escalation_signals=review_signals,
-                github_token=_token_for_agent_on_repo(lens.agent, repository),
-                include_github_contract=True,
+                github_token=None if withheld else _token_for_agent_on_repo(lens.agent, repository),
+                include_github_contract=not withheld,
                 notifier=self.notifier,
                 cwd=worktree,
                 preferred_provider=resolve_lens_provider(
@@ -9702,7 +9707,12 @@ class SwarmDispatcher:
                 qa_worktree = await prepare_pr_worktree(
                     trigger.repository, trigger.number, lens.agent
                 )
-            return_only = _lens_return_only_on_fly(lens)
+            # Classified before launch: a flagged or unreadable PR's lens gets
+            # no posting token and the return-only prompt.
+            withheld = lens.lens not in combined_results and await self._launch_posting_withheld(
+                trigger, f"direct posting by the {lens.lens} lens"
+            )
+            return_only = _lens_return_only_on_fly(lens) or withheld
             try:
                 result = combined_results.get(lens.lens) or await run_skill(
                     lens.agent,
@@ -9717,10 +9727,10 @@ class SwarmDispatcher:
                         reviewed_head=review_head,
                         read_only=return_only,
                     ),
-                    github_token=_token_for_agent_on_repo(
+                    github_token=None if withheld else _token_for_agent_on_repo(
                         lens.agent, trigger.repository
                     ),
-                    include_github_contract=True,
+                    include_github_contract=not withheld,
                     notifier=self.notifier,
                     cwd=qa_worktree,
                     preferred_provider=resolve_lens_provider(
@@ -10056,6 +10066,11 @@ class SwarmDispatcher:
                 ),
             )
             return
+        # Classified before launch: a flagged or unreadable PR's aggregation
+        # gets no posting token and returns its verdict instead of posting it.
+        aggregation_withheld = await self._launch_posting_withheld(
+            trigger, "direct posting by the aggregation run"
+        )
         vanellus_result = await run_skill(
             "vanellus",
             self._vanellus_prompt(
@@ -10072,9 +10087,19 @@ class SwarmDispatcher:
                     if (green_head := self._checks_green_head(trigger, aggregation_head))
                     else {}
                 ),
+                **({"posts_directly": False} if aggregation_withheld else {}),
             ),
-            github_token=_token_for_agent_on_repo("vanellus", trigger.repository),
-            include_github_contract=True,
+            **(
+                # No credential: an empty, isolated gh home, and on Fly the
+                # read-class token for this repository only.
+                {"github_token": None, "include_github_contract": False,
+                 "github_read_only": True, "repository": trigger.repository}
+                if aggregation_withheld
+                else {
+                    "github_token": _token_for_agent_on_repo("vanellus", trigger.repository),
+                    "include_github_contract": True,
+                }
+            ),
             notifier=self.notifier,
             # Not a class the ruling names: left unmapped, so it runs at top.
             action_class=model_tiering.ACTION_PANEL_AGGREGATION,
@@ -10449,6 +10474,11 @@ class SwarmDispatcher:
         # finding must reach reviewDecision as REQUEST_CHANGES.
         event = verdict_to_review_event(verdict, body=body)
         ref = f"{t.repository}#{t.number}"
+        # The body is the panel's review text: none of it reaches a PR flagged
+        # private-review, or one whose flag cannot be read. No receipt, so a
+        # clear verdict cannot enter merge-readiness from here.
+        if await self._reviewer_text_withheld(t.repository, t.number, "formal review"):
+            return None
 
         url = f"https://api.github.com/repos/{t.repository}/pulls/{t.number}/reviews"
         # GitHub rejects a bodyless REQUEST_CHANGES/COMMENT (only APPROVE may be
@@ -14407,10 +14437,44 @@ class SwarmDispatcher:
             ),
         )
 
+    @staticmethod
+    async def _reviewer_text_withheld(repository: str, number: int, what: str) -> bool:
+        """True when reviewer text must not be posted on *repository*#*number*.
+
+        The shared private-review lookup (`lib.daemon_runtime.private_review`):
+        a PR flagged private-review, or one whose flag cannot be read, gets
+        NOTHING from the dispatcher. Its verdicts are posted only through
+        post_lens_verdict.py, which keeps the full text in Neotoma and posts a
+        stub. Unflagged PRs are unaffected."""
+        answer = await asyncio.to_thread(
+            _private_review.private_review_status, repository, number
+        )
+        if answer.may_post_reviewer_text:
+            return False
+        log.warning(
+            f"[{DAEMON_NAME}] {what} not posted on {repository}#{number}: "
+            f"private-review {answer.status} ({answer.reason})"
+        )
+        return True
+
+    async def _launch_posting_withheld(self, trigger: SwarmTrigger, what: str) -> bool:
+        """True when a lens or aggregation run on this PR must launch with no
+        GitHub posting token and no instruction to post.
+
+        Classified before the launch, with the same lookup as every
+        dispatcher post: a private or unknown PR's agent returns its review
+        to the dispatcher, whose guarded paths hold it. Public PRs launch as
+        before."""
+        return await self._reviewer_text_withheld(trigger.repository, trigger.number, what)
+
     async def _post_checkpoint_verdict_comment(
         self, trigger: SwarmTrigger, body: str
     ) -> None:
         """Post a verdict comment on the PR/issue.  Best-effort, never raises."""
+        if await self._reviewer_text_withheld(
+            trigger.repository, trigger.number, "checkpoint verdict comment"
+        ):
+            return
         if not await self._require_github_write_credential(
             trigger.repository, "post checkpoint verdict comment", detail=f"{trigger.repository}#{trigger.number}"
         ):
@@ -15911,7 +15975,12 @@ class SwarmDispatcher:
         carried: "dict[str, review_carry.Carried] | None" = None,
         checks_green_head: str = "",
         parent_task: str | None = None,
+        posts_directly: bool = True,
     ) -> str:
+        # `posts_directly=False` (a PR flagged private, or whose flag could not
+        # be read): no instruction to read or write GitHub; the verdict comes
+        # back in the reply, and the dispatcher's guarded paths decide what
+        # reaches the PR.
         # The captured lens reviews are embedded INLINE below so the aggregator
         # never has to re-fetch them via `gh`. Vanellus runs diff-only
         # (cwd=None) with no git-repo context, so a `gh pr view --comments` read
@@ -15958,11 +16027,18 @@ class SwarmDispatcher:
             + f"Panel lenses that reviewed: {', '.join(lenses) or '(none — GHA baseline only)'}.\n\n"
             "The panel lens reviews are provided INLINE below — aggregate them "
             "directly. Do NOT fetch them via gh; you run without a repo checkout "
-            "and that read fails. (Optionally read the Claude GHA baseline with "
-            f"`gh pr view {t.number} --repo {t.repository} --comments`, but the "
-            "inline reviews are authoritative.) Any [BLOCKING] finding ⇒ set the "
-            "pr_review gate to changes_requested and route back to Cicada with "
-            "a summary comment. All clear ⇒ approve and advance pr_review to "
+            "and that read fails. "
+            + (
+                "(Optionally read the Claude GHA baseline with "
+                f"`gh pr view {t.number} --repo {t.repository} --comments`, but the "
+                "inline reviews are authoritative.) Any [BLOCKING] finding ⇒ set the "
+                "pr_review gate to changes_requested and route back to Cicada with "
+                "a summary comment. "
+                if posts_directly
+                else "Any [BLOCKING] finding ⇒ set the pr_review gate to "
+                "changes_requested and route back to Cicada. "
+            )
+            + "All clear ⇒ approve and advance pr_review to "
             "signed_off on the parent issue entity.\n\n"
             "----- PANEL LENS REVIEWS (inline) -----\n"
             f"{panel_block}\n"
@@ -15971,19 +16047,29 @@ class SwarmDispatcher:
                 checks_green_head if checks_green_head == marker_head else ""
             )
             + f"{_agent_prompt_instruction('vanellus', 'PR steward')}\n\n"
-            "POST YOUR AGGREGATED VERDICT AS A PR COMMENT using the gh CLI "
-            f"(`gh pr comment {t.number} --repo {t.repository} --body ...`). "
-            f"The comment MUST begin with the line `{marker}`. If the SHA is "
-            "not supplied above, fetch the PR's current `headRefOid` and "
-            "substitute its full 40-hex value. The HTML marker is the "
-            "authoritative freshness field; a prose `Reviewed commit:` line is "
-            "optional human redundancy and is ignored by the dispatcher. If "
-            "the verdict blocks on findings, add `block_kind=content` inside "
-            "the marker; if BLOCKED only because a process gate is unmet, add "
-            "`block_kind=process`. "
-            "Repeat the full aggregated verdict text in your reply here (the "
-            "dispatcher parses it and posts the comment for you if your gh "
-            "call fails).\n\n"
+            + (
+                "POST YOUR AGGREGATED VERDICT AS A PR COMMENT using the gh CLI "
+                f"(`gh pr comment {t.number} --repo {t.repository} --body ...`). "
+                f"The comment MUST begin with the line `{marker}`. If the SHA is "
+                "not supplied above, fetch the PR's current `headRefOid` and "
+                "substitute its full 40-hex value. The HTML marker is the "
+                "authoritative freshness field; a prose `Reviewed commit:` line is "
+                "optional human redundancy and is ignored by the dispatcher. If "
+                "the verdict blocks on findings, add `block_kind=content` inside "
+                "the marker; if BLOCKED only because a process gate is unmet, add "
+                "`block_kind=process`. "
+                "Repeat the full aggregated verdict text in your reply here (the "
+                "dispatcher parses it and posts the comment for you if your gh "
+                "call fails).\n\n"
+                if posts_directly
+                else "Make NO GitHub write of any kind: no `gh` command, no PR "
+                "comment, no review. Return your full aggregated verdict in your "
+                f"reply here, beginning with the line `{marker}`. If the verdict "
+                "blocks on findings, add `block_kind=content` inside the marker; "
+                "if BLOCKED only because a process gate is unmet, add "
+                "`block_kind=process`. The dispatcher decides what of it reaches "
+                "the pull request.\n\n"
+            )
             + merge_authorization_clause(
                 # A Vanellus aggregation prompt is necessarily pre-receipt:
                 # the dispatcher emits the native review only after this skill
@@ -16812,6 +16898,11 @@ class SwarmDispatcher:
                 # A lens whose own prompt cannot be loaded cannot be reviewed
                 # in a pass that promises its full duties: run them one by one.
                 return CombinedPassResults(held)
+            # Classified before launch. A flagged or unreadable PR gets no
+            # combined run, which would hold a posting token: its lenses run
+            # one by one, each with none.
+            if await self._launch_posting_withheld(trigger, "the combined lens pass"):
+                return CombinedPassResults(held)
             # The run is launched as `first` under its class, so this is the
             # same decision the runner makes for it.
             return_only = _lens_return_only_on_fly(first)
@@ -16929,6 +17020,10 @@ class SwarmDispatcher:
         posted: set[str] = set()
         combined_by = next(iter(accepted.values())).skill if accepted else ""
         if not accepted or not review_head:
+            return posted
+        if await self._reviewer_text_withheld(
+            trigger.repository, trigger.number, "combined-pass lens comments"
+        ):
             return posted
         url = (
             f"https://api.github.com/repos/{trigger.repository}/issues/"
@@ -18063,6 +18158,10 @@ class SwarmDispatcher:
         so their `gh` comment step often fails silently; Vanellus aggregates
         from the PR comments, so the dispatcher posts the captured review
         itself when the comment is missing. Never raises."""
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "fallback lens comments"
+        ):
+            return
         if not await self._require_github_write_credential(
             t.repository, "post missing panel comments", detail=f"{t.repository}#{t.number}"
         ):
@@ -18181,6 +18280,10 @@ class SwarmDispatcher:
         """Post a return-only lens's review as that lens's own App. Fails
         closed: no declared App, no token, or a failed post leaves the lens
         pending. Never uses the shared identity and never logs the token."""
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, f"review:{lens} comment"
+        ):
+            return False
         token = await self._lens_app_token(lens, agent, t.repository)
         if not token:
             log.error(
@@ -18217,6 +18320,10 @@ class SwarmDispatcher:
         A lens with no App of its own edits under the shared identity. Best
         effort and never raises: a missed update leaves boxes unchecked."""
         if not parent or not updates:
+            return
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "lens expectation updates"
+        ):
             return
         url = f"https://api.github.com/repos/{t.repository}/issues/{parent}/comments"
         for lens, text in updates.items():
@@ -19312,6 +19419,10 @@ class SwarmDispatcher:
             )
             return
 
+        if await self._reviewer_text_withheld(
+            t.repository, t.number, "Vanellus fallback comment"
+        ):
+            return
         if not await self._require_github_write_credential(
             t.repository, "post missing vanellus comment", detail=f"{t.repository}#{t.number}"
         ):
