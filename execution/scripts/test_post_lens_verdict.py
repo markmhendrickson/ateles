@@ -626,10 +626,20 @@ def _evaluate(comments):
     ))
 
 
-@pytest.mark.parametrize("flag_pr", [PR, str(PR)])
-def test_flagged_pr_posts_only_a_stub_after_storing_the_full_text(monkeypatch, tmp_path, flag_pr):
+@pytest.mark.parametrize("flag_pr", [str(PR), float(PR)], ids=["str", "float"])
+def test_a_flag_whose_pr_number_is_not_a_strict_integer_posts_nothing(monkeypatch, tmp_path, flag_pr):
+    """A flag stored in an unexpected shape is UNKNOWN, never public: nothing
+    reaches GitHub and nothing is stored."""
     client = _Client()
     neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=flag_pr))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 1
+    assert client.writes == []
+    assert neotoma.stored is None
+
+
+def test_flagged_pr_posts_only_a_stub_after_storing_the_full_text(monkeypatch, tmp_path):
+    client = _Client()
+    neotoma = _with_neotoma(monkeypatch, _Neotoma(client, flag_pr=PR))
     assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED) == 0
     assert [w[0] for w in client.writes] == ["POST"]
     stub = client.writes[0][2]["body"]
