@@ -535,7 +535,7 @@ writing it. It touches no executor or Neotoma record. It only calls the official
 override is refused. The HTTP client's own loggers, including their child
 loggers, are silenced while it runs.
 
-The output is always one JSON object of at most 32 KiB (schema version 2):
+The output is always one JSON object of at most 32 KiB (schema version 3):
 
 - `machines`: one row per configured machine, ordered as configured within each
   provider, with `machine_state` (a Fly machine state, `absent` for an explicit
@@ -543,9 +543,19 @@ The output is always one JSON object of at most 32 KiB (schema version 2):
   (`true`/`false`, or `null` when it could not be read), the current `run_id`
   when it has the runner's fixed shape, and `queued_count` plus up to 32 waiters
   with task ids and ages in seconds. The queue is per provider, so it is given
-  on the provider's first row; its other rows carry `null` queue fields. With a
-  plural binding each row also gives its configured `machine_id` and a
-  validated `job_run_id` when the machine carries one.
+  on the provider's first row; its other rows carry `null` queue fields. Every
+  row has the same closed keys, whichever binding form configured it:
+  `machine_id` (the configured id for a plural `_MACHINE_IDS` binding, `null`
+  for a singular `_MACHINE_ID` binding, whose id is not printed), `job_run_id`
+  (the validated run id when the machine carries one), `machine_index` (its
+  0-based position in the provider's configured list) and `machine_count` (that
+  list's length). A singular binding is position 0 of 1. A row standing in for
+  a binding that was never read (configuration refused, or the whole run timed
+  out) has `machine_id` `null`, `machine_index` 0 and `machine_count` `null`.
+  Rows are ordered by provider, then by configured order. Version 2, whose row
+  had only the first seven keys plus two optional plural keys, is no longer
+  produced; a version-2 reader must refuse a version-3 object rather than read
+  it, and the command's own validator refuses version 2.
 - `errors`: per provider (or `null` for the whole command), a fixed `code` and,
   for an HTTP failure, its numeric status. The codes are `missing_configuration`,
   `invalid_configuration`, `missing_binding`, `invalid_binding`,

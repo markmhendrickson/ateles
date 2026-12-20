@@ -903,3 +903,124 @@ def test_script_entrypoint_as_a_file(tmp_path):
         {"provider": None, "code": "missing_configuration", "http_status": None}
     ]
     assert list(workdir.iterdir()) == []
+
+
+# 9. Schema version 3: one closed row shape for both binding forms.
+
+V2_ROW_KEYS = ROW_KEYS[:7]
+
+
+def _documented_v3(doc: dict) -> bool:
+    """A consumer's validator, written from the documented version-3 row
+    definition (module docstring and docs/cloud_hosting.md), not from the
+    command's own ``_check_envelope``."""
+    if list(doc) != ["schema_version", "complete", "machines", "errors"]:
+        return False
+    if doc["schema_version"] != 3:
+        return False
+    seen = []
+    for row in doc["machines"]:
+        if list(row) != ROW_KEYS:
+            return False
+        index, count, mid = row["machine_index"], row["machine_count"], row["machine_id"]
+        if count is None:
+            if index != 0 or mid is not None:
+                return False
+        elif not (type(count) is int and 1 <= count <= 8 and 0 <= index < count):
+            return False
+        if mid is not None and not isinstance(mid, str):
+            return False
+        seen.append((row["provider"], index))
+    order = [fly_machine_status.PROVIDERS.index(p) for p, _ in seen]
+    return order == sorted(order) and len(set(seen)) == len(seen)
+
+
+def _documented_v2(doc: dict) -> bool:
+    """The version-2 reader: schema 2 and its closed seven-key row."""
+    return doc.get("schema_version") == 2 and all(
+        list(row) == V2_ROW_KEYS for row in doc["machines"])
+
+
+@pytest.mark.parametrize("form,codex_ids", [
+    ("singular", None),
+    ("plural-one", "m-one"),
+    ("plural-many", "m-c,m-a,m-b"),
+])
+def test_every_binding_form_emits_the_same_closed_v3_row(
+    env, monkeypatch, capsys, caplog, form, codex_ids
+):
+    if codex_ids is not None:
+        monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+        monkeypatch.setenv(fly_runner.login_machines_setting("codex"), codex_ids)
+    answers = {mid: _machine(mid) for mid in [*IDS.values(), "m-one", "m-a", "m-b", "m-c"]}
+    code, out, err, _ = run(capsys, caplog, [], Fake(answers))
+    doc = envelope(out)
+    assert code == 0 and err == ""
+    assert doc["schema_version"] == 3
+    assert {tuple(row) for row in doc["machines"]} == {tuple(ROW_KEYS)}
+    assert _documented_v3(doc)
+    assert not _documented_v2(doc)  # a version-2 reader refuses it
+    codex = [row for row in doc["machines"] if row["provider"] == "codex"]
+    if form == "singular":
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [(None, 0, 1)]
+    elif form == "plural-one":
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [("m-one", 0, 1)]
+    else:
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [("m-c", 0, 3), ("m-a", 1, 3), ("m-b", 2, 3)]
+    # Ordered by provider, then by configured order.
+    assert [r["provider"] for r in doc["machines"]] == (
+        ["claude"] + ["codex"] * len(codex) + ["cursor"])
+    for row in doc["machines"]:
+        if row["provider"] != "codex":
+            assert (row["machine_id"], row["machine_index"], row["machine_count"]) \
+                == (None, 0, 1)
+
+
+def test_unread_placeholder_rows_are_v3_rows(env, monkeypatch, capsys, caplog):
+    monkeypatch.setenv(fly_runner.login_machine_setting("codex"), IDS["claude"])
+    code, out, _, _ = run(capsys, caplog, [], Fake({}))
+    doc = envelope(out)
+    assert code == 2 and _documented_v3(doc)
+    assert all({k: row[k] for k in UNREAD} == UNREAD for row in doc["machines"])
+
+
+def _v3_row(**changes) -> dict:
+    row = {"provider": "codex", "machine_state": "stopped", "run_marker_present": False,
+           "job_config_present": False, "run_id": None, "queued_count": 0,
+           "waiters": [], **SINGULAR}
+    return {**row, **changes}
+
+
+@pytest.mark.parametrize("version,rows", [
+    (2, [{k: _v3_row()[k] for k in V2_ROW_KEYS}]),      # a genuine version-2 envelope
+    (2, [_v3_row()]),                                    # v3 rows labelled version 2
+    (3, [{k: _v3_row()[k] for k in V2_ROW_KEYS}]),      # v2 rows labelled version 3
+    (3, [{**{k: _v3_row()[k] for k in V2_ROW_KEYS},
+          "machine_id": "m-one", "job_run_id": None}]),  # the old plural row
+    (3, [_v3_row(machine_index=1, machine_count=1)]),
+    (3, [_v3_row(machine_count=9)]),
+    (3, [_v3_row(machine_count=None)]),                  # count null needs id null, 0
+    (3, [_v3_row(machine_id="m-one", machine_count=None)]),
+    (3, [_v3_row(machine_index=True)]),
+    (3, [_v3_row(machine_id="bad id")]),
+])
+def test_the_v3_validator_refuses_anything_else(version, rows):
+    doc = {"schema_version": version, "complete": True, "machines": rows, "errors": []}
+    if rows == [_v3_row(machine_count=None)]:
+        # index 0, id null, count null is the documented unread placeholder.
+        fly_machine_status._check_envelope(doc)
+        doc["machines"][0]["machine_index"] = 1
+    with pytest.raises(ValueError):
+        fly_machine_status._check_envelope(doc)
+
+
+def test_the_v3_validator_accepts_its_own_shape():
+    doc = {"schema_version": 3, "complete": True,
+           "machines": [_v3_row(), _v3_row(provider="cursor", machine_id="m-a",
+                                            machine_index=1, machine_count=2)],
+           "errors": []}
+    fly_machine_status._check_envelope(doc)
+    assert fly_machine_status.SCHEMA_VERSION == 3
