@@ -781,7 +781,7 @@ def _run_analysis(
         # to analyze-meeting, whose data-handling rules differ.
         try:
             process_skill_content = _read_regular_file(PROCESS_MEETING_SKILL_PATH)
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             refuse(f"{PROCESS_MEETING} skill unreadable ({type(exc).__name__})")
             return
         if not transcription_entity_id:

@@ -424,3 +424,16 @@ def test_injected_part_carries_no_recording_text(rig):
     prompt = run(rig)
     tyto_part = prompt.split('PROCESS SKILL BODY', 1)[1]
     assert 'remote' not in tyto_part and '20261220 1000' not in tyto_part
+
+
+def test_undecodable_process_meeting_skill_refuses(rig):
+    mark(rig)
+    rig.process.write_bytes(b'\xff\xfe\xfa not utf-8')
+    assert 'process-meeting skill unreadable' in refused(rig)
+
+
+def test_fifo_in_process_meeting_skill_place_refuses_without_blocking(rig):
+    mark(rig)
+    rig.process.unlink()
+    tyto.os.mkfifo(rig.process)
+    assert 'process-meeting skill unreadable' in refused(rig)
