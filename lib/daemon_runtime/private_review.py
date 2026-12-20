@@ -37,15 +37,16 @@ The answer has three values, and only one of them allows posting:
   and lack the private-review tag is unrelated, whatever its repository or PR
   number (`classify_task_row`). Post NOTHING.
 
-Completion. The task query pages by a keyset cursor: a page with no
-``next_cursor`` (and no ``has_more: true``) ends the scan. ``total`` grows
-while tasks are created mid-scan, and the cursor orders rows by a hash-based
-entity id, so a task created mid-scan can land BEFORE the cursor and never be
-read. The unique rows seen must therefore reach the LARGEST ``total`` any page
-reported; fewer means a row was lost or created out of reach, and the scan is
-restarted (bounded by ``MAX_SCAN_RESTARTS``, then UNKNOWN). Once the first page
-carries a ``total``, every later page must too. A single response with no
-``total`` needs ``has_more: false``.
+Completion. The task query pages by a keyset cursor; the first page fixes one
+completeness contract for the whole scan (`_scan_tasks`). When it carries a
+``total``, every page must carry one, totals never decrease, and the unique rows
+read when the cursor ends must equal the final total exactly: ``total`` grows
+while tasks are created mid-scan, and a task created BEFORE the cursor (ids are
+hash-based) is never read, so the rows read fall short of the total. A short
+count, a surplus or a decreasing total restarts the scan (bounded by
+``MAX_SCAN_RESTARTS``, then UNKNOWN). A total that appears or disappears
+mid-scan is UNKNOWN. When the first page has no ``total``, only a single short
+page with ``has_more: false`` is complete; a scan that pages on is UNKNOWN.
 
 Every PR number read back from Neotoma is compared as a strict integer
 (`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
@@ -85,6 +86,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import quote
@@ -211,9 +213,24 @@ def task_tags(snap: dict) -> list[str] | None:
     tags = snap["tags"]
     if isinstance(tags, str):
         return _legacy_string_tags(tags)
-    if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
+    if isinstance(tags, list) and all(
+        isinstance(tag, str) and _is_one_clean_line(tag) for tag in tags
+    ):
         return tags
     return None
+
+
+def _is_one_clean_line(text: str) -> bool:
+    """True only when *text* holds no line boundary and no control, format or
+    separator character.
+
+    One check for every tag reader: ``str.splitlines`` names every line
+    boundary Python knows (LF, CR, VT, FF, FS, GS, RS, NEL, LS, PS), and the
+    category test covers every other control (Cc), format (Cf), line (Zl) and
+    paragraph (Zp) separator character."""
+    if text and text.splitlines() != [text]:
+        return False
+    return not any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text)
 
 
 def _legacy_string_tags(text: str) -> list[str] | None:
@@ -225,8 +242,10 @@ def _legacy_string_tags(text: str) -> list[str] | None:
     (`_SIMPLE_TAG_RE`). Either holds at most `MAX_LEGACY_TAGS` items and the
     whole string at most `MAX_LEGACY_TAGS_CHARS` characters; a blank string is
     no tags. Every other form (another bracket or brace form, quoting, escapes,
-    empty items, nested or non-string JSON, an embedded line break) is None."""
-    if len(text) > MAX_LEGACY_TAGS_CHARS or "\n" in text or "\r" in text:
+    empty items, nested or non-string JSON, any line boundary or control,
+    format or separator character (`_is_one_clean_line`, checked on the whole
+    string before either syntax is parsed)) is None."""
+    if len(text) > MAX_LEGACY_TAGS_CHARS or not _is_one_clean_line(text):
         return None
     text = text.strip()
     if not text:
@@ -370,19 +389,30 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
     """One full scan of the task query. Returns the final Answer, or a reason
     string when the scan should be restarted (rows lost or repeated).
 
-    Completion: a page with no ``next_cursor`` and no ``has_more: true`` ends
-    the scan. The live server's last page carries neither ``next_cursor`` nor
-    ``has_more``, and ``total`` grows while tasks are created mid-scan. The
-    cursor orders by hash-based entity id, so a task created mid-scan may sort
-    before the cursor and go unread: the unique rows seen must be at least the
-    LARGEST total any page reported (fewer means a row was lost or created out
-    of reach, and the scan restarts); more is fine."""
+    Completion contract, fixed by the FIRST page for the whole scan:
+
+    * Counted scan (the first page carries ``total``): every page carries an
+      integer ``total``; totals never decrease; the unique rows read never
+      exceed the current page's total; and when a page with no ``next_cursor``
+      and no ``has_more: true`` ends the scan, the unique rows read equal the
+      final page's total exactly. ``total`` grows while tasks are created
+      mid-scan, and the cursor orders by hash-based entity id, so a task created
+      mid-scan is either above the cursor (read, and counted in both numbers) or
+      below it (unread, so the rows read fall short of the final total). A
+      short count, a surplus or a decreasing total restarts the scan.
+    * Uncounted scan (the first page has no ``total``): only a single page with
+      no ``next_cursor``, ``has_more: false`` and fewer than `QUERY_LIMIT` rows
+      is complete. A page that continues, or a later page that adds a total,
+      has no proof of completeness: UNKNOWN.
+
+    Cursors are opaque, so "backwards" is observed as a repeated cursor
+    (UNKNOWN) or a repeated row identity (restart)."""
     rows: list = []
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
     cursor: str | None = None
-    first_total: int | None = None
-    max_total: int | None = None
+    counted = False
+    last_total: int | None = None
     page_count = 0
     while True:
         page_count += 1
@@ -408,11 +438,15 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
         if total is not None and (type(total) is not int or total < 0):
             return Answer(UNKNOWN, "flag lookup returned a malformed total")
         if page_count == 1:
-            first_total = total
-        elif first_total is not None and total is None:
-            return Answer(UNKNOWN, "flag lookup total disappeared mid-scan")
-        if total is not None and (max_total is None or total > max_total):
-            max_total = total
+            counted = total is not None
+        elif counted != (total is not None):
+            # The first page fixes the contract for the whole scan: a total
+            # that appears or disappears later proves nothing about the rows.
+            return Answer(UNKNOWN, "flag lookup total appeared or disappeared mid-scan")
+        if counted:
+            if last_total is not None and total < last_total:
+                return "flag lookup total decreased mid-scan"
+            last_total = total
         has_more = data.get("has_more")
         if has_more is not None and type(has_more) is not bool:
             return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
@@ -438,16 +472,20 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
                 return "flag lookup returned a repeated row identity"
             seen_ids.add(row_id)
         rows.extend(page)
+        if counted and len(rows) > last_total:
+            return "flag lookup returned more rows than its total"
         if next_cursor is None:
             if has_more is True:
                 return Answer(UNKNOWN, "flag lookup says there is more but gives no cursor")
-            if first_total is None and has_more is not False:
+            if not counted and (has_more is not False or page_count > 1 or len(page) >= QUERY_LIMIT):
+                # Without a total, only one short page that says has_more:
+                # false proves the read complete.
                 return Answer(UNKNOWN, "flag lookup has no completeness signal")
-            if first_total is None and len(page) == QUERY_LIMIT:
-                return Answer(UNKNOWN, "flag lookup may be truncated")
-            if max_total is not None and len(rows) < max_total:
-                return "flag lookup missed rows (fewer than the largest total reported)"
+            if counted and len(rows) != last_total:
+                return "flag lookup missed rows (fewer than the final total)"
             return answer_from_response(repo, pr, {"entities": rows, "total": len(rows)})
+        if not counted:
+            return Answer(UNKNOWN, "flag lookup pages on without a total")
         if next_cursor in seen_cursors or not page:
             return Answer(UNKNOWN, "flag lookup continuation is empty or repeated")
         seen_cursors.add(next_cursor)
