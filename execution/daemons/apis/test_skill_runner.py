@@ -263,9 +263,15 @@ def test_fly_brief_follows_actual_provider_grant(monkeypatch):
     assert reverse_fallback.stdin == b"Base task" and not reads
     no_task = job(False)
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        no_task, "", role_tools, None, ""
+        no_task, "", role_tools, None, "", task_free=True
     ))
     assert no_task.stdin == b"Base task" and not reads
+    undeclared = job(False)
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match="task-free"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(
+            undeclared, "", role_tools, None, ""
+        ))
+    assert undeclared.stdin == b"Base task" and not reads
 
 
 @pytest.mark.parametrize("snapshot", [None, {}])
@@ -7956,6 +7962,8 @@ def _no_reads_job():
 
 @pytest.mark.parametrize("prompt", [
     "Task ent_x", "Context\ntask_id: ent_x", "run with task_entity_id=ent_x now",
+    "Task: ent_x", "please finish the task we discussed in ent_x",
+    "Review pull request 12", "",
 ])
 def test_fly_no_reads_prompt_task_without_structured_id_refused(monkeypatch, prompt):
     from lib.daemon_runtime import gating
@@ -7965,7 +7973,7 @@ def test_fly_no_reads_prompt_task_without_structured_id_refused(monkeypatch, pro
                         lambda task_id: reads.append(task_id) or {"title": "Do it"})
     job = _no_reads_job()
     with pytest.raises(skill_runner.fly_runner.FlyIneligible,
-                       match="no structured task id") as raised:
+                       match="did not declare it task-free") as raised:
         asyncio.run(skill_runner._prepare_fly_task_brief(job, "", [], None, "", prompt))
     assert raised.value.never_local is True
     # Nothing fetched and nothing sent.
@@ -7986,14 +7994,15 @@ def test_fly_no_reads_structured_id_wins_over_prompt_id(monkeypatch):
     assert b"ent_prompt" not in job.stdin and b"ent_other" not in job.stdin
 
 
-def test_fly_no_reads_job_naming_no_task_launches_without_brief(monkeypatch):
+@pytest.mark.parametrize("prompt", ["Review pull request 12", "Task ent_x"])
+def test_fly_no_reads_task_free_caller_launches_without_brief(monkeypatch, prompt):
     from lib.daemon_runtime import gating
 
     reads = []
     monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: reads.append(task_id))
     job = _no_reads_job()
     asyncio.run(skill_runner._prepare_fly_task_brief(
-        job, "", [], None, "", "Review pull request 12"))
+        job, "", [], None, "", prompt, task_free=True))
     assert reads == [] and job.stdin == b"Base task"
 
 
@@ -8120,3 +8129,110 @@ def test_fly_no_reads_job_carries_the_brief_to_the_machine(
                if r.method == "POST" and r.content and b"/run/job/stdin" in r.content]
     stdin = test_fly_runner._files(configs[-1])["/run/job/stdin"].decode()
     assert "<<<TASK_BRIEF_DATA>>>" in stdin and "Do the neutral work" in stdin
+
+
+# ── Qualified labels, whole-stdin check and caller-declared task-boundness ────
+# Probes are assembled at runtime so no source line holds a label and a value.
+
+_QL_WORD = "to" + "ken"
+_QL_VALUE = "q7" + "Zx" * 3 + "4" + "Lm9"
+_QL_QUALIFIERS = {
+    "round": "(prod)", "square": "[ci]", "curly": "{v2}", "angle": "<main>",
+    "stacked": "(prod) [ci]{v2} <main>",
+    "zero_width": "​ (prod)​[ci]⁠",
+    "unterminated": "(prod ",
+    "over_long": "(" + "x" * 90 + ")",
+    "too_many": "(a)" * 5,
+}
+
+
+@pytest.mark.parametrize("form", sorted(_QL_QUALIFIERS))
+def test_qualified_label_is_redacted(form):
+    marker = skill_runner._new_task_redaction_marker()
+    text = "Deploy notes\n" + _QL_WORD + " " + _QL_QUALIFIERS[form] + ":" + " " + _QL_VALUE
+    redacted = skill_runner._redact_task_text(text, marker)
+    assert _QL_VALUE not in redacted
+    assert marker in redacted and redacted.startswith("Deploy notes")
+
+
+@pytest.mark.parametrize("form", sorted(_QL_QUALIFIERS))
+def test_qualified_label_in_prompt_refuses_launch(form):
+    job = _grant_job(("retrieve_entity_by_identifier",))
+    job.stdin += ("\n" + _QL_WORD + " " + _QL_QUALIFIERS[form] + "=" + _QL_VALUE).encode()
+    before = job.stdin
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible) as raised:
+        asyncio.run(skill_runner._prepare_fly_task_brief(job, "", None, None, ""))
+    assert raised.value.never_local is True
+    assert f"({_QL_WORD})" in str(raised.value) and _QL_VALUE not in str(raised.value)
+    assert job.stdin == before
+
+
+def test_unterminated_qualifier_without_separator_redacts_rest_of_paragraph():
+    marker = skill_runner._new_task_redaction_marker()
+    text = _QL_WORD + " (prod " + _QL_VALUE + " more\n\nNext paragraph"
+    redacted = skill_runner._redact_task_text(text, marker)
+    assert _QL_VALUE not in redacted and redacted.endswith("\n\nNext paragraph")
+
+
+@pytest.mark.parametrize("word", [_QL_WORD, "pass" + "word", "se" + "cret"])
+def test_prompt_borne_label_value_refuses_and_plain_prompt_passes(word):
+    job = _grant_job(("retrieve_entity_by_identifier",))
+    job.stdin += ("\nUse this " + word + ":" + " " + _QL_VALUE).encode()
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match=f"\\({word}\\)"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(job, "", None, None, ""))
+    # The same prompt without the label launches unchanged; so does prose that
+    # only mentions the word with no value after it.
+    for tail in ("\nUse this value: " + _QL_VALUE,
+                 "\nRotate the " + word + " (see the runbook): ask the operator"):
+        plain = _grant_job(("retrieve_entity_by_identifier",))
+        plain.stdin += tail.encode()
+        asyncio.run(skill_runner._prepare_fly_task_brief(plain, "", None, None, ""))
+        assert plain.stdin.endswith(tail.encode())
+
+
+def test_prompt_borne_label_refused_even_when_brief_is_injected():
+    job = _no_reads_job()
+    job.stdin += ("\n" + _QL_WORD + " [ci]" + ":" + " " + _QL_VALUE).encode()
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match="credential label"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(
+            job, "ent_task", None, {"title": "Do the work"}, ""))
+
+
+def test_prompt_borne_label_refused_when_percent_encoded():
+    from urllib.parse import quote
+
+    job = _grant_job(("retrieve_entity_by_identifier",))
+    job.stdin += ("\n" + quote(_QL_WORD + ":" + " " + _QL_VALUE, safe="")).encode()
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match="credential label"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(job, "", None, None, ""))
+
+
+def test_brief_marker_is_skipped_by_whole_stdin_check():
+    job = _no_reads_job()
+    snapshot = {"title": "Do the work",
+                "notes": _QL_WORD + " (prod)" + ":" + " " + _QL_VALUE}
+    asyncio.run(skill_runner._prepare_fly_task_brief(job, "ent_task", None, snapshot, ""))
+    assert b"<<<TASK_BRIEF_DATA>>>" in job.stdin and _QL_VALUE.encode() not in job.stdin
+
+
+def _run_skill_calls(path):
+    import ast
+
+    tree = ast.parse(open(path).read())
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "run_skill"]
+
+
+@pytest.mark.parametrize("relative", [
+    "swarm_dispatch.py", os.path.join("..", "aquila", "aquila.py"),
+])
+def test_known_non_task_callers_declare_task_free(relative):
+    import ast
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), relative)
+    calls = _run_skill_calls(path)
+    assert calls, "the caller scan found no run_skill call"
+    for call in calls:
+        flags = {kw.arg: kw.value for kw in call.keywords}
+        assert isinstance(flags.get("task_free"), ast.Constant) and \
+            flags["task_free"].value is True, f"{relative}:{call.lineno}"

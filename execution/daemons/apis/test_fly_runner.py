@@ -2019,6 +2019,8 @@ def seam(monkeypatch, tmp_path):
 
 
 def _once(**kw):
+    # Stands in for the swarm's lanius dispatch, which declares itself task-free.
+    kw.setdefault("task_free", True)
     return asyncio.run(skill_runner._run_skill_once(
         "lanius", "check the gates", provider="claude", role="lanius", **kw,
     ))  # fmt: skip
@@ -3271,7 +3273,7 @@ def test_unknown_outcome_never_fails_over_to_another_provider(fly_env, seam, mon
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner.run_skill(
             "lanius", "check the gates", role="lanius", runner="fly",
-            repository="owner/repo", github_token="",
+            repository="owner/repo", github_token="", task_free=True,
         ))  # fmt: skip
     assert len(result.attempted_providers) == 1, result.attempted_providers
     assert result.remote_outcome_unknown and result.remote_run_id
@@ -5715,7 +5717,7 @@ def test_the_fly_budget_still_refuses_a_dispatch_the_mac_gate_would_refuse(
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner.run_skill(
             "lanius", "check the gates", role="lanius", provider="claude", runner="fly",
-            repository="owner/repo", github_token=""))  # fmt: skip
+            repository="owner/repo", github_token="", task_free=True))  # fmt: skip
     assert not result.ok and "budget" in result.error  # the Fly cap, not the Mac's gate
     assert not fake.calls("POST", "/machines") and spawned == []
 
@@ -5923,6 +5925,7 @@ def _panel_lens_dispatch(provider, monkeypatch, **kw):
         action_class="lens_review:arch", model="m", repository="owner/repo",
         github_token="t-lens", include_github_contract=True,
         owns_pending_gate=True,  # run_skill's deny: seated_reviewer=True
+        task_free=True,  # a PR lens review, as swarm_dispatch declares it
         github_read_only=True, cwd=None, **kw))  # fmt: skip
     return seen["kwargs"], seen.get("raised"), result
 
