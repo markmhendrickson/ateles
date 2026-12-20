@@ -5420,10 +5420,163 @@ def _redact_task_url(match: re.Match, marker: str) -> str:
         return marker
 
 
-def _redact_task_pairs(line: str, marker: str) -> str:
-    """Replace the whole value of each credential-keyed pair on one line: up to
-    a list delimiter that starts another key, otherwise to the end of the line."""
-    pairs = _task_text_pairs(line)
+class _TaskUnredactable(ValueError):
+    """A credential-keyed value whose extent cannot be located (an unclosed
+    quote): the brief is refused rather than guessing where the value ends."""
+
+
+# Stands in for this build's redaction marker in the final check, so a key
+# whose value was redacted still reads as having been given one.
+_TASK_PLACEHOLDER = "\ue000"
+_TASK_QUOTES = "\"'`"
+_TASK_BLOCK_MARKER = re.compile(r"[|>][-+0-9]*[ \t]*")
+
+
+class _TaskLines:
+    """Line geometry of a text; ``\\r`` before a line break is not content."""
+
+    def __init__(self, text: str, pair_starts: set[int]) -> None:
+        import bisect  # noqa: PLC0415
+
+        self._bisect = bisect.bisect_right
+        self.text = text
+        self.pair_starts = pair_starts
+        self.breaks = [i for i, ch in enumerate(text) if ch == "\n"]
+
+    def start(self, pos: int) -> int:
+        index = self._bisect(self.breaks, pos - 1)
+        return self.breaks[index - 1] + 1 if index else 0
+
+    def end(self, pos: int) -> int:
+        """End of the content of the line holding *pos* (before ``\\r\\n``)."""
+        index = self._bisect(self.breaks, pos - 1)
+        end = self.breaks[index] if index < len(self.breaks) else len(self.text)
+        while end > pos and self.text[end - 1] == "\r":
+            end -= 1
+        return end
+
+    def next_start(self, pos: int) -> int:
+        """Start of the line after the one holding *pos*, or ``-1``."""
+        index = self._bisect(self.breaks, pos - 1)
+        return self.breaks[index] + 1 if index < len(self.breaks) else -1
+
+    def indent(self, line_start: int) -> int:
+        i = line_start
+        while i < len(self.text) and self.text[i] in " \t":
+            i += 1
+        return i - line_start
+
+    def blank(self, line_start: int) -> bool:
+        return not self.text[line_start:self.end(line_start)].strip()
+
+
+def _task_close_quote(text: str, open_at: int) -> int:
+    """Index of the quote closing the one at *open_at*, skipping escapes; -1 if none."""
+    quote = text[open_at]
+    i = open_at + 1
+    while True:
+        i = text.find(quote, i)
+        if i < 0:
+            return -1
+        slashes = 0
+        while text[i - 1 - slashes] == "\\":
+            slashes += 1
+        if slashes % 2 == 0:
+            return i
+        i += 1
+
+
+def _task_extend_value(lines: _TaskLines, end: int, key_indent: int, nested: bool) -> int:
+    """Extend a value ending at *end* over its continuation lines.
+
+    A line ending in a backslash continues onto the next line; a following
+    non-blank line indented deeper than the key continues a plain scalar, and
+    (when *nested*) a nested mapping or block.
+    """
+    text = lines.text
+    while True:
+        nxt = lines.next_start(end)
+        if nxt < 0:
+            return end
+        if text[lines.start(end):end].endswith("\\"):
+            end = lines.end(nxt)
+            continue
+        if lines.blank(nxt) or lines.indent(nxt) <= key_indent:
+            return end
+        if not nested and _task_starts_pair(lines, nxt):
+            return end
+        end = lines.end(nxt)
+
+
+def _task_starts_pair(lines: _TaskLines, line_start: int) -> bool:
+    first = line_start + lines.indent(line_start)
+    return first in lines.pair_starts
+
+
+def _task_quoted_value(lines: _TaskLines, open_at: int) -> int:
+    close = _task_close_quote(lines.text, open_at)
+    if close < 0:
+        raise _TaskUnredactable("unclosed quote in a credential-keyed value")
+    return lines.end(close + 1)
+
+
+def _task_value_span(lines: _TaskLines, pairs: list[_TaskPair], index: int,
+                     next_item: list[int]) -> tuple[int, int] | None:
+    """The extent of a credential-keyed pair's value, or ``None`` when it has none.
+
+    The value starts on the separator's line or, when nothing follows the
+    separator there (or only a backslash or a YAML block marker), on a later
+    line; blank lines between are skipped. Quoted values run to their closing
+    quote on any line; an unclosed quote raises :class:`_TaskUnredactable`.
+    """
+    text = lines.text
+    pair = pairs[index]
+    key_indent = lines.indent(lines.start(pair.key_start))
+    line_end = lines.end(pair.end)
+    p = pair.end
+    while p < line_end and text[p] in " \t":
+        p += 1
+    rest = text[p:line_end]
+    if rest and text[p] in _TASK_QUOTES:
+        close = _task_close_quote(text, p)
+        if close < 0:
+            raise _TaskUnredactable("unclosed quote in a credential-keyed value")
+        if close >= line_end:
+            return p, _task_extend_value(lines, lines.end(close + 1), key_indent, False)
+    if _TASK_BLOCK_MARKER.fullmatch(rest):
+        end = _task_extend_value(lines, line_end, key_indent, True)
+        return p, end
+    if rest and rest != "\\":
+        later = next_item[index]
+        if later >= 0 and pairs[later].delimiter < line_end:
+            return p, max(pairs[later].delimiter, p)
+        return p, _task_extend_value(lines, line_end, key_indent, False)
+    # Nothing on the separator's line: the value is on a following line.
+    nxt = lines.next_start(p)
+    while nxt >= 0 and lines.blank(nxt):
+        nxt = lines.next_start(nxt)
+    if nxt < 0:
+        return None
+    indent = lines.indent(nxt)
+    if indent <= key_indent and _task_starts_pair(lines, nxt):
+        return None  # another key, not this key's value
+    first = nxt + indent
+    if text[first] in _TASK_QUOTES:
+        end = _task_quoted_value(lines, first)
+    else:
+        end = lines.end(first)
+    return first, _task_extend_value(lines, end, key_indent, True)
+
+
+def _task_keyed_spans(text: str) -> list[tuple[int, int]]:
+    """Value spans of every credential-keyed pair in *text*, across lines.
+
+    The single definition of a credential pair, shared by redaction and the
+    final check. Raises :class:`_TaskUnredactable` when a value's extent
+    cannot be located.
+    """
+    pairs = _task_text_pairs(text)
+    lines = _TaskLines(text, {pair.key_start for pair in pairs})
     # For each pair, the next later pair that starts a new list item.
     next_item: list[int] = [-1] * len(pairs)
     following = -1
@@ -5431,26 +5584,32 @@ def _redact_task_pairs(line: str, marker: str) -> str:
         next_item[index] = following
         if pairs[index].delimiter >= 0:
             following = index
-    out: list[str] = []
+    spans: list[tuple[int, int]] = []
     pos = 0
     for index, pair in enumerate(pairs):
-        if pair.key_start < pos:
-            continue  # inside a value already redacted
-        if not _task_credential_key(pair.key):
-            out.append(line[pos:pair.end])
-            pos = pair.end
-            continue
-        later = next_item[index]
-        end = pairs[later].delimiter if later >= 0 else len(line.rstrip("\r\n"))
-        out.append(line[pos:pair.end] + marker)
-        pos = max(end, pair.end)
-    out.append(line[pos:])
+        if pair.key_start < pos or not _task_credential_key(pair.key):
+            continue  # inside a value already taken, or not a credential key
+        span = _task_value_span(lines, pairs, index, next_item)
+        if span is not None and span[1] > span[0]:
+            spans.append(span)
+            pos = span[1]
+    return spans
+
+
+def _redact_task_pairs(text: str, marker: str) -> str:
+    """Replace the whole value of each credential-keyed pair, wherever it ends."""
+    out: list[str] = []
+    pos = 0
+    for start, end in _task_keyed_spans(text):
+        out.append(text[pos:start] + marker)
+        pos = end
+    out.append(text[pos:])
     return "".join(out)
 
 
 def _redact_task_text(value: str, marker: str) -> str:
     value = _TASK_URL.sub(lambda m: _redact_task_url(m, marker), _task_normalize_text(value))
-    return "".join(_redact_task_pairs(line, marker) for line in value.splitlines(keepends=True))
+    return _redact_task_pairs(value, marker)
 
 
 _TASK_JSON_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|[\"\\/bfnrt])")
@@ -5491,14 +5650,16 @@ def _task_decoded_view(value: str) -> str | None:
 
 
 def _task_view_has_keyed_value(view: str) -> bool:
-    """A credential-bearing key followed by a separator and a non-empty value."""
-    for pair in _task_text_pairs(view):
-        if not _task_credential_key(pair.key):
-            continue
-        rest = view[pair.end:pair.end + 64].lstrip(" \t")
-        if rest and rest[0] not in ",;}]\r\n":
-            return True
-    return False
+    """A credential-bearing key with a value other than this build's
+    placeholder, by the same multiline rule redaction uses."""
+    try:
+        spans = _task_keyed_spans(view)
+    except _TaskUnredactable:
+        return True
+    return any(
+        view[start:end].replace(_TASK_PLACEHOLDER, "").strip(" \t\r\n,;}]")
+        for start, end in spans
+    )
 
 
 def _task_text_unredactable(text: str, forms: set[str], marker: str) -> bool:
@@ -5506,10 +5667,11 @@ def _task_text_unredactable(text: str, forms: set[str], marker: str) -> bool:
 
     Redaction runs on the original spelling; an encoded key (quoted, escaped,
     entity- or percent-encoded) escapes it, so the brief is refused instead.
-    Only this build's own *marker* is removed before decoding: marker-shaped
-    text that came from the task is checked like any other text.
+    Only this build's own *marker* is replaced (by a placeholder) before
+    decoding: marker-shaped text that came from the task is checked like any
+    other text.
     """
-    view = _task_decoded_view(text.replace(marker, ""))
+    view = _task_decoded_view(text.replace(marker, _TASK_PLACEHOLDER))
     if view is None:
         return True
     return _task_view_has_keyed_value(view) or _task_text_has_credential(view, forms)
@@ -5679,8 +5841,12 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
     except UnicodeError:
         return "", refusal
     marker = _new_task_redaction_marker()
-    data = {field: _redact_task_value(snapshot[field], forms, marker)
-            for field in fields if snapshot.get(field) is not None}
+    try:
+        data = {field: _redact_task_value(snapshot[field], forms, marker)
+                for field in fields if snapshot.get(field) is not None}
+    except _TaskUnredactable:
+        return "", (f"task {task_entity_id}: task text contained an unredactable "
+                    "credential form; no job was launched")
     # Actionable text must survive redaction: a brief of only a date, an action
     # type or redaction markers does not tell the job what to do.
     if not any(_task_field_has_text(data.get(field), marker)
