@@ -5415,11 +5415,21 @@ class FlyExecutor:
         """Stop a login machine, or destroy a per-job one, and CONFIRM it by
         reading its state back (validated; only an explicit 404 is absence).
         An acknowledged delete is not confirmation. Never raises an ordinary
-        error: anything unexpected returns False."""
+        error: anything unexpected returns False.
+
+        This is the one place a machine is destroyed, so the login-label
+        protection lives here: a machine whose CURRENT metadata (the read
+        just above the destroy) carries the login label is refused, whatever
+        the caller or the ledger says. A failed read refuses too."""
         try:
             machine = await self.client.get(machine_id)
             if machine is None or machine["state"] == "destroyed":
                 return True
+            label = login_label(machine)
+            if not login and label is not None:
+                log.warning(f"[fly] refused to destroy labelled login machine: {machine_id} "
+                            f"({label})")  # fmt: skip
+                return False
             if login:
                 if machine["state"] in LOGIN_NOT_RUNNING_STATES:
                     return True

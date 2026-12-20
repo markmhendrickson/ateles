@@ -1437,6 +1437,87 @@ def test_a_labelled_unconfigured_machine_never_receives_a_launch(fly_env, claude
     assert len(fake.calls("POST", "/machines/m-claude/start")) == 1
 
 
+def _untracked_entry(executor, clock, mid: str) -> str:
+    """A reservation the reaper recorded for *mid* on an earlier pass."""
+    cap = executor.config.longest_default_run_seconds() + fly_runner.APIS_DEADLINE_GRACE_SECONDS
+    return executor.ledger.record_untracked(
+        machine_id=mid, run_id="", owner=executor.instance_id, config=executor.config,
+        started_at=clock.now - cap, max_run_seconds=cap)  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["claude", "no-such-provider"])
+def test_an_existing_untracked_entry_never_destroys_a_labelled_machine(fly_env, value):
+    """The label is re-read at the shared destroy point, whatever the ledger
+    says: the entry is kept unconfirmed and the machine is not touched."""
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    fake.machines["m-new"] = _labelled("m-new", value)
+    key = _untracked_entry(executor, clock, "m-new")
+    clock.now += 10
+    assert key not in asyncio.run(executor.reap())
+    assert "m-new" in fake.machines
+    assert not any("m-new" in r.url.path for r in fake.requests if r.method != "GET")
+    assert key in executor.ledger.snapshot(clock.now)["in_flight"]
+
+
+def test_an_existing_untracked_entry_still_reaps_an_unlabelled_machine(fly_env):
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "started",
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    key = _untracked_entry(executor, clock, "m-stray")
+    clock.now += 10
+    assert key in asyncio.run(executor.reap())
+    assert "m-stray" not in fake.machines
+
+
+def test_terminate_refuses_when_the_label_read_fails(fly_env):
+    """No current read, no destroy (fail closed)."""
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "started"}
+
+    async def unreadable(machine_id):
+        raise fly_runner.FlyApiError(500, "read failed")
+
+    executor.client.get = unreadable
+    assert asyncio.run(executor._terminate("m-stray", login=False)) is False
+    assert "m-stray" in fake.machines
+    assert not fake.calls("DELETE") and not fake.calls("POST")
+
+
+@pytest.mark.parametrize("path", ["terminate", "terminate_launched", "settle_steps",
+                                  "terminate_by_run_id"])
+def test_every_destroy_path_refuses_a_labelled_machine(fly_env, path):
+    """Each caller of the shared destroy point: a machine whose CURRENT
+    metadata carries the login label is never stopped or deleted."""
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    machine = _labelled("m-x", "codex")
+    machine["state"] = "started"
+    machine["config"]["metadata"]["ateles_run_id"] = "r1"
+    fake.machines["m-x"] = machine
+    if path == "terminate":
+        asyncio.run(executor._terminate("m-x", login=False))
+    elif path == "terminate_launched":
+        executor._launched["r1"] = {"machine_id": "m-x", "login": False, "nonce": ""}
+        asyncio.run(executor._terminate_launched("r1"))
+    else:
+        executor.ledger.reserve(executor.config, run_id="r1", owner=executor.instance_id,
+                                max_run_seconds=600, now=clock.now)  # fmt: skip
+        if path == "settle_steps":
+            executor.ledger.set_machine("r1", "m-x")
+        asyncio.run(executor._settle_steps("r1"))  # no machine id: found by run id
+    assert "m-x" in fake.machines and fake.machines["m-x"]["state"] == "started"
+    assert not fake.calls("DELETE")
+    assert not any("m-x" in r.url.path for r in fake.requests if r.method == "POST")
+    if path in ("terminate_launched", "settle_steps"):
+        assert "r1" in executor._launched or executor.ledger.entry("r1") is not None
+
+
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 
