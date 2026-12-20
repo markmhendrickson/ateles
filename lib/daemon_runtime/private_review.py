@@ -28,8 +28,11 @@ The answer has three values, and only one of them allows posting:
   nor ``has_more: false``)
   (including a non-string cursor, or a task tagged private-review whose
   repository is not a string or whose PR number is not a strict integer), or a
-  task whose ``tags`` value is present but not a list of strings (``null``
-  included; `task_tags`). Only an absent ``tags`` key or an empty list means no
+  task whose ``tags`` value is present but neither a list of strings nor a
+  legacy string (``null`` included; `task_tags`). A legacy string is read as a
+  JSON list of strings when it starts with ``[`` (anything else is malformed)
+  and otherwise as comma-separated tags; the private-review tag must be a whole
+  element. Only an absent ``tags`` key, an empty list or a blank string means no
   tags. A task whose tags are valid and lack the private-review tag is
   unrelated, whatever its repository or PR number (`classify_task_row`).
   Post NOTHING.
@@ -70,6 +73,7 @@ substitute it; tests do.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -178,13 +182,25 @@ def task_tags(snap: dict) -> list[str] | None:
     """The tags of a task snapshot, or None when the field is malformed.
 
     The one rule both response validation paths apply: an ABSENT ``tags`` key
-    or an empty list means no tags; a list of strings is the tags. Anything
-    else (``None``, a string, a number, a dict, a list holding a non-string)
-    is malformed, so a row naming the PR with such a value makes the lookup
-    UNKNOWN rather than reading as untagged and therefore PUBLIC."""
+    or an empty list means no tags; a list of strings is the tags. Older tasks
+    store a string: stripped, a blank string is no tags, one starting with
+    ``[`` must parse as a JSON list of strings, and any other is split on
+    commas (pieces stripped, empty pieces dropped). Anything else (``None``,
+    a number, a dict, a list holding a non-string, unparseable or non-string
+    JSON) is malformed, so a row naming the PR with such a value makes the
+    lookup UNKNOWN rather than reading as untagged and therefore PUBLIC."""
     if "tags" not in snap:
         return []
     tags = snap["tags"]
+    if isinstance(tags, str):
+        text = tags.strip()
+        if text.startswith("["):
+            try:
+                tags = json.loads(text)
+            except ValueError:
+                return None
+        else:
+            return [piece.strip() for piece in text.split(",") if piece.strip()]
     if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
         return tags
     return None
