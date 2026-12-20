@@ -158,16 +158,19 @@ SLEEP_FIELDS: tuple[tuple[str, str, str], ...] = (
 )
 
 # getworkouts ``data`` key (the CSV "Data" column carries the same JSON keys)
-# -> field.
+# -> field. The keys are also the ``data_fields`` the daily job requests, so
+# each one must be a field Withings documents for getworkouts. ``elevation`` is
+# documented there as the number of floors climbed, not metres, so it maps to a
+# count. Effective duration is not a documented getworkouts field and is not
+# requested or mapped.
 WORKOUT_FIELDS: dict[str, str] = {
     "calories": "calories",
     "steps": "steps",
     "distance": "distance_m",
-    "elevation": "elevation_m",
+    "elevation": "floors_climbed",
     "hr_average": "hr_average",
     "hr_min": "hr_min",
     "hr_max": "hr_max",
-    "effduration": "duration_s",
 }
 
 # Fields that are whole numbers whichever source they came from: the CSV gives
@@ -175,7 +178,7 @@ WORKOUT_FIELDS: dict[str, str] = {
 _INT_FIELDS = frozenset(
     {"light_s", "deep_s", "rem_s", "awake_s", "wakeup_count", "duration_to_sleep_s",
      "duration_to_wake_s", "snoring_s", "snoring_episodes", "hr_average", "hr_min",
-     "hr_max", "steps", "duration_s"}
+     "hr_max", "steps", "floors_climbed"}
 )
 
 

@@ -370,6 +370,31 @@ def test_sleep_key_round_trips_from_stored_shape(stored):
     assert wm.sleep_from_api(night, TZ)["record_key"] == stored
 
 
+def test_workout_elevation_is_stored_as_floors_climbed_from_either_source():
+    # Withings documents getworkouts ``elevation`` as floors climbed, not metres.
+    api = wm.activity_from_api(
+        {"category": 1, "startdate": DATE, "enddate": DATE + 3600, "data": {"elevation": 12, "steps": 900}}, TZ
+    )
+    assert api["floors_climbed"] == 12
+    assert isinstance(api["floors_climbed"], int)
+    assert "elevation_m" not in api
+    start, end = api["start"], api["end"]
+    csv = wm.activity_from_csv(
+        {"from": start, "to": end, "Activity type": api["activity_type"],
+         "Data": json.dumps({"elevation": 12.0, "steps": 900})},
+        TZ,
+    )
+    assert csv == api
+
+
+def test_effective_duration_is_not_mapped():
+    row = wm.activity_from_api(
+        {"category": 1, "startdate": DATE, "enddate": DATE + 3600, "data": {"effduration": 3000}}, TZ
+    )
+    assert "duration_s" not in row
+    assert "effduration" not in wm.WORKOUT_FIELDS
+
+
 def test_unknown_workout_category_keeps_its_id_in_the_key():
     workout = {"category": 999, "startdate": DATE, "enddate": DATE + 60, "data": {}}
     assert wm.activity_from_api(workout, TZ)["record_key"].endswith("|category-999")

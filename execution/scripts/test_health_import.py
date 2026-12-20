@@ -651,6 +651,51 @@ def test_later_runs_ask_withings_for_updates_since_last_success(tmp_path):
     assert [p.get("lastupdate") for p in second.params] == [expected] * 3  # scale, workouts, sleep
 
 
+# The data_fields Withings documents for getworkouts
+# (developer.withings.com/api-reference, Measure v2 - Getworkouts).
+DOCUMENTED_WORKOUT_DATA_FIELDS = frozenset({
+    "calories", "intensity", "manual_distance", "manual_calories", "hr_average", "hr_min", "hr_max",
+    "hr_zone_0", "hr_zone_1", "hr_zone_2", "hr_zone_3", "pause_duration", "algo_pause_duration",
+    "spo2_average", "steps", "distance", "elevation", "pool_laps", "strokes", "pool_length",
+})
+
+
+def test_workout_request_asks_only_for_documented_data_fields(tmp_path):
+    class Recording(FakeWithings):
+        def __init__(self, payload):
+            super().__init__(payload)
+            self.params = []
+
+        def __call__(self, url, params, headers):
+            if params.get("action") == "getworkouts":
+                self.params.append(dict(params))
+            return super().__call__(url, params, headers)
+
+    transport = Recording(api_payload(days=2))
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=transport), dry_run=False) == 0
+    assert transport.params
+    for params in transport.params:
+        requested = set(params["data_fields"].split(","))
+        assert requested <= DOCUMENTED_WORKOUT_DATA_FIELDS, requested - DOCUMENTED_WORKOUT_DATA_FIELDS
+        assert "elevation" in requested
+
+
+# The data_fields Withings documents for getsummary (Sleep v2 - Getsummary), the
+# subset this job could request.
+DOCUMENTED_SLEEP_DATA_FIELDS = frozenset({
+    "lightsleepduration", "deepsleepduration", "remsleepduration", "wakeupduration", "wakeupcount",
+    "durationtosleep", "durationtowakeup", "snoring", "snoringepisodecount", "hr_average", "hr_min",
+    "hr_max", "rr_average", "rr_min", "rr_max", "sleep_score", "total_sleep_time", "total_timeinbed",
+    "sleep_efficiency", "sleep_latency", "wakeup_latency", "waso", "nb_rem_episodes", "asleepduration",
+    "out_of_bed_count", "night_events", "breathing_disturbances_intensity", "apnea_hypopnea_index",
+})
+
+
+def test_sleep_request_asks_only_for_documented_data_fields():
+    requested = set(hi.SLEEP_DATA_FIELDS.split(","))
+    assert requested <= DOCUMENTED_SLEEP_DATA_FIELDS, requested - DOCUMENTED_SLEEP_DATA_FIELDS
+
+
 def test_unexpected_error_is_counted_and_logged_by_type_only(tmp_path, capsys):
     def broken():
         raise RuntimeError(CANARY)
