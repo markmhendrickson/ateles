@@ -743,7 +743,7 @@ class FlyConfig:
     max_per_day: int = DEFAULT_MAX_MACHINES_PER_DAY
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
     ledger_path: Path = Path.home() / ".config" / "ateles" / "fly-runner-ledger.json"
-    login_machines: dict[str, str] = field(default_factory=dict)
+    login_machines: dict[str, str | tuple[str, ...]] = field(default_factory=dict)
     queue_max_wait_seconds: int = DEFAULT_QUEUE_MAX_WAIT_SECONDS
     build_queue_max_wait_seconds: int = DEFAULT_BUILD_QUEUE_MAX_WAIT_SECONDS
     local_fallback: bool = True
@@ -781,8 +781,19 @@ class FlyConfig:
         login = {}
         for provider in sorted(LOGIN_PROVIDERS):
             name = login_machine_setting(provider)
-            if name in env and env[name].strip():
-                login[provider] = env[name].strip()
+            plural = login_machines_setting(provider)
+            single_value = env[name].strip() if name in env else None
+            plural_value = env[plural].strip() if plural in env else None
+            if single_value and plural_value:
+                problems.append(f"{name} and {plural} cannot both be set")
+            if plural_value:
+                ids = tuple(part.strip() for part in plural_value.split(","))
+                if not 1 <= len(ids) <= 8 or not all(ids) or len(set(ids)) != len(ids):
+                    problems.append(f"{plural} needs 1-8 unique machine IDs")
+                else:
+                    login[provider] = ids
+            elif single_value:
+                login[provider] = single_value
         ledger = env.get("APIS_FLY_LEDGER_FILE", "").strip()
         return cls(
             app=env.get("APIS_FLY_APP", "").strip(),
@@ -847,6 +858,15 @@ class FlyConfig:
     def require_valid_limits(self) -> None:
         """Refuse every Fly launch while any limit is invalid."""
         problems = self.limit_problems()
+        all_ids: list[str] = []
+        for provider, value in self.login_machines.items():
+            ids = login_machine_ids(value)
+            if (not 1 <= len(ids) <= 8 or len(set(ids)) != len(ids)
+                    or any(not re.fullmatch(r"[A-Za-z0-9-]{1,64}", mid) for mid in ids)):
+                problems.append(f"{login_machines_setting(provider)} needs 1-8 unique machine IDs")
+            all_ids.extend(ids)
+        if len(set(all_ids)) != len(all_ids):
+            problems.append("login machine IDs must be unique across providers")
         if problems:
             raise FlyConfigInvalid(
                 "Fly is disabled: " + "; ".join(problems)
@@ -864,7 +884,7 @@ class FlyConfig:
 
     def monthly_storage_usd(self) -> float:
         """Volume plus stopped-rootfs storage of the long-lived login machines."""
-        n = len(self.login_machines)
+        n = sum(len(login_machine_ids(value)) for value in self.login_machines.values())
         return n * (self.login_volume_gb + self.rootfs_gb) * self.storage_gb_month_usd
 
 
@@ -2452,6 +2472,18 @@ def login_machine_setting(provider: str) -> str:
     return f"APIS_FLY_{provider.upper()}_MACHINE_ID"
 
 
+def login_machines_setting(provider: str) -> str:
+    return f"APIS_FLY_{provider.upper()}_MACHINE_IDS"
+
+
+def login_machine_ids(value: str | tuple[str, ...]) -> tuple[str, ...]:
+    return (value,) if isinstance(value, str) else tuple(value)
+
+
+def configured_login_ids(config: FlyConfig) -> set[str]:
+    return {mid for value in config.login_machines.values() for mid in login_machine_ids(value)}
+
+
 def runner_argv(provider: str, cmd: list[str], mcp_config_path: str | None, *,
                 codex_neotoma_proxy: bool = False,
                 codex_enabled_tools: tuple[str, ...] | None = None) -> list[str]:
@@ -3398,8 +3430,15 @@ class _CrossProcessLoginLock:
     Apis and the MCP server's in-process consumer both launch on the same
     login machine. An ``asyncio.Lock`` alone queues only one process's jobs,
     so the other process reached the ledger's busy check and failed its task.
-    This holds the in-process lock (FIFO within a process) AND an exclusive
-    ``flock`` on ``<lock_dir>/fly-login-<provider>.lock`` (across processes).
+    This holds the in-process lock AND an exclusive ``flock`` on every file
+    ``login_lock_names`` names for the machine (across processes), taken in
+    that order and released in reverse. The legacy machine (the first one
+    configured) takes the provider-wide ``fly-login-<provider>.lock`` that
+    processes from before several machines per provider lock, then its own
+    ``fly-login-<provider>-<machine>.lock``; every other machine takes only
+    its own file. So an older process and a newer one exclude each other on
+    the legacy machine without a coordinated restart, and a process bound to
+    one machine and one bound to a list naming it still exclude each other.
 
     A waiting lens review is served before any waiting build, in any process.
     While it waits, a review holds a SHARED ``flock`` on
@@ -3412,13 +3451,15 @@ class _CrossProcessLoginLock:
     wait, up to ``LOGIN_REVIEW_YIELD_MAX_SECONDS``.
     """
 
-    def __init__(self, provider: str, lock_dir: Path):
+    def __init__(self, provider: str, lock_dir: Path, machine_id: str, *, legacy: bool = True):
         self.provider = provider
         self.lock_dir = Path(lock_dir)
-        self.path = self.lock_dir / f"fly-login-{provider}.lock"
+        self.paths = tuple(self.lock_dir / name
+                           for name in login_lock_names(provider, machine_id, legacy=legacy))
+        self.path = self.paths[-1]  # the machine's own file
         self.review_path = self.lock_dir / f"fly-login-{provider}.review-waiting.lock"
         self._local = asyncio.Lock()
-        self._fd: int | None = None
+        self._fd: list[int] | None = None  # held descriptors, in acquisition order
         self._reviews_waiting = 0  # lens reviews in THIS process waiting
 
     def locked(self) -> bool:
@@ -3429,19 +3470,44 @@ class _CrossProcessLoginLock:
         """Whether the file is held while this lock has no local holder."""
         if self._fd is not None:
             return False
-        fd = self._open(self.path)
+        fds = self._open_all()
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._flock_all(fds)
                 return False
             except BlockingIOError:
                 return True
         finally:
-            os.close(fd)
+            _close_all(fds)
 
     def _open(self, path: Path) -> int:
         self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def _open_all(self) -> list[int]:
+        """One descriptor per lock file, in order; none left open on error."""
+        fds: list[int] = []
+        try:
+            for path in self.paths:
+                fds.append(self._open(path))
+        except BaseException:
+            _close_all(fds)
+            raise
+        return fds
+
+    @staticmethod
+    def _flock_all(fds: list[int]) -> None:
+        """Take every file exclusively without waiting, in order. Raises
+        ``BlockingIOError`` when one is held; on that or any other error the
+        ones already taken are released in reverse order first."""
+        taken: list[int] = []
+        try:
+            for fd in fds:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                taken.append(fd)
+        except BaseException:
+            _unlock_all(taken)
+            raise
 
     def review_waiting(self) -> bool:
         """True while a lens review in any process waits for this machine.
@@ -3514,11 +3580,31 @@ class _CrossProcessLoginLock:
         self._fd = fd
         return True
 
-    async def _acquire_both(self, loop, deadline: float | None, review: bool) -> int:
+    async def try_acquire(self, *, review: bool = False) -> bool:
+        """Take an idle machine immediately, leaving no lock on failure."""
+        if self._local.locked() or (not review and self.review_waiting()):
+            return False
+        await self._local.acquire()
+        fds: list[int] = []
+        try:
+            fds = self._open_all()
+            self._flock_all(fds)
+        except BlockingIOError:
+            _close_all(fds)
+            self._local.release()
+            return False
+        except BaseException:
+            _close_all(fds)
+            self._local.release()
+            raise
+        self._fd = fds
+        return True
+
+    async def _acquire_both(self, loop, deadline: float | None, review: bool) -> list[int]:
         await self._acquire_local(loop, deadline)
         holding_local = True
         try:
-            fd = self._open(self.path)
+            fd = self._open_all()
             try:
                 credited = 0.0
                 while True:
@@ -3527,8 +3613,8 @@ class _CrossProcessLoginLock:
                         # Stand aside. Is the machine free right now? Then this
                         # wait is the review's turn, not this build's queue time.
                         try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            self._flock_all(fd)
+                            _unlock_all(fd)
                             free = True
                         except BlockingIOError:
                             free = False
@@ -3557,7 +3643,7 @@ class _CrossProcessLoginLock:
                             holding_local = True
                         continue
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self._flock_all(fd)
                         break
                     except BlockingIOError:
                         pass
@@ -3567,7 +3653,7 @@ class _CrossProcessLoginLock:
                         wait = min(wait, remaining)
                     await asyncio.sleep(wait)
             except BaseException:
-                os.close(fd)
+                _close_all(fd)
                 raise
         except BaseException:
             if holding_local:
@@ -3583,40 +3669,150 @@ class _CrossProcessLoginLock:
         if self.locked():
             yield False
             return
-        self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fds = self._open_all()
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._flock_all(fds)
                 idle = True
             except BlockingIOError:
                 idle = False
             yield idle
         finally:
-            os.close(fd)  # closing the descriptor releases the lock
+            _close_all(fds)  # closing the descriptors releases the locks
 
     def release(self) -> None:
-        fd, self._fd = self._fd, None
+        fds, self._fd = self._fd, None
         try:
-            if fd is not None:
+            if fds is not None:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _unlock_all(fds)
                 finally:
-                    os.close(fd)
+                    _close_all(fds)
         finally:
             self._local.release()
 
 
-_LOGIN_LOCKS: dict[tuple[str, Path], _CrossProcessLoginLock] = {}
+def _unlock_all(fds: list[int]) -> None:
+    """Release every lock in reverse acquisition order, each one attempted."""
+    errors: list[BaseException] = []
+    for fd in reversed(fds):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BaseException as exc:  # noqa: BLE001 — the rest are still released
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
-def _login_lock(provider: str, lock_dir: Path) -> _CrossProcessLoginLock:
-    """One lock per provider (and ledger directory) per process."""
-    key = (provider, Path(lock_dir))
+def _close_all(fds: list[int]) -> None:
+    """Close every descriptor in reverse order (closing also drops its lock)."""
+    errors: list[BaseException] = []
+    for fd in reversed(fds):
+        try:
+            os.close(fd)
+        except BaseException as exc:  # noqa: BLE001 — the rest are still closed
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
+_LOGIN_LOCKS: dict[tuple[str, str, Path, bool], _CrossProcessLoginLock] = {}
+_LOGIN_QUEUES: dict[tuple[str, Path], asyncio.Lock] = {}
+_LOGIN_WAITERS: dict[tuple[str, Path], list[tuple[object, bool]]] = {}
+
+
+def legacy_login_lock_name(provider: str) -> str:
+    """The provider-wide lock file every release before several machines per
+    provider locks for its one login machine. Never rename it: an older
+    process still running locks exactly this file."""
+    return f"fly-login-{provider}.lock"
+
+
+def legacy_login_machine(value: str | tuple[str, ...]) -> str:
+    """The machine an older process knows about: the single ``MACHINE_ID``
+    setting, or the first listed machine (the two settings cannot both be
+    set, so a provider moving to a list puts its old machine first)."""
+    return login_machine_ids(value)[0]
+
+
+def login_lock_names(provider: str, machine_id: str, *, legacy: bool) -> tuple[str, ...]:
+    """Every lock file for one login machine, in acquisition order. The ONE
+    place a login lock name is derived, for every binding shape and every
+    consumer.
+
+    The legacy machine (*legacy*: it is ``legacy_login_machine`` of the
+    binding) first takes ``legacy_login_lock_name``, the provider-wide file
+    and ``flock`` primitive older processes use, then its own per-machine
+    file; any other machine takes only its own file. So an older process and
+    a newer one exclude each other on the legacy machine, and processes bound
+    to one machine or to a list naming it exclude each other through the
+    per-machine file. The other machines are known only to newer processes."""
+    if not machine_id:
+        raise ValueError(f"no login machine id for {provider}")
+    own = f"fly-login-{provider}-{machine_id}.lock"
+    return (legacy_login_lock_name(provider), own) if legacy else (own,)
+
+
+def _login_lock(provider: str, lock_dir: Path, machine_id: str,
+                *, legacy: bool) -> _CrossProcessLoginLock:  # fmt: skip
+    """One lock per provider, machine, legacy role and ledger directory per process."""
+    key = (provider, machine_id, Path(lock_dir), legacy)
     lock = _LOGIN_LOCKS.get(key)
     if lock is None:
-        lock = _LOGIN_LOCKS[key] = _CrossProcessLoginLock(provider, Path(lock_dir))
+        lock = _LOGIN_LOCKS[key] = _CrossProcessLoginLock(
+            provider, Path(lock_dir), machine_id, legacy=legacy)
     return lock
+
+
+def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _CrossProcessLoginLock:
+    """The lock for *machine_id* as *config* binds it to *provider*."""
+    legacy = machine_id == legacy_login_machine(config.login_machines[provider])
+    return _login_lock(provider, config.ledger_path.parent, machine_id, legacy=legacy)
+
+
+async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
+                            timeout: float, *, review: bool) -> tuple[str, _CrossProcessLoginLock]:
+    """Queue FIFO locally and take the first unlocked machine across processes."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    key = (provider, Path(lock_dir))
+    if key not in _LOGIN_QUEUES:
+        _LOGIN_QUEUES[key] = asyncio.Lock()
+    queue = _LOGIN_QUEUES[key]
+    locks = [_login_lock(provider, lock_dir, mid, legacy=mid == machine_ids[0])
+             for mid in machine_ids]
+    if len(locks) == 1:
+        await locks[0].acquire(timeout=timeout, review=review)
+        return machine_ids[0], locks[0]
+    ticket = object()
+    if key not in _LOGIN_WAITERS:
+        _LOGIN_WAITERS[key] = []
+    waiters = _LOGIN_WAITERS[key]
+    waiters.append((ticket, review))
+    marker = None
+    try:
+        if review:
+            marker = await locks[0]._mark_review_waiting(loop, deadline)
+            locks[0]._reviews_waiting += 1
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            async with asyncio.timeout(remaining):
+                async with queue:
+                    turn = next((token for token, priority in waiters if priority),
+                                waiters[0][0])
+                    if ticket is turn and (review or not locks[0].review_waiting()):
+                        for mid, lock in zip(machine_ids, locks):
+                            if await lock.try_acquire(review=review):
+                                return mid, lock
+            await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
+                                    LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
+    finally:
+        waiters.remove((ticket, review))
+        if marker is not None:
+            locks[0]._reviews_waiting -= 1
+            os.close(marker)
 
 
 TRUNCATION_MARKER = (
@@ -4084,7 +4280,10 @@ class FlyExecutor:
             # The deadline the token's life was checked against (#1469).
             max_run = int(delivery_run_seconds(job.timeout))
         if job.login:
-            lock = _login_lock(job.provider, self.config.ledger_path.parent)
+            machine_ids = login_machine_ids(self.config.login_machines[job.provider])
+            # Queue status reads the first machine's lock; the acquire below
+            # takes whichever configured machine is free first.
+            lock = _config_login_lock(self.config, job.provider, machine_ids[0])
             queue_wait = self.config.queue_max_wait_seconds
             if job.delivery is not None:
                 queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
@@ -4109,8 +4308,11 @@ class FlyExecutor:
                 # every process (a build that stands aside for a review queued
                 # in THIS process rejoins the back of this process's queue).
                 # Queue time does not count against the dispatch timeout.
-                await lock.acquire(timeout=max(0.0, queue_wait - (self._clock() - entered)),
-                                   review=is_lens_review_role(job.role))
+                login_id, lock = await _first_free_login(
+                    job.provider, machine_ids, self.config.ledger_path.parent,
+                    max(0.0, queue_wait - (self._clock() - entered)),
+                    review=is_lens_review_role(job.role))
+                job.machine_id = login_id
             except asyncio.TimeoutError:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
@@ -4178,7 +4380,7 @@ class FlyExecutor:
         async with self._admission() as pause:
             self._refuse_if_halted(job)  # before the reservation
             # build_job refused a login provider with no machine configured.
-            login_id = self.config.login_machines[job.provider] if job.login else ""
+            login_id = login_id if job.login else ""
             self.ledger.reserve(self.config, run_id=job.run_id, owner=self.instance_id,
                                 max_run_seconds=max_run, login=job.login, machine_id=login_id,
                                 now=self._clock(), provider=job.provider,
@@ -4197,6 +4399,7 @@ class FlyExecutor:
                         pre = await self._settle_login_machine(pre)
                     if pre is None:
                         raise FlyApiError(404, f"{job.provider} login machine not found")
+                    await self._refuse_shared_login_volume(login_id, pre)
                     self._refuse_unless_free(pre, job)
                     self._refuse_if_halted(job)
                     nonce, expires = await self._acquire_lease(login_id, job, deadline)
@@ -4253,6 +4456,37 @@ class FlyExecutor:
                 f"{exc}); nothing was changed",
                 _render_wall(self._clock() + 300),
             ) from None
+
+    async def _refuse_shared_login_volume(self, machine_id: str, machine: dict) -> None:
+        """Never admit a job while ANY two configured login machines (of any
+        provider, the selected one included or not) mount the same volume.
+
+        Every configured machine is read and every pair compared, not only
+        the selected machine against its peers. A record that cannot be read,
+        is absent, or is not the shape expected is treated as possibly
+        shared: admission is refused, naming the machine and the reason."""
+        ids = sorted(configured_login_ids(self.config) | {machine_id})
+        owner: dict[str, str] = {}
+        for mid in ids:
+            if mid == machine_id:
+                record = machine
+            else:
+                try:
+                    record = await self.client.get(mid)
+                except FlyPausedError:
+                    raise  # a pause, not a refusal: run() reports it as one
+                except (FlyApiError, httpx.HTTPError) as exc:
+                    raise FlyRefusal(
+                        f"configured login machine {mid} could not be read "
+                        f"({type(exc).__name__}); treated as sharing a volume", "",
+                    ) from None
+            for volume in _login_machine_volumes(mid, record):
+                if volume in owner:
+                    raise FlyRefusal(
+                        f"listed login machines share a volume "
+                        f"({owner[volume]} and {mid})", "",
+                    )
+                owner[volume] = mid
 
     def _refuse_unless_free(self, machine: dict, job: FlyJob) -> None:
         refusal = _login_admission_refusal(machine, job.run_id)
@@ -4535,7 +4769,7 @@ class FlyExecutor:
         if (self._clock() if now is None else now) >= deadline:
             # Every caller is a login claim, so the provider has a login
             # machine; an absent one is named as absent, not as a machine.
-            machine_id = self.config.login_machines.get(job.provider)
+            machine_id = job.machine_id
             reason = f" (last claim attempt: reason {label})" if label else ""
             raise self._claim_refusal_class(label)(
                 f"{job.provider} login machine claim reached the run's deadline before "
@@ -4592,6 +4826,8 @@ class FlyExecutor:
             machine = await read()
         if machine is None:
             raise FlyApiError(404, f"{job.provider} login machine not found")
+        # The config written below carries these mounts: check them again.
+        await self._refuse_shared_login_volume(machine_id, machine)
         self._refuse_unless_free(machine, job)
         cfg = copy.deepcopy(machine["config"])
         cfg["image"] = self.config.image
@@ -5018,7 +5254,7 @@ class FlyExecutor:
         machine_id = entry["machine_id"] if "machine_id" in entry else ""
         # A machine configured as a login machine is one, whatever the entry
         # says: a login machine is never destroyed.
-        login = entry["login"] or machine_id in set(self.config.login_machines.values())
+        login = entry["login"] or machine_id in configured_login_ids(self.config)
         nonce = entry["lease_nonce"] if "lease_nonce" in entry else ""
         if machine_id:
             verdict = await self._ownership(machine_id, run_id, login=login)
@@ -5135,7 +5371,7 @@ class FlyExecutor:
         except Exception as exc:  # noqa: BLE001 — unknown state keeps the reservation
             log.warning(f"[fly] could not list machines to find run {run_id}: {exc}")
             return False
-        login_ids = set(self.config.login_machines.values())
+        login_ids = configured_login_ids(self.config)
         found = [
             m["id"] for m in machines
             if _machine_run_id(m) == run_id and m["state"] != "destroyed"
@@ -5301,9 +5537,10 @@ class FlyExecutor:
             entry = fresh["in_flight"][run_id]
             if not self._reapable(run_id, entry, now, fresh["owners"]):
                 continue
-            provider = next((p for p, m in self.config.login_machines.items()
-                             if m == entry.get("machine_id")), "")  # fmt: skip
-            if provider and _login_lock(provider, self.config.ledger_path.parent).locked():
+            provider = next((p for p, ids in self.config.login_machines.items()
+                             if entry.get("machine_id") in login_machine_ids(ids)), "")  # fmt: skip
+            if provider and _config_login_lock(self.config, provider,
+                                               entry["machine_id"]).locked():
                 continue  # a job holds that machine; its launch reconciles first
             if await self._settle_locked(run_id):  # admission is held
                 settled.append(run_id)
@@ -5312,7 +5549,7 @@ class FlyExecutor:
         # Every reservation naming a machine claims it (the snapshot is
         # validated as a whole, so every reservation is readable here).
         tracked_machines = {e["machine_id"] for e in current.values() if "machine_id" in e}
-        login_ids = set(self.config.login_machines.values())
+        login_ids = configured_login_ids(self.config)
         for machine in machines:
             mid = machine["id"]
             run_id = _machine_run_id(machine)
@@ -5338,12 +5575,13 @@ class FlyExecutor:
     async def _clear_orphan_login_configs(self) -> None:
         """Clear a job config that a login machine holds with no owner, so it
         does not refuse every later run. The caller holds the admission lock."""
-        for provider, machine_id in self.config.login_machines.items():
-            try:
-                await self._clear_orphan_login_config(provider, machine_id)
-            except Exception as exc:  # noqa: BLE001 — unknown ownership: left alone
-                log.warning(f"[fly] could not check the {provider} login machine for an "
-                            f"orphaned job config: {type(exc).__name__}")
+        for provider, ids in self.config.login_machines.items():
+            for machine_id in login_machine_ids(ids):
+                try:
+                    await self._clear_orphan_login_config(provider, machine_id)
+                except Exception as exc:  # noqa: BLE001 — unknown ownership: left alone
+                    log.warning(f"[fly] could not check the {provider} login machine for an "
+                                f"orphaned job config: {type(exc).__name__}")
 
     async def _clear_orphan_login_config(self, provider: str, machine_id: str) -> None:
         """One machine's orphaned job config, cleared only when ALL of these
@@ -5363,7 +5601,8 @@ class FlyExecutor:
 
         The clear itself is ``_scrub_login_machine``: re-read under the lease,
         the same run only, version-checked, and read back."""
-        with _login_lock(provider, self.config.ledger_path.parent).held_if_idle() as idle:
+        lock = _config_login_lock(self.config, provider, machine_id)
+        with lock.held_if_idle() as idle:
             if not idle:
                 return
             machine = await self.client.get(machine_id)
@@ -5423,9 +5662,10 @@ class FlyExecutor:
                     continue
                 if not self._reapable(run_id, entry, now, fresh["owners"]):
                     continue
-                provider = next((p for p, m in self.config.login_machines.items()
-                                 if m == entry.get("machine_id")), "")  # fmt: skip
-                if provider and _login_lock(provider, self.config.ledger_path.parent).locked():
+                provider = next((p for p, ids in self.config.login_machines.items()
+                                 if entry.get("machine_id") in login_machine_ids(ids)), "")  # fmt: skip
+                if provider and _config_login_lock(self.config, provider,
+                                                   entry["machine_id"]).locked():
                     continue  # a job holds that machine; its launch reconciles first
                 if await self._settle_locked(run_id):  # admission is held
                     settled.append(run_id)
@@ -5499,6 +5739,34 @@ def _start_not_ready(exc: "FlyApiError") -> bool:
 
 def _lease_description(run_id: str) -> str:
     return f"ateles-fly-runner {run_id}"
+
+
+def _login_machine_volumes(machine_id: str, record: object) -> set[str]:
+    """The volumes a configured login machine mounts. A record that is
+    absent, of another machine, or not readable as mounts raises FlyRefusal:
+    an unknown is never "shares nothing"."""
+    if record is None:
+        raise FlyRefusal(f"configured login machine {machine_id} is absent; "
+                         f"treated as sharing a volume", "")
+    if not isinstance(record, dict) or "id" not in record:
+        raise FlyRefusal(f"configured login machine {machine_id} answered with a "
+                         f"record with no machine id; treated as sharing a volume", "")
+    if record["id"] != machine_id:
+        raise FlyRefusal(f"configured login machine {machine_id} answered with an "
+                         f"unexpected record; treated as sharing a volume", "")
+    config = record.get("config")
+    if not isinstance(config, dict):
+        raise FlyRefusal(f"configured login machine {machine_id} has no readable "
+                         f"configuration; treated as sharing a volume", "")
+    if "mounts" not in config:
+        return set()  # a machine with no mounts shares no volume
+    mounts = config["mounts"]
+    if not isinstance(mounts, list) or any(
+            not isinstance(m, dict) or not isinstance(m.get("volume"), str)
+            or not m["volume"] for m in mounts):
+        raise FlyRefusal(f"configured login machine {machine_id} volume mounts are "
+                         f"unreadable; treated as sharing a volume", "")
+    return {m["volume"] for m in mounts}
 
 
 def _login_machine_problem(machine: dict) -> str:
