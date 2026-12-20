@@ -10,6 +10,7 @@ Every reading here is synthetic and generated in this file.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -300,3 +301,148 @@ def test_zone_has_no_default():
     for name in ("", "Not/AZone"):
         with pytest.raises(wm.MappingError):
             wm.zone(name)
+
+
+# ── workouts and sleep ───────────────────────────────────────────────────────
+
+
+def _offset(stamp: str) -> int:
+    return int(datetime.fromisoformat(stamp).timestamp())
+
+
+def test_api_and_csv_give_same_keys_and_values_for_overlapping_workouts_and_nights():
+    start = datetime(2026, 3, 1, 7, 0, tzinfo=UTC)  # 08:00 local (UTC+1 in winter)
+    api_workout = {
+        "category": 1,
+        "startdate": _epoch(start),
+        "enddate": _epoch(start.replace(minute=45)),
+        "data": {"calories": 120.5, "steps": 4100, "distance": 3200.0, "unknown_field": 7},
+    }
+    csv_workout = {
+        "from": "2026-03-01T08:00:00+01:00",
+        "to": "2026-03-01T08:45:00+01:00",
+        "Activity type": "Walk",
+        "Data": json.dumps({"calories": 120.5, "steps": 4100, "distance": 3200}),
+    }
+    assert wm.activity_from_api(api_workout, TZ) == wm.activity_from_csv(csv_workout, TZ)
+
+    api_night = {
+        "startdate": _epoch(datetime(2026, 2, 28, 22, 30, tzinfo=UTC)),
+        "enddate": _epoch(datetime(2026, 3, 1, 6, 15, tzinfo=UTC)),
+        "data": {"lightsleepduration": 14400, "deepsleepduration": 5400, "remsleepduration": 6000,
+                 "wakeupduration": 900, "wakeupcount": 2, "hr_average": 54, "hr_min": 48, "hr_max": 70},
+    }
+    csv_night = {
+        "from": "2026-02-28T23:30:00+01:00",
+        "to": "2026-03-01T07:15:00+01:00",
+        "light (s)": "14400", "deep (s)": "5400", "rem (s)": "6000", "awake (s)": "900",
+        "wake up": "2", "Average heart rate": "54", "Heart rate (min)": "48", "Heart rate (max)": "70",
+        "Snoring (s)": "",
+    }
+    assert wm.sleep_from_api(api_night, TZ) == wm.sleep_from_csv(csv_night, TZ)
+
+
+# Synthetic stored values; the second and third of each cross a daylight-saving change.
+STORED_ACTIVITY = [
+    "withings:activity:2026-01-10T08:00:00+01:00|2026-01-10T08:45:00+01:00|Walk",
+    "withings:activity:2026-03-29T01:30:00+01:00|2026-03-29T03:30:00+02:00|Run",
+    "withings:activity:2026-10-25T02:30:00+02:00|2026-10-25T02:30:00+01:00|Walk",
+]
+STORED_SLEEP = [
+    "withings:sleep:2026-01-09T23:30:00+01:00|2026-01-10T07:15:00+01:00",
+    "withings:sleep:2026-03-28T23:30:00+01:00|2026-03-29T07:15:00+02:00",
+    "withings:sleep:2026-10-24T23:30:00+02:00|2026-10-25T07:15:00+01:00",
+]
+
+
+@pytest.mark.parametrize("stored", STORED_ACTIVITY)
+def test_activity_key_round_trips_from_stored_shape(stored):
+    start, end, activity = stored.removeprefix("withings:activity:").split("|")
+    category = {v: k for k, v in wm.WORKOUT_CATEGORIES.items()}[activity]
+    workout = {"category": category, "startdate": _offset(start), "enddate": _offset(end), "data": {}}
+    assert wm.activity_from_api(workout, TZ)["record_key"] == stored
+
+
+@pytest.mark.parametrize("stored", STORED_SLEEP)
+def test_sleep_key_round_trips_from_stored_shape(stored):
+    start, end = stored.removeprefix("withings:sleep:").split("|")
+    night = {"startdate": _offset(start), "enddate": _offset(end), "data": {}}
+    assert wm.sleep_from_api(night, TZ)["record_key"] == stored
+
+
+def test_unknown_workout_category_keeps_its_id_in_the_key():
+    workout = {"category": 999, "startdate": DATE, "enddate": DATE + 60, "data": {}}
+    assert wm.activity_from_api(workout, TZ)["record_key"].endswith("|category-999")
+
+
+def _workout(**overrides: Any) -> dict[str, Any]:
+    workout: dict[str, Any] = {"category": 1, "startdate": DATE, "enddate": DATE + 3600, "data": {"steps": 10}}
+    workout.update(overrides)
+    return workout
+
+
+def _night(**overrides: Any) -> dict[str, Any]:
+    night: dict[str, Any] = {"startdate": DATE, "enddate": DATE + 28800, "data": {"hr_average": 55}}
+    night.update(overrides)
+    return night
+
+
+# One unreadable shape per case. Each must raise; none may map as "no values".
+UNREADABLE_SERIES_RECORDS = {
+    "record not an object": lambda make: ["night"],
+    "data missing": lambda make: _without(make(), "data"),
+    "data null": lambda make: make(data=None),
+    "data a list": lambda make: make(data=[["steps", 10]]),
+    "data a string": lambda make: make(data="{}"),
+    "data a boolean": lambda make: make(data=False),
+    "startdate missing": lambda make: _without(make(), "startdate"),
+    "startdate a boolean": lambda make: make(startdate=True),
+    "startdate a string": lambda make: make(startdate=str(DATE)),
+    "enddate a float": lambda make: make(enddate=float(DATE + 60)),
+    "enddate before startdate": lambda make: make(enddate=DATE - 1),
+    "startdate out of range": lambda make: make(startdate=0),
+    "value a boolean": lambda make: make(data={"steps": True, "hr_average": True}),
+    "value not numeric": lambda make: make(data={"steps": "many", "hr_average": "fast"}),
+}
+
+
+@pytest.mark.parametrize("case", UNREADABLE_SERIES_RECORDS.values(), ids=UNREADABLE_SERIES_RECORDS.keys())
+@pytest.mark.parametrize("builder,make", [(wm.activity_from_api, _workout), (wm.sleep_from_api, _night)],
+                         ids=["workout", "night"])
+def test_unreadable_workout_or_night_raises_a_mapping_error(case, builder, make):
+    with pytest.raises(wm.MappingError):
+        builder(case(make), TZ)
+
+
+@pytest.mark.parametrize("category", list(BAD_INTEGERS.values()) + [...], ids=list(BAD_INTEGERS) + ["missing"])
+def test_workout_category_must_be_a_plain_integer(category):
+    workout = _without(_workout(), "category") if category is ... else _workout(category=category)
+    with pytest.raises(wm.MappingError):
+        wm.activity_from_api(workout, TZ)
+
+
+@pytest.mark.parametrize("records", [None, {"startdate": DATE}, "[]"], ids=["null", "an object", "a string"])
+@pytest.mark.parametrize("page_mapper", [wm.activities_from_api, wm.sleeps_from_api], ids=["workouts", "nights"])
+def test_workout_or_night_list_that_is_not_a_list_is_unreadable(records, page_mapper):
+    with pytest.raises(wm.MappingError):
+        page_mapper(records, TZ)
+
+
+@pytest.mark.parametrize("page_mapper,make", [(wm.activities_from_api, _workout), (wm.sleeps_from_api, _night)],
+                         ids=["workouts", "nights"])
+def test_one_unreadable_record_maps_nothing_from_the_list(page_mapper, make):
+    with pytest.raises(wm.MappingError):
+        page_mapper([make(), make(data=None), make()], TZ)
+
+
+def test_empty_data_container_and_empty_list_are_genuinely_empty():
+    assert wm.activities_from_api([], TZ) == [] and wm.sleeps_from_api([], TZ) == []
+    row = wm.sleep_from_api(_night(data={}), TZ)
+    assert set(row) == {"entity_type", "record_key", "source", "start", "end"}
+
+
+def test_csv_activity_data_column_that_is_not_an_object_is_unreadable():
+    row = {"from": "2026-03-01T08:00:00+01:00", "to": "2026-03-01T08:45:00+01:00",
+           "Activity type": "Walk", "Data": "[1, 2]"}
+    with pytest.raises(wm.MappingError):
+        wm.activity_from_csv(row, TZ)

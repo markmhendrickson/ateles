@@ -1,4 +1,4 @@
-"""Fixture tests for the daily Withings scale import (execution/daemons/health-import/).
+"""Fixture tests for the daily Withings import (scale, workouts, sleep) (execution/daemons/health-import/).
 
 They live here, not beside the job, so the existing ``execution/scripts`` CI
 step runs them. The job's folder name has a hyphen, so its modules are loaded
@@ -75,8 +75,8 @@ def _epoch(dt: datetime) -> int:
 
 
 def api_payload(days: int = DAYS, end: datetime = NOW) -> dict[str, Any]:
-    """Synthetic API-shaped data: one scale reading per day."""
-    groups = []
+    """Synthetic API-shaped data: one scale reading, workout and night per day."""
+    groups, workouts, sleep = [], [], []
     for i in range(days):
         day = (end - timedelta(days=days - i)).replace(hour=7, minute=30, second=0, microsecond=0)
         groups.append(
@@ -91,7 +91,22 @@ def api_payload(days: int = DAYS, end: datetime = NOW) -> dict[str, Any]:
                 ],
             }
         )
-    return {"measuregrps": groups}
+        workouts.append(
+            {
+                "category": 1,
+                "startdate": _epoch(day + timedelta(hours=10)),
+                "enddate": _epoch(day + timedelta(hours=11)),
+                "data": {"calories": 100.5 + i, "steps": 3000 + i, "distance": 2000.0 + i},
+            }
+        )
+        sleep.append(
+            {
+                "startdate": _epoch(day - timedelta(hours=8)),
+                "enddate": _epoch(day - timedelta(minutes=30)),
+                "data": {"lightsleepduration": 14000 + i, "deepsleepduration": 5000, "hr_average": 55},
+            }
+        )
+    return {"measuregrps": groups, "workouts": workouts, "sleep": sleep}
 
 
 class FakeNeotoma:
@@ -176,7 +191,7 @@ class FakeAlerter:
 
 
 class FakeWithings:
-    """Fake transport: a token endpoint that rotates, and the scale endpoint."""
+    """Fake transport: a token endpoint that rotates, and the scale, workout and sleep endpoints."""
 
     def __init__(self, payload: dict[str, Any], token_file: Path | None = None, refresh_ok: bool = True,
                  secret_tag: str = "") -> None:
@@ -212,6 +227,10 @@ class FakeWithings:
             self.tokens_on_disk_at_first_data_call = json.loads(self.token_file.read_text())
         if url == hi.MEASURE_URL and params.get("action") == "getmeas":
             return {"status": 0, "body": {"measuregrps": self.payload["measuregrps"], "more": 0}}
+        if url == hi.WORKOUTS_URL and params.get("action") == "getworkouts":
+            return {"status": 0, "body": {"series": self.payload.get("workouts", []), "more": False}}
+        if url == hi.SLEEP_URL and params.get("action") == "getsummary":
+            return {"status": 0, "body": {"series": self.payload.get("sleep", []), "more": False}}
         raise AssertionError("unexpected endpoint")
 
 
@@ -256,7 +275,12 @@ def unique_rows(payload: dict[str, Any]) -> int:
 def test_record_key_formats():
     rows = hi.rows_from_api(api_payload(days=1), TZ).rows
     by_type = {r["entity_type"]: r for r in rows}
-    assert set(by_type) == {wm.SUMMARY, wm.BODY}
+    assert set(by_type) == {wm.EXERCISE, wm.SLEEP, wm.SUMMARY, wm.BODY}
+    assert by_type[wm.EXERCISE]["record_key"].startswith("withings:activity:")
+    assert by_type[wm.EXERCISE]["record_key"].count("|") == 2
+    assert by_type[wm.EXERCISE]["record_key"].endswith("|Walk")
+    assert by_type[wm.SLEEP]["record_key"].startswith("withings:sleep:")
+    assert by_type[wm.SLEEP]["record_key"].count("|") == 1
     assert by_type[wm.SUMMARY]["record_key"].startswith("withings:other:")
     body = by_type[wm.BODY]
     assert "record_key" not in body
@@ -274,7 +298,7 @@ def test_run_reports_mapping_skips_separately_from_existing_rows(tmp_path, capsy
     env = make_env(tmp_path, None, transport=api, fixture=fixture)
     assert hi.run(env, dry_run=True) == 0
     out = capsys.readouterr().out
-    assert "rows_read=2" in out
+    assert "rows_read=4" in out  # scale summary + body, one workout, one night
     assert "rows_skipped=0" in out
     assert "objective_groups_skipped=1" in out
     assert "unknown_measures_skipped=1" in out
@@ -624,7 +648,7 @@ def test_later_runs_ask_withings_for_updates_since_last_success(tmp_path):
     second = Recording(api_payload(days=2))
     assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=second, now=later), dry_run=False) == 0
     expected = int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
-    assert [p.get("lastupdate") for p in second.params] == [expected]
+    assert [p.get("lastupdate") for p in second.params] == [expected] * 3  # scale, workouts, sleep
 
 
 def test_unexpected_error_is_counted_and_logged_by_type_only(tmp_path, capsys):
@@ -648,7 +672,9 @@ def test_scale_groups_with_the_same_timestamp_are_merged():
         "measuregrps": [
             {"date": stamp, "category": 1, "measures": [{"type": 1, "value": 70000, "unit": -3}]},
             {"date": stamp, "category": 1, "measures": [{"type": 8, "value": 1500, "unit": -2}]},
-        ]
+        ],
+        "workouts": [],
+        "sleep": [],
     }
     batches = hi.make_batches(hi.rows_from_api(payload, TZ).rows)
     rows = [r for b in batches for r in b]
@@ -884,7 +910,7 @@ def test_paged_read_follows_the_offset_to_the_final_page(tmp_path):
     api = ScalePages({}, [_page(groups[:2], more=1, offset=2), _page(groups[2:], more=0, offset=0)])
     client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
                                clock=lambda: NOW, seed_refresh_token="seed")
-    assert client.fetch(NOW.date(), NOW) == {"measuregrps": groups}
+    assert client.fetch(NOW.date(), NOW) == {"measuregrps": groups, "workouts": [], "sleep": []}
     assert api.offsets == [None, 2]
 
 
@@ -894,6 +920,159 @@ def test_genuinely_empty_withings_page_counts_as_empty(tmp_path):
     assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 0
     assert neo.rows == {}
     assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())
+
+
+# F. Workouts and sleep: every unreadable response refuses the run and moves no checkpoint.
+
+
+class SeriesPages(FakeWithings):
+    """Answers one series endpoint (workouts or sleep) with scripted responses; the rest as usual."""
+
+    def __init__(self, payload, action, responses):
+        super().__init__(payload)
+        self.action = action
+        self.responses = list(responses)
+        self.offsets: list[Any] = []
+
+    def __call__(self, url, params, headers):
+        if url != hi.TOKEN_URL and params.get("action") == self.action:
+            self.data_calls += 1
+            self.offsets.append(params.get("offset"))
+            return self.responses.pop(0)
+        return super().__call__(url, params, headers)
+
+
+SERIES_ACTIONS = {"workouts": "getworkouts", "sleep": "getsummary"}
+
+
+def _series_page(records, **extra):
+    return {"status": 0, "body": {"series": records, **extra}}
+
+
+def _series(kind: str, days: int = 3) -> list[dict[str, Any]]:
+    return api_payload(days=days, end=LATER)[kind]
+
+
+def _with(kind: str, index: int, **changes: Any) -> list[dict[str, Any]]:
+    """The kind's records, with record ``index`` changed (a value of ``...`` removes the key)."""
+    records = _series(kind)
+    record = dict(records[index])
+    for key, value in changes.items():
+        if value is ...:
+            record.pop(key, None)
+        else:
+            record[key] = value
+    records[index] = record
+    return records
+
+
+def _unreadable_series_cases() -> dict[str, tuple[str, list[dict[str, Any]], str]]:
+    """id -> (kind, scripted responses, the failure reason the run reports)."""
+    cases: dict[str, tuple[str, list[dict[str, Any]], str]] = {}
+    for kind in SERIES_ACTIONS:
+        read, mapped = "withings read failed", "mapping failed"
+        pages = {
+            # Response body and record list.
+            "body missing": ([{"status": 0}], read),
+            "body not an object": ([{"status": 0, "body": ["series"]}], read),
+            "records missing": ([{"status": 0, "body": {"more": False}}], read),
+            "records null": ([_series_page(None, more=False)], read),
+            "records not a list": ([_series_page({"startdate": 1}, more=False)], read),
+            "record not an object": ([_series_page(["night"], more=False)], read),
+            # Pagination marker: Withings documents ``more`` as a boolean here.
+            "more missing": ([_series_page(_series(kind))], read),
+            "more null": ([_series_page(_series(kind), more=None)], read),
+            "more a string": ([_series_page(_series(kind), more="false")], read),
+            "more an integer": ([_series_page(_series(kind), more=0)], read),
+            "next offset missing": ([_series_page(_series(kind), more=True)], read),
+            "next offset a string": ([_series_page(_series(kind), more=True, offset="3")], read),
+            "next offset not advancing": ([_series_page(_series(kind), more=True, offset=0)], read),
+            "second page more missing": (
+                [_series_page(_series(kind), more=True, offset=3), _series_page([])], read),
+            "second page records missing": (
+                [_series_page(_series(kind), more=True, offset=3), {"status": 0, "body": {"more": False}}], read),
+            # Data container of one record.
+            "data missing": ([_series_page(_with(kind, 1, data=...), more=False)], mapped),
+            "data null": ([_series_page(_with(kind, 1, data=None), more=False)], mapped),
+            "data a list": ([_series_page(_with(kind, 1, data=[["calories", 1]]), more=False)], mapped),
+            "data a string": ([_series_page(_with(kind, 1, data="{}"), more=False)], mapped),
+            # Span of one record.
+            "startdate missing": ([_series_page(_with(kind, 1, startdate=...), more=False)], mapped),
+            "enddate a string": ([_series_page(_with(kind, 1, enddate="1773900000"), more=False)], mapped),
+        }
+        if kind == "workouts":
+            pages["category a string"] = ([_series_page(_with(kind, 1, category="1"), more=False)], mapped)
+        for name, (responses, reason) in pages.items():
+            cases[f"{kind}: {name}"] = (kind, responses, reason)
+    return cases
+
+
+UNREADABLE_SERIES = _unreadable_series_cases()
+
+
+@pytest.mark.parametrize("kind,responses,reason", UNREADABLE_SERIES.values(), ids=UNREADABLE_SERIES.keys())
+def test_unreadable_workout_or_sleep_response_refuses_and_leaves_the_checkpoint(
+    tmp_path, capsys, kind, responses, reason
+):
+    neo = FakeNeotoma()
+    before = _first_successful_run(tmp_path, neo)
+    rows_before = dict(neo.rows)
+    calls = len(neo.store_calls)
+    capsys.readouterr()
+
+    api = SeriesPages(api_payload(days=3, end=LATER), SERIES_ACTIONS[kind], responses)
+    assert hi.run(make_env(tmp_path, neo, transport=api, now=LATER), dry_run=False) == 1
+    assert f"result=failed reason={reason}" in capsys.readouterr().out
+    assert api.responses == [], "the run stopped before every scripted page was read"
+    # Nothing from any of the three reads was written: not even the readable scale groups.
+    assert len(neo.store_calls) == calls
+    assert neo.rows == rows_before
+    _assert_checkpoint_unmoved(tmp_path, before)
+
+
+def test_workouts_and_sleep_are_written_with_their_stored_keys(tmp_path):
+    neo = FakeNeotoma()
+    payload = api_payload(days=2)
+    assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload)), dry_run=False) == 0
+    activity = sorted(k for (t, k) in neo.rows if t == wm.EXERCISE)
+    sleep = sorted(k for (t, k) in neo.rows if t == wm.SLEEP)
+    assert activity == sorted(wm.activity_from_api(w, TZ)["record_key"] for w in payload["workouts"])
+    assert sleep == sorted(wm.sleep_from_api(n, TZ)["record_key"] for n in payload["sleep"])
+    assert all(k.startswith("withings:activity:") and k.endswith("|Walk") for k in activity)
+    first = neo.rows[(wm.EXERCISE, activity[0])]
+    assert first["steps"] == 3000 and first["calories"] == 100.5 and first["distance_m"] == 2000.0
+    night = neo.rows[(wm.SLEEP, sleep[0])]
+    assert night["light_s"] == 14000 and night["deep_s"] == 5000 and night["hr_average"] == 55
+
+
+@pytest.mark.parametrize("kind", SERIES_ACTIONS)
+def test_series_read_follows_a_boolean_more_to_the_final_page(tmp_path, kind):
+    records = _series(kind, days=4)
+    api = SeriesPages({"measuregrps": []}, SERIES_ACTIONS[kind],
+                      [_series_page(records[:2], more=True, offset=2), _series_page(records[2:], more=False)])
+    client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
+                               clock=lambda: NOW, seed_refresh_token="seed")
+    assert client.fetch(NOW.date(), NOW)[kind] == records
+    assert api.offsets == [None, 2]
+
+
+@pytest.mark.parametrize("kind", SERIES_ACTIONS)
+def test_genuinely_empty_workout_or_sleep_page_counts_as_empty(tmp_path, kind):
+    neo = FakeNeotoma()
+    api = SeriesPages(api_payload(days=2), SERIES_ACTIONS[kind], [_series_page([], more=False)])
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 0
+    entity = wm.EXERCISE if kind == "workouts" else wm.SLEEP
+    assert not [k for (t, k) in neo.rows if t == entity]
+    assert json.loads((tmp_path / "state" / "state.json").read_text())["last_update"] == int(NOW.timestamp())
+
+
+@pytest.mark.parametrize("kind", SERIES_ACTIONS)
+def test_fixture_without_a_workout_or_sleep_list_refuses(tmp_path, capsys, kind):
+    payload = api_payload(days=2)
+    del payload[kind]
+    env = make_env(tmp_path, FakeNeotoma(), fixture=fixture_file(tmp_path, payload))
+    assert hi.run(env, dry_run=True) == 1
+    assert "result=failed reason=mapping failed" in capsys.readouterr().out
 
 
 # E. Identity is built in exactly the shape the one-off import stored.
@@ -906,7 +1085,7 @@ REPEATED_HOUR = [datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 su
 def test_two_readings_in_the_repeated_daylight_saving_hour_keep_two_identities(tmp_path):
     groups = [{"date": _epoch(m), "category": 1, "measures": [{"type": 1, "value": 70000 + i, "unit": -3}]}
               for i, m in enumerate(REPEATED_HOUR)]
-    rows = hi.rows_from_api({"measuregrps": groups}, TZ).rows
+    rows = hi.rows_from_api({"measuregrps": groups, "workouts": [], "sleep": []}, TZ).rows
     first, second = rows[:2], rows[2:]
     # The first occurrence keeps the stored plain clock; the second carries its offset.
     assert first[0]["record_key"] == "withings:other:2026-10-25 02:30:00"
