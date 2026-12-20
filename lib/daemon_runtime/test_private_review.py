@@ -232,11 +232,11 @@ def test_well_formed_rows_keep_their_answer():
         ["private-review", None],
         {"tags": ["private-review"]},
         7,
-        "private-review",
+        "[private-review",
         True,
     ],
     ids=["non-string-element", "none-element", "nested-list", "dict-element",
-         "flag-beside-malformed-element", "dict", "number", "string", "bool"],
+         "flag-beside-malformed-element", "dict", "number", "bracketed-non-json", "bool"],
 )
 def test_malformed_tags_on_a_matching_task_is_unknown(tags):
     """Every element of a matching task's tags must be a string; any other
@@ -608,7 +608,6 @@ def test_a_flag_beside_a_malformed_row_is_unknown_in_either_order(later, flag_fi
     "data",
     [
         {"entities": [_task()], "total": 2},
-        {"entities": [_task()], "total": 0},
         {"entities": [_task()], "total": True},
         {"entities": [_task()], "total": 1, "has_more": True},
         {"entities": [_task()], "total": 1, "has_more": "false"},
@@ -618,7 +617,7 @@ def test_a_flag_beside_a_malformed_row_is_unknown_in_either_order(later, flag_fi
         {"entities": (_task(),), "total": 1},
         {"entities": None, "total": 0},
     ],
-    ids=["total-above-rows", "total-below-rows", "total-bool", "has-more",
+    ids=["total-above-rows", "total-bool", "has-more",
          "has-more-string", "cursor", "no-completeness-signal",
          "entities-dict", "entities-tuple", "entities-none"],
 )
@@ -629,10 +628,10 @@ def test_a_flag_in_an_inconsistent_envelope_is_unknown(data):
 
 # ── one tags rule for both validation paths ─────────────────────────────────
 
-_MALFORMED_TAGS = [None, "private-review", '["other"]', 7, 7.5, True,
+_MALFORMED_TAGS = [None, "[private-review", '["other", 7]', 7, 7.5, True,
                    {"tag": "other"}, ["other", 7], ["other", None], [["other"]]]
-_MALFORMED_IDS = ["null", "string", "serialized-list", "int", "float", "bool",
-                  "dict", "int-element", "null-element", "nested-list"]
+_MALFORMED_IDS = ["null", "bracketed-non-json", "json-text-int-element", "int",
+                  "float", "bool", "dict", "int-element", "null-element", "nested-list"]
 
 
 def _task_with_raw_tags(tags, *, pr=PR, entity_id="ent_flag"):
@@ -735,8 +734,8 @@ def test_a_flagged_task_with_a_malformed_repository_is_unknown(repo):
     assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 3
 
 
-@pytest.mark.parametrize("tags", ["private-review", None, ["build", 7]],
-                         ids=["string", "none", "non-string-element"])
+@pytest.mark.parametrize("tags", ['["build", 7]', None, ["build", 7]],
+                         ids=["json-text-non-string", "none", "non-string-element"])
 def test_malformed_tags_on_a_task_with_a_repository_is_unknown(tags):
     assert _both_paths([_ordinary(tags=tags)]) == (pr_mod.UNKNOWN,) * 3
 
@@ -749,3 +748,273 @@ def test_a_flag_naming_this_pr_is_private_and_another_pr_public():
 def test_a_flag_among_twelve_ordinary_build_tasks_is_private():
     rows = [_ordinary(entity_id=f"ent_build_{i}") for i in range(12)] + [_task()]
     assert _both_paths(rows) == (pr_mod.PRIVATE,) * 3
+
+
+# ── legacy string-typed tags ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw,parsed",
+    [("", []), ("   ", []), ("evaluator,higher_ed", ["evaluator", "higher_ed"]),
+     (" build , private-review ", ["build", "private-review"]),
+     ('["swarm", "infra"]', ["swarm", "infra"]), (" [] ", [])],
+    ids=["empty", "blank", "comma", "comma-spaces", "json-text", "json-empty"],
+)
+def test_task_tags_reads_legacy_strings(raw, parsed):
+    assert pr_mod.task_tags({"tags": raw}) == parsed
+
+
+@pytest.mark.parametrize(
+    "tags",
+    ["[not json", '["swarm", 7]', '["swarm", null]', '[["swarm"]]', None, 5,
+     {"tags": "private-review"}, ["swarm", 5]],
+    ids=["bracketed-non-json", "json-int-element", "json-null-element",
+         "json-nested", "none", "int", "dict", "list-int-element"],
+)
+def test_malformed_legacy_and_non_string_tags_stay_unknown(tags):
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.UNKNOWN,) * 3
+
+
+@pytest.mark.parametrize(
+    "tags",
+    ["evaluator,higher_ed,swarm", '["swarm", "infra", "build"]', "",
+     "not-private-review-x, private-review-notes",
+     '["not-private-review-x", "private-review-notes"]'],
+    ids=["comma", "json-text", "empty", "comma-substring", "json-substring"],
+)
+def test_legacy_string_tags_without_the_tag_are_unrelated(tags):
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.PUBLIC,) * 3
+
+
+@pytest.mark.parametrize(
+    "tags", ["evaluator , private-review , infra", '["swarm", "private-review"]'],
+    ids=["comma-spaces", "json-text"],
+)
+def test_legacy_string_tags_with_the_tag_flag_the_pr(tags):
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.PRIVATE,) * 3
+    assert _both_paths([_ordinary(PR + 1, tags=tags)]) == (pr_mod.PUBLIC,) * 3
+
+
+def test_a_page_of_legacy_string_rows_beside_a_flag():
+    rows = [_ordinary(entity_id="ent_comma", tags="evaluator,higher_ed"),
+            _ordinary(PR, entity_id="ent_json", tags='["swarm", "infra"]'),
+            _ordinary(entity_id="ent_blank", tags=""),
+            _task()]
+    assert _both_paths(rows) == (pr_mod.PRIVATE,) * 3
+    total = pr_mod.QUERY_LIMIT + len(rows)
+    second = {"entities": rows, "total": total, "has_more": False}
+    other = pr_mod.private_review_status(
+        REPO, PR + 1, request=_paged_request(second, total=total))
+    assert other.status == pr_mod.PUBLIC
+
+
+# ── legacy string tags: only two syntaxes are read (fail closed) ────────────
+
+# Neutral probes, one per rejected syntax class. Each would split on commas
+# into items that are not simple tags, so before the fail-closed rule each read
+# as "valid tags without the flag" and so as unrelated (PUBLIC).
+_UNSUPPORTED_STRING_TAGS = {
+    "brace-form": "{alpha,beta}",
+    "paren-form": "(alpha,beta)",
+    "single-quoted-items": "'alpha','beta'",
+    "double-quoted-items": '"alpha","beta"',
+    "mixed-quoting": "\"alpha\",'beta'",
+    "backslash-escape": "alpha\\,beta",
+    "json-escape-in-array": '["alph\\u0061"]',
+    "empty-item": "alpha,,beta",
+    "trailing-empty-item": "alpha,beta,",
+    "inner-whitespace": "alpha beta,gamma",
+    "other-punctuation": "alpha;beta",
+    "embedded-newline": "alpha,\nbeta",
+    "embedded-cr": "alpha,\rbeta",
+    "json-object": '{"tags": "alpha"}',
+    "json-nested-array": '[["alpha"]]',
+    "json-non-string-element": '["alpha", 7]',
+    "json-unterminated": '["alpha"',
+    "item-too-long": "a" * 65,
+    "too-many-items": ",".join(["t"] * 65),
+    "too-long-string": ",".join(["abcdefgh"] * 64) + " " * 4000,
+}
+
+
+@pytest.mark.parametrize("tags", list(_UNSUPPORTED_STRING_TAGS.values()),
+                         ids=list(_UNSUPPORTED_STRING_TAGS))
+def test_unsupported_string_tag_syntax_is_unreadable_and_unknown(tags):
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.UNKNOWN,) * 3
+
+
+@pytest.mark.parametrize("tags", [b"alpha,beta", bytearray(b"alpha")], ids=["bytes", "bytearray"])
+def test_bytes_tags_are_unreadable(tags):
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.UNKNOWN,) * 3
+
+
+@pytest.mark.parametrize(
+    "raw,parsed",
+    [("alpha", ["alpha"]),
+     ("a-b, c_d , e:f, g.h, 0x9", ["a-b", "c_d", "e:f", "g.h", "0x9"]),
+     ("a" * 64, ["a" * 64]),
+     (",".join(["t"] * 64), ["t"] * 64),
+     ('["alpha", "beta gamma"]', ["alpha", "beta gamma"]),
+     ('[]', [])],
+    ids=["one", "all-allowed-characters", "64-char-item", "64-items", "json-array", "json-empty"],
+)
+def test_accepted_string_tag_forms_are_read(raw, parsed):
+    assert pr_mod.task_tags({"tags": raw}) == parsed
+
+
+@pytest.mark.parametrize("tags", ["{alpha,beta}", "alpha,,beta", '["alpha", 7]'],
+                         ids=["brace-form", "empty-item", "json-non-string"])
+def test_unreadable_tags_on_a_row_naming_another_repository_is_unknown(tags):
+    """Unreadable tags cannot prove the row is not a flag, so a different
+    repository does not make it unrelated: still UNKNOWN."""
+    row = _ordinary(PR + 5, tags=tags, repo="someone/else")
+    assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 3
+    no_identity = {"entity_id": "ent_x", "snapshot": {"title": "t", "tags": tags}}
+    assert _both_paths([no_identity]) == (pr_mod.UNKNOWN,) * 3
+
+
+# ── a tagged task with no PR identity names no pull request ────────────────
+
+
+def _tagged_snapshot(**fields):
+    return {"entity_id": "ent_ops", "snapshot": {"title": "ops", "tags": ["private-review"], **fields}}
+
+
+def test_a_tagged_task_with_neither_repository_nor_pr_number_is_ignored():
+    assert _both_paths([_tagged_snapshot()]) == (pr_mod.PUBLIC,) * 3
+    legacy = {"entity_id": "ent_ops", "snapshot": {"tags": "ops,private-review"}}
+    assert _both_paths([legacy]) == (pr_mod.PUBLIC,) * 3
+    # it does not hide a real flag beside it
+    assert _both_paths([_tagged_snapshot(), _task()]) == (pr_mod.PRIVATE,) * 3
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"repository": REPO}, {"pr_number": PR}, {"repository": None},
+     {"pr_number": None}, {"repository": None, "pr_number": None},
+     {"repository": REPO, "pr_number": "12"}, {"repository": 7, "pr_number": PR}],
+    ids=["repository-only", "pr-only", "repository-null", "pr-null", "both-null",
+         "pr-string", "repository-int"],
+)
+def test_a_tagged_task_with_a_partial_or_malformed_identity_is_unknown(fields):
+    assert _both_paths([_tagged_snapshot(**fields)]) == (pr_mod.UNKNOWN,) * 3
+
+
+# ── keyset paging: the end of the cursor completes the scan ────────────────
+
+
+class _KeysetServer:
+    """Behaves like the measured live task query: a keyset cursor over rows
+    sorted by entity_id; every page but the last carries ``next_cursor``; the
+    last page carries neither ``next_cursor`` nor ``has_more``; ``total`` is
+    on every page and may grow mid-scan."""
+
+    def __init__(self, n_rows, *, grow_per_page=0, flag_index=None, drop=0,
+                 repeat_id=False, repeat_cursor=False, has_more_no_cursor=False,
+                 grow_limit=None):
+        self.rows = [_ordinary(entity_id=f"ent_{i:06d}", tags=["build"]) for i in range(n_rows)]
+        if flag_index is not None:
+            flag = _task()
+            flag["entity_id"] = f"ent_{flag_index:06d}"
+            self.rows[flag_index] = flag
+        self.grow = grow_per_page
+        self.grow_limit = grow_limit
+        self.grown = 0
+        self.drop = drop
+        self.repeat_id = repeat_id
+        self.repeat_cursor = repeat_cursor
+        self.has_more_no_cursor = has_more_no_cursor
+        self.calls = 0
+        self.scans = 0
+
+    def __call__(self, method, path, body=None, **_kw):
+        assert method == "POST" and path == "/entities/query"
+        assert "snapshot_filters" not in body
+        self.calls += 1
+        start = int(body["cursor"]) if "cursor" in body else 0
+        if start == 0:
+            self.scans += 1
+        total = len(self.rows)
+        if self.drop and start == 0:
+            total += self.drop  # rows that existed at the first page vanish
+        page = self.rows[start:start + pr_mod.QUERY_LIMIT]
+        if self.repeat_id and start > 0:
+            page = [self.rows[0]] + page[1:]
+        data = {"entities": page, "total": total}
+        end = start + len(page)
+        if end < len(self.rows):
+            data["next_cursor"] = "0" if self.repeat_cursor and start > 0 else str(end)
+        elif self.has_more_no_cursor:
+            data["has_more"] = True
+        # Growth lands above the cursor (new ids sort last), as live.
+        for _ in range(self.grow):
+            if self.grow_limit is not None and self.grown >= self.grow_limit:
+                break
+            self.grown += 1
+            i = len(self.rows)
+            self.rows.append(_ordinary(entity_id=f"ent_{i:06d}", tags=["build"]))
+        return data
+
+
+def test_last_page_without_next_cursor_or_has_more_completes():
+    server = _KeysetServer(250)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.PUBLIC
+    assert server.calls == 3
+
+
+def test_a_total_growing_between_pages_completes():
+    server = _KeysetServer(250, grow_per_page=2, flag_index=180)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.PRIVATE
+    assert server.scans == 1
+
+
+def test_fewer_rows_than_the_first_total_restarts_then_is_unknown():
+    server = _KeysetServer(250, drop=3)
+    answer = pr_mod.private_review_status(REPO, PR, request=server)
+    assert answer.status == pr_mod.UNKNOWN
+    assert server.scans == 1 + pr_mod.MAX_SCAN_RESTARTS
+
+
+def test_lost_rows_on_one_scan_recover_on_restart():
+    server = _KeysetServer(250, drop=3)
+    real = server.__call__
+
+    def request(method, path, body=None, **kw):
+        if server.scans >= 1 and "cursor" not in body:
+            server.drop = 0
+        return real(method, path, body, **kw)
+
+    assert pr_mod.private_review_status(REPO, PR, request=request).status == pr_mod.PUBLIC
+    assert server.scans == 2
+
+
+def test_a_repeated_cursor_is_unknown():
+    server = _KeysetServer(350, repeat_cursor=True)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.UNKNOWN
+
+
+def test_a_repeated_entity_id_is_unknown_after_restarts():
+    server = _KeysetServer(250, repeat_id=True)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.UNKNOWN
+    assert server.scans == 1 + pr_mod.MAX_SCAN_RESTARTS
+
+
+def test_has_more_true_without_a_cursor_is_unknown():
+    server = _KeysetServer(250, has_more_no_cursor=True)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.UNKNOWN
+    assert server.scans == 1
+
+
+def test_the_measured_322_page_scan_completes_with_bounded_calls():
+    """322 pages as measured live, while the swarm creates a few tasks
+    mid-scan (total grows by 4): one scan, one call per page."""
+    n_rows = 321 * pr_mod.QUERY_LIMIT + 37
+    server = _KeysetServer(n_rows, grow_per_page=1, grow_limit=4, flag_index=n_rows - 1)
+    assert pr_mod.private_review_status(REPO, PR, request=server).status == pr_mod.PRIVATE
+    assert server.calls == 322 and server.scans == 1
+    other = _KeysetServer(n_rows, grow_per_page=1, grow_limit=4)
+    assert pr_mod.private_review_status(REPO, PR, request=other).status == pr_mod.PUBLIC
+    assert other.calls == 322 and other.scans == 1

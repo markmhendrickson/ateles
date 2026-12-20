@@ -24,15 +24,24 @@ The answer has three values, and only one of them allows posting:
   stub `post_lens_verdict.py` composes from structured values.
 * ``unknown`` — the lookup could not be completed: no Neotoma configuration,
   an HTTP or transport error, a timeout, a truncated or malformed result, a
-  result with no completeness signal (neither a consistent integer ``total``
-  nor ``has_more: false``)
-  (including a non-string cursor, or a task tagged private-review whose
-  repository is not a string or whose PR number is not a strict integer), or a
-  task whose ``tags`` value is present but not a list of strings (``null``
-  included; `task_tags`). Only an absent ``tags`` key or an empty list means no
-  tags. A task whose tags are valid and lack the private-review tag is
-  unrelated, whatever its repository or PR number (`classify_task_row`).
-  Post NOTHING.
+  page saying ``has_more: true`` with no cursor, a non-string or repeated
+  cursor, a scan that lost or repeated rows on every one of its attempts
+  (`private_review_status`), a task tagged private-review whose repository is
+  not a string or whose PR number is not a strict integer (a tagged task with
+  NEITHER key names no pull request and is ignored), or a task whose ``tags``
+  value is present but unreadable (``null`` included; `task_tags`). A string
+  ``tags`` value is read only as a JSON array of strings or as a plain
+  comma-separated list of simple tags; any other string syntax is unreadable.
+  The private-review tag must be a whole element. Only an absent ``tags`` key,
+  an empty list or a blank string means no tags. A task whose tags are valid
+  and lack the private-review tag is unrelated, whatever its repository or PR
+  number (`classify_task_row`). Post NOTHING.
+
+Completion. The task query pages by a keyset cursor: a page with no
+``next_cursor`` (and no ``has_more: true``) ends the scan. ``total`` only
+grows while tasks are created mid-scan, so it is a lower bound: fewer unique
+rows than the first page's ``total`` means rows were lost, and the scan is
+restarted. A single response with no ``total`` needs ``has_more: false``.
 
 Every PR number read back from Neotoma is compared as a strict integer
 (`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
@@ -70,6 +79,7 @@ substitute it; tests do.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -81,11 +91,14 @@ PUBLIC = "public"
 PRIVATE = "private"
 UNKNOWN = "unknown"
 
-# Neotoma's query page size. A full page needs a continuation or a total that
-# proves the read complete.
+# Neotoma's query page size. A full last page needs a total (or has_more:
+# false) to prove the read complete.
 QUERY_LIMIT = 100
 # An unbounded or cyclic continuation must never keep a posting path waiting.
 MAX_QUERY_PAGES = 500
+# A scan that lost or repeated rows is re-run from the first page this many
+# more times before the answer is UNKNOWN.
+MAX_SCAN_RESTARTS = 2
 # Above JSON's interoperable integer range, a numeric identity is not safe to
 # compare across the Neotoma and GitHub surfaces.
 MAX_PR_NUMBER = 2**53 - 1
@@ -96,6 +109,11 @@ PRIVATE_DETAILS_SENTENCE = "Details held privately."
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+# One item of a legacy comma-separated tags string. ASCII only, so no other
+# punctuation, quote, bracket, brace, backslash or whitespace can appear.
+_SIMPLE_TAG_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+MAX_LEGACY_TAGS = 64
+MAX_LEGACY_TAGS_CHARS = 4096
 
 Request = Callable[..., Any]
 
@@ -175,19 +193,58 @@ def _query_row_snapshot(row: object) -> dict | None:
 
 
 def task_tags(snap: dict) -> list[str] | None:
-    """The tags of a task snapshot, or None when the field is malformed.
+    """The tags of a task snapshot, or None when the field is unreadable.
 
     The one rule both response validation paths apply: an ABSENT ``tags`` key
-    or an empty list means no tags; a list of strings is the tags. Anything
-    else (``None``, a string, a number, a dict, a list holding a non-string)
-    is malformed, so a row naming the PR with such a value makes the lookup
-    UNKNOWN rather than reading as untagged and therefore PUBLIC."""
+    or an empty list means no tags; a list of strings is the tags. Older tasks
+    store a string, read in exactly two syntaxes (`_legacy_string_tags`).
+    Anything else (``None``, a number, a dict, bytes, a list holding a
+    non-string, any other string syntax) is unreadable, so a row carrying it
+    makes the lookup UNKNOWN rather than reading as untagged and therefore
+    PUBLIC."""
     if "tags" not in snap:
         return []
     tags = snap["tags"]
+    if isinstance(tags, str):
+        return _legacy_string_tags(tags)
     if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
         return tags
     return None
+
+
+def _legacy_string_tags(text: str) -> list[str] | None:
+    """A string-typed ``tags`` value, or None when its syntax is unsupported.
+
+    Fail closed: only two syntaxes are read. (1) A JSON array whose elements
+    are all strings, written without escape sequences. (2) A plain
+    comma-separated list in which every item, trimmed, is a simple tag
+    (`_SIMPLE_TAG_RE`). Either holds at most `MAX_LEGACY_TAGS` items and the
+    whole string at most `MAX_LEGACY_TAGS_CHARS` characters; a blank string is
+    no tags. Every other form (another bracket or brace form, quoting, escapes,
+    empty items, nested or non-string JSON, an embedded line break) is None."""
+    if len(text) > MAX_LEGACY_TAGS_CHARS or "\n" in text or "\r" in text:
+        return None
+    text = text.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        if "\\" in text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None
+        if (
+            not isinstance(parsed, list)
+            or len(parsed) > MAX_LEGACY_TAGS
+            or not all(isinstance(tag, str) for tag in parsed)
+        ):
+            return None
+        return parsed
+    items = [item.strip() for item in text.split(",")]
+    if len(items) > MAX_LEGACY_TAGS or not all(_SIMPLE_TAG_RE.fullmatch(item) for item in items):
+        return None
+    return items
 
 
 def classify_task_row(snap: dict) -> tuple[str | None, str | None, list[str]]:
@@ -198,11 +255,16 @@ def classify_task_row(snap: dict) -> tuple[str | None, str | None, list[str]]:
     not carry it is unrelated (``repository`` None, no problem) whatever its
     ``repository`` or ``pr_number`` say. Malformed tags, or a flagged task
     whose repository or PR number is malformed or missing, is a ``problem``:
-    the lookup is UNKNOWN. Otherwise ``repository`` is the normalized one."""
+    the lookup is UNKNOWN; a flagged task with neither key names no PR and is
+    unrelated. Otherwise ``repository`` is the normalized one."""
     tags = task_tags(snap)
     if tags is None:
         return "flag lookup returned a row with a malformed tags field", None, []
     if PRIVATE_REVIEW_TAG not in tags:
+        return None, None, tags
+    if "repository" not in snap and "pr_number" not in snap:
+        # A tagged task with neither identity key names no pull request (a
+        # private operational task can carry the tag): unrelated.
         return None, None, tags
     stored = normalize_repository(snap.get("repository"))
     if stored is None:
@@ -281,18 +343,40 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
 
 
 def private_review_status(repo: str, pr: int, *, request: Request | None = None) -> Answer:
-    """Is ``repo``#``pr`` private-review? Never raises; failure is UNKNOWN."""
+    """Is ``repo``#``pr`` private-review? Never raises; failure is UNKNOWN.
+
+    The task query pages by a keyset cursor, so the end of the cursor is the
+    end of the scan (`_scan_tasks`). A scan that lost rows or repeated one is
+    restarted from the first page, at most `MAX_SCAN_RESTARTS` times."""
     repo = normalize_repository(repo)
     if repo is None:
         return Answer(UNKNOWN, "repository is not owner/name")
     if not _valid_pr_number(pr):
         return Answer(UNKNOWN, "PR number is not a positive integer")
     call = request or _default_request
+    for _attempt in range(1 + MAX_SCAN_RESTARTS):
+        outcome = _scan_tasks(call, repo, pr)
+        if isinstance(outcome, Answer):
+            return outcome
+        reason = outcome
+    return Answer(UNKNOWN, f"{reason}, after {MAX_SCAN_RESTARTS} restarts")
+
+
+def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
+    """One full scan of the task query. Returns the final Answer, or a reason
+    string when the scan should be restarted (rows lost or repeated).
+
+    Completion: a page with no ``next_cursor`` and no ``has_more: true`` ends
+    the scan. The live server's last page carries neither ``next_cursor`` nor
+    ``has_more``, and ``total`` grows while tasks are created mid-scan, so the
+    total is only a lower bound: the unique rows seen must be at least the
+    FIRST page's total (rows are only added during a scan, so fewer means rows
+    were lost); more is fine."""
     rows: list = []
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
     cursor: str | None = None
-    expected_total: int | None = None
+    first_total: int | None = None
     page_count = 0
     while True:
         page_count += 1
@@ -315,14 +399,10 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
         if data.get("complete") is not None and data["complete"] is not True:
             return Answer(UNKNOWN, "flag lookup returned an incomplete page")
         total = data.get("total")
-        if total is not None:
-            if (
-                type(total) is not int
-                or total < 0
-                or (expected_total is not None and total != expected_total)
-            ):
-                return Answer(UNKNOWN, "flag lookup returned an inconsistent total")
-            expected_total = total
+        if total is not None and (type(total) is not int or total < 0):
+            return Answer(UNKNOWN, "flag lookup returned a malformed total")
+        if page_count == 1:
+            first_total = total
         has_more = data.get("has_more")
         if has_more is not None and type(has_more) is not bool:
             return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
@@ -342,26 +422,24 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
             if problem is not None:
                 return Answer(UNKNOWN, problem)
             row_id = row.get("entity_id")
-            if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
-                return Answer(UNKNOWN, "flag lookup returned a missing or repeated row identity")
+            if not isinstance(row_id, str) or not row_id:
+                return Answer(UNKNOWN, "flag lookup returned a row with no identity")
+            if row_id in seen_ids:
+                return "flag lookup returned a repeated row identity"
             seen_ids.add(row_id)
         rows.extend(page)
-        if expected_total is not None and len(rows) > expected_total:
-            return Answer(UNKNOWN, "flag lookup returned more rows than total")
-        more_by_total = expected_total is not None and len(rows) < expected_total
-        if has_more is not None and expected_total is not None and has_more != more_by_total:
-            return Answer(UNKNOWN, "flag lookup continuation disagrees with total")
-        if next_cursor is not None and expected_total is not None and not more_by_total:
-            return Answer(UNKNOWN, "flag lookup cursor exceeds total")
-        more = has_more is True or more_by_total or next_cursor is not None
-        if not more:
-            if expected_total is None and has_more is not False:
+        if next_cursor is None:
+            if has_more is True:
+                return Answer(UNKNOWN, "flag lookup says there is more but gives no cursor")
+            if first_total is None and has_more is not False:
                 return Answer(UNKNOWN, "flag lookup has no completeness signal")
-            if len(page) == QUERY_LIMIT and expected_total is None:
+            if first_total is None and len(page) == QUERY_LIMIT:
                 return Answer(UNKNOWN, "flag lookup may be truncated")
+            if first_total is not None and len(rows) < first_total:
+                return "flag lookup lost rows (fewer than the first page's total)"
             return answer_from_response(repo, pr, {"entities": rows, "total": len(rows)})
-        if next_cursor is None or next_cursor in seen_cursors or not page:
-            return Answer(UNKNOWN, "flag lookup continuation is missing or repeated")
+        if next_cursor in seen_cursors or not page:
+            return Answer(UNKNOWN, "flag lookup continuation is empty or repeated")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 
