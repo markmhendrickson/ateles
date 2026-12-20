@@ -548,7 +548,7 @@ def _confidence_is_explicit(snapshot: dict) -> bool:
         return False
     try:
         float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return True
 
@@ -570,7 +570,7 @@ def _read_confidence(snapshot: dict) -> float:
     raw = snapshot.get("confidence", snapshot.get("confidence_score"))
     try:
         return max(0.0, min(1.0, float(raw)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -3224,14 +3224,18 @@ _DECISION_SCORE_FIELDS = ("confidence", "confidence_score")
 
 
 def _finite_number(value) -> bool:
-    if isinstance(value, bool):
+    """Whether a stored score converts to a finite float without raising.
+
+    `math.isfinite` raises OverflowError on an int too large for a float
+    (10**1000), so the value is converted first and every conversion failure
+    is a refusal, never an exception.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return False
-    if isinstance(value, str):
-        try:
-            value = float(value)
-        except ValueError:
-            return False
-    return isinstance(value, (int, float)) and math.isfinite(value)
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def _decision_field_problem(snapshot: dict) -> str | None:
@@ -3242,7 +3246,21 @@ def _decision_field_problem(snapshot: dict) -> str | None:
     value. Called before any owner resolution, routing write or execution
     gate; a problem makes the decision UNKNOWN and takes the ownership-unknown
     alert path. Values are never echoed, only field names.
+
+    No stored value may make this raise: an exception inside any validator is
+    itself an unreadable snapshot (refusal and one alert), and only its type
+    is logged, never the value.
     """
+    try:
+        return _decision_field_problem_checked(snapshot)
+    except Exception as exc:  # noqa: BLE001 - any failure is "unreadable"
+        log.warning("[%s] decision-field validation raised %s; treating the "
+                    "task's fields as unreadable", DAEMON_NAME, type(exc).__name__)
+        return "the task's decision fields are unreadable"
+
+
+def _decision_field_problem_checked(snapshot: dict) -> str | None:
+    """`_decision_field_problem` without the exception guard."""
     unreadable = _unreadable_noowner_decision_fields(snapshot)
     for field in _DECISION_OPEN_TEXT_FIELDS:
         if field in snapshot and _text_field_state(snapshot.get(field)) == "unreadable":
