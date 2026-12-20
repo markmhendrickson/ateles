@@ -26,10 +26,12 @@ The answer has three values, and only one of them allows posting:
   an HTTP or transport error, a timeout, a truncated or malformed result, a
   result with no completeness signal (neither a consistent integer ``total``
   nor ``has_more: false``)
-  (including a non-string cursor, or a row whose repository is not a string or
-  whose PR number is not a strict integer), or a task naming a PR whose
-  ``tags`` value is present but not a list of strings (``null`` included;
-  `task_tags`). Only an absent ``tags`` key or an empty list means no tags.
+  (including a non-string cursor, or a task tagged private-review whose
+  repository is not a string or whose PR number is not a strict integer), or a
+  task whose ``tags`` value is present but not a list of strings (``null``
+  included; `task_tags`). Only an absent ``tags`` key or an empty list means no
+  tags. A task whose tags are valid and lack the private-review tag is
+  unrelated, whatever its repository or PR number (`classify_task_row`).
   Post NOTHING.
 
 Every PR number read back from Neotoma is compared as a strict integer
@@ -188,15 +190,26 @@ def task_tags(snap: dict) -> list[str] | None:
     return None
 
 
-def _unrelated_task(snap: dict) -> bool:
-    """A task with no flag identity and valid non-flag tags cannot flag a PR."""
+def classify_task_row(snap: dict) -> tuple[str | None, str | None, list[str]]:
+    """The one row rule both validation paths apply.
+
+    Returns ``(problem, repository, tags)``. A task can flag a PR only if its
+    tags carry the private-review tag, so a task whose tags are valid and do
+    not carry it is unrelated (``repository`` None, no problem) whatever its
+    ``repository`` or ``pr_number`` say. Malformed tags, or a flagged task
+    whose repository or PR number is malformed or missing, is a ``problem``:
+    the lookup is UNKNOWN. Otherwise ``repository`` is the normalized one."""
     tags = task_tags(snap)
-    return (
-        "repository" not in snap
-        and "pr_number" not in snap
-        and tags is not None
-        and PRIVATE_REVIEW_TAG not in tags
-    )
+    if tags is None:
+        return "flag lookup returned a row with a malformed tags field", None, []
+    if PRIVATE_REVIEW_TAG not in tags:
+        return None, None, tags
+    stored = normalize_repository(snap.get("repository"))
+    if stored is None:
+        return "flag lookup returned a row with a malformed repository", None, tags
+    if not _valid_pr_number(snap.get("pr_number")):
+        return "flag lookup returned a row with a malformed PR number", None, tags
+    return None, stored, tags
 
 
 def is_strict_int(value: object) -> bool:
@@ -253,16 +266,11 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
         snap = _query_row_snapshot(row)
         if snap is None:
             return Answer(UNKNOWN, "flag lookup returned a malformed row")
-        if _unrelated_task(snap):
-            continue
-        stored = normalize_repository(snap.get("repository"))
+        problem, stored, tags = classify_task_row(snap)
+        if problem is not None:
+            return Answer(UNKNOWN, problem)
         if stored is None:
-            return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
-        if not _valid_pr_number(snap.get("pr_number")):
-            return Answer(UNKNOWN, "flag lookup returned a row with a malformed PR number")
-        tags = task_tags(snap)
-        if tags is None:
-            return Answer(UNKNOWN, "flag lookup returned a row with a malformed tags field")
+            continue  # unrelated: valid tags without the private-review tag
         checked.append((stored, snap, tags))
     for stored, snap, tags in checked:
         if stored != want or not _pr_matches(snap.get("pr_number"), pr):
@@ -330,14 +338,9 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
             snap = _query_row_snapshot(row)
             if snap is None:
                 return Answer(UNKNOWN, "flag lookup returned a malformed row")
-            if not _unrelated_task(snap):
-                if (
-                    normalize_repository(snap.get("repository")) is None
-                    or not _valid_pr_number(snap.get("pr_number"))
-                ):
-                    return Answer(UNKNOWN, "flag lookup returned a malformed flag identity")
-                if task_tags(snap) is None:
-                    return Answer(UNKNOWN, "flag lookup returned a malformed tags field")
+            problem, _stored, _tags = classify_task_row(snap)
+            if problem is not None:
+                return Answer(UNKNOWN, problem)
             row_id = row.get("entity_id")
             if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
                 return Answer(UNKNOWN, "flag lookup returned a missing or repeated row identity")
