@@ -143,3 +143,14 @@ def test_process_prompt_omits_analyze_addons(rig, monkeypatch):
     prompt = run(rig)
     assert 'FEEDBACK SKILL BODY' not in prompt
     assert 'Back-to-back meeting detection' not in prompt
+
+
+@pytest.mark.parametrize('name', [tyto.MEETING_SKILL_SETTING, 'TYTO_PROCESS_MEETING_SKILL'])
+def test_meeting_skill_settings_survive_scrubbing_and_plist_rendering(name):
+    """Both settings are declared, so a plist may set them and tests keep them.
+    TYTO_MEETING_SKILL is read through a constant, which the source scan in
+    test_pytest_env_scrub.py cannot see, so it is pinned here by name."""
+    from lib import environment_allowlist as allow
+
+    assert name in allow.ALLOWED_ENVIRONMENT_NAMES
+    assert allow.is_allowed_environment_name(name)
