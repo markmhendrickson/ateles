@@ -632,7 +632,8 @@ def test_a_job_queued_when_the_block_is_set_never_launches(fly_env, monkeypatch)
     transport = _counted(executor, fake)
 
     async def scenario():
-        ahead = fly_runner._login_lock("codex", executor.config.ledger_path.parent)
+        ahead = fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0])
         await ahead.acquire(timeout=5)
         queued = asyncio.ensure_future(executor.run(_codex_job()))
         await asyncio.sleep(0.2)

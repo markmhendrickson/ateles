@@ -1397,7 +1397,8 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
     held = []
 
     async def read_and_check(run_id):
-        held.append(fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked())
+        held.append(fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0]).locked())
         return complete_record(run_id, stdout="done")
 
     executor._read_result = read_and_check
@@ -1420,7 +1421,8 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
     assert fake.lease_log == [("acquire", "m-codex"), ("release", "m-codex")]
     assert fake.leases == {}
     assert revoked == [MINTED]
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0]).locked()
 
 
 @pytest.fixture
@@ -1440,7 +1442,8 @@ def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     )  # fmt: skip
 
     async def go():
-        await fly_runner._login_lock("cursor", executor.config.ledger_path.parent).acquire()
+        await fly_runner._login_lock("cursor", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["cursor"])[0]).acquire()
         await executor.run(job)
 
     with pytest.raises(fly_runner.FlyRefusal) as exc:
@@ -1467,7 +1470,8 @@ def test_queued_superseded_task_skips_and_releases_login_lock(
     with pytest.raises(fly_runner.FlyQueuedSkip, match="superseded"):
         asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
                                      fly_runner._LaunchState()))
-    lock = fly_runner._login_lock(job.provider, executor.config.ledger_path.parent)
+    lock = fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0])
     assert not lock.locked()
     assert fake.requests == []
     assert sum("queued run skipped: task is superseded" in note for note in notes) == 1
@@ -1491,7 +1495,8 @@ def test_queued_task_reassigned_before_entry_does_not_launch(
     with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
         asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
                                      fly_runner._LaunchState()))
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
 
 
 @pytest.mark.parametrize("entry,after", [("running", "approved"),
@@ -1519,7 +1524,8 @@ def test_queued_task_moved_between_accepted_states_does_not_launch(
         asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
                                      fly_runner._LaunchState()))
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
     assert sum("queued run skipped" in note for note in notes) == 1
     assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
@@ -1573,7 +1579,8 @@ def test_queued_task_read_failure_runs_nothing(fly_env, claude_login, monkeypatc
                                      fly_runner._LaunchState()))
     assert len(reads) == failing_read
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
     assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
 
@@ -1633,7 +1640,8 @@ def test_queued_task_left_and_returned_to_its_state_does_not_launch(
     with pytest.raises(fly_runner.FlyQueuedSkip, match="changed while queued"):
         _queued_launch(executor, job)
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
     # The skip note is written against the fresh read's version, so it is kept.
     assert any("queued run skipped" in note for note in task.notes)
 
@@ -1688,7 +1696,8 @@ def test_queued_task_run_identity_changed_while_queued_does_not_launch(
     with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
         _queued_launch(executor, job)
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
 
 
 @pytest.mark.parametrize("expected", [["not", "a", "dict"], {"title": "other build"}])
@@ -1748,7 +1757,8 @@ def test_queued_task_read_without_generation_runs_nothing(
         _queued_launch(executor, job)
     assert not isinstance(exc.value, fly_runner.FlyQueuedSkip)
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
     assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
 
 
@@ -1798,7 +1808,8 @@ def test_malformed_queue_ledger_row_refuses_launch(fly_env, claude_login, monkey
                                      fly_runner._LaunchState()))
     assert not isinstance(exc.value, fly_runner.FlyQueuedSkip)
     assert fake.requests == []
-    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]).locked()
 
 
 @pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
@@ -1917,8 +1928,8 @@ def test_login_lock_queues_across_processes(tmp_path):
     conflicts between separate open file descriptions, even in one process):
     the second waits for the first instead of reaching the ledger's busy
     check, and gets the lock once the first releases it."""
-    a = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks")
-    b = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks")
+    a = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks", "m-codex")
+    b = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks", "m-codex")
 
     async def go():
         await a.acquire(timeout=1)
@@ -1935,15 +1946,15 @@ def test_login_lock_queues_across_processes(tmp_path):
 
 
 def test_login_lock_file_is_left_unlocked_after_release(tmp_path):
-    first = fly_runner._CrossProcessLoginLock("cursor", tmp_path)
+    first = fly_runner._CrossProcessLoginLock("cursor", tmp_path, "m-cursor")
 
     async def cycle():
         await first.acquire(timeout=1)
         first.release()
 
     asyncio.run(cycle())
-    assert (tmp_path / "fly-login-cursor.lock").exists()
-    fresh = fly_runner._CrossProcessLoginLock("cursor", tmp_path)
+    assert (tmp_path / "fly-login-cursor-m-cursor.lock").exists()
+    fresh = fly_runner._CrossProcessLoginLock("cursor", tmp_path, "m-cursor")
 
     async def immediate():
         loop = asyncio.get_running_loop()
@@ -1961,7 +1972,8 @@ def test_login_launch_waits_for_another_process_then_runs(fly_env, monkeypatch):
     monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.05)
     fake = _codex_fake(monkeypatch)
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
-    other = fly_runner._CrossProcessLoginLock("codex", executor.config.ledger_path.parent)
+    other = fly_runner._CrossProcessLoginLock("codex", executor.config.ledger_path.parent,
+                                             executor.config.login_machines["codex"])
 
     async def go():
         await other.acquire(timeout=1)
@@ -2649,6 +2661,40 @@ def test_multiple_login_machine_queue_serves_waiting_review_first(fly_env, tmp_p
     asyncio.run(go())
 
 
+def test_single_and_plural_bindings_share_one_lock_per_machine(fly_env, monkeypatch, tmp_path):
+    """A process still bound to one machine and a process bound to a list
+    naming it queue on the same file: the busy machine is skipped for the
+    free one, and neither binding can take a machine the other holds."""
+    provider, plural = "codex", ("m-one", "m-two")
+
+    async def as_other_process(call):
+        # Another process: its own lock objects, so only the file excludes.
+        with monkeypatch.context() as m:
+            m.setattr(fly_runner, "_LOGIN_LOCKS", {})
+            m.setattr(fly_runner, "_LOGIN_QUEUES", {})
+            m.setattr(fly_runner, "_LOGIN_WAITERS", {})
+            return await call()
+
+    async def go():
+        _, single = await as_other_process(lambda: fly_runner._first_free_login(
+            provider, ("m-one",), tmp_path, 1, review=False))
+        mid, lock = await fly_runner._first_free_login(provider, plural, tmp_path, 1, review=False)
+        assert mid == "m-two"  # m-one is busy under the single binding
+        lock.release()
+        single.release()
+        mid, lock = await fly_runner._first_free_login(provider, plural, tmp_path, 1, review=False)
+        assert mid == "m-one"
+        with pytest.raises(asyncio.TimeoutError):
+            await as_other_process(lambda: fly_runner._first_free_login(
+                provider, ("m-one",), tmp_path, 0.2, review=False))
+        lock.release()
+
+    asyncio.run(go())
+    assert fly_runner.login_lock_name("codex", "m-one") == "fly-login-codex-m-one.lock"
+    with pytest.raises(ValueError):
+        fly_runner.login_lock_name("codex", "")
+
+
 @pytest.mark.parametrize("value,other,expected", [
     ("m-one,m-one", "", "APIS_FLY_CODEX_MACHINE_IDS"),
     ("m-one,m-two", "m-old", "APIS_FLY_CODEX_MACHINE_ID"),
@@ -2764,7 +2810,8 @@ def test_login_machine_disconnect_stops_and_unconfirmed_blocks_reuse(fly_env, mo
     assert fake.calls("POST", "/stop")
     entry = executor.ledger.entry(first.run_id)
     assert entry is not None and entry["unconfirmed"] is True
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0]).locked()
 
     # The next job may not start on it while the stop is unconfirmed; nothing
     # was sent for it, so that is a plain (definite) launch failure.
@@ -2793,7 +2840,8 @@ def test_login_start_response_lost_is_uncertain_and_owned(fly_env, monkeypatch, 
         asyncio.run(executor.run(job))
     assert fake.calls("POST", "/stop")
     assert revoked == [MINTED]
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0]).locked()
     entry = executor.ledger.entry(job.run_id)
     if stop_effective:
         assert job.remote_state == "terminated"
@@ -2886,7 +2934,8 @@ def test_cancellation_during_login_start_settles_the_machine(fly_env, monkeypatc
     asyncio.run(go())
     assert fake.machines["m-codex"]["state"] == "stopped"
     assert executor.ledger.snapshot()["in_flight"] == {}
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0]).locked()
     assert revoked == [MINTED]
 
 
@@ -3605,8 +3654,8 @@ def test_old_cleanup_cannot_erase_the_next_dispatchers_login_job(fly_env, monkey
     # dispatcher a lock on its own file, so only the ledger can keep B out.
     lock_dirs = iter(fly_env / f"lockdir-{i}" for i in range(1000))
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir, machine_id=None: fly_runner._CrossProcessLoginLock(
-                            provider, next(lock_dirs)))  # fmt: skip
+                        lambda provider, lock_dir, machine_id: fly_runner._CrossProcessLoginLock(
+                            provider, next(lock_dirs), machine_id))  # fmt: skip
     a, _, _ = make_executor(fake, clock=_time.time,
                             record={"exit_code": 0, "stdout": "A done"})  # fmt: skip
     b = _second_executor(fake, a)
