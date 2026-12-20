@@ -997,6 +997,7 @@ def _run_main(monkeypatch, tmp_path):
     monkeypatch.setattr(sys.modules[apis.TaskReconciler.__module__], "ENABLED", True)
     monkeypatch.setattr(apis, "start_deferred_recovery", rec("deferred_recovery"))
     monkeypatch.setattr(apis, "recover_unlaunched_fly_tasks", rec("unlaunched_fly"))
+    monkeypatch.setattr(apis, "recover_stranded_tasks", rec("unlaunched_fly"))
     monkeypatch.setattr(apis, "repeating_panel_sweep", rec("repeating_panels"))
     monkeypatch.setattr(apis, "deferred_review_sweep_pass", rec("review_sweep"))
     monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", held)
