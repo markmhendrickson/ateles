@@ -38,10 +38,14 @@ The answer has three values, and only one of them allows posting:
   number (`classify_task_row`). Post NOTHING.
 
 Completion. The task query pages by a keyset cursor: a page with no
-``next_cursor`` (and no ``has_more: true``) ends the scan. ``total`` only
-grows while tasks are created mid-scan, so it is a lower bound: fewer unique
-rows than the first page's ``total`` means rows were lost, and the scan is
-restarted. A single response with no ``total`` needs ``has_more: false``.
+``next_cursor`` (and no ``has_more: true``) ends the scan. ``total`` grows
+while tasks are created mid-scan, and the cursor orders rows by a hash-based
+entity id, so a task created mid-scan can land BEFORE the cursor and never be
+read. The unique rows seen must therefore reach the LARGEST ``total`` any page
+reported; fewer means a row was lost or created out of reach, and the scan is
+restarted (bounded by ``MAX_SCAN_RESTARTS``, then UNKNOWN). Once the first page
+carries a ``total``, every later page must too. A single response with no
+``total`` needs ``has_more: false``.
 
 Every PR number read back from Neotoma is compared as a strict integer
 (`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
@@ -368,15 +372,17 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
 
     Completion: a page with no ``next_cursor`` and no ``has_more: true`` ends
     the scan. The live server's last page carries neither ``next_cursor`` nor
-    ``has_more``, and ``total`` grows while tasks are created mid-scan, so the
-    total is only a lower bound: the unique rows seen must be at least the
-    FIRST page's total (rows are only added during a scan, so fewer means rows
-    were lost); more is fine."""
+    ``has_more``, and ``total`` grows while tasks are created mid-scan. The
+    cursor orders by hash-based entity id, so a task created mid-scan may sort
+    before the cursor and go unread: the unique rows seen must be at least the
+    LARGEST total any page reported (fewer means a row was lost or created out
+    of reach, and the scan restarts); more is fine."""
     rows: list = []
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
     cursor: str | None = None
     first_total: int | None = None
+    max_total: int | None = None
     page_count = 0
     while True:
         page_count += 1
@@ -403,6 +409,10 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
             return Answer(UNKNOWN, "flag lookup returned a malformed total")
         if page_count == 1:
             first_total = total
+        elif first_total is not None and total is None:
+            return Answer(UNKNOWN, "flag lookup total disappeared mid-scan")
+        if total is not None and (max_total is None or total > max_total):
+            max_total = total
         has_more = data.get("has_more")
         if has_more is not None and type(has_more) is not bool:
             return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
@@ -435,8 +445,8 @@ def _scan_tasks(call: Request, repo: str, pr: int) -> Answer | str:
                 return Answer(UNKNOWN, "flag lookup has no completeness signal")
             if first_total is None and len(page) == QUERY_LIMIT:
                 return Answer(UNKNOWN, "flag lookup may be truncated")
-            if first_total is not None and len(rows) < first_total:
-                return "flag lookup lost rows (fewer than the first page's total)"
+            if max_total is not None and len(rows) < max_total:
+                return "flag lookup missed rows (fewer than the largest total reported)"
             return answer_from_response(repo, pr, {"entities": rows, "total": len(rows)})
         if next_cursor in seen_cursors or not page:
             return Answer(UNKNOWN, "flag lookup continuation is empty or repeated")

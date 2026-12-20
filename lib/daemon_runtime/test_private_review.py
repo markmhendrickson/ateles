@@ -971,7 +971,7 @@ def test_a_total_growing_between_pages_completes():
     assert server.scans == 1
 
 
-def test_fewer_rows_than_the_first_total_restarts_then_is_unknown():
+def test_fewer_rows_than_the_largest_total_restarts_then_is_unknown():
     server = _KeysetServer(250, drop=3)
     answer = pr_mod.private_review_status(REPO, PR, request=server)
     assert answer.status == pr_mod.UNKNOWN
@@ -1018,3 +1018,65 @@ def test_the_measured_322_page_scan_completes_with_bounded_calls():
     other = _KeysetServer(n_rows, grow_per_page=1, grow_limit=4)
     assert pr_mod.private_review_status(REPO, PR, request=other).status == pr_mod.PUBLIC
     assert other.calls == 322 and other.scans == 1
+
+
+class _IdKeysetServer:
+    """A keyset cursor over rows sorted by entity_id, where the cursor is the
+    last id served (as live: ids are hash-based, so a task created mid-scan can
+    sort BEFORE the cursor). ``insert_before_cursor`` creates a private-review
+    flag after the first page, on the first ``insert_scans`` scans, with an id
+    that sorts before everything already served."""
+
+    def __init__(self, n_rows, *, insert_scans=1):
+        self.rows = {f"ent_{i:06d}": _ordinary(entity_id=f"ent_{i:06d}", tags=["build"])
+                     for i in range(1, n_rows + 1)}
+        self.insert_scans = insert_scans
+        self.scans = 0
+        self.calls = 0
+
+    def __call__(self, method, path, body=None, **_kw):
+        assert method == "POST" and path == "/entities/query"
+        self.calls += 1
+        after = body.get("cursor")
+        if after is None:
+            self.scans += 1
+        ids = sorted(i for i in self.rows if after is None or i > after)
+        page_ids = ids[:pr_mod.QUERY_LIMIT]
+        data = {"entities": [self.rows[i] for i in page_ids], "total": len(self.rows)}
+        if len(ids) > len(page_ids):
+            data["next_cursor"] = page_ids[-1]
+        if after is None and self.scans <= self.insert_scans:
+            flag = _task()
+            flag["entity_id"] = f"ent_000000_{self.scans}"
+            self.rows[flag["entity_id"]] = flag
+        return data
+
+
+def test_a_flag_created_before_the_cursor_mid_scan_restarts_and_is_found():
+    """The flag is created after page one and sorts before the cursor, so the
+    first scan never reads it; its total grew. Accepting the scan on the FIRST
+    page's total would answer PUBLIC and post the text the flag holds back."""
+    server = _IdKeysetServer(250)
+    answer = pr_mod.private_review_status(REPO, PR, request=server)
+    assert answer.status == pr_mod.PRIVATE
+    assert server.scans == 2
+
+
+def test_flags_created_before_the_cursor_on_every_scan_are_unknown():
+    server = _IdKeysetServer(250, insert_scans=99)
+    answer = pr_mod.private_review_status(REPO, PR, request=server)
+    assert answer.status == pr_mod.UNKNOWN
+    assert server.scans == 1 + pr_mod.MAX_SCAN_RESTARTS
+
+
+def test_a_total_that_disappears_mid_scan_is_unknown():
+    server = _KeysetServer(250)
+    real = server.__call__
+
+    def request(method, path, body=None, **kw):
+        data = real(method, path, body, **kw)
+        if "cursor" in body:
+            data.pop("total")
+        return data
+
+    assert pr_mod.private_review_status(REPO, PR, request=request).status == pr_mod.UNKNOWN
