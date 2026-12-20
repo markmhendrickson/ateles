@@ -181,26 +181,48 @@ def atomic_write_json(path: Path, document: Any) -> None:
     if reason is not None or _inspect_final(path) is not None:
         raise OSError(reason or "unsafe destination")
     _create_missing_dirs(path.parent)
-    reason = _inspect_parents(path) or _private_dir_violation(path.parent)
-    if reason is not None or _inspect_final(path) is not None:
-        raise OSError(reason or "unsafe destination")
-    tmp = path.parent / f".{path.name}.{secrets.token_hex(8)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+    reason = _inspect_parents(path)
+    if reason is not None:
+        raise OSError(reason)
+    dir_fd, reason = _open_private_dir(path.parent)
+    if dir_fd is None:
+        # Absent right after creation is a refusal, never "unchecked".
+        raise OSError(reason or "state directory missing")
+    try:
+        _write_in_private_dir(dir_fd, path.name, document)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_in_private_dir(dir_fd: int, name: str, document: Any) -> None:
+    """Temp file, fsync, rename, all relative to the checked ``dir_fd``."""
+    _refuse_unsafe_target(dir_fd, name)
+    tmp = f".{name}.{secrets.token_hex(8)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600,
+                 dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(document, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
-        reason = _inspect_parents(path)
-        if reason is not None or _inspect_final(path) is not None:
-            raise OSError(reason or "unsafe destination")
-        os.replace(tmp, path)
+        _refuse_unsafe_target(dir_fd, name)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
-            os.unlink(tmp)
+            os.unlink(tmp, dir_fd=dir_fd)
         except OSError:
             pass
         raise
+
+
+def _refuse_unsafe_target(dir_fd: int, name: str) -> None:
+    """Raise OSError when ``name`` exists in ``dir_fd`` as anything but a regular file."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("unsafe destination")
 
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -247,13 +269,6 @@ def _open_private_dir(directory: Path) -> tuple[int | None, str | None]:
         os.close(fd)
         return None, reason
     return fd, None
-
-
-def _private_dir_violation(directory: Path) -> str | None:
-    fd, reason = _open_private_dir(directory)
-    if fd is not None:
-        os.close(fd)
-    return reason
 
 
 # The three states a state, token or fixture path can be in. Only ABSENT may
@@ -373,7 +388,11 @@ def prepare_state_dir(path: Path) -> None:
     else:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise ImportFailure("state directory not a real directory")
-    reason = _private_dir_violation(path)
+    fd, reason = _open_private_dir(path)
+    if fd is None and reason is None:
+        return  # gone since the lstat: absent, a fresh first run, nothing to read
+    if fd is not None:
+        os.close(fd)
     if reason is not None:
         failure = UnsafeStateFailure if reason.startswith("unsafe ") else ImportFailure
         raise failure(f"state directory {reason}")
@@ -392,10 +411,13 @@ def load_json_object(path: Path, *, private: bool = False) -> JsonFile:
     error, undecodable or malformed content, or JSON that is not an object.
     Never raises; callers check the shape of a READABLE document themselves.
 
-    ``private=True`` is for state and token files. The holding directory, when
-    it exists, is opened without following a symlink, and the file is opened
-    relative to that descriptor; both are checked on their own descriptor, so
-    a swap between check and use cannot defeat it. Either one owned by
+    ``private=True`` is for state and token files. The holding directory is
+    opened without following a symlink and checked on its descriptor; when it
+    does not exist the result is ABSENT and no file is opened at all. A file
+    is only ever opened relative to that checked descriptor with
+    ``O_NOFOLLOW``, and its type, owner and mode are checked on its own
+    descriptor before a byte is read, so a swap between check and use cannot
+    defeat it. Either one owned by
     another user, or granting any group or other permission, is UNREADABLE
     with ``unsafe=True`` and a reason naming the path and the mode, before
     the content is read. The ``--fixture`` file is not a secret and is read
