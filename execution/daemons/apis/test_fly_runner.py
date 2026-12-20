@@ -2448,6 +2448,241 @@ def _codex_fake(monkeypatch) -> FakeFly:
     return fake
 
 
+def test_multiple_login_machines_run_two_jobs_and_queue_third(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "login": True, "instance_id": "v1",
+                              "config": {"mounts": [{"volume": "vol-" + mid,
+                                                      "path": "/data"}]}}  # fmt: skip
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    active = asyncio.Event()
+    release = asyncio.Event()
+    seen = []
+
+    async def read_result(run_id):
+        seen.append((run_id, executor.ledger.entry(run_id)["machine_id"]))
+        if len(seen) == 2:
+            active.set()
+        if len(seen) <= 2:
+            await release.wait()
+        return complete_record(run_id, stdout="done")
+
+    executor._read_result = read_result
+
+    async def go():
+        first = asyncio.create_task(executor.run(_codex_job()))
+        second = asyncio.create_task(executor.run(_codex_job()))
+        await asyncio.wait_for(active.wait(), 3)
+        assert {mid for _, mid in seen} == {"m-one", "m-two"}
+        third = asyncio.create_task(executor.run(_codex_job()))
+        await asyncio.sleep(0.05)
+        assert len(seen) == 2
+        release.set()
+        await asyncio.gather(first, second, third)
+        assert len(seen) == 3
+        assert seen[2][1] in ("m-one", "m-two")
+
+    asyncio.run(go())
+    assert executor.ledger.snapshot()["in_flight"] == {}
+
+
+def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": {"mounts": [{"volume": "shared", "path": "/data"}]}}
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
+    fake = FakeFly()
+    for mid, vols in volumes.items():
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": {"mounts": [{"volume": v, "path": "/data"}
+                                                    for v in vols]}}  # fmt: skip
+    return fake
+
+
+def test_shared_volume_between_two_peers_refuses_the_distinct_selected_machine(
+        fly_env, monkeypatch):  # fmt: skip
+    # The selected (first free) machine has its own volume; the OTHER two
+    # share one. Every pair is checked, so nothing is admitted.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["shared"], "m-three": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume.*m-three"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+    assert not fake.calls("POST", "/lease")
+
+
+def test_shared_volume_across_providers_refuses_a_single_binding(fly_env, monkeypatch):
+    # codex has ONE machine (single binding); cursor's machine mounts the
+    # same volume. The configured set spans every provider.
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
+    fake = _volume_fake({"m-codex": ["shared"], "m-cursor": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_distinct_volumes_across_three_machines_admit(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["v1"], "m-two": ["v2"], "m-three": []})
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    asyncio.run(executor.run(_codex_job()))
+    assert fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("absent", "m-two is absent"),
+    ("error", "m-two could not be read"),
+    ("no_config", "m-two has no readable configuration"),
+    ("bad_mounts", "m-two volume mounts are unreadable"),
+    ("no_volume", "m-two volume mounts are unreadable"),
+    ("other_id", "m-two answered with an unexpected record"),
+    ("no_id", "m-two answered with a record with no machine id"),
+])
+def test_unreadable_peer_record_is_treated_as_shared(fly_env, monkeypatch, case, reason):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer = {"id": "m-two", "state": "stopped", "instance_id": "v1"}
+    answers = {
+        "absent": None,
+        "no_config": peer,
+        "bad_mounts": {**peer, "config": {"mounts": "vol-two"}},
+        "no_volume": {**peer, "config": {"mounts": [{"path": "/data"}]}},
+        "other_id": {**peer, "id": "m-one", "config": {"mounts": []}},
+        # No id is a malformed record, never read as the machine asked for.
+        "no_id": {"state": "stopped", "instance_id": "v1", "config": {"mounts": []}},
+    }
+
+    async def get(machine_id):
+        if machine_id != "m-two":
+            return await real_get(machine_id)
+        if case == "error":
+            raise fly_runner.FlyApiError(500, "boom")
+        return answers[case]
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match=reason):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_login_machine_record_without_an_id_is_refused():
+    record = {"state": "stopped", "config": {"mounts": [{"volume": "vol-one"}]}}
+    with pytest.raises(fly_runner.FlyRefusal, match="m-one answered with a record with no machine id"):
+        fly_runner._login_machine_volumes("m-one", record)
+
+
+def test_volume_shared_after_the_precheck_is_refused_at_the_claim(fly_env, monkeypatch):
+    # The pre-check sees distinct volumes; by the claim's re-read under the
+    # lease the peer mounts the same volume. No config is written.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer_reads = []
+
+    async def get(machine_id):
+        answer = await real_get(machine_id)
+        if machine_id == "m-two":
+            peer_reads.append(machine_id)
+            if len(peer_reads) > 1:
+                answer["config"]["mounts"] = [{"volume": "vol-one", "path": "/data"}]
+        return answer
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert len(peer_reads) == 2
+    assert not fake.stored
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_selected_record_mounts_refuse_a_single_binding():
+    with pytest.raises(fly_runner.FlyRefusal, match="m-x volume mounts are unreadable"):
+        fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {"mounts": [{}]}})
+    assert fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {}}) == set()
+
+
+def test_multiple_login_machine_queue_serves_waiting_review_first(fly_env, tmp_path):
+    async def go():
+        provider, mids = "codex", ("m-one", "m-two")
+        locks = [fly_runner._login_lock(provider, tmp_path, mid) for mid in mids]
+        for lock in locks:
+            await lock.acquire()
+        order = []
+
+        async def waiter(label, review):
+            mid, lock = await fly_runner._first_free_login(
+                provider, mids, tmp_path, 3, review=review)
+            order.append((label, mid))
+            lock.release()
+
+        build = asyncio.create_task(waiter("build", False))
+        await asyncio.sleep(0.02)
+        review = asyncio.create_task(waiter("review", True))
+        await asyncio.sleep(0.02)
+        locks[0].release()
+        await asyncio.wait_for(review, 2)
+        await asyncio.wait_for(build, 2)
+        locks[1].release()
+        assert [label for label, _ in order] == ["review", "build"]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("value,other,expected", [
+    ("m-one,m-one", "", "APIS_FLY_CODEX_MACHINE_IDS"),
+    ("m-one,m-two", "m-old", "APIS_FLY_CODEX_MACHINE_ID"),
+])
+def test_multiple_login_machine_settings_refuse_invalid(fly_env, monkeypatch,
+                                                        value, other, expected):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", value)
+    if other:
+        monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", other)
+    else:
+        monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    config = fly_runner.FlyConfig.from_env()
+    with pytest.raises(fly_runner.FlyConfigInvalid, match=expected):
+        config.require_valid_limits()
+
+
+@pytest.mark.parametrize("cap,expected", [
+    ("max_concurrent", "APIS_FLY_MAX_CONCURRENT"),
+    ("max_per_day", "APIS_FLY_MAX_MACHINES_PER_DAY"),
+])
+def test_multiple_login_machines_still_obey_global_caps(fly_env, tmp_path, cap, expected):
+    config = fly_runner.FlyConfig.from_env()
+    config.login_machines = {"codex": ("m-one", "m-two")}
+    assert config.monthly_storage_usd() == 2 * (
+        config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    setattr(config, cap, 1)
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.reserve(config, run_id="first", owner="worker", max_run_seconds=60,
+                   login=True, machine_id="m-one")
+    with pytest.raises(fly_runner.FlyRefusal, match=expected):
+        ledger.reserve(config, run_id="second", owner="worker", max_run_seconds=60,
+                       login=True, machine_id="m-two")
+
+
 class RealWait:
     """Restore the client's real wait after a test replaced it."""
 
@@ -3370,7 +3605,7 @@ def test_old_cleanup_cannot_erase_the_next_dispatchers_login_job(fly_env, monkey
     # dispatcher a lock on its own file, so only the ledger can keep B out.
     lock_dirs = iter(fly_env / f"lockdir-{i}" for i in range(1000))
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir: fly_runner._CrossProcessLoginLock(
+                        lambda provider, lock_dir, machine_id=None: fly_runner._CrossProcessLoginLock(
                             provider, next(lock_dirs)))  # fmt: skip
     a, _, _ = make_executor(fake, clock=_time.time,
                             record={"exit_code": 0, "stdout": "A done"})  # fmt: skip
@@ -3718,6 +3953,48 @@ def _seed_marked_login(executor, clock, *, run_id="ended-run", state="stopped", 
 def _job_config(run_id):
     return {"mounts": [], "files": [{"guest_path": "/run/job/job.json", "raw_value": "eA=="}],
             "env": {"ATELES_RUN_ID": run_id}, "metadata": {"ateles_run_id": run_id}}
+
+
+def test_plural_login_orphan_cleanup_is_per_machine(fly_env):
+    fake = FakeFly()
+    fake.machines["m-one"] = {"id": "m-one", "state": "stopped", "instance_id": "v1",
+                               "config": _job_config("orphan")}
+    fake.machines["m-two"] = {"id": "m-two", "state": "stopped", "instance_id": "v1",
+                               "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake,
+                                    login_machines={"codex": ("m-one", "m-two")})
+    asyncio.run(executor.settle_marked())
+    assert not fly_runner._has_job_config(fake.machines["m-one"]["config"])
+    assert fake.machines["m-two"]["config"] == {"mounts": []}
+    assert fake.lease_log == [("acquire", "m-one"), ("release", "m-one")]
+
+
+def test_plural_login_reaper_skips_only_the_locked_machine(fly_env):
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": _job_config("run-" + mid)}
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock,
+                                    login_machines={"codex": ("m-one", "m-two")})
+    for mid in ("m-one", "m-two"):
+        run_id = "run-" + mid
+        executor.ledger.reserve(executor.config, run_id=run_id,
+                                owner=executor.instance_id, max_run_seconds=600,
+                                login=True, machine_id=mid, now=clock.now)
+        executor.ledger.mark_unconfirmed(run_id, reason="termination not confirmed")
+
+    async def go():
+        lock = fly_runner._login_lock("codex", executor.config.ledger_path.parent, "m-one")
+        await lock.acquire()
+        try:
+            assert await executor.settle_marked() == ["run-m-two"]
+        finally:
+            lock.release()
+
+    asyncio.run(go())
+    assert executor.ledger.entry("run-m-one") is not None
+    assert executor.ledger.entry("run-m-two") is None
 
 
 def test_periodic_step_settles_a_marked_reservation(fly_env, monkeypatch):
