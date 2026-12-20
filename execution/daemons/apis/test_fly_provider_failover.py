@@ -82,6 +82,7 @@ def loop(fly_env, seam, monkeypatch, tmp_path):  # noqa: F811 -- pytest fixtures
             return await skill_runner._run_skill_once(
                 "lanius", "check the gates", provider=selected, role="lanius",
                 runner="fly", repository="owner/repo", github_token="",
+                task_free=True,  # the swarm's lanius dispatch declares itself task-free
             )  # fmt: skip
 
         with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -287,7 +288,9 @@ def unforced(loop, monkeypatch):
             return asyncio.run(skill_runner.run_skill(
                 "lanius", "check the gates", role="lanius",
                 action_class="carry_forward_check", repository="owner/repo",
-                github_token="t-local", **{"model": None, **kw},
+                github_token="t-local",
+                # The swarm's lanius dispatch declares itself task-free.
+                **{"model": None, "task_free": True, **kw},
             ))  # fmt: skip
 
     claim(lambda machine: _refuse(*HOST_FULL) if machine == "m-codex" else None)

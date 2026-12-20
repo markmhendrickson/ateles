@@ -536,7 +536,9 @@ def route(fly_env, seam, monkeypatch, tmp_path):
             return await skill_runner._run_skill_once(
                 "lanius", "check the gates", provider=selected, role="lanius",
                 action_class="carry_forward_check", model="m", repository="owner/repo",
-                github_token="t-local", **options,
+                github_token="t-local",
+                task_free=True,  # the swarm's lanius dispatch declares itself task-free
+                **options,
             )  # fmt: skip
 
         with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):

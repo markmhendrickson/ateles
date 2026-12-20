@@ -109,6 +109,7 @@ def test_run_skill_gives_fly_the_fly_timeout_and_local_the_shared_one(world):
     result = asyncio.run(skill_runner.run_skill(
         "lanius", "check the gates", role="lanius", runner="fly",
         repository="owner/repo", github_token="",
+        task_free=True,  # the swarm's lanius dispatch declares itself task-free
     ))  # fmt: skip
     assert result.ok, result.error
     assert [j.timeout for j in world.executor.jobs] == [FLY]
