@@ -567,7 +567,7 @@ The output is always one JSON object of at most 32 KiB (schema version 3):
 - `complete`: every requested machine and the queue ledger were read. Exit 0 only when complete;
   otherwise exit 2.
 
-Apart from the configured machine ID and validated run ID for plural bindings,
+Apart from the configured machine ID for plural bindings and a validated run ID,
 it never prints machine or app names, versions, files, env, metadata, error
 text, URLs or argument values. A complete status is an
 observation, not a release: `stopped` with no job config does not mean the
