@@ -27,8 +27,10 @@ The answer has three values, and only one of them allows posting:
   result with no completeness signal (neither a consistent integer ``total``
   nor ``has_more: false``)
   (including a non-string cursor, or a row whose repository is not a string or
-  whose PR number is not a strict integer), or a matching task whose tags are
-  not a list of strings. Post NOTHING.
+  whose PR number is not a strict integer), or a task naming a PR whose
+  ``tags`` value is present but not a list of strings (``null`` included;
+  `task_tags`). Only an absent ``tags`` key or an empty list means no tags.
+  Post NOTHING.
 
 Every PR number read back from Neotoma is compared as a strict integer
 (`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
@@ -167,14 +169,29 @@ def _query_row_snapshot(row: object) -> dict | None:
     return snap
 
 
+def task_tags(snap: dict) -> list[str] | None:
+    """The tags of a task snapshot, or None when the field is malformed.
+
+    The one rule both response validation paths apply: an ABSENT ``tags`` key
+    or an empty list means no tags; a list of strings is the tags. Anything
+    else (``None``, a string, a number, a dict, a list holding a non-string)
+    is malformed, so a row naming the PR with such a value makes the lookup
+    UNKNOWN rather than reading as untagged and therefore PUBLIC."""
+    if "tags" not in snap:
+        return []
+    tags = snap["tags"]
+    if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
+        return tags
+    return None
+
+
 def _unrelated_task(snap: dict) -> bool:
     """A task with no flag identity and valid non-flag tags cannot flag a PR."""
-    tags = snap.get("tags", [])
+    tags = task_tags(snap)
     return (
         "repository" not in snap
         and "pr_number" not in snap
-        and isinstance(tags, list)
-        and all(isinstance(tag, str) for tag in tags)
+        and tags is not None
         and PRIVATE_REVIEW_TAG not in tags
     )
 
@@ -240,10 +257,8 @@ def answer_from_response(repo: str, pr: int, data: object) -> Answer:
             return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
         if not _valid_pr_number(snap.get("pr_number")):
             return Answer(UNKNOWN, "flag lookup returned a row with a malformed PR number")
-        tags = snap.get("tags")
+        tags = task_tags(snap)
         if tags is None:
-            tags = []
-        elif not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
             return Answer(UNKNOWN, "flag lookup returned a row with a malformed tags field")
         checked.append((stored, snap, tags))
     for stored, snap, tags in checked:
@@ -318,8 +333,7 @@ def private_review_status(repo: str, pr: int, *, request: Request | None = None)
                     or not _valid_pr_number(snap.get("pr_number"))
                 ):
                     return Answer(UNKNOWN, "flag lookup returned a malformed flag identity")
-                tags = snap.get("tags", [])
-                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                if task_tags(snap) is None:
                     return Answer(UNKNOWN, "flag lookup returned a malformed tags field")
             row_id = row.get("entity_id")
             if not isinstance(row_id, str) or not row_id or row_id in seen_ids:

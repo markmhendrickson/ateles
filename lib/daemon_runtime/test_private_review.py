@@ -622,3 +622,65 @@ def test_a_flag_beside_a_malformed_row_is_unknown_in_either_order(later, flag_fi
 def test_a_flag_in_an_inconsistent_envelope_is_unknown(data):
     answer = pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data)
     assert answer.status == pr_mod.UNKNOWN
+
+
+# ── one tags rule for both validation paths ─────────────────────────────────
+
+_MALFORMED_TAGS = [None, "private-review", '["other"]', 7, 7.5, True,
+                   {"tag": "other"}, ["other", 7], ["other", None], [["other"]]]
+_MALFORMED_IDS = ["null", "string", "serialized-list", "int", "float", "bool",
+                  "dict", "int-element", "null-element", "nested-list"]
+
+
+def _task_with_raw_tags(tags, *, pr=PR, entity_id="ent_flag"):
+    return {"entity_id": entity_id,
+            "snapshot": {"repository": REPO, "pr_number": pr, "tags": tags}}
+
+
+@pytest.mark.parametrize("tags", _MALFORMED_TAGS, ids=_MALFORMED_IDS)
+def test_present_malformed_tags_on_a_task_naming_the_pr_is_unknown_direct(tags):
+    """The direct-response path: a tags value present but not a list of
+    strings is never read as "no tags", so it can never yield PUBLIC."""
+    row = _task_with_raw_tags(tags)
+    via_entry = _answer([row])
+    assert via_entry.status == pr_mod.UNKNOWN
+    assert not via_entry.may_post_reviewer_text
+    direct = pr_mod.answer_from_response(REPO, PR, {"entities": [row], "total": 1})
+    assert direct.status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("tags", _MALFORMED_TAGS, ids=_MALFORMED_IDS)
+def test_present_malformed_tags_on_a_task_naming_the_pr_is_unknown_paged(tags):
+    """The page-by-page path applies the same rule on a later page."""
+    second = {"entities": [_task_with_raw_tags(tags, entity_id="ent_last")],
+              "total": 101, "has_more": False}
+    answer = pr_mod.private_review_status(REPO, PR, request=_paged_request(second))
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+@pytest.mark.parametrize(
+    "snap_tags,expected",
+    [(["other"], pr_mod.PUBLIC), ([], pr_mod.PUBLIC), ("absent", pr_mod.PUBLIC),
+     (["private-review"], pr_mod.PRIVATE)],
+    ids=["valid-list", "empty-list", "absent-key", "flag"],
+)
+def test_well_formed_tags_keep_their_answer_in_both_paths(snap_tags, expected):
+    if snap_tags == "absent":
+        row = {"entity_id": "ent_last", "snapshot": {"repository": REPO, "pr_number": PR}}
+    else:
+        row = _task_with_raw_tags(snap_tags, entity_id="ent_last")
+    assert _answer([row]).status == expected
+    assert pr_mod.answer_from_response(
+        REPO, PR, {"entities": [row], "total": 1}).status == expected
+    second = {"entities": [row], "total": 101, "has_more": False}
+    assert pr_mod.private_review_status(
+        REPO, PR, request=_paged_request(second)).status == expected
+
+
+def test_task_tags_is_the_single_rule():
+    assert pr_mod.task_tags({}) == []
+    assert pr_mod.task_tags({"tags": []}) == []
+    assert pr_mod.task_tags({"tags": ["a"]}) == ["a"]
+    for bad in _MALFORMED_TAGS:
+        assert pr_mod.task_tags({"tags": bad}) is None
