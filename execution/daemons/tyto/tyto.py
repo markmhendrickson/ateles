@@ -99,6 +99,21 @@ Environment variables:
   TYTO_ANALYZE_ENABLED      Set to 0 to disable post-transcription meeting analysis (default: 1)
   TYTO_ANALYZE_MEETING_SKILL  Path to analyze-meeting/SKILL.md (auto-detected from repo root)
   TYTO_ANALYZE_NEOTOMA_SKILL  Path to analyze-neotoma-feedback/SKILL.md (auto-detected)
+  TYTO_MEETING_SKILL        Which meeting-analysis skill runs after transcription.
+                            Default (unset, empty, or any other value):
+                            analyze-meeting. Exactly `process-meeting` opts in to
+                            the process-meeting skill for every recording; an
+                            unknown non-empty value logs a warning and keeps
+                            analyze-meeting.
+  TYTO_PROCESS_MEETING_SKILL  Path to process-meeting/SKILL.md (auto-detected). If
+                            the file is missing, analysis falls back to
+                            analyze-meeting rather than being skipped.
+
+Per-recording opt-in: an empty file named `<stem>.use-process-meeting` beside a
+recording (for `20261220 1000 remote.m4a`, `20261220 1000 remote.use-process-meeting`)
+runs process-meeting for that recording alone, whatever TYTO_MEETING_SKILL says.
+The marker only opts in; nothing opts a single recording out, because the
+default is already analyze-meeting.
 """
 
 from __future__ import annotations
@@ -293,6 +308,16 @@ _default_analyze_meeting_skill = str(
 ANALYZE_MEETING_SKILL_PATH = Path(
     os.environ.get("TYTO_ANALYZE_MEETING_SKILL", _default_analyze_meeting_skill)
 )
+_default_process_meeting_skill = str(
+    _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
+)
+PROCESS_MEETING_SKILL_PATH = Path(
+    os.environ.get("TYTO_PROCESS_MEETING_SKILL", _default_process_meeting_skill)
+)
+ANALYZE_MEETING = "analyze-meeting"
+PROCESS_MEETING = "process-meeting"
+MEETING_SKILL_SETTING = "TYTO_MEETING_SKILL"
+PROCESS_MEETING_MARKER_SUFFIX = ".use-process-meeting"
 _default_analyze_neotoma_skill = str(
     _REPO_ROOT / ".claude" / "skills" / "analyze-neotoma-feedback" / "SKILL.md"
 )
@@ -349,6 +374,32 @@ def _parse_recording_timestamp(remote_path: Path) -> datetime | None:
         return None
 
 
+def meeting_skill_for(recording_path: Path) -> str:
+    """Return the meeting skill to run for `recording_path`.
+
+    analyze-meeting is the default. process-meeting is opt-in, either for one
+    recording through a `<stem>.use-process-meeting` marker beside it, or for
+    all recordings through TYTO_MEETING_SKILL set exactly to `process-meeting`.
+    The setting is read at call time so a change applies to the next recording.
+    """
+    marker = recording_path.with_name(recording_path.stem + PROCESS_MEETING_MARKER_SUFFIX)
+    try:
+        has_marker = marker.is_file()
+    except OSError:
+        has_marker = False
+    if has_marker:
+        return PROCESS_MEETING
+    setting = os.environ.get(MEETING_SKILL_SETTING, "")
+    if setting == PROCESS_MEETING:
+        return PROCESS_MEETING
+    if setting and setting != ANALYZE_MEETING:
+        log.warning(
+            f"[{DAEMON_NAME}] Unknown {MEETING_SKILL_SETTING} value {setting!r} "
+            f"— using {ANALYZE_MEETING}."
+        )
+    return ANALYZE_MEETING
+
+
 # Built-ins the meeting analysis loads. Search tools follow the Read rules.
 ANALYSIS_BUILTINS = ("Read", "Grep", "Glob", "Write", "Bash")
 
@@ -383,47 +434,13 @@ def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
     )
 
 
-def _run_analysis(
+def _analyze_meeting_prompt(
     remote_path: Path,
     transcription_entity_id: str | None,
-    notifier: Notifier,
-) -> None:
-    """
-    Invoke `claude --print` to run /analyze-meeting (and /analyze-neotoma-feedback
-    when the transcript is Neotoma-oriented) on the just-transcribed recording.
-
-    Passes:
-    - Precise recording timestamp (parsed from filename) for calendar lookup.
-    - Back-to-back meeting detection instruction.
-    - Inline /analyze-neotoma-feedback skill when meeting is Neotoma-oriented.
-
-    Runs in a subprocess so Tyto's poll loop is not blocked.
-    """
-    claude_bin = _find_claude_bin()
-    if not claude_bin:
-        log.warning(
-            f"[{DAEMON_NAME}] claude CLI not found on PATH — skipping meeting analysis. "
-            "Install claude (npm i -g @anthropic-ai/claude-code) to enable."
-        )
-        return
-
-    if not ANALYZE_MEETING_SKILL_PATH.exists():
-        log.warning(
-            f"[{DAEMON_NAME}] analyze-meeting skill not found: {ANALYZE_MEETING_SKILL_PATH} "
-            "— skipping analysis."
-        )
-        return
-
-    # Source reference: prefer Neotoma entity ID; fall back to file path.
-    source_ref = transcription_entity_id or str(remote_path)
-
-    # Parse recording timestamp from filename for precise calendar lookup.
-    recording_dt = _parse_recording_timestamp(remote_path)
-    recording_ts_str = (
-        recording_dt.strftime("%Y-%m-%dT%H:%M") if recording_dt
-        else datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M")
-    )
-
+    source_ref: str,
+    recording_ts_str: str,
+) -> str:
+    """Build the /analyze-meeting prompt (the default meeting skill)."""
     # Build the prompt: skill content + neotoma skill + invocation context
     skill_content = ANALYZE_MEETING_SKILL_PATH.read_text(encoding="utf-8")
 
@@ -488,7 +505,7 @@ If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.
 """
 
-    prompt = (
+    return (
         f"{skill_content}"
         f"{neotoma_skill_section}"
         f"\n\n---\n\n"
@@ -501,8 +518,120 @@ If no calendar event matches within the ±90-minute window, note
         f"Transcription entity: {transcription_entity_id or '(not stored — use file path)'}\n"
     )
 
+
+def _process_meeting_prompt(
+    remote_path: Path,
+    transcription_entity_id: str | None,
+    source_ref: str,
+    recording_ts_str: str,
+) -> str:
+    """Build the opt-in /process-meeting prompt.
+
+    The skill's own invocation is `/process-meeting <source>` with no daemon
+    flags; Tyto adds only the recording timestamp and the skill's verified
+    child-environment expectations. The analyze-meeting add-ons (Neotoma
+    feedback, back-to-back split, calendar attendee lookup) are not added:
+    process-meeting splits sessions itself and stores no person data.
+    """
+    skill_content = PROCESS_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    tyto_instructions = f"""
+## Tyto pre-processing instructions
+
+These instructions are injected by the Tyto daemon, which selected
+/process-meeting for this recording (TYTO_MEETING_SKILL or a
+`{PROCESS_MEETING_MARKER_SUFFIX}` marker). The operator opted in, so this is
+an explicit invocation.
+
+### 1. Recording timestamp
+
+The recording file was created at: **{recording_ts_str}** (UTC).
+
+### 2. Verified child environment (REQUIRED before any file-producing command)
+
+Follow section 1 of the skill exactly: set `umask 077`, create an owner-only
+`WORKDIR` and `WORKDIR/tmp` with `mkdir -m 700` and verify both modes are `700`;
+set `TMPDIR`, `TEMP` and `TMP` to the absolute `WORKDIR/tmp` path for every child
+command; confirm `tempfile.gettempdir()` from the same interpreter equals that
+path; run the default-temporary-location leak check before and after. Stop and
+report if any check fails. Never write beside the original recording.
+"""
+    return (
+        f"{skill_content}"
+        f"\n\n---\n\n"
+        f"{tyto_instructions}"
+        f"\n\n---\n\n"
+        f"## Invocation\n\n"
+        f"/process-meeting {source_ref}\n\n"
+        f"Recording file: {remote_path}\n"
+        f"Recording timestamp: {recording_ts_str} UTC\n"
+        f"Transcription entity: {transcription_entity_id or '(not stored — use file path)'}\n"
+    )
+
+
+def _run_analysis(
+    remote_path: Path,
+    transcription_entity_id: str | None,
+    notifier: Notifier,
+) -> None:
+    """
+    Invoke `claude --print` to run /analyze-meeting (and /analyze-neotoma-feedback
+    when the transcript is Neotoma-oriented) on the just-transcribed recording.
+
+    The skill is chosen by `meeting_skill_for`: /analyze-meeting by default, or
+    the opt-in /process-meeting (falling back to /analyze-meeting when its
+    SKILL.md is missing). The Passes list below is for /analyze-meeting.
+
+    Passes:
+    - Precise recording timestamp (parsed from filename) for calendar lookup.
+    - Back-to-back meeting detection instruction.
+    - Inline /analyze-neotoma-feedback skill when meeting is Neotoma-oriented.
+
+    Runs in a subprocess so Tyto's poll loop is not blocked.
+    """
+    claude_bin = _find_claude_bin()
+    if not claude_bin:
+        log.warning(
+            f"[{DAEMON_NAME}] claude CLI not found on PATH — skipping meeting analysis. "
+            "Install claude (npm i -g @anthropic-ai/claude-code) to enable."
+        )
+        return
+
+    skill = meeting_skill_for(remote_path)
+    if skill == PROCESS_MEETING and not PROCESS_MEETING_SKILL_PATH.exists():
+        log.warning(
+            f"[{DAEMON_NAME}] process-meeting skill not found: {PROCESS_MEETING_SKILL_PATH} "
+            f"— falling back to {ANALYZE_MEETING} for {remote_path.name}."
+        )
+        skill = ANALYZE_MEETING
+
+    if skill == ANALYZE_MEETING and not ANALYZE_MEETING_SKILL_PATH.exists():
+        log.warning(
+            f"[{DAEMON_NAME}] analyze-meeting skill not found: {ANALYZE_MEETING_SKILL_PATH} "
+            "— skipping analysis."
+        )
+        return
+
+    # Source reference: prefer Neotoma entity ID; fall back to file path.
+    source_ref = transcription_entity_id or str(remote_path)
+
+    # Parse recording timestamp from filename for precise calendar lookup.
+    recording_dt = _parse_recording_timestamp(remote_path)
+    recording_ts_str = (
+        recording_dt.strftime("%Y-%m-%dT%H:%M") if recording_dt
+        else datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M")
+    )
+
+    if skill == PROCESS_MEETING:
+        prompt = _process_meeting_prompt(
+            remote_path, transcription_entity_id, source_ref, recording_ts_str
+        )
+    else:
+        prompt = _analyze_meeting_prompt(
+            remote_path, transcription_entity_id, source_ref, recording_ts_str
+        )
+
     log.info(
-        f"[{DAEMON_NAME}] Running meeting analysis for {remote_path.name} "
+        f"[{DAEMON_NAME}] Running meeting analysis (/{skill}) for {remote_path.name} "
         f"(source: {source_ref[:60]}...)"
     )
 
@@ -533,7 +662,7 @@ If no calendar event matches within the ±90-minute window, note
 
     if result.returncode != 0:
         log.error(
-            f"[{DAEMON_NAME}] Meeting analysis failed (rc={result.returncode}): "
+            f"[{DAEMON_NAME}] Meeting analysis (/{skill}) failed (rc={result.returncode}): "
             f"{result.stderr.strip()[:500]}"
         )
         notifier.send(
@@ -543,7 +672,7 @@ If no calendar event matches within the ±90-minute window, note
         )
         return
 
-    log.info(f"[{DAEMON_NAME}] Meeting analysis complete for {remote_path.name}.")
+    log.info(f"[{DAEMON_NAME}] Meeting analysis (/{skill}) complete for {remote_path.name}.")
     # Surface a brief summary from the output (first non-empty line of stdout)
     first_line = next(
         (line.strip() for line in result.stdout.splitlines() if line.strip()), ""
