@@ -1705,3 +1705,132 @@ def test_fixture_file_keeps_its_ordinary_checks(tmp_path):
     fixture = fixture_file(tmp_path)
     fixture.chmod(0o644)
     assert hi.run(make_env(tmp_path, FakeNeotoma(), fixture=fixture), dry_run=True) == 0
+
+
+# ── private reads only through a checked directory descriptor ────────────────
+
+
+def _record_file_opens(monkeypatch, name: str) -> list[Any]:
+    """Record every os.open of ``name`` (by bare name or full path)."""
+    opened: list[Any] = []
+    real_open = os.open
+
+    def recording_open(path, flags, *args, **kwargs):
+        if Path(str(path)).name == name:
+            opened.append(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(hi.os, "open", recording_open)
+    return opened
+
+
+def _appear_after_dir_check(monkeypatch, plant, on_call: int = 1) -> None:
+    """Run ``plant`` right after the ``on_call``-th directory check found it absent."""
+    real = hi._open_private_dir
+    calls = {"n": 0}
+
+    def racing(directory):
+        fd, reason = real(directory)
+        calls["n"] += 1
+        if calls["n"] == on_call and fd is None and reason is None:
+            plant()
+        return fd, reason
+
+    monkeypatch.setattr(hi, "_open_private_dir", racing)
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o600])
+def test_token_file_appearing_after_absent_directory_is_absent_and_never_opened(
+        tmp_path, monkeypatch, mode):
+    state_dir = tmp_path / "state"
+    _appear_after_dir_check(monkeypatch, lambda: _plant_tokens(state_dir, mode))
+    opened = _record_file_opens(monkeypatch, "withings_tokens.json")
+    assert hi.TokenStore(state_dir / "withings_tokens.json").load() is None
+    assert opened == []
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o600])
+def test_state_file_appearing_after_absent_directory_is_absent_and_never_opened(
+        tmp_path, monkeypatch, mode):
+    state_dir = tmp_path / "state"
+    path = state_dir / "state.json"
+
+    def plant():
+        state_dir.mkdir(mode=0o700)
+        path.write_text(json.dumps(_FULL_STATE))
+        path.chmod(mode)
+
+    _appear_after_dir_check(monkeypatch, plant)
+    opened = _record_file_opens(monkeypatch, "state.json")
+    assert hi.RunState.load(path, now=NOW) == hi.RunState()
+    assert opened == []
+
+
+def test_racing_open_token_file_never_reaches_the_network(tmp_path, monkeypatch):
+    # The state-file load is the first directory check, the token load the
+    # second; the 0644 token appears right after the second found nothing.
+    state_dir = tmp_path / "state"
+    _appear_after_dir_check(monkeypatch, lambda: _plant_tokens(state_dir, 0o644), on_call=2)
+    environ = {k: v for k, v in creds().items() if k != hi.REFRESH_SEED_ENV}
+    env = _refusing_env(tmp_path, FakeAlerter(), environ=environ)
+    assert hi.run(env, dry_run=True) == 0  # waiting for consent; the token was not read
+
+
+def test_missing_dir_descriptor_is_absent_never_unchecked(tmp_path, monkeypatch):
+    path = _plant_tokens(tmp_path / "state", 0o644)
+    monkeypatch.setattr(hi, "_open_private_dir", lambda directory: (None, None))
+    opened = _record_file_opens(monkeypatch, path.name)
+    assert hi.load_json_object(path, private=True).status == hi.ABSENT
+    assert opened == []
+
+
+def test_atomic_write_refuses_when_the_directory_check_finds_nothing(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(hi, "_open_private_dir", lambda directory: (None, None))
+    with pytest.raises(OSError, match="state directory missing"):
+        hi.atomic_write_json(state_dir / "state.json", {"a": 1})
+    assert os.listdir(state_dir) == []
+
+
+def _before_open_of(monkeypatch, name: str, action) -> None:
+    real_open = os.open
+    done = {"once": False}
+
+    def racing_open(path, flags, *args, **kwargs):
+        if Path(str(path)).name == name and not done["once"]:
+            done["once"] = True
+            action()
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(hi.os, "open", racing_open)
+
+
+def test_mode_widened_between_stat_and_open_is_refused_on_the_descriptor(
+        tmp_path, monkeypatch):
+    path = _plant_tokens(tmp_path / "state", 0o600)
+    _before_open_of(monkeypatch, path.name, lambda: path.chmod(0o644))
+    with pytest.raises(hi.TokenFailure, match="unsafe permissions") as caught:
+        hi.TokenStore(path).load()
+    assert "0644" in caught.value.reason and CANARY not in caught.value.reason
+
+
+def test_file_swapped_for_symlink_between_stat_and_open_is_refused(tmp_path, monkeypatch):
+    path = _plant_tokens(tmp_path / "state", 0o600)
+    real = tmp_path / "elsewhere.json"
+    real.write_text(path.read_text())
+    real.chmod(0o600)
+
+    def swap():
+        path.unlink()
+        path.symlink_to(real)
+
+    _before_open_of(monkeypatch, path.name, swap)
+    with pytest.raises(hi.TokenFailure, match="not openable"):
+        hi.TokenStore(path).load()
+
+
+def test_present_private_token_file_loads(tmp_path):
+    path = _plant_tokens(tmp_path / "state", 0o600)
+    document = hi.TokenStore(path).load()
+    assert document is not None and document["current"]["refresh_token"] == _stored_pair_value()
