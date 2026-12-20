@@ -4347,7 +4347,7 @@ def test_the_nonce_never_appears_in_logs_results_events_or_json(
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner._run_skill_once(
             "lanius", "check", provider="codex", role="lanius", runner="fly",
-            repository="owner/repo", github_token="",
+            repository="owner/repo", github_token="", task_free=True,
         ))  # fmt: skip
     nonces = set(fly_runner._LEASE_NONCES)
     assert nonces, "no lease was taken"
