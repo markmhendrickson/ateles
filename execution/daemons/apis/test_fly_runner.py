@@ -6078,6 +6078,17 @@ def test_claude_is_a_login_provider_with_its_own_machine_setting(fly_env, claude
     assert is_allowed_environment_name("APIS_FLY_CLAUDE_MACHINE_ID")
 
 
+@pytest.mark.parametrize("provider", sorted(fly_runner.LOGIN_PROVIDERS))
+def test_every_login_machine_setting_passes_the_environment_allowlist(provider):
+    """The plist renderer and the test-environment scrub drop any name the
+    allowlist lacks, so both binding settings must be on it for every login
+    provider, or a list of machines cannot be configured at all."""
+    from lib.environment_allowlist import is_allowed_environment_name
+
+    assert is_allowed_environment_name(fly_runner.login_machine_setting(provider))
+    assert is_allowed_environment_name(fly_runner.login_machines_setting(provider))
+
+
 def test_a_claude_job_names_the_volume_token_file_and_ships_no_token(fly_env, claude_login):
     job = _job()
     assert job.login and "CLAUDE_CODE_OAUTH_TOKEN" not in job.secrets

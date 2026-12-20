@@ -5246,7 +5246,7 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
     extra: tuple[str, ...] = ()
     if ("claude" not in configured_providers()
             and "claude" in fly_runner.FlyConfig.from_env().login_machines):  # fmt: skip
-        # Its Fly login machine is configured (APIS_FLY_CLAUDE_MACHINE_ID).
+        # Its Fly login machine is configured (APIS_FLY_CLAUDE_MACHINE_ID or _IDS).
         extra = ("claude",)
     return frozenset(FRONTIER_PROVIDERS), extra
 
