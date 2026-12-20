@@ -1080,3 +1080,152 @@ def test_a_total_that_disappears_mid_scan_is_unknown():
         return data
 
     assert pr_mod.private_review_status(REPO, PR, request=request).status == pr_mod.UNKNOWN
+
+
+# ── one completeness contract per scan ─────────────────────────────────────
+
+
+def _scripted(page_specs):
+    """A server replaying fixed pages. Each spec is ``(n_rows, extra)``; rows
+    get unique ids across the scan, every page but the last carries
+    ``next_cursor``, and ``extra`` is merged last (a ``None`` value removes
+    the key). Every scan replays the same pages."""
+    pages = []
+    serial = 0
+    for index, (n_rows, extra) in enumerate(page_specs):
+        rows = []
+        for _ in range(n_rows):
+            rows.append(_ordinary(entity_id=f"ent_{serial:06d}", tags=["build"]))
+            serial += 1
+        data = {"entities": rows}
+        if index < len(page_specs) - 1:
+            data["next_cursor"] = f"c{index + 1}"
+        for key, value in extra.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        pages.append(data)
+    state = {"calls": 0, "scans": 0}
+
+    def request(method, path, body=None, **_kw):
+        state["calls"] += 1
+        cursor = body.get("cursor")
+        if cursor is None:
+            state["scans"] += 1
+            return pages[0]
+        return pages[int(cursor[1:])]
+
+    request.state = state
+    return request
+
+
+def _status(request):
+    return pr_mod.private_review_status(REPO, PR, request=request).status
+
+
+def test_clean_counted_scan_without_a_flag_is_public():
+    request = _scripted([(100, {"total": 250}), (100, {"total": 250}), (50, {"total": 250})])
+    assert _status(request) == pr_mod.PUBLIC
+    assert request.state["scans"] == 1
+
+
+def test_a_total_present_only_on_a_middle_page_is_unknown():
+    """The arch round-2 sequence: total absent, 250, absent; has_more false."""
+    request = _scripted([(100, {}), (100, {"total": 250}), (50, {"has_more": False})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+def test_a_total_that_appears_late_is_unknown():
+    request = _scripted([(100, {}), (100, {"total": 200})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+def test_an_uncounted_scan_that_pages_on_is_unknown():
+    request = _scripted([(100, {"has_more": True}), (50, {"has_more": False})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+def test_an_uncounted_single_short_page_with_has_more_false_is_public():
+    assert _status(_scripted([(50, {"has_more": False})])) == pr_mod.PUBLIC
+
+
+def test_a_total_that_disappears_on_the_last_page_is_unknown():
+    request = _scripted([(100, {"total": 250}), (100, {"total": 250}),
+                         (50, {"has_more": False})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+def test_a_total_that_decreases_mid_scan_is_unknown_after_restarts():
+    request = _scripted([(100, {"total": 251}), (100, {"total": 250}), (50, {"total": 250})])
+    assert _status(request) == pr_mod.UNKNOWN
+    assert request.state["scans"] == 1 + pr_mod.MAX_SCAN_RESTARTS
+
+
+def test_a_total_that_grows_without_the_new_row_being_read_is_unknown():
+    request = _scripted([(100, {"total": 250}), (100, {"total": 251}), (50, {"total": 251})])
+    assert _status(request) == pr_mod.UNKNOWN
+    assert request.state["scans"] == 1 + pr_mod.MAX_SCAN_RESTARTS
+
+
+def test_a_short_count_with_has_more_false_is_unknown():
+    request = _scripted([(100, {"total": 251}), (100, {"total": 251}),
+                         (50, {"total": 251, "has_more": False})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("last_total", [249, 200])
+def test_more_rows_than_the_total_is_unknown(last_total):
+    request = _scripted([(100, {"total": last_total}), (100, {"total": last_total}),
+                         (50, {"total": last_total})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+def test_a_repeated_cursor_in_a_scripted_scan_is_unknown():
+    request = _scripted([(100, {"total": 300}), (100, {"total": 300, "next_cursor": "c1"}),
+                         (100, {"total": 300})])
+    assert _status(request) == pr_mod.UNKNOWN
+
+
+# ── tag text: one clean line, every reader ─────────────────────────────────
+
+_LINE_BREAKS = ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
+                "\x85", " ", " "]
+_OTHER_CONTROLS = ["\x00", "\t", "​", "﻿"]
+
+
+def _breaking_forms(sep):
+    return [
+        f'["build", "private-review{sep}"]',
+        f'["build",{sep}"private-review"]',
+        f"build,private-review{sep}",
+        f"build,{sep}private-review",
+        f"{sep}private-review",
+    ]
+
+
+@pytest.mark.parametrize("sep", _LINE_BREAKS + _OTHER_CONTROLS)
+def test_any_line_boundary_or_control_in_a_legacy_tags_string_is_unreadable(sep):
+    for raw in _breaking_forms(sep):
+        assert pr_mod.task_tags({"tags": raw}) is None, repr(raw)
+        problem, _repo, _tags = pr_mod.classify_task_row(
+            {"repository": REPO, "pr_number": PR, "tags": raw})
+        assert problem is not None, repr(raw)
+        assert _both_paths([_task_with_raw_tags(raw)]) == (pr_mod.UNKNOWN,) * 3, repr(raw)
+
+
+@pytest.mark.parametrize("sep", _LINE_BREAKS + _OTHER_CONTROLS)
+def test_any_line_boundary_or_control_in_a_tag_list_element_is_unreadable(sep):
+    tags = ["build", f"private-review{sep}"]
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_task_with_raw_tags(tags)]) == (pr_mod.UNKNOWN,) * 3
+
+
+@pytest.mark.parametrize("raw,parsed", [
+    ('["build", "private-review"]', ["build", "private-review"]),
+    ("build, private-review", ["build", "private-review"]),
+    (["build", "private-review"], ["build", "private-review"]),
+])
+def test_clean_tags_still_classify(raw, parsed):
+    assert pr_mod.task_tags({"tags": raw}) == parsed
+    assert _both_paths([_task_with_raw_tags(raw)]) == (pr_mod.PRIVATE,) * 3
