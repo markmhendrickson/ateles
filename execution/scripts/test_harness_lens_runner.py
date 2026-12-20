@@ -4974,3 +4974,227 @@ def test_main_without_session_id_records_daemon_ledger_row(
     row = json.loads(ledger.read_text().splitlines()[0])
     assert row["caller_kind"] == "daemon"
     assert row["caller"] == "harness_lens_runner"
+
+
+# ── private reviews ─────────────────────────────────────────────────────────
+#
+# A PR flagged private-review, or one whose flag cannot be read, gets NOTHING
+# from this runner: its stub is posted only by post_lens_verdict.py, which
+# stores the full text in Neotoma first.
+
+
+def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r", pr: int = 1):
+    def request(method, path, body=None, **_kw):
+        assert (method, path) == ("POST", "/entities/query")
+        if error:
+            raise TimeoutError("lookup timed out")
+        rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
+                              "tags": ["private-review"]}}] if flagged else []
+        return {"entities": rows, "total": len(rows)}
+
+    return request
+
+
+def _no_gh(command, **_kwargs):
+    raise AssertionError(f"gh reached on a private or unknown PR: {command[:4]}")
+
+
+@pytest.mark.parametrize("flagged,error", [(True, False), (False, True)])
+def test_post_verdict_posts_nothing_on_a_flagged_or_unknown_pr(monkeypatch, flagged, error):
+    from lib.daemon_runtime import private_review
+
+    monkeypatch.setattr(private_review, "_default_request", _flag_lookup(flagged=flagged, error=error))
+    monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
+    with pytest.raises(hlr.PrivateReviewWithheld) as caught:
+        hlr.post_verdict(repo="o/r", pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    expected = private_review.PRIVATE if flagged else private_review.UNKNOWN
+    assert caught.value.answer.status == expected
+
+
+@pytest.mark.parametrize("bad_pr", [True, 1.0, None, "12 ", ["12"], 10**30])
+def test_post_verdict_withholds_a_malformed_flag_hidden_by_server_filter(monkeypatch, bad_pr):
+    from lib.daemon_runtime import private_review
+
+    def request(method, path, body=None, **_kw):
+        assert (method, path) == ("POST", "/entities/query")
+        row = {"entity_id": "ent_flag", "snapshot": {
+            "repository": "o/r", "pr_number": bad_pr, "tags": ["private-review"]}}
+        rows = [row] if "snapshot_filters" not in body else []
+        return {"entities": rows, "total": len(rows)}
+
+    monkeypatch.setattr(private_review, "_default_request", request)
+    monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
+    with pytest.raises(hlr.PrivateReviewWithheld) as caught:
+        hlr.post_verdict(repo="o/r", pr=12, verdict_text=SIGNED_OFF_VERDICT)
+    assert caught.value.answer.status == private_review.UNKNOWN
+
+
+def test_post_verdict_flag_on_another_pr_does_not_apply(monkeypatch):
+    """The flag names o/r#1; PR 2 is unflagged and proceeds to gh as today."""
+    from lib.daemon_runtime import private_review
+
+    monkeypatch.setattr(private_review, "_default_request", _flag_lookup(flagged=True))
+    reached = []
+
+    def _gh(command, **_kwargs):
+        reached.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="stop here")
+
+    monkeypatch.setattr(hlr.subprocess, "run", _gh)
+    with pytest.raises(subprocess.CalledProcessError):
+        hlr.post_verdict(repo="o/r", pr=2, verdict_text=SIGNED_OFF_VERDICT)
+    assert reached
+
+
+def _flag_sequence(answers, *, repo="o/r", pr=1):
+    """One flag answer per lookup, in order (the last repeats): True flagged,
+    False unflagged, "error" unreadable, "incomplete" no completeness signal."""
+    answers = list(answers)
+    seen = []
+
+    def request(method, path, body=None, **_kw):
+        assert (method, path) == ("POST", "/entities/query")
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        seen.append(answer)
+        if answer == "error":
+            raise TimeoutError("lookup timed out")
+        if answer == "incomplete":
+            return {"entities": []}
+        rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
+                              "tags": ["private-review"]}}] if answer is True else []
+        return {"entities": rows, "total": len(rows)}
+
+    request.seen = seen
+    return request
+
+
+def _empty_comments(command, **_kwargs):
+    if command[1] == "api" and command[2].startswith("repos/o/r/issues/1/comments?"):
+        return subprocess.CompletedProcess(command, 0, stdout="[[]]", stderr="")
+    raise AssertionError(f"gh write reached: {command[:4]}")
+
+
+def test_post_verdict_posts_nothing_on_a_lookup_without_a_completeness_signal(monkeypatch):
+    from lib.daemon_runtime import private_review
+
+    monkeypatch.setattr(private_review, "_default_request", _flag_sequence(["incomplete"]))
+    monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
+    with pytest.raises(hlr.PrivateReviewWithheld) as caught:
+        hlr.post_verdict(repo="o/r", pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    assert caught.value.answer.status == private_review.UNKNOWN
+
+
+@pytest.mark.parametrize("later", [True, "error", "incomplete"])
+def test_post_verdict_rereads_the_flag_at_the_sink(monkeypatch, later):
+    """Public at the first read, flagged or unreadable by the write: no gh write."""
+    from lib.daemon_runtime import private_review
+
+    lookup = _flag_sequence([False, later])
+    monkeypatch.setattr(private_review, "_default_request", lookup)
+    monkeypatch.setattr(hlr.subprocess, "run", _empty_comments)
+    with pytest.raises(hlr.PrivateReviewWithheld):
+        hlr.post_verdict(repo="o/r", pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    assert len(lookup.seen) == 2
+
+
+def test_post_verdict_rereads_the_flag_before_each_retry(monkeypatch):
+    """The first attempt fails; the PR is flagged before the retry. The retry
+    does not reuse the answer from before the loop: no second write."""
+    from lib.daemon_runtime import private_review
+
+    lookup = _flag_sequence([False, False, True])
+    monkeypatch.setattr(private_review, "_default_request", lookup)
+    writes = []
+
+    def _gh(command, **kwargs):
+        if command[1] == "api" and command[2].startswith("repos/o/r/issues/1/comments?"):
+            return subprocess.CompletedProcess(command, 0, stdout="[[]]", stderr="")
+        writes.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="temporary failure")
+
+    monkeypatch.setattr(hlr.subprocess, "run", _gh)
+    with pytest.raises(hlr.PrivateReviewWithheld):
+        hlr.post_verdict(repo="o/r", pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("asked,stored", [("O/R", "o/r"), ("o/r", "O/r"), ("O/r", "o/R")])
+def test_post_verdict_case_variant_of_the_repository_is_withheld(monkeypatch, asked, stored):
+    """GitHub resolves every case variant to the same PR: a flag stored in one
+    spelling withholds a verdict asked for in another."""
+    from lib.daemon_runtime import private_review
+
+    monkeypatch.setattr(private_review, "_default_request", _flag_sequence([True], repo=stored))
+    monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
+    with pytest.raises(hlr.PrivateReviewWithheld) as caught:
+        hlr.post_verdict(repo=asked, pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    assert caught.value.answer.status == private_review.PRIVATE
+
+
+def test_post_verdict_posts_under_the_normalized_repository(monkeypatch):
+    from lib.daemon_runtime import private_review
+
+    monkeypatch.setattr(private_review, "_default_request", _flag_sequence([False]))
+    reached = []
+
+    def _gh(command, **_kwargs):
+        reached.append(command)
+        raise subprocess.CalledProcessError(1, command, stderr="stop here")
+
+    monkeypatch.setattr(hlr.subprocess, "run", _gh)
+    with pytest.raises(subprocess.CalledProcessError):
+        hlr.post_verdict(repo="O/R", pr=1, verdict_text=SIGNED_OFF_VERDICT)
+    assert reached and reached[0][2].startswith("repos/o/r/")
+
+
+@pytest.mark.parametrize(
+    "flagged,error,kind,retryable",
+    [(True, False, "private_review_withheld", False), (False, True, "private_review_unknown", True)],
+)
+def test_run_one_reports_a_withheld_verdict_and_posts_nothing(
+    monkeypatch, tmp_path, target, brief_file, mock_ready_sandbox, flagged, error, kind, retryable
+):
+    from lib.daemon_runtime import private_review
+
+    async def _dispatch(role, task, **kwargs):
+        verdict_path = Path(kwargs["cwd"]) / f"{target.lens}{target.pr}_verdict.md"
+        verdict_path.write_text(SIGNED_OFF_VERDICT, encoding="utf-8")
+        return SkillResult(role, True, 0, SIGNED_OFF_VERDICT, "", provider="codex")
+
+    monkeypatch.setattr(hlr.dispatch_role, "dispatch", _dispatch)
+
+    def _fake_create(self, *, head):
+        self._created = True
+        self.path.mkdir(parents=True, exist_ok=True)
+        agents_dir = self.path / "docs" / "agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        (agents_dir / "pavo.md").write_text("# pavo prompt\n", encoding="utf-8")
+
+    monkeypatch.setattr(hlr.Worktree, "create", _fake_create)
+    monkeypatch.setattr(hlr.Worktree, "remove", lambda self: None)
+    monkeypatch.setattr(hlr, "current_pr_head", lambda **k: SAMPLE_HEAD)
+    monkeypatch.setattr(hlr, "gh_login", lambda: "ateles-agent")
+    monkeypatch.setattr(
+        private_review, "_default_request",
+        _flag_lookup(flagged=flagged, error=error, repo=target.repo, pr=target.pr),
+    )
+    monkeypatch.setattr(hlr, "_pr_comments", lambda **k: pytest.fail("comments read"))
+
+    report = asyncio.run(
+        hlr.run_one(
+            target,
+            provider="codex",
+            post=True,
+            dry_run=False,
+            repo_worktree_name="ateles",
+            scratch_root=tmp_path,
+            brief_path=brief_file,
+            timeout=None,
+        )
+    )
+
+    assert report["ok"] is False
+    assert report.get("posted") is not True
+    assert report["error_kind"] == kind
+    assert report["retryable"] is retryable
+    assert report["delivery_status"] == "withheld"

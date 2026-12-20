@@ -279,6 +279,7 @@ import harness_router  # noqa: E402
 import lens_authors  # noqa: E402
 import panel_check_gate  # noqa: E402
 from lib import github_app_token as _github_app_token  # noqa: E402
+from lib.daemon_runtime import private_review  # noqa: E402
 from harness_router import headroom_resolution  # noqa: E402
 from review_panel import lens_by_name  # noqa: E402
 from skill_runner import (  # noqa: E402
@@ -2746,13 +2747,44 @@ def _one_verdict_comment(
     return latest
 
 
+class PrivateReviewWithheld(RuntimeError):
+    """The PR is flagged private-review, or the flag could not be read: the
+    verdict text is not posted (nothing is)."""
+
+    def __init__(self, answer: "private_review.Answer") -> None:
+        self.answer = answer
+        super().__init__(answer.reason)
+
+
+def require_public_review(*, repo: str, pr: int) -> None:
+    """Raise `PrivateReviewWithheld` unless the shared lookup says the PR is
+    not private-review. A flagged PR's stub is posted only by
+    post_lens_verdict.py, which stores the full text first."""
+    answer = private_review.private_review_status(repo, pr)
+    if not answer.may_post_reviewer_text:
+        raise PrivateReviewWithheld(answer)
+
+
 def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
     """Post a new verdict or update an identical latest retry and return its URL.
 
     Never called unless ``validate_verdict(...).ok`` AND the caller passed
     ``--post``. Publication still validates the strict identity fields it needs
-    to preserve every changed conclusion in the review history.
+    to preserve every changed conclusion in the review history. Posts nothing
+    on a PR flagged private-review or whose flag cannot be read.
+
+    The flag is read before any work and AGAIN immediately before every write
+    attempt, so a flag added while comments were read, or between retries,
+    stops the next write. The remaining window is between that last read and
+    GitHub accepting the write. The repository is handled in one spelling,
+    lowercase ``owner/name``.
     """
+    normalized = private_review.normalize_repository(repo)
+    if normalized is None:
+        raise PrivateReviewWithheld(
+            private_review.Answer(private_review.UNKNOWN, "repository is not owner/name"))
+    repo = normalized
+    require_public_review(repo=repo, pr=pr)
     lens, attribution = _verdict_identity(verdict_text)
     last_error: Exception | None = None
     for _attempt in range(1, _POST_VERDICT_ATTEMPTS + 1):
@@ -2793,6 +2825,8 @@ def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
                 "-",
             ]
             run_kwargs = {"input": json.dumps({"body": verdict_text})}
+        # The read at the sink: never reuse the answer from before the loop.
+        require_public_review(repo=repo, pr=pr)
         try:
             subprocess.run(
                 command,
@@ -2813,7 +2847,7 @@ def post_verdict(*, repo: str, pr: int, verdict_text: str) -> str:
             url = str(landed.get("html_url") or "")
             if (type(landed_id) is not int or landed_id <= 0
                     or re.fullmatch(
-                        rf"https://github\.com/{re.escape(repo)}/pull/{pr}#issuecomment-{landed_id}",
+                        rf"https://github\.com/(?i:{re.escape(repo)})/pull/{pr}#issuecomment-{landed_id}",
                         url,
                     ) is None):
                 raise RuntimeError(f"review:{lens} write read back without a matching id and PR-local URL")
@@ -3196,6 +3230,21 @@ async def run_one(
                 pr=target.pr,
                 verdict_text=verdict_text,
             )
+        except PrivateReviewWithheld as exc:
+            report["ok"] = False
+            report["retryable"] = exc.answer.status == private_review.UNKNOWN
+            report["error_kind"] = (
+                "private_review_withheld"
+                if exc.answer.is_private
+                else "private_review_unknown"
+            )
+            report["delivery_status"] = "withheld"
+            report["refusal_reason"] = (
+                "verdict not posted: the PR is private-review or its flag could "
+                f"not be read ({exc.answer.status}: {exc.answer.reason}); post it "
+                "with post_lens_verdict.py, which keeps the full text in Neotoma"
+            )
+            return report
         except Exception as exc:
             report["ok"] = False
             report["retryable"] = True

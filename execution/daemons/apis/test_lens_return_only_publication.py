@@ -890,7 +890,7 @@ def test_the_panel_loop_publishes_persists_and_updates_a_combined_return_only_pa
     monkeypatch.setattr(gat, "lens_has_own_app", lambda lens: True)
     remote_posts: list = []
 
-    async def fake_remote(client, url, t, lens, agent, text, head_sha):
+    async def fake_remote(client, url, t, lens, agent, text, head_sha, *, answer=None):
         remote_posts.append((lens, agent, text, head_sha))
         return sd.verified_remote_comment(lens, agent, text, head_sha) is not None
 

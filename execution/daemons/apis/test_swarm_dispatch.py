@@ -11553,6 +11553,7 @@ def _emit_binding_review(
 ):
     """Drive the binding native-review path without live credentials."""
     posts = []
+    review_bodies = []
     get_user_calls = []
     auth_bearers = []
 
@@ -11638,6 +11639,7 @@ def _emit_binding_review(
                     },
                 )
             posts.append((kwargs.get("json") or {}).get("event"))
+            review_bodies.append((kwargs.get("json") or {}).get("body"))
             return _Resp(
                 post_status,
                 {"id": post_review_id},
@@ -11665,6 +11667,7 @@ def _emit_binding_review(
         "get_user_calls": get_user_calls,
         "auth_bearers": auth_bearers,
         "installation_lookup": installation_lookup,
+        "review_bodies": review_bodies,
     }
     return receipt, notifier, caplog.text, posts, ctx
 
@@ -11808,6 +11811,32 @@ def test_accepted_binding_review_returns_exact_readback_receipt(monkeypatch, cap
     assert receipt.state == "CHANGES_REQUESTED"
     assert "review_submitted event=REQUEST_CHANGES" in log_text
     assert "principal=pat" in log_text
+
+
+@pytest.mark.parametrize("case", ["public", "private", "unknown"])
+def test_formal_review_body_carries_reviewer_text_only_on_a_public_pr(
+    monkeypatch, caplog, case
+):
+    # The binding event is still posted (branch protection needs it); on a
+    # PRIVATE or UNKNOWN PR its body names only the verdict token.
+    from lib.daemon_runtime import private_review
+
+    def lookup(method, path, body=None, **_kw):
+        if case == "unknown":
+            raise TimeoutError("lookup timed out")
+        rows = [{"entity_id": "ent_flag", "snapshot": {
+            "repository": "owner/repo", "pr_number": 87, "tags": ["private-review"]}}]
+        return {"entities": rows if case == "private" else [], "total": 1 if case == "private" else 0}
+
+    monkeypatch.setattr(private_review, "_default_request", lookup)
+    receipt, _, _, posts, ctx = _emit_binding_review(monkeypatch, caplog)
+    assert posts == ["REQUEST_CHANGES"] and receipt is not None
+    if case == "public":
+        assert ctx["review_bodies"] == ["panel findings"]
+    else:
+        assert ctx["review_bodies"] == [
+            "Aggregated swarm panel verdict: request_changes. Details held privately."
+        ]
 
 
 @pytest.mark.parametrize("review_id", [None, "", 0, -1, "not-an-id"])
