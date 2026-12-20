@@ -171,6 +171,8 @@ do not continue to the next step. Do not copy the existing login volume.
 
 Keep the new machine out of use until it is signed in, then add its ID to the
 plural setting before using it and confirm admission includes its storage.
+Setting the single and plural settings together is an error, so move an
+existing single `APIS_FLY_CLAUDE_MACHINE_ID` into the plural list and unset it.
 The operator owns the creation and sign-in steps; this helper does not
 perform them.
 
