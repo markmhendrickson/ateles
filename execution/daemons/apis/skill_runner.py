@@ -5306,14 +5306,11 @@ _TASK_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 _TASK_QUOTES = "\"'`"
 _TASK_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 # The userinfo of any URI, whatever its scheme (RFC 3986: a letter, then
-# letters, digits, "+", "." or "-"). With "//" it is everything before the last
-# "@" of the authority; without "//" it counts only when it holds a ":" pair
-# before the "@", so a plain mailto: address is left alone. One pattern serves
-# both the redaction and the final check.
-_TASK_URI_USERINFO = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.\-]*:"
-    r"(?://([^\s/?#]+)@|(?!//)([^\s/?#@:]*:[^\s/?#]*)@)"
-)
+# letters, digits, "+", "." or "-"). Found by a linear scan of each run of
+# text that cannot cross an authority's end; see _task_uri_userinfo_spans.
+_TASK_URI_RUN = re.compile(r"[^\s/?#]+")
+_TASK_SCHEME_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _TASK_REDACTED_PREFIX = "<redacted:task-field"
 
 
@@ -5538,20 +5535,55 @@ def _redact_task_keys(text: str, marker: str) -> str:
     return "".join(out)
 
 
+def _task_has_scheme_before(text: str, colon: int, floor: int) -> bool:
+    """Whether a URI scheme ends at *colon* (scheme characters with a letter)."""
+    i = colon
+    while i > floor and text[i - 1] in _TASK_SCHEME_CHARS:
+        i -= 1
+        if text[i].isascii() and text[i].isalpha():
+            return True
+    return False
+
+
+def _task_uri_userinfo_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of URI userinfo in *text*, for any scheme.
+
+    With "scheme://" the userinfo is the authority up to its last "@". Without
+    "//" it counts only when it holds a ":" pair before the "@", so a plain
+    mailto: address is left alone. The same spans drive the redaction and the
+    final check.
+    """
+    spans = []
+    for run in _TASK_URI_RUN.finditer(text):
+        start, end = run.span()
+        at = text.rfind("@", start, end)
+        if at <= start:
+            continue
+        if text[max(0, start - 3):start] == "://" and _task_has_scheme_before(
+                text, start - 3, 0):
+            spans.append((start, at))
+            continue
+        colons = [i for i in range(start, at) if text[i] == ":"]
+        for index, colon in enumerate(colons[:-1]):
+            floor = colons[index - 1] + 1 if index else start
+            if _task_has_scheme_before(text, colon, floor):
+                spans.append((colon + 1, at))
+                break
+    return spans
+
+
 def _redact_task_uri_userinfo(text: str, marker: str) -> str:
     """Replace the userinfo of every URI, of any scheme, with *marker*."""
-    def _replace(match: re.Match) -> str:
-        group = 1 if match.group(1) is not None else 2
-        start, end = match.span(group)
-        whole = match.group()
-        offset = match.start()
-        return whole[:start - offset] + marker + whole[end - offset:]
-
-    return _TASK_URI_USERINFO.sub(_replace, text)
+    out, pos = [], 0
+    for start, end in _task_uri_userinfo_spans(text):
+        out.append(text[pos:start] + marker)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _task_has_uri_userinfo(text: str) -> bool:
-    return _TASK_URI_USERINFO.search(text) is not None
+    return bool(_task_uri_userinfo_spans(text))
 
 
 def _redact_task_text(value: str, marker: str) -> str:
