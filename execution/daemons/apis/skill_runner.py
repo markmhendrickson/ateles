@@ -4457,13 +4457,13 @@ async def _run_skill_once(
                 policy_prompt=policy_prompt,
             )
             fly_task_id, task_id_error = _fly_dispatch_task_id(
-                task_entity_id, prompt, env_extra, queue_task_snapshot, fly_delivery
+                task_entity_id, env_extra, queue_task_snapshot, fly_delivery
             )
             if task_id_error:
                 raise fly_runner.FlyIneligible(task_id_error, never_local=True)
             await _prepare_fly_task_brief(
                 _fly_job, fly_task_id, agent_def.tools, queue_task_snapshot,
-                policy_prompt,
+                policy_prompt, prompt,
             )
             if fly_delivery is not None and task_entity_id:
                 from lib.daemon_runtime.gating import (  # noqa: PLC0415
@@ -5262,6 +5262,8 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
 
 
 FLY_TASK_BRIEF_LIMIT = 12_000
+# A prompt line naming a task. Used only to refuse a no-read job that has no
+# structured task id; never as the identity whose data a brief carries.
 _FLY_TASK_MARKER = re.compile(
     r"(?m)(?:^Task\s+|\btask_entity_id\s*[:=]\s*|\btask_id\s*[:=]\s*)"
     r"(ent_[A-Za-z0-9_]+)\b"
@@ -5658,9 +5660,24 @@ def _fly_job_has_task_reads(job, role_tools) -> bool:
 
 async def _prepare_fly_task_brief(
     job, task_id: str, role_tools, snapshot: dict | None, policy_prompt: str,
+    prompt: str = "",
 ) -> None:
-    """Inject task data only when this built Fly job lacks task-read tools."""
-    if not task_id or _fly_job_has_task_reads(job, role_tools):
+    """Inject task data only when this built Fly job lacks task-read tools.
+
+    The brief is fetched only for a structured *task_id*. A job without task
+    reads whose prompt names a task but which carries no structured id is
+    refused: the prompt cannot say which task's data this dispatch may carry.
+    """
+    if _fly_job_has_task_reads(job, role_tools):
+        return
+    if not task_id:
+        if _FLY_TASK_MARKER.search(prompt or ""):
+            raise fly_runner.FlyIneligible(
+                "a Fly job without Neotoma reads names a task in its prompt but "
+                "the dispatch carries no structured task id, so no brief can be "
+                "injected; no job was launched",
+                never_local=True,
+            )
         return
     if snapshot is None:
         from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: PLC0415
@@ -5702,16 +5719,15 @@ def _task_field_has_text(value, marker: str) -> bool:
 
 
 def _fly_dispatch_task_id(
-    explicit: str, prompt: str, env_extra: dict | None,
+    explicit: str, env_extra: dict | None,
     snapshot: dict | None, delivery: dict | None,
 ) -> tuple[str, str]:
     """Resolve the dispatch's task identifier; refuse when structured sources disagree.
 
-    Structured sources are authoritative: the explicit argument, ``env_extra``,
-    the dispatch attribution, the delivery plan, the queue snapshot and the
-    process environment. Prompt text is free-form (it carries the task body,
-    which may name other tasks), so a marker found there is used only when no
-    structured source names a task, and never conflicts with one.
+    Only structured sources count: the explicit argument, ``env_extra``, the
+    dispatch attribution, the delivery plan, the queue snapshot and the process
+    environment. Prompt text is free-form (it carries the task body, which may
+    name other tasks), so it never supplies the identity whose data is sent.
     """
     structured: list = [explicit]
     for data, keys in (
@@ -5723,20 +5739,11 @@ def _fly_dispatch_task_id(
         if isinstance(data, Mapping):
             structured.extend(data.get(key) for key in keys)
     structured.append(model_tiering.current_attribution().task_entity_id)
-
-    def _ids(values) -> set[str]:
-        return {value.strip() for value in values if isinstance(value, str) and value.strip()}
-
-    ids = _ids(structured)
+    ids = {value.strip() for value in structured
+           if isinstance(value, str) and value.strip()}
     if len(ids) > 1:
         return "", "Fly task identifiers disagree; no job was launched"
-    if ids:
-        return next(iter(ids)), ""
-    inferred = _ids(_FLY_TASK_MARKER.findall(prompt or ""))
-    if len(inferred) > 1:
-        return "", ("Fly task identifiers disagree (several in the prompt, none "
-                    "structured); no job was launched")
-    return next(iter(inferred), ""), ""
+    return next(iter(ids), ""), ""
 
 
 def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, str]:

@@ -7778,39 +7778,27 @@ def _no_ambient_task(monkeypatch):
 @pytest.mark.usefixtures("_no_ambient_task")
 def test_fly_dispatch_task_id_conflict_refuses():
     task_id, error = skill_runner._fly_dispatch_task_id(
-        "ent_a", "Base", {"TASK_ID": "ent_b"}, None, None)
+        "ent_a", {"TASK_ID": "ent_b"}, None, None)
     assert task_id == "" and "disagree" in error
 
 
 @pytest.mark.usefixtures("_no_ambient_task")
 def test_fly_dispatch_task_id_agreeing_sources_return_one_id():
     assert skill_runner._fly_dispatch_task_id(
-        "ent_a", "Task ent_a", {"TASK_ENTITY_ID": "ent_a"},
+        "ent_a", {"TASK_ENTITY_ID": "ent_a"},
         {"entity_id": "ent_a"}, {"task_id": "ent_a"}) == ("ent_a", "")
 
 
 @pytest.mark.usefixtures("_no_ambient_task")
-@pytest.mark.parametrize("prompt", [
-    "Task ent_x", "Context\ntask_id: ent_x", "run with task_entity_id=ent_x now",
-])
-def test_fly_dispatch_task_id_reads_prompt_markers(prompt):
-    assert skill_runner._fly_dispatch_task_id("", prompt, None, None, None) == ("ent_x", "")
-
-
-@pytest.mark.usefixtures("_no_ambient_task")
 def test_fly_dispatch_task_id_none_found():
-    assert skill_runner._fly_dispatch_task_id("", "Base", None, None, None) == ("", "")
+    assert skill_runner._fly_dispatch_task_id("", None, None, None) == ("", "")
 
 
-@pytest.mark.usefixtures("_no_ambient_task")
-def test_fly_dispatch_task_id_task_body_naming_another_task_launches():
-    # The Apis prompt carries the task body; a body that refers to another
-    # task must not conflict with the structured id.
-    prompt = "Task ent_a\nExamine the record below.\ntask_id: ent_b\nTask ent_c"
-    assert skill_runner._fly_dispatch_task_id(
-        "ent_a", prompt, None, {"entity_id": "ent_a"}, None) == ("ent_a", "")
-    assert skill_runner._fly_dispatch_task_id(
-        "", prompt, {"TASK_ID": "ent_a"}, None, None) == ("ent_a", "")
+def test_fly_dispatch_task_id_takes_no_prompt():
+    # Prompt text is never an identity source for the brief.
+    import inspect
+
+    assert "prompt" not in inspect.signature(skill_runner._fly_dispatch_task_id).parameters
 
 
 @pytest.mark.usefixtures("_no_ambient_task")
@@ -7822,20 +7810,13 @@ def test_fly_dispatch_task_id_task_body_naming_another_task_launches():
 def test_fly_dispatch_task_id_structured_disagreement_refuses(kwargs):
     args = {"env_extra": None, "snapshot": None, "delivery": None, **kwargs}
     task_id, error = skill_runner._fly_dispatch_task_id(
-        "ent_a", "Base", args["env_extra"], args["snapshot"], args["delivery"])
-    assert task_id == "" and "disagree" in error
-
-
-@pytest.mark.usefixtures("_no_ambient_task")
-def test_fly_dispatch_task_id_several_prompt_markers_without_structured_refuses():
-    task_id, error = skill_runner._fly_dispatch_task_id(
-        "", "Task ent_a\ntask_id: ent_b", None, None, None)
+        "ent_a", args["env_extra"], args["snapshot"], args["delivery"])
     assert task_id == "" and "disagree" in error
 
 
 def test_fly_dispatch_task_id_ambient_env_conflict_refuses(monkeypatch, _no_ambient_task):
     monkeypatch.setenv("TASK_ENTITY_ID", "ent_env")
-    task_id, error = skill_runner._fly_dispatch_task_id("ent_a", "Base", None, None, None)
+    task_id, error = skill_runner._fly_dispatch_task_id("ent_a", None, None, None)
     assert task_id == "" and "disagree" in error
 
 
@@ -7845,9 +7826,8 @@ def test_fly_dispatch_task_id_inherited_attribution_conflict_refuses():
     token = model_tiering.bind_attribution(
         model_tiering.resolve_attribution(task_entity_id="ent_parent"))
     try:
-        task_id, error = skill_runner._fly_dispatch_task_id(
-            "ent_a", "Base", None, None, None)
-        same = skill_runner._fly_dispatch_task_id("ent_parent", "Base", None, None, None)
+        task_id, error = skill_runner._fly_dispatch_task_id("ent_a", None, None, None)
+        same = skill_runner._fly_dispatch_task_id("ent_parent", None, None, None)
     finally:
         model_tiering.reset_attribution(token)
     assert task_id == "" and "disagree" in error
@@ -7868,17 +7848,9 @@ def test_fly_dispatch_task_id_honours_each_structured_source(monkeypatch, source
         args["delivery"] = {"task_entity_id": "ent_one"}
     else:
         monkeypatch.setenv("ATELES_TASK_ENTITY_ID", "ent_one")
-    # A prompt marker never overrides the structured id.
     assert skill_runner._fly_dispatch_task_id(
-        args["explicit"], "Task ent_prompt", args["env_extra"], args["snapshot"],
+        args["explicit"], args["env_extra"], args["snapshot"],
         args["delivery"]) == ("ent_one", "")
-
-
-@pytest.mark.usefixtures("_no_ambient_task")
-def test_fly_dispatch_task_id_explicit_and_env_extra_disagree():
-    task_id, error = skill_runner._fly_dispatch_task_id(
-        "ent_a", "Base", {"TASK_ENTITY_ID": "ent_b"}, None, None)
-    assert task_id == "" and "Fly task identifiers disagree" in error
 
 
 @pytest.mark.usefixtures("_no_ambient_task")
@@ -7886,21 +7858,63 @@ def test_fly_dispatch_task_id_explicit_and_env_extra_disagree():
 def test_fly_dispatch_task_id_ignores_blank_and_non_string_values(blank):
     sources = ({"TASK_ID": blank}, {"entity_id": blank}, {"task_id": blank})
     # Blank or non-string values neither conflict with a real id ...
+    assert skill_runner._fly_dispatch_task_id("ent_a", *sources) == ("ent_a", "")
+    # ... nor count as an id.
     assert skill_runner._fly_dispatch_task_id(
-        "ent_a", "Base", *sources) == ("ent_a", "")
-    # ... nor count as structured, so a prompt marker still applies.
-    assert skill_runner._fly_dispatch_task_id(
-        blank if isinstance(blank, str) else "", "Task ent_p", *sources) == ("ent_p", "")
+        blank if isinstance(blank, str) else "", *sources) == ("", "")
 
 
-@pytest.mark.usefixtures("_no_ambient_task")
-def test_fly_dispatch_task_id_prompt_marker_only_without_structured_source():
-    assert skill_runner._fly_dispatch_task_id(
-        "", "Task ent_p", None, None, None) == ("ent_p", "")
-    assert skill_runner._fly_dispatch_task_id(
-        "ent_s", "Task ent_p", None, None, None) == ("ent_s", "")
-    assert skill_runner._fly_dispatch_task_id(
-        "", "Task ent_p", None, {"entity_id": "ent_s"}, None) == ("ent_s", "")
+# ── a no-read job: the brief needs a structured task id ───────────────────────
+
+
+def _no_reads_job():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(neotoma_tools_unavailable=True, neotoma_tool_allowlist=None,
+                           stdin=b"Base task", argv=[], system_prompt="")
+
+
+@pytest.mark.parametrize("prompt", [
+    "Task ent_x", "Context\ntask_id: ent_x", "run with task_entity_id=ent_x now",
+])
+def test_fly_no_reads_prompt_task_without_structured_id_refused(monkeypatch, prompt):
+    from lib.daemon_runtime import gating
+
+    reads = []
+    monkeypatch.setattr(gating, "fetch_task_snapshot",
+                        lambda task_id: reads.append(task_id) or {"title": "Do it"})
+    job = _no_reads_job()
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible,
+                       match="no structured task id") as raised:
+        asyncio.run(skill_runner._prepare_fly_task_brief(job, "", [], None, "", prompt))
+    assert raised.value.never_local is True
+    # Nothing fetched and nothing sent.
+    assert reads == [] and job.stdin == b"Base task"
+
+
+def test_fly_no_reads_structured_id_wins_over_prompt_id(monkeypatch):
+    from lib.daemon_runtime import gating
+
+    reads = []
+    monkeypatch.setattr(gating, "fetch_task_snapshot",
+                        lambda task_id: reads.append(task_id) or {"title": "Do it"})
+    job = _no_reads_job()
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        job, "ent_structured", [], None, "", "Task ent_prompt\ntask_id: ent_other"))
+    assert reads == ["ent_structured"]
+    assert b"task_entity_id: ent_structured" in job.stdin
+    assert b"ent_prompt" not in job.stdin and b"ent_other" not in job.stdin
+
+
+def test_fly_no_reads_job_naming_no_task_launches_without_brief(monkeypatch):
+    from lib.daemon_runtime import gating
+
+    reads = []
+    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: reads.append(task_id))
+    job = _no_reads_job()
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        job, "", [], None, "", "Review pull request 12"))
+    assert reads == [] and job.stdin == b"Base task"
 
 
 # ── cloud rule set refusal of the brief ───────────────────────────────────────
@@ -7943,7 +7957,7 @@ def test_dispatch_attribution_inherits_and_overrides_task_id():
     async def child(**kwargs):
         seen.append(model_tiering.current_attribution().task_entity_id)
         return skill_runner._fly_dispatch_task_id(
-            kwargs.get("task_entity_id") or "", "Base", None, None, None)
+            kwargs.get("task_entity_id") or "", None, None, None)
 
     @skill_runner._with_dispatch_attribution
     async def parent(**kwargs):
