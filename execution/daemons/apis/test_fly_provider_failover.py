@@ -393,6 +393,20 @@ def test_with_no_other_provider_the_refusal_is_the_result(unforced):
     _assert_nothing_left(seen, executor)
 
 
+def test_a_caller_that_declares_neither_a_task_nor_task_free_is_refused(unforced):
+    # The same lanius run with the declaration removed: no task id, no
+    # task-free flag, so nothing may be launched on any provider.
+    run, claim, claims, seen, executor = unforced
+    claim(lambda machine: None)  # no capacity refusal in the way
+    result = run(task_free=False)
+    assert not result.ok
+    assert "did not declare it task-free" in result.error, result.error
+    assert result.fly_never_local
+    assert claims == []  # no login machine claimed
+    assert not seen["fake"].calls("POST", "/machines")
+    assert seen["spawned"] == []
+
+
 @pytest.mark.parametrize("second", ["ineligible", "launch-failed"])
 def test_when_the_next_provider_cannot_run_either_the_retry_later_refusal_stands(
         unforced, monkeypatch, second):  # fmt: skip
