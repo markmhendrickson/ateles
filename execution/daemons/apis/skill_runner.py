@@ -5491,12 +5491,29 @@ async def _prepare_fly_task_brief(
     job.stdin += brief.encode()
 
 
-_TASK_REDACTION_MARKER = re.compile(r"<redacted:[^>]*>")
+_TASK_REDACTION_OPENER = "<redacted:"
+
+
+def _strip_task_redaction_markers(text: str) -> str:
+    """Remove every `<redacted:...>` marker in one left-to-right pass.
+
+    Same matches as `<redacted:[^>]*>`, without its quadratic rescan: an opener
+    with no closing `>` after it ends the scan, since no later opener can close.
+    """
+    out, pos = [], 0
+    while (start := text.find(_TASK_REDACTION_OPENER, pos)) >= 0:
+        end = text.find(">", start + len(_TASK_REDACTION_OPENER))
+        if end < 0:
+            break
+        out.append(text[pos:start])
+        pos = end + 1
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _task_field_has_text(value) -> bool:
     if isinstance(value, str):
-        return bool(_TASK_REDACTION_MARKER.sub("", value).strip())
+        return bool(_strip_task_redaction_markers(value).strip())
     if isinstance(value, dict):
         return any(_task_field_has_text(item) for item in value.values())
     if isinstance(value, (list, tuple)):

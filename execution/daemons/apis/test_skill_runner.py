@@ -70,6 +70,42 @@ def test_fly_task_brief_accepts_structured_context():
     assert not refusal and "Do the work" in block
 
 
+@pytest.mark.parametrize("text", [
+    "",
+    "<redacted:task-field>",
+    " <redacted:unsupported-task-value> ",
+    "<redacted:GITHUB_TOKEN> and <redacted:child-credential>",
+    "keep <redacted:task-field>> tail",
+    "<redacted:a <redacted:b> c>",
+    "x <redacted: no close",
+    "<redacted:a> then <redacted:open",
+    "<redacted<redacted:ok>",
+])
+def test_task_redaction_marker_strip_matches_the_regex(text):
+    import re
+
+    expected = re.sub(r"<redacted:[^>]*>", "", text)
+    assert skill_runner._strip_task_redaction_markers(text) == expected
+
+
+def test_task_redaction_marker_strip_is_linear_on_unclosed_openers():
+    import time
+
+    # Many openers with no closing '>' made the old regex rescan to the end
+    # from each one (quadratic): seconds at this length, milliseconds now.
+    text = "<redacted: " * 40_000
+    start = time.perf_counter()
+    assert skill_runner._task_field_has_text(text)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_fly_task_brief_refuses_a_field_of_only_redaction_markers():
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"description": " <redacted:task-field> <redacted:task-field>"}
+    )
+    assert refusal and not block
+
+
 def test_fly_task_brief_is_bounded_and_marks_truncation():
     block, refusal = skill_runner._fly_task_brief(
         "ent_task", {"description": "x" * 30_000}
