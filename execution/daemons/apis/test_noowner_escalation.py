@@ -1406,3 +1406,110 @@ def test_well_formed_decision_fields_route_as_before(monkeypatch, field, value):
     monkeypatch.setattr(apis, "_resolve_skill", routed)
     with pytest.raises(_ReachedRouting):
         _dispatch("ent_good_field", _assigned(**{field: value}), _Notifier())
+
+
+# ── confidence scores that cannot become a finite float ─────────────────────
+
+
+class _RaisingFloat(float):
+    """A number whose conversion to float raises."""
+
+    def __float__(self):
+        raise RuntimeError("conversion refused")
+
+
+class _RaisingText(str):
+    """Text whose every method a validator might call raises."""
+
+    def strip(self, *a):
+        raise RuntimeError("strip refused")
+
+
+_BAD_SCORES = [
+    pytest.param(10**1000, id="huge-int"),
+    pytest.param(-(10**1000), id="huge-negative-int"),
+    pytest.param(float("inf"), id="inf"),
+    pytest.param(float("-inf"), id="negative-inf"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param("1e1000", id="huge-decimal-string"),
+    pytest.param("9" * 5000, id="long-digit-string"),
+    pytest.param("nan", id="nan-string"),
+    pytest.param(True, id="bool"),
+    pytest.param(_RaisingFloat(0.5), id="raises-on-conversion"),
+    pytest.param([0.9], id="list"),
+]
+
+
+def _refused_through_dispatch(monkeypatch, eid, snapshot, reread=None):
+    """Run the real dispatcher; return (conditional writes, status writes, spawns, n)."""
+    writes = _unreadable_reread(
+        monkeypatch, reread or ({"status": "pending", "tags": []}, "v1"),
+    )
+    statuses: list = []
+    monkeypatch.setattr(
+        apis, "set_task_status",
+        lambda e, status, **k: statuses.append(status) or True,
+    )
+    spawned: list = []
+    monkeypatch.setattr(
+        apis, "_activity",
+        type("A", (), {"started": lambda self, *a, **k: spawned.append(a)})(),
+    )
+    n = _Notifier()
+    _dispatch(eid, snapshot, n)
+    return writes, statuses, spawned, n
+
+
+@pytest.mark.parametrize("field", ["confidence", "confidence_score"])
+@pytest.mark.parametrize("value", _BAD_SCORES)
+def test_unconvertible_score_alerts_once_without_write_spawn_or_ledger(
+    monkeypatch, field, value,
+):
+    """A score that is not a finite float refuses the decision; it never raises."""
+    writes, statuses, spawned, n = _refused_through_dispatch(
+        monkeypatch, "ent_bad_score",
+        {"title": "Fix the flaky CI pipeline", "tags": ["ops"], field: value},
+    )
+    assert writes == [] and statuses == [] and spawned == []
+    alert = _alert(n, "ent_bad_score")
+    assert "no-owner block not written" in alert
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("value", [10**1000, float("nan"), "1e1000",
+                                   _RaisingFloat(0.5)],
+                         ids=["huge-int", "nan", "huge-decimal-string",
+                              "raises-on-conversion"])
+def test_unconvertible_score_on_prewrite_reread_alerts_without_writes(monkeypatch, value):
+    """The re-read is held to the same score rule: refused, alerted, nothing written."""
+    writes, statuses, spawned, n = _refused_through_dispatch(
+        monkeypatch, "ent_bad_reread_score", {"title": "Unknown work", "tags": []},
+        reread=({"status": "pending", "tags": [], "confidence": value}, "v1"),
+    )
+    assert writes == [] and statuses == [] and spawned == []
+    assert "no-owner block not written" in _alert(n, "ent_bad_reread_score")
+    _ledger_untouched()
+
+
+def test_a_validator_that_raises_is_an_unreadable_snapshot(monkeypatch):
+    """Any exception inside decision-field validation is a refusal, not a crash."""
+    writes, statuses, spawned, n = _refused_through_dispatch(
+        monkeypatch, "ent_hostile",
+        {"title": "Fix the flaky CI pipeline", "tags": ["ops"],
+         "task_type": _RaisingText("build")},
+    )
+    assert writes == [] and statuses == [] and spawned == []
+    assert "decision fields are unreadable" in _alert(n, "ent_hostile")
+    _ledger_untouched()
+
+
+@pytest.mark.parametrize("value", [0.9, 1, 0, "0.5", 10**300, -3.0], ids=repr)
+def test_finite_scores_still_route(monkeypatch, value):
+    """A score convertible to a finite float routes exactly as before."""
+    monkeypatch.setattr(apis, "_activity", _FakeActivity())
+    n = _Notifier()
+    with pytest.raises(_Stop):
+        _dispatch("ent_good_score",
+                  {"title": "Fix the flaky CI pipeline", "tags": ["ops"],
+                   "confidence": value}, n)
+    assert not [m for m in n.sent if "ownership unknown" in m], n.sent
