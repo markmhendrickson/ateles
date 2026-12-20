@@ -312,6 +312,7 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     supersede_checkpoint,
 )
 from lib.daemon_runtime.task_lifecycle import (  # noqa: E402
+    CompletionOutcome,
     TaskStatus,
     complete_task_with_result,
     is_terminal,
@@ -2678,65 +2679,122 @@ _last_recovery_notice: list[tuple] = [()]
 
 def _conditional_recovery_write(task_id: str, expected_status: str,
                                 writes: list[tuple[str, str]], key_suffix: str,
-                                *, evidence: dict) -> bool:
-    """Write ``writes`` in order only while the task still reads ``expected_status``
+                                *, evidence: dict) -> CompletionOutcome:
+    """Write ``writes`` only while the task still reads ``expected_status``
     and every field in ``evidence`` (``_recovery_evidence`` of the snapshot the
     decision was made on) still holds the value it had then.
 
     A changed evidence field raises ``_RecoveryEvidenceChanged`` before any
     write, so the caller can name the task as changed.
 
-    The version is read once with the expected status, and every later write
-    is conditioned on the version the previous committed write returned. A
-    committed write that returns no version stops the sequence: re-reading
-    would condition the next write on a state this sequence never validated.
-    The status goes last, so a refusal part-way leaves the status as it was.
-    A terminal or unreadable task is never written. True only when a final
-    read-back shows every written value.
+    ``writes`` ends with exactly one ``status`` write; every field before it
+    is a companion (``result``, ``blocked_reason``). The order is the one
+    ``complete_task_with_result`` keeps for ``done`` (companions read back
+    BEFORE the status is written), with every write also version-conditioned:
+
+    1. each companion is written, conditioned on the version the previous
+       write returned (the first on the version read with the expected status);
+    2. the task is read back: it must still read ``expected_status``, its
+       version must be the one the last companion write returned, the evidence
+       must be unchanged, and every companion must hold the value written;
+    3. only then is the status written, conditioned on the version read in 2;
+    4. the task is read back again and the status and every companion checked.
+
+    A write reported successful is not proof that it persisted, so a failure
+    at 2 writes no status: the task keeps its status and the outcome is
+    unknown. A committed write that returns no version stops the sequence. A
+    terminal or unreadable task is never written. The outcome is truthy only
+    when 4 shows every written value; ``stage`` names the first step that did
+    not hold, and a ``status_readback`` failure carries the observed values.
     """
     if is_terminal(expected_status):
-        return False
+        return CompletionOutcome(False, "refused", "expected status is terminal")
+    if not writes or writes[-1][0] != "status" or any(
+            field == "status" for field, _ in writes[:-1]):
+        return CompletionOutcome(False, "refused", "status must be the single last write")
+    companions, status_value = writes[:-1], writes[-1][1]
     try:
         snap, version = fetch_task_snapshot_and_version(task_id)
     except Exception:  # noqa: BLE001 — unreadable: write nothing
-        return False
+        return CompletionOutcome(False, "refused", "task unreadable")
     if (not isinstance(snap, dict) or not version
             or normalize_status(snap.get("status")) != expected_status):
-        return False
+        return CompletionOutcome(False, "refused", "task no longer reads as expected")
     if not isinstance(evidence, dict) or not evidence:
-        return False  # no recorded evidence: nothing to bind the write to
+        # No recorded evidence: nothing to bind the write to.
+        return CompletionOutcome(False, "refused", "no evidence recorded")
     changed = sorted(field for field, value in evidence.items() if snap.get(field) != value)
     if changed:
         log.warning("[%s] recovery write on %s refused: %s changed since the receipt "
                     "was judged", DAEMON_NAME, task_id, ", ".join(changed))
         raise _RecoveryEvidenceChanged(task_id)
-    # Each later write is conditioned on the version read here, so a field
-    # changed after this comparison makes the write conflict, never land.
-    for field, value in writes:
-        if not version:
+
+    def write(field: str, value: str, expected: str) -> str | None:
+        """The version the committed write returned, or None (stop)."""
+        outcome = set_task_field_if_version(
+            task_id, field, value, expected_version=expected, handler=DAEMON_NAME,
+            key_suffix=f"{key_suffix}-{field}")
+        if not outcome.ok:
+            log.warning("[%s] recovery write of %s to %s refused or failed (conflict=%s)",
+                        DAEMON_NAME, field, task_id, outcome.conflict)
+            return None
+        if not outcome.version:
             log.warning("[%s] recovery write on %s stopped: a committed write "
                         "returned no version", DAEMON_NAME, task_id)
-            return False
-        write = set_task_field_if_version(
-            task_id, field, value, expected_version=version, handler=DAEMON_NAME,
-            key_suffix=f"{key_suffix}-{field}")
-        if not write.ok:
-            log.warning("[%s] recovery write of %s to %s refused or failed (conflict=%s)",
-                        DAEMON_NAME, field, task_id, write.conflict)
-            return False
-        version = write.version
+            return None
+        return outcome.version
+
+    def unwritten(held: dict) -> list[str]:
+        return [field for field, value in companions if (held.get(field) or "") != value]
+
+    # 1. Companions, each conditioned on the version the previous one returned.
+    for field, value in companions:
+        version = write(field, value, version)
+        if version is None:
+            return CompletionOutcome(False, "companion_write", f"{field} write not accepted")
+    # 2. Companions read back before any status write.
     try:
-        fresh = fetch_task_snapshot(task_id)
+        fresh, read_version = fetch_task_snapshot_and_version(task_id)
     except Exception:  # noqa: BLE001
-        return False
+        fresh, read_version = None, None
     if not isinstance(fresh, dict):
-        return False
-    for field, value in writes:
-        held = (normalize_status(fresh.get(field)) if field == "status"
-                else (fresh.get(field) or ""))
-        if held != value:
-            return False
-    return True
+        return CompletionOutcome(False, "companion_readback", "task unreadable")
+    problems = unwritten(fresh)
+    if normalize_status(fresh.get("status")) != expected_status:
+        problems.append("status")
+    if read_version != version:
+        problems.append("version")
+    problems += sorted(field for field, value in evidence.items()
+                       if fresh.get(field) != value)
+    if problems:
+        log.warning("[%s] recovery on %s: no status written; %s did not read back "
+                    "as expected", DAEMON_NAME, task_id, ", ".join(problems))
+        return CompletionOutcome(False, "companion_readback",
+                                 "did not read back: " + ", ".join(problems))
+    # 3. Status, conditioned on the version the read-back returned.
+    if write("status", status_value, read_version) is None:
+        return CompletionOutcome(False, "status_write", "status write not accepted")
+    # 4. Status and every companion read back.
+    try:
+        final = fetch_task_snapshot(task_id)
+    except Exception:  # noqa: BLE001
+        final = None
+    if not isinstance(final, dict):
+        return CompletionOutcome(False, "status_readback", "observed: task unreadable")
+    observed = normalize_status(final.get("status"))
+    missing = unwritten(final)
+    if observed != status_value or missing:
+        detail = f"observed: status={observed!r}" + "".join(
+            f", {field}={_clip_observed(final.get(field))}" for field in missing)
+        log.warning("[%s] recovery on %s: the %s status did not read back (%s)",
+                    DAEMON_NAME, task_id, status_value, detail)
+        return CompletionOutcome(False, "status_readback", detail)
+    return CompletionOutcome(True, "done")
+
+
+def _clip_observed(value: object, limit: int = 80) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def _full_sha(value: object) -> bool:
@@ -2767,7 +2825,7 @@ def _recorded_commit_evidence(receipt: dict) -> str:
 
 async def _block_for_reconciliation(task_id: str, run_id: str, status: str,
                                     receipt: dict, branch_readback: str,
-                                    evidence: dict) -> bool:
+                                    evidence: dict) -> CompletionOutcome:
     """Block an executing task whose settled run did not prove its delivery,
     recording the evidence that was read. Conditional on ``executing`` and on
     ``evidence`` being unchanged."""
@@ -2833,8 +2891,9 @@ def _declared_placement_invalid(snapshot: dict) -> bool:
 async def _recover_one(task_id: str, doc: dict) -> str:
     """Judge one listed executing task: ``done`` (delivery proven), ``blocked``
     (settled without proof; needs reconciliation), ``skipped`` (not recovery's),
-    ``changed`` (an evidence field changed before the write; left alone) or
-    ``unknown`` (left alone)."""
+    ``changed`` (an evidence field changed before the write; left alone),
+    ``failed`` (a status was written but did not read back with its result or
+    reason) or ``unknown`` (no status written)."""
     try:
         return await _judge_recovery(task_id, doc)
     except _RecoveryEvidenceChanged:
@@ -2902,7 +2961,7 @@ async def _judge_recovery(task_id: str, doc: dict) -> str:
             [("result", expected_url), ("blocked_reason", ""),
              ("status", TaskStatus.DONE.value)], f"recovery-delivered-{run_id}",
             evidence=evidence)
-        return "done" if done else "unknown"
+        return _recovery_kind(done, "done")
     branch_readback = "not performed (the receipt does not report a pushed branch)"
     branch, commit = receipt.get("branch"), receipt.get("commit")
     if status == "pr_failed":
@@ -2920,12 +2979,19 @@ async def _judge_recovery(task_id: str, doc: dict) -> str:
                     [("result", f"https://github.com/{repo}/commit/{commit}"),
                      ("blocked_reason", ""), ("status", TaskStatus.DONE.value)],
                     f"recovery-branch-{run_id}", evidence=evidence)
-                return "done" if done else "unknown"
+                return _recovery_kind(done, "done")
             branch_readback = f"not proven (refs/heads/{branch} at {commit} was not read back)"
-    if not await _block_for_reconciliation(task_id, run_id, status, receipt, branch_readback,
-                                           evidence):
-        return "unknown"
-    return "blocked"
+    return _recovery_kind(await _block_for_reconciliation(
+        task_id, run_id, status, receipt, branch_readback, evidence), "blocked")
+
+
+def _recovery_kind(outcome: CompletionOutcome, success: str) -> str:
+    """``success`` when the write read back; ``failed`` when the status was
+    written but did not read back with its companions; otherwise ``unknown``
+    (no status was written, or a write was refused)."""
+    if outcome:
+        return success
+    return "failed" if outcome.stage == "status_readback" else "unknown"
 
 
 def _recovery_notice(notifier: Notifier, outcome: tuple, message: str) -> None:
@@ -2956,7 +3022,8 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
     ledger's own snapshot omits is empty: ``FlyLedger.document`` writes
     ``deliveries`` only when it holds a receipt.
     """
-    counts = {"scanned": 0, "done": 0, "blocked": 0, "changed": 0, "unknown": 0}
+    counts = {"scanned": 0, "done": 0, "blocked": 0, "changed": 0, "failed": 0,
+              "unknown": 0}
     try:
         rows = await asyncio.to_thread(
             query_all_entities, "task",
@@ -2982,6 +3049,7 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
     unknown_ids: list[str] = []
     blocked_ids: list[str] = []
     changed_ids: list[str] = []
+    failed_ids: list[str] = []
     outcomes: list[tuple[str, str]] = []
     for row in rows:
         counts["scanned"] += 1
@@ -3000,7 +3068,7 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
             outcome = "unknown"
         if outcome in counts:
             counts[outcome] += 1
-        if outcome in ("done", "blocked", "changed", "unknown"):
+        if outcome in ("done", "blocked", "changed", "failed", "unknown"):
             outcomes.append((task_id, outcome))
         if outcome == "unknown":
             unknown_ids.append(task_id)
@@ -3008,7 +3076,9 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
             blocked_ids.append(task_id)
         elif outcome == "changed":
             changed_ids.append(task_id)
-    if counts["done"] or blocked_ids or changed_ids or unknown_ids:
+        elif outcome == "failed":
+            failed_ids.append(task_id)
+    if counts["done"] or blocked_ids or changed_ids or failed_ids or unknown_ids:
         _recovery_notice(
             notifier, tuple(sorted(outcomes)),
             f"Executing-task recovery: {counts['done']} confirmed delivered; "
@@ -3016,6 +3086,8 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
             f"says what to check){_named(blocked_ids)}; "
             f"{len(changed_ids)} left unchanged because the task changed after its "
             f"receipt was read{_named(changed_ids)}; "
+            f"{len(failed_ids)} failed because the status written did not read back "
+            f"with its result or reason{_named(failed_ids)}; "
             f"{counts['unknown']} left unchanged because their run's outcome is not "
             f"proven{_named(unknown_ids)}. No run was started by this pass.")
     else:
