@@ -599,3 +599,32 @@ def test_private_or_unknown_pr_publishes_no_review_text(monkeypatch, capsys, fla
     assert "reviewer-finding-marker-4f9c2a71" not in out and "hidden_path" not in out
     # The full text goes only to the private Neotoma record, and only when flagged.
     assert bool(filed) is bool(flag.get("flagged"))
+
+
+@pytest.mark.parametrize("second,expected", [
+    ({"flagged": True}, "REVIEWED"),
+    ({"error": True}, "FAILED"),
+])
+def test_flag_change_after_the_first_read_withholds_the_comment(
+    monkeypatch, capsys, second, expected,
+):
+    """The answer is read again at the comment write: a flag added (or a
+    lookup that fails) after the first read posts nothing."""
+    from lib.daemon_runtime import private_review
+
+    first, later = _flag_lookup(), _flag_lookup(**second)
+    reads = []
+
+    def request(*a, **k):
+        reads.append(1)
+        return (first if len(reads) == 1 else later)(*a, **k)
+
+    outcome, posted, _filed, _out = _run_with_flag(monkeypatch, capsys)
+    assert posted  # unchanged PUBLIC posts
+    monkeypatch.setattr(lx, "post_github_comment", lambda body, marker=None: posted.append(body))
+    posted.clear()
+    monkeypatch.setattr(private_review, "_default_request", request)
+    outcome = lx.run_reviewer(lx.LOXIA, "diff", ["f.py"])
+    assert len(reads) == 2
+    assert posted == []
+    assert outcome is getattr(lx.ReviewOutcome, expected)

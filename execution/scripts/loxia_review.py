@@ -596,6 +596,15 @@ def run_reviewer(
         print(f"[{reviewer.skill}] DRY RUN — not posting comment or filing issue")
         return ReviewOutcome.REVIEWED
 
+    # The read at the sink: the answer above gated the log print; the comment
+    # write asks again so a flag added since then withholds the text.
+    again = reviewer_text_answer()
+    if not again.may_post_reviewer_text:
+        print(
+            f"[{reviewer.skill}] private review {again.status} "
+            f"({again.reason}) at the post: review text not posted"
+        )
+        return ReviewOutcome.REVIEWED if again.is_private else ReviewOutcome.FAILED
     post_github_comment(review, marker=review_comment_marker(reviewer))
 
     if "REQUEST_CHANGES" in review:
