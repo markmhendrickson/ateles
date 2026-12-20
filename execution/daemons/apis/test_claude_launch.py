@@ -147,6 +147,9 @@ def test_job_launch_with_no_tool_gets_none_and_no_token(monkeypatch):
 def _role_run(monkeypatch, tools, **dispatch):
     # Policy reads are covered by their own tests; keep this off a live store.
     monkeypatch.setattr(skill_runner, "_load_active_policy_prompt", lambda *a, **kw: "")
+    from lib.daemon_runtime import gating
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda _task_id: {"description": "do it"})
     monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "claude")
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://neotoma.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "test-token")
