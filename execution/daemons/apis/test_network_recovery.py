@@ -104,12 +104,18 @@ def test_finished_undelivered_run_is_blocked_for_reconciliation_and_starts_nothi
     notice = Notice()
     assert _recover(notice)["blocked"] == 1
     assert row["status"] == "blocked"
-    assert row["blocked_reason"].startswith(apis._RECOVERY_RECONCILE_NOTE)
-    assert "receipt status not_delivered" in row["blocked_reason"]
+    assert row["blocked_reason"].startswith(
+        "Fly run fly-x settled without proof that the branch was delivered")
+    assert "(receipt: not_delivered; commit recorded: no;" in row["blocked_reason"]
+    assert row["blocked_reason"].endswith(
+        "Check the remote branch and the delivery receipt, then reconcile the task "
+        "or file it again.")
     assert "no commit recorded" in row["blocked_reason"]
     assert "branch read-back: not performed" in row["blocked_reason"]
     assert [f for f, _ in writes] == ["blocked_reason", "status"]  # status last
-    assert "automatic retry is not part of this change" in notice.sent[0]
+    assert "1 blocked for reconciliation" in notice.sent[0] and TASK in notice.sent[0]
+    for text in (row["blocked_reason"], notice.sent[0]):
+        assert "this change" not in text and "retry" not in text
     # Blocked is not executing: the next pass writes nothing more.
     assert _recover(notice)["blocked"] == 0 and len(writes) == 2
 
@@ -245,11 +251,12 @@ def test_strict_inventory_read_raising_makes_no_writes_and_one_notice(world, mon
 _RECEIPT = {KEY: {"task_id": TASK, "status": "not_delivered", "run_id": "fly-x"}}
 
 
-@pytest.mark.parametrize("ledger_doc", ["raise", None, {"deliveries": _RECEIPT},
-                                        {"deliveries": _RECEIPT, "in_flight": {}},
-                                        {"in_flight": {}, "owners": {}},
-                                        {"deliveries": [], "in_flight": {}, "owners": {}}])
-def test_unreadable_or_partial_ledger_makes_no_writes(world, monkeypatch, ledger_doc):
+@pytest.mark.parametrize("ledger_doc", ["raise", None, [],
+                                        {"deliveries": [], "in_flight": {}, "owners": {}},
+                                        {"deliveries": _RECEIPT, "in_flight": [], "owners": {}},
+                                        {"deliveries": _RECEIPT, "in_flight": {}, "owners": "x"},
+                                        {"deliveries": None, "in_flight": {}, "owners": {}}])
+def test_unreadable_or_wrong_type_ledger_makes_no_writes(world, monkeypatch, ledger_doc):
     row, writes, _ = world
 
     def snapshot():
@@ -304,7 +311,7 @@ def test_settled_receipt_without_proof_is_blocked_with_its_status(world, status)
     row, _, ledger = world
     ledger["deliveries"][KEY] = {"task_id": TASK, "status": status, "run_id": "fly-x"}
     assert _recover()["blocked"] == 1 and row["status"] == "blocked"
-    assert f"receipt status {status};" in row["blocked_reason"]
+    assert f"(receipt: {status}; commit recorded: unknown;" in row["blocked_reason"]
 
 
 @pytest.mark.parametrize("extra", [{"run_id": None}, {"run_id": ["x"]}])
@@ -401,7 +408,8 @@ def test_conditional_write_never_writes_from_a_terminal_status(world, monkeypatc
     _, writes, _ = world
     monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
                         lambda _: pytest.fail("a terminal task was read for writing"))
-    assert not apis._conditional_recovery_write(TASK, status, [("status", "routed")], "t")
+    assert not apis._conditional_recovery_write(TASK, status, [("status", "routed")], "t",
+                                                evidence={"repo": "owner/repo"})
     assert writes == []
 
 
@@ -486,7 +494,8 @@ def test_real_ledger_not_delivered_is_blocked_with_its_evidence(world, tmp_path,
         raise AssertionError("recovery dispatched the task again")
     monkeypatch.setattr(apis, "dispatch_task", forbidden)
     assert _recover()["blocked"] == 1 and row["status"] == "blocked"
-    assert "Fly run fly-real settled with receipt status not_delivered" in row["blocked_reason"]
+    assert ("Fly run fly-real settled without proof that the branch was delivered "
+            "(receipt: not_delivered; commit recorded: no;") in row["blocked_reason"]
     assert "no commit recorded" in row["blocked_reason"]
 
 
@@ -606,3 +615,135 @@ def test_outcome_that_recurs_after_a_clear_pass_notifies_again(outcomes):
     outcomes["tasks"] = {"ent_task_a": "unknown"}
     _recover(notice)
     assert len(notice.sent) == 2
+
+
+def test_blocked_tasks_are_named_in_the_notice(outcomes):
+    notice = ScriptedNotice()
+    outcomes["tasks"] = {"ent_task_a": "blocked", "ent_task_b": "done"}
+    _recover(notice)
+    assert "1 blocked for reconciliation" in notice.sent[0]
+    assert "ent_task_a" in notice.sent[0] and "ent_task_b" not in notice.sent[0]
+
+
+def test_blocked_names_are_capped_at_ten_with_a_count_of_the_rest(outcomes):
+    notice = ScriptedNotice()
+    ids = [f"ent_blocked_{n:02d}" for n in range(12)]
+    outcomes["tasks"] = dict.fromkeys(ids, "blocked")
+    _recover(notice)
+    message = notice.sent[0]
+    assert all(task_id in message for task_id in ids[:10])
+    assert not any(task_id in message for task_id in ids[10:])
+    assert "ent_blocked_09 and 2 more" in message
+
+
+# --- a real ledger with no receipts -----------------------------------------
+
+def test_real_empty_ledger_reports_the_task_not_the_inventory(world, tmp_path, monkeypatch):
+    """FlyLedger omits ``deliveries`` while it holds none; that is an empty map."""
+    row, writes, _ = world
+    ledger = fly_runner.FlyLedger(tmp_path / "fly_ledger.json")
+    assert "deliveries" not in ledger.snapshot()
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["scanned"] == 1 and counts["unknown"] == 1
+    assert writes == [] and row["status"] == "executing"
+    assert TASK in notice.sent[0] and "not proven" in notice.sent[0]
+    assert "could not read the full task inventory" not in notice.sent[0]
+
+
+def test_real_unreadable_ledger_still_stops_with_the_inventory_notice(world, tmp_path,
+                                                                     monkeypatch):
+    _, writes, _ = world
+    path = tmp_path / "fly_ledger.json"
+    path.write_text("{not json")
+    ledger = fly_runner.FlyLedger(path)
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
+    notice = Notice()
+    counts = _recover(notice)
+    assert writes == [] and counts["scanned"] == 0
+    assert "could not read the full task inventory" in notice.sent[0]
+
+
+# --- the write is bound to the evidence it was judged on --------------------
+
+@pytest.mark.parametrize("field", apis._RECOVERY_EVIDENCE_FIELDS)
+@pytest.mark.parametrize("prepare", [_no_delivery, _opened])
+def test_evidence_field_changed_before_the_write_refuses_it(world, monkeypatch, field,
+                                                            prepare):
+    row, writes, ledger = world
+    prepare(ledger)
+    real_read = apis.fetch_task_snapshot_and_version
+
+    def read_after_change(task_id):
+        row[field] = ["changed"] if field == "tags" else "changed-" + field
+        return real_read(task_id)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read_after_change)
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["changed"] == 1 and counts["done"] == 0 and counts["blocked"] == 0
+    assert writes == [] and row["status"] == "executing"
+    assert f"1 left unchanged because the task changed after its receipt was read: {TASK}" \
+        in notice.sent[0]
+
+
+@pytest.mark.parametrize("prepare", [_no_delivery, _opened])
+def test_unchanged_evidence_writes_as_before(world, monkeypatch, prepare):
+    row, writes, ledger = world
+    prepare(ledger)
+    counts = _recover()
+    assert counts["changed"] == 0 and counts["done"] + counts["blocked"] == 1
+    assert row["status"] in {"done", "blocked"} and writes
+
+
+# --- declared correction placement must validate ----------------------------
+
+_PLACEMENT = {"task_type": "existing_pr_correction", "pr_number": 42, "head_sha": "a" * 40,
+              "context": json.dumps({"branch": "cicada/fix", "base_branch": "main"})}
+
+
+def test_valid_correction_placement_is_recovered(world):
+    row, _, ledger = world
+    row.update(_PLACEMENT)
+    key = apis._fly_receipt_key(row, TASK)
+    assert key and key != KEY
+    ledger["deliveries"][key] = {"task_id": TASK, "status": "opened", "run_id": "fly-done",
+                                 "pr_number": 42, "pr_url": URL, "readback": "passed"}
+    assert _recover()["done"] == 1 and row["status"] == "done"
+
+
+@pytest.mark.parametrize("change", [
+    {"pr_number": True},                           # wrong type
+    {"pr_number": 42.0},                           # wrong type
+    {"pr_number": ""},                             # empty
+    {"pr_number": "abc"},                          # non-numeric
+    {"pr_number": "42"},                           # number as text
+    {"context": ""},                               # empty placement context
+    {"context": json.dumps({"branch": "cicada/fix"})},  # partial context
+    {"head_sha": "abc"},                           # truncated head
+    {"task_type": None},                           # placement without its task type
+    {"repo": "not-a-repository"},                  # repository fails validation
+])
+@pytest.mark.parametrize("prepare", [_no_delivery, _opened])
+def test_malformed_correction_placement_is_refused(world, change, prepare):
+    """Never falls back to the task or issue key the spawn would derive."""
+    row, writes, ledger = world
+    row.update(_PLACEMENT)
+    row.update(change)
+    prepare(ledger)
+    for receipt_key in (KEY, apis._fly_receipt_key(row, TASK)):
+        if receipt_key and receipt_key != KEY:
+            ledger["deliveries"][receipt_key] = ledger["deliveries"].pop(KEY)
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["unknown"] == 1 and writes == [] and row["status"] == "executing"
+    assert TASK in notice.sent[0]
+
+
+def test_correction_placement_for_another_repository_is_not_proof(world):
+    row, writes, ledger = world
+    row.update(_PLACEMENT)
+    other = dict(row, repo="owner/other")
+    ledger["deliveries"][apis._fly_receipt_key(other, TASK)] = {
+        "task_id": TASK, "status": "not_delivered", "run_id": "fly-x"}
+    assert _recover()["unknown"] == 1 and writes == []
