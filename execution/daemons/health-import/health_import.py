@@ -404,23 +404,27 @@ def load_json_object(path: Path, *, private: bool = False) -> JsonFile:
     reason = _inspect_parents(path)
     if reason is not None:
         return _unreadable(reason)
-    dir_fd: int | None = None
-    if private:
-        dir_fd, reason = _open_private_dir(path.parent)
-        if reason is not None:
-            return _unsafe(reason)
+    if not private:
+        return _read_json_object(path)
+    dir_fd, reason = _open_private_dir(path.parent)
+    if reason is not None:
+        return _unsafe(reason)
+    if dir_fd is None:
+        # No checked directory descriptor means ABSENT, never "unchecked": a
+        # file that appears after this point is not opened by path.
+        return JsonFile(ABSENT)
     try:
-        return _read_json_object(path, dir_fd)
+        return _read_private_json_object(path, dir_fd)
     finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+        os.close(dir_fd)
 
 
 def _unsafe(reason: str) -> JsonFile:
     return JsonFile(UNREADABLE, reason=reason, unsafe=reason.startswith("unsafe "))
 
 
-def _read_json_object(path: Path, dir_fd: int | None) -> JsonFile:
+def _read_json_object(path: Path) -> JsonFile:
+    """Path-based read for the non-secret ``--fixture`` file only."""
     reason = _inspect_final(path)
     if reason is not None:
         return _unreadable(reason)
@@ -433,25 +437,72 @@ def _read_json_object(path: Path, dir_fd: int | None) -> JsonFile:
         return JsonFile(ABSENT)
     except OSError:
         return _unreadable("not inspectable")
-    # O_NONBLOCK so a FIFO planted at the path cannot hang the run.
-    flags = os.O_RDONLY | os.O_NONBLOCK | _O_NOFOLLOW
     try:
-        if dir_fd is not None:
-            fd = os.open(path.name, flags, dir_fd=dir_fd)
-        else:
-            fd = os.open(path, flags)
+        fd = os.open(path, _READ_FLAGS)
     except FileNotFoundError:
         return _unreadable(_inspect_parents(path) or "not openable")
     except PermissionError:
         return _unreadable("permission denied")
     except OSError:
         return _unreadable("not openable")
+    return _parse_open_file(fd, path, private=False)
+
+
+# O_NONBLOCK so a FIFO planted at the path cannot hang the run.
+_READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | _O_NOFOLLOW
+
+
+def _read_private_json_object(path: Path, dir_fd: int) -> JsonFile:
+    """Read a state or token file ONLY relative to the checked ``dir_fd``.
+
+    Every step (the presence check, the open, the type, owner and mode check)
+    goes through ``dir_fd`` or the file's own descriptor, never through
+    ``path``, so a directory or file swapped after the directory was checked
+    cannot be read. ``path`` is used only to name the file in a reason.
+    """
+    name = path.name
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return JsonFile(ABSENT)
+    except PermissionError:
+        return _unreadable("permission denied")
+    except OSError:
+        return _unreadable("not inspectable")
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            os.stat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return _unreadable("dangling symlink")
+        except OSError:
+            return _unreadable("symlink")
+        return _unreadable("symlink")
+    if not stat.S_ISREG(info.st_mode):
+        return _unreadable("not a regular file")
+    try:
+        fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return _unreadable("not openable")
+    except PermissionError:
+        return _unreadable("permission denied")
+    except OSError:
+        # ELOOP: the name became a symlink after the stat above.
+        return _unreadable("not openable")
+    return _parse_open_file(fd, path, private=True)
+
+
+def _parse_open_file(fd: int, path: Path, *, private: bool) -> JsonFile:
+    """Check the open descriptor, then read and parse it. Always closes ``fd``.
+
+    With ``private=True`` the owner and mode are checked on THIS descriptor,
+    unconditionally, before a byte is read.
+    """
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             os.close(fd)
             return _unreadable("not a regular file")
-        if dir_fd is not None:
+        if private:
             reason = _private_violation(info, path)
             if reason is not None:
                 os.close(fd)
