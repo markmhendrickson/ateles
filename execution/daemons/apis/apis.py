@@ -116,6 +116,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -2639,7 +2640,32 @@ _tasks_in_dispatch: dict[str, int] = {}
 # read with the expected status, so a task another worker moved meanwhile is
 # never overwritten, and a terminal task is never written at all.
 _RECOVERY_INTERVAL_S = 300
-_RECOVERY_RECONCILE_NOTE = "needs reconciliation; automatic retry is not part of this change"
+# [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
+_RECOVERY_RECONCILE_NOTE = (
+    "Fly run {run_id} settled without proof that the branch was delivered "
+    "(receipt: {status}; commit recorded: {commit}; {evidence}; branch read-back: "
+    "{readback}). Check the remote branch and the delivery receipt, then reconcile "
+    "the task or file it again.")
+
+# Every task field the evidence decision in ``_recover_one`` reads: routing
+# (repository, assignee, owner, action type, tags and the text tags are
+# inferred from), correction placement (task type, pull request, head, the
+# context carrying its branch) and issue identifiers. A recovery write is
+# refused when any of them reads differently at write time than when the
+# receipt was judged, so an old receipt never settles a changed task.
+_RECOVERY_EVIDENCE_FIELDS = (
+    "repo", "dispatch_repo", "github_repo", "repository", "assigned_to", "owner",
+    "action_type", "tags", "task_type", "pr_number", "head_sha", "context",
+    "issue_number", "title", "description", "body")
+
+
+class _RecoveryEvidenceChanged(Exception):
+    """A field the evidence decision used changed before the recovery write."""
+
+
+def _recovery_evidence(snapshot: dict) -> dict:
+    """The evidence-bearing fields of ``snapshot``, as read (absence is ``None``)."""
+    return {field: copy.deepcopy(snapshot.get(field)) for field in _RECOVERY_EVIDENCE_FIELDS}
 
 # The outcome identity of the last recovery notice this process delivered:
 # the sorted (task id, outcome kind) pairs behind it, never its text, so two
@@ -2651,8 +2677,14 @@ _last_recovery_notice: list[tuple] = [()]
 
 
 def _conditional_recovery_write(task_id: str, expected_status: str,
-                                writes: list[tuple[str, str]], key_suffix: str) -> bool:
-    """Write ``writes`` in order only while the task still reads ``expected_status``.
+                                writes: list[tuple[str, str]], key_suffix: str,
+                                *, evidence: dict) -> bool:
+    """Write ``writes`` in order only while the task still reads ``expected_status``
+    and every field in ``evidence`` (``_recovery_evidence`` of the snapshot the
+    decision was made on) still holds the value it had then.
+
+    A changed evidence field raises ``_RecoveryEvidenceChanged`` before any
+    write, so the caller can name the task as changed.
 
     The version is read once with the expected status, and every later write
     is conditioned on the version the previous committed write returned. A
@@ -2671,6 +2703,15 @@ def _conditional_recovery_write(task_id: str, expected_status: str,
     if (not isinstance(snap, dict) or not version
             or normalize_status(snap.get("status")) != expected_status):
         return False
+    if not isinstance(evidence, dict) or not evidence:
+        return False  # no recorded evidence: nothing to bind the write to
+    changed = sorted(field for field, value in evidence.items() if snap.get(field) != value)
+    if changed:
+        log.warning("[%s] recovery write on %s refused: %s changed since the receipt "
+                    "was judged", DAEMON_NAME, task_id, ", ".join(changed))
+        raise _RecoveryEvidenceChanged(task_id)
+    # Each later write is conditioned on the version read here, so a field
+    # changed after this comparison makes the write conflict, never land.
     for field, value in writes:
         if not version:
             log.warning("[%s] recovery write on %s stopped: a committed write "
@@ -2703,6 +2744,13 @@ def _full_sha(value: object) -> bool:
             and all(c in "0123456789abcdef" for c in value))
 
 
+def _commit_recorded(receipt: dict) -> str:
+    """``yes``, ``no`` or ``unknown``, as ``_recorded_commit_evidence`` judges it."""
+    evidence = _recorded_commit_evidence(receipt)
+    return ("unknown" if evidence.startswith("commit unknown")
+            else "no" if evidence == "no commit recorded" else "yes")
+
+
 def _recorded_commit_evidence(receipt: dict) -> str:
     """What the receipt proves about a commit. Only a present ``commit`` field
     holding the empty value the ledger writes (None or "") is a recorded "no
@@ -2718,16 +2766,18 @@ def _recorded_commit_evidence(receipt: dict) -> str:
 
 
 async def _block_for_reconciliation(task_id: str, run_id: str, status: str,
-                                    receipt: dict, branch_readback: str) -> bool:
+                                    receipt: dict, branch_readback: str,
+                                    evidence: dict) -> bool:
     """Block an executing task whose settled run did not prove its delivery,
-    recording the evidence that was read. Conditional on ``executing``."""
-    reason = (f"{_RECOVERY_RECONCILE_NOTE}: Fly run {run_id} settled with receipt "
-              f"status {status}; {_recorded_commit_evidence(receipt)}; "
-              f"branch read-back: {branch_readback}")
+    recording the evidence that was read. Conditional on ``executing`` and on
+    ``evidence`` being unchanged."""
+    reason = _RECOVERY_RECONCILE_NOTE.format(
+        run_id=run_id, status=status, commit=_commit_recorded(receipt),
+        evidence=_recorded_commit_evidence(receipt), readback=branch_readback)
     return await asyncio.to_thread(
         _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
         [("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
-        f"recovery-reconcile-{run_id}")
+        f"recovery-reconcile-{run_id}", evidence=evidence)
 
 
 def _task_receipts(doc: dict, task_id: str) -> list[tuple[str, dict]]:
@@ -2747,9 +2797,16 @@ def _receipt_owned(key: str, entry: dict, task_id: str, snapshot: dict) -> bool:
     Its ``task_id`` must be exactly the task, and its key must be exactly the
     key the spawn derives for this task (which carries the task's repository
     and, for a correction, its pull request). A missing, malformed or
-    disagreeing identifier is not proof of anything.
+    disagreeing identifier is not proof of anything. A task that declares
+    correction placement which does not validate is never matched: the
+    spawn-side key derivation falls back to an issue key there, which is not
+    this task's placement.
     """
     if not isinstance(entry, dict) or entry.get("task_id") != task_id:
+        return False
+    if _declared_placement_invalid(snapshot):
+        log.warning("[%s] %s declares correction placement that does not validate; "
+                    "its receipt is not proof", DAEMON_NAME, task_id)
         return False
     try:
         expected = _fly_receipt_key(snapshot, task_id)
@@ -2759,10 +2816,33 @@ def _receipt_owned(key: str, entry: dict, task_id: str, snapshot: dict) -> bool:
         return False
 
 
+def _declared_placement_invalid(snapshot: dict) -> bool:
+    """True when the task declares existing-PR correction placement (its task
+    type, or a present ``pr_number`` or ``head_sha``) and that placement does
+    not validate, or validity cannot be judged."""
+    if not (snapshot.get("task_type") == "existing_pr_correction"
+            or any(snapshot.get(k) is not None for k in ("pr_number", "head_sha"))):
+        return False
+    try:
+        return build_delivery.existing_pr_target(
+            snapshot, _dispatch_repo_from_snapshot(snapshot)) is None
+    except Exception:  # noqa: BLE001 — malformed or unjudgeable placement
+        return True
+
+
 async def _recover_one(task_id: str, doc: dict) -> str:
     """Judge one listed executing task: ``done`` (delivery proven), ``blocked``
-    (settled without proof; needs reconciliation), ``skipped`` (not recovery's)
-    or ``unknown`` (left alone)."""
+    (settled without proof; needs reconciliation), ``skipped`` (not recovery's),
+    ``changed`` (an evidence field changed before the write; left alone) or
+    ``unknown`` (left alone)."""
+    try:
+        return await _judge_recovery(task_id, doc)
+    except _RecoveryEvidenceChanged:
+        return "changed"
+
+
+async def _judge_recovery(task_id: str, doc: dict) -> str:
+    """``_recover_one`` without the changed-evidence translation."""
     import fly_runner
 
     try:
@@ -2780,6 +2860,7 @@ async def _recover_one(task_id: str, doc: dict) -> str:
         return "unknown"
     if skill not in set(_DOMAIN_ROUTES.values()):
         return "skipped"
+    evidence = _recovery_evidence(fresh)
     receipts = _task_receipts(doc, task_id)
     # No receipt is not evidence that a run never started, and two receipts
     # cannot be told apart: both are unknown.
@@ -2819,7 +2900,8 @@ async def _recover_one(task_id: str, doc: dict) -> str:
         done = await asyncio.to_thread(
             _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
             [("result", expected_url), ("blocked_reason", ""),
-             ("status", TaskStatus.DONE.value)], f"recovery-delivered-{run_id}")
+             ("status", TaskStatus.DONE.value)], f"recovery-delivered-{run_id}",
+            evidence=evidence)
         return "done" if done else "unknown"
     branch_readback = "not performed (the receipt does not report a pushed branch)"
     branch, commit = receipt.get("branch"), receipt.get("commit")
@@ -2837,10 +2919,11 @@ async def _recover_one(task_id: str, doc: dict) -> str:
                     _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
                     [("result", f"https://github.com/{repo}/commit/{commit}"),
                      ("blocked_reason", ""), ("status", TaskStatus.DONE.value)],
-                    f"recovery-branch-{run_id}")
+                    f"recovery-branch-{run_id}", evidence=evidence)
                 return "done" if done else "unknown"
             branch_readback = f"not proven (refs/heads/{branch} at {commit} was not read back)"
-    if not await _block_for_reconciliation(task_id, run_id, status, receipt, branch_readback):
+    if not await _block_for_reconciliation(task_id, run_id, status, receipt, branch_readback,
+                                           evidence):
         return "unknown"
     return "blocked"
 
@@ -2867,11 +2950,13 @@ def _recovery_notice(notifier: Notifier, outcome: tuple, message: str) -> None:
 async def recover_stranded_tasks(notifier: Notifier) -> dict:
     """Read all executing tasks and the Fly ledger; recover only proven runs.
 
-    Never launches a child or writes to Fly. An unreadable inventory or a
-    ledger missing any of its sections is unknown, not an empty set of runs:
-    nothing is written and one notice says so.
+    Never launches a child or writes to Fly. An unreadable inventory or ledger,
+    or a ledger section present with the wrong type, is unknown, not an empty
+    set of runs: nothing is written and one notice says so. A section the
+    ledger's own snapshot omits is empty: ``FlyLedger.document`` writes
+    ``deliveries`` only when it holds a receipt.
     """
-    counts = {"scanned": 0, "done": 0, "blocked": 0, "unknown": 0}
+    counts = {"scanned": 0, "done": 0, "blocked": 0, "changed": 0, "unknown": 0}
     try:
         rows = await asyncio.to_thread(
             query_all_entities, "task",
@@ -2880,9 +2965,11 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
         doc = await asyncio.to_thread(build_delivery._delivery_ledger().snapshot)
         if not isinstance(rows, list) or not isinstance(doc, dict):
             raise ValueError("incomplete inventory or ledger")
+        doc = dict(doc)
         for section in ("deliveries", "in_flight", "owners"):
-            if not isinstance(doc.get(section), dict):
-                raise ValueError(f"ledger has no {section}")
+            doc.setdefault(section, {})
+            if not isinstance(doc[section], dict):
+                raise ValueError(f"ledger section {section} is not a map")
     except Exception as exc:  # noqa: BLE001
         log.error("[%s] executing-task recovery: inventory unknown (%s)",
                   DAEMON_NAME, type(exc).__name__)
@@ -2893,6 +2980,8 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
                          "remain unknown.")
         return counts
     unknown_ids: list[str] = []
+    blocked_ids: list[str] = []
+    changed_ids: list[str] = []
     outcomes: list[tuple[str, str]] = []
     for row in rows:
         counts["scanned"] += 1
@@ -2911,24 +3000,37 @@ async def recover_stranded_tasks(notifier: Notifier) -> dict:
             outcome = "unknown"
         if outcome in counts:
             counts[outcome] += 1
-        if outcome in ("done", "blocked", "unknown"):
+        if outcome in ("done", "blocked", "changed", "unknown"):
             outcomes.append((task_id, outcome))
         if outcome == "unknown":
             unknown_ids.append(task_id)
-    if counts["done"] or counts["blocked"] or unknown_ids:
-        named = ", ".join(unknown_ids[:10]) + (" and more" if len(unknown_ids) > 10 else "")
+        elif outcome == "blocked":
+            blocked_ids.append(task_id)
+        elif outcome == "changed":
+            changed_ids.append(task_id)
+    if counts["done"] or blocked_ids or changed_ids or unknown_ids:
         _recovery_notice(
             notifier, tuple(sorted(outcomes)),
-            f"Executing-task recovery: {counts['done']} confirmed delivered, "
-            f"{counts['blocked']} blocked as {_RECOVERY_RECONCILE_NOTE}, "
-            f"{counts['unknown']} left unchanged because "
-            f"their run's outcome is not proven{': ' + named if named else ''}. "
-            "No run was started by this pass.")
+            f"Executing-task recovery: {counts['done']} confirmed delivered; "
+            f"{len(blocked_ids)} blocked for reconciliation (each task's reason "
+            f"says what to check){_named(blocked_ids)}; "
+            f"{len(changed_ids)} left unchanged because the task changed after its "
+            f"receipt was read{_named(changed_ids)}; "
+            f"{counts['unknown']} left unchanged because their run's outcome is not "
+            f"proven{_named(unknown_ids)}. No run was started by this pass.")
     else:
         # Nothing to report is itself an outcome: a later recurrence of an
         # earlier outcome set is a change and is notified again.
         _last_recovery_notice[0] = ()
     return counts
+
+
+def _named(ids: list[str]) -> str:
+    """``": a, b"`` for up to ten ids, ``" and N more"`` past that, else ``""``."""
+    if not ids:
+        return ""
+    more = len(ids) - 10
+    return ": " + ", ".join(ids[:10]) + (f" and {more} more" if more > 0 else "")
 
 
 _REPO_ROUTING_FIELDS = ("repo", "dispatch_repo", "github_repo", "repository")
