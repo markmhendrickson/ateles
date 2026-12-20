@@ -660,8 +660,22 @@ def test_every_github_write_in_the_dispatcher_goes_through_the_guard():
     allowed = {"_mint_reviewer_app_installation_token", "_store_entities",
                "_store_entities_once", "_neotoma_post", "_post_remote_lens_verdict"}
     unguarded: list[str] = []
+    # A write inside a nested function (a `send` closure handed to
+    # `_publish_reviewer_text`) is judged by its outermost enclosing
+    # function: that function's walk reaches the same call node, so the
+    # write is still checked, against the function that holds the guard.
+    nested: set[int] = set()
+    for outer in ast.walk(tree):
+        if isinstance(outer, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            for inner in ast.walk(outer):
+                if inner is not outer and isinstance(
+                    inner, (ast.AsyncFunctionDef, ast.FunctionDef)
+                ):
+                    nested.add(id(inner))
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            continue
+        if id(fn) in nested:
             continue
         src = ast.get_source_segment(Path(sd.__file__).read_text(), fn) or ""
         for node in ast.walk(fn):
