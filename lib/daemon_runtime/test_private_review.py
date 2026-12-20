@@ -232,11 +232,11 @@ def test_well_formed_rows_keep_their_answer():
         ["private-review", None],
         {"tags": ["private-review"]},
         7,
-        "private-review",
+        "[private-review",
         True,
     ],
     ids=["non-string-element", "none-element", "nested-list", "dict-element",
-         "flag-beside-malformed-element", "dict", "number", "string", "bool"],
+         "flag-beside-malformed-element", "dict", "number", "bracketed-non-json", "bool"],
 )
 def test_malformed_tags_on_a_matching_task_is_unknown(tags):
     """Every element of a matching task's tags must be a string; any other
@@ -629,10 +629,10 @@ def test_a_flag_in_an_inconsistent_envelope_is_unknown(data):
 
 # ── one tags rule for both validation paths ─────────────────────────────────
 
-_MALFORMED_TAGS = [None, "private-review", '["other"]', 7, 7.5, True,
+_MALFORMED_TAGS = [None, "[private-review", '["other", 7]', 7, 7.5, True,
                    {"tag": "other"}, ["other", 7], ["other", None], [["other"]]]
-_MALFORMED_IDS = ["null", "string", "serialized-list", "int", "float", "bool",
-                  "dict", "int-element", "null-element", "nested-list"]
+_MALFORMED_IDS = ["null", "bracketed-non-json", "json-text-int-element", "int",
+                  "float", "bool", "dict", "int-element", "null-element", "nested-list"]
 
 
 def _task_with_raw_tags(tags, *, pr=PR, entity_id="ent_flag"):
@@ -735,8 +735,8 @@ def test_a_flagged_task_with_a_malformed_repository_is_unknown(repo):
     assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 3
 
 
-@pytest.mark.parametrize("tags", ["private-review", None, ["build", 7]],
-                         ids=["string", "none", "non-string-element"])
+@pytest.mark.parametrize("tags", ['["build", 7]', None, ["build", 7]],
+                         ids=["json-text-non-string", "none", "non-string-element"])
 def test_malformed_tags_on_a_task_with_a_repository_is_unknown(tags):
     assert _both_paths([_ordinary(tags=tags)]) == (pr_mod.UNKNOWN,) * 3
 
@@ -749,3 +749,62 @@ def test_a_flag_naming_this_pr_is_private_and_another_pr_public():
 def test_a_flag_among_twelve_ordinary_build_tasks_is_private():
     rows = [_ordinary(entity_id=f"ent_build_{i}") for i in range(12)] + [_task()]
     assert _both_paths(rows) == (pr_mod.PRIVATE,) * 3
+
+
+# ── legacy string-typed tags ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw,parsed",
+    [("", []), ("   ", []), ("evaluator,higher_ed", ["evaluator", "higher_ed"]),
+     (" build , private-review ,, ", ["build", "private-review"]),
+     ('["swarm", "infra"]', ["swarm", "infra"]), (" [] ", [])],
+    ids=["empty", "blank", "comma", "comma-spaces", "json-text", "json-empty"],
+)
+def test_task_tags_reads_legacy_strings(raw, parsed):
+    assert pr_mod.task_tags({"tags": raw}) == parsed
+
+
+@pytest.mark.parametrize(
+    "tags",
+    ["[not json", '["swarm", 7]', '["swarm", null]', '[["swarm"]]', None, 5,
+     {"tags": "private-review"}, ["swarm", 5]],
+    ids=["bracketed-non-json", "json-int-element", "json-null-element",
+         "json-nested", "none", "int", "dict", "list-int-element"],
+)
+def test_malformed_legacy_and_non_string_tags_stay_unknown(tags):
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.UNKNOWN,) * 3
+
+
+@pytest.mark.parametrize(
+    "tags",
+    ["evaluator,higher_ed,swarm", '["swarm", "infra", "build"]', "",
+     "not-private-review-x, private-review-notes",
+     '["not-private-review-x", "private-review-notes"]'],
+    ids=["comma", "json-text", "empty", "comma-substring", "json-substring"],
+)
+def test_legacy_string_tags_without_the_tag_are_unrelated(tags):
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.PUBLIC,) * 3
+
+
+@pytest.mark.parametrize(
+    "tags", ["evaluator , private-review , infra", '["swarm", "private-review"]'],
+    ids=["comma-spaces", "json-text"],
+)
+def test_legacy_string_tags_with_the_tag_flag_the_pr(tags):
+    assert _both_paths([_ordinary(PR, tags=tags)]) == (pr_mod.PRIVATE,) * 3
+    assert _both_paths([_ordinary(PR + 1, tags=tags)]) == (pr_mod.PUBLIC,) * 3
+
+
+def test_a_page_of_legacy_string_rows_beside_a_flag():
+    rows = [_ordinary(entity_id="ent_comma", tags="evaluator,higher_ed"),
+            _ordinary(PR, entity_id="ent_json", tags='["swarm", "infra"]'),
+            _ordinary(entity_id="ent_blank", tags=""),
+            _task()]
+    assert _both_paths(rows) == (pr_mod.PRIVATE,) * 3
+    total = pr_mod.QUERY_LIMIT + len(rows)
+    second = {"entities": rows, "total": total, "has_more": False}
+    other = pr_mod.private_review_status(
+        REPO, PR + 1, request=_paged_request(second, total=total))
+    assert other.status == pr_mod.PUBLIC
