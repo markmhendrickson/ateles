@@ -1,0 +1,459 @@
+"""Private reviews: is this pull request flagged private-review, and where its
+full verdict text is kept.
+
+One question, asked by every path that posts reviewer text to a PR: "is this
+PR private-review?" The flag is a Neotoma ``task`` carrying the tag
+``private-review`` with a ``repository`` (``owner/name``, compared
+case-insensitively, see below) and an
+integer ``pr_number``. It is never a
+GitHub label: a label is visible on the PR and anyone with triage rights can
+remove it.
+
+Repository identity. GitHub resolves ``Owner/App`` and ``owner/app`` to the
+same pull request, so the flag is keyed on ONE normalized spelling: lowercase
+``owner/name`` (`normalize_repository`). The lookup does not filter on
+``repository`` server-side (an exact ``eq`` would miss a flag stored in another
+case); it reads task pages without snapshot filters and compares each row's
+normalized repository and PR number locally. A stored repository that does not
+normalize is a malformed row: UNKNOWN.
+
+The answer has three values, and only one of them allows posting:
+
+* ``public``  — the lookup completed and found no flag. Post as today.
+* ``private`` — a flag task matches exactly. Post no reviewer text; only the
+  stub `post_lens_verdict.py` composes from structured values.
+* ``unknown`` — the lookup could not be completed: no Neotoma configuration,
+  an HTTP or transport error, a timeout, a truncated or malformed result, a
+  result with no completeness signal (neither a consistent integer ``total``
+  nor ``has_more: false``)
+  (including a non-string cursor, or a row whose repository is not a string or
+  whose PR number is not a strict integer), or a matching task whose tags are
+  not a list of strings. Post NOTHING.
+
+Every PR number read back from Neotoma is compared as a strict integer
+(`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
+string, a float or None never matches. A flag row carrying such a value makes
+the lookup UNKNOWN rather than skipping the row, so a flag stored in an
+unexpected shape withholds posting instead of reading as public.
+
+Unknown is never treated as public (docs/foundation/principles.md, fail closed
+on the field that carries the safety meaning): a lookup failure that read as
+"not flagged" would publish exactly the text the flag exists to hold back.
+
+The full text of a flagged PR's verdict goes into the EXISTING ``pr_review``
+entity type, with the fields the dispatcher already writes and reads back
+(``store_private_verdict``). ``finding_ids`` is reserved for parsed review
+findings, so this writer leaves it empty. The SHA-256 of the body is verified
+against the read-back ``content``; no new schema or field is introduced. A
+store that reports any undeclared field, or whose read-back differs from what
+was sent, raises, and the caller posts nothing.
+
+Read the flag at the sink. A posting path asks again immediately before the
+call that publishes (`post_lens_verdict.post_verdict` before its POST/PATCH,
+`harness_lens_runner.post_verdict` before every attempt). The boundary that
+remains is the gap between that last read and GitHub accepting the write: a flag
+added inside it is not seen. Nothing in this module can close that gap, because
+the flag store and GitHub share no transaction.
+
+Transport is ``lib.capabilities.neotoma_http`` (no hardcoded host, never
+follows a redirect, never prints the token). Callers may pass ``request`` to
+substitute it; tests do.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from typing import Any, Callable
+from urllib.parse import quote
+
+PRIVATE_REVIEW_TAG = "private-review"
+
+PUBLIC = "public"
+PRIVATE = "private"
+UNKNOWN = "unknown"
+
+# Neotoma's query page size. A full page needs a continuation or a total that
+# proves the read complete.
+QUERY_LIMIT = 100
+# An unbounded or cyclic continuation must never keep a posting path waiting.
+MAX_QUERY_PAGES = 500
+# Above JSON's interoperable integer range, a numeric identity is not safe to
+# compare across the Neotoma and GitHub surfaces.
+MAX_PR_NUMBER = 2**53 - 1
+LOOKUP_TIMEOUT_SECONDS = 15.0
+
+PRIVATE_DETAILS_SENTENCE = "Details held privately."
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+Request = Callable[..., Any]
+
+
+class PrivateReviewError(RuntimeError):
+    """The private record could not be written and confirmed; post nothing."""
+
+
+@dataclass(frozen=True)
+class Answer:
+    """The flag lookup's answer for one PR, and why."""
+
+    status: str
+    reason: str
+
+    @property
+    def may_post_reviewer_text(self) -> bool:
+        """True only when the lookup completed and found no flag."""
+        return self.status == PUBLIC
+
+    @property
+    def is_private(self) -> bool:
+        return self.status == PRIVATE
+
+
+def _default_request(method: str, path: str, body: dict | None = None, **kwargs: Any) -> Any:
+    # Looked up at call time so a test (or the apis conftest) that replaces
+    # `neotoma_http.request_json` is honoured.
+    from lib.capabilities import neotoma_http  # noqa: PLC0415
+
+    return neotoma_http.request_json(method, path, body, timeout=LOOKUP_TIMEOUT_SECONDS, **kwargs)
+
+
+def normalize_repository(repo: object) -> str | None:
+    """The one spelling of a repository: lowercase ``owner/name``.
+
+    GitHub owner and repository names are case-insensitive, so every case
+    variant names the same pull request. None when *repo* is not a string of
+    the ``owner/name`` shape."""
+    if not isinstance(repo, str) or not _REPO_RE.match(repo):
+        return None
+    return repo.lower()
+
+
+def flag_query(repo: str, pr: int) -> dict:
+    """Unfiltered task query; no server predicate may hide a malformed flag."""
+    return {
+        "entity_type": "task",
+        "include_snapshots": True,
+        "limit": QUERY_LIMIT,
+    }
+
+
+def snapshot_of(row: object) -> dict | None:
+    """The field map of a Neotoma entity row, or None when it has none."""
+    if not isinstance(row, dict):
+        return None
+    outer = row.get("snapshot", row)
+    if not isinstance(outer, dict):
+        return None
+    inner = outer.get("snapshot")
+    return inner if isinstance(inner, dict) else outer
+
+
+def _query_row_snapshot(row: object) -> dict | None:
+    """The field map of a query row, or None when the snapshot is unreadable."""
+    if not isinstance(row, dict):
+        return None
+    snap = row.get("snapshot")
+    if not isinstance(snap, dict):
+        return None
+    if "snapshot" in snap:
+        snap = snap["snapshot"]
+        if not isinstance(snap, dict):
+            return None
+    return snap
+
+
+def _unrelated_task(snap: dict) -> bool:
+    """A task with no flag identity and valid non-flag tags cannot flag a PR."""
+    tags = snap.get("tags", [])
+    return (
+        "repository" not in snap
+        and "pr_number" not in snap
+        and isinstance(tags, list)
+        and all(isinstance(tag, str) for tag in tags)
+        and PRIVATE_REVIEW_TAG not in tags
+    )
+
+
+def is_strict_int(value: object) -> bool:
+    """True only for a real ``int``: never a bool, a string, a float or None."""
+    return type(value) is int
+
+
+def _valid_pr_number(value: object) -> bool:
+    return is_strict_int(value) and 1 <= value <= MAX_PR_NUMBER
+
+
+def _pr_matches(value: object, pr: int) -> bool:
+    """An exact PR-number match on a value read back from Neotoma.
+
+    ``True == 1`` and ``1.0 == 1`` in Python, and ``"1"`` is the same number
+    to a reader, so each is refused rather than compared."""
+    return _valid_pr_number(value) and _valid_pr_number(pr) and value == pr
+
+
+def answer_from_response(repo: str, pr: int, data: object) -> Answer:
+    """Classify one query response. Anything short of a complete, well-formed
+    read is UNKNOWN."""
+    if not isinstance(data, dict):
+        return Answer(UNKNOWN, "flag lookup returned a malformed response")
+    rows = data.get("entities")
+    if not isinstance(rows, list):
+        return Answer(UNKNOWN, "flag lookup returned no entity list")
+    total = data.get("total")
+    has_more = data.get("has_more")
+    next_cursor = data.get("next_cursor")
+    if next_cursor is not None and not isinstance(next_cursor, str):
+        return Answer(UNKNOWN, "flag lookup result is malformed (next_cursor)")
+    if next_cursor or has_more is True:
+        return Answer(UNKNOWN, "flag lookup result is truncated")
+    if has_more is not None and type(has_more) is not bool:
+        return Answer(UNKNOWN, "flag lookup result is malformed (has_more)")
+    if total is not None:
+        if type(total) is not int or total != len(rows):
+            return Answer(UNKNOWN, "flag lookup result is truncated or malformed (total)")
+    elif has_more is not False:
+        # Neither an integer total nor an explicit has_more: false. Nothing says
+        # these rows are all of them, so "no flag among them" proves nothing.
+        return Answer(UNKNOWN, "flag lookup result carries no completeness signal")
+    if len(rows) >= QUERY_LIMIT and total is None:
+        return Answer(UNKNOWN, "flag lookup result may be truncated")
+    want = normalize_repository(repo)
+    if want is None:
+        return Answer(UNKNOWN, "repository is not owner/name")
+    # Validate every row before classifying any of them: a matching flag
+    # followed by a malformed row is still an incomplete read, so it must be
+    # UNKNOWN rather than a short-circuited PRIVATE.
+    checked: list[tuple[str, dict, list[str]]] = []
+    for row in rows:
+        snap = _query_row_snapshot(row)
+        if snap is None:
+            return Answer(UNKNOWN, "flag lookup returned a malformed row")
+        if _unrelated_task(snap):
+            continue
+        stored = normalize_repository(snap.get("repository"))
+        if stored is None:
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed repository")
+        if not _valid_pr_number(snap.get("pr_number")):
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed PR number")
+        tags = snap.get("tags")
+        if tags is None:
+            tags = []
+        elif not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            return Answer(UNKNOWN, "flag lookup returned a row with a malformed tags field")
+        checked.append((stored, snap, tags))
+    for stored, snap, tags in checked:
+        if stored != want or not _pr_matches(snap.get("pr_number"), pr):
+            continue  # exact match only
+        if PRIVATE_REVIEW_TAG in tags:
+            return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {want}#{pr}")
+    return Answer(PUBLIC, "no private-review task names this PR")
+
+
+def private_review_status(repo: str, pr: int, *, request: Request | None = None) -> Answer:
+    """Is ``repo``#``pr`` private-review? Never raises; failure is UNKNOWN."""
+    repo = normalize_repository(repo)
+    if repo is None:
+        return Answer(UNKNOWN, "repository is not owner/name")
+    if not _valid_pr_number(pr):
+        return Answer(UNKNOWN, "PR number is not a positive integer")
+    call = request or _default_request
+    rows: list = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    expected_total: int | None = None
+    page_count = 0
+    while True:
+        page_count += 1
+        if page_count > MAX_QUERY_PAGES:
+            return Answer(UNKNOWN, "flag lookup exceeded the page budget")
+        body = flag_query(repo, pr)
+        if cursor is not None:
+            body["cursor"] = cursor
+        try:
+            data = call("POST", "/entities/query", body)
+        except Exception as exc:  # noqa: BLE001 — any failed page is unknown
+            return Answer(UNKNOWN, f"flag lookup failed ({type(exc).__name__})")
+        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+            return Answer(UNKNOWN, "flag lookup returned a malformed page")
+        page = data["entities"]
+        if len(page) > QUERY_LIMIT or (
+            data.get("truncated") is not None and data["truncated"] is not False
+        ):
+            return Answer(UNKNOWN, "flag lookup returned a truncated page")
+        if data.get("complete") is not None and data["complete"] is not True:
+            return Answer(UNKNOWN, "flag lookup returned an incomplete page")
+        total = data.get("total")
+        if total is not None:
+            if (
+                type(total) is not int
+                or total < 0
+                or (expected_total is not None and total != expected_total)
+            ):
+                return Answer(UNKNOWN, "flag lookup returned an inconsistent total")
+            expected_total = total
+        has_more = data.get("has_more")
+        if has_more is not None and type(has_more) is not bool:
+            return Answer(UNKNOWN, "flag lookup returned a malformed has_more")
+        next_cursor = data.get("next_cursor")
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            return Answer(UNKNOWN, "flag lookup returned a malformed cursor")
+        next_cursor = next_cursor or None
+        if has_more is False and next_cursor is not None:
+            return Answer(UNKNOWN, "flag lookup continuation disagrees with has_more")
+        for row in page:
+            if not isinstance(row, dict) or row.get("entity_type", "task") != "task":
+                return Answer(UNKNOWN, "flag lookup returned a non-task row")
+            snap = _query_row_snapshot(row)
+            if snap is None:
+                return Answer(UNKNOWN, "flag lookup returned a malformed row")
+            if not _unrelated_task(snap):
+                if (
+                    normalize_repository(snap.get("repository")) is None
+                    or not _valid_pr_number(snap.get("pr_number"))
+                ):
+                    return Answer(UNKNOWN, "flag lookup returned a malformed flag identity")
+                tags = snap.get("tags", [])
+                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                    return Answer(UNKNOWN, "flag lookup returned a malformed tags field")
+            row_id = row.get("entity_id")
+            if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
+                return Answer(UNKNOWN, "flag lookup returned a missing or repeated row identity")
+            seen_ids.add(row_id)
+        rows.extend(page)
+        if expected_total is not None and len(rows) > expected_total:
+            return Answer(UNKNOWN, "flag lookup returned more rows than total")
+        more_by_total = expected_total is not None and len(rows) < expected_total
+        if has_more is not None and expected_total is not None and has_more != more_by_total:
+            return Answer(UNKNOWN, "flag lookup continuation disagrees with total")
+        if next_cursor is not None and expected_total is not None and not more_by_total:
+            return Answer(UNKNOWN, "flag lookup cursor exceeds total")
+        more = has_more is True or more_by_total or next_cursor is not None
+        if not more:
+            if expected_total is None and has_more is not False:
+                return Answer(UNKNOWN, "flag lookup has no completeness signal")
+            if len(page) == QUERY_LIMIT and expected_total is None:
+                return Answer(UNKNOWN, "flag lookup may be truncated")
+            return answer_from_response(repo, pr, {"entities": rows, "total": len(rows)})
+        if next_cursor is None or next_cursor in seen_cursors or not page:
+            return Answer(UNKNOWN, "flag lookup continuation is missing or repeated")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+
+# ── the private record ─────────────────────────────────────────────────────
+
+
+def body_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _has_unknown_fields(value: object) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "unknown_fields_count" and not (item is None or type(item) is int and item == 0):
+                return True
+            if key == "unknown_fields" and item:
+                return True
+            if _has_unknown_fields(item):
+                return True
+    elif isinstance(value, list):
+        return any(_has_unknown_fields(item) for item in value)
+    return False
+
+
+def private_verdict_entity(
+    *, repo: str, pr: int, head: str, lens: str, agent: str, verdict: str,
+    body: str,
+) -> dict:
+    """The ``pr_review`` row holding a flagged PR's full verdict text.
+
+    Deterministic (no timestamp): a rerun after a crash between the store and
+    the post sends the same payload under the same idempotency key, so it is
+    a replay rather than a conflicting write."""
+    return {
+        "entity_type": "pr_review",
+        "repository": repo,
+        "pr_number": pr,
+        "review_lens": lens,
+        "reviewer_agent": agent,
+        "head_sha": head,
+        "verdict": verdict,
+        "status": "live",
+        "content": body,
+        "finding_ids": [],
+        "generated_by": agent,
+    }
+
+
+def store_private_verdict(
+    *, repo: str, pr: int, head: str, lens: str, agent: str, verdict: str,
+    body: str, request: Request | None = None,
+) -> tuple[str, str]:
+    """Store the full verdict and confirm it by reading it back.
+
+    Returns ``(entity_id, sha256_hex)``. Raises `PrivateReviewError` on any
+    failure: a failed or partial store, an undeclared field, a missing entity
+    id, a failed read-back, or a read-back whose text, hash or identifying
+    fields differ from what was sent.
+    """
+    repo = normalize_repository(repo)
+    if repo is None:
+        raise PrivateReviewError("repository is not owner/name")
+    if not _valid_pr_number(pr):
+        raise PrivateReviewError("PR number is not a positive integer")
+    if not isinstance(head, str) or not _SHA40_RE.match(head):
+        raise PrivateReviewError("head is not a full 40-hex commit SHA")
+    if not body:
+        raise PrivateReviewError("the verdict body is empty")
+    call = request or _default_request
+    entity = private_verdict_entity(
+        repo=repo, pr=pr, head=head, lens=lens, agent=agent, verdict=verdict,
+        body=body,
+    )
+    digest = body_sha256(body)
+    # Keep retries of this record shape separate from earlier writes that put
+    # the digest in finding_ids under the same body-based key.
+    key = f"private-review-findings-v2-{repo}-{pr}-{lens}-{head[:12]}-{digest[:16]}"
+    try:
+        result = call("POST", "/store", {"entities": [entity], "idempotency_key": key})
+    except Exception as exc:  # noqa: BLE001
+        raise PrivateReviewError(f"the private record could not be stored ({type(exc).__name__})") from None
+    if not isinstance(result, dict) or result.get("success") is False:
+        raise PrivateReviewError("the private record store did not succeed")
+    if _has_unknown_fields(result):
+        raise PrivateReviewError("the private record store reported undeclared fields")
+    rows = result.get("entities")
+    entity_id = rows[0].get("entity_id") if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else None
+    if not isinstance(entity_id, str) or not entity_id:
+        raise PrivateReviewError("the private record store returned no single entity id")
+    try:
+        back = call("GET", "/entities/" + quote(entity_id, safe=""))
+    except Exception as exc:  # noqa: BLE001
+        raise PrivateReviewError(f"the private record read-back failed ({type(exc).__name__})") from None
+    snap = snapshot_of(back)
+    if snap is None:
+        raise PrivateReviewError("the private record read-back is malformed")
+    content = snap.get("content")
+    if not isinstance(content, str) or body_sha256(content) != digest or content != body:
+        raise PrivateReviewError("the private record read-back text or hash does not match")
+    if normalize_repository(snap.get("repository")) != repo:
+        raise PrivateReviewError("the private record read-back repository does not match")
+    for field in (
+        "review_lens", "reviewer_agent", "head_sha", "verdict", "status",
+        "generated_by", "finding_ids",
+    ):
+        if snap.get(field) != entity[field]:
+            raise PrivateReviewError(f"the private record read-back {field} does not match")
+    if not _pr_matches(snap.get("pr_number"), pr):
+        raise PrivateReviewError("the private record read-back pr_number does not match")
+    return entity_id, digest
+
+
+def is_sha256_hex(value: str) -> bool:
+    return bool(_HEX64_RE.match(value or ""))
