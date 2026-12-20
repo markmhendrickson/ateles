@@ -166,14 +166,25 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_.:/#-]{1,128}", re.ASCII)
 _RUN_ID_RE = re.compile(r"fly-[0-9a-f]{16}", re.ASCII)
 
 
+def _run_id_view(value: object) -> str | None:
+    """A machine's run marker as printed (``run_id`` and ``job_run_id``): the
+    id when it has the runner's fixed ``fly-`` + 16 hex shape, else None. The
+    marker comes from machine metadata or environment, so no other value is
+    ever printed."""
+    return value if isinstance(value, str) and _RUN_ID_RE.fullmatch(value) else None
+
+
+def _run_id_shown(value: object) -> bool:
+    return value is None or (isinstance(value, str) and _RUN_ID_RE.fullmatch(value) is not None)
+
+
 def _safe_id(value: object) -> str | None:
     return value if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value) else None
 
 
 def _with_queue(row: dict, run_id: str | None = None,
                 waiters: list[dict] | None = None) -> dict:
-    safe_run = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else None
-    return {**row, "run_id": safe_run,
+    return {**row, "run_id": _run_id_view(run_id),
             "queued_count": len(waiters) if waiters is not None else None,
             "waiters": waiters[:32] if waiters is not None else None}
 
@@ -225,9 +236,7 @@ def _check_envelope(envelope: Any) -> None:
                 and row["machine_state"] in _STATES
                 and flag(row["run_marker_present"])
                 and flag(row["job_config_present"])
-                and (row["run_id"] is None or
-                     (isinstance(row["run_id"], str) and
-                      _RUN_ID_RE.fullmatch(row["run_id"]) is not None))
+                and _run_id_shown(row["run_id"])
                 and ((row["queued_count"] is None and row["waiters"] is None)
                      or (type(row["queued_count"]) is int and row["queued_count"] >= 0
                          and type(row["waiters"]) is list
@@ -242,10 +251,8 @@ def _check_envelope(envelope: Any) -> None:
                          and waiter["age_seconds"] >= 0 for waiter in row["waiters"])
             if ok and tuple(row) == _PLURAL_ROW_KEYS:
                 ok = (isinstance(row["machine_id"], str)
-                      and bool(_MACHINE_ID_RE.fullmatch(row["machine_id"]))) and (
-                    row["job_run_id"] is None or
-                    (isinstance(row["job_run_id"], str) and
-                     bool(_JOB_RUN_ID_RE.fullmatch(row["job_run_id"]))))
+                      and bool(_MACHINE_ID_RE.fullmatch(row["machine_id"]))
+                      and _run_id_shown(row["job_run_id"]))
         for err in envelope["errors"]:
             status = err.get("http_status") if type(err) is dict else None
             ok = ok and (
@@ -316,9 +323,6 @@ def _failure_code(exc: BaseException) -> tuple[str, int | None]:
     return UNEXPECTED_ERROR, None
 
 
-_JOB_RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
-
-
 def _row(provider: str, machine_id: str, machine: dict | None,
          *, plural: bool, absent: bool = False) -> dict:
     if machine is None and not absent:
@@ -330,9 +334,7 @@ def _row(provider: str, machine_id: str, machine: dict | None,
                   if machine is not None and row["machine_state"] != "unknown" else None)
         row = _with_queue(row, run_id)
     if plural:
-        safe_run_id = (run_id if isinstance(run_id, str) and
-                       _JOB_RUN_ID_RE.fullmatch(run_id) else None)
-        row = {**row, "machine_id": machine_id, "job_run_id": safe_run_id}
+        row = {**row, "machine_id": machine_id, "job_run_id": _run_id_view(run_id)}
     return row
 
 

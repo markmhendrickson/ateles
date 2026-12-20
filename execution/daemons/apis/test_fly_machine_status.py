@@ -74,17 +74,20 @@ def _machine(mid: str, state: str = "stopped", config: object = None, **extra) -
             "config": {} if config is None else config, **extra}  # fmt: skip
 
 
+RUN_ID = "fly-" + "0123456789abcdef"  # the runner's fixed run id shape
+
+
 def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
     monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
     monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,m-two")
     fake = Fake({"m-one": _machine("m-one", "stopped"),
-                 "m-two": _machine("m-two", "started", {"env": {"ATELES_RUN_ID": "job"}})})
+                 "m-two": _machine("m-two", "started", {"env": {"ATELES_RUN_ID": RUN_ID}})})
     code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
     assert code == 0 and err == ""
     doc = envelope(out)
     assert [row["machine_state"] for row in doc["machines"]] == ["stopped", "started"]
     assert [row["machine_id"] for row in doc["machines"]] == ["m-one", "m-two"]
-    assert doc["machines"][1]["job_run_id"] == "job"
+    assert doc["machines"][1]["job_run_id"] == RUN_ID
     # The queue is per provider: given once, on the first configured machine.
     assert [(row["queued_count"], row["waiters"]) for row in doc["machines"]] == [
         (0, []), (None, None)]
@@ -92,8 +95,8 @@ def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
 
 
 @pytest.mark.parametrize("answer,state,run_id,exit_code,error_code", [
-    (_machine("m-one", "started", {"env": {"ATELES_RUN_ID": "job"}}),
-     "started", "job", 0, None),
+    (_machine("m-one", "started", {"env": {"ATELES_RUN_ID": RUN_ID}}),
+     "started", RUN_ID, 0, None),
     (httpx.Response(404, json={"error": SENTINEL}), "absent", None, 0, None),
     (httpx.Response(503, json={"error": SENTINEL}),
      "unknown", None, 2, "request_failed"),
@@ -111,7 +114,7 @@ def test_one_id_plural_binding_keeps_plural_row(
         "provider": "codex", "machine_state": state,
         "run_marker_present": True if state == "started" else None,
         "job_config_present": True if state == "started" else None,
-        "run_id": None, "queued_count": 0, "waiters": [],
+        "run_id": run_id, "queued_count": 0, "waiters": [],
         "machine_id": "m-one", "job_run_id": run_id,
     }]
     assert doc["errors"] == ([] if error_code is None else [
@@ -119,6 +122,32 @@ def test_one_id_plural_binding_keeps_plural_row(
     ])
     assert len(fake.requests) == 1
     assert_no_leak(err, logs)
+
+
+@pytest.mark.parametrize("where", ["env", "metadata"])
+@pytest.mark.parametrize("marker", [
+    "job", "run-1", "fly-0123456789ABCDEF", "fly-0123456789abcdef0", "x" * 128,
+    "fly-" + "0123456789abcde:",
+])
+def test_a_run_marker_outside_the_runner_id_shape_is_never_printed(
+    env, monkeypatch, capsys, caplog, where, marker
+):
+    """Both printed run fields (``run_id`` and a plural row's ``job_run_id``)
+    pass only the runner's fixed id shape; a marker that fits a broader
+    identifier pattern but not that shape prints as None."""
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,m-two")
+    config = ({"env": {"ATELES_RUN_ID": marker}} if where == "env"
+              else {"metadata": {"ateles_run_id": marker}})
+    fake = Fake({"m-one": _machine("m-one", "started", config),
+                 "m-two": _machine("m-two", "stopped")})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    doc = envelope(out)
+    assert code == 0 and err == ""
+    assert doc["machines"][0]["machine_state"] == "started"
+    assert doc["machines"][0]["run_id"] is None
+    assert doc["machines"][0]["job_run_id"] is None
+    assert json.dumps(marker) not in out  # never printed as a value
 
 
 def test_one_id_plural_binding_timeout_keeps_plural_row(
