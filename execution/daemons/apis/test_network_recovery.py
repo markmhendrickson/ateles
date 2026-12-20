@@ -747,3 +747,117 @@ def test_correction_placement_for_another_repository_is_not_proof(world):
     ledger["deliveries"][apis._fly_receipt_key(other, TASK)] = {
         "task_id": TASK, "status": "not_delivered", "run_id": "fly-x"}
     assert _recover()["unknown"] == 1 and writes == []
+
+
+# --- companion read-back before status ---------------------------------------
+
+def _pushed_branch(ledger, monkeypatch):
+    ledger["deliveries"][KEY] = {"task_id": TASK, "status": "pr_failed", "run_id": "fly-done",
+                                 "branch": "cicada/recovery", "commit": "a" * 40}
+    monkeypatch.setattr(artifact_resolver, "read_back_delivered_branch", lambda **kw: True)
+
+
+def _prepare(path, ledger, monkeypatch):
+    if path == "opened":
+        _opened(ledger)
+    elif path == "branch":
+        _pushed_branch(ledger, monkeypatch)
+    else:
+        _no_delivery(ledger)
+
+
+def _dropping(world, monkeypatch, dropped):
+    """A store whose write of ``dropped`` reports success (and a new version)
+    without persisting, while every other write persists."""
+    row, writes, _ = world
+    real = apis.set_task_field_if_version
+
+    def save(task_id, field, value, *, expected_version, **kwargs):
+        if field != dropped:
+            return real(task_id, field, value, expected_version=expected_version, **kwargs)
+        outcome = real(task_id, field, row.get(field), expected_version=expected_version,
+                       **kwargs)  # moves the version, keeps the old value
+        writes[-1] = ("dropped:" + field, value)
+        return outcome
+    monkeypatch.setattr(apis, "set_task_field_if_version", save)
+
+
+@pytest.mark.parametrize("path,dropped", [
+    ("opened", "result"), ("opened", "blocked_reason"),
+    ("branch", "result"), ("branch", "blocked_reason"),
+    ("blocked", "blocked_reason")])
+def test_companion_reported_written_but_not_persisted_writes_no_status(
+        world, monkeypatch, path, dropped):
+    row, writes, ledger = world
+    row["blocked_reason"] = "an earlier reason"  # so a dropped clear is observable
+    _prepare(path, ledger, monkeypatch)
+    _dropping(world, monkeypatch, dropped)
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["unknown"] == 1 and counts["done"] == 0 and counts["blocked"] == 0
+    assert row["status"] == "executing" and "status" not in [f for f, _ in writes]
+    assert "1 left unchanged because their run's outcome is not proven" in notice.sent[0]
+    assert TASK in notice.sent[0]
+
+
+@pytest.mark.parametrize("path", ["opened", "branch", "blocked"])
+def test_companions_are_read_back_before_the_status_is_written(world, monkeypatch, path):
+    row, writes, ledger = world
+    _prepare(path, ledger, monkeypatch)
+    events = []
+    real_read = apis.fetch_task_snapshot_and_version
+    real_write = apis.set_task_field_if_version
+
+    def read(task_id):
+        events.append("read")
+        return real_read(task_id)
+
+    def write(task_id, field, value, **kwargs):
+        events.append(field)
+        return real_write(task_id, field, value, **kwargs)
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read)
+    monkeypatch.setattr(apis, "set_task_field_if_version", write)
+    counts = _recover()
+    if path == "blocked":
+        assert counts["blocked"] == 1 and row["status"] == "blocked"
+        assert row["blocked_reason"].startswith("Fly run fly-x settled")
+        assert events == ["read", "blocked_reason", "read", "status"]
+    else:
+        assert counts["done"] == 1 and row["status"] == "done"
+        assert row["result"] and row["blocked_reason"] == ""
+        assert events == ["read", "result", "blocked_reason", "read", "status"]
+
+
+@pytest.mark.parametrize("path", ["opened", "blocked"])
+def test_status_reported_written_but_not_persisted_is_failed(world, monkeypatch, path):
+    row, writes, ledger = world
+    _prepare(path, ledger, monkeypatch)
+    _dropping(world, monkeypatch, "status")
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["failed"] == 1 and counts["done"] == 0 and counts["blocked"] == 0
+    assert row["status"] == "executing"
+    assert f"1 failed because the status written did not read back with its result " \
+           f"or reason: {TASK}" in notice.sent[0]
+
+
+@pytest.mark.parametrize("path", ["opened", "blocked"])
+def test_version_moved_between_read_back_and_status_write_writes_no_status(
+        world, monkeypatch, path):
+    row, writes, ledger = world
+    _prepare(path, ledger, monkeypatch)
+    real_read = apis.fetch_task_snapshot_and_version
+    real_write = apis.set_task_field_if_version
+    reads = []
+
+    def read(task_id):
+        snap, version = real_read(task_id)
+        reads.append(version)
+        if len(reads) == 2:  # another writer lands right after the read-back
+            assert real_write(task_id, "note", "other", expected_version=version).ok
+        return snap, version
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read)
+    notice = Notice()
+    counts = _recover(notice)
+    assert counts["unknown"] == 1 and row["status"] == "executing"
+    assert "status" not in [f for f, _ in writes] and TASK in notice.sent[0]
