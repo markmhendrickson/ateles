@@ -55,6 +55,12 @@ MINTED = "eval-minted-installation-token-0004"
 CLAUDE_OAUTH = "eval-claude-oauth-0005"
 LOCAL_SCOPED_GH = "eval-local-scoped-gh-0006"
 ROLE = "lanius"
+# Every dispatch names a structured task, as Apis's task path does: a Fly job
+# without Neotoma reads is refused unless its caller passes a task id (whose
+# brief is injected) or declares it task-free, and this CLI cannot declare it.
+EVAL_TASK_ID = "ent_eval_fly_task"
+EVAL_TASK_SNAPSHOT = {"title": "Check the PR's gate inheritance.",
+                      "description": "Check the PR's gate inheritance."}
 
 
 def _present(machine: dict) -> dict:
@@ -458,6 +464,12 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     monkeypatch.setattr(skill_runner, "CLAUDE_BIN", cli)
     monkeypatch.setattr(skill_runner, "CODEX_BIN", cli)
     monkeypatch.setattr(skill_runner, "_load_agent_def", lambda role: agent_def)
+    from lib.daemon_runtime import gating  # noqa: PLC0415
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot",
+                        lambda task_id: dict(EVAL_TASK_SNAPSHOT) if task_id == EVAL_TASK_ID else None)
+    task_args = ([] if "--task-entity-id" in scenario["args"]
+                 else ["--task-entity-id", EVAL_TASK_ID])
     monkeypatch.setattr(dispatch_role, "_load_agent_def", lambda role: agent_def)
     monkeypatch.setattr(skill_runner, "_load_active_policy_prompt", lambda role, **kw: "")
     monkeypatch.setattr(skill_runner, "_write_harness_event", lambda **kw: None)
@@ -670,7 +682,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 exit_codes.append(dispatch_role.main(
                     ["--role", ROLE, "--task", "Check the PR's gate inheritance.",
-                     *provider_args, "--json", *scenario["args"]]
+                     *provider_args, "--json", *task_args, *scenario["args"]]
                 ))  # fmt: skip
             try:
                 envelopes.append(json.loads(out.getvalue()))
