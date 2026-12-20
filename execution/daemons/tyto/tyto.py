@@ -506,11 +506,12 @@ def _process_meeting_tools(recording_dir: Path, workdir: Path) -> tuple[str, ...
     )
 
 
-def _prepare_process_workdir(root: Path = PROCESS_MEETING_WORK_ROOT) -> Path:
+def _prepare_process_workdir(root: Path | None = None) -> Path:
     """Create an owner-only WORKDIR and WORKDIR/tmp and verify both are 700.
 
     Raises OSError when a directory cannot be made or verified; the caller
     stops the run rather than launching without a verified environment."""
+    root = PROCESS_MEETING_WORK_ROOT if root is None else root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(root, 0o700)
     workdir = Path(tempfile.mkdtemp(prefix="run-", dir=root))

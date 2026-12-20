@@ -1,5 +1,11 @@
-"""Meeting-skill switch: analyze-meeting by default, process-meeting opt-in."""
+"""Meeting-skill switch: analyze-meeting by default, process-meeting opt-in.
+
+Every uncertainty about the opt-in stops analysis for the recording; nothing
+falls back to analyze-meeting. Launches go through the real argument-building
+path; only the final process start is stubbed.
+"""
 import logging
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -34,23 +40,46 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(tyto, 'ANALYZE_NEOTOMA_SKILL_PATH', feedback)
     monkeypatch.delenv('TYTO_MEETING_SKILL', raising=False)
     monkeypatch.setattr(tyto, '_find_claude_bin', lambda: '/usr/bin/claude')
-    monkeypatch.setattr(
-        tyto.claude_launch, 'job_launch', lambda *a, **k: (['claude', '--print'], {})
-    )
-    prompts = []
+    work_root = tmp_path / 'work'
+    monkeypatch.setattr(tyto, 'PROCESS_MEETING_WORK_ROOT', work_root)
+    prompts, launches = [], []
 
-    def fake_run(cmd, input=None, **kwargs):
+    def fake_run(cmd, input=None, env=None, **kwargs):
         prompts.append(input)
+        launches.append(SimpleNamespace(cmd=cmd, env=env))
         return SimpleNamespace(returncode=0, stdout='done\n', stderr='')
 
     monkeypatch.setattr(tyto.subprocess, 'run', fake_run)
-    return SimpleNamespace(recording=recording, process=process, prompts=prompts)
+    return SimpleNamespace(
+        recording=recording, process=process, prompts=prompts, launches=launches,
+        work_root=work_root,
+    )
 
 
 def run(rig):
     tyto._run_analysis(rig.recording, 'ent_fixture', MagicMock())
     assert len(rig.prompts) == 1
     return rig.prompts[0]
+
+
+def refused(rig, transcription='ent_fixture'):
+    """Run analysis expecting a refusal: nothing launched, one blocker sent."""
+    notifier = MagicMock()
+    tyto._run_analysis(rig.recording, transcription, notifier)
+    assert rig.prompts == [] and rig.launches == []
+    assert notifier.send.call_count == 1
+    message = notifier.send.call_args.args[0]
+    assert notifier.send.call_args.kwargs['priority'] == tyto.Priority.BLOCKER
+    assert '20261220 1000 remote' in message and '.m4a' not in message
+    return message
+
+
+def arg(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def mark(rig):
+    (rig.recording.parent / '20261220 1000 remote.use-process-meeting').touch()
 
 
 def test_default_runs_analyze_meeting(rig):
@@ -72,13 +101,12 @@ def test_setting_process_meeting_runs_process_meeting(rig, monkeypatch):
 
 
 @pytest.mark.parametrize('value', ['Process-Meeting', 'process-meeting ', 'bogus'])
-def test_unknown_setting_runs_analyze_meeting_and_warns(rig, monkeypatch, caplog, value):
+def test_unknown_setting_stops_analysis_and_launches_nothing(rig, monkeypatch, value):
     monkeypatch.setenv('TYTO_MEETING_SKILL', value)
-    with caplog.at_level(logging.WARNING):
-        prompt = run(rig)
-    assert '/analyze-meeting ent_fixture' in prompt
-    assert 'PROCESS SKILL BODY' not in prompt
-    assert any('Unknown TYTO_MEETING_SKILL' in r.getMessage() for r in caplog.records)
+    with pytest.raises(tyto.MeetingSkillUnknown):
+        tyto.meeting_skill_for(rig.recording)
+    message = refused(rig)
+    assert 'policy unknown' in message and 'TYTO_MEETING_SKILL' in message
 
 
 @pytest.mark.parametrize('value', ['', 'analyze-meeting'])
@@ -87,11 +115,11 @@ def test_empty_or_explicit_default_does_not_warn(rig, monkeypatch, caplog, value
     with caplog.at_level(logging.WARNING):
         prompt = run(rig)
     assert '/analyze-meeting ent_fixture' in prompt
-    assert not any('Unknown TYTO_MEETING_SKILL' in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if r.name == tyto.log.name and r.levelno >= logging.WARNING]
 
 
 def test_marker_beside_recording_runs_process_meeting_without_setting(rig):
-    (rig.recording.parent / '20261220 1000 remote.use-process-meeting').touch()
+    mark(rig)
     assert tyto.meeting_skill_for(rig.recording) == 'process-meeting'
     prompt = run(rig)
     assert '/process-meeting ent_fixture' in prompt
@@ -106,18 +134,65 @@ def test_marker_for_another_stem_does_nothing(rig):
 
 def test_marker_beats_analyze_setting_in_opt_in_direction(rig, monkeypatch):
     monkeypatch.setenv('TYTO_MEETING_SKILL', 'analyze-meeting')
-    (rig.recording.parent / '20261220 1000 remote.use-process-meeting').touch()
+    mark(rig)
     assert '/process-meeting ent_fixture' in run(rig)
 
 
-def test_missing_process_meeting_skill_falls_back_to_analyze(rig, monkeypatch, caplog):
-    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+@pytest.mark.parametrize('opt_in', ['marker', 'setting'])
+def test_missing_process_meeting_skill_refuses_and_launches_nothing(rig, monkeypatch, opt_in):
+    if opt_in == 'marker':
+        mark(rig)
+    else:
+        monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
     rig.process.unlink()
-    with caplog.at_level(logging.WARNING):
-        prompt = run(rig)
-    assert '/analyze-meeting ent_fixture' in prompt
-    assert 'ANALYZE SKILL BODY' in prompt
-    assert any('falling back to analyze-meeting' in r.getMessage() for r in caplog.records)
+    assert 'process-meeting skill unreadable' in refused(rig)
+
+
+def test_unreadable_process_meeting_skill_refuses(rig):
+    mark(rig)
+    rig.process.unlink()
+    rig.process.mkdir()  # reading a directory raises IsADirectoryError
+    assert 'process-meeting skill unreadable' in refused(rig)
+
+
+def test_unreadable_marker_stops_analysis(rig, monkeypatch):
+    real_stat = Path.stat
+
+    def fake_stat(self, *a, **k):
+        if self.name.endswith('.use-process-meeting'):
+            raise PermissionError(13, 'Permission denied')
+        return real_stat(self, *a, **k)
+
+    monkeypatch.setattr(Path, 'stat', fake_stat)
+    with pytest.raises(tyto.MeetingSkillUnknown):
+        tyto.meeting_skill_for(rig.recording)
+    message = refused(rig)
+    assert 'policy unknown' in message and 'PermissionError' in message
+
+
+def test_marker_that_is_not_a_file_stops_analysis(rig):
+    (rig.recording.parent / '20261220 1000 remote.use-process-meeting').mkdir()
+    assert 'not a regular file' in refused(rig)
+
+
+def test_absent_marker_runs_default(rig):
+    assert tyto.meeting_skill_for(rig.recording) == 'analyze-meeting'
+    assert '/analyze-meeting ent_fixture' in run(rig)
+
+
+def test_opt_in_without_stored_transcription_refuses(rig):
+    mark(rig)
+    assert 'stored transcription entity' in refused(rig, transcription=None)
+
+
+def test_unverifiable_workdir_refuses(rig, monkeypatch):
+    mark(rig)
+
+    def broken(*a, **k):
+        raise OSError('no space')
+
+    monkeypatch.setattr(tyto, '_prepare_process_workdir', broken)
+    assert 'working folder not verified' in refused(rig)
 
 
 def test_log_lines_name_the_chosen_skill(rig, monkeypatch, caplog):
@@ -154,3 +229,85 @@ def test_meeting_skill_settings_survive_scrubbing_and_plist_rendering(name):
 
     assert name in allow.ALLOWED_ENVIRONMENT_NAMES
     assert allow.is_allowed_environment_name(name)
+
+
+# ── Launch contract: each skill's exact tool list through the real job_launch ──
+
+ANALYZE_BASH = ['Bash(gws calendar events list:*)', 'Bash(gws gmail users drafts create:*)']
+TEMPDIR_PROBE = "python3 -c 'import tempfile; print(tempfile.gettempdir())'"
+PROCESS_BASH = [
+    'Bash(umask 077)',
+    'Bash(stat:*)',
+    f'Bash({TEMPDIR_PROBE})',
+    f'Bash(env -u TMPDIR -u TEMP -u TMP {TEMPDIR_PROBE})',
+]
+NEOTOMA = [
+    f'mcp__mcpsrv_neotoma__{name}' for name in (
+        'retrieve_entities', 'retrieve_entity_by_identifier', 'retrieve_entity_snapshot',
+        'retrieve_related_entities', 'list_entity_types', 'store', 'correct',
+        'create_relationship',
+    )
+]
+
+
+def test_analyze_launch_tool_list_is_unchanged(rig, monkeypatch, tmp_path):
+    neotoma_repo = tmp_path / 'neotoma'
+    monkeypatch.setenv('NEOTOMA_REPO_PATH', str(neotoma_repo))
+    run(rig)
+    (launch,) = rig.launches
+    rec = rig.recording.parent.resolve()
+    assert arg(launch.cmd, '--allowed-tools').split(',') == [
+        f'Read(/{rec}/**)', f'Read(/{tyto._REPO_ROOT.resolve()}/**)',
+        f'Read(/{neotoma_repo.resolve()}/**)',
+        f'Edit(/{rec}/**)', 'Edit(./data/imports/**)', *ANALYZE_BASH, *NEOTOMA,
+    ]
+    assert arg(launch.cmd, '--tools') == 'Read,Grep,Glob,Write,Bash'
+    assert arg(launch.cmd, '--permission-mode') == 'dontAsk'
+
+
+def test_process_launch_has_its_own_exact_tool_list(rig):
+    mark(rig)
+    prompt = run(rig)
+    (launch,) = rig.launches
+    (workdir,) = list(rig.work_root.iterdir())
+    rec = rig.recording.parent.resolve()
+    allowed = arg(launch.cmd, '--allowed-tools').split(',')
+    assert allowed == [
+        f'Read(/{rec}/**)', f'Read(/{workdir.resolve()}/**)',
+        f'Read(/{tyto._REPO_ROOT.resolve()}/**)',
+        f'Edit(/{workdir.resolve()}/**)', *PROCESS_BASH, *NEOTOMA,
+    ]
+    # Nothing outside the list: no bare shell, no calendar or Gmail, no write
+    # beside the recording.
+    assert 'Bash' not in allowed and not any('gws' in rule for rule in allowed)
+    assert f'Edit(/{rec}/**)' not in allowed
+    assert arg(launch.cmd, '--tools') == 'Read,Grep,Glob,Write,Bash'
+    assert arg(launch.cmd, '--permission-mode') == 'dontAsk'
+    # The prepared environment the skill verifies.
+    tmp = str(workdir / 'tmp')
+    assert {launch.env[k] for k in ('TMPDIR', 'TEMP', 'TMP')} == {tmp}
+    assert 'MEETING_ANALYSIS_RECAP' not in launch.env
+    for path in (rig.work_root, workdir, workdir / 'tmp'):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    assert workdir.name.startswith('run-') and 'remote' not in workdir.name
+    assert f'WORKDIR is `{workdir}`' in prompt
+
+
+# ── Instruction contract: the injected claim is the one the skill accepts ──
+
+def test_skill_text_and_injected_claim_agree(rig):
+    claim = tyto.PROCESS_MEETING_OPT_IN_CLAIM
+    skill = (_ROOT / '.claude/skills/process-meeting/SKILL.md').read_text(encoding='utf-8')
+    assert claim in skill
+    assert 'does not route from another skill or daemon' not in skill
+    assert 'Do not create, update, resolve, or link a `contact`' in skill
+    mark(rig)
+    prompt = run(rig)
+    assert prompt.count(claim) == 1
+
+
+def test_injected_part_carries_no_recording_text(rig):
+    mark(rig)
+    prompt = run(rig)
+    tyto_part = prompt.split('PROCESS SKILL BODY', 1)[1]
+    assert 'remote' not in tyto_part and '20261220 1000' not in tyto_part
