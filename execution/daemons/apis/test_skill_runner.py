@@ -7504,6 +7504,63 @@ def test_fly_task_brief_redacts_keyed_values_whole(text):
     assert probe not in block and "<redacted:task-field>" in block
 
 
+def _key() -> str:
+    return "pass" + "word"
+
+
+@pytest.mark.parametrize("text", [
+    # JSON-style quoted key, double and single quotes
+    lambda k, p: '{"' + k + '": "' + p + '"}',
+    lambda k, p: "{'" + k + "': '" + p + "'}",
+    # percent-encoded key letter and separator outside a URL
+    lambda k, p: k.replace("w", "%77") + "%3D" + p,
+    # JSON \u-escaped key letters
+    lambda k, p: "".join("\\u%04x" % ord(c) for c in k) + "=" + p,
+    # HTML-entity key
+    lambda k, p: "&#%d;" % ord(k[0]) + k[1:] + ": " + p,
+    # double-encoded
+    lambda k, p: k.replace("w", "%2577") + "%253D" + p,
+    # mixed with full-width letters, percent-encoded
+    lambda k, p: "%EF%BD%90" + k[1:] + "%3A" + p,
+    # key split by a zero-width character, inside JSON quotes
+    lambda k, p: '{"' + k[:3] + "​" + k[3:] + '": "' + p + '"}',
+    # nested in a longer sentence
+    lambda k, p: 'Please log in with {"' + k + '": "' + p + '"} and report back.',
+])
+@pytest.mark.parametrize("field", ["title", "notes", "context", "repository"])
+def test_fly_task_brief_refuses_encoded_credential_keys(text, field):
+    probe = _probe()
+    value = text(_key(), probe)
+    snapshot = {"title": "Do the work",
+                field: {"nested": [value]} if field == "context" else value}
+    block, refusal = skill_runner._fly_task_brief("ent_task", snapshot)
+    assert probe not in block
+    assert not block and "unredactable credential form" in refusal
+    assert probe not in refusal
+
+
+@pytest.mark.parametrize("text", [
+    lambda k: "Rotate the " + k + " policy next week",
+    lambda k: "the " + k + " field is required",
+    lambda k: '{"' + k + '": ""}',
+    lambda k: k + ": ",
+])
+def test_fly_task_brief_benign_credential_words_pass(text):
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": text(_key())})
+    assert not refusal and "Do the work" in block
+
+
+def test_fly_task_brief_encoded_key_never_reaches_job_stdin():
+    probe = _probe()
+    job = _grant_job(("get_session_identity",))
+    notes = '{"' + _key() + '": "' + probe + '"}'
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match="unredactable"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(
+            job, "ent_task", None, {"title": "Do the work", "notes": notes}, ""))
+    assert probe.encode() not in (job.stdin or b"")
+
+
 def test_fly_task_brief_keeps_following_plain_pairs():
     probe = _probe()
     block, _ = skill_runner._fly_task_brief(

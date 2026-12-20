@@ -5393,6 +5393,73 @@ def _redact_task_text(value: str) -> str:
     return "".join(_redact_task_pairs(line) for line in value.splitlines(keepends=True))
 
 
+_TASK_JSON_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|[\"\\/bfnrt])")
+_TASK_JSON_SIMPLE = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f",
+                     "n": "\n", "r": "\r", "t": "\t"}
+_TASK_VIEW_ROUNDS = 5
+_TASK_VIEW_STRIP = str.maketrans("", "", "\"'`\\")
+
+
+def _task_json_unescape(match: re.Match) -> str:
+    body = match.group(1)
+    return chr(int(body[1:], 16)) if body[0] == "u" else _TASK_JSON_SIMPLE[body]
+
+
+def _task_decoded_view(value: str) -> str | None:
+    """One canonical decoding of task text, used for detection only.
+
+    Repeats percent-decoding, JSON string unescaping, HTML entity decoding and
+    NFKC with format and combining characters removed, to a fixed point of at
+    most ``_TASK_VIEW_ROUNDS`` rounds, then drops quotes and backslashes so a
+    quoted key reads like a bare one. ``None`` when it never settles.
+    """
+    import html
+    import unicodedata
+    from urllib.parse import unquote_plus
+
+    for _ in range(_TASK_VIEW_ROUNDS + 1):
+        decoded = unquote_plus(value)
+        decoded = _TASK_JSON_ESCAPE.sub(_task_json_unescape, decoded)
+        decoded = html.unescape(decoded)
+        decoded = unicodedata.normalize("NFD", _task_normalize_text(decoded))
+        decoded = unicodedata.normalize(
+            "NFKC", "".join(ch for ch in decoded if not unicodedata.combining(ch)))
+        if decoded == value:
+            return value.translate(_TASK_VIEW_STRIP)
+        value = decoded
+    return None
+
+
+def _task_view_has_keyed_value(view: str) -> bool:
+    """A credential-bearing key followed by a separator and a non-empty value."""
+    for match in _TASK_TEXT_PAIR.finditer(view):
+        if not _task_credential_key(match.group(1)):
+            continue
+        rest = view[match.end():match.end() + 64].lstrip(" \t")
+        if rest and rest[0] not in ",;}]\r\n":
+            return True
+    return False
+
+
+def _task_text_unredactable(value, forms: set[str]) -> bool:
+    """Whether redacted task data still shows a credential once decoded.
+
+    Redaction runs on the original spelling; an encoded key (quoted, escaped,
+    entity- or percent-encoded) escapes it, so the brief is refused instead.
+    """
+    if isinstance(value, str):
+        view = _task_decoded_view(_strip_task_redaction_markers(value))
+        if view is None:
+            return True
+        return _task_view_has_keyed_value(view) or _task_text_has_credential(view, forms)
+    if isinstance(value, dict):
+        return any(_task_text_unredactable(str(k), forms)
+                   or _task_text_unredactable(v, forms) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_task_text_unredactable(item, forms) for item in value)
+    return False
+
+
 def _task_credential_forms() -> set[str]:
     """Known values in the forms a task field or JSON encoding may carry."""
     import base64
@@ -5582,6 +5649,9 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
     # type or redaction markers does not tell the job what to do.
     if not any(_task_field_has_text(data.get(field)) for field in FLY_TASK_INSTRUCTION_FIELDS):
         return "", refusal
+    if _task_text_unredactable(data, forms):
+        return "", (f"task {task_entity_id}: task text contained an unredactable "
+                    "credential form; no job was launched")
     # Redact raw field values first; JSON escapes line breaks only after that,
     # so a serialized spelling cannot hide a known credential from the check.
     serialized = json.dumps(data, ensure_ascii=True, default=str, indent=2)
