@@ -1375,6 +1375,68 @@ def test_reaper_destroys_strays_but_not_login_or_in_flight(fly_env):
     assert set(fake.machines) == {"m-login", "m-live", "m-unbound"}
 
 
+def _labelled(mid: str, value) -> dict:
+    """A stopped login machine just created, its id not yet configured."""
+    return {"id": mid, "state": "stopped", "created_at": "2027-01-15T07:00:00Z",
+            "config": {"metadata": {fly_runner.LOGIN_PROVIDER_LABEL: value}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["claude", "codex", "cursor", "no-such-provider", 7, None])
+def test_reaper_leaves_a_labelled_unconfigured_login_machine_alone(fly_env, value, caplog):
+    """A login machine between creation and configuration: neither settled,
+    destroyed, nor recorded, whatever its label's value (an unknown or
+    non-string one fails closed); an unlabelled stray is still settled."""
+    fake = FakeFly()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock, login_machines={"codex": "m-login"})
+    fake.machines["m-new"] = _labelled("m-new", value)
+    fake.machines["m-login"] = {"id": "m-login", "state": "stopped", "login": True,
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "stopped",
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    clock.now = fly_runner._parse_ts("2027-01-15T08:00:00Z")
+    with caplog.at_level(logging.INFO, logger=fly_runner.log.name):
+        reaped = asyncio.run(executor.reap())
+    assert reaped == ["untracked-m-stray"]
+    assert "m-new" in fake.machines and "m-login" in fake.machines
+    assert "m-stray" not in fake.machines
+    touched = {r.url.path for r in fake.requests if r.method != "GET"}
+    assert not any("m-new" in path for path in touched)
+    snap = executor.ledger.snapshot(clock.now)
+    assert snap["in_flight"] == {}
+    assert "untracked-m-new" not in executor.ledger.path.read_text()
+    shown = value if value in fly_runner.LOGIN_PROVIDERS else "unrecognized"
+    lines = [r.getMessage() for r in caplog.records if "m-new" in r.getMessage()]
+    assert lines == [f"[fly] login machine not configured yet; left alone: m-new ({shown})"]
+    assert all(r.levelno == logging.INFO for r in caplog.records if "m-new" in r.getMessage())
+
+
+def test_labelled_unconfigured_machine_is_not_charged(fly_env):
+    """No spend accrues for it across passes, so it never counts toward a cap."""
+    fake = FakeFly()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock, max_concurrent=1)
+    fake.machines["m-new"] = _labelled("m-new", "claude")
+    clock.now = fly_runner._parse_ts("2027-01-15T08:00:00Z")
+    assert asyncio.run(executor.reap()) == []
+    assert asyncio.run(executor.reap()) == []
+    snap = executor.ledger.snapshot(clock.now)
+    assert snap["spend_usd"] == 0 and snap["in_flight"] == {}
+    executor.ledger.reserve(executor.config, run_id="next", owner="t", max_run_seconds=60,
+                            now=clock.now)  # fmt: skip
+
+
+def test_a_labelled_unconfigured_machine_never_receives_a_launch(fly_env, claude_login):
+    fake = _claude_fake()
+    fake.machines["m-new"] = _labelled("m-new", "claude")
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "CLAUDE OK"})
+    rc, out, _ = asyncio.run(executor.run(_job()))
+    assert rc == 0 and b"CLAUDE OK" in out
+    assert not any("m-new" in r.url.path for r in fake.requests if r.method != "GET")
+    assert fake.machines["m-new"]["config"] == _labelled("m-new", "claude")["config"]
+    assert len(fake.calls("POST", "/machines/m-claude/start")) == 1
+
+
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 

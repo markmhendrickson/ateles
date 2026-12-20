@@ -111,6 +111,11 @@ RUNNER_BINARIES: dict[str, str] = {
     "cursor": "cursor-agent",
 }
 LOGIN_PROVIDERS: frozenset[str] = frozenset({"claude", "codex", "cursor"})
+# Fly machine metadata key every login machine carries, valued with its
+# provider. The reaper never settles or destroys a machine carrying it, even
+# before its id is configured: creating and signing in a login machine takes
+# several manual steps, and the reaper runs in between.
+LOGIN_PROVIDER_LABEL = "ateles_login_provider"
 # Claude's OAuth token lives ONLY on its login machine's volume, in this file.
 # The job names the path (non-secret); run_job.py reads it on the machine.
 CLAUDE_TOKEN_FILE = "/data/claude/oauth_token"
@@ -2482,6 +2487,18 @@ def login_machine_ids(value: str | tuple[str, ...]) -> tuple[str, ...]:
 
 def configured_login_ids(config: FlyConfig) -> set[str]:
     return {mid for value in config.login_machines.values() for mid in login_machine_ids(value)}
+
+
+def login_label(machine: dict) -> str | None:
+    """The login label of a VALIDATED machine or list entry: None when its
+    metadata does not carry the key, else the provider for a log line, or
+    ``"unrecognized"`` for a value that is not a known provider name. Any
+    labelled machine, recognized or not, is left alone (fail closed)."""
+    metadata = machine["config"].get("metadata")
+    if not isinstance(metadata, dict) or LOGIN_PROVIDER_LABEL not in metadata:
+        return None
+    value = metadata[LOGIN_PROVIDER_LABEL]
+    return value if isinstance(value, str) and value in LOGIN_PROVIDERS else "unrecognized"
 
 
 def runner_argv(provider: str, cmd: list[str], mcp_config_path: str | None, *,
@@ -5376,6 +5393,7 @@ class FlyExecutor:
             m["id"] for m in machines
             if _machine_run_id(m) == run_id and m["state"] != "destroyed"
             and m["id"] not in login_ids  # a login machine is never destroyed
+            and login_label(m) is None
         ]  # fmt: skip
         if not found:
             return True  # a valid listing shows no machine for this run
@@ -5389,7 +5407,7 @@ class FlyExecutor:
             return False
         return not any(
             _machine_run_id(m) == run_id and m["state"] != "destroyed"
-            and m["id"] not in login_ids
+            and m["id"] not in login_ids and login_label(m) is None
             for m in after
         )
 
@@ -5555,6 +5573,13 @@ class FlyExecutor:
             run_id = _machine_run_id(machine)
             if (mid in login_ids or mid in tracked_machines or machine.get("state") == "destroyed"
                     or (run_id and (run_id in current or run_id in self._active))):  # fmt: skip
+                continue
+            label = login_label(machine)
+            if label is not None:
+                # A login machine not configured yet: never settled, destroyed,
+                # recorded or charged, and never launched on.
+                log.info(f"[fly] login machine not configured yet; left alone: "
+                         f"{mid} ({label})")  # fmt: skip
                 continue
             cap = self.config.longest_default_run_seconds() + APIS_DEADLINE_GRACE_SECONDS
             created = _parse_ts(machine["created_at"]) if "created_at" in machine else None
