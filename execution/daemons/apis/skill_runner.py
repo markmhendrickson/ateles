@@ -5525,22 +5525,38 @@ def _fly_dispatch_task_id(
     explicit: str, prompt: str, env_extra: dict | None,
     snapshot: dict | None, delivery: dict | None,
 ) -> tuple[str, str]:
-    """Resolve every task identifier carried by a dispatch; refuse conflicts."""
-    candidates = [explicit]
+    """Resolve the dispatch's task identifier; refuse when structured sources disagree.
+
+    Structured sources are authoritative: the explicit argument, ``env_extra``,
+    the dispatch attribution, the delivery plan, the queue snapshot and the
+    process environment. Prompt text is free-form (it carries the task body,
+    which may name other tasks), so a marker found there is used only when no
+    structured source names a task, and never conflicts with one.
+    """
+    structured: list = [explicit]
     for data, keys in (
         (env_extra, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID", "task_entity_id")),
-        (snapshot, ("entity_id", "task_entity_id")),
         (delivery, ("task_id", "task_entity_id")),
+        (snapshot, ("entity_id", "task_entity_id")),
         (os.environ, ("TASK_ENTITY_ID", "ATELES_TASK_ENTITY_ID", "TASK_ID")),
     ):
         if isinstance(data, Mapping):
-            candidates.extend(data.get(key) for key in keys)
-    candidates.append(model_tiering.current_attribution().task_entity_id)
-    candidates.extend(_FLY_TASK_MARKER.findall(prompt))
-    ids = {value.strip() for value in candidates if isinstance(value, str) and value.strip()}
+            structured.extend(data.get(key) for key in keys)
+    structured.append(model_tiering.current_attribution().task_entity_id)
+
+    def _ids(values) -> set[str]:
+        return {value.strip() for value in values if isinstance(value, str) and value.strip()}
+
+    ids = _ids(structured)
     if len(ids) > 1:
         return "", "Fly task identifiers disagree; no job was launched"
-    return next(iter(ids), ""), ""
+    if ids:
+        return next(iter(ids)), ""
+    inferred = _ids(_FLY_TASK_MARKER.findall(prompt or ""))
+    if len(inferred) > 1:
+        return "", ("Fly task identifiers disagree (several in the prompt, none "
+                    "structured); no job was launched")
+    return next(iter(inferred), ""), ""
 
 
 def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, str]:

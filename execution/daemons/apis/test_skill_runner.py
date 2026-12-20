@@ -7552,6 +7552,37 @@ def test_fly_dispatch_task_id_none_found():
     assert skill_runner._fly_dispatch_task_id("", "Base", None, None, None) == ("", "")
 
 
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_task_body_naming_another_task_launches():
+    # The Apis prompt carries the task body; a body that refers to another
+    # task must not conflict with the structured id.
+    prompt = "Task ent_a\nExamine the record below.\ntask_id: ent_b\nTask ent_c"
+    assert skill_runner._fly_dispatch_task_id(
+        "ent_a", prompt, None, {"entity_id": "ent_a"}, None) == ("ent_a", "")
+    assert skill_runner._fly_dispatch_task_id(
+        "", prompt, {"TASK_ID": "ent_a"}, None, None) == ("ent_a", "")
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+@pytest.mark.parametrize("kwargs", [
+    {"snapshot": {"entity_id": "ent_b"}},
+    {"delivery": {"task_id": "ent_b"}},
+    {"env_extra": {"TASK_ENTITY_ID": "ent_b"}},
+])
+def test_fly_dispatch_task_id_structured_disagreement_refuses(kwargs):
+    args = {"env_extra": None, "snapshot": None, "delivery": None, **kwargs}
+    task_id, error = skill_runner._fly_dispatch_task_id(
+        "ent_a", "Base", args["env_extra"], args["snapshot"], args["delivery"])
+    assert task_id == "" and "disagree" in error
+
+
+@pytest.mark.usefixtures("_no_ambient_task")
+def test_fly_dispatch_task_id_several_prompt_markers_without_structured_refuses():
+    task_id, error = skill_runner._fly_dispatch_task_id(
+        "", "Task ent_a\ntask_id: ent_b", None, None, None)
+    assert task_id == "" and "disagree" in error
+
+
 def test_fly_dispatch_task_id_ambient_env_conflict_refuses(monkeypatch, _no_ambient_task):
     monkeypatch.setenv("TASK_ENTITY_ID", "ent_env")
     task_id, error = skill_runner._fly_dispatch_task_id("ent_a", "Base", None, None, None)
@@ -7605,7 +7636,7 @@ def test_dispatch_attribution_inherits_and_overrides_task_id():
 # ── run_skill's Fly call site: brief injected, or refused before launch ───────
 
 
-def _fly_task_run(monkeypatch, snapshot, **kw):
+def _fly_task_run(monkeypatch, snapshot, prompt="check the gates", **kw):
     from lib.daemon_runtime import gating
 
     monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: snapshot)
@@ -7615,9 +7646,10 @@ def _fly_task_run(monkeypatch, snapshot, **kw):
     executor, _, _ = test_fly_runner.make_executor(
         fake, record={"exit_code": 0, "stdout": "done\n"})
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
-    return fake, test_fly_runner._once(
+    return fake, asyncio.run(skill_runner._run_skill_once(
+        "lanius", prompt, provider="claude", role="lanius",
         runner="fly", repository="owner/repo", github_token="",
-        task_entity_id="ent_task", **kw)
+        task_entity_id="ent_task", **kw))
 
 
 @pytest.mark.parametrize("snapshot", [None, {}, {"due_date": "2026-12-20"}])
@@ -7630,6 +7662,18 @@ def test_fly_no_reads_job_without_brief_is_refused_before_launch(
     assert not result.ok and "none could be built" in (result.error or "")
     assert fake.stored == [] and fake.requests == []  # no machine touched
     assert spawned == []  # no local fallback
+
+
+def test_fly_task_body_naming_another_task_launches_with_structured_id(
+    fly_env, seam, claude_login, monkeypatch,
+):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        fake, result = _fly_task_run(
+            monkeypatch, {"title": "Compare with the record task_id: ent_other"},
+            prompt="Task ent_task\nCompare with the record\ntask_id: ent_other")
+    assert result.ok and "disagree" not in (result.error or "")
+    assert fake.requests  # a machine was launched for the structured task
 
 
 def test_fly_task_id_conflict_is_refused_before_launch(fly_env, seam, claude_login, monkeypatch):
