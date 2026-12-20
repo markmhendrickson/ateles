@@ -37,6 +37,7 @@ import fly_runner  # noqa: E402
 
 REPO = "markmhendrickson/ateles"
 TASK = "ent_task_inflight"
+_REAL_DECISION_FIELD_PROBLEM = apis._decision_field_problem
 
 
 class _Notifier:
@@ -127,8 +128,10 @@ def test_launched_receipt_naming_a_run_still_in_flight_does_not_route(env):
 @pytest.fixture
 def real_dispatch(tmp_path, monkeypatch):
     """The real dispatch_task, with every state write and spawn recorded, and a
-    sentinel on the first step after the in-flight check (``_stored_tags``) so a
-    test can see dispatch went past it without running the rest."""
+    sentinel on the decision point right after the in-flight check
+    (``_decision_field_problem``) so a test can see dispatch went past it
+    without running the rest. The sentinel replaces the decision point itself:
+    an exception raised INSIDE it is caught and reported as unreadable fields."""
     ledger = tmp_path / "fly-ledger.json"
     monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(ledger))
     writes: list = []
@@ -150,7 +153,7 @@ def real_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
     monkeypatch.setattr(apis, "_spawn_harness_skill", _spawn)
     monkeypatch.setattr(apis, "run_skill", _spawn)
-    monkeypatch.setattr(apis, "_stored_tags", _proceeded)
+    monkeypatch.setattr(apis, "_decision_field_problem", _proceeded)
     return ledger, writes, spawns, _Proceeded
 
 
@@ -359,7 +362,8 @@ def test_receipt_with_no_task_id_still_matches_by_key(real_dispatch):
 
 def test_other_tasks_run_defers_and_own_run_writes_nothing(real_dispatch, monkeypatch):
     ledger, writes, spawns, _ = real_dispatch
-    monkeypatch.setattr(apis, "_stored_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_noowner_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_decision_field_problem", _REAL_DECISION_FIELD_PROBLEM)
     deferred: list = []
 
     async def _record(entity_id, snapshot, claim, notifier):
@@ -402,7 +406,8 @@ def _created_through_handle_event(monkeypatch, task):
 
 def _deferral_setup(real_dispatch, monkeypatch):
     ledger, writes, spawns, _ = real_dispatch
-    monkeypatch.setattr(apis, "_stored_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_noowner_tags", lambda snapshot: [])
+    monkeypatch.setattr(apis, "_decision_field_problem", _REAL_DECISION_FIELD_PROBLEM)
     deferred: list = []
 
     async def _record(entity_id, snapshot, claim, notifier):
