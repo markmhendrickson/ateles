@@ -26,8 +26,12 @@ import pytest
 TOKEN = "synthetic-deploy-token-canary-7731"
 APP = "synthetic-runner-app"
 IDS = {"claude": "aaaa1111", "codex": "bbbb2222", "cursor": "cccc3333"}
+# Schema version 3: one closed row shape for singular and plural bindings.
 ROW_KEYS = ["provider", "machine_state", "run_marker_present", "job_config_present",
-            "run_id", "queued_count", "waiters"]
+            "run_id", "queued_count", "waiters", "machine_id", "job_run_id",
+            "machine_index", "machine_count"]
+SINGULAR = {"machine_id": None, "job_run_id": None, "machine_index": 0, "machine_count": 1}
+UNREAD = {"machine_id": None, "job_run_id": None, "machine_index": 0, "machine_count": None}
 ERROR_KEYS = ["provider", "code", "http_status"]
 
 SENTINEL = "ZQX-sentinel-9f3e1c-plaintext"
@@ -116,6 +120,7 @@ def test_one_id_plural_binding_keeps_plural_row(
         "job_config_present": True if state == "started" else None,
         "run_id": run_id, "queued_count": 0, "waiters": [],
         "machine_id": "m-one", "job_run_id": run_id,
+        "machine_index": 0, "machine_count": 1,
     }]
     assert doc["errors"] == ([] if error_code is None else [
         {"provider": "codex", "code": error_code, "http_status": 503}
@@ -172,6 +177,7 @@ def test_one_id_plural_binding_timeout_keeps_plural_row(
         "run_marker_present": None, "job_config_present": None,
         "run_id": None, "queued_count": 0, "waiters": [],
         "machine_id": "m-one", "job_run_id": None,
+        "machine_index": 0, "machine_count": 1,
     }]
     assert doc["errors"] == [
         {"provider": "codex", "code": "timed_out", "http_status": None}
@@ -234,11 +240,11 @@ def envelope(out: str) -> dict:
     assert len(out.encode()) <= fly_machine_status.MAX_OUTPUT_BYTES
     doc = json.loads(out)
     assert list(doc) == ["schema_version", "complete", "machines", "errors"]
-    assert doc["schema_version"] == 2 and isinstance(doc["complete"], bool)
+    assert doc["schema_version"] == 3 and isinstance(doc["complete"], bool)
     assert len(doc["machines"]) <= fly_machine_status.MAX_MACHINES
     assert len(doc["errors"]) <= fly_machine_status.MAX_ERRORS
     for row in doc["machines"]:
-        assert list(row) in (ROW_KEYS, ROW_KEYS + ["machine_id", "job_run_id"])
+        assert list(row) == ROW_KEYS
         assert row["provider"] in IDS
         assert row["machine_state"] in fly_runner.MACHINE_STATES | {"absent", "unknown"}
         assert row["run_marker_present"] in (True, False, None)
@@ -274,17 +280,17 @@ def test_stopped_empty_and_started_with_job_project_exact_rows(env, capsys, capl
     doc = envelope(out)
     assert code == 0 and err == ""
     assert doc == {
-        "schema_version": 2, "complete": True, "errors": [],
+        "schema_version": 3, "complete": True, "errors": [],
         "machines": [
             {"provider": "claude", "machine_state": "stopped",
              "run_marker_present": False, "job_config_present": False,
-             "run_id": None, "queued_count": 0, "waiters": []},
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
             {"provider": "codex", "machine_state": "started",
              "run_marker_present": True, "job_config_present": True,
-             "run_id": None, "queued_count": 0, "waiters": []},
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
             {"provider": "cursor", "machine_state": "stopped",
              "run_marker_present": False, "job_config_present": True,
-             "run_id": None, "queued_count": 0, "waiters": []},
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
         ],
     }  # fmt: skip
     for word in ("available", "clean", "released", "free"):
@@ -361,7 +367,7 @@ def test_hostile_payloads_and_error_bodies_never_reach_any_output(env, capsys, c
         "machine_state": "unknown",
         "run_marker_present": None,
         "job_config_present": None,
-        "run_id": None, "queued_count": 0, "waiters": [],
+        "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR,
     }
     assert doc["errors"] == [
         {"provider": "codex", "code": "unrecognized_state", "http_status": None},
@@ -374,7 +380,8 @@ def test_hostile_payloads_and_error_bodies_never_reach_any_output(env, capsys, c
 def test_megabyte_fields_give_a_tiny_bounded_output(env, capsys, caplog):
     fake = Fake({mid: _hostile(mid) for mid in IDS.values()})
     code, out, _, _ = run(capsys, caplog, [], fake)
-    assert code == 0 and len(out.encode()) < 600
+    # Three fixed version-3 rows stay under 900 bytes whatever the fields held.
+    assert code == 0 and len(out.encode()) < 900
 
 
 # 3. Distinct failure meanings; unknown is never empty or false-clean.
@@ -485,7 +492,7 @@ def test_any_bad_binding_stops_a_multi_provider_run_before_any_request(
     assert doc["machines"] == [
         {"provider": p, "machine_state": "unknown",
          "run_marker_present": None, "job_config_present": None,
-         "run_id": None, "queued_count": None, "waiters": None}
+         "run_id": None, "queued_count": None, "waiters": None, **UNREAD}
         for p in IDS
     ]  # fmt: skip
     assert doc["errors"] == [
@@ -550,7 +557,7 @@ def test_configuration_refusals_make_no_call(
     exit_code, out, err, logs = run(capsys, caplog, [], fake)
     doc = envelope(out)
     assert exit_code == 2 and fake.requests == []
-    assert doc == {"schema_version": 2, "complete": False, "machines": [],
+    assert doc == {"schema_version": 3, "complete": False, "machines": [],
                    "errors": [{"provider": None, "code": code, "http_status": None}]}  # fmt: skip
     assert_no_leak(out, err, logs)
 
