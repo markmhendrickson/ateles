@@ -7597,6 +7597,112 @@ def test_fly_task_brief_keeps_following_plain_pairs():
     assert probe not in block and "mode=fast" in block
 
 
+# Keyed text that spans lines: the value starts on a later line or continues
+# across lines. Probes and keys are built at runtime.
+_SPANNING_SHAPES = [
+    # key on one line, value on the next
+    lambda k, p: k + ":\n" + p + "\nafter prose",
+    # key, a blank line, then the value
+    lambda k, p: k + ":\n\n" + p + "\nafter prose",
+    # YAML block scalars, literal and folded
+    lambda k, p: k + ": |\n  " + p + "\n  more\nafter: prose",
+    lambda k, p: k + ": >-\n  first\n  " + p + "\nafter: prose",
+    # a quoted value opening on one line and closing on a later one
+    lambda k, p: k + ': "start\n' + p + '"\nafter prose',
+    lambda k, p: k + ":\n'" + p + "\nend'\nafter prose",
+    # a value continued by a backslash
+    lambda k, p: k + ": start \\\n" + p + "\nafter prose",
+    # CRLF line endings
+    lambda k, p: k + ":\r\n" + p + "\r\nafter prose",
+    lambda k, p: k + ": |\r\n  " + p + "\r\nafter: prose",
+    # a nested mapping under the key
+    lambda k, p: k + ":\n  inner: " + p + "\nafter: prose",
+    # the separator on the line after the key
+    lambda k, p: k + "\n= " + p + "\nafter prose",
+]
+
+
+@pytest.mark.parametrize("shape", _SPANNING_SHAPES)
+@pytest.mark.parametrize("field", ["description", "notes", "context"])
+def test_fly_task_brief_redacts_values_spanning_lines(shape, field):
+    probe = _probe()
+    value = shape(_key(), probe)
+    snapshot = {"title": "Do the work",
+                field: {"nested": [value]} if field == "context" else value}
+    block, refusal = skill_runner._fly_task_brief("ent_task", snapshot)
+    assert not refusal and "Do the work" in block
+    assert probe not in block and "<redacted:task-field:" in block
+    assert "after" in block  # the value block ends; later text is kept
+
+
+@pytest.mark.parametrize("shape", _SPANNING_SHAPES)
+def test_fly_task_brief_spanning_value_never_reaches_job_stdin(shape):
+    probe = _probe()
+    job = _grant_job(("get_session_identity",))
+    asyncio.run(skill_runner._prepare_fly_task_brief(
+        job, "ent_task", None, {"title": "Do the work", "notes": shape(_key(), probe)}, ""))
+    assert job.stdin.startswith(b"Base task<<<") or job.stdin.startswith(b"Base task\n")
+    assert probe.encode() not in job.stdin
+
+
+@pytest.mark.parametrize("shape", [
+    lambda k, p: k + ': "' + p + "\nnever closed",
+    lambda k, p: k + ":\n\n'" + p,
+])
+def test_fly_task_brief_refuses_unterminated_spanning_value(shape):
+    probe = _probe()
+    job = _grant_job(("get_session_identity",))
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": shape(_key(), probe)})
+    assert not block and "unredactable credential form" in refusal
+    assert probe not in refusal
+    with pytest.raises(skill_runner.fly_runner.FlyIneligible, match="unredactable"):
+        asyncio.run(skill_runner._prepare_fly_task_brief(
+            job, "ent_task", None,
+            {"title": "Do the work", "notes": shape(_key(), probe)}, ""))
+    assert job.stdin == b"Base task"
+
+
+def test_fly_task_brief_spanning_value_keeps_other_keys_lines():
+    probe = _probe()
+    notes = _key() + ":\n  " + probe + "\nuser: alice\nmode: fast\nclosing prose"
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": notes})
+    assert not refusal and probe not in block
+    assert "user: alice" in block and "mode: fast" in block and "closing prose" in block
+
+
+@pytest.mark.parametrize("text", [
+    # the word with no value, followed by more prose
+    lambda k: "Rotate the " + k + " next week.\nThen restart the service.",
+    # a bare key followed by another key's line: no value to redact
+    lambda k: k + ":\nuser: alice",
+    # a bare key at the very end of the text
+    lambda k: "Set the " + k + ":",
+])
+def test_fly_task_brief_spanning_benign_text_unchanged(text):
+    notes = text(_key())
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": notes})
+    assert not refusal and "<redacted:task-field:" not in block
+    assert json.dumps(notes)[1:-1] in block
+
+
+def test_fly_task_brief_final_check_reads_values_spanning_lines():
+    # The final check applies the same multiline rule as redaction: a value on
+    # the line after its key is found in the decoded view of the block.
+    probe = _probe()
+    marker = skill_runner._new_task_redaction_marker()
+    view = '{\n  notes: ' + _key() + ':\n' + probe + ',\n}'
+    assert skill_runner._task_view_has_keyed_value(view)
+    placeholder = view.replace(probe, skill_runner._TASK_PLACEHOLDER)
+    assert not skill_runner._task_view_has_keyed_value(placeholder)
+    block = '"' + _key() + ':\\n' + marker + '"'
+    assert not skill_runner._task_text_unredactable(block, set(), marker)
+    assert skill_runner._task_text_unredactable(
+        block.replace(marker, probe), set(), marker)
+
+
 @pytest.mark.parametrize("key", ["ＡＰＩ＿ＫＥＹ", "Pássword", "to​ken", "SESSION"])
 def test_task_credential_key_normalizes_unicode(key):
     assert skill_runner._task_credential_key(key)
