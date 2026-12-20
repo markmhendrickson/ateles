@@ -3513,9 +3513,10 @@ def vanellus_comment_missing(comment_bodies: list[str], head_sha: str = "") -> b
 def reviewer_text_answer(repository: str, number: object) -> "_private_review.Answer":
     """The private-review answer for ``repository``#``number``; never raises.
 
-    Every dispatcher path that publishes captured or generated reviewer text
-    asks this ONCE per publication attempt, before its first write. Only
-    PUBLIC allows reviewer text. PRIVATE, UNKNOWN, and an exception or a
+    Every dispatcher write of captured or generated reviewer text asks this
+    immediately before that write (`SwarmDispatcher._publish_reviewer_text`,
+    and the formal review's payload builder), never reusing an earlier
+    answer. Only PUBLIC allows reviewer text. PRIVATE, UNKNOWN, and an exception or a
     non-Answer from the lookup all withhold it: a PR flagged private-review gets
     its stub only from post_lens_verdict.py, which stores the full text first.
     """
@@ -16957,8 +16958,9 @@ class SwarmDispatcher:
     async def _reviewer_text_answer(
         self, t: SwarmTrigger, what: str
     ) -> "_private_review.Answer":
-        """Read the private-review answer for *t*'s PR once, off the loop, and
-        log when it withholds reviewer text from *what*."""
+        """Read the private-review answer for *t*'s PR, off the loop, and log
+        when it withholds reviewer text from *what*. Each call is a fresh
+        read; a caller gating a write calls it at that write."""
         answer = await asyncio.to_thread(reviewer_text_answer, t.repository, t.number)
         if not answer.may_post_reviewer_text:
             log.warning(

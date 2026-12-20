@@ -50,9 +50,12 @@ against the read-back ``content``; no new schema or field is introduced. A
 store that reports any undeclared field, or whose read-back differs from what
 was sent, raises, and the caller posts nothing.
 
-Read the flag at the sink. A posting path asks again immediately before the
-call that publishes (`post_lens_verdict.post_verdict` before its POST/PATCH,
-`harness_lens_runner.post_verdict` before every attempt). The boundary that
+Read the flag at the sink. A posting path asks again immediately before each
+call that publishes, never reusing an earlier answer across writes
+(`post_lens_verdict.post_verdict` before its POST/PATCH,
+`harness_lens_runner.post_verdict` before every attempt, the dispatcher's
+`_publish_reviewer_text` before each comment write and its formal-review
+payload builder at the review POST, and `loxia_review` at its comment write). The boundary that
 remains is the gap between that last read and GitHub accepting the write: a flag
 added inside it is not seen. Nothing in this module can close that gap, because
 the flag store and GitHub share no transaction.
