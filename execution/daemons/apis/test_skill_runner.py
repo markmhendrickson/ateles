@@ -7766,6 +7766,86 @@ def test_task_credential_key_normalizes_unicode(key):
     assert skill_runner._task_credential_key(key)
 
 
+# ── URI userinfo, any scheme ──────────────────────────────────────────────────
+
+
+def _uri_secret() -> str:
+    return "neutral" + "probe" + "5521"
+
+
+def _userinfo() -> str:
+    return "someone" + ":" + _uri_secret()
+
+
+@pytest.mark.parametrize("text", [
+    lambda u: "http://" + u + "@example.test/x",
+    lambda u: "https://" + u + "@example.test/x",
+    lambda u: "postgresql://" + u + "@db.example.test:5432/app",
+    lambda u: "redis://" + u + "@cache.example.test:6379/0",
+    lambda u: "ssh://" + u + "@host.example.test",
+    lambda u: "ftp://" + u + "@files.example.test/pub",
+    lambda u: "zzcustom://" + u + "@thing.example.test",
+    lambda u: "POSTGRES://" + u + "@db.example.test",
+    lambda u: "git+ssh://" + u + "@host.example.test/repo",
+    lambda u: "x.y-z://" + u + "@host.example.test",
+    # userinfo with an encoded and a literal "@", and a ":"
+    lambda u: "amqp://" + u + "%40extra@broker.example.test",
+    lambda u: "amqp://" + u + "@extra@broker.example.test",
+    # inside JSON text, inside a sentence, glued to other text, repeated
+    lambda u: '{"target": "mongodb://' + u + '@db.example.test/app"}',
+    lambda u: "Connect with redis://" + u + "@cache.example.test then run.",
+    lambda u: "see:redis://" + u + "@cache.example.test",
+    lambda u: "a ssh://" + u + "@h1.example.test b ssh://" + u + "@h2.example.test",
+    # no "//": only a ":" pair before the "@" counts
+    lambda u: "zzlike:" + u + "@host.example.test",
+])
+def test_fly_task_brief_redacts_uri_userinfo_any_scheme(text):
+    notes = text(_userinfo())
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": notes})
+    assert not refusal
+    assert _uri_secret() not in block and "someone" not in block
+    assert "<redacted:task-field:" in block
+    assert "example.test" in block  # the host survives
+
+
+@pytest.mark.parametrize("notes", [
+    "Open https://example.test/path?q=1 and ssh://host.example.test:22/x",
+    "Write to mailto:someone@example.test about it",
+    "Ping someone@example.test at 10:30 today",
+])
+def test_fly_task_brief_keeps_uri_without_userinfo(notes):
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work", "notes": notes})
+    assert not refusal and "<redacted:task-field:" not in block
+    assert json.dumps(notes)[1:-1] in block
+
+
+def test_redact_task_uri_userinfo_is_shared_with_final_check():
+    marker = skill_runner._new_task_redaction_marker()
+    uri = "zzcustom://" + _userinfo() + "@thing.example.test"
+    redacted = skill_runner._redact_task_text(uri, marker)
+    assert redacted == "zzcustom://" + marker + "@thing.example.test"
+    # The final check passes the redacted text and refuses the original.
+    assert not skill_runner._task_text_unredactable(redacted, set(), marker)
+    assert skill_runner._task_text_unredactable(uri, set(), marker)
+    no_slash = "zzlike:" + _userinfo() + "@host.example.test"
+    assert skill_runner._task_text_unredactable(no_slash, set(), marker)
+    # Userinfo that appears only once decoded is still refused.
+    encoded = "ftp%3A%2F%2F" + _userinfo().replace(":", "%3A") + "%40h.example.test"
+    assert skill_runner._task_text_unredactable(encoded, set(), marker)
+
+
+def test_fly_task_brief_refuses_when_userinfo_survives(monkeypatch):
+    # A redaction that misses the userinfo must not reach the job.
+    monkeypatch.setattr(skill_runner, "_redact_task_uri_userinfo",
+                        lambda text, marker: text)
+    block, refusal = skill_runner._fly_task_brief(
+        "ent_task", {"title": "Do the work",
+                     "notes": "zzcustom://" + _userinfo() + "@thing.example.test"})
+    assert block == "" and "unredactable" in refusal
+
+
 # ── _fly_dispatch_task_id ─────────────────────────────────────────────────────
 
 

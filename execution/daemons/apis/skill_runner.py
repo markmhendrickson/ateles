@@ -5305,6 +5305,15 @@ _TASK_PARAGRAPH_END = re.compile(r"\n[ \t\r\f\v]*\n")
 _TASK_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 _TASK_QUOTES = "\"'`"
 _TASK_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+# The userinfo of any URI, whatever its scheme (RFC 3986: a letter, then
+# letters, digits, "+", "." or "-"). With "//" it is everything before the last
+# "@" of the authority; without "//" it counts only when it holds a ":" pair
+# before the "@", so a plain mailto: address is left alone. One pattern serves
+# both the redaction and the final check.
+_TASK_URI_USERINFO = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.\-]*:"
+    r"(?://([^\s/?#]+)@|(?!//)([^\s/?#@:]*:[^\s/?#]*)@)"
+)
 _TASK_REDACTED_PREFIX = "<redacted:task-field"
 
 
@@ -5529,8 +5538,25 @@ def _redact_task_keys(text: str, marker: str) -> str:
     return "".join(out)
 
 
+def _redact_task_uri_userinfo(text: str, marker: str) -> str:
+    """Replace the userinfo of every URI, of any scheme, with *marker*."""
+    def _replace(match: re.Match) -> str:
+        group = 1 if match.group(1) is not None else 2
+        start, end = match.span(group)
+        whole = match.group()
+        offset = match.start()
+        return whole[:start - offset] + marker + whole[end - offset:]
+
+    return _TASK_URI_USERINFO.sub(_replace, text)
+
+
+def _task_has_uri_userinfo(text: str) -> bool:
+    return _TASK_URI_USERINFO.search(text) is not None
+
+
 def _redact_task_text(value: str, marker: str) -> str:
     value = _TASK_URL.sub(lambda m: _redact_task_url(m, marker), _task_normalize_text(value))
+    value = _redact_task_uri_userinfo(value, marker)
     return _redact_task_keys(value, marker)
 
 
@@ -5573,19 +5599,22 @@ def _task_decoded_view(value: str) -> str | None:
 
 def _task_text_unredactable(text: str, forms: set[str], marker: str) -> bool:
     """Whether the text to be serialised still holds a credential-bearing key
-    outside this build's redaction markers, as written or once decoded.
+    or URI userinfo outside this build's redaction markers, as written or once
+    decoded.
 
     The text is split at this build's own *marker* only, so marker-shaped text
     that came from the task is checked like any other text.
     """
     try:
-        if any(_task_key_hits(segment) for segment in text.split(marker)):
+        if any(_task_key_hits(segment) or _task_has_uri_userinfo(segment)
+               for segment in text.split(marker)):
             return True
         view = _task_decoded_view(text.replace(marker, _TASK_PLACEHOLDER))
         if view is None:
             return True
         return any(
-            _task_key_hits(segment) or _task_text_has_credential(segment, forms)
+            _task_key_hits(segment) or _task_has_uri_userinfo(segment)
+            or _task_text_has_credential(segment, forms)
             for segment in view.split(_TASK_PLACEHOLDER)
         )
     except _TaskUnredactable:
