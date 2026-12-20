@@ -38,15 +38,19 @@ class FlyAccess:
 
 
 def configured_ids(config: fly_runner.FlyConfig) -> list[str]:
-    singular = config.login_machines.get("claude", "")
-    plural = os.environ.get("APIS_FLY_CLAUDE_MACHINE_IDS", "")
-    ids = plural.split(",") if plural else []
-    if singular:
-        ids = [singular, *(mid for mid in ids if mid != singular)]
+    """The Claude login machines exactly as the runner reads them: the single
+    ``MACHINE_ID`` or the plural ``MACHINE_IDS`` list, never both."""
+    names = (fly_runner.login_machine_setting("claude"),
+             fly_runner.login_machines_setting("claude"))
+    if any(problem.startswith(names) for problem in config.setting_problems):
+        if any(" cannot both be set" in problem for problem in config.setting_problems
+               if problem.startswith(names)):
+            raise PlanError("Claude singular and plural machine ID settings are both set")
+        raise PlanError("Claude machine ID settings are missing or malformed")
+    value = config.login_machines.get("claude")
+    ids = list(fly_runner.login_machine_ids(value)) if value else []
     if not ids or any(not SAFE_ID.fullmatch(mid) for mid in ids) or len(ids) != len(set(ids)):
         raise PlanError("Claude machine ID settings are missing or malformed")
-    if singular and plural and singular not in plural.split(","):
-        raise PlanError("Claude singular and plural machine ID settings disagree")
     return ids
 
 
@@ -97,12 +101,12 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
         raise PlanError("APIS_FLY_API_BASE is not the Fly Machines API")
     if not SAFE_APP.fullmatch(config.app) or not config.api_token:
         raise PlanError("APIS_FLY_APP or APIS_FLY_API_TOKEN is missing or invalid")
+    ids = configured_ids(config)
     if config.limit_problems():
         raise PlanError("Fly budget or storage settings are invalid")
     if (config.login_volume_gb != int(config.login_volume_gb)
             or config.rootfs_gb != int(config.rootfs_gb)):
         raise PlanError("Fly login volume or rootfs size is not a whole GB")
-    ids = configured_ids(config)
     source_id = ids[0]
     listed = await access.machines()
     if not isinstance(listed, list) or not listed:
@@ -187,16 +191,18 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print("exit")
     print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
     print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
-    print("The current runner's FlyConfig.from_env() reads singular login machine "
-          "IDs, not APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() counts only "
-          "those singular bindings. The new machine is not counted by runner "
+    print("A runner deployed before the multi-machine change reads singular login "
+          "machine IDs, not APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() "
+          "counts only those singular bindings. The new machine is not counted by runner "
           "admission or its monthly cap. Keep it out of use, or count its storage "
           "by hand against the monthly cap, until the multi-machine runner change "
           "is deployed. Only then add its ID to APIS_FLY_CLAUDE_MACHINE_IDS "
           "before using it.")
     print(f"IDs checked by this helper: {','.join(ids)}. After the multi-machine "
           "runner change is deployed and sign-in and stopped state are verified, "
-          "append $NEW_MACHINE_ID to the plural setting.")
+          "append $NEW_MACHINE_ID to the plural setting. The runner refuses "
+          "APIS_FLY_CLAUDE_MACHINE_ID and APIS_FLY_CLAUDE_MACHINE_IDS both set, so "
+          "move a single ID into the plural list and unset the single setting.")
     print("Check new volume storage plus rootfs against the monthly cap by hand; "
           "Fly creation is manual.")
     print("Additional storage to count by hand: "

@@ -232,3 +232,56 @@ def test_create_and_login_are_not_commands(setup):
         with pytest.raises(SystemExit):
             helper.main([command, "--provider", "claude"], access=fake)
     assert fake.calls == []
+
+
+def _ids_config(monkeypatch, single=None, plural=None):
+    for name, value in (("APIS_FLY_CLAUDE_MACHINE_ID", single),
+                        ("APIS_FLY_CLAUDE_MACHINE_IDS", plural)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    return helper.fly_runner.FlyConfig.from_env()
+
+
+@pytest.mark.parametrize("single, plural, expected", [
+    ("source1", None, ["source1"]),
+    (None, "source1,other1", ["source1", "other1"]),
+    (None, " source1 , other1 ", ["source1", "other1"]),
+])
+def test_configured_ids_reads_singular_or_plural(setup, monkeypatch, single, plural, expected):
+    assert helper.configured_ids(_ids_config(monkeypatch, single, plural)) == expected
+
+
+@pytest.mark.parametrize("single, plural, reason", [
+    ("source1", "source1,other1", "are both set"),
+    ("source1", "other1", "are both set"),
+    (None, "source1,bad id", "missing or malformed"),
+    ("bad/id", None, "missing or malformed"),
+    (None, "source1,source1", "missing or malformed"),
+    (None, "source1,,other1", "missing or malformed"),
+    (None, None, "missing or malformed"),
+    ("", None, "missing or malformed"),
+    (None, "", "missing or malformed"),
+])
+def test_configured_ids_refuses_what_the_runner_refuses(setup, monkeypatch, single, plural, reason):
+    with pytest.raises(helper.PlanError, match=reason):
+        helper.configured_ids(_ids_config(monkeypatch, single, plural))
+
+
+def test_plan_runs_from_plural_only_setting(setup, monkeypatch, capsys):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_IDS", "source1,other1")
+    assert helper.main(["plan", "--provider", "claude"], access=fake) == 0
+    out = capsys.readouterr().out
+    assert "Source: machine source1" in out
+    assert "IDs checked by this helper: source1,other1." in out
+
+
+def test_plan_refuses_both_settings_with_a_specific_reason(setup, monkeypatch, capsys):
+    fake, _ = setup
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_IDS", "source1,other1")
+    assert helper.main(["plan", "--provider", "claude"], access=fake) == 1
+    assert "machine ID settings are both set" in capsys.readouterr().err
+    assert fake.calls == []
