@@ -412,3 +412,42 @@ def test_formal_review_unchanged_public_carries_the_text(monkeypatch):
         reviewed_head=HEAD,
     ))
     assert len(reviews) == 1 and REVIEWER_TEXT_MARKER in reviews[0]["body"]
+
+
+class _ExpectationClient:
+    def __init__(self, patched, header):
+        self.patched, self.header = patched, header
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def get(self, url, headers=None, params=None):
+        data = [{"id": 5, "body": self.header + "\n- [ ] old"}]
+        return httpx.Response(200, json=data, request=httpx.Request("GET", url))
+
+    async def patch(self, url, json=None, headers=None):
+        self.patched.append(json["body"])
+        return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_expectation_update_is_decided_at_the_patch(monkeypatch, case):
+    """A lens's expectation checklist is its own output about the PR: the
+    edit is withheld exactly as its review is, read at the PATCH."""
+    calls = _flag(monkeypatch, case)
+    header = f"**{sd.EXPECTATION_MARKER} (arch)**"
+    patched: list = []
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **k: _ExpectationClient(patched, header))
+    monkeypatch.setattr(sd, "_token_for_repo", lambda repo: "shared")
+    monkeypatch.setattr(sd._github_app_token, "lens_has_own_app", lambda lens: False)
+    monkeypatch.setattr(sd, "lens_comment_authors", lambda: frozenset())
+    monkeypatch.setattr(sd.lens_authors, "scope_lens_comments", lambda rows, authors: rows)
+    d = sd.SwarmDispatcher(_StubNotifier(), _config())
+    text = f"{header}\n- [x] {REVIEWER_TEXT_MARKER}"
+    asyncio.run(d._publish_expectation_updates(
+        _trigger(head_sha=HEAD), 12, {"arch": text}, {"arch": "waxwing"}))
+    _assert_outcome(case, patched, calls)
+    assert bool(patched) is (case == "public")
