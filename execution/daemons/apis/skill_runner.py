@@ -5674,7 +5674,8 @@ def _task_text_unredactable(text: str, forms: set[str], marker: str) -> bool:
     view = _task_decoded_view(text.replace(marker, _TASK_PLACEHOLDER))
     if view is None:
         return True
-    return _task_view_has_keyed_value(view) or _task_text_has_credential(view, forms)
+    return _task_view_has_keyed_value(view) or _task_text_has_credential(
+        view.replace(_TASK_PLACEHOLDER, ""), forms)
 
 
 def _task_credential_forms() -> set[str]:
