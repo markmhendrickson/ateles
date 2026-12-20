@@ -114,9 +114,13 @@ Per-recording opt-in: an empty file named `<stem>.use-process-meeting` beside a
 recording (for `20261220 1000 remote.m4a`, `20261220 1000 remote.use-process-meeting`)
 runs process-meeting for that recording alone, whatever TYTO_MEETING_SKILL says.
 The marker only opts in; nothing opts a single recording out, because the
-default is already analyze-meeting. A marker that is absent means the default;
-a marker that cannot be checked, or is not a regular file, leaves the policy
-unknown and stops analysis for that recording.
+default is already analyze-meeting. The marker is inspected itself, never
+through a link. Only a marker that is absent (or whose folder is absent) means
+the default; a marker that is a symbolic link of any kind, is not a regular
+file, or cannot be checked leaves the policy unknown and stops analysis for
+that recording. The same holds for TYTO_MEETING_SKILL when it came from a
+settings file read through a link, or a settings file could not be read while
+the process environment did not set it.
 
 An opted-in run processes the stored transcription only (no audio engine runs)
 inside an owner-only working folder Tyto creates under
@@ -146,6 +150,13 @@ from typing import Any
 import httpx
 
 # ── Load .env early so env vars are available before config reads ─────────────
+# What `_load_env` could not verify, for settings that select a processing
+# policy (`meeting_skill_for`). Loading itself is unchanged for other keys.
+_PROCESS_ENV_KEYS: frozenset[str] = frozenset(os.environ)
+_ENV_UNVERIFIED_SOURCES: set[str] = set()  # settings files not read as regular files
+_ENV_LINKED_KEYS: set[str] = set()  # keys whose value came through a symbolic link
+
+
 def _load_env() -> None:
     """Load .env files from personal repo and ateles-private into os.environ."""
     _home = Path.home()
@@ -154,8 +165,16 @@ def _load_env() -> None:
         _home / "repos" / "ateles-private" / ".env",
     ]
     for env_path in candidates:
-        if not env_path.exists():
+        label = f"{env_path.parent.name}/.env"
+        try:
+            mode = os.lstat(env_path).st_mode
+        except FileNotFoundError:
             continue
+        except OSError:
+            _ENV_UNVERIFIED_SOURCES.add(label)
+            continue
+        linked = stat.S_ISLNK(mode)
+        loaded: list[str] = []
         try:
             with open(env_path) as f:
                 for line in f:
@@ -167,8 +186,11 @@ def _load_env() -> None:
                     val = val.strip().strip('"').strip("'")
                     if key and key not in os.environ:
                         os.environ[key] = val
+                        loaded.append(key)
         except Exception:
-            pass
+            _ENV_UNVERIFIED_SOURCES.add(label)
+        if linked:
+            _ENV_LINKED_KEYS.update(loaded)
 
 _load_env()
 
@@ -417,8 +439,12 @@ def meeting_skill_for(recording_path: Path) -> str:
     an unrecognised value. Only a marker that is absent counts as "no marker".
     """
     marker = recording_path.with_name(recording_path.stem + PROCESS_MEETING_MARKER_SUFFIX)
+    # lstat inspects the marker itself: a link is never followed, and only
+    # FileNotFoundError on the marker's own path (or a missing parent) means
+    # "no marker". Every other error, including a path component that is not a
+    # directory, leaves the opt-in state unknown.
     try:
-        marker_mode = marker.stat().st_mode
+        marker_mode = os.lstat(marker).st_mode
     except FileNotFoundError:
         marker_mode = None
     except OSError as exc:
@@ -426,9 +452,21 @@ def meeting_skill_for(recording_path: Path) -> str:
             f"opt-in marker could not be checked ({type(exc).__name__})"
         ) from exc
     if marker_mode is not None:
+        if stat.S_ISLNK(marker_mode):
+            raise MeetingSkillUnknown("opt-in marker is a symbolic link")
         if not stat.S_ISREG(marker_mode):
             raise MeetingSkillUnknown("opt-in marker is not a regular file")
         return PROCESS_MEETING
+    # The setting may come from a settings file `_load_env` read. A value read
+    # through a link, or a settings file that could not be verified while the
+    # process environment did not set the value itself, is not a choice.
+    if MEETING_SKILL_SETTING in _ENV_LINKED_KEYS:
+        raise MeetingSkillUnknown(f"{MEETING_SKILL_SETTING} was read through a link")
+    if _ENV_UNVERIFIED_SOURCES and MEETING_SKILL_SETTING not in _PROCESS_ENV_KEYS:
+        raise MeetingSkillUnknown(
+            "settings file could not be verified ("
+            + ", ".join(sorted(_ENV_UNVERIFIED_SOURCES)) + ")"
+        )
     setting = os.environ.get(MEETING_SKILL_SETTING, "")
     if setting == PROCESS_MEETING:
         return PROCESS_MEETING
@@ -506,20 +544,54 @@ def _process_meeting_tools(recording_dir: Path, workdir: Path) -> tuple[str, ...
     )
 
 
+def _read_regular_file(path: Path) -> str:
+    """Read `path` as UTF-8 only if it is itself a regular file.
+
+    The last path component is never followed as a link (O_NOFOLLOW), and a
+    FIFO or device is refused without blocking. Raises OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path.name}")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            return f.read()
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _verify_owner_only_dir(path: Path) -> None:
+    """Raise OSError unless `path` is itself a directory (not a link to one),
+    owned by this user, with mode exactly 700."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"working folder is not a directory: {path.name}")
+    if st.st_uid != os.getuid():
+        raise OSError(f"working folder is not owned by this user: {path.name}")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise OSError(f"working folder mode is not 700: {path.name}")
+
+
 def _prepare_process_workdir(root: Path | None = None) -> Path:
-    """Create an owner-only WORKDIR and WORKDIR/tmp and verify both are 700.
+    """Create an owner-only WORKDIR and WORKDIR/tmp and verify all three
+    folders (root, WORKDIR, tmp) are real directories, owned by this user,
+    mode 700. The root is checked before it is changed, so a link in its place
+    is refused rather than followed.
 
     Raises OSError when a directory cannot be made or verified; the caller
     stops the run rather than launching without a verified environment."""
     root = PROCESS_MEETING_WORK_ROOT if root is None else root
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(f"working folder is not an owned directory: {root.name}")
     os.chmod(root, 0o700)
     workdir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     tmp = workdir / "tmp"
     tmp.mkdir(mode=0o700)
     for path in (root, workdir, tmp):
-        if stat.S_IMODE(path.stat().st_mode) != 0o700:
-            raise OSError(f"working folder mode is not 700: {path.name}")
+        _verify_owner_only_dir(path)
     return workdir
 
 
@@ -708,7 +780,7 @@ def _run_analysis(
         # Every uncertainty about the opted-in run stops it; nothing falls back
         # to analyze-meeting, whose data-handling rules differ.
         try:
-            process_skill_content = PROCESS_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+            process_skill_content = _read_regular_file(PROCESS_MEETING_SKILL_PATH)
         except OSError as exc:
             refuse(f"{PROCESS_MEETING} skill unreadable ({type(exc).__name__})")
             return

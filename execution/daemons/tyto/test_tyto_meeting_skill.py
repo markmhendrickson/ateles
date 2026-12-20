@@ -156,18 +156,131 @@ def test_unreadable_process_meeting_skill_refuses(rig):
 
 
 def test_unreadable_marker_stops_analysis(rig, monkeypatch):
-    real_stat = Path.stat
+    mark(rig)
+    real_lstat = tyto.os.lstat
 
-    def fake_stat(self, *a, **k):
-        if self.name.endswith('.use-process-meeting'):
+    def fake_lstat(path, *a, **k):
+        if str(path).endswith('.use-process-meeting'):
             raise PermissionError(13, 'Permission denied')
-        return real_stat(self, *a, **k)
+        return real_lstat(path, *a, **k)
 
-    monkeypatch.setattr(Path, 'stat', fake_stat)
+    monkeypatch.setattr(tyto.os, 'lstat', fake_lstat)
     with pytest.raises(tyto.MeetingSkillUnknown):
         tyto.meeting_skill_for(rig.recording)
     message = refused(rig)
     assert 'policy unknown' in message and 'PermissionError' in message
+
+
+def marker_path(rig):
+    return rig.recording.parent / '20261220 1000 remote.use-process-meeting'
+
+
+def test_symlink_marker_to_regular_file_stops_analysis(rig, tmp_path):
+    target = tmp_path / 'elsewhere'
+    target.touch()
+    marker_path(rig).symlink_to(target)
+    assert 'symbolic link' in refused(rig)
+
+
+def test_dangling_symlink_marker_stops_analysis(rig, tmp_path):
+    marker_path(rig).symlink_to(tmp_path / 'missing')
+    assert 'symbolic link' in refused(rig)
+
+
+def test_symlink_loop_marker_stops_analysis(rig):
+    marker_path(rig).symlink_to(marker_path(rig))
+    assert 'symbolic link' in refused(rig)
+
+
+def test_marker_parent_is_a_file_stops_analysis(tmp_path):
+    # The recording's "folder" is a regular file: lstat raises
+    # NotADirectoryError, which is not absence.
+    blocker = tmp_path / 'not-a-dir'
+    blocker.write_bytes(b'x')
+    with pytest.raises(tyto.MeetingSkillUnknown, match='NotADirectoryError'):
+        tyto.meeting_skill_for(blocker / RECORDING)
+
+
+def test_marker_with_missing_folder_is_absent(tmp_path, monkeypatch):
+    monkeypatch.delenv('TYTO_MEETING_SKILL', raising=False)
+    assert tyto.meeting_skill_for(tmp_path / 'gone' / RECORDING) == 'analyze-meeting'
+
+
+def test_regular_file_marker_opts_in(rig):
+    mark(rig)
+    assert tyto.meeting_skill_for(rig.recording) == 'process-meeting'
+
+
+def test_setting_read_through_linked_settings_file_stops(rig, monkeypatch):
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+    monkeypatch.setattr(tyto, '_ENV_LINKED_KEYS', {'TYTO_MEETING_SKILL'})
+    assert 'read through a link' in refused(rig)
+
+
+def test_unverified_settings_file_stops_when_process_env_lacks_setting(rig, monkeypatch):
+    monkeypatch.setattr(tyto, '_ENV_UNVERIFIED_SOURCES', {'personal/.env'})
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset())
+    assert 'settings file could not be verified' in refused(rig)
+
+
+def test_unverified_settings_file_ignored_when_process_env_sets_value(rig, monkeypatch):
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'analyze-meeting')
+    monkeypatch.setattr(tyto, '_ENV_UNVERIFIED_SOURCES', {'personal/.env'})
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset({'TYTO_MEETING_SKILL'}))
+    assert '/analyze-meeting ent_fixture' in run(rig)
+
+
+def _load_env_from(monkeypatch, home):
+    for name in ('_ENV_UNVERIFIED_SOURCES', '_ENV_LINKED_KEYS'):
+        monkeypatch.setattr(tyto, name, set())
+    monkeypatch.setattr(tyto.Path, 'home', staticmethod(lambda: home))
+    monkeypatch.delenv('TYTO_MEETING_SKILL', raising=False)
+    tyto._load_env()
+
+
+def test_load_env_marks_keys_from_linked_file(tmp_path, monkeypatch):
+    real = tmp_path / 'real.env'
+    real.write_text('TYTO_MEETING_SKILL=process-meeting\n', encoding='utf-8')
+    (tmp_path / 'repos' / 'personal').mkdir(parents=True)
+    (tmp_path / 'repos' / 'personal' / '.env').symlink_to(real)
+    _load_env_from(monkeypatch, tmp_path)
+    assert 'TYTO_MEETING_SKILL' in tyto._ENV_LINKED_KEYS
+
+
+def test_load_env_marks_dangling_link_unverified(tmp_path, monkeypatch):
+    (tmp_path / 'repos' / 'personal').mkdir(parents=True)
+    (tmp_path / 'repos' / 'personal' / '.env').symlink_to(tmp_path / 'missing')
+    _load_env_from(monkeypatch, tmp_path)
+    assert tyto._ENV_UNVERIFIED_SOURCES == {'personal/.env'}
+
+
+def test_load_env_absent_files_are_not_unverified(tmp_path, monkeypatch):
+    _load_env_from(monkeypatch, tmp_path)
+    assert tyto._ENV_UNVERIFIED_SOURCES == set() and tyto._ENV_LINKED_KEYS == set()
+
+
+def test_symlinked_process_meeting_skill_refuses(rig, tmp_path):
+    mark(rig)
+    real = tmp_path / 'real-skill.md'
+    real.write_text('PROCESS SKILL BODY\n', encoding='utf-8')
+    rig.process.unlink()
+    rig.process.symlink_to(real)
+    assert 'process-meeting skill unreadable' in refused(rig)
+
+
+def test_symlinked_work_root_refuses(rig, tmp_path):
+    mark(rig)
+    real = tmp_path / 'real-root'
+    real.mkdir(mode=0o700)
+    rig.work_root.symlink_to(real)
+    assert 'working folder not verified' in refused(rig)
+    assert list(real.iterdir()) == []
+
+
+def test_work_root_that_is_a_file_refuses(rig):
+    mark(rig)
+    rig.work_root.write_bytes(b'x')
+    assert 'working folder not verified' in refused(rig)
 
 
 def test_marker_that_is_not_a_file_stops_analysis(rig):
