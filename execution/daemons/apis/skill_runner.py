@@ -3391,6 +3391,7 @@ async def _run_skill_once(
     queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
+    task_free: bool = False,
 ) -> SkillResult:
     """
     Run one T4 agent to completion and return its output.
@@ -4463,7 +4464,7 @@ async def _run_skill_once(
                 raise fly_runner.FlyIneligible(task_id_error, never_local=True)
             await _prepare_fly_task_brief(
                 _fly_job, fly_task_id, agent_def.tools, queue_task_snapshot,
-                policy_prompt, prompt,
+                policy_prompt, prompt, task_free=task_free,
             )
             if fly_delivery is not None and task_entity_id:
                 from lib.daemon_runtime.gating import (  # noqa: PLC0415
@@ -5262,12 +5263,6 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
 
 
 FLY_TASK_BRIEF_LIMIT = 12_000
-# A prompt line naming a task. Used only to refuse a no-read job that has no
-# structured task id; never as the identity whose data a brief carries.
-_FLY_TASK_MARKER = re.compile(
-    r"(?m)(?:^Task\s+|\btask_entity_id\s*[:=]\s*|\btask_id\s*[:=]\s*)"
-    r"(ent_[A-Za-z0-9_]+)\b"
-)
 # Fields that tell a job what to do. ``action_type`` and ``due_date`` are
 # carried in the brief but are not instructions on their own.
 FLY_TASK_INSTRUCTION_FIELDS = (
@@ -5410,26 +5405,46 @@ def _task_canonical_view(text: str) -> tuple[str, list[int]]:
     return "".join(view), offsets
 
 
+_TASK_QUALIFIER_CLOSE = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_TASK_QUALIFIER_MAX = 80
+_TASK_QUALIFIER_GROUPS = 4
+
+
 def _task_separator_after(text: str, pos: int, gap: int) -> int:
     """Index of the ``:``/``=`` ending a key whose key word ends at *pos*, or -1.
 
-    Only joiners, format and combining characters, one line break and at most
-    *gap* letters or digits may come between; a blank line or a backslash
-    ends the key.
+    Only joiners, format and combining characters, one line break, at most
+    *gap* letters or digits, and up to ``_TASK_QUALIFIER_GROUPS`` qualifier
+    groups (``(...)``, ``[...]``, ``{...}``, ``<...>``, each at most
+    ``_TASK_QUALIFIER_MAX`` characters) may come between; a blank line or a
+    backslash ends the key. A qualifier group that never closes, runs past its
+    bound or exceeds the group count fails closed: the index of its opener is
+    returned, so the rest of the paragraph is read as the value.
     """
     import unicodedata  # noqa: PLC0415
 
-    letters = breaks = 0
-    for i in range(pos, min(len(text), pos + _TASK_KEY_REACH)):
+    letters = breaks = groups = 0
+    i, reach = pos, pos + _TASK_KEY_REACH
+    while i < min(len(text), reach):
         ch = text[i]
         if ch in ":=":
             return i
+        if ch in _TASK_QUALIFIER_CLOSE:
+            groups += 1
+            close = text.find(_TASK_QUALIFIER_CLOSE[ch], i + 1,
+                              i + 2 + _TASK_QUALIFIER_MAX)
+            paragraph = _TASK_PARAGRAPH_END.search(text, i)
+            if (groups > _TASK_QUALIFIER_GROUPS or close < 0
+                    or (paragraph is not None and paragraph.start() < close)):
+                return i  # fail closed: the rest of the paragraph is the value
+            reach += close + 1 - i  # a qualifier does not use up the reach
+            i = close + 1
+            continue
         if ch in "\r\n":
             breaks += ch == "\n"
             if breaks > 1:
                 return -1  # a blank line ends the key's paragraph
-            continue
-        if ch.isalnum():
+        elif ch.isalnum():
             letters += 1
             if letters > gap:
                 return -1
@@ -5437,6 +5452,7 @@ def _task_separator_after(text: str, pos: int, gap: int) -> int:
             "Cf", "Mn", "Me", "Zs"
         ):
             return -1
+        i += 1
     return -1
 
 
@@ -5719,27 +5735,102 @@ def _fly_job_has_task_reads(job, role_tools) -> bool:
     return prefix + "*" in rules or any(prefix + name in rules for name in reads)
 
 
+_FLY_VALUE_SHAPE = re.compile(r"[A-Za-z0-9_\-./+=~!@#$%^&*]{8,}")
+_FLY_VALUE_STRIP = "\"'`.,;"
+_FLY_LATER_SEPARATOR = re.compile(r"[:=]")
+
+
+def _fly_value_shaped(token: str) -> bool:
+    """At least eight value characters holding both a letter and a digit: the
+    shape of a secret, not of a prose word or a template placeholder."""
+    token = token.strip(_FLY_VALUE_STRIP)
+    return bool(_FLY_VALUE_SHAPE.fullmatch(token)) and any(
+        c.isdigit() for c in token) and any(c.isalpha() for c in token)
+
+
+def _fly_label_value_shaped(text: str, separator_end: int, fail_closed: bool) -> bool:
+    """Whether a value-shaped token follows a credential label's separator.
+
+    After a fail-closed qualifier the separator was never reached, so the
+    first token after any later ``:``/``=`` in the paragraph is tested.
+    """
+    paragraph = _TASK_PARAGRAPH_END.search(text, separator_end)
+    end = paragraph.start() if paragraph else len(text)
+    starts = ([m.end() for m in _FLY_LATER_SEPARATOR.finditer(text, separator_end, end)]
+              if fail_closed else [separator_end])
+    return any(
+        _fly_value_shaped((text[start:end].split() or [""])[0]) for start in starts
+    )
+
+
+def _fly_stdin_credential_label(payload: bytes, marker: str = "") -> str | None:
+    """The credential label word of the first label+value pair in *payload*.
+
+    *payload* is the complete serialised input of a Fly job. Text inside this
+    build's own redaction *marker* is skipped; everything else, prompt and
+    brief alike, goes through the same detector the brief redaction uses.
+    Returns ``"<undecodable>"`` when the payload cannot be read; never a value.
+    """
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return "<undecodable>"
+    view = _task_decoded_view(text.replace(marker, _TASK_PLACEHOLDER) if marker else text)
+    if view is None:
+        return "<undecodable>"
+    segments = [*(text.split(marker) if marker else [text]), *view.split(_TASK_PLACEHOLDER)]
+    try:
+        for segment in segments:
+            normalized = _task_normalize_text(segment)
+            for start, separator_end in _task_key_hits(normalized):
+                fail_closed = normalized[separator_end - 1] not in ":="
+                if _fly_label_value_shaped(normalized, separator_end, fail_closed):
+                    view, _ = _task_canonical_view(normalized[start:separator_end])
+                    for part in (*_TASK_SENSITIVE_KEY_PARTS, *_TASK_KEY_SUFFIXES):
+                        if view.startswith(part):
+                            return part
+                    return "credential"
+    except _TaskUnredactable:
+        return "<unmappable>"
+    return None
+
+
 async def _prepare_fly_task_brief(
     job, task_id: str, role_tools, snapshot: dict | None, policy_prompt: str,
-    prompt: str = "",
+    prompt: str = "", *, task_free: bool = False,
 ) -> None:
-    """Inject task data only when this built Fly job lacks task-read tools.
+    """Inject task data when this built Fly job lacks task-read tools, then
+    check the job's complete input before launch.
 
-    The brief is fetched only for a structured *task_id*. A job without task
-    reads whose prompt names a task but which carries no structured id is
-    refused: the prompt cannot say which task's data this dispatch may carry.
+    Task-boundness comes from the caller, never from prompt text: a job
+    without task reads needs a structured *task_id* (whose brief is injected)
+    or an explicit ``task_free`` declaration, and is refused otherwise. Every
+    Fly job, with or without reads, is then refused if a credential label
+    followed by a value survives anywhere in its stdin.
     """
-    if _fly_job_has_task_reads(job, role_tools):
-        return
-    if not task_id:
-        if _FLY_TASK_MARKER.search(prompt or ""):
+    marker = ""
+    if not _fly_job_has_task_reads(job, role_tools):
+        if task_id:
+            marker = _new_task_redaction_marker()
+            await _inject_fly_task_brief(job, task_id, snapshot, policy_prompt, marker)
+        elif not task_free:
             raise fly_runner.FlyIneligible(
-                "a Fly job without Neotoma reads names a task in its prompt but "
-                "the dispatch carries no structured task id, so no brief can be "
-                "injected; no job was launched",
+                "a Fly job without Neotoma reads has no structured task id and its "
+                "caller did not declare it task-free; no job was launched",
                 never_local=True,
             )
-        return
+    label = _fly_stdin_credential_label(bytes(job.stdin), marker)
+    if label:
+        raise fly_runner.FlyIneligible(
+            f"the job input carries a credential label ({label}) followed by a "
+            "value; no job was launched",
+            never_local=True,
+        )
+
+
+async def _inject_fly_task_brief(
+    job, task_id: str, snapshot: dict | None, policy_prompt: str, marker: str,
+) -> None:
     if snapshot is None:
         from lib.daemon_runtime.gating import fetch_task_snapshot  # noqa: PLC0415
 
@@ -5747,7 +5838,7 @@ async def _prepare_fly_task_brief(
             snapshot = await asyncio.to_thread(fetch_task_snapshot, task_id)
         except Exception:  # noqa: BLE001 — no reads means no launch
             snapshot = None
-    brief, refusal = _fly_task_brief(task_id, snapshot)
+    brief, refusal = _fly_task_brief(task_id, snapshot, marker)
     if refusal:
         raise fly_runner.FlyIneligible(refusal, never_local=True)
     # The builder replaced the policy block and checked its original input.
@@ -5807,7 +5898,9 @@ def _fly_dispatch_task_id(
     return next(iter(ids), ""), ""
 
 
-def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, str]:
+def _fly_task_brief(
+    task_entity_id: str, snapshot: dict | None, marker: str = "",
+) -> tuple[str, str]:
     """Return a bounded data block or a prelaunch refusal for an unreadable task."""
     refusal = (
         f"task {task_entity_id}: a Fly job without Neotoma reads needs the brief "
@@ -5824,7 +5917,7 @@ def _fly_task_brief(task_entity_id: str, snapshot: dict | None) -> tuple[str, st
         forms = _task_credential_forms()
     except UnicodeError:
         return "", refusal
-    marker = _new_task_redaction_marker()
+    marker = marker or _new_task_redaction_marker()
     try:
         data = {field: _redact_task_value(snapshot[field], forms, marker)
                 for field in fields if snapshot.get(field) is not None}
@@ -5972,6 +6065,7 @@ async def run_skill(
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
+    task_free: bool = False,
 ) -> SkillResult:
     """Route one skill run across subscription-backed harness providers.
 
@@ -6243,6 +6337,7 @@ async def run_skill(
             repository=repository,
             fly_delivery=fly_delivery,
             queue_task_snapshot=queue_task_snapshot,
+            task_free=task_free,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running

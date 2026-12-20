@@ -6920,6 +6920,7 @@ class SwarmDispatcher:
                         ),
                         # A resumed fix round: commits as the agent, unsigned.
                         agent_git_identity=True,
+                        task_free=True,  # an issue/PR dispatch, not a Neotoma task
                     )
                     if not result.ok:
                         raise RuntimeError(
@@ -7297,6 +7298,7 @@ class SwarmDispatcher:
                 # The PR's repository: a Fly job's read-only GitHub token is
                 # scoped to it, and is refused without one.
                 repository=repository,
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
         finally:
             await cleanup_pr_worktree(worktree)
@@ -7988,6 +7990,7 @@ class SwarmDispatcher:
             include_github_contract=True,
             notifier=self.notifier,
             action_class=model_tiering.ACTION_ISSUE_TRIAGE,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
         if not lanius.ok:
             self.notifier.send(
@@ -8088,6 +8091,7 @@ class SwarmDispatcher:
                 # A spec section is its lens's review of the issue. No diff
                 # exists yet, so there is nothing to escalate on.
                 action_class=model_tiering.lens_review_class(section.lens),
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
             if getattr(result, "local_launch_refused", False):
                 # Nothing ran: no section, no completed turn, no sign-off.
@@ -8912,6 +8916,7 @@ class SwarmDispatcher:
                         self._cicada_build_prompt(trigger, state, claim=claim, delivery=plan),
                         notifier=self.notifier, action_class=model_tiering.ACTION_BUILD,
                         repository=trigger.repository, runner="fly", fly_delivery=plan.spec(),
+                        task_free=True,  # an issue/PR dispatch, not a Neotoma task
                     )
 
                 def blocked(reason):
@@ -8977,6 +8982,7 @@ class SwarmDispatcher:
                 notifier=self.notifier,
                 action_class=model_tiering.ACTION_BUILD,
                 cwd=worktree.path,
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
         if not result.ok:
             log.error(
@@ -9407,6 +9413,7 @@ class SwarmDispatcher:
             # Scopes a Fly job's per-job GitHub App token (ateles#1456); unused
             # on the local executor.
             repository=trigger.repository,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
         verdict = parse_gate_verdict(lanius.stdout)
         # A remote run with an unknown outcome is never re-dispatched
@@ -9449,6 +9456,7 @@ class SwarmDispatcher:
                 escalation_signals=dataclasses.replace(
                     lanius_signals, prior_attempt_failed=True
                 ),
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
             verdict = parse_gate_verdict(lanius.stdout)
 
@@ -9781,6 +9789,7 @@ class SwarmDispatcher:
                     repository=trigger.repository,
                     action_class=model_tiering.lens_review_class(lens.lens),
                     escalation_signals=panel_signals,
+                    task_free=True,  # an issue/PR dispatch, not a Neotoma task
                 )
             finally:
                 await cleanup_pr_worktree(qa_worktree)
@@ -10112,6 +10121,7 @@ class SwarmDispatcher:
             # Not a class the ruling names: left unmapped, so it runs at top.
             action_class=model_tiering.ACTION_PANEL_AGGREGATION,
             escalation_signals=panel_signals,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
 
         # 4a-0. Session/usage-limit guard (checked BEFORE auth, since a limit
@@ -11608,6 +11618,7 @@ class SwarmDispatcher:
                 # The PR's repository: a Fly job's read-only GitHub token is
                 # scoped to it, and is refused without one.
                 repository=trigger.repository,
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
             if result.ok and result.stdout.strip():
                 guidance_blocks.append(
@@ -11650,6 +11661,7 @@ class SwarmDispatcher:
             escalation_signals=fix_signals,
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
         if record_after_run:
             if getattr(cicada_result, "local_launch_refused", False):
@@ -12260,6 +12272,7 @@ class SwarmDispatcher:
             escalation_signals=ci_signals,
             # Commits as the agent, unsigned; refused with no identity.
             agent_git_identity=True,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
         if record_after_run:
             if getattr(cicada_result, "local_launch_refused", False):
@@ -15035,6 +15048,7 @@ class SwarmDispatcher:
             include_github_contract=True,
             notifier=self.notifier,
             action_class=model_tiering.ACTION_ISSUE_TRIAGE,
+            task_free=True,  # an issue/PR dispatch, not a Neotoma task
         )
         if not result.ok:
             log.error(
@@ -16889,6 +16903,7 @@ class SwarmDispatcher:
                 repository=trigger.repository,
                 action_class=model_tiering.lens_review_class(first.lens),
                 escalation_signals=signals,
+                task_free=True,  # an issue/PR dispatch, not a Neotoma task
             )
             if not result.ok:
                 return CombinedPassResults(held)

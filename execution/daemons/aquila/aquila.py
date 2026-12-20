@@ -213,6 +213,7 @@ async def _run() -> "object":
         notifier=_notifier,
         caller="aquila",
         caller_kind="daemon",
+        task_free=True,  # a scheduled report, not a Neotoma task
     )
 
 
