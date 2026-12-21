@@ -646,22 +646,53 @@ def _saved_date(value: Any, now: datetime, *, timestamp: bool = False) -> date |
 # ── run state ────────────────────────────────────────────────────────────────
 
 
+# The state file's layout version. A file with no ``version`` key was written
+# by the scale-only job (version 1): its ``last_update`` is the scale stream's
+# watermark and it holds none for workouts or sleep.
+STATE_VERSION = 2
+# Streams read from Withings, in fetch order, with the payload key each fills.
+# ``scale`` keeps its watermark in ``last_update`` (readable by version 1, so a
+# rollback keeps it); every other stream keeps its own in ``stream_updates``.
+STREAMS = (("scale", "measuregrps"), ("workouts", "workouts"), ("sleep", "sleep"))
+NEW_STREAMS = tuple(name for name, _ in STREAMS if name != "scale")
+_V1_FIELDS = frozenset({"watermark", "done_batches", "consecutive_failures",
+                        "waiting_notice_date", "last_update"})
+
+
 @dataclass
 class RunState:
     watermark: str | None = None  # newest summary date (YYYY-MM-DD) fully written
     done_batches: list[str] = field(default_factory=list)
     consecutive_failures: int = 0
     waiting_notice_date: str | None = None
-    # Epoch second the last fully successful run started. Later runs ask
-    # Withings for everything UPDATED since then (minus an overlap), so a
-    # reading taken days ago but synced late is still caught.
+    # Epoch second the last run that read and stored the SCALE stream started.
+    # Later runs ask Withings for scale readings UPDATED since then (minus an
+    # overlap), so a reading taken days ago but synced late is still caught.
     last_update: int | None = None
+    # The same, per non-scale stream (``NEW_STREAMS``). A stream with no entry
+    # has never completed: it is read over the first-run window, once.
+    stream_updates: dict[str, int] = field(default_factory=dict)
+    version: int = STATE_VERSION
+
+    def updated_since(self, stream: str) -> int | None:
+        """The stream's own watermark, or ``None`` if it never completed."""
+        if stream == "scale":
+            return self.last_update
+        return self.stream_updates.get(stream)
+
+    def mark_updated(self, stream: str, started: int) -> None:
+        if stream == "scale":
+            self.last_update = started
+        else:
+            self.stream_updates[stream] = started
 
     @classmethod
     def load(cls, path: Path, *, now: datetime | None = None) -> "RunState":
         """A fresh state only when the path is ABSENT. Raises ImportFailure,
         naming the reason, on anything else that is not a complete, well-typed
         state record, so an unreadable checkpoint is never taken as a new run.
+        A version-1 file (no ``version``) loads with no non-scale watermark;
+        an unknown version is refused, never read as an older layout.
         """
         found = load_json_object(path, private=True)
         if found.status == ABSENT:
@@ -672,7 +703,22 @@ class RunState:
             raise ImportFailure(f"state file {found.reason}")
         data = found.document
         now = now or datetime.now(timezone.utc)
-        if not set(cls.__dataclass_fields__) <= set(data):
+        if "version" in data:
+            version = data["version"]
+            if not _is(version, int):
+                raise ImportFailure("state file malformed")
+            if version != STATE_VERSION:
+                raise ImportFailure("state file version unknown")
+            if "stream_updates" not in data:
+                raise ImportFailure("state file malformed")
+            streams = data["stream_updates"]
+        else:
+            # Version 1 never wrote stream_updates; one present without a
+            # version was written by neither layout.
+            if "stream_updates" in data:
+                raise ImportFailure("state file malformed")
+            streams = {}
+        if not _V1_FIELDS <= set(data):
             raise ImportFailure("state file malformed")
         batches = data["done_batches"]
         failures = data["consecutive_failures"]
@@ -684,6 +730,10 @@ class RunState:
                 parsed_watermark = _saved_date(watermark, now, timestamp=True)
         notice = data["waiting_notice_date"]
         updated = data["last_update"]
+
+        def epoch(value: Any) -> bool:
+            return _is(value, int) and wm.EARLIEST_EPOCH <= value <= int(now.timestamp())
+
         if not (
             (watermark is None or parsed_watermark is not None)
             and isinstance(batches, list)
@@ -692,9 +742,10 @@ class RunState:
             and _is(failures, int)
             and failures >= 0
             and (notice is None or _saved_date(notice, now) is not None)
-            and (updated is None or (
-                _is(updated, int) and wm.EARLIEST_EPOCH <= updated <= int(now.timestamp())
-            ))
+            and (updated is None or epoch(updated))
+            and isinstance(streams, dict)
+            and set(streams) <= set(NEW_STREAMS)
+            and all(epoch(v) for v in streams.values())
         ):
             raise ImportFailure("state file malformed")
         return cls(
@@ -703,10 +754,13 @@ class RunState:
             consecutive_failures=failures,
             waiting_notice_date=notice,
             last_update=updated,
+            stream_updates=dict(streams),
         )
 
     def save(self, path: Path) -> None:
-        atomic_write_json(path, self.__dict__)
+        # Always the current layout; ``last_update`` stays where version 1
+        # reads it, so a rollback keeps the scale watermark.
+        atomic_write_json(path, {**self.__dict__, "version": STATE_VERSION})
 
 
 # ── Withings tokens ──────────────────────────────────────────────────────────
@@ -940,12 +994,24 @@ class WithingsClient:
     def fetch(
         self, start: date, end: datetime, *, updated_since: int | None = None
     ) -> dict[str, list[dict[str, Any]]]:
-        """Read scale measure groups, workouts and nights.
+        """Read scale measure groups, workouts and nights with one query shape.
 
         With ``updated_since`` (epoch seconds) Withings returns everything
         changed since then, whenever it was measured; otherwise the date window
         ``start``..``end`` is used (the first run). Any unreadable page of any
         of the three raises, so a run never maps a partial read.
+        """
+        return {
+            key: self.fetch_stream(name, start, end, updated_since=updated_since)
+            for name, key in STREAMS
+        }
+
+    def fetch_stream(
+        self, stream: str, start: date, end: datetime, *, updated_since: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Read one stream (``scale``, ``workouts`` or ``sleep``).
+
+        Any unreadable page raises, so a stream is read whole or not at all.
         """
         if updated_since is not None:
             window: dict[str, Any] = {"lastupdate": updated_since}
@@ -954,25 +1020,27 @@ class WithingsClient:
             start_dt = datetime(start.year, start.month, start.day, tzinfo=timezone.utc)
             window = {"startdate": int(start_dt.timestamp()), "enddate": int(end.timestamp())}
             ymd = {"startdateymd": start.isoformat(), "enddateymd": end.date().isoformat()}
-        return {
-            "measuregrps": self._paged(
+        if stream == "scale":
+            return self._paged(
                 MEASURE_URL,
                 {"action": "getmeas", "meastypes": SCALE_MEASTYPES, "category": 1, **window},
                 "measuregrps",
-            ),
-            "workouts": self._paged(
+            )
+        if stream == "workouts":
+            return self._paged(
                 WORKOUTS_URL,
                 {"action": "getworkouts", "data_fields": WORKOUT_DATA_FIELDS, **ymd},
                 "series",
                 more_kind=bool,
-            ),
-            "sleep": self._paged(
+            )
+        if stream == "sleep":
+            return self._paged(
                 SLEEP_URL,
                 {"action": "getsummary", "data_fields": SLEEP_DATA_FIELDS, **ymd},
                 "series",
                 more_kind=bool,
-            ),
-        }
+            )
+        raise ValueError(f"unknown stream {stream}")
 
 
 def _withings_body(response: dict[str, Any]) -> dict[str, Any]:
@@ -1374,10 +1442,19 @@ def _locale_timezone(env: Environment) -> tzinfo:
     return wm.zone(name if isinstance(name, str) else "")
 
 
-def _window_start(state: RunState, now: datetime) -> date:
-    if state.watermark:
+def _window_start(state: RunState, now: datetime, stream: str = "scale") -> date:
+    # ``watermark`` is a summary date, which only the scale stream produces. A
+    # non-scale stream with no watermark of its own is new (first install, or
+    # an upgrade from the scale-only job): it gets the first-run window.
+    if stream == "scale" and state.watermark:
         return date.fromisoformat(state.watermark) - timedelta(days=OVERLAP_DAYS)
     return (now - timedelta(days=INITIAL_LOOKBACK_DAYS)).date()
+
+
+def _unread_suffix(unread: list[str]) -> str:
+    if not unread:
+        return ""
+    return f" result=failed reason=withings read failed streams={','.join(unread)}"
 
 
 def run(env: Environment, *, dry_run: bool) -> int:
@@ -1470,6 +1547,8 @@ def run(env: Environment, *, dry_run: bool) -> int:
         return 1
 
     counts = Counts()
+    fetched: list[str] = []  # streams read whole this run
+    unread: list[str] = []  # streams whose read failed this run
 
     def save_state() -> None:
         try:
@@ -1482,13 +1561,27 @@ def run(env: Environment, *, dry_run: bool) -> int:
             assert fixture_found is not None and fixture_found.document is not None
             payload = fixture_found.document
         else:
-            try:
-                updated_since = (
-                    state.last_update - OVERLAP_DAYS * 86400 if state.last_update is not None else None
-                )
-                payload = client.fetch(_window_start(state, now), now, updated_since=updated_since)
-            except WithingsError:
-                raise ImportFailure("withings read failed") from None
+            # Each stream is read from its OWN watermark, so a stream the state
+            # has never completed is read over its first-run window rather than
+            # incrementally from another stream's watermark. A stream whose
+            # read fails contributes nothing and keeps its watermark; the
+            # others are still stored and advance.
+            payload = {}
+            for name, key in STREAMS:
+                since = state.updated_since(name)
+                try:
+                    payload[key] = client.fetch_stream(
+                        name,
+                        _window_start(state, now, name),
+                        now,
+                        updated_since=since - OVERLAP_DAYS * 86400 if since is not None else None,
+                    )
+                    fetched.append(name)
+                except WithingsError:
+                    payload[key] = []
+            if not fetched:
+                raise ImportFailure("withings read failed")
+            unread = [name for name, _ in STREAMS if name not in fetched]
         try:
             mapped = rows_from_api(payload, tz)
         except wm.MappingError:
@@ -1504,12 +1597,12 @@ def run(env: Environment, *, dry_run: bool) -> int:
         if neotoma is None:
             if not dry_run:
                 raise ImportFailure("neotoma unavailable")
-            print(counts.line(mode) + " neotoma=not-checked")
-            return 0
+            print(counts.line(mode) + " neotoma=not-checked" + _unread_suffix(unread))
+            return 1 if unread else 0
         write_batches(neotoma, batches, state, save_state, counts, dry_run=dry_run)
-        print(counts.line(mode))
+        print(counts.line(mode) + _unread_suffix(unread))
         if dry_run:
-            return 0
+            return 1 if unread else 0
         check_stale(neotoma, env.alerter, now, tz)
     except Exception as exc:  # noqa: BLE001 — every failure is counted; only its type is logged
         failure = exc if isinstance(exc, ImportFailure) else ImportFailure(f"unexpected {type(exc).__name__}")
@@ -1526,10 +1619,19 @@ def run(env: Environment, *, dry_run: bool) -> int:
         persist()
         return 1
 
-    state.consecutive_failures = 0
     state.done_batches = []  # all written; the Neotoma key check covers reruns
-    if client is not None:
-        state.last_update = int(now.timestamp())
+    # Only the streams read whole AND stored advance; a failed stream keeps
+    # its watermark (or its absence) and is read again next run.
+    for name in fetched:
+        state.mark_updated(name, int(now.timestamp()))
+    if unread:
+        # The read streams are stored and checkpointed; the run still failed.
+        state.consecutive_failures += 1
+        if state.consecutive_failures == 2:
+            env.alerter.alert("run failed twice in a row", ALERT_REPEATED_FAILURE)
+        persist()
+        return 1
+    state.consecutive_failures = 0
     env.alerter.clear(ALERT_REPEATED_FAILURE)
     env.alerter.clear(ALERT_TOKEN)
     env.alerter.clear(ALERT_NO_TZ)

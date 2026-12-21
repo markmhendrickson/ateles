@@ -935,6 +935,22 @@ def _assert_checkpoint_unmoved(tmp_path, before: bytes) -> None:
     assert new["last_update"] == int(NOW.timestamp())
 
 
+def _watermarks(doc: dict[str, Any]) -> dict[str, Any]:
+    return {"scale": doc["last_update"], **doc["stream_updates"]}
+
+
+def _assert_only_unread_stream_held(tmp_path, before: bytes, unread: str) -> None:
+    """The stream whose read failed keeps its watermark; the streams read whole advance to LATER."""
+    old = json.loads(before)
+    new = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert new["consecutive_failures"] == old["consecutive_failures"] + 1
+    assert new["version"] == hi.STATE_VERSION and new["done_batches"] == []
+    held, moved = _watermarks(old), _watermarks(new)
+    assert moved[unread] == held[unread] == int(NOW.timestamp())
+    assert {k: v for k, v in moved.items() if k != unread} == {
+        k: int(LATER.timestamp()) for k in moved if k != unread}
+
+
 @pytest.mark.parametrize("responses", UNREADABLE_PAGES.values(), ids=UNREADABLE_PAGES.keys())
 def test_unreadable_withings_page_refuses_and_leaves_the_checkpoint(tmp_path, capsys, responses):
     neo = FakeNeotoma()
@@ -944,10 +960,10 @@ def test_unreadable_withings_page_refuses_and_leaves_the_checkpoint(tmp_path, ca
 
     api = ScalePages({}, responses)
     assert hi.run(make_env(tmp_path, neo, transport=api, now=LATER), dry_run=False) == 1
-    assert "result=failed reason=withings read failed" in capsys.readouterr().out
+    assert "result=failed reason=withings read failed streams=scale" in capsys.readouterr().out
     assert api.responses == [], "the run stopped before every scripted page was read"
     assert len(neo.store_calls) == calls
-    _assert_checkpoint_unmoved(tmp_path, before)
+    _assert_only_unread_stream_held(tmp_path, before, "scale")
 
 
 def test_paged_read_follows_the_offset_to_the_final_page(tmp_path):
@@ -1069,10 +1085,18 @@ def test_unreadable_workout_or_sleep_response_refuses_and_leaves_the_checkpoint(
     assert hi.run(make_env(tmp_path, neo, transport=api, now=LATER), dry_run=False) == 1
     assert f"result=failed reason={reason}" in capsys.readouterr().out
     assert api.responses == [], "the run stopped before every scripted page was read"
-    # Nothing from any of the three reads was written: not even the readable scale groups.
-    assert len(neo.store_calls) == calls
-    assert neo.rows == rows_before
-    _assert_checkpoint_unmoved(tmp_path, before)
+    if reason == "mapping failed":
+        # A read that maps badly fails the whole run: nothing is written, nothing moves.
+        assert len(neo.store_calls) == calls
+        assert neo.rows == rows_before
+        _assert_checkpoint_unmoved(tmp_path, before)
+        return
+    # An unreadable stream contributes nothing and keeps its watermark; the
+    # streams read whole are stored and advance.
+    entity = wm.EXERCISE if kind == "workouts" else wm.SLEEP
+    assert {k for k in neo.rows if k[0] == entity} == {k for k in rows_before if k[0] == entity}
+    assert len(neo.rows) > len(rows_before)
+    _assert_only_unread_stream_held(tmp_path, before, kind)
 
 
 def test_workouts_and_sleep_are_written_with_their_stored_keys(tmp_path):
@@ -1300,6 +1324,7 @@ def test_unreadable_measure_group_fails_and_keeps_last_update(tmp_path, capsys, 
     neo = FakeNeotoma()
     before = _first_successful_run(tmp_path, neo)
     calls = len(neo.store_calls)
+    rows_before = dict(neo.rows)
     capsys.readouterr()
 
     payload = api_payload(days=3, end=LATER)
@@ -1307,7 +1332,12 @@ def test_unreadable_measure_group_fails_and_keeps_last_update(tmp_path, capsys, 
     assert hi.run(make_env(tmp_path, neo, transport=FakeWithings(payload), now=LATER), dry_run=False) == 1
     # A group that is not an object is refused by the page reader; the rest by the mapping.
     out = capsys.readouterr().out
-    assert "result=failed reason=mapping failed" in out or "result=failed reason=withings read failed" in out
+    if "result=failed reason=withings read failed streams=scale" in out:
+        # The scale read fails alone: workouts and sleep are still stored and advance.
+        assert not [k for k in neo.rows if k[0] in (wm.BODY, wm.SUMMARY) and k not in rows_before]
+        _assert_only_unread_stream_held(tmp_path, before, "scale")
+        return
+    assert "result=failed reason=mapping failed" in out
     assert len(neo.store_calls) == calls
     _assert_checkpoint_unmoved(tmp_path, before)
 
