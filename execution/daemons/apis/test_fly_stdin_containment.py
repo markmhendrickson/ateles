@@ -22,6 +22,7 @@ _DAEMON_DIR = Path(__file__).resolve().parent
 if str(_DAEMON_DIR) not in sys.path:
     sys.path.insert(0, str(_DAEMON_DIR))
 
+import fly_pause  # noqa: E402
 import fly_runner  # noqa: E402
 from lib.daemon_runtime import credential_scan  # noqa: E402
 from test_fly_runner import (  # noqa: E402,F401 -- fixtures
@@ -457,3 +458,170 @@ def test_a_labelled_bytes_value_in_a_map_is_judged_as_text(fly_env):
     job.delivery = {"password": _VALUES["lower_letters"].encode()}
     with pytest.raises(fly_runner.FlyIneligible):
         fly_runner.refuse_uncontained_job(job)
+
+
+# ── Explicit credential contexts: no length floor ────────────────────────────
+#
+# Each context form with a one-character, a one-digit and a short mixed value
+# (all hits), and an allow-listed placeholder (no hit). The PR text carries the
+# same table. Values are built from fragments at run time.
+_ONE_CHAR, _ONE_DIGIT, _SHORT_MIXED = "q", "7", _j("a", "B", "3")
+CONTEXT_FORMS = {
+    "label_colon": "pass" "word: {v}",
+    "label_equals": "pass" "word={v}",
+    "label_space_netrc": "machine host.test login deploy pass" "word {v}",
+    "label_fat_arrow": "'pass" "word' => '{v}'",
+    "json_key": '{{"pass' 'word":"{v}"}}',
+    "yaml_key": "db:\n  pass" "word: {v}\n",
+    "flag_space": "tool --tok" "en {v}",
+    "flag_equals": "tool --pass" "word={v}",
+    "user_flag": "curl " + "-" + "u deploy:{v} https://example.test",
+    "export_statement": "export API_TOK" "EN={v}",
+    "set_statement": "set -x API_TOK" "EN {v}",
+    "setenv_statement": "setenv DB_PASS" "WORD {v}",
+    "authorization_header": "Author" "ization: Basic {v}",
+    "authorization_bearer": "Author" "ization: Bearer {v}",
+    "url_userinfo": "https://deploy:{v}@db.example.test/x",
+    "connection_string": "Server=db;User Id=app;Pass" "word={v};",
+    "connection_string_pwd": "Server=db;Uid=app;Pw" "d={v};",
+}
+ALLOWED_PLACEHOLDERS = ("redacted", "<redacted>", "[REDACTED]", "${DB_PASS}", "$DB_PASS",
+                        "DB_PASSWORD", "***", "example", "placeholder", "null", "none")
+
+
+@pytest.mark.parametrize("value", [_ONE_CHAR, _ONE_DIGIT, _SHORT_MIXED])
+@pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
+def test_a_short_value_in_an_explicit_credential_context_is_found(form, value):
+    text = CONTEXT_FORMS[form].format(v=value)
+    assert credential_scan.scan(text) is not None, (form, value)
+
+
+@pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
+def test_an_allowed_placeholder_in_an_explicit_credential_context_is_not_found(form):
+    text = CONTEXT_FORMS[form].format(v="<redacted>")
+    assert credential_scan.scan(text) is None, form
+
+
+@pytest.mark.parametrize("placeholder", ALLOWED_PLACEHOLDERS)
+def test_every_named_placeholder_is_allowed(placeholder):
+    assert credential_scan.scan(CONTEXT_FORMS["label_colon"].format(v=placeholder)) is None
+
+
+@pytest.mark.parametrize("mask", ["*", "x", "X", "**", "xx"])
+def test_fewer_than_three_mask_characters_are_a_value(mask):
+    assert credential_scan.scan(CONTEXT_FORMS["label_colon"].format(v=mask)) is not None
+
+
+# ── No unchecked job field in any diagnostic before the scan ─────────────────
+
+_CANARY_SECRET = "A1b2" * 9
+_CANARY = _j("g", "hp_", _CANARY_SECRET)  # an identifier the scan flags
+
+
+def _assert_no_canary(*shown: str) -> None:
+    for text in shown:
+        assert _CANARY not in text and _CANARY_SECRET not in text
+        assert _CANARY_SECRET[:12] not in text
+
+
+def test_safe_ref_shows_only_checked_identifiers():
+    assert fly_runner.safe_ref("fly-0123abcd") == "fly-0123abcd"
+    for unsafe in (_CANARY, "a b", "x" * 65, "", None, b"fly-1", 7, "run\nid"):
+        shown = fly_runner.safe_ref(unsafe)
+        assert shown.startswith("<unchecked:") and len(shown) == len("<unchecked:>") + 12
+        _assert_no_canary(shown)
+
+
+def _canary_job():
+    job = _build(_place("body", _CANARY))
+    for f in dataclasses.fields(job):
+        value = getattr(job, f.name)
+        if isinstance(value, str) and f.name not in ("remote_state", "machine_id"):
+            setattr(job, f.name, _CANARY)
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            setattr(job, f.name, [_CANARY])
+    job.delivery = {"branch": _CANARY}
+    return job
+
+
+def _paused_state(tmp_path):
+    path = tmp_path / "pause.json"
+    fly_pause.set_pause(path, seconds=600, reason="maintenance")
+    return fly_pause.read_pause(path)
+
+
+@pytest.mark.parametrize("path", ["refusal", "pause_before_start", "pause_at_boundary"])
+def test_no_job_field_reaches_a_diagnostic_before_the_scan(fly_env, caplog, tmp_path, path):
+    fake = FakeFly()
+    executor, minted, _ = make_executor(fake)
+    paused = _paused_state(tmp_path)
+    calls = []
+
+    def halt(role):
+        calls.append(role)
+        if path == "pause_before_start" or (path == "pause_at_boundary" and len(calls) > 1):
+            return paused
+        return fly_pause.NOT_PAUSED
+
+    executor.config.launch_halt = halt
+    with caplog.at_level(logging.DEBUG), pytest.raises(Exception) as refused:
+        asyncio.run(executor.run(_canary_job()))
+    assert fake.requests == [] and minted == []
+    if path != "refusal":
+        assert isinstance(refused.value, fly_runner.FlyPaused)
+    assert "run=<unchecked:" in caplog.text
+    _assert_no_canary(caplog.text, str(refused.value), repr(refused.value),
+                      *(r.getMessage() for r in caplog.records))
+
+
+def test_no_job_field_reaches_a_build_job_refusal(fly_env, caplog):
+    with caplog.at_level(logging.DEBUG), pytest.raises(fly_runner.FlyIneligible) as refused:
+        fly_runner.build_job(
+            provider=_CANARY, role=_CANARY, cmd=["claude", "--print"], stdin=b"x",
+            timeout=None, default_timeout=600, repository=_CANARY, github_requested=False,
+            mcp_config_path=None, role_tools=NO_NETWORK_ROLE_TOOLS)
+    _assert_no_canary(caplog.text, str(refused.value))
+
+
+# The launch functions run between job creation and the end of the scan. A job
+# field may reach their diagnostics only through ``safe_ref``.
+_LAUNCH_FUNCTIONS = ("build_job", "_command_too_large", "refuse_uncontained_job",
+                     "run", "_refuse_if_halted", "_run_unguarded")
+_JOB_FIELD_NAMES = frozenset(f.name for f in dataclasses.fields(fly_runner.FlyJob)) | {
+    "token_name"}
+
+
+def _raw_job_field_uses(source: str) -> list[str]:
+    import ast  # noqa: PLC0415
+
+    def raw(node) -> bool:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            return node.value.id == "job" and node.attr in _JOB_FIELD_NAMES
+        return isinstance(node, ast.Name) and node.id in _JOB_FIELD_NAMES
+
+    found = []
+    for fn in ast.walk(ast.parse(source)):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and fn.name in _LAUNCH_FUNCTIONS):
+            continue
+        for node in ast.walk(fn):
+            parts = []
+            if isinstance(node, ast.JoinedStr):
+                parts = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+            elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
+                  and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)):
+                parts = list(node.right.elts) if isinstance(node.right, ast.Tuple) else [node.right]
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == "log"):
+                parts = list(node.args[1:])
+            found += [f"{fn.name}:{p.lineno}" for p in parts if raw(p)]
+    return found
+
+
+def test_launch_diagnostics_take_job_fields_only_through_safe_ref():
+    source = Path(fly_runner.__file__).read_text()
+    assert _raw_job_field_uses(source) == []
+    assert _raw_job_field_uses(
+        'def run(self, job):\n    log.warning(f"[fly] run={job.run_id}")\n') == ["run:2"]
+    assert _raw_job_field_uses('def build_job(role):\n    raise E("r %s" % role)\n') \
+        == ["build_job:2"]

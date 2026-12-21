@@ -70,6 +70,7 @@ _ALLOWED_PLACEHOLDER_FORMS = (
     re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:\\?\|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)*"),  # NAME(s)
     re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"),         # $NAME / ${NAME}
     re.compile(r"<[^<>]*>"),                                # <your token>
+    re.compile(r"\[[A-Za-z _-]*\]?"),                          # [REDACTED]
     re.compile(r"\{\{[^{}]*\}\}"),                          # {{ template }}
     re.compile(r"\*{3,}|x{3,}|X{3,}|•{3,}|#{3,}|\.{3,}|…"),  # a mask: three or more
     re.compile(r"op://\S+"),                                # a secret-store reference
@@ -155,7 +156,9 @@ def _assigned_value_is_hit(value: str, quoted: bool) -> bool:
     if is_allowed_placeholder(value):
         return False
     if not quoted:
-        value = value.rstrip(_EDGE)
+        stripped = value.rstrip(_EDGE)
+        # Only punctuation: a value unless it opens a bracketed template.
+        value = stripped or ("" if any(c in value for c in "([{<") else value)
     return bool(value) and not is_allowed_placeholder(value)
 
 
