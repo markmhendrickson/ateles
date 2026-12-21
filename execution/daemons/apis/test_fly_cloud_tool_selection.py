@@ -449,10 +449,11 @@ def test_a_codex_command_without_exec_is_refused(logins):
         _build("codex", cmd=["/x/codex", "-"], role_tools=["Bash"])
 
 
-def test_a_cursor_job_approves_no_mcp_server(logins, cursor_on):
-    job = _build("cursor", role_tools=["Bash"])
+def test_a_cursor_job_approves_no_mcp_server(logins):
+    job = _build("cursor", role_tools=["Read"])
     assert "--approve-mcps" not in job.argv
     assert "--print" in job.argv
+    _assert_no_neotoma_tools(job)
 
 
 # ── The path rules cover the runner's own directories ───────────────────────
@@ -464,19 +465,20 @@ def test_the_path_rules_cover_the_runners_own_locations(logins):
     assert fly_runner.CLAUDE_TOKEN_FILE.startswith("/data/") and "Read(//data/**)" in denied
 
 
-# ── Cursor is off on Fly until its login volume is confirmed ────────────────
+# ── Cursor's verified login volume and reversible refusal ───────────────────
 
 CURSOR_OFF = "Cursor is off on Fly"
 
 
-def test_cursor_is_off_as_committed():
-    assert fly_runner.CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP is False
+def test_cursor_login_volume_is_confirmed_as_committed():
+    assert fly_runner.CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP is True
 
 
 @pytest.mark.parametrize("machine", [True, False], ids=["login-machine", "no-login-machine"])
 @pytest.mark.parametrize("tools", [["Read"], ["Bash"], ["*"]], ids=["file", "shell", "all"])
 def test_a_cursor_job_is_refused_for_another_provider_and_never_the_mac(
         logins, monkeypatch, tools, machine):  # fmt: skip
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", "1")
     if not machine:
         monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_ID")
     with pytest.raises(fly_runner.FlyIneligible, match=CURSOR_OFF) as caught:
@@ -486,18 +488,44 @@ def test_a_cursor_job_is_refused_for_another_provider_and_never_the_mac(
     assert "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP" in str(caught.value)
 
 
-def test_a_seated_read_only_cursor_run_is_refused_the_same_way(logins):
+def test_a_seated_read_only_cursor_run_is_refused_the_same_way(logins, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", "1")
     with pytest.raises(fly_runner.FlyIneligible, match=CURSOR_OFF) as caught:
         _build("cursor", role_tools=["Read"], owns_pending_gate=True, github_read_only=True)
     assert caught.value.never_local is True
 
 
-def test_confirming_the_volume_turns_cursor_back_on(logins, cursor_on):
-    assert _build("cursor", role_tools=["Bash"]).provider == "cursor"
+def test_confirmed_volume_allows_unseated_cursor_by_default(logins, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CURSOR_OFF", raising=False)
+    job = _build("cursor", role_tools=["Read"])
+    assert job.provider == "cursor"
+    assert "--approve-mcps" not in job.argv
+    _assert_no_neotoma_tools(job)
+
+
+def test_unconfirmed_volume_still_refuses_cursor(logins, monkeypatch):
+    monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", False)
+    with pytest.raises(fly_runner.FlyIneligible, match=CURSOR_OFF):
+        _build("cursor", role_tools=["Read"])
+
+
+def test_a_seated_cursor_run_stays_on_the_mac_with_volume_confirmed(logins, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CURSOR_OFF", raising=False)
+    with pytest.raises(fly_runner.FlyIneligible, match="gate-owning"):
+        _build("cursor", role_tools=["Read"], owns_pending_gate=True,
+               github_read_only=True)
+
+
+def test_cursor_without_a_login_machine_remains_ineligible(logins, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CURSOR_OFF", raising=False)
+    monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_ID")
+    with pytest.raises(fly_runner.FlyIneligible, match="login machine"):
+        _build("cursor", role_tools=["Bash"])
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_the_other_providers_are_not_turned_off(logins, provider):
+def test_the_other_providers_are_not_turned_off(logins, monkeypatch, provider):
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", "1")
     assert _build(provider, role_tools=["Bash"]).provider == provider
 
 
@@ -506,6 +534,7 @@ def route(fly_env, seam, monkeypatch, tmp_path):
     """The provider loop over real class-routed attempts: not forced onto Fly,
     so an ordinary ineligibility would run on the Mac."""
     spawned, fake_exec = seam
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", "1")
     monkeypatch.setattr(fly_runner, "process_start_token", lambda pid: "test-start")
     # A login machine is configured, so only Cursor being off keeps it away.
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")

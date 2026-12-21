@@ -1637,8 +1637,7 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
 
 @pytest.fixture
 def cursor_on(monkeypatch):
-    """Cursor is off on Fly as committed; these tests cover how its jobs behave
-    once it is turned on (test_fly_cloud_tool_selection.py covers the refusal)."""
+    """Keep the Cursor-on cases independent of the process environment."""
     monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", True)
 
 

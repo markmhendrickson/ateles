@@ -149,8 +149,9 @@ that rather than re-implementing it.
   refuse an individual job. A job given those tools has no shell, web or
   subagent tool, loads no project settings, hooks or `CLAUDE.md`, and cannot
   read process files, the login volume, its job files or its HOME's dot entries.
-- Cursor is off on Fly until its login volume is confirmed to declare no MCP
-  server; a Cursor job is refused there and does not run on the Mac instead.
+- Cursor's login volume was confirmed to declare no MCP server on 2026-12-21,
+  so unseated Cursor jobs are eligible for Fly. Seated Cursor reviews remain
+  on the Mac. `APIS_FLY_CURSOR_OFF=1` restores the previous Fly refusal.
 - Roughly a third of first runs ended with "no result recorded for run ..."
   (unknown outcome, 70 to 170 seconds); the one retry usually clears it.
 - Seated Fly reviews without a role's Neotoma tool grant get the lens prompt from

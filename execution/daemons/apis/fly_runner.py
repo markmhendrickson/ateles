@@ -2568,10 +2568,14 @@ CODEX_PROXY_URL_KEY = f"mcp_servers.{CODEX_NEOTOMA_SERVER}.url"
 # Cursor stays on the Mac (it cannot deny a single MCP tool).
 SEATED_FLY_PROVIDERS = ("claude", "codex")
 
-# A job's command cannot exclude an MCP server declared in Cursor's login volume,
-# so no job runs on Cursor on Fly while this is False. Set it to True, in a
-# reviewed change, only once that volume is confirmed to declare no MCP server.
-CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False
+# A job's command cannot exclude an MCP server declared in Cursor's login volume.
+# On 2026-12-21, a read-only check of the signed-in Cursor login machine's
+# /data/cursor volume (file names/counts only, depth 3) found exactly five files:
+# .cursor/skills-cursor/.sync-manifest.json, .cursor/agent-cli-state.json,
+# .cursor/cli-config.json, .cursor/statsig-cache.json, .config/cursor/auth.json.
+# No mcp.json exists anywhere there; recursive mcpServers search matched 0 files.
+# Recheck after any volume or sign-in change; set False if an MCP declaration appears.
+CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True
 
 # Tools a role may hold and still be given Neotoma tools on Fly: none of them
 # reaches the network or runs a command.
@@ -3090,9 +3094,11 @@ def build_job(
     ):
         if flag:
             raise FlyIneligible(why)
-    # Every run that could otherwise go to Fly on Cursor. A seated run that may
-    # write is the Mac's for any provider and is left to the check below.
-    if (provider == "cursor" and not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP
+    # Every run that could otherwise go to Fly on Cursor. The environment
+    # switch restores this refusal immediately. A seated run that may write is
+    # the Mac's for any provider and is left to the check below.
+    if (provider == "cursor" and (not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP
+                                  or os.environ.get("APIS_FLY_CURSOR_OFF") == "1")
             and (github_read_only or not owns_pending_gate)):
         raise FlyIneligible(
             "Cursor is off on Fly until its login volume is confirmed to declare no MCP "

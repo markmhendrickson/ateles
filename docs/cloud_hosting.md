@@ -246,14 +246,13 @@ every dot entry of its own HOME (`CLOUD_CONFINED_DENIED_PATHS`); the CLI applies
 those `Read` rules to `Grep`, `Glob`, `Edit`, `Write` and `@` mentions too.
 Codex jobs run with `--ignore-user-config`.
 
-Cursor is off on Fly, because a job's command cannot exclude an MCP server
-declared in Cursor's login volume. The runner refuses every Cursor job, the
-router may try another provider on Fly, and nothing runs on the Mac instead,
-including a build delivery's local path and a task pinned to Cursor
-(shapes that only ever run on the Mac are unchanged). To turn it on, confirm
-that the volume declares no MCP server and set
-`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True` in `fly_runner.py` in a
-reviewed change; a Cursor job then runs without `--approve-mcps`.
+Cursor runs on Fly after a 2026-12-21 read-only check confirmed its signed-in
+login volume declares no MCP server. A job's command cannot exclude a server
+declared there, so any volume or sign-in change requires another check; set
+`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` if an MCP declaration appears.
+Cursor jobs run without `--approve-mcps` and receive no Neotoma tools. Set
+`APIS_FLY_CURSOR_OFF=1` to restore the previous Fly refusal without a code
+change. Seated and gate-owning Cursor runs still stay on the Mac.
 
 Where tools are given, the job reaches Neotoma through the runner's root-owned
 signing proxy, which signs each request with the role's AAuth key; the child
