@@ -131,7 +131,7 @@ Match each normalized item on word boundaries in the normalized text. ALSO match
 | `data_source` text (holds `<ref>`, never a path) | Step 7 |
 | Meeting-type explanation (when `other` or ambiguous) and report notes (`Out-of-scope repo mentioned: <name>`, calendar notes) | Step 1.5, Step 4, Step 6 |
 | `delivery_status` / `open_error` reasons (an error class, never the raw tool message, which can echo an address) | Step 5, Step 8, Step 9 |
-| The stored user `agent_message` (a `--participants` value) and the assistant `agent_message` | Step 7, Step 10 |
+| The stored user `agent_message` (a `--participants` value), the assistant `agent_message`, and a `conversation` title set by this run | Step 7, Step 10 |
 | The reply: headline, action-item list, issue lines, and the Neotoma display (an entity that failed a check is shown by type and id only, never its name or title) | Step 11 |
 
 Paths, keys and identifiers use the OPAQUE PROVENANCE REFERENCE instead of the pass:
@@ -139,7 +139,7 @@ Paths, keys and identifiers use the OPAQUE PROVENANCE REFERENCE instead of the p
 | Field | Value |
 |---|---|
 | `meeting_analysis.source_reference`, report `**Source:**` line | `<ref>` |
-| `meeting_analysis.report_path`, the report file name, the reply's report path | `<dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` (Step 6) |
+| `meeting_analysis.report_path`, the report file name, the reply's report path | `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` under the repo root (Step 6); never the transcript's directory, whose name can also carry a person's name |
 | `meeting-…` idempotency key, and any `canonical_name` or identifier derived for a stored entity | `meeting-<ref12>`; other identifiers are derived from fields already through the pass |
 | The raw transcript attached to the `store` | not attached when the withheld set is non-empty (the `transcription` entity or the private source path keeps it); when attached, under the file name `<ref12>.txt` |
 | Report `**Source path (operator-private):**` | the real path; the one exemption, because the report is local and never stored or sent |
@@ -157,9 +157,9 @@ The pass is in addition to Step 3's scrub for public issues, not a replacement: 
 - Full-width letters, `ＡＬＩＣＥ approved it` → `an attendee approved it` (NFKC).
 - Accents removed, the set holds `Zoë Quint` (synthetic) and the quote says `Zoe Quint said no` → `an evaluator said no`.
 - Dots and a plus tag, `a.lice.r+news@example.com` in a quote → `an attendee` (matches the set's `alice.r@example.com`).
-- A zero-width space inside a name, `Al​ice` → `an attendee`.
+- A zero-width space (U+200B) inside a name, written `Al<U+200B>ice` → `an attendee`.
 - Doubly encoded, `Alice%2520R` (decodes to `Alice%20R`, then `Alice R`) → `an attendee`.
-- A transcript file named `alice-call-2026-01-15.txt` → `source_reference: sha256:…`, report at `<dir>/2026-01-15_<ref12>_meeting_analysis.md`.
+- A transcript file named `alice-call-2026-01-15.txt` → `source_reference: sha256:…`, report at `data/imports/audio/2026-01-15_<ref12>_meeting_analysis.md`.
 - A field still changing after 8 decode rounds → not stored; the report notes `Redaction pass: field not stored (could not normalize)`.
 In this example the report header reads `**Redaction pass:** 23 fields checked, 4 replaced` (counts illustrative).
 
@@ -181,7 +181,7 @@ In this example the report header reads `**Redaction pass:** 23 fields checked, 
      - Run the **ELIGIBILITY CHECK** (Person-data checks above) on every attendee. Discard the names and emails of attendees who are not eligible; keep only their count.
      - Cross-reference eligible attendees only with participants identified in step 3: update any participant whose email was previously unknown, then re-run the CONTACT-LINK CHECK for that participant.
      - If a `calendar_event` with this `calendar_event_id` is already stored, do not store or edit it: run the REUSE CHECK (Person-data checks above) and link it only if it passes.
-     - Otherwise store a `calendar_event` entity in Neotoma (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` as array of `{ name, email }` holding **eligible attendees only**; `calendar_event_id` from the API). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
+     - Otherwise store a `calendar_event` entity in Neotoma (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` as array of `{ name, email }` holding **eligible attendees only**; `calendar_event_id` = the API event `id`, never `iCalUID`, which can embed an organizer's address). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
      - Record `calendar_event_entity_id` on the `meeting_analysis` only for an event stored by this run or one that passed the REUSE CHECK.
      - If no attendee is eligible besides the operator, treat it as a missing match: do not store the `calendar_event`, set `calendar_event_entity_id` to null, and note `_Calendar: matched event not stored — no attendee besides the operator is eligible._` in the report.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
@@ -299,12 +299,9 @@ Each recap is stored in Neotoma as a `recap_message` entity (not `email_draft`) 
 
 ## Step 6: Write the report
 
-Output location: alongside the transcript when the source is a file, otherwise under `data/imports/audio/`:
+Output location, for every source type: `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` under the repo root.
 
-- File source: `<transcript_dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`
-- Entity / paste source: `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`
-
-The file name never uses the transcript's stem or a title (`<ref12>`: OPAQUE PROVENANCE REFERENCE, Person-data checks above).
+The path never uses the transcript's directory, its stem or a title (`<ref12>`: OPAQUE PROVENANCE REFERENCE, Person-data checks above).
 
 Template:
 
@@ -431,13 +428,13 @@ Before storing, call `list_entity_types` with keywords `meeting`, `task`, `recap
 
 Single `store` (combined entities + relationships) call when batchable. Every free-text field below has been through the REDACTION PASS (Person-data checks above) before it is stored. Entities (typical order):
 
-1. `conversation` — current chat conversation (turn lifecycle).
+1. `conversation` — current chat conversation (turn lifecycle); a title set by this run goes through the REDACTION PASS.
 2. `agent_message` — current user message, `turn_key: "{conversation_id}:{turn_id}"`.
 3. `meeting_analysis` with fields:
    - `title`, `meeting_date`, `meeting_type`
    - `source_type` (file | entity | text)
    - `source_reference` (`<ref>`: the transcription entity id, else `sha256:` of path + mtime — never a path)
-   - `report_path` (absolute `<dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` — never built from a file stem or title)
+   - `report_path` (absolute `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` — never built from a directory, file stem or title)
    - `participant_names` (array — LINKED participants by name, others by role label), `participant_contact_entity_ids` (array — LINKED participants only)
    - `person_data_checks` (object: `attendees_stored`, `attendees_not_stored`, `participants_linked`, `participants_not_linked` as counts, and `not_linked` as array of `{ label, reason }` with role labels only)
    - `calendar_event_entity_id` (when stored by this run or passed the REUSE CHECK; otherwise null)
@@ -537,7 +534,7 @@ Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, l
 - **Email only when address is known.** If a participant's email cannot be resolved from Neotoma, the transcript, or Google Calendar, always fall back to generic message format — never guess an address.
 - **Public issues opt-in.** Default is staging, not opening. The skill writes drafts and waits.
 - **Reuse contacts.** Never create duplicate `contact` entities for participants who already exist in Neotoma. Use `retrieve_entity_by_identifier` first.
-- **Person-data checks gate every write about a person.** No calendar attendee is stored before the ELIGIBILITY CHECK, and no `transcription` or `meeting_analysis` is linked to a person before the CONTACT-LINK CHECK (Person-data checks above). Data excluded by either check is not re-introduced by a later step: not in the report, the `meeting_analysis` fields, task descriptions, recap drafts, issue drafts or the reply. Free text (titles, quotes, citations, summaries) is covered by the REDACTION PASS, which runs on every field in its table before any write.
+- **Person-data checks gate every write about a person.** No calendar attendee is stored before the ELIGIBILITY CHECK, and no `transcription` or `meeting_analysis` is linked to a person before the CONTACT-LINK CHECK (Person-data checks above). Data excluded by either check is not re-introduced by a later step: not in the report, the `meeting_analysis` fields, task descriptions, recap drafts, issue drafts or the reply. Free text (titles, quotes, citations, summaries) is covered by the REDACTION PASS, which runs on every field in its table before any write, matching normalized forms. A retrieved record is linked or copied from only after the REUSE CHECK, and stored paths and keys use the OPAQUE PROVENANCE REFERENCE, never a file name, directory or title.
 - **Stable shape.** Empty sections render as `_None._` in the report AND as empty arrays in the entity, so cross-meeting queries are reliable.
 - **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. The auto-invoke from `/record_meeting` checks for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
 - **No claims about side effects you didn't perform.** If Gmail staging failed, say so. If issues were not opened (default), say `drafted` not `opened`. If recap wasn't requested, say `not drafted` — never imply a recap exists. The summary line matches reality.
