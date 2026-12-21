@@ -41,7 +41,6 @@ _SHAPE_RULES: tuple[tuple[str, re.Pattern], ...] = (
     ("telegram_bot_token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
     ("json_web_token", re.compile(
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}")),
-    ("uri_userinfo", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+@")),
 )
 
 
@@ -72,7 +71,7 @@ _ALLOWED_PLACEHOLDER_FORMS = (
     re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"),         # $NAME / ${NAME}
     re.compile(r"<[^<>]*>"),                                # <your token>
     re.compile(r"\{\{[^{}]*\}\}"),                          # {{ template }}
-    re.compile(r"\*+|x+|X+|\.\.\.+|…"),               # a mask
+    re.compile(r"\*{3,}|x{3,}|X{3,}|•{3,}|#{3,}|\.{3,}|…"),  # a mask: three or more
     re.compile(r"op://\S+"),                                # a secret-store reference
     # A template: lower-case words joined by separators, around {name} or <slot>.
     re.compile(r"(?:(?:[a-z]+[-_.:/])*(?:\{[A-Za-z_][\w.]*\}|<[^<>]+>)[-_.:/]?)+(?:[a-z]+)?"),
@@ -88,18 +87,39 @@ _WORD_START = r"(?:(?<![A-Za-z0-9])|(?<=[_-])|(?-i:(?<=[a-z])(?=[A-Z])))"
 _CONTEXT_WORDS = (
     rf"{_WORD_START}(?:secret|password|passwd|passphrase|token|credential|api[_-]?key|"
     r"private[_ -]?key|access[_-]?key|client[_-]?secret|authorization|"
-    r"connection[_ -]?string|mnemonic|nonce|jwk|bearer|pat(?![A-Za-z]))"
+    r"connection[_ -]?string|mnemonic|nonce|jwk|bearer|pwd|pat(?![A-Za-z]))"
     r"|(?<![A-Za-z0-9_-])key")
 _ASSIGNED = re.compile(
-    rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*[:=][ \t]*\n?[ \t]*"
+    rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*(?:=>|:=|[:=])[ \t]*\n?[ \t]*"
     r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|(?P<value><[^<>\n]*>|[^\s\"'`,;}\]]+))")
 # The value after an Authorization scheme word.
+_SCHEME_WORDS = frozenset({
+    "basic", "bearer", "token", "flyv1", "digest", "negotiate", "ntlm", "hoba", "mutual",
+    "apikey"})
 _SCHEME = re.compile(
-    r"(?i)authorization[\"'`]?\s*[:=]\s*[\"'`]?(?:basic|bearer|token|flyv1|digest)"
+    r"(?i)authorization[\"'`]?\s*[:=]\s*[\"'`]?"
+    rf"(?:{'|'.join(sorted(_SCHEME_WORDS))})"
     r"(?:\s|%20|\+)+(?P<value>[^\s\"'`,;]+)")
-# A credential word and whitespace, then a token. Prose follows credential
-# words, so here a token is a hit when it is opaque: eight or more token
-# characters with a digit or a capital after the first character.
+# Whitespace-separated explicit contexts: a command-line flag (``--token V``,
+# ``--password=V``, ``-u user:V``), a shell ``export``/``set``/``setenv``
+# statement, and a netrc ``password V`` entry. The next token is a hit
+# whatever its length or characters, unless it is an allowed placeholder.
+_FLAG = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])--?(?P<label>[A-Za-z0-9_-]*?(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)"
+    r"(?:[ \t]+|=)[\"'`]?(?P<value>[^\s\"'`]+)")
+_USER_FLAG = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:-u|--user)(?:[ \t]+|=)[\"'`]?[^\s\"'`:]*:(?P<value>[^\s\"'`]+)")
+_SET_STATEMENT = re.compile(
+    r"(?im)(?:^|[;&|(]|\b(?:then|do)\b)[ \t]*(?:export|set|setx|setenv|declare|readonly|local)"
+    r"(?:[ \t]+-{1,2}[A-Za-z]+)*[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+[\"'`]?(?P<value>[^\s\"'`]+)")
+_NETRC = re.compile(
+    r"(?i)\b(?:machine|login|account|default)\b[ \t]+\S+[ \t]+"
+    r"(?:(?:login|account)[ \t]+\S+[ \t]+)*(?:password|passwd)[ \t]+(?P<value>\S+)")
+# URL userinfo: the password part of ``scheme://user:password@host``.
+_USERINFO = re.compile(r"(?<=://)[^/\s:@]*:(?P<value>[^/\s@]+)@")
+# A credential word and whitespace inside running prose is not an explicit
+# context (prose follows these words): there the context-free opaque-token
+# detector judges the token, with its length and shape threshold.
 # The bare words ``key`` and ``pat`` open an assignment context only.
 _SPACED_WORDS = (
     rf"{_WORD_START}(?:secret|password|passwd|passphrase|token|credential|api[_-]?key|"
@@ -130,13 +150,17 @@ def is_allowed_placeholder(value: str) -> bool:
 
 
 def _assigned_value_is_hit(value: str, quoted: bool) -> bool:
+    """A value in an explicit credential context: a hit whatever its length or
+    characters (one character is a hit) unless it is an allowed placeholder."""
     if is_allowed_placeholder(value):
         return False
     if not quoted:
         value = value.rstrip(_EDGE)
-    if not value or is_allowed_placeholder(value):
-        return False
-    return quoted or len(value) >= 8
+    return bool(value) and not is_allowed_placeholder(value)
+
+
+def _non_secret_label(label: str) -> bool:
+    return label.upper().replace("-", "_").endswith(_NON_SECRET_NAME_SUFFIXES)
 
 
 _TOKEN_CHARS = re.compile(r"[A-Za-z0-9+/=_.~-]+")
@@ -238,16 +262,37 @@ def _scan_view(text: str) -> Finding | None:
         match = pattern.search(text)
         if match:
             return Finding(name, match.start())
+    for match in _USERINFO.finditer(text):
+        if _assigned_value_is_hit(match.group("value"), False):
+            return Finding("uri_userinfo", match.start())
     for match in _ASSIGNED.finditer(text):
-        if match.group("label").upper().endswith(_NON_SECRET_NAME_SUFFIXES):
+        if _non_secret_label(match.group("label")):
             continue
         quoted = match.group("q") is not None
         value = match.group("quoted") if quoted else match.group("value")
+        if not quoted and value.lower() in _SCHEME_WORDS:
+            continue  # an Authorization scheme word: the scheme rule judges its value
         if _assigned_value_is_hit(value, quoted):
             return Finding("labelled_value", match.start())
     for match in _SCHEME.finditer(text):
         if _assigned_value_is_hit(match.group("value"), False):
             return Finding("authorization_value", match.start())
+    for match in _FLAG.finditer(text):
+        value = match.group("value")
+        if (not _non_secret_label(match.group("label")) and not value.startswith("-")
+                and _assigned_value_is_hit(value, False)):
+            return Finding("flag_value", match.start())
+    for match in _USER_FLAG.finditer(text):
+        if _assigned_value_is_hit(match.group("value"), False):
+            return Finding("flag_value", match.start())
+    for match in _SET_STATEMENT.finditer(text):
+        name = match.group("name")
+        if (_SECRET_NAME.search(name) and not _non_secret_label(name)
+                and _assigned_value_is_hit(match.group("value"), False)):
+            return Finding("secret_set_statement", match.start())
+    for match in _NETRC.finditer(text):
+        if _assigned_value_is_hit(match.group("value"), False):
+            return Finding("netrc_password", match.start())
     for match in _SPACED.finditer(text):
         if _spaced_value_is_hit(match.group("value")):
             return Finding("value_after_credential_word", match.start())
