@@ -503,6 +503,46 @@ def test_confirmed_volume_allows_unseated_cursor_by_default(logins, monkeypatch)
     _assert_no_neotoma_tools(job)
 
 
+@pytest.mark.parametrize("value", ["", "0", "false", "no", "off", " FALSE ", "No", " OFF "])
+def test_cursor_off_switch_explicit_allow_values(logins, monkeypatch, value):
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", value)
+    assert _build("cursor", role_tools=["Read"]).provider == "cursor"
+
+
+@pytest.mark.parametrize("value", [
+    "1", " 1 ", "true", "yes", "TRUE", " Yes ", "invalid", " false extra ",
+])
+def test_cursor_off_switch_refuses_every_other_value(logins, monkeypatch, value):
+    monkeypatch.setenv("APIS_FLY_CURSOR_OFF", value)
+    with pytest.raises(fly_runner.FlyIneligible, match="APIS_FLY_CURSOR_OFF") as caught:
+        _build("cursor", role_tools=["Read"])
+    assert caught.value.never_local is True
+
+
+@pytest.mark.parametrize("machines, allowed", [
+    ([], False), (["m-cursor"], True), (["m-cursor", "m-cursor-2"], False),
+])
+def test_cursor_requires_exactly_one_verified_login_machine(
+        logins, monkeypatch, machines, allowed):
+    monkeypatch.delenv("APIS_FLY_CURSOR_OFF", raising=False)
+    monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_ID", raising=False)
+    if machines:
+        monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_IDS", ",".join(machines))
+    else:
+        monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_IDS", raising=False)
+    if allowed:
+        assert _build("cursor", role_tools=["Read"]).provider == "cursor"
+    else:
+        with pytest.raises(fly_runner.FlyIneligible) as caught:
+            _build("cursor", role_tools=["Read"])
+        if machines:
+            assert caught.value.never_local is True
+            assert "exactly one" in str(caught.value)
+            assert "check each volume" in str(caught.value)
+        else:
+            assert "login machine" in str(caught.value)
+
+
 def test_unconfirmed_volume_still_refuses_cursor(logins, monkeypatch):
     monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", False)
     with pytest.raises(fly_runner.FlyIneligible, match=CURSOR_OFF):

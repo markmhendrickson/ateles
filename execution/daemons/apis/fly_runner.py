@@ -3097,12 +3097,15 @@ def build_job(
     # Every run that could otherwise go to Fly on Cursor. The environment
     # switch restores this refusal immediately. A seated run that may write is
     # the Mac's for any provider and is left to the check below.
+    cursor_off = (os.environ.get("APIS_FLY_CURSOR_OFF", "").strip().lower()
+                  not in ("", "0", "false", "no", "off"))
     if (provider == "cursor" and (not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP
-                                  or os.environ.get("APIS_FLY_CURSOR_OFF") == "1")
+                                  or cursor_off)
             and (github_read_only or not owns_pending_gate)):
         raise FlyIneligible(
-            "Cursor is off on Fly until its login volume is confirmed to declare no MCP "
-            "server (CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP)",
+            "Cursor is off on Fly: APIS_FLY_CURSOR_OFF is set or its login volume is not "
+            "confirmed to declare no MCP server "
+            "(CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP)",
             provider_specific=True, never_local=True)
     if owns_pending_gate and not (github_read_only and provider in SEATED_FLY_PROVIDERS):
         # A seated run keeps its Neotoma `correct` denial on the Mac. On Fly
@@ -3113,6 +3116,12 @@ def build_job(
         raise FlyIneligible(
             f"no {provider} login machine configured ({login_machine_setting(provider)})",
             provider_specific=True,
+        )
+    if provider == "cursor" and len(login_machine_ids(config.login_machines[provider])) != 1:
+        raise FlyIneligible(
+            "Cursor on Fly requires exactly one login machine; check each volume for MCP "
+            "declarations before allowing multiple machines",
+            provider_specific=True, never_local=True,
         )
 
     secrets: dict[str, str] = {}

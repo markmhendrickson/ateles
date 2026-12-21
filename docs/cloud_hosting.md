@@ -247,12 +247,17 @@ those `Read` rules to `Grep`, `Glob`, `Edit`, `Write` and `@` mentions too.
 Codex jobs run with `--ignore-user-config`.
 
 Cursor runs on Fly after a 2026-12-21 read-only check confirmed its signed-in
-login volume declares no MCP server. A job's command cannot exclude a server
+login volume declares no MCP server. Admission requires exactly one configured
+Cursor login machine, so the runner cannot select a different, unchecked volume.
+Before adding another machine, check each volume for MCP declarations and relax
+the guard in a reviewed change. A job's command cannot exclude a server
 declared there, so any volume or sign-in change requires another check; set
 `CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` if an MCP declaration appears.
 Cursor jobs run without `--approve-mcps` and receive no Neotoma tools. Set
 `APIS_FLY_CURSOR_OFF=1` to restore the previous Fly refusal without a code
-change. Seated and gate-owning Cursor runs still stay on the Mac.
+change. Unset, empty, `0`, `false`, `no`, and `off` (case-insensitive, trimmed)
+allow Cursor; every other value refuses it. Seated and gate-owning Cursor runs
+still stay on the Mac.
 
 Where tools are given, the job reaches Neotoma through the runner's root-owned
 signing proxy, which signs each request with the role's AAuth key; the child
