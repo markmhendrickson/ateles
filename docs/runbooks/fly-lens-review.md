@@ -151,8 +151,11 @@ that rather than re-implementing it.
   read process files, the login volume, its job files or its HOME's dot entries.
 - Cursor's login volume was confirmed to declare no MCP server on 2026-12-21,
   so unseated Cursor jobs are eligible for Fly with exactly one configured
-  login machine. Before adding another machine, check each volume and relax
-  the guard in a reviewed change. Seated Cursor reviews remain on the Mac.
+  login machine whose exact provider label and mounted volume match the
+  inspected volume ID in `APIS_FLY_CURSOR_VERIFIED_VOLUME_ID`. If that ID is
+  unset or the Fly read fails, Cursor is refused. Before changing the volume
+  or adding another machine, inspect each volume and update the confirmation
+  in a reviewed change. Seated Cursor reviews remain on the Mac.
   `APIS_FLY_CURSOR_OFF=1` restores the previous Fly refusal; malformed values
   also refuse Cursor until the setting is corrected.
 - Roughly a third of first runs ended with "no result recorded for run ..."

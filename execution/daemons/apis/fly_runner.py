@@ -4454,6 +4454,13 @@ class FlyExecutor:
             deadline = started + max_run
             try:
                 if job.login:
+                    if job.provider == "cursor":
+                        # Reconciliation can settle an older reservation, so
+                        # verify this selection before it may touch the machine.
+                        candidate = await self._read_login_machine(login_id, job)
+                        if candidate is None:
+                            raise FlyApiError(404, "Cursor login machine not found")
+                        refuse_unverified_cursor_machine(candidate, self.config)
                     await self._reconcile_login(login_id, job.run_id)
                     # Cheap pre-check: an incomplete or busy machine is refused
                     # before even a lease is asked for.
@@ -4521,6 +4528,15 @@ class FlyExecutor:
                 f"{exc}); nothing was changed",
                 _render_wall(self._clock() + 300),
             ) from None
+        except FlyPausedError:
+            raise
+        except (FlyApiError, httpx.HTTPError):
+            if job.provider == "cursor":
+                raise FlyRefusal(
+                    "Cursor login machine Fly read failed; provider label and volume unverified",
+                    "",
+                ) from None
+            raise
 
     async def _refuse_shared_login_volume(self, machine_id: str, machine: dict) -> None:
         """Never admit a job while ANY two configured login machines (of any
