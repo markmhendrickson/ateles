@@ -117,10 +117,15 @@ The marker only opts in; nothing opts a single recording out, because the
 default is already analyze-meeting. The marker is inspected itself, never
 through a link. Only a marker that is absent (or whose folder is absent) means
 the default; a marker that is a symbolic link of any kind, is not a regular
-file, or cannot be checked leaves the policy unknown and stops analysis for
-that recording. The same holds for TYTO_MEETING_SKILL when it came from a
-settings file read through a link, or a settings file could not be read while
-the process environment did not set it.
+file, is not empty, or cannot be checked leaves the policy unknown and stops
+analysis for that recording. Every setting the meeting analysis reads
+(TYTO_MEETING_SKILL, the TYTO_*_SKILL file paths, NEOTOMA_REPO_PATH,
+MEETING_ANALYSIS_RECAP) goes through `setting`. A value loaded from a settings
+file read through a link, or from settings files one of which could not be read
+completely, stops analysis for that recording. For TYTO_MEETING_SKILL and
+TYTO_PROCESS_MEETING_SKILL the same holds when the value is unset while a
+settings file could not be read completely, since the file may have held it;
+the other settings keep their defaults when unset, as before.
 
 An opted-in run processes the stored transcription only (no audio engine runs)
 inside an owner-only working folder Tyto creates under
@@ -193,6 +198,35 @@ def _load_env() -> None:
             _ENV_LINKED_KEYS.update(loaded)
 
 _load_env()
+
+
+class SettingUnverified(Exception):
+    """A setting's value came from a settings file `_load_env` could not verify.
+
+    The message names only the setting and the cause, never the value."""
+
+
+def setting(name: str, default: str = "", *, strict: bool = True) -> str:
+    """Return setting `name` (or `default` when unset) only if its source is verified.
+
+    Raises SettingUnverified when the value was read through a linked settings
+    file, or when a settings file could not be read completely and the process
+    environment did not set `name` itself (the file may have held it). With
+    `strict=False` an unset `name` returns `default` even then; only a value
+    actually loaded from a settings file is checked. Every setting that selects
+    a meeting skill, a skill file, a tool-list path or a processing policy for
+    meeting analysis is read through this accessor: strictly on the opt-in
+    path, non-strictly on the default analyze-meeting path."""
+    if not strict and name not in os.environ:
+        return default
+    if name in _ENV_LINKED_KEYS:
+        raise SettingUnverified(f"{name} was read through a link")
+    if _ENV_UNVERIFIED_SOURCES and name not in _PROCESS_ENV_KEYS:
+        raise SettingUnverified(
+            f"settings file could not be verified for {name} ("
+            + ", ".join(sorted(_ENV_UNVERIFIED_SOURCES)) + ")"
+        )
+    return os.environ.get(name, default)
 
 # ── Path bootstrap ────────────────────────────────────────────────────────────
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -332,18 +366,13 @@ TRANSCRIBE_SCRIPT = Path(
 # Set TYTO_ANALYZE_ENABLED=0 to disable post-transcription analysis.
 ANALYZE_ENABLED = os.environ.get("TYTO_ANALYZE_ENABLED", "1") != "0"
 
-# Path to the analyze-meeting skill SKILL.md (authoritative prompt)
-_default_analyze_meeting_skill = str(
+# Default skill files. The TYTO_*_SKILL settings override them at call time,
+# through `setting` (see the *_skill_path functions below).
+ANALYZE_MEETING_SKILL_PATH = (
     _REPO_ROOT / ".claude" / "skills" / "analyze-meeting" / "SKILL.md"
 )
-ANALYZE_MEETING_SKILL_PATH = Path(
-    os.environ.get("TYTO_ANALYZE_MEETING_SKILL", _default_analyze_meeting_skill)
-)
-_default_process_meeting_skill = str(
+PROCESS_MEETING_SKILL_PATH = (
     _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
-)
-PROCESS_MEETING_SKILL_PATH = Path(
-    os.environ.get("TYTO_PROCESS_MEETING_SKILL", _default_process_meeting_skill)
 )
 ANALYZE_MEETING = "analyze-meeting"
 PROCESS_MEETING = "process-meeting"
@@ -364,12 +393,34 @@ PROCESS_MEETING_OPT_IN_CLAIM = (
 # The fixed temporary-root probes process-meeting section 1 runs.
 _TEMPDIR_PROBE = "python3 -c 'import tempfile; print(tempfile.gettempdir())'"
 _UNCONFIGURED_TEMPDIR_PROBE = f"env -u TMPDIR -u TEMP -u TMP {_TEMPDIR_PROBE}"
-_default_analyze_neotoma_skill = str(
+ANALYZE_NEOTOMA_SKILL_PATH = (
     _REPO_ROOT / ".claude" / "skills" / "analyze-neotoma-feedback" / "SKILL.md"
 )
-ANALYZE_NEOTOMA_SKILL_PATH = Path(
-    os.environ.get("TYTO_ANALYZE_NEOTOMA_SKILL", _default_analyze_neotoma_skill)
+# Settings the analyze-meeting launch reads (skill files, a tool-list path, and
+# the recap policy passed to the child). Each value loaded from a settings file
+# is verified before launch; an unset one keeps its default, as before.
+_ANALYZE_SETTINGS = (
+    "TYTO_ANALYZE_MEETING_SKILL",
+    "TYTO_ANALYZE_NEOTOMA_SKILL",
+    "NEOTOMA_REPO_PATH",
+    "MEETING_ANALYSIS_RECAP",
 )
+
+
+def _analyze_meeting_skill_path() -> Path:
+    return Path(setting(
+        "TYTO_ANALYZE_MEETING_SKILL", str(ANALYZE_MEETING_SKILL_PATH), strict=False
+    ))
+
+
+def _analyze_neotoma_skill_path() -> Path:
+    return Path(setting(
+        "TYTO_ANALYZE_NEOTOMA_SKILL", str(ANALYZE_NEOTOMA_SKILL_PATH), strict=False
+    ))
+
+
+def _process_meeting_skill_path() -> Path:
+    return Path(setting("TYTO_PROCESS_MEETING_SKILL", str(PROCESS_MEETING_SKILL_PATH)))
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -435,8 +486,9 @@ def meeting_skill_for(recording_path: Path) -> str:
     The setting is read at call time so a change applies to the next recording.
 
     Raises MeetingSkillUnknown when the choice would be a guess: the marker
-    cannot be checked, the marker is not a regular file, or the setting holds
-    an unrecognised value. Only a marker that is absent counts as "no marker".
+    cannot be checked, is not a regular file, or is not empty; the setting's
+    source is unverified (`setting`); or the setting holds an unrecognised
+    value. Only a marker that is absent counts as "no marker".
     """
     marker = recording_path.with_name(recording_path.stem + PROCESS_MEETING_MARKER_SUFFIX)
     # lstat inspects the marker itself: a link is never followed, and only
@@ -444,33 +496,29 @@ def meeting_skill_for(recording_path: Path) -> str:
     # "no marker". Every other error, including a path component that is not a
     # directory, leaves the opt-in state unknown.
     try:
-        marker_mode = os.lstat(marker).st_mode
+        marker_st = os.lstat(marker)
     except FileNotFoundError:
-        marker_mode = None
+        marker_st = None
     except OSError as exc:
         raise MeetingSkillUnknown(
             f"opt-in marker could not be checked ({type(exc).__name__})"
         ) from exc
-    if marker_mode is not None:
-        if stat.S_ISLNK(marker_mode):
+    if marker_st is not None:
+        if stat.S_ISLNK(marker_st.st_mode):
             raise MeetingSkillUnknown("opt-in marker is a symbolic link")
-        if not stat.S_ISREG(marker_mode):
+        if not stat.S_ISREG(marker_st.st_mode):
             raise MeetingSkillUnknown("opt-in marker is not a regular file")
+        # The contract is an empty marker; any content is an unknown state.
+        if marker_st.st_size != 0:
+            raise MeetingSkillUnknown("opt-in marker is not empty")
         return PROCESS_MEETING
-    # The setting may come from a settings file `_load_env` read. A value read
-    # through a link, or a settings file that could not be verified while the
-    # process environment did not set the value itself, is not a choice.
-    if MEETING_SKILL_SETTING in _ENV_LINKED_KEYS:
-        raise MeetingSkillUnknown(f"{MEETING_SKILL_SETTING} was read through a link")
-    if _ENV_UNVERIFIED_SOURCES and MEETING_SKILL_SETTING not in _PROCESS_ENV_KEYS:
-        raise MeetingSkillUnknown(
-            "settings file could not be verified ("
-            + ", ".join(sorted(_ENV_UNVERIFIED_SOURCES)) + ")"
-        )
-    setting = os.environ.get(MEETING_SKILL_SETTING, "")
-    if setting == PROCESS_MEETING:
+    try:
+        value = setting(MEETING_SKILL_SETTING)
+    except SettingUnverified as exc:
+        raise MeetingSkillUnknown(str(exc)) from exc
+    if value == PROCESS_MEETING:
         return PROCESS_MEETING
-    if setting in ("", ANALYZE_MEETING):
+    if value in ("", ANALYZE_MEETING):
         return ANALYZE_MEETING
     raise MeetingSkillUnknown(f"unrecognised {MEETING_SKILL_SETTING} value")
 
@@ -486,7 +534,9 @@ def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
     The shell rules mean the named commands plus the CLI's built-in read-only
     ones."""
     neotoma_repo = Path(
-        os.environ.get("NEOTOMA_REPO_PATH", str(Path.home() / "repos" / "neotoma"))
+        setting(
+            "NEOTOMA_REPO_PATH", str(Path.home() / "repos" / "neotoma"), strict=False
+        )
     )
     readable = (recording_dir, _REPO_ROOT, neotoma_repo)
     return (
@@ -603,11 +653,12 @@ def _analyze_meeting_prompt(
 ) -> str:
     """Build the /analyze-meeting prompt (the default meeting skill)."""
     # Build the prompt: skill content + neotoma skill + invocation context
-    skill_content = ANALYZE_MEETING_SKILL_PATH.read_text(encoding="utf-8")
+    skill_content = _analyze_meeting_skill_path().read_text(encoding="utf-8")
 
     neotoma_skill_section = ""
-    if ANALYZE_NEOTOMA_SKILL_PATH.exists():
-        neotoma_content = ANALYZE_NEOTOMA_SKILL_PATH.read_text(encoding="utf-8")
+    neotoma_skill_path = _analyze_neotoma_skill_path()
+    if neotoma_skill_path.exists():
+        neotoma_content = neotoma_skill_path.read_text(encoding="utf-8")
         neotoma_skill_section = (
             "\n\n---\n\n"
             "# Supplementary skill: /analyze-neotoma-feedback\n\n"
@@ -774,13 +825,24 @@ def _run_analysis(
         refuse(f"meeting skill policy unknown ({exc})")
         return
 
+    # Every setting the chosen launch reads must come from a verified source.
+    try:
+        if skill == PROCESS_MEETING:
+            process_skill_path = _process_meeting_skill_path()
+        else:
+            for name in _ANALYZE_SETTINGS:
+                setting(name, strict=False)
+    except SettingUnverified as exc:
+        refuse(f"setting not verified ({exc})")
+        return
+
     process_skill_content = ""
     workdir: Path | None = None
     if skill == PROCESS_MEETING:
         # Every uncertainty about the opted-in run stops it; nothing falls back
         # to analyze-meeting, whose data-handling rules differ.
         try:
-            process_skill_content = _read_regular_file(PROCESS_MEETING_SKILL_PATH)
+            process_skill_content = _read_regular_file(process_skill_path)
         except (OSError, UnicodeDecodeError) as exc:
             refuse(f"{PROCESS_MEETING} skill unreadable ({type(exc).__name__})")
             return
@@ -793,9 +855,9 @@ def _run_analysis(
             refuse(f"{PROCESS_MEETING} working folder not verified ({type(exc).__name__})")
             return
 
-    if skill == ANALYZE_MEETING and not ANALYZE_MEETING_SKILL_PATH.exists():
+    if skill == ANALYZE_MEETING and not _analyze_meeting_skill_path().exists():
         log.warning(
-            f"[{DAEMON_NAME}] analyze-meeting skill not found: {ANALYZE_MEETING_SKILL_PATH} "
+            f"[{DAEMON_NAME}] analyze-meeting skill not found: {_analyze_meeting_skill_path()} "
             "— skipping analysis."
         )
         return
