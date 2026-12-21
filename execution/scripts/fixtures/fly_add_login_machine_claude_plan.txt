@@ -1,0 +1,25 @@
+Source: machine source1, volume vol_source, region ams, image registry.fly.io/runner:one
+Run these commands in order after reviewing the monthly budget and daily machine cap:
+fly volumes create claude_login_new --app test-app --region ams --size 1
+Read the new volume ID from the command output, then enter it:
+read -r -p "New volume ID: " NEW_VOLUME_ID
+fly machine create registry.fly.io/runner:one sleep 900 --app test-app --region ams --name claude-login-new --metadata ateles_login_provider=claude --volume "${NEW_VOLUME_ID}:/data" --vm-cpu-kind shared --vm-cpus 2 --vm-memory 2048 --restart no --rootfs-persist always --rootfs-size 2
+Read the new machine ID from the command output, then enter it:
+read -r -p "New machine ID: " NEW_MACHINE_ID
+fly machine start --app test-app "$NEW_MACHINE_ID"
+fly ssh console --app test-app --machine "$NEW_MACHINE_ID" --command bash
+On the new machine, use the authorized Claude sign-in token and run:
+install -d -m 700 /data/claude
+umask 077; read -r -s -p 'Claude token: ' CLAUDE_TOKEN; printf '\n'
+printf '%s' "$CLAUDE_TOKEN" > /data/claude/oauth_token; unset CLAUDE_TOKEN
+chmod 600 /data/claude/oauth_token
+unset ANTHROPIC_API_KEY
+export CLAUDE_CODE_OAUTH_TOKEN="$(cat /data/claude/oauth_token)"
+claude auth status; unset CLAUDE_CODE_OAUTH_TOKEN
+exit
+fly machine stop --app test-app "$NEW_MACHINE_ID"
+fly machine status --app test-app "$NEW_MACHINE_ID"
+A runner deployed before the multi-machine change reads singular login machine IDs, not APIS_FLY_CLAUDE_MACHINE_IDS, and monthly_storage_usd() counts only those singular bindings. The new machine is not counted by runner admission or its monthly cap. Keep it out of use, or count its storage by hand against the monthly cap, until the multi-machine runner change is deployed. Only then add its ID to APIS_FLY_CLAUDE_MACHINE_IDS before using it.
+IDs checked by this helper: source1. After the multi-machine runner change is deployed and sign-in and stopped state are verified, append $NEW_MACHINE_ID to the plural setting. The runner refuses APIS_FLY_CLAUDE_MACHINE_ID and APIS_FLY_CLAUDE_MACHINE_IDS both set, so move a single ID into the plural list and unset the single setting.
+Check new volume storage plus rootfs against the monthly cap by hand; Fly creation is manual.
+Additional storage to count by hand: $0.45/month at the dispatcher rate, before any job compute; the current runner does not include this amount in admission.
