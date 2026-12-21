@@ -9,18 +9,25 @@ Run once a day by launchd from the deployment checkout. Each run:
    prints ``no credentials: waiting for consent`` at most once a day and exits
    0 without alerting.
 2. Reads scale readings (measure groups), workouts and nights from the
-   Withings Public API (read-only scopes). The first run reads a date window
-   ending now; later runs ask for everything Withings updated
-   since the last successful run (minus an overlap), so a reading that syncs
-   days late is still caught. The watermark (the newest summary date already
-   written) is kept in the state file for reporting and the first-run window.
-   Every read fails closed: a Withings response whose body, record list,
-   pagination indicator or next offset cannot be read, a measure group
-   whose measures cannot be read, or a workout or night whose span or
-   ``data`` container cannot be read, fails the run before anything is
-   written or checkpointed. It is never taken as an empty or final page, so
-   ``last_update`` and the watermark do not move and the next run reads it
-   again.
+   Withings Public API (read-only scopes). Each stream keeps its own
+   watermark in the state file: scale in ``last_update`` (where the
+   scale-only job kept it), workouts and sleep in ``stream_updates``. A
+   stream with no watermark of its own (a new install, or the first run
+   after upgrading from the scale-only job) reads a date window ending now;
+   afterwards it asks for everything Withings updated since its own last
+   success (minus an overlap), so a reading that syncs days late is still
+   caught. A stream whose read fails keeps its watermark and is read again
+   next run; the streams read whole are still stored and advance, and the
+   run reports failed. The state file carries ``version``; an unknown
+   version is refused. The summary-date watermark (the newest summary date
+   already written) is kept for reporting and the scale first-run window.
+   Every read fails closed. A Withings response whose body, record list,
+   pagination indicator or next offset cannot be read fails that stream's
+   read: it is never taken as an empty or final page, nothing from it is
+   written and its watermark does not move. A measure group whose measures
+   cannot be read, or a workout or night whose span or ``data`` container
+   cannot be read, fails the whole run before anything is written or
+   checkpointed.
 3. Maps every reading through ``withings_mapping`` into the identity the
    one-off CSV import stored (``record_key`` for ``exercise_activity``,
    ``sleep_night`` and ``daily_health_summary``; the canonical name for
