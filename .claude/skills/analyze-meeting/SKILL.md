@@ -61,19 +61,55 @@ Run it in Step 1.4, BEFORE the `calendar_event` is stored and before any attende
 
 If any step fails: do NOT create the edge, and do NOT create a new `contact` for that participant. List the participant in the report as `not linked: <reason>` (`no exact identifier`, `no recorded relationship`, or `objection recorded`), identified by a role or diarization label (`Speaker 2`, `an evaluator`), never by name. Surface an objection to the operator (Step 11) and do not enrich that entity further. A participant who passes is LINKED and still gets only the minimized facts the "Data minimization" section allows.
 
+**REUSE CHECK (retrieved records).** A record retrieved rather than created by this run may predate these checks. Before any edge is created to it, its id is recorded on the analysis, or its content is copied into a field, READ it and run the check its type needs:
+
+| Retrieved record | Person data in it | Passes when |
+|---|---|---|
+| `calendar_event` (by `calendar_event_id`) | `attendees` | every stored attendee passes the ELIGIBILITY CHECK today |
+| `contact` / `person` (participant, task owner, recap recipient, or a Step 1.6 match that is an individual) | the entity itself | the CONTACT-LINK CHECK passes |
+| prior `meeting_analysis` (Step 1.6 thread) | `participant_names`, `participant_contact_entity_ids`, `action_items_theirs.person`, `decisions.who`, `risks_or_blockers.raised_by` | every named person is the operator, a role label, or passes the CONTACT-LINK CHECK today; no field holds a current withheld-set item |
+| existing `task` reused to avoid a duplicate, `dispute_note`, `plan`, organization or matter entity (Step 1.6) | any field naming an individual (a sole trader's org name, an owner, a description) | the same as a prior `meeting_analysis` |
+| `transcription` (the source) | the raw transcript | exempt: it IS the source record and the opaque provenance reference (below); linking to it adds no person data to it. Its existing speaker-to-`contact` edges are not reused; new ones need the CONTACT-LINK CHECK |
+
+When a record FAILS, or its person fields cannot be read (retrieval error, partial or truncated read, unknown shape): do NOT link it, do NOT copy from it, and do NOT edit or delete it. For a `calendar_event`, leave `calendar_event_entity_id` null and write `_Calendar: matched event not linked: stored attendee data predates the checks._` in the report; for any other record write `_<entity type> not linked: stored person data predates the checks._`. List each such entity id (an opaque id, never its title) on the report's `Objections and exceptions surfaced to the operator` line and in the Step 11 reply, so the operator can repair it.
+
 An unlinked participant's contributions may still be analysed (decisions, action items, risks), but are attributed by the same role label everywhere: the report, the `meeting_analysis` fields, tasks, recap drafts and issue drafts. Behaviour for eligible attendees and linked participants is unchanged.
 
 ### Withheld set and redaction pass (every free-text field)
 
 The two checks above exclude people; free text can carry them back in. A calendar title, a quote or a summary can still name someone the checks excluded. One set and one pass close that path.
 
-**WITHHELD SET.** Build it in Step 1, from the results of both checks, and keep it in working memory only (never store it, never print it). It holds every identifier of every ineligible attendee and every unlinked participant: full names, first names, surnames, nicknames, speaker labels that carry a name (`[Alice]`), email addresses, email local parts (`alice.r`), phone numbers, and an email or web domain when it identifies one person (a personal domain, not a shared employer domain). A LINKED participant, an eligible attendee and the operator are never in the set.
+**WITHHELD SET.** Build it in Step 1, from the results of both checks, and keep it in working memory only (never store it, never print it). It holds every identifier of every ineligible attendee and every unlinked participant: full names, first names, surnames, nicknames, speaker labels that carry a name (`[Alice]`), email addresses, email local parts (`alice.r`), phone numbers, an email or web domain when it identifies one person (a personal domain, not a shared employer domain), and an organization name, user handle or repository owner that identifies one person (a sole trader named after them, `github.com/<their handle>`). A `--participants` value naming an unlinked participant adds its name and email too. A LINKED participant, an eligible attendee and the operator are never in the set.
 
 **REDACTION PASS.** Run it on EVERY field in the table below, after the field's text is generated or copied and BEFORE it is written to the report, stored in Neotoma, staged as a draft or put in the reply. Fail closed: a field that was not passed is not written.
-- Replace each occurrence of a withheld-set item with that person's role label (`an evaluator`, `Speaker 2`, `an attendee`). Match case-insensitively and inside longer text (an email inside a quote, a first name inside a title).
+- Replace each occurrence of a withheld-set item with that person's role label (`an evaluator`, `Speaker 2`, `an attendee`), inside longer text too (an email inside a quote, a first name inside a title). Matching compares NORMALIZED forms, never raw text, per the MATCHING RULE below.
+- A field that contains nothing but an excluded identifier (a path, file name or slug) is replaced by the opaque reference (below), not by a role label.
 - A quote that cannot be redacted without changing its meaning is not stored verbatim: store a paraphrase attributed to the role label, marked `paraphrase: …`.
 - The calendar title is stored and shown only after the pass. When the title is mostly names (for example `Alice / Mark sync`), use a neutral title: `<meeting type> on YYYY-MM-DD`.
 - Count the fields checked and the fields in which anything was replaced or paraphrased, and write in the report header: `**Redaction pass:** N fields checked, M replaced`. A report without this line means the pass did not run.
+
+**MATCHING RULE.** Normalize every field's text and every withheld-set item the same way, in this order, then match the normalized forms:
+
+| # | Normalization | Defeats |
+|---|---|---|
+| 1 | Decode percent escapes (`%40`), HTML entities (`&#64;`, `&amp;`) and `\uXXXX` escapes, repeatedly until the text stops changing; at most 8 rounds | encoded and doubly encoded forms |
+| 2 | Unicode NFKC | full-width letters, ligatures, compatibility forms |
+| 3 | Remove zero-width, bidi-control, soft-hyphen and other control/format characters (Unicode Cc, Cf) | an invisible character inside a name |
+| 4 | Case-fold | case |
+| 5 | NFD, drop combining marks, NFC | accents present in one form and absent in the other |
+| 6 | Map homoglyphs that NFKC keeps (Cyrillic or Greek letters shaped like Latin) to Latin | look-alike letters |
+| 7 | Email: drop a `+tag` from the local part, and drop dots, hyphens and underscores in it | `a.lice+x@`, `a_lice@` |
+| 8 | Separators: turn every run of spaces, dots, hyphens, underscores, plus signs, slashes and other punctuation into one space | `Alice-Robinson`, `Alice_R` |
+
+Match each normalized item on word boundaries in the normalized text. ALSO match, for every item of four or more letters, its separator-free form against the separator-free text (`a l i c e`, `A.L.I.C.E`, `alicerobinson`). A false match over-redacts, which is the safe direction. Keep a map from normalized offsets back to the ORIGINAL text, and replace the smallest original span covering each match with the role label; when the map cannot place a match, treat the whole field as matched and store the role-label paraphrase.
+
+**Fail closed.** If a field does not reach a stable form within 8 decode rounds, or holds text the pass cannot interpret (an unknown or invalid encoding, binary, mixed scripts it cannot map), the field is NOT stored or written verbatim: store a role-label paraphrase, or omit it (empty value), and add `Redaction pass: field not stored (could not normalize)` to the report. A field over 100,000 characters is treated the same way.
+
+**OPAQUE PROVENANCE REFERENCE.** File names, directory names and calendar titles can carry a withheld name (a transcript saved as `alice-call.txt`), so no stored or written path, slug, key or identifier is built from them. Use one opaque reference, `<ref>`:
+- the `transcription` entity id when one is linked; otherwise
+- `sha256:<hex>` of the UTF-8 string `<absolute transcript path>\n<file mtime, ISO 8601 UTC>`; for pasted text, of the text itself.
+
+`<ref>` and its first 12 hex characters `<ref12>` (for an entity id, the sha256 of the id) are what Neotoma and every file path receive. Source lookup stays possible: the report's `**Source path (operator-private):**` line holds the real path, and it is the only place it is written. That report is a local file, never attached to a `store`, a draft or an issue, and it is not stored in Neotoma.
 
 | Field (report / entity) | Where it is written |
 |---|---|
@@ -92,8 +128,21 @@ The two checks above exclude people; free text can carry them back in. A calenda
 | Recap subject and body (`recap_message.subject`, `body`, Gmail draft) | Step 5, Step 6, Step 7, Step 8 |
 | Person-data checks section and `person_data_checks.not_linked` labels | Step 6, Step 7 |
 | PII inventory (report section and `pii_inventory`) | Step 6, Step 7 |
-| `data_source` text | Step 7 |
-| The reply: headline, action-item list, issue lines | Step 11 |
+| `data_source` text (holds `<ref>`, never a path) | Step 7 |
+| Meeting-type explanation (when `other` or ambiguous) and report notes (`Out-of-scope repo mentioned: <name>`, calendar notes) | Step 1.5, Step 4, Step 6 |
+| `delivery_status` / `open_error` reasons (an error class, never the raw tool message, which can echo an address) | Step 5, Step 8, Step 9 |
+| The stored user `agent_message` (a `--participants` value) and the assistant `agent_message` | Step 7, Step 10 |
+| The reply: headline, action-item list, issue lines, and the Neotoma display (an entity that failed a check is shown by type and id only, never its name or title) | Step 11 |
+
+Paths, keys and identifiers use the OPAQUE PROVENANCE REFERENCE instead of the pass:
+
+| Field | Value |
+|---|---|
+| `meeting_analysis.source_reference`, report `**Source:**` line | `<ref>` |
+| `meeting_analysis.report_path`, the report file name, the reply's report path | `<dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` (Step 6) |
+| `meeting-…` idempotency key, and any `canonical_name` or identifier derived for a stored entity | `meeting-<ref12>`; other identifiers are derived from fields already through the pass |
+| The raw transcript attached to the `store` | not attached when the withheld set is non-empty (the `transcription` entity or the private source path keeps it); when attached, under the file name `<ref12>.txt` |
+| Report `**Source path (operator-private):**` | the real path; the one exemption, because the report is local and never stored or sent |
 
 The pass is in addition to Step 3's scrub for public issues, not a replacement: Step 3 removes every name from a public body; this pass removes withheld-set identifiers from every field, private ones included.
 
@@ -103,7 +152,15 @@ The pass is in addition to Step 3's scrub for public issues, not a replacement: 
 - Quote `"send it to alice@example.com"` → `"send it to an attendee"`; if the address is the point of the quote, store `paraphrase: an attendee asked for the file by email`.
 - A first name alone, `"Alice thinks it's too expensive"` → `"an attendee thinks it's too expensive"`.
 - Speaker label `[Bob]` in a risk's `raised_by` → `Speaker 2`.
-- `"Dana will send the contract"` → unchanged: Dana is LINKED and not in the set.
+- `"Dana will send the contract"` → unchanged: Dana is LINKED and not in the set; `dana@example.org` in a linked recap header stays as written.
+- Percent-encoded email in a calendar title, `Call w/ alice%40example.com` → `Call w/ an attendee`.
+- Full-width letters, `ＡＬＩＣＥ approved it` → `an attendee approved it` (NFKC).
+- Accents removed, the set holds `Zoë Quint` (synthetic) and the quote says `Zoe Quint said no` → `an evaluator said no`.
+- Dots and a plus tag, `a.lice.r+news@example.com` in a quote → `an attendee` (matches the set's `alice.r@example.com`).
+- A zero-width space inside a name, `Al​ice` → `an attendee`.
+- Doubly encoded, `Alice%2520R` (decodes to `Alice%20R`, then `Alice R`) → `an attendee`.
+- A transcript file named `alice-call-2026-01-15.txt` → `source_reference: sha256:…`, report at `<dir>/2026-01-15_<ref12>_meeting_analysis.md`.
+- A field still changing after 8 decode rounds → not stored; the report notes `Redaction pass: field not stored (could not normalize)`.
 In this example the report header reads `**Redaction pass:** 23 fields checked, 4 replaced` (counts illustrative).
 
 ## Step 1: Resolve source + identify participants
@@ -123,8 +180,9 @@ In this example the report header reads `**Redaction pass:** 23 fields checked, 
      - Extract attendee names and emails from the calendar event, in working memory only.
      - Run the **ELIGIBILITY CHECK** (Person-data checks above) on every attendee. Discard the names and emails of attendees who are not eligible; keep only their count.
      - Cross-reference eligible attendees only with participants identified in step 3: update any participant whose email was previously unknown, then re-run the CONTACT-LINK CHECK for that participant.
-     - Store a `calendar_event` entity in Neotoma (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` as array of `{ name, email }` holding **eligible attendees only**; `calendar_event_id` from the API). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
-     - Record `calendar_event_entity_id` on the `meeting_analysis`.
+     - If a `calendar_event` with this `calendar_event_id` is already stored, do not store or edit it: run the REUSE CHECK (Person-data checks above) and link it only if it passes.
+     - Otherwise store a `calendar_event` entity in Neotoma (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` as array of `{ name, email }` holding **eligible attendees only**; `calendar_event_id` from the API). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
+     - Record `calendar_event_entity_id` on the `meeting_analysis` only for an event stored by this run or one that passed the REUSE CHECK.
      - If no attendee is eligible besides the operator, treat it as a missing match: do not store the `calendar_event`, set `calendar_event_entity_id` to null, and note `_Calendar: matched event not stored — no attendee besides the operator is eligible._` in the report.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
 5. **Classify meeting type** based on participants + content. Pick one:
@@ -143,7 +201,7 @@ If classification is ambiguous, pick the most defensible and explain in the repo
    - **Properties, assets, or locations** central to the discussion.
    - **Prior meetings / transcriptions / dispute_notes / plans** on the same matter (topical search), so this analysis links into an existing thread instead of forking a parallel one.
 
-   Use the matches to (a) reuse existing entity_ids and link into them via `REFERS_TO`, (b) name entities correctly instead of as generic stand-ins ("the builder" → the actual org), and (c) reconcile your findings against what memory already records (open questions already owned, prescriptions/deadlines already tracked, commitments already logged). **Do NOT treat the source-file dedup lookup (Step 1.2) or participant resolution (Step 1.3) as satisfying this step — those find the recording and the people, not the matter.** If nothing matches, note it and proceed; but the lookup is not optional.
+   Use the matches to (a) reuse existing entity_ids and link into them via `REFERS_TO`, each only after it passes the REUSE CHECK (Person-data checks above); search terms taken from the transcript are not stored, (b) name entities correctly instead of as generic stand-ins ("the builder" → the actual org), and (c) reconcile your findings against what memory already records (open questions already owned, prescriptions/deadlines already tracked, commitments already logged). **Do NOT treat the source-file dedup lookup (Step 1.2) or participant resolution (Step 1.3) as satisfying this step — those find the recording and the people, not the matter.** If nothing matches, note it and proceed; but the lookup is not optional.
 
 ## Step 2: Extract structured analysis
 
@@ -243,8 +301,10 @@ Each recap is stored in Neotoma as a `recap_message` entity (not `email_draft`) 
 
 Output location: alongside the transcript when the source is a file, otherwise under `data/imports/audio/`:
 
-- File source: `<transcript_dir>/<transcript_stem>_meeting_analysis.md`
-- Entity / paste source: `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`
+- File source: `<transcript_dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`
+- Entity / paste source: `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`
+
+The file name never uses the transcript's stem or a title (`<ref12>`: OPAQUE PROVENANCE REFERENCE, Person-data checks above).
 
 Template:
 
@@ -253,7 +313,8 @@ Template:
 
 **Date:** YYYY-MM-DD
 **Meeting type:** customer_call | partner_call | 1_on_1 | internal | interview | other
-**Source:** <transcript file path or transcription entity_id>
+**Source:** <ref>
+**Source path (operator-private):** <real transcript path, or `_none_`>
 **Transcription entity:** ent_… (or `_not linked_`)
 **Calendar event:** <title> @ <start_time> (ent_… or `_not found_`)
 **Participants:** Name <email or _unknown_> (LINKED participants only), <role label> (unlinked), …
@@ -325,7 +386,9 @@ One block per participant (or participant group).
 - Calendar attendees: N stored (eligible), M other attendees, not stored: no recorded relationship
 - Participants linked: <names of LINKED participants>
 - Not linked: <role label>: <no exact identifier | no recorded relationship | objection recorded> (one line each)
-- Objections surfaced to the operator: <role labels, or `_None._`>
+- Not linked (predates the checks): <`_Calendar: matched event not linked: stored attendee data predates the checks._` and one line per other record, or `_None._`>
+- Redaction notes: <`Redaction pass: field not stored (could not normalize)` per field, or `_None._`>
+- Objections and exceptions surfaced to the operator: <role labels for objections; entity ids of records not linked under the REUSE CHECK; or `_None._`>
 
 ## PII inventory (private)
 
@@ -360,7 +423,8 @@ Before storing, call `list_entity_types` with keywords `meeting`, `task`, `recap
 - `transcription` by audio_file_path (when source is a file produced by `transcribe_audio.py`).
 - `contact` / `person` for each participant by exact identifier (email, phone, existing speaker mapping), to run the CONTACT-LINK CHECK. A name-only hit does not link.
 - The **substantive matter entities** resolved in Step 1.6 (org/vendor/counterparty, dispute/claim/project, property/asset, prior meetings/dispute_notes/plans on the same matter) — reuse their entity_ids and `REFERS_TO`-link the `meeting_analysis` into them so the analysis joins the existing thread rather than forking a duplicate.
-- `calendar_event` by `calendar_event_id` (when a match was found in Step 1) — reuse if already stored.
+- `calendar_event` by `calendar_event_id` (when a match was found in Step 1) — if already stored, READ its `attendees` and run the REUSE CHECK; link it only if it passes, never edit or delete it.
+- Every other record this run will link or copy from (prior `meeting_analysis`, matter entities, reused `task`, `contact`) — READ it and run the REUSE CHECK first.
 - Existing open `task` entities for the same repo/topic — to avoid duplicates (including any already-owned follow-up on the matter surfaced in Step 1.6, so you don't create a parallel task).
 
 ### Store
@@ -372,11 +436,11 @@ Single `store` (combined entities + relationships) call when batchable. Every fr
 3. `meeting_analysis` with fields:
    - `title`, `meeting_date`, `meeting_type`
    - `source_type` (file | entity | text)
-   - `source_reference` (path or entity_id)
-   - `report_path` (absolute path to written markdown)
+   - `source_reference` (`<ref>`: the transcription entity id, else `sha256:` of path + mtime — never a path)
+   - `report_path` (absolute `<dir>/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` — never built from a file stem or title)
    - `participant_names` (array — LINKED participants by name, others by role label), `participant_contact_entity_ids` (array — LINKED participants only)
    - `person_data_checks` (object: `attendees_stored`, `attendees_not_stored`, `participants_linked`, `participants_not_linked` as counts, and `not_linked` as array of `{ label, reason }` with role labels only)
-   - `calendar_event_entity_id` (when matched; otherwise null)
+   - `calendar_event_entity_id` (when stored by this run or passed the REUSE CHECK; otherwise null)
    - `summary_bullets` (array)
    - `decisions` (array of `{ what, who, quote? }`)
    - `action_items_mine` (array of `{ description, due_date?, repo? }`)
@@ -387,14 +451,14 @@ Single `store` (combined entities + relationships) call when batchable. Every fr
    - `risks_or_blockers` (array of `{ risk, raised_by, quote? }`)
    - `repo_signal` (array of `{ repo_or_project, related_item_refs, public_issue_candidate }`)
    - `pii_inventory` (object with `names`, `emails`, `other` — names and emails of LINKED participants and eligible attendees only)
-   - `data_source` (e.g. `analyze-meeting.skill {timestamp} source=<path>`)
+   - `data_source` (e.g. `analyze-meeting.skill {timestamp} source=<ref>`)
 4. One `task` per Mark action item (no ineligible attendee's or unlinked participant's name or email in `description`; use a role label), with `description`, `due_date`, `status: open`, `source: meeting_analysis`, and a `REFERS_TO` edge to the `meeting_analysis`.
 5. One `recap_message` per LINKED participant (or group) — **only when `--recap` was passed** (otherwise create none), with `to_name`, `to_email` (or null), `format` (`email` | `message`), `subject` (email only), `body`, `participant_contact_entity_id`, `delivery_channel` (`gmail` | `message`), `delivery_status` (`staged` | `failed:<reason>` | `pending_manual_send`), `gmail_draft_id` (when staged).
 6. One `proposed_github_issue` per drafted issue, with `repo`, `title`, `labels` (array), `body_scrubbed`, `confidence`, `backed_by_quote` (verbatim — private), `opened_url` (null until Step 9 runs).
-7. `calendar_event` — store when a match was found and at least one attendee besides the operator passed the ELIGIBILITY CHECK (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` holding eligible attendees only, `calendar_event_id`). Skip if already retrieved, and never add an ineligible attendee to a retrieved one.
+7. `calendar_event` — store when a match was found and at least one attendee besides the operator passed the ELIGIBILITY CHECK (fields: `title` after the REDACTION PASS, `start_time`, `end_time`, `attendees` holding eligible attendees only, `calendar_event_id`). Skip if already retrieved: a retrieved event is never edited or deleted, and is linked only after the REUSE CHECK.
 8. `contact` — never created by this skill. Reuse the entity_ids of LINKED participants only; a participant that failed the CONTACT-LINK CHECK gets no new `contact` (including no stub).
 
-Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]`.
+Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]` — only when the withheld set is empty, under the file name `<ref12>.txt`. Otherwise do not attach it: the `transcription` entity or the private source path keeps it. The report file itself is never attached.
 
 ### Relationships
 
@@ -403,7 +467,8 @@ Batch via `relationships` in the same `store` call where possible:
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `meeting_analysis`.
 - `REFERS_TO`: `meeting_analysis` → `transcription` (when linked).
-- `REFERS_TO`: `meeting_analysis` → `calendar_event` (when matched).
+- `REFERS_TO`: `meeting_analysis` → `calendar_event` (when stored by this run, or retrieved and passed the REUSE CHECK).
+- `REFERS_TO`: `meeting_analysis` → each Step 1.6 matter entity — only after the REUSE CHECK passed.
 - `REFERS_TO`: `meeting_analysis` → each LINKED participant `contact` — only after the CONTACT-LINK CHECK passed; no edge for an unlinked participant. The same check gates any `REFERS_TO` from a `transcription` to a `contact` / `person`.
 - `REFERS_TO`: each `task` → `meeting_analysis` (and to the relevant LINKED `contact` when the task is owed to a specific person).
 - `REFERS_TO`: each `recap_message` (when `--recap`) → `meeting_analysis` + the LINKED recipient `contact` + the `transcription`.
@@ -412,7 +477,7 @@ Batch via `relationships` in the same `store` call where possible:
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-meeting-{timestamp_ms}`.
-- Per-meeting idempotency key for `meeting_analysis`: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>` — prevents duplicate analyses when re-run on the same transcript.
+- Per-meeting idempotency key for `meeting_analysis`: `meeting-<ref12>` (OPAQUE PROVENANCE REFERENCE) — prevents duplicate analyses when re-run on the same transcript.
 
 ## Step 8: Deliver recap messages (opt-in — only when `--recap`)
 
@@ -454,11 +519,11 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 
 Reply with:
 - One-line headline (e.g. `Meeting with Alice and Bob — 3 decisions, 4 of my action items, 2 issue drafts.`), naming LINKED participants only.
-- **Person-data checks** — one line: `attendees stored N / not stored M; participants linked X / not linked Y`. When an objection or stop-tracking marker was found, surface it on its own line by role label, stating that enrichment on that entity was stopped.
+- **Person-data checks** — one line: `attendees stored N / not stored M; participants linked X / not linked Y`. When an objection or stop-tracking marker was found, surface it on its own line by role label, stating that enrichment on that entity was stopped. List each record not linked under the REUSE CHECK by entity type and id, so the operator can repair it.
 - **My action items** as a short numbered list (max 5) with due dates.
 - **Recap messages** — only when `--recap` was passed: one line per message: `→ <Name> — email: <staged|failed> | message: pending_manual_send`. When not opted in, state once: `Recap: not drafted (pass --recap to draft).`
 - **Proposed issues** — one line per issue: `<owner/repo>: <title> — <opened-URL | draft>`.
-- Absolute report path.
+- Absolute report path (the opaque `<YYYY-MM-DD>_<ref12>` file name).
 - `meeting_analysis` entity id and a list of created `task` / `recap_message` (when `--recap`) / `proposed_github_issue` entity ids.
 
 Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing created and retrieved entities.
