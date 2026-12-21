@@ -3281,14 +3281,74 @@ def build_job(
     )
 
 
-def refuse_uncontained_stdin(job: FlyJob) -> None:
-    """Refuse a job whose complete stdin holds anything shaped like a credential.
+# Every FlyJob field the launch sends to the machine (job.json, argv.json,
+# stdin, the system prompt file, the machine environment). Each is scanned by
+# ``refuse_uncontained_job``; a field added to FlyJob must be listed here or in
+# JOB_FIELDS_NOT_SCANNED (test_fly_stdin_containment checks the split).
+SCANNED_JOB_FIELDS: tuple[str, ...] = (
+    "run_id", "role", "provider", "repository", "argv", "stdin", "system_prompt",
+    "child_credential_names", "neotoma_token_name", "neotoma_jwk_name",
+    "neotoma_base_url", "neotoma_mcp", "neotoma_tool_allowlist", "probe_env_names",
+    "delivery", "task_id",
+)
+JOB_FIELDS_NOT_SCANNED: dict[str, str] = {
+    "secrets": "the credentials the machine is meant to receive, read from the "
+               "runner's own store, never task text",
+    "timeout": "an integer the runner sets",
+    "needs_github": "a boolean the runner sets",
+    "github_delivery_contract": "a boolean the runner sets",
+    "neotoma_tools_unavailable": "a boolean the runner sets",
+    "machine_id": "set by the executor after launch, never sent",
+    "stdout_truncated": "set by the executor after the run, never sent",
+    "remote_state": "set by the executor after launch, never sent",
+    "outcome_unknown": "set by the executor after launch, never sent",
+    "launch_requested": "set by the executor at launch, never sent",
+    "delivery_result": "read back from the machine after the run, never sent",
+    "queue_read": "a local callable for the task queue, never sent",
+    "queue_note": "a local callable for the task queue, never sent",
+    "queue_expected": "local queue bookkeeping, never sent",
+    "queue_generation": "local queue bookkeeping, never sent",
+    "queue_last_note_at": "local queue bookkeeping, never sent",
+}
+
+
+class _Unscannable(Exception):
+    pass
+
+
+def _scan_channel(credential_scan: Any, value: Any) -> Any:
+    """The first finding in *value* (text, bytes, or nested lists and maps of
+    them), or None. A value of any other kind raises ``_Unscannable``."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return None
+    if isinstance(value, (bytes, str)):
+        return credential_scan.scan(value)
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            finding = _scan_channel(credential_scan, item)
+            if finding is not None:
+                return finding
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            pair = f"{key}: {item}" if isinstance(item, (str, bytes)) else None
+            for part in (key, item, pair):
+                finding = _scan_channel(credential_scan, part)
+                if finding is not None:
+                    return finding
+        return None
+    raise _Unscannable(type(value).__name__)
+
+
+def refuse_uncontained_job(job: FlyJob) -> None:
+    """Refuse a job when anything it sends the machine holds text shaped like a
+    credential: stdin, the system prompt, every argument, and every other field
+    in SCANNED_JOB_FIELDS.
 
     Every Fly launch goes through ``FlyExecutor.run``, which calls this before
-    any token, reservation or machine call, on the exact bytes the machine is
-    sent (the prompt and every task-derived part the dispatcher put in it).
-    The log names the rule and offset only, never the matched text; the
-    refusal never falls back to a local run.
+    any token, reservation or machine call. The log names the field, rule and
+    offset only, never the matched text; the refusal never falls back to a
+    local run.
     """
     try:
         from lib.daemon_runtime import credential_scan  # noqa: PLC0415
@@ -3296,22 +3356,28 @@ def refuse_uncontained_stdin(job: FlyJob) -> None:
         raise FlyIneligible(
             "credential scan: lib/daemon_runtime/credential_scan.py is not available; "
             "nothing was launched", never_local=True) from None
-    if job.stdin is None:
-        # A job with no stdin sends the machine no task-derived input, so this
-        # step has nothing to scan; absence is passed explicitly, not as b"".
-        return
-    if not isinstance(job.stdin, (bytes, str)):
+    for name in ("stdin", "system_prompt"):
+        value = getattr(job, name)
+        # A missing stdin sends no task-derived input; absence passes explicitly.
+        if value is not None and not isinstance(value, (bytes, str)):
+            raise FlyIneligible(
+                f"credential scan: the job {name} is neither bytes nor text and cannot "
+                "be shown clean; nothing was launched", never_local=True)
+    for name in SCANNED_JOB_FIELDS:
+        try:
+            finding = _scan_channel(credential_scan, getattr(job, name))
+        except _Unscannable as exc:
+            raise FlyIneligible(
+                f"credential scan: the job {name} holds a {exc} value that cannot be "
+                "shown clean; nothing was launched", never_local=True) from None
+        if finding is None:
+            continue
+        log.warning(f"[fly] run={job.run_id}: input refused by credential scan "
+                    f"(field={name} rule={finding.rule} offset={finding.offset})")  # fmt: skip
         raise FlyIneligible(
-            "credential scan: the job input is neither bytes nor text and cannot be "
-            "shown clean; nothing was launched", never_local=True)
-    finding = credential_scan.scan(job.stdin)
-    if finding is None:
-        return
-    log.warning(f"[fly] run={job.run_id}: input refused by credential scan "
-                f"(rule={finding.rule} offset={finding.offset})")  # fmt: skip
-    raise FlyIneligible(
-        "the job input holds text shaped like a credential; remove it from the task "
-        "or prompt before dispatching again; nothing was launched", never_local=True)
+            f"the job {name} holds text shaped like a credential; remove it from the "
+            "task or prompt before dispatching again; nothing was launched",
+            never_local=True)
 
 
 def _check_delivery(delivery: Any, *, repository: str, stdin: bytes, github_requested: bool,
@@ -4141,7 +4207,7 @@ class FlyExecutor:
         # Before any credential, ledger write or machine call.
         self._refuse_if_halted(job)
         self.config.require_valid_limits()
-        refuse_uncontained_stdin(job)
+        refuse_uncontained_job(job)
         tokens = _TokenOwner(self._revoke)
         launch = _LaunchState()
         self._active.add(job.run_id)
