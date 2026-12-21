@@ -96,7 +96,9 @@ _CONTEXT_WORDS = (
     r"|(?<![A-Za-z0-9_-])key")
 _ASSIGNED = re.compile(
     rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*(?:=>|:=|[:=])[ \t]*(?:\r?\n[ \t]*)?"
-    r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|(?P<value><[^<>\n]*>|\[[^\[\]\n]*\]|"
+    r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|"
+    r"(?P<value>(?:\$\{[^{}\s]+\}|\{\{[^{}\n]+\}\})[^\s\"'`,;\]]*|"
+    r"<[^<>\n]*>|\[[^\[\]\n]*\]|"
     r"[a-z]+(?:[_.][a-z]+)+\([^()\n]*\)|[^\s\"'`,;}\]]+))")
 # The value after an Authorization scheme word.
 _SCHEME_WORDS = frozenset({
@@ -158,14 +160,16 @@ def is_allowed_placeholder(value: str) -> bool:
 def _assigned_value_is_hit(value: str, quoted: bool) -> bool:
     """A value in an explicit credential context: a hit whatever its length or
     characters (one character is a hit) unless it is an allowed placeholder."""
-    if is_allowed_placeholder(value):
+    if not value or is_allowed_placeholder(value):
         return False
     if not quoted:
-        stripped = value.rstrip(_EDGE)
-        # Ignore prose punctuation after a placeholder, but punctuation alone
-        # is still a value unless it is explicitly on the allow list.
-        value = stripped or value
-    return bool(value) and not is_allowed_placeholder(value)
+        # Check each punctuation boundary so closing braces in a reference are
+        # preserved. Punctuation alone is still a value.
+        while value and value[-1] in _EDGE:
+            value = value[:-1]
+            if is_allowed_placeholder(value):
+                return False
+    return True
 
 
 def _non_secret_label(label: str) -> bool:

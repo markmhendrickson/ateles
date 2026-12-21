@@ -358,6 +358,22 @@ def test_hyphen_led_value_after_a_credential_flag_is_found(flag, value):
     assert finding is not None and finding.rule == "flag_value"
 
 
+def test_references_stay_allowed_when_a_hyphen_led_flag_value_is_present():
+    references = ("${GH_TOKEN}", "$API_KEY", "{{ secrets.TOKEN }}")
+    for reference in references:
+        assert credential_scan.scan(f"Set password: {reference} before running.") is None
+        assert credential_scan.scan(f"Set password: {reference}.") is None
+    for reference in (references[0], references[2]):
+        finding = credential_scan.scan(f"Set password: {reference}suffix")
+        assert finding is not None and finding.rule == "labelled_value"
+
+    text = " ".join(f"Set password: {reference} before running." for reference in references)
+    text += f" tool --token {_j('-', 'Qz7v', 'Lm2R', 't9x')}"
+    finding = credential_scan.scan(text)
+    assert finding is not None and finding.rule == "flag_value"
+    assert finding.offset == text.index("--token")
+
+
 @pytest.mark.parametrize("flag", [_j("--tok", "en"), _j("--pass", "word"),
                                  _j("--api-", "key"), _j("--sec", "ret")])
 def test_named_placeholder_after_a_credential_flag_is_allowed(flag):
