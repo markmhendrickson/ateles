@@ -768,7 +768,7 @@ def test_text_fields_read_missing_null_and_text_values_as_text(name):
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("100.04", "100.04"), (80, "80.00"), (80.5, "80.50"),
+    ("100.04", "100.04"), (80, "80.00"), (Decimal("80.5"), "80.50"),
     ("0.01", "0.01"), ("33.33", "33.33"), ("1153.30", "1153.30"),
 ])
 def test_amount_eur_parses_exact_cents(raw, expected):
@@ -782,6 +782,7 @@ def test_amount_eur_parses_exact_cents(raw, expected):
 @pytest.mark.parametrize("raw", [
     True, "1e2", "NaN", "Infinity", "-1", "0", "0.00", "1.001",
     "1,000", "text", "+10", " 10 ", float("inf"), 0.1 + 0.2,
+    80.0, None, [], {},
 ])
 def test_amount_eur_refuses_unsafe_notation(raw):
     from handlers.payment_profile import parse_amount_eur

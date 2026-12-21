@@ -114,7 +114,7 @@ class PaymentProfile:
 def parse_wise_recipient_id(raw: Any) -> int | None:
     """Normalise a stored ``wise_recipient_id`` to a positive int.
 
-    Accepts an int, an integral float, or a numeric string. Empty/None means
+    Accepts an int, an integral float or Decimal, or a numeric string. Empty/None means
     "not set" (returns None). Anything else raises ``ValueError``: a recipient
     id that does not parse must fail closed, never be guessed at.
     """
@@ -125,6 +125,10 @@ def parse_wise_recipient_id(raw: Any) -> int | None:
     if isinstance(raw, float):
         if raw != int(raw):
             raise ValueError(f"wise_recipient_id {raw!r} is not an integer")
+        raw = int(raw)
+    if isinstance(raw, Decimal):
+        if not raw.is_finite() or raw != raw.to_integral_value():
+            raise ValueError("wise_recipient_id is not an integer")
         raw = int(raw)
     if isinstance(raw, str):
         text = raw.strip()
@@ -142,21 +146,39 @@ def parse_amount_eur(raw: Any) -> Decimal:
     """Parse plain, positive EUR notation exactly, with at most two decimals."""
     if isinstance(raw, bool):
         raise TypeError("amount_eur must be a number, not a boolean")
-    if not isinstance(raw, (str, int, float, Decimal)):
+    # A float has already lost its source literal's precision. The Neotoma
+    # response decoder supplies Decimal for JSON fractional numbers instead.
+    if not isinstance(raw, (str, int, Decimal)):
         raise TypeError("amount_eur must be a number")
     text = str(raw)
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", text):
-        raise ValueError("amount_eur must be plain decimal notation with at most two digits after the point")
+    if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", text):
+        raise ValueError("amount_eur must be plain decimal notation")
     try:
         amount = Decimal(text)
     except InvalidOperation as exc:
         raise ValueError("amount_eur is not a valid decimal amount") from exc
     if amount <= 0:
         raise ValueError("amount_eur must be positive")
+    if "." in text and len(text.split(".", 1)[1]) > 2:
+        raise ValueError("amount_eur has more than two decimal places")
     try:
         return amount.quantize(Decimal("0.01"))
     except InvalidOperation as exc:
         raise ValueError("amount_eur is outside the supported decimal range") from exc
+
+
+def _amount_hold_detail(error: Exception) -> str:
+    """Give the operator the correction for the rejected amount, without its raw value."""
+    reason = str(error)
+    if reason == "amount_eur must be positive":
+        return "amount_eur must be positive; set a positive whole-euro amount."
+    if reason == "amount_eur has more than two decimal places":
+        return "amount_eur has more than two decimal places; set an exact whole-euro amount."
+    if reason == "approval amount cannot represent cents":
+        return "amount_eur is not a whole number of euros; set a whole-euro amount."
+    if reason == "amount_eur is outside the supported decimal range":
+        return "amount_eur is outside the supported decimal range; set a smaller whole-euro amount."
+    return "amount_eur must be a plain decimal number; set a positive whole-euro amount."
 
 
 def _bool_field(snap: dict, name: str) -> bool:
@@ -310,7 +332,7 @@ def load_profiles_from_neotoma(
 
         def _fetch():
             with urllib.request.urlopen(req, timeout=NEOTOMA_TIMEOUT_SEC) as resp:
-                return json.loads(resp.read())
+                return json.loads(resp.read(), parse_float=Decimal)
 
         data = call_with_retry(_fetch, "Neotoma payment_profile fetch")
     except urllib.error.HTTPError as exc:
@@ -500,7 +522,7 @@ def load_profiles_from_neotoma(
             if parsed_amount != parsed_amount.to_integral_value():
                 raise ValueError("approval amount cannot represent cents")
             amount_eur = int(parsed_amount)
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError) as exc:
             log.warning(
                 f"payment_profile {label!r} invalid amount_eur={amount_raw!r} — skipped"
             )
@@ -508,21 +530,7 @@ def load_profiles_from_neotoma(
                 item.get("entity_id"),
                 label,
                 REASON_BAD_AMOUNT,
-                "amount_eur is not a whole number of euros, so no transfer can "
-                "be constructed from this profile.",
-            )
-            return
-
-        if amount_eur <= 0:
-            log.warning(
-                f"payment_profile {label!r} amount_eur must be positive — skipped"
-            )
-            _strand(
-                item.get("entity_id"),
-                label,
-                REASON_BAD_AMOUNT,
-                "amount_eur must be positive; the profile is active but "
-                "describes no payable amount.",
+                _amount_hold_detail(exc),
             )
             return
 
@@ -730,16 +738,17 @@ def _load_profile(
         if parsed_amount != parsed_amount.to_integral_value():
             raise ValueError("approval amount cannot represent cents")
         amount_eur = int(parsed_amount)
-    except ValueError:
+    except (ValueError, TypeError, OverflowError) as exc:
         log.warning(
             f"[{prefix}] Invalid {prefix}_AMOUNT_EUR={amount_raw!r} — profile skipped"
         )
-        return None
+        if strandings is not None:
+            from strandings import REASON_BAD_AMOUNT, Stranding
 
-    if amount_eur <= 0:
-        log.warning(
-            f"[{prefix}] {prefix}_AMOUNT_EUR must be positive — profile skipped"
-        )
+            strandings.append(Stranding(
+                entity_id="", label=label, reason=REASON_BAD_AMOUNT,
+                detail=_amount_hold_detail(exc),
+            ))
         return None
 
     task_kw_raw = env("TASK_KEYWORDS", keywords_raw)
