@@ -59,7 +59,6 @@ def test_no_flag_task_is_public():
     [
         _task(repo="owner/app2"),
         _task(pr=PR + 1),
-        _task(tags=("Private-Review",)),
         _task(tags=("private-review-later",)),
         _task(tags=("other",)),
         _task(tags=None),
@@ -276,9 +275,13 @@ def test_malformed_next_cursor_is_unknown(cursor):
     assert _answer([], next_cursor=cursor).status == pr_mod.UNKNOWN
 
 
-@pytest.mark.parametrize("cursor", [None, ""])
-def test_an_absent_next_cursor_keeps_the_answer(cursor):
-    assert _answer([], next_cursor=cursor).status == pr_mod.PUBLIC
+def test_an_absent_next_cursor_keeps_the_answer():
+    assert _answer([], next_cursor=None).status == pr_mod.PUBLIC
+
+
+def test_an_empty_next_cursor_is_unknown():
+    """An empty cursor is neither a continuation nor its absence."""
+    assert _answer([], next_cursor="").status == pr_mod.UNKNOWN
 
 
 def test_flag_found_among_unrelated_rows():
@@ -342,14 +345,14 @@ def test_missing_next_page_cursor_is_unknown(cursor):
         REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
 
 
-@pytest.mark.parametrize("cursor", [None, ""])
+@pytest.mark.parametrize("cursor", [None])
 def test_complete_pages_with_only_valid_nonmatching_rows_are_public(cursor):
     second = {"entities": [_task(pr=PR + 101, tags=("other",))],
               "total": 101, "has_more": False, "next_cursor": cursor}
     assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PUBLIC
 
 
-@pytest.mark.parametrize("cursor", [None, ""])
+@pytest.mark.parametrize("cursor", [None])
 def test_matching_private_flag_on_second_page_is_private(cursor):
     second = {"entities": [_task()], "total": 101, "has_more": False,
               "next_cursor": cursor}
