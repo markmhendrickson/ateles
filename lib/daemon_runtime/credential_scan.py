@@ -74,10 +74,10 @@ _ALLOWED_PLACEHOLDER_FORMS = (
     re.compile(r"\{\{[^{}]*\}\}"),                          # {{ template }}
     re.compile(r"\*+|x+|X+|\.\.\.+|…"),               # a mask
     re.compile(r"op://\S+"),                                # a secret-store reference
-    re.compile(r"[^{}\s]*\{[A-Za-z_][\w.]*\}[^\s]*"),        # a template with a {name} slot
-    re.compile(r"[^<>\s]*<[^<>]+>.*"),                       # a template with a <slot>
+    # A template: lower-case words joined by separators, around {name} or <slot>.
+    re.compile(r"(?:(?:[a-z]+[-_.:/])*(?:\{[A-Za-z_][\w.]*\}|<[^<>]+>)[-_.:/]?)+(?:[a-z]+)?"),
     re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?"),        # a date
-    re.compile(r"[A-Za-z_][\w.]*\(.*"),                      # a code call: read_token()
+    re.compile(r"[a-z]+(?:[_.][a-z]+)+\(.*"),               # a code call: read_token()
     re.compile(r"(?i)your[-_][a-z_-]*|[a-z_-]*[-_]here"),    # an example placeholder
 )
 # Words that open an explicit credential context. Each starts a word, or
@@ -259,7 +259,8 @@ def _scan_view(text: str) -> Finding | None:
             return Finding("secret_environment_line", match.start())
     for match in _NEAR_WORD.finditer(text):
         value = match.group("value")
-        if _entropy(value) > _ENTROPY_THRESHOLD and any(c.isdigit() for c in value):
+        if (_entropy(value) > _ENTROPY_THRESHOLD and any(c.isdigit() for c in value)
+                and not re.fullmatch(r"[a-z0-9_]+", value)):
             return Finding("high_entropy_near_credential_word", match.start("value"))
     return None
 

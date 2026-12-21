@@ -355,8 +355,8 @@ def test_mixed_nested_encodings_are_decoded_and_found(chain):
 
 
 def test_text_still_changing_at_the_depth_bound_is_refused():
-    text = "plain words"
-    for _ in range(credential_scan.MAX_DECODE_DEPTH + 2):
+    text = "ok"
+    for _ in range(credential_scan.MAX_DECODE_DEPTH + 1):
         text = _pct(text)
     finding = credential_scan.scan(_stdin(body=text))
     assert finding is not None and finding.rule == "decoding_depth_exceeded"
@@ -434,3 +434,26 @@ def test_the_allow_list_is_small_and_named():
 ])
 def test_ordinary_prose_around_credential_words_still_launches(text):
     assert credential_scan.scan(text) is None
+
+
+@pytest.mark.parametrize("marker", ["<x>", "{a}", "(", "()"])
+def test_a_value_with_a_template_or_call_marker_attached_is_still_found(marker):
+    assert credential_scan.scan(f"password={_VALUES['mixed']}{marker}") is not None
+    assert credential_scan.scan(f"token: {_VALUES['lower_letters']}{marker}") is not None
+
+
+@pytest.mark.parametrize("text", [
+    "the idempotency key update_plan_todos_2026_12_21_run4 is reused",
+    "Use idempotency_key: `update-plan-<field>-<YYYY-MM-DD>`.",
+    "credential = os.getenv(\"SERVICE_API_TOKEN\")",
+    "Turn key: `conversation-{conversation_id}-{turn_id}`",
+])
+def test_identifiers_templates_and_calls_after_credential_words_still_launch(text):
+    assert credential_scan.scan(text) is None
+
+
+def test_a_labelled_bytes_value_in_a_map_is_judged_as_text(fly_env):
+    job = _build(_stdin())
+    job.delivery = {"password": _VALUES["lower_letters"].encode()}
+    with pytest.raises(fly_runner.FlyIneligible):
+        fly_runner.refuse_uncontained_job(job)

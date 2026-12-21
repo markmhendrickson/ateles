@@ -3331,7 +3331,11 @@ def _scan_channel(credential_scan: Any, value: Any) -> Any:
         return None
     if isinstance(value, dict):
         for key, item in value.items():
-            pair = f"{key}: {item}" if isinstance(item, (str, bytes)) else None
+            if isinstance(item, bytes):
+                item_text = item.decode("utf-8", "replace")
+            else:
+                item_text = item if isinstance(item, str) else None
+            pair = f"{key}: {item_text}" if item_text is not None else None
             for part in (key, item, pair):
                 finding = _scan_channel(credential_scan, part)
                 if finding is not None:
