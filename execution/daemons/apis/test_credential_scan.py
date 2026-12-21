@@ -224,6 +224,35 @@ def test_an_authorization_scheme_value_of_letters_only_is_found():
         _j("Authorization: Bas", "ic ", _VALUES["lower_letters"])) is not None
 
 
+@pytest.mark.parametrize("label", ["password", "token", "secret", "api_key", "key"])
+@pytest.mark.parametrize("scheme", [_j("Bea", "rer"), _j("Bas", "ic")])
+def test_scheme_words_are_values_under_other_credential_labels(label, scheme):
+    finding = credential_scan.scan(f"{label}: {scheme}")
+    assert finding is not None and finding.rule == "labelled_value"
+
+
+def test_credential_assignment_value_after_crlf_is_found():
+    finding = credential_scan.scan(_j("pass", "word:\r\n  q", "7"))
+    assert finding is not None and finding.rule == "labelled_value"
+
+
+@pytest.mark.parametrize("scheme", [_j("Bea", "rer"), _j("Bas", "ic")])
+def test_authorization_scheme_word_alone_is_not_a_value(scheme):
+    assert credential_scan.scan(f"Authorization: {scheme}") is None
+
+
+@pytest.mark.parametrize("entry", [
+    _j("machine host.test login deploy pass", "word "),
+    _j("default login deploy pass", "word "),
+    _j("default pass", "word "),
+])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_netrc_password_on_a_later_line_is_found(entry, newline):
+    text = entry.replace(" password ", f"{newline}password ") + _j("q", "7")
+    finding = credential_scan.scan(text)
+    assert finding is not None and finding.rule == "netrc_password"
+
+
 @pytest.mark.parametrize("placeholder", [
     "redacted", "REDACTED", "none", "null", "example", "required", "your-token-here",
     "GH_TOKEN", "NEOTOMA_BEARER_TOKEN", "${GH_TOKEN}", "$API_KEY", "<your token>",

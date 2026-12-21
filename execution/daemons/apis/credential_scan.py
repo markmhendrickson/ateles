@@ -95,7 +95,7 @@ _CONTEXT_WORDS = (
     r"connection[_ -]?string|mnemonic|nonce|jwk|bearer|pwd|pat(?![A-Za-z]))"
     r"|(?<![A-Za-z0-9_-])key")
 _ASSIGNED = re.compile(
-    rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*(?:=>|:=|[:=])[ \t]*\n?[ \t]*"
+    rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*(?:=>|:=|[:=])[ \t]*(?:\r?\n[ \t]*)?"
     r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|(?P<value><[^<>\n]*>|[^\s\"'`,;}\]]+))")
 # The value after an Authorization scheme word.
 _SCHEME_WORDS = frozenset({
@@ -118,8 +118,8 @@ _SET_STATEMENT = re.compile(
     r"(?im)(?:^|[;&|(]|\b(?:then|do)\b)[ \t]*(?:export|set|setx|setenv|declare|readonly|local)"
     r"(?:[ \t]+-{1,2}[A-Za-z]+)*[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+[\"'`]?(?P<value>[^\s\"'`]+)")
 _NETRC = re.compile(
-    r"(?i)\b(?:machine|login|account|default)\b[ \t]+\S+[ \t]+"
-    r"(?:(?:login|account)[ \t]+\S+[ \t]+)*(?:password|passwd)[ \t]+(?P<value>\S+)")
+    r"(?i)\b(?:(?:machine|login|account)\s+\S+|default)\s+"
+    r"(?:(?:login|account)\s+\S+\s+)*(?:password|passwd)\s+(?P<value>\S+)")
 # URL userinfo: the password part of ``scheme://user:password@host``.
 _USERINFO = re.compile(r"(?<=://)[^/\s:@]*:(?P<value>[^/\s@]+)@")
 # A credential word and whitespace inside running prose is not an explicit
@@ -280,7 +280,7 @@ def _scan_view(text: str) -> Finding | None:
             continue
         quoted = match.group("q") is not None
         value = match.group("quoted") if quoted else match.group("value")
-        if not quoted and value.lower() in _SCHEME_WORDS:
+        if not quoted and match.group("label").lower() == "authorization" and value.lower() in _SCHEME_WORDS:
             continue  # an Authorization scheme word: the scheme rule judges its value
         if _assigned_value_is_hit(value, quoted):
             return Finding("labelled_value", match.start())
