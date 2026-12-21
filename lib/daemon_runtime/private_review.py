@@ -134,6 +134,8 @@ _ENTITY_ID_RE = re.compile(r"[\x21-\x7e]{1,256}")
 # punctuation, quote, bracket, brace, backslash or whitespace can appear.
 _SIMPLE_TAG_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 MAX_LEGACY_TAGS = 64
+# One element of a list-typed ``tags`` value: non-empty and bounded.
+MAX_TAG_CHARS = 256
 MAX_LEGACY_TAGS_CHARS = 4096
 
 Request = Callable[..., Any]
@@ -229,7 +231,8 @@ def task_tags(snap: dict) -> list[str] | None:
     if isinstance(tags, str):
         parsed = _legacy_string_tags(tags)
     elif isinstance(tags, list) and all(
-        isinstance(tag, str) and _is_one_clean_line(tag) for tag in tags
+        isinstance(tag, str) and 0 < len(tag) <= MAX_TAG_CHARS and _is_one_clean_line(tag)
+        for tag in tags
     ):
         parsed = tags
     else:
@@ -246,20 +249,17 @@ def _is_near_flag_tag(tag: str) -> bool:
     person would read as the same tag (other case, surrounding or inner
     whitespace, compatibility forms such as fullwidth letters, another dash
     or an underscore, any control or format character) is unreadable rather
-    than unrelated: the row makes the lookup UNKNOWN."""
+    than unrelated: the row makes the lookup UNKNOWN. Two spellings read the
+    same when their letters and digits agree after compatibility
+    normalization and case folding."""
     if tag == PRIVATE_REVIEW_TAG:
         return False
-    folded = []
-    for ch in unicodedata.normalize("NFKC", tag):
-        category = unicodedata.category(ch)
-        if category[0] == "C":
-            continue
-        if category[0] == "Z" or category == "Pd" or ch == "_" or ch.isspace():
-            folded.append("-")
-        else:
-            folded.append(ch)
-    text = re.sub("-+", "-", "".join(folded).casefold()).strip("-")
-    return text == PRIVATE_REVIEW_TAG
+    return _letters_and_digits(tag) == _letters_and_digits(PRIVATE_REVIEW_TAG)
+
+
+def _letters_and_digits(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in folded if ch.isalnum())
 
 
 def _is_one_clean_line(text: str) -> bool:
@@ -289,7 +289,9 @@ def _legacy_string_tags(text: str) -> list[str] | None:
     string before either syntax is parsed)) is None."""
     if len(text) > MAX_LEGACY_TAGS_CHARS or not _is_one_clean_line(text):
         return None
-    text = text.strip()
+    # Only the ASCII space is trimmed; any other whitespace fails the item
+    # pattern below.
+    text = text.strip(" ")
     if not text:
         return []
     if text.startswith("["):
@@ -302,11 +304,11 @@ def _legacy_string_tags(text: str) -> list[str] | None:
         if (
             not isinstance(parsed, list)
             or len(parsed) > MAX_LEGACY_TAGS
-            or not all(isinstance(tag, str) for tag in parsed)
+            or not all(isinstance(tag, str) and 0 < len(tag) <= MAX_TAG_CHARS for tag in parsed)
         ):
             return None
         return parsed
-    items = [item.strip() for item in text.split(",")]
+    items = [item.strip(" ") for item in text.split(",")]
     if len(items) > MAX_LEGACY_TAGS or not all(_SIMPLE_TAG_RE.fullmatch(item) for item in items):
         return None
     return items

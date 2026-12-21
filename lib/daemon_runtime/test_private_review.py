@@ -1232,3 +1232,195 @@ def test_any_line_boundary_or_control_in_a_tag_list_element_is_unreadable(sep):
 def test_clean_tags_still_classify(raw, parsed):
     assert pr_mod.task_tags({"tags": raw}) == parsed
     assert _both_paths([_task_with_raw_tags(raw)]) == (pr_mod.PRIVATE,) * 3
+
+
+# ── one table of malformed inputs, through the whole pipeline ───────────────
+#
+# For every input the reader consumes (repository, tags, the flag tag itself,
+# total, cursor), each malformed variant is run through classify_task_row (row
+# inputs), answer_from_response and private_review_status, and must be
+# UNKNOWN. The one clean canonical input of each kind yields PUBLIC (or
+# PRIVATE for a flag row naming this PR), so the table cannot pass by
+# rejecting everything.
+
+_ALL_BREAKS = ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
+               "\x85", " ", " "]
+_CONTROLS = ["\x00", "\x01", "\x07", "\x1b", "\x7f", "​", "﻿", " "]
+_WRONG_TYPES = [None, 7, 0, True, ["x"], {"x": 1}, b"owner/app", 1.5]
+
+
+def _fullwidth(text):
+    return "".join(chr(ord(ch) + 0xFEE0) if "!" <= ch <= "~" else ch for ch in text)
+
+
+def _string_variants(clean):
+    """Every malformed spelling of the clean string ``clean``."""
+    out = [f" {clean}", f"{clean} ", f"\t{clean}", f"{clean}\t", f"{clean}\n"]
+    for ch in _ALL_BREAKS + _CONTROLS:
+        out += [f"{clean}{ch}", f"{ch}{clean}", clean[:3] + ch + clean[3:]]
+    out += [_fullwidth(clean), _fullwidth(clean[:1]) + clean[1:],
+            clean[:-1] + _fullwidth(clean[-1]), "", "x" * 5000 + clean]
+    return out
+
+
+def _flag_row(**snap):
+    base = {"repository": REPO, "pr_number": PR, "tags": ["private-review"]}
+    base.update(snap)
+    return {"entity_id": "ent_flag", "snapshot": base}
+
+
+def _pipeline(rows, **extra):
+    """(classify problem or None per row, direct answer, entry-point answer)."""
+    problems = tuple(pr_mod.classify_task_row(r["snapshot"])[0] is not None for r in rows)
+    data = {"entities": rows, "total": len(rows), **extra}
+    for key, value in extra.items():
+        if value is _ABSENT:
+            del data[key]
+    direct = pr_mod.answer_from_response(REPO, PR, dict(data)).status
+    entry = pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: dict(data)).status
+    return problems, direct, entry
+
+
+_ABSENT = object()
+
+
+def _malformed_cases():
+    cases = []
+    for v in _string_variants(REPO) + _WRONG_TYPES + ["owner", "/app", "owner/", "o/a/b"]:
+        cases.append(("repository", repr(v)[:40], [_flag_row(repository=v)], {}))
+    tag_variants = (_string_variants("private-review")
+                    + ["Private-Review", "PRIVATE-REVIEW", "private_review",
+                       "private‐review", "private−review", "private review"])
+    for v in tag_variants:
+        cases.append(("flag", repr(v)[:40], [_flag_row(tags=["build", v])], {}))
+        if isinstance(v, str) and "," not in v and '"' not in v and "\\" not in v:
+            cases.append(("flag-str", repr(v)[:40], [_flag_row(tags=f"build,{v}")], {}))
+    for v in [None, 7, True, {"x": 1}, b"private-review", [7], [None], [["private-review"]]]:
+        cases.append(("tags", repr(v)[:40], [_flag_row(tags=v)], {}))
+    for v in _string_variants("1") + [None, True, False, -1, 2, 1.0, "1", [1], {"t": 1}, b"1"]:
+        if v is None:
+            # An absent total needs has_more: false to prove completeness.
+            cases.append(("total", "None", [_task(tags=("other",))], {"total": _ABSENT}))
+            continue
+        cases.append(("total", repr(v)[:40], [_task(tags=("other",))], {"total": v}))
+    for v in _string_variants("abc") + [7, True, ["abc"], {"c": 1}, b"abc", "abc"]:
+        cases.append(("cursor", repr(v)[:40], [_task(tags=("other",))], {"next_cursor": v}))
+    return cases
+
+
+_MALFORMED_CASES = _malformed_cases()
+
+
+def test_malformed_case_table_is_large():
+    """The count stated in the PR text; a shrinking table is a lost case."""
+    assert len(_MALFORMED_CASES) >= 380
+
+
+@pytest.mark.parametrize(
+    "kind,label,rows,extra", _MALFORMED_CASES,
+    ids=[f"{c[0]}-{i}" for i, c in enumerate(_MALFORMED_CASES)])
+def test_every_malformed_input_is_unknown_through_the_whole_pipeline(kind, label, rows, extra):
+    problems, direct, entry = _pipeline(rows, **extra)
+    raw = rows[0]["snapshot"].get("tags") if rows else None
+    if kind == "flag-str" and raw.split(",", 1)[1].strip(" ") == "private-review":
+        # The comma-separated syntax trims ASCII spaces around each item: the
+        # flag is read, never skipped.
+        assert (direct, entry) == (pr_mod.PRIVATE, pr_mod.PRIVATE), label
+        return
+    assert direct == pr_mod.UNKNOWN, (kind, label)
+    assert entry == pr_mod.UNKNOWN, (kind, label)
+    if kind in ("repository", "flag", "flag-str", "tags"):
+        assert problems == (True,), (kind, label)
+
+
+@pytest.mark.parametrize("rows,expected", [
+    ([_task(tags=("other",))], pr_mod.PUBLIC),
+    ([], pr_mod.PUBLIC),
+    ([_flag_row()], pr_mod.PRIVATE),
+    ([_flag_row(tags="build,private-review")], pr_mod.PRIVATE),
+    ([_flag_row(repository="Owner/App")], pr_mod.PRIVATE),  # case-insensitive by design
+])
+def test_the_clean_canonical_inputs_classify(rows, expected):
+    problems, direct, entry = _pipeline(rows)
+    assert problems == (False,) * len(rows)
+    assert (direct, entry) == (expected, expected)
+
+
+def test_repository_with_trailing_newline_does_not_normalize():
+    assert pr_mod.normalize_repository(REPO + "\n") is None
+    assert pr_mod.normalize_repository(REPO) == REPO
+
+
+def test_whole_value_patterns_on_sha_and_digest():
+    assert pr_mod.is_sha256_hex("a" * 64)
+    for bad in ["a" * 64 + "\n", " " + "a" * 64, "a" * 65, None, 7]:
+        assert not pr_mod.is_sha256_hex(bad)
+    with pytest.raises(pr_mod.PrivateReviewError, match="40-hex"):
+        pr_mod.store_private_verdict(repo=REPO, pr=PR, head=HEAD + "\n", lens="arch",
+                                     agent="waxwing", verdict="approve", body=BODY,
+                                     request=lambda *a, **k: pytest.fail("no call"))
+
+
+@pytest.mark.parametrize("row_id", ["", " ent_1", "ent_1\n", "ent\x001", "x" * 300, 7, None])
+def test_malformed_row_identity_is_unknown(row_id):
+    row = _task(tags=("other",))
+    row["entity_id"] = row_id
+    assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+# ── PUBLIC has exactly one positive path ────────────────────────────────────
+
+
+def test_public_is_built_in_one_place_only():
+    """Fails if any new branch constructs a PUBLIC answer outside
+    `_answer_public`: the PUBLIC constant may appear only in its own
+    definition, the `may_post_reviewer_text` comparison and that one return."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(pr_mod))
+    uses = []
+
+    class Visitor(ast.NodeVisitor):
+        stack: list = []
+
+        def _visit_def(self, node):
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_FunctionDef = visit_ClassDef = _visit_def
+
+        def visit_Name(self, node):
+            if node.id == "PUBLIC":
+                uses.append((tuple(self.stack), type(node.ctx).__name__))
+
+        def visit_Constant(self, node):
+            if node.value == "public":
+                uses.append((tuple(self.stack), "literal"))
+
+    Visitor().visit(tree)
+    assert sorted(uses) == sorted([
+        ((), "Store"),
+        ((), "literal"),
+        (("Answer", "may_post_reviewer_text"), "Load"),
+        (("_answer_public",), "Load"),
+    ]), uses
+
+
+@pytest.mark.parametrize("field", list(pr_mod._PublicProof.__dataclass_fields__))
+def test_every_proof_check_is_required(field):
+    full = {name: True for name in pr_mod._PublicProof.__dataclass_fields__}
+    assert pr_mod._answer_public(pr_mod._PublicProof(**full)).status == pr_mod.PUBLIC
+    for value in (False, None, 1, "yes"):
+        proof = pr_mod._PublicProof(**{**full, field: value})
+        assert pr_mod._answer_public(proof).status == pr_mod.UNKNOWN
+
+
+def test_an_exception_inside_the_lookup_is_unknown(monkeypatch):
+    def boom(*_a, **_k):
+        raise ValueError("synthetic")
+    monkeypatch.setattr(pr_mod, "classify_task_row", boom)
+    assert _answer([_task(tags=("other",))]).status == pr_mod.UNKNOWN
+    assert pr_mod.answer_from_response(
+        REPO, PR, {"entities": [_task(tags=("other",))], "total": 1}).status == pr_mod.UNKNOWN
