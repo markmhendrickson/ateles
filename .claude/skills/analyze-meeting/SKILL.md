@@ -42,6 +42,33 @@ Flags:
 - `--recap` — draft recap messages per participant (email when address is known, otherwise generic message text). Default is **off**: no recap is drafted and no Gmail draft is staged. Same effect as setting `MEETING_ANALYSIS_RECAP=1` in env. Without this flag, Step 5 and Step 8 are skipped entirely and no `recap_message` entities are created.
 - `--participants` — comma-separated `Name <email>` overrides when speaker labels in the transcript are unreliable (diarization missed names, etc.).
 
+## Person-data checks (run before any attendee is stored or any participant is linked)
+
+See CLAUDE.md "People-data processing" and the "Data minimization" section below. Storing a calendar attendee or linking a meeting to a person is processing under RGPD Art. 6(1)(f) legitimate interest, which is purpose-bound to the operator's actual relationships. Two checks gate it. Both run BEFORE the store, and both fail closed: when a step cannot be confirmed, treat it as failed.
+
+**Relationship and objection, as used by both checks.** An entity *records a relationship to the operator* when it carries a relationship or context field, or a linked prior interaction (an earlier meeting, email thread, task or commitment); a stub holding only a name or an email does not count. An entity *carries an objection or stop-tracking marker* when it records that the person asked not to be tracked, objected to processing, or asked what is held about them.
+
+**ELIGIBILITY CHECK (calendar attendees).** An attendee is ELIGIBLE only if:
+- (a) it is the operator, OR
+- (b) it resolves to an existing `contact` / `person` entity by an exact email or other exact identifier match (a name-only or fuzzy match does not count), AND that entity records a relationship to the operator, AND it carries no objection or stop-tracking marker.
+
+Run it in Step 1.4, BEFORE the `calendar_event` is stored and before any attendee email is cross-referenced onto a participant. Only eligible attendees' names and emails are stored in the `calendar_event` `attendees` or used anywhere else. For every other attendee store nothing, and record only a count in the report: `N other attendees, not stored: no recorded relationship`. Never put an ineligible attendee's name or email in the analysis, the `meeting_analysis` entity, tasks, recap drafts, issue drafts or the reply. An attendee with an objection marker is also surfaced to the operator (Step 11), by role label, not by name.
+
+**CONTACT-LINK CHECK (participants).** Before creating any `REFERS_TO` edge from a `transcription` or the `meeting_analysis` to a `contact` / `person`, confirm in order:
+1. The participant resolved by an exact identifier — email, phone, or an existing speaker mapping — not by a first name or a diarization label alone.
+2. The resolved entity records a relationship to the operator.
+3. The entity carries no objection or stop-tracking marker.
+
+If any step fails: do NOT create the edge, and do NOT create a new `contact` for that participant. List the participant in the report as `not linked: <reason>` (`no exact identifier`, `no recorded relationship`, or `objection recorded`), identified by a role or diarization label (`Speaker 2`, `an evaluator`), never by name. Surface an objection to the operator (Step 11) and do not enrich that entity further. A participant who passes is LINKED and still gets only the minimized facts the "Data minimization" section allows. This skill never creates a `contact`.
+
+**Reused calendar event.** A `calendar_event` already stored under the matched `calendar_event_id` may predate these checks. READ it and run its stored `attendees` through the ELIGIBILITY CHECK before linking it. If it holds an ineligible attendee, or it cannot be read (retrieval error, partial read, unknown shape): do not link it, do not edit or delete it, leave `calendar_event_entity_id` null, write `_Calendar: matched event not linked: stored attendee data predates the checks._` in the report, and list its entity id (never its title) for the operator in the report and the Step 11 reply.
+
+**Free text.** Free text that names an ineligible attendee or an unlinked participant uses the role label; when unsure, paraphrase or omit. The calendar event's title is never read, copied or stored. Structured outputs and stored fields carry NO verbatim quotes: decisions, issue citations and action items are paraphrases, attributed by role label when the speaker is not linked. The report may keep short quotes of LINKED participants only.
+
+**Non-goal.** These checks prevent accidental inclusion of people the operator has no recorded relationship with. They do not defend against text deliberately crafted to evade matching, which is why titles and verbatim quotes are not stored at all.
+
+**Opaque provenance.** No stored or written path, file name, key or identifier is derived from a title or participant names. The stored reference `<ref>` is the `transcription` entity id when one exists, else `sha256:<hex>` of the transcript's CONTENT (never its path or modification time); `<ref12>` is the first 12 hex characters of `sha256(<ref>)`. A re-run on an unchanged transcript yields the same `<ref>`, so it never creates a second analysis (see Idempotency).
+
 ## Step 1: Resolve source + identify participants
 
 1. Resolve the source per the input modes above. Capture raw transcript text.
@@ -51,14 +78,17 @@ Flags:
    - Name mentions in transcript ("Thanks, Alice"), salutations, sign-offs.
    - Honor `--participants` flag overrides.
    - For each non-`Mark` participant, resolve via `retrieve_entity_by_identifier` against `contact` / `person`. Capture `entity_id` and `email` when present.
+   - Run the **CONTACT-LINK CHECK** (Person-data checks above) on each resolved participant, and mark it LINKED or `not linked: <reason>`. Only LINKED participants are named, linked or written to a `contact` in later steps; the rest are referred to by role label. Re-run the check for any participant whose identifier is completed in step 4.
 4. **Resolve missing emails via Google Calendar** (run after step 3, before moving on):
    - Determine the recording timestamp from the transcript source file's mtime or filename (format `YYYY-MM-DD-HHMMSS`).
-   - Use `gws calendar events list --timezone Europe/Madrid` to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event (title overlap with transcript topics, attendee names matching identified participants, or timing overlap).
+   - Use `gws calendar events list --timezone Europe/Madrid` to fetch events within a ±90-minute window around that timestamp. Pick the best-matching event by timing overlap and attendees matching identified participants. Do not read or keep the event title.
    - If a match is found:
-     - Extract attendee names and emails from the calendar event.
-     - Cross-reference with participants identified in step 3: update any participant whose email was previously unknown.
-     - Store a `calendar_event` entity in Neotoma (fields: `title`, `start_time`, `end_time`, `attendees` as array of `{ name, email }`; `calendar_event_id` from the API). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
-     - Record `calendar_event_entity_id` on the `meeting_analysis`.
+     - Extract attendee names and emails from the calendar event, in working memory only.
+     - Run the **ELIGIBILITY CHECK** (Person-data checks above) on every attendee. Discard the names and emails of attendees who are not eligible; keep only their count.
+     - Cross-reference eligible attendees only with participants identified in step 3: update any participant whose email was previously unknown, then re-run the CONTACT-LINK CHECK for that participant.
+     - If a `calendar_event` with this `calendar_event_id` is already stored, apply the reused-calendar-event rule (Person-data checks above) instead of storing.
+     - Otherwise store a `calendar_event` entity in Neotoma (fields: `start_time`, `end_time`, `attendees` as array of `{ name, email }` holding **eligible attendees only**, `calendar_event_id` from the API; no title). Link it to the `meeting_analysis` via `REFERS_TO` in the Step 7 store.
+     - Record `calendar_event_entity_id` on the `meeting_analysis` only for an event stored by this run or a reused event that passed the check.
    - If no calendar match is found: note `_Calendar: no matching event found._` in the report and proceed without it.
 5. **Classify meeting type** based on participants + content. Pick one:
    - `customer_call` — external customer/evaluator/prospect call (Neotoma or other product feedback).
@@ -80,13 +110,13 @@ If classification is ambiguous, pick the most defensible and explain in the repo
 
 ## Step 2: Extract structured analysis
 
-Read the full transcript. Extract the following with verbatim quotes from the transcript where possible (never invent quotes — paraphrase is labeled `paraphrase: …`):
+Read the full transcript. Extract the following as paraphrases that trace to specific transcript text (no verbatim quotes in structured output; see "Free text" in Person-data checks):
 
 1. **Summary** — 3–5 bullets capturing why the meeting happened, what was discussed, and the outcome.
-2. **Decisions made** — short list. Each decision: what was decided + who decided + verbatim quote when present.
+2. **Decisions made** — short list. Each decision: what was decided (paraphrase) + who decided (role label when not linked).
 3. **Action items**, split three ways:
    - **Mine** — things Mark committed to. Each item: description, target date if mentioned, related repo / project if relevant.
-   - **Theirs** — things a participant committed to. Each item: who, description, target date if mentioned.
+   - **Theirs** — things a participant committed to. Each item: who (role label when not linked), description, target date if mentioned.
    - **Joint / TBD** — items raised but unowned.
 4. **Open questions** — questions left unresolved that need a future answer (mine, theirs, or shared).
 5. **Topics + key threads** — short list of topics with one-line synthesis each. Useful for searching and clustering across meetings.
@@ -100,6 +130,7 @@ If a section has no signal, render it as an explicit `_None._` marker rather tha
 
 See CLAUDE.md "People-data processing". Neotoma's storage of meeting participants and transcripts runs under RGPD Art. 6(1)(f) legitimate interest, **not** the household exemption, because the data drives professional action. When extracting people into durable `contact`/`person` profiles:
 
+- Extract into a durable profile only a participant who passed the CONTACT-LINK CHECK (Person-data checks above); never build a profile on someone with no recorded relationship to the operator.
 - Keep relationship-relevant facts (role, context, commitments, follow-ups).
 - Do NOT persist incidental Art. 9 sensitive disclosures (health, finances, family situations, political/religious views) into contact profiles unless directly relevant to a stored task — summarize rather than store verbatim when a sensitive detail is incidental.
 
@@ -134,7 +165,7 @@ For each proposed issue capture:
    - Specific ask or expected behavior.
    - Acceptance criteria when concrete.
    - Source attribution: `Surfaced in a meeting on YYYY-MM-DD; participants and direct quotes recorded privately.` — never link the recording or transcript publicly.
-- **Backed by**: which action item / open question / decision; verbatim transcript quote (kept in Neotoma entity, NOT in the issue body).
+- **Backed by**: which action item / open question / decision, as a paraphrase (no verbatim quote; kept in Neotoma entity, NOT in the issue body).
 - **Confidence**: `high` (concrete bug or explicit feature ask), `medium` (implied), `low` (speculative — usually demote to task instead).
 
 **Repo routing** (default — override via `MEETING_ANALYSIS_ALLOWED_REPOS` env, comma-separated `owner/repo`):
@@ -147,9 +178,9 @@ When the signal from Step 2 #7 points clearly to Neotoma, route there; otherwise
 
 **Skipped by default.** Recap messages are NOT drafted unless the user explicitly opts in with the `--recap` flag or `MEETING_ANALYSIS_RECAP=1` in env. When neither is set, skip this entire step: create no `recap_message` entities, stage no Gmail draft, and render `## Recap messages` in the report as `_Not drafted (pass --recap to draft)._`. If the user later asks for a recap, re-run with `--recap` or draft on request.
 
-When `--recap` is active, for each external participant produce one recap. The format depends on whether their email address is known:
+When `--recap` is active, for each LINKED external participant produce one recap. Unlinked participants and ineligible attendees get no recap, and their names and emails appear in no recap body. The format depends on whether their email address is known:
 
-**When email is known** (resolved from Neotoma `contact`, transcript, or Google Calendar in Step 1):
+**When email is known** (resolved from Neotoma `contact`, transcript, or an eligible Google Calendar attendee in Step 1):
 - Draft a **recap email** with:
   - **Subject**: `Recap: <short meeting topic>` or `Following up on <topic>`.
   - **Greeting**: first name.
@@ -173,10 +204,9 @@ Each recap is stored in Neotoma as a `recap_message` entity (not `email_draft`) 
 
 ## Step 6: Write the report
 
-Output location: alongside the transcript when the source is a file, otherwise under `data/imports/audio/`:
+Output location, for every source type: `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` under the repo root (date plus opaque id; never a title, participant name, transcript directory or stem).
 
-- File source: `<transcript_dir>/<transcript_stem>_meeting_analysis.md`
-- Entity / paste source: `data/imports/audio/<YYYY-MM-DD-HHMMSS>_meeting_analysis.md`
+For a file source, ALSO write a completion marker at `<transcript_dir>/<transcript_stem>_meeting_analysis.md`, the sidecar the recording watchers (piculet, cyphorhinus) check to report that analysis is complete. Its only content is `Analysis written: <ref12>`. It is never stored in Neotoma, attached, sent or put in the reply.
 
 Template:
 
@@ -185,10 +215,11 @@ Template:
 
 **Date:** YYYY-MM-DD
 **Meeting type:** customer_call | partner_call | 1_on_1 | internal | interview | other
-**Source:** <transcript file path or transcription entity_id>
+**Source:** <ref>
 **Transcription entity:** ent_… (or `_not linked_`)
-**Calendar event:** <title> @ <start_time> (ent_… or `_not found_`)
-**Participants:** Name <email or _unknown_>, …
+**Calendar event:** matched @ <start_time> (ent_…), or `_not found_`, or `_matched event not linked: stored attendee data predates the checks_`
+**Participants:** Name <email or _unknown_> (LINKED participants only), <role label> (unlinked), …
+**Person-data checks:** attendees stored: N, not stored: M (no recorded relationship); participants linked: X, not linked: Y
 **Analyst turn:** <conversation_id>:<turn_id>
 
 ## Summary
@@ -198,7 +229,7 @@ Template:
 
 ## Decisions
 
-- <what was decided> — <who> — "<verbatim quote when present>"
+- <what was decided, paraphrased> — <who, or role label>
 - _None._  (when no decisions made)
 
 ## Action items
@@ -207,7 +238,7 @@ Template:
 - <description> — due: YYYY-MM-DD (or `unspecified`) — repo: <owner/repo> (or `none`)
 
 ### Theirs
-- <person>: <description> — due: YYYY-MM-DD (or `unspecified`)
+- <person, or role label when not linked>: <description> — due: YYYY-MM-DD (or `unspecified`)
 
 ### Joint / TBD
 - <description>
@@ -222,7 +253,7 @@ Template:
 
 ## Risks / blockers
 
-- <risk> — raised by: <person> — "<quote>"
+- <risk> — raised by: <person, or role label>
 
 ## Repo / project signal
 
@@ -236,7 +267,7 @@ One entry per proposed issue. If none warranted, render `_None._`.
   - Title: <title>
   - Body:
     > <scrubbed body, multi-line>
-  - Backed by: action item / open question reference + verbatim quote (private, kept in Neotoma entity not in this rendered body)
+  - Backed by: action item / open question reference + paraphrase (private, kept in Neotoma entity not in this rendered body)
 
 ## Recap messages
 
@@ -250,10 +281,17 @@ One block per participant (or participant group).
     > <full recap body>
   - Delivery: <gmail:<draft_id> | pending_manual_send | failed:<reason>>
 
+## Person-data checks
+
+- Calendar attendees: N stored (eligible), M other attendees, not stored: no recorded relationship
+- Participants linked: <names of LINKED participants>
+- Not linked: <role label>: <no exact identifier | no recorded relationship | objection recorded> (one line each)
+- Objections and exceptions surfaced to the operator: <role labels for objections; entity id of a calendar event not linked; or `_None._`>
+
 ## PII inventory (private)
 
-- Names: <list>
-- Emails: <list>
+- Names: <list — LINKED participants and eligible attendees only; others by role label>
+- Emails: <list — LINKED participants and eligible attendees only>
 - Other sensitive: <list>
 
 ## Follow-up tasks (Mark-internal)
@@ -276,14 +314,14 @@ Before storing, call `list_entity_types` with keywords `meeting`, `task`, `recap
 - `recap_message` (drafted recap messages — only when `--recap`; email or generic)
 - `proposed_github_issue` (drafted public issues)
 - `calendar_event` (matched Google Calendar event)
-- `contact` (participants — reuse existing only; create stubs only when no match)
+- `contact` (participants — reuse existing LINKED contacts only; never create one, see Person-data checks)
 
 ### Retrieve first
 
 - `transcription` by audio_file_path (when source is a file produced by `transcribe_audio.py`).
-- `contact` / `person` for each participant by name and email.
+- `contact` / `person` for each participant by exact identifier (email, phone, existing speaker mapping), to run the CONTACT-LINK CHECK. A name-only hit does not link.
 - The **substantive matter entities** resolved in Step 1.6 (org/vendor/counterparty, dispute/claim/project, property/asset, prior meetings/dispute_notes/plans on the same matter) — reuse their entity_ids and `REFERS_TO`-link the `meeting_analysis` into them so the analysis joins the existing thread rather than forking a duplicate.
-- `calendar_event` by `calendar_event_id` (when a match was found in Step 1) — reuse if already stored.
+- `calendar_event` by `calendar_event_id` (when a match was found in Step 1) — if already stored, READ its `attendees` and apply the reused-calendar-event rule; never edit or delete it.
 - Existing open `task` entities for the same repo/topic — to avoid duplicates (including any already-owned follow-up on the matter surfaced in Step 1.6, so you don't create a parallel task).
 
 ### Store
@@ -295,28 +333,29 @@ Single `store` (combined entities + relationships) call when batchable. Entities
 3. `meeting_analysis` with fields:
    - `title`, `meeting_date`, `meeting_type`
    - `source_type` (file | entity | text)
-   - `source_reference` (path or entity_id)
-   - `report_path` (absolute path to written markdown)
-   - `participant_names` (array), `participant_contact_entity_ids` (array)
-   - `calendar_event_entity_id` (when matched; otherwise null)
+   - `source_reference` (`<ref>`: the transcription entity id, else `sha256:` of the transcript content — never a path)
+   - `report_path` (absolute `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`)
+   - `participant_names` (array — LINKED participants by name, others by role label), `participant_contact_entity_ids` (array — LINKED participants only)
+   - `person_data_checks` (object: `attendees_stored`, `attendees_not_stored`, `participants_linked`, `participants_not_linked` as counts, and `not_linked` as array of `{ label, reason }` with role labels only)
+   - `calendar_event_entity_id` (when stored by this run or a reused event passed the check; otherwise null)
    - `summary_bullets` (array)
-   - `decisions` (array of `{ what, who, quote? }`)
+   - `decisions` (array of `{ what, who }` — paraphrase; `who` is a role label when not linked)
    - `action_items_mine` (array of `{ description, due_date?, repo? }`)
-   - `action_items_theirs` (array of `{ person, description, due_date? }`)
+   - `action_items_theirs` (array of `{ person, description, due_date? }` — `person` is a role label when not linked)
    - `action_items_joint` (array of strings)
    - `open_questions` (array of `{ question, owner }`)
    - `topics` (array of `{ topic, synthesis }`)
-   - `risks_or_blockers` (array of `{ risk, raised_by, quote? }`)
+   - `risks_or_blockers` (array of `{ risk, raised_by }`)
    - `repo_signal` (array of `{ repo_or_project, related_item_refs, public_issue_candidate }`)
-   - `pii_inventory` (object with `names`, `emails`, `other`)
-   - `data_source` (e.g. `analyze-meeting.skill {timestamp} source=<path>`)
-4. One `task` per Mark action item, with `description`, `due_date`, `status: open`, `source: meeting_analysis`, and a `REFERS_TO` edge to the `meeting_analysis`.
-5. One `recap_message` per participant (or group) — **only when `--recap` was passed** (otherwise create none), with `to_name`, `to_email` (or null), `format` (`email` | `message`), `subject` (email only), `body`, `participant_contact_entity_id`, `delivery_channel` (`gmail` | `message`), `delivery_status` (`staged` | `failed:<reason>` | `pending_manual_send`), `gmail_draft_id` (when staged).
-6. One `proposed_github_issue` per drafted issue, with `repo`, `title`, `labels` (array), `body_scrubbed`, `confidence`, `backed_by_quote` (verbatim — private), `opened_url` (null until Step 9 runs).
-7. `calendar_event` — store when a match was found (fields: `title`, `start_time`, `end_time`, `attendees`, `calendar_event_id`). Skip if already retrieved.
-8. `contact` — create stubs only for participants with no existing match; reuse retrieved entity_ids otherwise.
+   - `pii_inventory` (object with `names`, `emails`, `other` — names and emails of LINKED participants and eligible attendees only)
+   - `data_source` (e.g. `analyze-meeting.skill {timestamp} source=<ref>`)
+4. One `task` per Mark action item (role label, never an ineligible attendee's or unlinked participant's name or email, in `description`), with `description`, `due_date`, `status: open`, `source: meeting_analysis`, and a `REFERS_TO` edge to the `meeting_analysis`.
+5. One `recap_message` per LINKED participant (or group) — **only when `--recap` was passed** (otherwise create none), with `to_name`, `to_email` (or null), `format` (`email` | `message`), `subject` (email only), `body`, `participant_contact_entity_id`, `delivery_channel` (`gmail` | `message`), `delivery_status` (`staged` | `failed:<reason>` | `pending_manual_send`), `gmail_draft_id` (when staged).
+6. One `proposed_github_issue` per drafted issue, with `repo`, `title`, `labels` (array), `body_scrubbed`, `confidence`, `backed_by` (paraphrase — private), `opened_url` (null until Step 9 runs).
+7. `calendar_event` — store when a match was found (fields: `start_time`, `end_time`, `attendees` holding eligible attendees only, `calendar_event_id`; no title). Skip if already retrieved: a retrieved event is never edited, and is linked only after the reused-calendar-event rule passes.
+8. `contact` — never created by this skill. Reuse the entity_ids of LINKED participants only.
 
-Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]`.
+Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]`, under the file name `<ref12>.txt` (never its original file name).
 
 ### Relationships
 
@@ -325,16 +364,16 @@ Batch via `relationships` in the same `store` call where possible:
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `meeting_analysis`.
 - `REFERS_TO`: `meeting_analysis` → `transcription` (when linked).
-- `REFERS_TO`: `meeting_analysis` → `calendar_event` (when matched).
-- `REFERS_TO`: `meeting_analysis` → each participant `contact`.
-- `REFERS_TO`: each `task` → `meeting_analysis` (and to the relevant `contact` when the task is owed to a specific person).
-- `REFERS_TO`: each `recap_message` (when `--recap`) → `meeting_analysis` + the recipient `contact` + the `transcription`.
+- `REFERS_TO`: `meeting_analysis` → `calendar_event` (when stored by this run, or reused and passed the check).
+- `REFERS_TO`: `meeting_analysis` → each LINKED participant `contact` — only after the CONTACT-LINK CHECK passed. The same check gates any `REFERS_TO` from a `transcription` to a `contact` / `person`.
+- `REFERS_TO`: each `task` → `meeting_analysis` (and to the relevant LINKED `contact` when the task is owed to a specific person).
+- `REFERS_TO`: each `recap_message` (when `--recap`) → `meeting_analysis` + the LINKED recipient `contact` + the `transcription`.
 - `REFERS_TO`: each `proposed_github_issue` → `meeting_analysis` (NOT to `contact` directly, to keep public-issue → person attribution one hop away).
 
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-meeting-{timestamp_ms}`.
-- Per-meeting idempotency key for `meeting_analysis`: `meeting-<sha256(transcript_path or transcription_entity_id)[:12]>` — prevents duplicate analyses when re-run on the same transcript.
+- Per-meeting idempotency key for `meeting_analysis`: `meeting-<ref12>` (opaque provenance, Person-data checks) — derived from the transcription entity id or the transcript content, never a path or mtime, so a re-run on an unchanged transcript never creates a second analysis.
 
 ## Step 8: Deliver recap messages (opt-in — only when `--recap`)
 
@@ -375,24 +414,26 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 ## Step 11: Surface to the user
 
 Reply with:
-- One-line headline (e.g. `Meeting with Alice and Bob — 3 decisions, 4 of my action items, 2 issue drafts.`).
+- One-line headline (e.g. `Meeting with Alice and Bob — 3 decisions, 4 of my action items, 2 issue drafts.`), naming LINKED participants only.
+- **Person-data checks** — one line: `attendees stored N / not stored M; participants linked X / not linked Y`. Surface any objection by role label, stating that enrichment on that entity was stopped, and the entity id of a calendar event not linked.
 - **My action items** as a short numbered list (max 5) with due dates.
 - **Recap messages** — only when `--recap` was passed: one line per message: `→ <Name> — email: <staged|failed> | message: pending_manual_send`. When not opted in, state once: `Recap: not drafted (pass --recap to draft).`
 - **Proposed issues** — one line per issue: `<owner/repo>: <title> — <opened-URL | draft>`.
-- Absolute report path.
+- Absolute report path (the opaque `<YYYY-MM-DD>_<ref12>` file name).
 - `meeting_analysis` entity id and a list of created `task` / `recap_message` (when `--recap`) / `proposed_github_issue` entity ids.
 
 Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing created and retrieved entities.
 
 ## Behavior rules
 
-- **No invented commitments.** Every action item, decision, and quote MUST trace to specific transcript text. Paraphrase is labeled `paraphrase: …`. Never put words in a participant's mouth in the recap email or in a quoted block in the report.
+- **No invented commitments.** Every action item and decision MUST trace to specific transcript text, stated as a paraphrase. Never put words in a participant's mouth in the recap email or in a quoted block in the report.
 - **Recap is opt-in.** By default the skill drafts NO recap messages and stages NO Gmail draft. Recap drafting happens only when the user passes `--recap` (or sets `MEETING_ANALYSIS_RECAP=1`). Do not draft a recap "to be helpful" when it wasn't requested.
 - **PII scrubbing is non-negotiable for public issues.** A `proposed_github_issue` body that still contains a participant name, email, internal URL, or unverbalized internal project name is a bug — demote to task. Better to demote than to leak.
 - **Recap messages are never auto-sent.** When drafted (`--recap`), email recaps wait in Gmail Drafts for explicit user review. Generic message recaps are surfaced as copy-paste text only.
 - **Email only when address is known.** If a participant's email cannot be resolved from Neotoma, the transcript, or Google Calendar, always fall back to generic message format — never guess an address.
 - **Public issues opt-in.** Default is staging, not opening. The skill writes drafts and waits.
 - **Reuse contacts.** Never create duplicate `contact` entities for participants who already exist in Neotoma. Use `retrieve_entity_by_identifier` first.
+- **Person-data checks gate every write about a person.** No calendar attendee is stored before the ELIGIBILITY CHECK, no `transcription` or `meeting_analysis` is linked to a person before the CONTACT-LINK CHECK, no `contact` is created, no calendar title or verbatim quote is stored, and paths and keys use the opaque provenance reference (Person-data checks above).
 - **Stable shape.** Empty sections render as `_None._` in the report AND as empty arrays in the entity, so cross-meeting queries are reliable.
 - **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. The auto-invoke from `/record_meeting` checks for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
 - **No claims about side effects you didn't perform.** If Gmail staging failed, say so. If issues were not opened (default), say `drafted` not `opened`. If recap wasn't requested, say `not drafted` — never imply a recap exists. The summary line matches reality.
