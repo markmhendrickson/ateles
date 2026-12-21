@@ -287,3 +287,134 @@ def test_plan_refuses_both_settings_with_a_specific_reason(setup, monkeypatch, c
     assert helper.main(["plan", "--provider", "claude"], access=fake) == 1
     assert "machine ID settings are both set" in capsys.readouterr().err
     assert fake.calls == []
+
+
+def test_claude_plan_is_byte_for_byte_unchanged(setup, capsys):
+    fake, _ = setup
+    assert helper.main(["plan", "--provider", "claude"], access=fake) == 0
+    golden = SCRIPT.with_name("fixtures") / "fly_add_login_machine_claude_plan.txt"
+    assert capsys.readouterr().out == golden.read_text()
+
+
+@pytest.mark.parametrize("provider,login", [
+    ("codex", "CODEX_HOME=/data/codex codex login --device-auth"),
+    ("cursor", "HOME=/data/cursor cursor-agent login"),
+])
+def test_new_provider_plan_is_read_only(setup, monkeypatch, capsys, provider, login):
+    fake, tmp_path = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+    fake.records["source1"]["config"]["guest"] = {
+        "cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
+    assert helper.main(["plan", "--provider", provider], access=fake) == 0
+    out = capsys.readouterr().out
+    assert f"fly volumes create {provider}_login_new --app test-app --region ams --size 1" in out
+    assert f"--metadata ateles_login_provider={provider}" in out
+    assert "--vm-cpu-kind shared --vm-cpus 2 --vm-memory 2048" in out
+    assert login in out
+    assert "find /data/" in out and "-printf" in out
+    assert f"APIS_FLY_{provider.upper()}_MACHINE_IDS=source1,%s" in out
+    assert "launchctl kickstart -k gui/$(id -u)/com.ateles.apis" in out
+    assert fake.calls == [("GET", "/machines"), ("GET", "/volumes"),
+                          ("GET", "/machines/source1"), ("GET", "/machines/other1")]
+    assert not (tmp_path / "ledger.json").exists()
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "cursor"])
+def test_plan_prints_when_source_size_matches_runner(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    if provider != "claude":
+        monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+        monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+        fake.records["source1"]["config"]["guest"] = {
+            "cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
+    fake.volume_records[0]["size_gb"] = 3
+    config = helper.fly_runner.FlyConfig.from_env()
+    config.login_volume_gb = 3
+    monkeypatch.setattr(helper.fly_runner.FlyConfig, "from_env", lambda: config)
+
+    assert helper.main(["plan", "--provider", provider], access=fake) == 0
+    out = capsys.readouterr().out
+    assert f"fly volumes create {provider}_login_new --app test-app --region ams --size 3" in out
+    assert all(method == "GET" for method, _ in fake.calls)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "cursor"])
+@pytest.mark.parametrize("source_size,configured_size", [(3, 1), (1, 3)])
+def test_plan_refuses_source_volume_size_mismatch(
+        setup, monkeypatch, capsys, provider, source_size, configured_size):
+    fake, _ = setup
+    if provider != "claude":
+        monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+        monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+        fake.records["source1"]["config"]["guest"] = {
+            "cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
+    fake.volume_records[0]["size_gb"] = source_size
+    config = helper.fly_runner.FlyConfig.from_env()
+    config.login_volume_gb = configured_size
+    monkeypatch.setattr(helper.fly_runner.FlyConfig, "from_env", lambda: config)
+
+    assert helper.main(["plan", "--provider", provider], access=fake) == 1
+
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert f"{source_size} GB" in captured.err
+    assert f"{configured_size} GB" in captured.err
+    assert "create the volume at the configured size" in captured.err
+    assert "change the setting in a reviewed change first" in captured.err
+    assert all(method == "GET" for method, _ in fake.calls)
+
+
+@pytest.mark.parametrize("provider", ["codex", "cursor"])
+def test_new_provider_refuses_missing_source(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    assert helper.main(["plan", "--provider", provider], access=fake) == 1
+    assert f"no existing {provider} machine" in capsys.readouterr().err
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("provider", ["codex", "cursor"])
+def test_new_provider_refuses_unsafe_id(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "bad/id")
+    assert helper.main(["plan", "--provider", provider], access=fake) == 1
+    assert "missing or malformed" in capsys.readouterr().err
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("provider", ["codex", "cursor"])
+def test_new_provider_copies_unencrypted_volume_setting(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+    fake.records["source1"]["config"]["guest"] = {
+        "cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
+    fake.volume_records[0]["encrypted"] = False
+    assert helper.main(["plan", "--provider", provider], access=fake) == 0
+    out = capsys.readouterr().out
+    assert "fly volumes create " in out
+    assert "--no-encryption" in out
+
+
+@pytest.mark.parametrize("provider", ["codex", "cursor"])
+def test_new_provider_refuses_unsafe_region(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+    fake.records["source1"]["region"] = "bad region"
+    assert helper.main(["plan", "--provider", provider], access=fake) == 1
+    assert "source region or image is unreadable" in capsys.readouterr().err
+    assert not fake.calls or all(method == "GET" for method, _ in fake.calls)
+
+
+@pytest.mark.parametrize("provider", ["codex", "cursor"])
+def test_new_provider_refuses_unsafe_app(setup, monkeypatch, capsys, provider):
+    fake, _ = setup
+    monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
+    monkeypatch.setenv(f"APIS_FLY_{provider.upper()}_MACHINE_ID", "source1")
+    monkeypatch.setenv("APIS_FLY_APP", "bad app")
+    assert helper.main(["plan", "--provider", provider], access=fake) == 1
+    assert "APIS_FLY_APP" in capsys.readouterr().err
+    assert fake.calls == []

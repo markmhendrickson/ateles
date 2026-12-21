@@ -143,12 +143,14 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
-## Planning one more Claude login machine
+## Planning another login machine
 
 From a dispatcher checkout with its existing `APIS_FLY_*` settings loaded, run:
 
 ```bash
 python execution/scripts/fly_add_login_machine.py plan --provider claude
+python execution/scripts/fly_add_login_machine.py plan --provider codex
+python execution/scripts/fly_add_login_machine.py plan --provider cursor
 ```
 
 The helper reads the configured machine IDs, all current Fly machines and
@@ -175,6 +177,13 @@ Setting the single and plural settings together is an error, so move an
 existing single `APIS_FLY_CLAUDE_MACHINE_ID` into the plural list and unset it.
 The operator owns the creation and sign-in steps; this helper does not
 perform them.
+
+For Codex and Cursor, the printed plan uses the existing provider machine's
+image, region, CPU and memory, and the size and encryption setting of its
+volume. It refuses to plan without an existing provider machine. The operator
+signs in on the new machine, checks only login file names and their count,
+stops it, adds the printed plural setting line to the dispatcher settings file,
+and restarts the dispatcher. The helper does none of these actions.
 
 ## Provider login and job credentials
 

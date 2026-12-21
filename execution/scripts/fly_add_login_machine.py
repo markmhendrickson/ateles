@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read Fly state and print an operator-run plan for one Claude login machine."""
+"""Read Fly state and print an operator-run plan for one login machine."""
 
 from __future__ import annotations
 
@@ -37,20 +37,22 @@ class FlyAccess:
         return await self.client._call("GET", "/volumes")
 
 
-def configured_ids(config: fly_runner.FlyConfig) -> list[str]:
-    """The Claude login machines exactly as the runner reads them: the single
+def configured_ids(config: fly_runner.FlyConfig, provider: str = "claude") -> list[str]:
+    """The provider login machines exactly as the runner reads them: the single
     ``MACHINE_ID`` or the plural ``MACHINE_IDS`` list, never both."""
-    names = (fly_runner.login_machine_setting("claude"),
-             fly_runner.login_machines_setting("claude"))
+    names = (fly_runner.login_machine_setting(provider),
+             fly_runner.login_machines_setting(provider))
     if any(problem.startswith(names) for problem in config.setting_problems):
         if any(" cannot both be set" in problem for problem in config.setting_problems
                if problem.startswith(names)):
-            raise PlanError("Claude singular and plural machine ID settings are both set")
-        raise PlanError("Claude machine ID settings are missing or malformed")
-    value = config.login_machines.get("claude")
+            raise PlanError(f"{provider.capitalize()} singular and plural machine ID settings are both set")
+        raise PlanError(f"{provider.capitalize()} machine ID settings are missing or malformed")
+    value = config.login_machines.get(provider)
     ids = list(fly_runner.login_machine_ids(value)) if value else []
     if not ids or any(not SAFE_ID.fullmatch(mid) for mid in ids) or len(ids) != len(set(ids)):
-        raise PlanError("Claude machine ID settings are missing or malformed")
+        if provider != "claude" and not ids:
+            raise PlanError(f"no existing {provider} machine is configured to model the new one on")
+        raise PlanError(f"{provider.capitalize()} machine ID settings are missing or malformed")
     return ids
 
 
@@ -96,12 +98,74 @@ def command(*args: str) -> str:
     return shlex.join(args)
 
 
-async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
+def print_provider_plan(config: fly_runner.FlyConfig, provider: str, ids: list[str],
+                        source: dict, volume: dict, region: str, image: str) -> None:
+    guest = source["config"].get("guest")
+    if (not isinstance(guest, dict) or guest.get("cpu_kind") not in ("shared", "performance")
+            or type(guest.get("cpus")) is not int or not 1 <= guest["cpus"] <= 16
+            or type(guest.get("memory_mb")) is not int
+            or not 256 <= guest["memory_mb"] <= 65536):
+        raise PlanError(f"source {provider} machine size is unreadable or unexpected")
+    app = config.app
+    size = volume["size_gb"]
+    volume_flags = (" --no-encryption" if not volume["encrypted"] else "")
+    print(f"Source: machine {source['id']}, volume {volume['id']}, region {region}, image {image}")
+    print("Run these commands in order after reviewing the monthly budget and daily machine cap:")
+    print(command("fly", "volumes", "create", f"{provider}_login_new", "--app", app,
+                  "--region", region, "--size", str(size)) + volume_flags)
+    print("Read the new volume ID from the command output, then enter it:")
+    print('read -r -p "New volume ID: " NEW_VOLUME_ID')
+    print(command("fly", "machine", "create", image, "sleep", "900", "--app", app,
+                  "--region", region, "--name", f"{provider}-login-new",
+                  "--metadata", f"{fly_runner.LOGIN_PROVIDER_LABEL}={provider}", "--volume")
+          + ' "${NEW_VOLUME_ID}:/data"'
+          + f' --vm-cpu-kind {guest["cpu_kind"]} --vm-cpus {guest["cpus"]}'
+          + f' --vm-memory {guest["memory_mb"]}'
+          + f' --restart no --rootfs-persist always --rootfs-size {int(config.rootfs_gb)}')
+    print("Read the new machine ID from the command output, then enter it:")
+    print('read -r -p "New machine ID: " NEW_MACHINE_ID')
+    print(command("fly", "machine", "start", "--app", app) + ' "$NEW_MACHINE_ID"')
+    print(command("fly", "ssh", "console", "--app", app, "--machine")
+          + ' "$NEW_MACHINE_ID" --command bash')
+    if provider == "codex":
+        print("On the new machine, complete the one-time-code sign-in:")
+        print("install -d -m 700 /data/codex")
+        print("CODEX_HOME=/data/codex codex login --device-auth")
+        login_home = "/data/codex"
+    else:
+        print("On the new machine, sign in to Cursor:")
+        print("install -d -m 700 /data/cursor")
+        print("HOME=/data/cursor cursor-agent login")
+        login_home = "/data/cursor"
+    print("Read-only sign-in check (file names and count only; never print contents):")
+    print(f"find {login_home} -type f -printf '%f\\n' | sort")
+    print(f"find {login_home} -type f | wc -l")
+    print("Confirm the provider login files appear and the count is nonzero before continuing.")
+    print("exit")
+    print(command("fly", "machine", "stop", "--app", app) + ' "$NEW_MACHINE_ID"')
+    print(command("fly", "machine", "status", "--app", app) + ' "$NEW_MACHINE_ID"')
+    setting = fly_runner.login_machines_setting(provider)
+    singular = fly_runner.login_machine_setting(provider)
+    print("Mark only: add the following printed line to the dispatcher settings file "
+          "after verifying sign-in and stopped state:")
+    print(f"printf '{setting}={','.join(ids)},%s\\n' \"$NEW_MACHINE_ID\"")
+    print(f"Unset {singular} when moving its ID to {setting}; the runner refuses both settings.")
+    print("After editing the dispatcher settings file, restart the dispatcher:")
+    print("launchctl kickstart -k gui/$(id -u)/com.ateles.apis")
+    print("Check new volume storage plus rootfs against the monthly cap by hand; "
+          "Fly creation is manual.")
+    print("Additional storage to count by hand: "
+          f"${(size + config.rootfs_gb) * config.storage_gb_month_usd:.2f}"
+          "/month at the dispatcher rate, before any job compute.")
+
+
+async def plan(config: fly_runner.FlyConfig, access: FlyAccess,
+               provider: str = "claude") -> None:
     if config.api_base != fly_runner.FLY_API_BASE_DEFAULT:
         raise PlanError("APIS_FLY_API_BASE is not the Fly Machines API")
     if not SAFE_APP.fullmatch(config.app) or not config.api_token:
         raise PlanError("APIS_FLY_APP or APIS_FLY_API_TOKEN is missing or invalid")
-    ids = configured_ids(config)
+    ids = configured_ids(config, provider)
     if config.limit_problems():
         raise PlanError("Fly budget or storage settings are invalid")
     if (config.login_volume_gb != int(config.login_volume_gb)
@@ -122,7 +186,7 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     if len(machine_ids) != len(set(machine_ids)):
         raise PlanError("Fly machine listing repeats an ID")
     if source_id not in machine_ids or any(mid not in machine_ids for mid in ids):
-        raise PlanError("a configured Claude machine is absent from Fly listing")
+        raise PlanError(f"a configured {provider.capitalize()} machine is absent from Fly listing")
     volumes = checked_volumes(await access.volumes())
     machines = {}
     listed_states = {item["id"]: item["state"] for item in listed}
@@ -136,23 +200,30 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
         machines[mid] = machine
     source = machines[source_id]
     if not isinstance(source.get("config"), dict):
-        raise PlanError("source Claude machine config is unreadable")
+        raise PlanError(f"source {provider.capitalize()} machine config is unreadable")
     if source.get("state") != "stopped" or fly_runner._has_job_config(source["config"]):
-        raise PlanError("source Claude machine is not stopped and free")
+        raise PlanError(f"source {provider.capitalize()} machine is not stopped and free")
     mounts = mounts_for(source)
     if len(mounts) != 1 or mounts[0]["path"] != "/data":
-        raise PlanError("source Claude machine needs one /data login volume")
+        raise PlanError(f"source {provider.capitalize()} machine needs one /data login volume")
     source_volume = mounts[0]["volume"]
     if source_volume not in volumes:
-        raise PlanError("source Claude volume is absent from Fly listing")
+        raise PlanError(f"source {provider.capitalize()} volume is absent from Fly listing")
     owner = volumes[source_volume]["attached_machine_id"]
     if owner is None:
-        raise PlanError("source Claude volume attachment owner is missing")
+        raise PlanError(f"source {provider.capitalize()} volume attachment owner is missing")
     if owner != source_id:
-        raise PlanError("source Claude volume is attached to another machine")
+        raise PlanError(f"source {provider.capitalize()} volume is attached to another machine")
     if any(source_volume == mount["volume"] for mid, machine in machines.items()
            if mid != source_id for mount in mounts_for(machine)):
-        raise PlanError("source Claude volume is shared with another machine")
+        raise PlanError(f"source {provider.capitalize()} volume is shared with another machine")
+    source_size = volumes[source_volume]["size_gb"]
+    if source_size != config.login_volume_gb:
+        raise PlanError(
+            f"source {provider.capitalize()} volume is {source_size} GB, but runner "
+            f"login_volume_gb is {int(config.login_volume_gb)} GB; create the volume "
+            "at the configured size and use it as the source, or change the setting "
+            "in a reviewed change first")
     region = source.get("region")
     image = source["config"].get("image")
     if (not isinstance(region, str) or not SAFE_REGION.fullmatch(region)
@@ -160,6 +231,10 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
             or not isinstance(image, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*", image)):
         raise PlanError("source region or image is unreadable or unexpected")
+
+    if provider != "claude":
+        print_provider_plan(config, provider, ids, source, volumes[source_volume], region, image)
+        return
 
     app = config.app
     volume_name = "claude_login_new"
@@ -215,11 +290,11 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
 def main(argv: list[str] | None = None, *, access: FlyAccess | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["plan"])
-    parser.add_argument("--provider", choices=["claude"], required=True)
+    parser.add_argument("--provider", choices=["claude", "codex", "cursor"], required=True)
     args = parser.parse_args(argv)
     config = fly_runner.FlyConfig.from_env()
     try:
-        asyncio.run(plan(config, access or FlyAccess(config)))
+        asyncio.run(plan(config, access or FlyAccess(config), args.provider))
     except PlanError as exc:
         print(f"Fly login plan refused: {exc}", file=sys.stderr)
         return 1
