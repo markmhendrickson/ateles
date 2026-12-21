@@ -70,7 +70,7 @@ the fleet integrates with. The governance *substrate* that records and gates the
 | Daemon | What it does | Trigger | Maturity |
 | --- | --- | --- | --- |
 | **piculet** | Voice Memos + meeting-recording import & transcription, with entity extraction (people, tasks, decisions) into Neotoma. | poll (~60s) | Fully fleshed |
-| **tyto** | Watches screenshot and recording directories; transcribes recordings with a `capture_method` consent stamp; stores screenshot/transcription entities. | poll (~10s) | Watch + dispatch; OCR/analysis deferred |
+| **tyto** | Watches screenshot and recording directories; transcribes recordings with a `capture_method` consent stamp; stores screenshot/transcription entities. Runs analyze-meeting after each recording; an empty `<recording file name>.use-process-meeting` marker (full name including extension) opts that one recording in to process-meeting, launched with file creation mask 077 and an owner-only temporary root. | poll (~10s) | Watch + dispatch; OCR/analysis deferred |
 | **strix** | macOS menu-bar toggle to start/stop meeting/ambient recording (and mute control). | click handler | Minimal but functional |
 | **cyphorhinus** | *(Deprecated)* Telegram reply router; superseded by `riparia` (email). Kept as break-glass. | Telegram long-poll | Deprecated |
 
