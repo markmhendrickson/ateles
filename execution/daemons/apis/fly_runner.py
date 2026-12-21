@@ -5382,34 +5382,43 @@ class FlyExecutor:
 
     async def _terminate_by_run_id(self, run_id: str) -> bool:
         """Terminate every machine carrying *run_id*. True only when a valid
-        listing was read and each such machine was confirmed terminated."""
+        listing shows NO machine of the run remaining: a protected machine
+        (a configured or labelled login machine) is never destroyed, and one
+        that still carries the run keeps the reservation, exactly as an
+        unreadable listing does. Three outcomes, and only the first settles:
+
+        * confirmed gone: a fresh valid listing shows no machine of the run;
+        * protected: a login machine of the run is present (skipped, kept);
+        * unknown: a listing could not be read, or a destroy not confirmed."""
         try:
             machines = await self.client.list()
         except Exception as exc:  # noqa: BLE001 — unknown state keeps the reservation
             log.warning(f"[fly] could not list machines to find run {run_id}: {exc}")
             return False
         login_ids = configured_login_ids(self.config)
-        found = [
-            m["id"] for m in machines
-            if _machine_run_id(m) == run_id and m["state"] != "destroyed"
-            and m["id"] not in login_ids  # a login machine is never destroyed
-            and login_label(m) is None
-        ]  # fmt: skip
-        if not found:
-            return True  # a valid listing shows no machine for this run
-        if not all([await self._terminate(mid, login=False) for mid in found]):
+        found = [m for m in machines
+                 if _machine_run_id(m) == run_id and m["state"] != "destroyed"]  # fmt: skip
+        protected = [m["id"] for m in found if m["id"] in login_ids or login_label(m) is not None]
+        deletable = [m["id"] for m in found if m["id"] not in protected]
+        if deletable and not all([await self._terminate(mid, login=False) for mid in deletable]):
             return False
-        # Confirm against a second valid listing, not only per-machine reads.
-        try:
-            after = await self.client.list()
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"[fly] could not re-list machines for run {run_id}: {exc}")
+        if deletable:
+            # Confirm against a second valid listing, not only per-machine reads.
+            try:
+                after = await self.client.list()
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"[fly] could not re-list machines for run {run_id}: {exc}")
+                return False
+            remaining = [m["id"] for m in after
+                         if _machine_run_id(m) == run_id and m["state"] != "destroyed"]  # fmt: skip
+            if any(mid not in protected for mid in remaining):
+                return False
+            protected = [mid for mid in protected if mid in remaining]
+        if protected:
+            log.error(f"[fly] run={run_id}: login machine(s) {', '.join(sorted(protected))} still "
+                      "carry this run; skipped as protected, reservation kept")  # fmt: skip
             return False
-        return not any(
-            _machine_run_id(m) == run_id and m["state"] != "destroyed"
-            and m["id"] not in login_ids and login_label(m) is None
-            for m in after
-        )
+        return True
 
     async def _terminate(self, machine_id: str, *, login: bool, nonce: str = "") -> bool:
         """Stop a login machine, or destroy a per-job one, and CONFIRM it by
