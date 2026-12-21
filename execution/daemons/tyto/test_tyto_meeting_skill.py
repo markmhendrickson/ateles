@@ -437,3 +437,92 @@ def test_fifo_in_process_meeting_skill_place_refuses_without_blocking(rig):
     rig.process.unlink()
     tyto.os.mkfifo(rig.process)
     assert 'process-meeting skill unreadable' in refused(rig)
+
+
+def test_non_empty_marker_stops_analysis_and_launches_nothing(rig):
+    marker_path(rig).write_bytes(b'x')
+    with pytest.raises(tyto.MeetingSkillUnknown, match='not empty'):
+        tyto.meeting_skill_for(rig.recording)
+    assert 'opt-in marker is not empty' in refused(rig)
+
+
+def test_empty_marker_opts_in_and_launches_process_meeting(rig):
+    marker_path(rig).write_bytes(b'')
+    assert '/process-meeting ent_fixture' in run(rig)
+
+
+def test_process_skill_path_from_linked_settings_file_stops(rig, monkeypatch, tmp_path):
+    other = tmp_path / 'other.md'
+    other.write_text('OTHER SKILL BODY\n', encoding='utf-8')
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+    monkeypatch.setenv('TYTO_PROCESS_MEETING_SKILL', str(other))
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset({'TYTO_MEETING_SKILL'}))
+    monkeypatch.setattr(tyto, '_ENV_LINKED_KEYS', {'TYTO_PROCESS_MEETING_SKILL'})
+    message = refused(rig)
+    assert 'TYTO_PROCESS_MEETING_SKILL was read through a link' in message
+    assert str(other) not in message
+
+
+@pytest.mark.parametrize('loaded', [True, False])
+def test_process_skill_path_with_incompletely_read_settings_file_stops(
+    rig, monkeypatch, tmp_path, loaded,
+):
+    # Whether or not the partly read file got as far as the setting, its
+    # value is unknown: the opt-in launch stops.
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+    if loaded:
+        monkeypatch.setenv('TYTO_PROCESS_MEETING_SKILL', str(rig.process))
+    else:
+        monkeypatch.delenv('TYTO_PROCESS_MEETING_SKILL', raising=False)
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset({'TYTO_MEETING_SKILL'}))
+    monkeypatch.setattr(tyto, '_ENV_UNVERIFIED_SOURCES', {'personal/.env'})
+    assert 'could not be verified for TYTO_PROCESS_MEETING_SKILL' in refused(rig)
+
+
+def test_process_skill_path_from_verified_source_is_used(rig, monkeypatch, tmp_path):
+    other = tmp_path / 'other.md'
+    other.write_text('OTHER SKILL BODY\n', encoding='utf-8')
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+    monkeypatch.setenv('TYTO_PROCESS_MEETING_SKILL', str(other))
+    monkeypatch.setattr(
+        tyto, '_PROCESS_ENV_KEYS',
+        frozenset({'TYTO_MEETING_SKILL', 'TYTO_PROCESS_MEETING_SKILL'}),
+    )
+    monkeypatch.setattr(tyto, '_ENV_UNVERIFIED_SOURCES', {'personal/.env'})
+    prompt = run(rig)
+    assert 'OTHER SKILL BODY' in prompt and 'PROCESS SKILL BODY' not in prompt
+
+
+def test_load_env_linked_process_skill_path_stops_launch(rig, tmp_path, monkeypatch):
+    # End to end through the real loader: the skill path arrives via a linked
+    # settings file, the opt-in comes from the process environment.
+    real = tmp_path / 'real.env'
+    real.write_text(f'TYTO_PROCESS_MEETING_SKILL={rig.process}\n', encoding='utf-8')
+    (tmp_path / 'repos' / 'personal').mkdir(parents=True)
+    (tmp_path / 'repos' / 'personal' / '.env').symlink_to(real)
+    monkeypatch.delenv('TYTO_PROCESS_MEETING_SKILL', raising=False)
+    _load_env_from(monkeypatch, tmp_path)
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'process-meeting')
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset({'TYTO_MEETING_SKILL'}))
+    assert 'TYTO_PROCESS_MEETING_SKILL was read through a link' in refused(rig)
+
+
+@pytest.mark.parametrize('name', [
+    'TYTO_ANALYZE_MEETING_SKILL', 'TYTO_ANALYZE_NEOTOMA_SKILL',
+    'NEOTOMA_REPO_PATH', 'MEETING_ANALYSIS_RECAP',
+])
+def test_analyze_setting_from_linked_settings_file_stops(rig, monkeypatch, name):
+    monkeypatch.setenv(name, '1')
+    monkeypatch.setattr(tyto, '_ENV_LINKED_KEYS', {name})
+    assert f'{name} was read through a link' in refused(rig)
+
+
+def test_analyze_settings_unset_keep_defaults_with_unverified_file(rig, monkeypatch):
+    # The default path is unchanged: an unset analyze setting keeps its
+    # default even while a settings file could not be read completely.
+    for name in tyto._ANALYZE_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('TYTO_MEETING_SKILL', 'analyze-meeting')
+    monkeypatch.setattr(tyto, '_ENV_UNVERIFIED_SOURCES', {'personal/.env'})
+    monkeypatch.setattr(tyto, '_PROCESS_ENV_KEYS', frozenset({'TYTO_MEETING_SKILL'}))
+    assert '/analyze-meeting ent_fixture' in run(rig)
