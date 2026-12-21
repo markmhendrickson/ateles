@@ -681,7 +681,10 @@ def test_empty_read_from_a_configured_source_is_reported_and_marks_the_load_degr
 def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, value, monkeypatch):
     """A malformed field raises nowhere: that one profile is held with its own stranding, a healthy
     sibling still loads, and no process-settings profile is used."""
-    from strandings import REASON_FETCH_FAILED, REASON_FETCH_REJECTED, REASON_MALFORMED_PROFILE
+    from strandings import (
+        REASON_BAD_DUE_DATE, REASON_FETCH_FAILED, REASON_FETCH_REJECTED,
+        REASON_MALFORMED_PROFILE,
+    )
 
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
@@ -697,7 +700,11 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     assert [p.label for p in profiles] == ["Good profile"]
     assert len(stranded) == 1 and stranded[0].reason in (
         REASON_MALFORMED_PROFILE, "invalid_amount", "invalid_wise_recipient_id",
-        "unknown_payment_type", "invalid_wise_legal_type")
+        "unknown_payment_type", "invalid_wise_legal_type", REASON_BAD_DUE_DATE)
+    if field == "due_date":
+        assert stranded[0].reason == REASON_BAD_DUE_DATE and (
+            "Correct the profile due_date" in stranded[0].detail
+        )
     assert stranded[0].reason not in (REASON_FETCH_FAILED, REASON_FETCH_REJECTED)
     assert monedula._profile_load_degraded(profiles, stranded) is False
 
