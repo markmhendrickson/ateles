@@ -998,27 +998,16 @@ class WithingsClient:
             offset = next_offset
         raise WithingsError("too many pages")
 
-    def fetch(
-        self, start: date, end: datetime, *, updated_since: int | None = None
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Read scale measure groups, workouts and nights with one query shape.
-
-        With ``updated_since`` (epoch seconds) Withings returns everything
-        changed since then, whenever it was measured; otherwise the date window
-        ``start``..``end`` is used (the first run). Any unreadable page of any
-        of the three raises, so a run never maps a partial read.
-        """
-        return {
-            key: self.fetch_stream(name, start, end, updated_since=updated_since)
-            for name, key in STREAMS
-        }
-
     def fetch_stream(
         self, stream: str, start: date, end: datetime, *, updated_since: int | None = None
     ) -> list[dict[str, Any]]:
         """Read one stream (``scale``, ``workouts`` or ``sleep``).
 
-        Any unreadable page raises, so a stream is read whole or not at all.
+        With ``updated_since`` (epoch seconds, from THIS stream's own
+        watermark) Withings returns everything changed since then, whenever
+        it was measured; otherwise the date window ``start``..``end`` is used
+        (the stream's first run). Any unreadable page raises, so a stream is
+        read whole or not at all.
         """
         if updated_since is not None:
             window: dict[str, Any] = {"lastupdate": updated_since}

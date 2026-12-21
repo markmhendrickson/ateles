@@ -971,7 +971,7 @@ def test_paged_read_follows_the_offset_to_the_final_page(tmp_path):
     api = ScalePages({}, [_page(groups[:2], more=1, offset=2), _page(groups[2:], more=0, offset=0)])
     client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
                                clock=lambda: NOW, seed_refresh_token="seed")
-    assert client.fetch(NOW.date(), NOW) == {"measuregrps": groups, "workouts": [], "sleep": []}
+    assert client.fetch_stream("scale", NOW.date(), NOW) == groups
     assert api.offsets == [None, 2]
 
 
@@ -1121,7 +1121,7 @@ def test_series_read_follows_a_boolean_more_to_the_final_page(tmp_path, kind):
                       [_series_page(records[:2], more=True, offset=2), _series_page(records[2:], more=False)])
     client = hi.WithingsClient(api, hi.TokenStore(tmp_path / "tokens.json"), "id", "secret",
                                clock=lambda: NOW, seed_refresh_token="seed")
-    assert client.fetch(NOW.date(), NOW)[kind] == records
+    assert client.fetch_stream(kind, NOW.date(), NOW) == records
     assert api.offsets == [None, 2]
 
 
