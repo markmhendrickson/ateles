@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import json
 import logging
 import sys
@@ -173,3 +174,263 @@ def test_a_stdin_with_a_credential_form_is_refused_by_the_scan_step(fly_env, as_
             _job_with_stdin(stdin.decode() if as_text else stdin))
     assert refused.value.never_local
     assert CREDENTIALS["github_token"][1] not in str(refused.value)
+
+
+# ── Every channel the launch sends ───────────────────────────────────────────
+
+
+def test_every_job_field_is_scanned_or_listed_as_not_task_derived():
+    names = {f.name for f in dataclasses.fields(fly_runner.FlyJob)}
+    scanned = set(fly_runner.SCANNED_JOB_FIELDS)
+    not_scanned = set(fly_runner.JOB_FIELDS_NOT_SCANNED)
+    assert not scanned & not_scanned
+    assert scanned | not_scanned == names, (
+        f"unclassified FlyJob fields: {sorted(names - scanned - not_scanned)}; "
+        "scan each new field or list it with a reason")
+    assert all(reason.strip() for reason in fly_runner.JOB_FIELDS_NOT_SCANNED.values())
+
+
+_TOKEN = CREDENTIALS["github_token"][0]
+
+
+def _set_stdin(job):
+    job.stdin = _place("body", _TOKEN)
+
+
+def _set_system_prompt(job):
+    job.system_prompt = f"You are lanius.\n{_TOKEN}\n"
+
+
+def _set_argument(job):
+    job.argv = [*job.argv, "--note", _TOKEN]
+
+
+def _set_delivery(job):
+    job.delivery = {"branch": "feature/x", "commit_message": f"fix {_TOKEN}"}
+
+
+def _set_repository(job):
+    job.repository = f"owner/{_TOKEN}"
+
+
+def _set_task_id(job):
+    job.task_id = _TOKEN
+
+
+def _set_probe_names(job):
+    job.probe_env_names = ["PATH", _TOKEN]
+
+
+def _set_child_names(job):
+    job.child_credential_names = [_TOKEN]
+
+
+def _set_tool_allowlist(job):
+    job.neotoma_tool_allowlist = ("retrieve_entities", _TOKEN)
+
+
+CHANNELS = {
+    "stdin": _set_stdin,
+    "system_prompt": _set_system_prompt,
+    "argv": _set_argument,
+    "delivery": _set_delivery,
+    "repository": _set_repository,
+    "task_id": _set_task_id,
+    "probe_env_names": _set_probe_names,
+    "child_credential_names": _set_child_names,
+    "neotoma_tool_allowlist": _set_tool_allowlist,
+}
+
+
+@pytest.mark.parametrize("channel", sorted(CHANNELS))
+def test_a_credential_in_any_channel_refuses_the_launch(fly_env, caplog, channel):
+    job = _build(_stdin())
+    CHANNELS[channel](job)
+    fake = FakeFly()
+    executor, minted, _ = make_executor(fake)
+    with caplog.at_level(logging.DEBUG), pytest.raises(fly_runner.FlyIneligible) as refused:
+        asyncio.run(executor.run(job))
+    assert refused.value.never_local
+    assert fake.requests == [] and minted == []
+    assert f"field={channel}" in caplog.text
+    for shown in (caplog.text, str(refused.value)):
+        assert CREDENTIALS["github_token"][1] not in shown
+
+
+def test_every_string_field_on_the_scanned_list_is_actually_scanned(fly_env):
+    for name in fly_runner.SCANNED_JOB_FIELDS:
+        job = _build(_stdin())
+        current = getattr(job, name)
+        if isinstance(current, (list, tuple)):
+            setattr(job, name, [*current, _TOKEN])
+        elif isinstance(current, dict) or current is None and name == "delivery":
+            setattr(job, name, {"note": _TOKEN})
+        elif isinstance(current, bytes):
+            setattr(job, name, _TOKEN.encode())
+        else:
+            setattr(job, name, _TOKEN)
+        with pytest.raises(fly_runner.FlyIneligible):
+            fly_runner.refuse_uncontained_job(job)
+
+
+def test_the_externalized_system_prompt_is_scanned_before_launch(fly_env):
+    job = fly_runner.build_job(
+        provider="claude", role="lanius",
+        cmd=["/opt/homebrew/bin/claude", "--print", "--append-system-prompt",
+             f"You are lanius. {_TOKEN}", "--mcp-config", "/tmp/apis_mcp_x.json"],
+        stdin=_stdin(), timeout=60, repository="owner/repo", github_requested=True,
+        mcp_config_path="/tmp/apis_mcp_x.json", role_tools=NO_NETWORK_ROLE_TOOLS)
+    assert _TOKEN in job.system_prompt and all(_TOKEN not in a for a in job.argv)
+    fake = FakeFly()
+    executor, minted, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyIneligible):
+        asyncio.run(executor.run(job))
+    assert fake.requests == [] and minted == []
+
+
+def test_a_field_of_an_unknown_kind_is_refused(fly_env):
+    job = _build(_stdin())
+    job.delivery = {"branch": object()}
+    with pytest.raises(fly_runner.FlyIneligible) as refused:
+        fly_runner.refuse_uncontained_job(job)
+    assert "cannot be shown clean" in str(refused.value)
+
+
+# ── Encodings, decoded to a fixed point ──────────────────────────────────────
+
+
+def _pct(text: str) -> str:
+    return "".join(f"%{b:02X}" for b in text.encode())
+
+
+def _html(text: str) -> str:
+    return "".join(f"&#{ord(c)};" for c in text)
+
+
+def _uesc(text: str) -> str:
+    return "".join(f"\\u{ord(c):04x}" for c in text)
+
+
+def _xesc(text: str) -> str:
+    return "".join(f"\\x{ord(c):02x}" for c in text)
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+def _b64url(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+
+
+def _hex(text: str) -> str:
+    return text.encode().hex()
+
+
+ENCODINGS = {"percent": _pct, "html": _html, "unicode_escape": _uesc,
+             "byte_escape": _xesc, "base64": _b64, "base64url": _b64url, "hex": _hex}
+# A credential no single shape rule matches until decoded: a labelled value.
+_LABELLED = CREDENTIALS["labelled_value"][0]
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("encoding", sorted(ENCODINGS))
+@pytest.mark.parametrize("secret", [_TOKEN, _LABELLED], ids=["token", "labelled"])
+def test_each_encoding_nested_is_decoded_and_found(encoding, times, secret):
+    text = secret
+    for _ in range(times):
+        text = ENCODINGS[encoding](text)
+    assert credential_scan.scan(_stdin(body=f"see {text} here")) is not None
+
+
+@pytest.mark.parametrize("chain", [
+    ("percent", "base64"), ("base64", "percent"), ("hex", "html"),
+    ("unicode_escape", "base64url", "percent"), ("html", "hex", "base64"),
+])
+def test_mixed_nested_encodings_are_decoded_and_found(chain):
+    text = _TOKEN
+    for encoding in chain:
+        text = ENCODINGS[encoding](text)
+    assert credential_scan.scan(_stdin(body=f"see {text} here")) is not None
+
+
+def test_text_still_changing_at_the_depth_bound_is_refused():
+    text = "plain words"
+    for _ in range(credential_scan.MAX_DECODE_DEPTH + 2):
+        text = _pct(text)
+    finding = credential_scan.scan(_stdin(body=text))
+    assert finding is not None and finding.rule == "decoding_depth_exceeded"
+
+
+def test_encoded_clean_text_within_the_bound_passes():
+    text = "plain words"
+    for _ in range(3):
+        text = _pct(text)
+    assert credential_scan.scan(_stdin(body=text)) is None
+
+
+# ── Values in an explicit credential context ─────────────────────────────────
+
+_CONTEXT_LABELS = ["password", "passphrase", "secret", "token", "api_key", "api key",
+                   "private_key", "key", "bearer", "authorization", "connection_string",
+                   "connection string", "DB_PASSWORD", "githubToken"]
+_SEPARATORS = [": ", "=", " = ", ":\n  "]
+_VALUES = {
+    "lower_letters": _j("qwer", "tyui", "op"),
+    "upper_letters": _j("QWER", "TYUI", "OP"),
+    "digits": _j("4815", "1623", "42"),
+    "mixed": _j("Qz7v", "Lm2R", "t9x"),
+    "symbols": _j("a!b@", "c#d$", "e%f"),
+}
+
+
+@pytest.mark.parametrize("separator", _SEPARATORS, ids=["colon", "equals", "spaced_equals",
+                                                        "next_line"])
+@pytest.mark.parametrize("label", _CONTEXT_LABELS)
+@pytest.mark.parametrize("kind", sorted(_VALUES))
+def test_a_value_of_any_class_after_a_credential_label_is_found(label, separator, kind):
+    assert credential_scan.scan(f"brief\n{label}{separator}{_VALUES[kind]}\n") is not None
+
+
+@pytest.mark.parametrize("quote", ['"', "'", "`"])
+@pytest.mark.parametrize("label", ["password", "token", "key"])
+def test_a_short_quoted_value_after_a_credential_label_is_found(label, quote):
+    assert credential_scan.scan(f"{label}: {quote}{_j('ab', 'c')}{quote}") is not None
+
+
+@pytest.mark.parametrize("label", ["password", "token", "secret", "bearer"])
+@pytest.mark.parametrize("kind", ["digits", "mixed"])
+def test_an_opaque_value_after_a_credential_word_and_whitespace_is_found(label, kind):
+    assert credential_scan.scan(f"the {label} {_VALUES[kind]} is attached") is not None
+
+
+def test_an_authorization_scheme_value_of_letters_only_is_found():
+    assert credential_scan.scan(
+        _j("Authorization: Bas", "ic ", _VALUES["lower_letters"])) is not None
+
+
+@pytest.mark.parametrize("placeholder", [
+    "redacted", "REDACTED", "none", "null", "example", "required", "your-token-here",
+    "GH_TOKEN", "NEOTOMA_BEARER_TOKEN", "${GH_TOKEN}", "$API_KEY", "<your token>",
+    "{{ secrets.TOKEN }}", "****", "op://vault/item/field", '""',
+])
+@pytest.mark.parametrize("label", ["password", "token", "api_key", "key"])
+def test_an_allowed_placeholder_after_a_credential_label_still_launches(label, placeholder):
+    assert credential_scan.scan(f"Set {label}: {placeholder} before running.") is None
+
+
+def test_the_allow_list_is_small_and_named():
+    assert len(credential_scan.ALLOWED_PLACEHOLDER_WORDS) <= 20
+    assert credential_scan.is_allowed_placeholder("GH_TOKEN")
+    assert not credential_scan.is_allowed_placeholder(_VALUES["lower_letters"])
+    assert not credential_scan.is_allowed_placeholder(_VALUES["upper_letters"])
+
+
+@pytest.mark.parametrize("text", [
+    "Use idempotency_key: task-abc-2026-12-21 for the write.",
+    "Retry the token refresh once on a 401.",
+    "the token `test_plan` is the gate identifier",
+    "Credential Extraction: see the script",
+])
+def test_ordinary_prose_around_credential_words_still_launches(text):
+    assert credential_scan.scan(text) is None
