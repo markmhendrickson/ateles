@@ -132,7 +132,8 @@ def test_does_not_match_before_due() -> None:
 
 
 def test_malformed_due_date_does_not_match() -> None:
-    for bad in ("31/07/2026", "soon", "2026-13-01", ""):
+    for bad in ("31/07/2026", "soon", "2026-13-01", "", "20260101",
+                "2026-W01-1", " 2026-01-01", "2026-01-01 ", "٢٠٢٦-٠١-٠١"):
         h = WiseTransferHandler(_oneoff(bad))
         assert h.matches([]) == [], f"{bad!r} must not trigger a payment"
 

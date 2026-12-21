@@ -231,7 +231,10 @@ def test_due_btc_one_off_raises_one_approval_without_memo(env):
     assert neo.writes == 1
 
 
-@pytest.mark.parametrize("due", ["future", "invalid-date", ""])
+@pytest.mark.parametrize("due", [
+    "future", "invalid-date", "", " 2026-01-01", "2026-01-01 ",
+    "20260101", "2026-W01-1", "٢٠٢٦-٠١-٠١",
+])
 def test_btc_one_off_not_due_does_not_raise_or_crash_tick(env, due):
     from datetime import date, timedelta
 
@@ -242,6 +245,53 @@ def test_btc_one_off_not_due_does_not_raise_or_crash_tick(env, due):
     w.tick()
     assert neo.writes == 0
     assert neo.rows == {}
+
+
+def test_wise_one_off_alternate_date_raises_no_approval(env):
+    from handlers.payment_profile import PaymentProfile
+    from handlers.wise_transfer import WiseTransferHandler
+
+    w, neo = env
+    w.calendars["primary"] = []
+    w.handler = WiseTransferHandler(PaymentProfile(
+        prefix="SYNTHETIC", label="Synthetic invoice", calendar_keywords=[],
+        payment_type="wise", amount_eur=10, due_date="20260101", one_off=True,
+    ))
+    w.tick()
+    assert neo.writes == 0
+    assert neo.rows == {}
+
+
+@pytest.mark.parametrize("malformed", [
+    None,
+    {"entity_id": "ent_bad", "snapshot": {}},
+    {"entity_id": "ent_bad", "snapshot": None},
+    {"entity_id": "ent_bad", "snapshot": {"payment_key": "other"}},
+    {"entity_id": "", "snapshot": {"payment_key": "pending"}},
+])
+def test_malformed_approval_row_holds_valid_approval_and_alerts(env, monkeypatch, malformed):
+    w, neo = env
+    w.tick()
+    key = neo.only["payment_key"]
+    neo.resolve(key, "approved", "attended yoga")
+    original_request = neo.request
+
+    def mixed_query(method, path, body=None):
+        response = original_request(method, path, body)
+        if path == "/entities/query":
+            bad = malformed
+            if (isinstance(bad, dict) and isinstance(bad.get("snapshot"), dict)
+                    and bad["snapshot"].get("payment_key") == "pending"):
+                bad = {**bad, "snapshot": {"payment_key": key}}
+            response["entities"].append(bad)
+        return response
+
+    monkeypatch.setattr(payment_approval, "_request", mixed_query)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    w.tick(minutes=15)
+    assert w.handler.execute_calls == []
+    assert any("payment approval could not be raised or read" in alert for alert in alerts)
 
 
 def test_paid_btc_one_off_is_not_raised_or_sent_again(env, monkeypatch):

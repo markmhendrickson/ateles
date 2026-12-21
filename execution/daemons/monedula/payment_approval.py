@@ -278,26 +278,37 @@ def find_entity(payment_key: str) -> dict | None:
         },
     )
     if isinstance(data, dict):
-        rows = data.get("entities") or data.get("items") or data.get("results") or []
+        if "entities" in data:
+            rows = data["entities"]
+        elif "items" in data:
+            rows = data["items"]
+        elif "results" in data:
+            rows = data["results"]
+        else:
+            raise ApprovalError("Neotoma query returned an unexpected shape")
     elif isinstance(data, list):
         rows = data
     else:
         raise ApprovalError("Neotoma query returned an unexpected shape")
     if not isinstance(rows, list):
         raise ApprovalError("Neotoma query returned an unexpected shape")
-    matches = [
-        row
-        for row in rows
-        if isinstance(row, dict) and _snapshot(row).get(KEY_FIELD) == payment_key
-    ]
-    if not matches:
+    # A filtered query with one unreadable or mismatched row has an unknown
+    # result set. Never discard that row and accept a remaining approval.
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("entity_id"), str)
+            or not row["entity_id"]
+            or not isinstance(row.get("snapshot"), dict)
+            or _snapshot(row).get(KEY_FIELD) != payment_key
+        ):
+            raise ApprovalError("payment_approval query returned a malformed row")
+    if not rows:
         return None
-    if len(matches) > 1:
+    if len(rows) > 1:
         raise ApprovalError("more than one payment_approval carries this payment_key")
-    row = matches[0]
-    entity_id = str(row.get("entity_id") or "")
-    if not entity_id:
-        raise ApprovalError("payment_approval row has no entity_id")
+    row = rows[0]
+    entity_id = row["entity_id"]
     # The listing row may not carry field provenance; the entity read does.
     full = _request("GET", f"/entities/{entity_id}")
     if not isinstance(full, dict):

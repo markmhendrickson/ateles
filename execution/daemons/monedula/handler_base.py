@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import re
 import unicodedata
 from datetime import date
 from typing import Any
@@ -85,12 +86,17 @@ def matching_events(profile: Any, events: list[dict]) -> list[dict]:
 
 def due_date_matches(profile: Any, name: str) -> list[dict]:
     """Match a one-off due today or earlier; malformed dates never fire."""
-    raw = (profile.due_date or "").strip()
+    raw = profile.due_date
+    if not isinstance(raw, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw) is None:
+        log.warning(
+            f"[{name}] invalid due_date {raw!r} (expected YYYY-MM-DD) — not matching"
+        )
+        return []
     try:
         due = date.fromisoformat(raw)
     except ValueError:
         log.warning(
-            f"[{name}] invalid due_date {raw!r} (expected ISO YYYY-MM-DD) — not matching"
+            f"[{name}] invalid due_date {raw!r} (expected YYYY-MM-DD) — not matching"
         )
         return []
 
