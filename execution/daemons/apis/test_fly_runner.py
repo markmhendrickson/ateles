@@ -2745,6 +2745,16 @@ def _cursor_volume_case(monkeypatch, *, label="cursor", volume="vol-inspected"):
     return fake
 
 
+def test_cursor_volume_guard_uses_machine_config_and_refuses_missing_config():
+    config = fly_runner.FlyConfig(app="x", api_token="", image="", region="",
+                                  cursor_verified_volume_id="vol-inspected")
+    machine = {"config": {"metadata": {"ateles_login_provider": "cursor"},
+                          "mounts": [{"volume": "vol-inspected", "path": "/data/cursor"}]}}
+    fly_runner.refuse_unverified_cursor_machine(machine, config)
+    with pytest.raises(fly_runner.FlyRefusal, match="configuration"):
+        fly_runner.refuse_unverified_cursor_machine({"config": None}, config)
+
+
 @pytest.mark.usefixtures("cursor_on")
 @pytest.mark.parametrize("label", [None, "codex", "Cursor", " cursor ", ["cursor"]])
 def test_replacement_cursor_machine_without_exact_label_is_refused(

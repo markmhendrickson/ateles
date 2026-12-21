@@ -2599,7 +2599,10 @@ def refuse_unverified_cursor_machine(machine: dict | None, config: FlyConfig) ->
         raise FlyRefusal("Cursor verified login volume identity is missing or invalid", "")
     if not isinstance(machine, dict):
         raise FlyRefusal("Cursor login machine read is missing or invalid", "")
-    metadata = machine["config"].get("metadata")
+    machine_config = machine.get("config")
+    if not isinstance(machine_config, dict):
+        raise FlyRefusal("Cursor login machine configuration is missing or invalid", "")
+    metadata = machine_config.get("metadata")
     if not isinstance(metadata, dict) or metadata.get(LOGIN_PROVIDER_LABEL) != "cursor":
         raise FlyRefusal("Cursor login machine provider label is missing or invalid", "")
     mounts = machine_config.get("mounts")
