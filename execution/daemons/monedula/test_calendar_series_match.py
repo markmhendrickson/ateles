@@ -808,6 +808,47 @@ def test_coerced_amount_builds_no_handler_that_can_match_a_series_event(rail, am
     assert [s.reason for s in stranded] == ["invalid_amount"]
 
 
+def test_env_cent_amount_builds_no_handler(monkeypatch):
+    from handlers import load_handlers
+
+    monkeypatch.delenv("NEOTOMA_BASE_URL", raising=False)
+    _env_profile(monkeypatch)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "100.04")
+    assert load_handlers() == []
+
+
+def test_env_whole_euro_decimal_amount_loads_as_integer(monkeypatch):
+    monkeypatch.delenv("NEOTOMA_BASE_URL", raising=False)
+    _env_profile(monkeypatch)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "80.00")
+
+    (profile,) = load_profiles_with_neotoma_fallback([])
+    assert isinstance(profile, PaymentProfile)
+    assert profile.amount_eur == 80
+
+
+def test_neotoma_whole_euro_decimal_amount_loads_as_integer(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(amount_eur="80.00")]})
+
+    (profile,) = load_profiles_from_neotoma([])
+    assert isinstance(profile, PaymentProfile)
+    assert profile.amount_eur == 80
+
+
+def test_overlarge_neotoma_amount_builds_no_handler_and_strands(monkeypatch):
+    from handlers import load_handlers
+
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(amount_eur="9" * 30)]})
+    stranded = []
+
+    assert load_handlers(stranded) == []
+    assert [s.reason for s in stranded] == ["invalid_amount"]
+
+
 @pytest.mark.parametrize("stored,expected", [
     (None, False), (False, False), (True, True), ("false", False), ("FALSE", False),
     (" true ", True), ("True", True),
