@@ -171,7 +171,8 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess) -> None:
     print("Read the new volume ID from the command output, then enter it:")
     print('read -r -p "New volume ID: " NEW_VOLUME_ID')
     print(command("fly", "machine", "create", image, "sleep", "900", "--app", app,
-                  "--region", region, "--name", machine_name, "--volume")
+                  "--region", region, "--name", machine_name,
+                  "--metadata", f"{fly_runner.LOGIN_PROVIDER_LABEL}=claude", "--volume")
           + ' "${NEW_VOLUME_ID}:/data" --vm-cpu-kind shared --vm-cpus 2'
           + ' --vm-memory 2048 --restart no --rootfs-persist always'
           + f' --rootfs-size {int(config.rootfs_gb)}')

@@ -111,6 +111,11 @@ RUNNER_BINARIES: dict[str, str] = {
     "cursor": "cursor-agent",
 }
 LOGIN_PROVIDERS: frozenset[str] = frozenset({"claude", "codex", "cursor"})
+# Fly machine metadata key every login machine carries, valued with its
+# provider. The reaper never settles or destroys a machine carrying it, even
+# before its id is configured: creating and signing in a login machine takes
+# several manual steps, and the reaper runs in between.
+LOGIN_PROVIDER_LABEL = "ateles_login_provider"
 # Claude's OAuth token lives ONLY on its login machine's volume, in this file.
 # The job names the path (non-secret); run_job.py reads it on the machine.
 CLAUDE_TOKEN_FILE = "/data/claude/oauth_token"
@@ -2482,6 +2487,18 @@ def login_machine_ids(value: str | tuple[str, ...]) -> tuple[str, ...]:
 
 def configured_login_ids(config: FlyConfig) -> set[str]:
     return {mid for value in config.login_machines.values() for mid in login_machine_ids(value)}
+
+
+def login_label(machine: dict) -> str | None:
+    """The login label of a VALIDATED machine or list entry: None when its
+    metadata does not carry the key, else the provider for a log line, or
+    ``"unrecognized"`` for a value that is not a known provider name. Any
+    labelled machine, recognized or not, is left alone (fail closed)."""
+    metadata = machine["config"].get("metadata")
+    if not isinstance(metadata, dict) or LOGIN_PROVIDER_LABEL not in metadata:
+        return None
+    value = metadata[LOGIN_PROVIDER_LABEL]
+    return value if isinstance(value, str) and value in LOGIN_PROVIDERS else "unrecognized"
 
 
 def runner_argv(provider: str, cmd: list[str], mcp_config_path: str | None, *,
@@ -5365,43 +5382,63 @@ class FlyExecutor:
 
     async def _terminate_by_run_id(self, run_id: str) -> bool:
         """Terminate every machine carrying *run_id*. True only when a valid
-        listing was read and each such machine was confirmed terminated."""
+        listing shows NO machine of the run remaining: a protected machine
+        (a configured or labelled login machine) is never destroyed, and one
+        that still carries the run keeps the reservation, exactly as an
+        unreadable listing does. Three outcomes, and only the first settles:
+
+        * confirmed gone: a fresh valid listing shows no machine of the run;
+        * protected: a login machine of the run is present (skipped, kept);
+        * unknown: a listing could not be read, or a destroy not confirmed."""
         try:
             machines = await self.client.list()
         except Exception as exc:  # noqa: BLE001 — unknown state keeps the reservation
             log.warning(f"[fly] could not list machines to find run {run_id}: {exc}")
             return False
         login_ids = configured_login_ids(self.config)
-        found = [
-            m["id"] for m in machines
-            if _machine_run_id(m) == run_id and m["state"] != "destroyed"
-            and m["id"] not in login_ids  # a login machine is never destroyed
-        ]  # fmt: skip
-        if not found:
-            return True  # a valid listing shows no machine for this run
-        if not all([await self._terminate(mid, login=False) for mid in found]):
+        found = [m for m in machines
+                 if _machine_run_id(m) == run_id and m["state"] != "destroyed"]  # fmt: skip
+        protected = [m["id"] for m in found if m["id"] in login_ids or login_label(m) is not None]
+        deletable = [m["id"] for m in found if m["id"] not in protected]
+        if deletable and not all([await self._terminate(mid, login=False) for mid in deletable]):
             return False
-        # Confirm against a second valid listing, not only per-machine reads.
-        try:
-            after = await self.client.list()
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"[fly] could not re-list machines for run {run_id}: {exc}")
+        if deletable:
+            # Confirm against a second valid listing, not only per-machine reads.
+            try:
+                after = await self.client.list()
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"[fly] could not re-list machines for run {run_id}: {exc}")
+                return False
+            remaining = [m["id"] for m in after
+                         if _machine_run_id(m) == run_id and m["state"] != "destroyed"]  # fmt: skip
+            if any(mid not in protected for mid in remaining):
+                return False
+            protected = [mid for mid in protected if mid in remaining]
+        if protected:
+            log.error(f"[fly] run={run_id}: login machine(s) {', '.join(sorted(protected))} still "
+                      "carry this run; skipped as protected, reservation kept")  # fmt: skip
             return False
-        return not any(
-            _machine_run_id(m) == run_id and m["state"] != "destroyed"
-            and m["id"] not in login_ids
-            for m in after
-        )
+        return True
 
     async def _terminate(self, machine_id: str, *, login: bool, nonce: str = "") -> bool:
         """Stop a login machine, or destroy a per-job one, and CONFIRM it by
         reading its state back (validated; only an explicit 404 is absence).
         An acknowledged delete is not confirmation. Never raises an ordinary
-        error: anything unexpected returns False."""
+        error: anything unexpected returns False.
+
+        This is the one place a machine is destroyed, so the login-label
+        protection lives here: a machine whose CURRENT metadata (the read
+        just above the destroy) carries the login label is refused, whatever
+        the caller or the ledger says. A failed read refuses too."""
         try:
             machine = await self.client.get(machine_id)
             if machine is None or machine["state"] == "destroyed":
                 return True
+            label = login_label(machine)
+            if not login and label is not None:
+                log.warning(f"[fly] refused to destroy labelled login machine: {machine_id} "
+                            f"({label})")  # fmt: skip
+                return False
             if login:
                 if machine["state"] in LOGIN_NOT_RUNNING_STATES:
                     return True
@@ -5555,6 +5592,13 @@ class FlyExecutor:
             run_id = _machine_run_id(machine)
             if (mid in login_ids or mid in tracked_machines or machine.get("state") == "destroyed"
                     or (run_id and (run_id in current or run_id in self._active))):  # fmt: skip
+                continue
+            label = login_label(machine)
+            if label is not None:
+                # A login machine not configured yet: never settled, destroyed,
+                # recorded or charged, and never launched on.
+                log.info(f"[fly] login machine not configured yet; left alone: "
+                         f"{mid} ({label})")  # fmt: skip
                 continue
             cap = self.config.longest_default_run_seconds() + APIS_DEADLINE_GRACE_SECONDS
             created = _parse_ts(machine["created_at"]) if "created_at" in machine else None

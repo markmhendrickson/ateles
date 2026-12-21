@@ -71,6 +71,8 @@ def test_plan_prints_operator_commands_and_never_writes(setup, capsys):
     assert "fly volumes create claude_login_new" in out
     assert "fly machine create registry.fly.io/runner:one sleep 900" in out
     assert "${NEW_VOLUME_ID}:/data" in out
+    # The label that keeps the reaper off the machine until it is configured.
+    assert "--metadata ateles_login_provider=claude" in out
     assert "--rootfs-size 2" in out
     assert "$0.45/month" in out
     assert "fly ssh console" in out
