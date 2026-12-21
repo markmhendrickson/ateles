@@ -3097,8 +3097,9 @@ def build_job(
     # Every run that could otherwise go to Fly on Cursor. The environment
     # switch restores this refusal immediately. A seated run that may write is
     # the Mac's for any provider and is left to the check below.
-    cursor_off = (os.environ.get("APIS_FLY_CURSOR_OFF", "").strip().lower()
-                  not in ("", "0", "false", "no", "off"))
+    raw_cursor_off = os.environ.get("APIS_FLY_CURSOR_OFF")
+    cursor_off = (raw_cursor_off is not None
+                  and raw_cursor_off.strip().lower() not in ("", "0", "false", "no", "off"))
     if (provider == "cursor" and (not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP
                                   or cursor_off)
             and (github_read_only or not owns_pending_gate)):
