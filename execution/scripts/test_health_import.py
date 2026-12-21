@@ -2281,3 +2281,192 @@ def test_acl_helper_is_skipped_off_darwin(tmp_path, monkeypatch):
     assert hi.TokenStore(path).load() is not None
     hi.atomic_write_json(tmp_path / "state" / "state.json", {"a": 1})
     assert hi.load_json_object(tmp_path / "state" / "state.json", private=True).status == hi.READABLE
+
+
+# ── per-stream watermarks: upgrading from the scale-only state ───────────────
+# Synthetic dates and values only.
+
+_ACTION_STREAM = {"getmeas": "scale", "getworkouts": "workouts", "getsummary": "sleep"}
+
+
+class UpdatedSince(FakeWithings):
+    """Answers like Withings: a ``lastupdate`` query returns only records changed
+    since then (a record here changes only when it is taken), a date-window
+    query returns the records inside the window. Records every data query and
+    can fail one stream's reads."""
+
+    def __init__(self, payload, fail: str | None = None) -> None:
+        super().__init__(payload)
+        self.fail = fail
+        self.queries: dict[str, dict[str, Any]] = {}
+
+    def __call__(self, url, params, headers):
+        if url == hi.TOKEN_URL:
+            return super().__call__(url, params, headers)
+        stream = _ACTION_STREAM[params["action"]]
+        self.queries[stream] = dict(params)
+        if stream == self.fail:
+            return {"status": 503}
+        key, records = ("measuregrps", "date") if stream == "scale" else ("series", "startdate")
+        rows = self.payload["measuregrps" if stream == "scale" else stream]
+        if "lastupdate" in params:
+            kept = [r for r in rows if r[records] >= params["lastupdate"]]
+        elif stream == "scale":
+            kept = [r for r in rows if params["startdate"] <= r["date"] <= params["enddate"]]
+        else:
+            first = params["startdateymd"]
+            last = params["enddateymd"]
+            kept = [r for r in rows
+                    if first <= datetime.fromtimestamp(r["startdate"], timezone.utc).date().isoformat() <= last]
+        return {"status": 0, "body": {key: kept, "more": 0 if stream == "scale" else False}}
+
+
+def _scale_only_state(tmp_path, last_update: int) -> Path:
+    """A state file exactly as the merged scale-only job writes it (no version, no stream map)."""
+    path = tmp_path / "state" / "state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({**_FULL_STATE, "last_update": last_update,
+                                "watermark": datetime.fromtimestamp(last_update, timezone.utc).date().isoformat()}))
+    return path
+
+
+def _first_run_window(now: datetime) -> str:
+    return (now - timedelta(days=hi.INITIAL_LOOKBACK_DAYS)).date().isoformat()
+
+
+def test_upgrade_from_scale_only_state_backfills_workouts_and_sleep_over_the_first_run_window(tmp_path):
+    scale_since = _epoch(NOW - timedelta(days=3))
+    _scale_only_state(tmp_path, scale_since)
+    payload = api_payload(days=20)  # workouts and nights older than the overlap, never stored
+    neo = FakeNeotoma()
+    api = UpdatedSince(payload)
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 0
+    assert api.queries["scale"]["lastupdate"] == scale_since - hi.OVERLAP_DAYS * 86400
+    for stream in ("workouts", "sleep"):
+        assert "lastupdate" not in api.queries[stream]
+        assert api.queries[stream]["startdateymd"] == _first_run_window(NOW)
+    stored_workouts = {k for (t, k) in neo.rows if t == wm.EXERCISE}
+    stored_nights = {k for (t, k) in neo.rows if t == wm.SLEEP}
+    assert stored_workouts == {wm.activity_from_api(w, TZ)["record_key"] for w in payload["workouts"]}
+    assert stored_nights == {wm.sleep_from_api(n, TZ)["record_key"] for n in payload["sleep"]}
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["version"] == hi.STATE_VERSION
+    assert _watermarks(state) == {s: int(NOW.timestamp()) for s in ("scale", "workouts", "sleep")}
+
+    # The next run is incremental for all three.
+    again = UpdatedSince(api_payload(days=20, end=LATER))
+    assert hi.run(make_env(tmp_path, neo, transport=again, now=LATER), dry_run=False) == 0
+    expected = int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
+    assert {s: q.get("lastupdate") for s, q in again.queries.items()} == {
+        "scale": expected, "workouts": expected, "sleep": expected}
+
+
+def test_a_failed_stream_keeps_its_window_while_the_others_advance(tmp_path, capsys):
+    _scale_only_state(tmp_path, _epoch(NOW - timedelta(days=3)))
+    neo = FakeNeotoma()
+    api = UpdatedSince(api_payload(days=20), fail="workouts")
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 1
+    assert "result=failed reason=withings read failed streams=workouts" in capsys.readouterr().out
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["last_update"] == int(NOW.timestamp())  # scale read and stored: advances
+    assert state["stream_updates"] == {"sleep": int(NOW.timestamp())}  # workouts never completed
+    assert state["consecutive_failures"] == 1
+    assert not [k for k in neo.rows if k[0] == wm.EXERCISE]
+    assert [k for k in neo.rows if k[0] == wm.SLEEP]
+
+    # The next run retries workouts over its first-run window; scale and sleep are incremental.
+    retry = UpdatedSince(api_payload(days=20, end=LATER))
+    assert hi.run(make_env(tmp_path, neo, transport=retry, now=LATER), dry_run=False) == 0
+    assert "lastupdate" not in retry.queries["workouts"]
+    assert retry.queries["workouts"]["startdateymd"] == _first_run_window(LATER)
+    assert retry.queries["scale"]["lastupdate"] == int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
+    assert retry.queries["sleep"]["lastupdate"] == int(NOW.timestamp()) - hi.OVERLAP_DAYS * 86400
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert _watermarks(state) == {s: int(LATER.timestamp()) for s in ("scale", "workouts", "sleep")}
+    assert state["consecutive_failures"] == 0
+
+
+def test_every_stream_failing_moves_no_watermark(tmp_path):
+    path = _scale_only_state(tmp_path, _epoch(NOW - timedelta(days=3)))
+    before = json.loads(path.read_text())
+
+    class AllFail(UpdatedSince):
+        def __call__(self, url, params, headers):
+            if url != hi.TOKEN_URL:
+                return {"status": 503}
+            return super().__call__(url, params, headers)
+
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=AllFail(api_payload(days=5))), dry_run=False) == 1
+    after = json.loads(path.read_text())
+    assert after["last_update"] == before["last_update"] and after["stream_updates"] == {}
+
+
+def test_new_install_reads_every_stream_over_the_first_run_window(tmp_path):
+    api = UpdatedSince(api_payload(days=5))
+    assert hi.run(make_env(tmp_path, FakeNeotoma(), transport=api), dry_run=False) == 0
+    assert api.queries["scale"]["startdate"] == _epoch(datetime.fromisoformat(_first_run_window(NOW)).replace(
+        tzinfo=timezone.utc))
+    for stream in ("workouts", "sleep"):
+        assert "lastupdate" not in api.queries[stream]
+        assert api.queries[stream]["startdateymd"] == _first_run_window(NOW)
+
+
+_V2_STATE = {**_FULL_STATE, "version": hi.STATE_VERSION, "stream_updates": {}}
+
+REFUSED_STATE = {
+    "future version": {**_V2_STATE, "version": hi.STATE_VERSION + 1},
+    "version a string": {**_V2_STATE, "version": "2"},
+    "version a boolean": {**_V2_STATE, "version": True},
+    "version null": {**_V2_STATE, "version": None},
+    "version without stream map": {k: v for k, v in _V2_STATE.items() if k != "stream_updates"},
+    "stream map without version": {**_FULL_STATE, "stream_updates": {}},
+    "stream map not an object": {**_V2_STATE, "stream_updates": [1]},
+    "stream map null": {**_V2_STATE, "stream_updates": None},
+    "unknown stream": {**_V2_STATE, "stream_updates": {"steps": int(NOW.timestamp())}},
+    "scale in the stream map": {**_V2_STATE, "stream_updates": {"scale": int(NOW.timestamp())}},
+    "stream watermark a string": {**_V2_STATE, "stream_updates": {"workouts": "1773900000"}},
+    "stream watermark a float": {**_V2_STATE, "stream_updates": {"sleep": 1773900000.0}},
+    "stream watermark a boolean": {**_V2_STATE, "stream_updates": {"sleep": True}},
+    "stream watermark before the earliest": {**_V2_STATE, "stream_updates": {"workouts": 0}},
+    "stream watermark in the future": {**_V2_STATE, "stream_updates": {"workouts": int(NOW.timestamp()) + 1}},
+    "v2 last_update malformed": {**_V2_STATE, "last_update": "yesterday"},
+}
+
+
+@pytest.mark.parametrize("document", REFUSED_STATE.values(), ids=REFUSED_STATE.keys())
+def test_unknown_or_malformed_versioned_state_is_refused_before_any_call(tmp_path, capsys, document):
+    path = tmp_path / "state" / "state.json"
+    path.parent.mkdir(parents=True)
+    content = json.dumps(document)
+    path.write_text(content)
+    api = UpdatedSince(api_payload(days=2))
+    neo = FakeNeotoma()
+    assert hi.run(make_env(tmp_path, neo, transport=api), dry_run=False) == 1
+    assert "state file unreadable (" in capsys.readouterr().err
+    assert api.queries == {} and api.refreshes == 0 and neo.store_calls == []
+    assert path.read_text() == content  # never reset, never rewritten
+
+
+def test_future_version_names_the_reason(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(REFUSED_STATE["future version"]))
+    with pytest.raises(hi.ImportFailure, match="version unknown"):
+        hi.RunState.load(path, now=NOW)
+
+
+def test_saved_state_keeps_the_scale_watermark_where_the_scale_only_job_reads_it(tmp_path):
+    path = tmp_path / "state.json"
+    scale, workouts = _epoch(NOW - timedelta(days=1)), _epoch(NOW - timedelta(days=2))
+    hi.RunState(last_update=scale, stream_updates={"workouts": workouts}).save(path)
+    saved = json.loads(path.read_text())
+    # What the previous version requires and reads: every one of its fields, scale in last_update.
+    assert hi._V1_FIELDS <= set(saved) and saved["last_update"] == scale
+    assert saved["version"] == hi.STATE_VERSION and saved["stream_updates"] == {"workouts": workouts}
+    loaded = hi.RunState.load(path, now=NOW)
+    assert loaded.updated_since("scale") == scale and loaded.updated_since("workouts") == workouts
+    assert loaded.updated_since("sleep") is None
+    # The previous version rewrites only its own fields; reading that back
+    # keeps scale and treats workouts and sleep as new again (re-read, never skipped).
+    path.write_text(json.dumps({k: saved[k] for k in hi._V1_FIELDS}))
+    rolled = hi.RunState.load(path, now=NOW)
+    assert rolled.last_update == scale and rolled.stream_updates == {}
