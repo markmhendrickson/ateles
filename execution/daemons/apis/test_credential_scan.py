@@ -348,6 +348,35 @@ def test_fewer_than_three_mask_characters_are_a_value(mask):
     assert credential_scan.scan(CONTEXT_FORMS["label_colon"].format(v=mask)) is not None
 
 
+@pytest.mark.parametrize("flag", [_j("--tok", "en"), _j("--pass", "word"),
+                                 _j("--api-", "key"), _j("--sec", "ret")])
+@pytest.mark.parametrize("value", [_j("-", "ab", "12"), _j("--", "x9"),
+                                   _j("--ver", "bose")])
+def test_hyphen_led_value_after_a_credential_flag_is_found(flag, value):
+    # Even a following option name is the next token in this explicit context.
+    finding = credential_scan.scan(f"tool {flag} {value}")
+    assert finding is not None and finding.rule == "flag_value"
+
+
+@pytest.mark.parametrize("flag", [_j("--tok", "en"), _j("--pass", "word"),
+                                 _j("--api-", "key"), _j("--sec", "ret")])
+def test_named_placeholder_after_a_credential_flag_is_allowed(flag):
+    assert credential_scan.scan(f"tool {flag} {_j('red', 'acted')}") is None
+
+
+@pytest.mark.parametrize("value", [_j("(", ""), _j("[", ""), _j("<", ">"),
+                                   _j("${", "TOKEN"), _j("your", "-"),
+                                   _j("-", "here"), _j("{{", "}}"),
+                                   _j("os.", "getenv(")])
+def test_incomplete_placeholder_or_punctuation_is_a_credential_value(value):
+    finding = credential_scan.scan(f"password={value}")
+    assert finding is not None and finding.rule == "labelled_value"
+
+
+def test_complete_code_call_remains_an_allowed_credential_reference():
+    assert credential_scan.scan(_j('credential = os.', 'getenv("SERVICE_API_TOKEN")')) is None
+
+
 # ── The length threshold applies only to the context-free detector ───────────
 
 

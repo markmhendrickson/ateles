@@ -72,17 +72,17 @@ ALLOWED_PLACEHOLDER_WORDS = frozenset({
 })
 _ALLOWED_PLACEHOLDER_FORMS = (
     re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:\\?\|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)*"),  # NAME(s)
-    re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"),         # $NAME / ${NAME}
-    re.compile(r"<[^<>]*>"),                                # <your token>
-    re.compile(r"\[[A-Za-z _-]*\]?"),                          # [REDACTED]
-    re.compile(r"\{\{[^{}]*\}\}"),                          # {{ template }}
+    re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})"),  # $NAME / ${NAME}
+    re.compile(r"<[^<>]+>"),                                 # <your token>
+    re.compile(r"\[[A-Za-z _-]+\]"),                         # [REDACTED]
+    re.compile(r"\{\{[^{}]+\}\}"),                          # {{ template }}
     re.compile(r"\*{3,}|x{3,}|X{3,}|•{3,}|#{3,}|\.{3,}|…"),  # a mask: three or more
     re.compile(r"op://\S+"),                                # a secret-store reference
     # A template: lower-case words joined by separators, around {name} or <slot>.
     re.compile(r"(?:(?:[a-z]+[-_.:/])*(?:\{[A-Za-z_][\w.]*\}|<[^<>]+>)[-_.:/]?)+(?:[a-z]+)?"),
     re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?"),        # a date
-    re.compile(r"[a-z]+(?:[_.][a-z]+)+\(.*"),               # a code call: read_token()
-    re.compile(r"(?i)your[-_][a-z_-]*|[a-z_-]*[-_]here"),    # an example placeholder
+    re.compile(r"[a-z]+(?:[_.][a-z]+)+\([^()\n]*\)"),       # a code call: os.getenv("TOKEN")
+    re.compile(r"(?i)your[-_][a-z_-]+|[a-z_-]+[-_]here"),    # an example placeholder
 )
 # Words that open an explicit credential context. Each starts a word, or
 # follows ``_``, ``-`` or a lower-to-upper case change (``db_password``,
@@ -96,7 +96,8 @@ _CONTEXT_WORDS = (
     r"|(?<![A-Za-z0-9_-])key")
 _ASSIGNED = re.compile(
     rf"(?i)(?P<label>(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)[\"'`]?[ \t]*(?:=>|:=|[:=])[ \t]*(?:\r?\n[ \t]*)?"
-    r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|(?P<value><[^<>\n]*>|[^\s\"'`,;}\]]+))")
+    r"(?:(?P<q>[\"'`])(?P<quoted>[^\"'`\n]*)(?P=q)|(?P<value><[^<>\n]*>|\[[^\[\]\n]*\]|"
+    r"[a-z]+(?:[_.][a-z]+)+\([^()\n]*\)|[^\s\"'`,;}\]]+))")
 # The value after an Authorization scheme word.
 _SCHEME_WORDS = frozenset({
     "basic", "bearer", "token", "flyv1", "digest", "negotiate", "ntlm", "hoba", "mutual",
@@ -161,8 +162,9 @@ def _assigned_value_is_hit(value: str, quoted: bool) -> bool:
         return False
     if not quoted:
         stripped = value.rstrip(_EDGE)
-        # Only punctuation: a value unless it opens a bracketed template.
-        value = stripped or ("" if any(c in value for c in "([{<") else value)
+        # Ignore prose punctuation after a placeholder, but punctuation alone
+        # is still a value unless it is explicitly on the allow list.
+        value = stripped or value
     return bool(value) and not is_allowed_placeholder(value)
 
 
@@ -289,7 +291,7 @@ def _scan_view(text: str) -> Finding | None:
             return Finding("authorization_value", match.start())
     for match in _FLAG.finditer(text):
         value = match.group("value")
-        if (not _non_secret_label(match.group("label")) and not value.startswith("-")
+        if (not _non_secret_label(match.group("label"))
                 and _assigned_value_is_hit(value, False)):
             return Finding("flag_value", match.start())
     for match in _USER_FLAG.finditer(text):
