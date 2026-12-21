@@ -49,6 +49,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 try:
@@ -137,28 +138,25 @@ def parse_wise_recipient_id(raw: Any) -> int | None:
     return raw
 
 
-def parse_amount_eur(raw: Any) -> int:
-    """Normalise a stored ``amount_eur`` to a whole number of euros.
-
-    Accepts an int, an integral float, or a string of plain digits. A boolean, a fractional or
-    non-finite number, a string that is not plain digits, and anything else raises ``ValueError``
-    or ``TypeError``: an amount must never be coerced (a boolean would read as 1 and a fraction
-    would be truncated).
-    """
+def parse_amount_eur(raw: Any) -> Decimal:
+    """Parse plain, positive EUR notation exactly, with at most two decimals."""
     if isinstance(raw, bool):
         raise TypeError("amount_eur must be a number, not a boolean")
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, float):
-        if raw != raw or raw in (float("inf"), float("-inf")) or not raw.is_integer():
-            raise ValueError("amount_eur must be a whole number")
-        return int(raw)
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not re.fullmatch(r"[+-]?[0-9]+", text):
-            raise ValueError("amount_eur must be plain digits")
-        return int(text)
-    raise TypeError("amount_eur must be a number")
+    if not isinstance(raw, (str, int, float, Decimal)):
+        raise TypeError("amount_eur must be a number")
+    text = str(raw)
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", text):
+        raise ValueError("amount_eur must be plain decimal notation with at most two digits after the point")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("amount_eur is not a valid decimal amount") from exc
+    if amount <= 0:
+        raise ValueError("amount_eur must be positive")
+    try:
+        return amount.quantize(Decimal("0.01"))
+    except InvalidOperation as exc:
+        raise ValueError("amount_eur is outside the supported decimal range") from exc
 
 
 def _bool_field(snap: dict, name: str) -> bool:
@@ -496,7 +494,12 @@ def load_profiles_from_neotoma(
 
         amount_raw = snap.get("amount_eur", 0)
         try:
-            amount_eur = parse_amount_eur(amount_raw)
+            parsed_amount = parse_amount_eur(amount_raw)
+            # The signed approval still binds an integer EUR amount. Keep
+            # fractional profiles held until that boundary can carry cents.
+            if parsed_amount != parsed_amount.to_integral_value():
+                raise ValueError("approval amount cannot represent cents")
+            amount_eur = int(parsed_amount)
         except (ValueError, TypeError, OverflowError):
             log.warning(
                 f"payment_profile {label!r} invalid amount_eur={amount_raw!r} — skipped"
@@ -723,7 +726,10 @@ def _load_profile(
 
     amount_raw = env("AMOUNT_EUR", "0")
     try:
-        amount_eur = int(amount_raw)
+        parsed_amount = parse_amount_eur(amount_raw)
+        if parsed_amount != parsed_amount.to_integral_value():
+            raise ValueError("approval amount cannot represent cents")
+        amount_eur = int(parsed_amount)
     except ValueError:
         log.warning(
             f"[{prefix}] Invalid {prefix}_AMOUNT_EUR={amount_raw!r} — profile skipped"
