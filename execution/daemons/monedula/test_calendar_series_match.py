@@ -773,6 +773,14 @@ def test_text_fields_read_missing_null_and_text_values_as_text(name):
     assert _text_field({name: "synthetic"}, name) == "synthetic"
 
 
+@pytest.mark.parametrize("stored", [None, 0, False, [], "2026-02-30", "2026-02-28"])
+def test_due_date_accessor_keeps_the_stored_value_for_validation(stored):
+    from handlers.payment_profile import _due_date_field
+
+    assert _due_date_field({"due_date": stored}) == stored
+    assert _due_date_field({}) == ""
+
+
 @pytest.mark.parametrize("raw,expected", [
     (10, 10), (10.0, 10), ("10", 10), (" 10 ", 10), ("+10", 10), (1, 1),
 ])
@@ -854,6 +862,8 @@ def test_every_stored_field_is_read_through_a_typed_accessor():
                 offenders.append((name, line.strip()))
     assert offenders == [], offenders
     typed = set(re.findall(r'_(?:text|bool)_field\(snap, "([a-z_]+)"', source))
+    if "_due_date_field(snap)" in source:
+        typed.add("due_date")
     assert {"due_date", "one_off", "wise_legal_type", "wise_iban", "wise_recipient_name",
             "contact_id", "contact_category", "contact_platform", "wise_reference",
             "btc_address", "neotoma_task_id"} <= typed

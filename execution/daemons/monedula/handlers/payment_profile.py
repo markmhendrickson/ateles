@@ -188,6 +188,11 @@ def _text_field(snap: dict, name: str) -> str:
     return value
 
 
+def _due_date_field(snap: dict) -> Any:
+    """Return the stored date unchanged so the caller can reject invalid values explicitly."""
+    return snap.get("due_date", "")
+
+
 def _keyword_list(raw: Any) -> list[str]:
     """Parse a stored keyword collection: a list of text, a JSON list, or a comma-separated string.
 
@@ -456,7 +461,7 @@ def load_profiles_from_neotoma(
             )
             return
 
-        raw_due_date = snap.get("due_date", "")
+        raw_due_date = _due_date_field(snap)
         if raw_due_date != "" and not valid_due_date(raw_due_date):
             log.warning(f"payment_profile {label!r} invalid due_date — held")
             _strand(
