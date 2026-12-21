@@ -2757,10 +2757,33 @@ def test_replacement_cursor_machine_without_exact_label_is_refused(
 
 
 @pytest.mark.usefixtures("cursor_on")
+def test_cursor_machine_missing_provider_metadata_is_refused(fly_env, monkeypatch):
+    fake = _cursor_volume_case(monkeypatch)
+    del fake.machines["m-replacement"]["config"]["metadata"]
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="provider label"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
 @pytest.mark.parametrize("volume", ["vol-other", "", None, ["vol-inspected"]])
 def test_cursor_label_on_other_or_unreadable_volume_is_refused(
         fly_env, monkeypatch, volume):
     fake = _cursor_volume_case(monkeypatch, volume=volume)
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="verified login volume"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+@pytest.mark.parametrize("mounts", [[], [{"volume": "vol-inspected", "path": "/data"}],
+                                     [{"volume": "vol-inspected", "path": "/data/cursor"},
+                                      {"volume": "vol-extra", "path": "/other"}]])
+def test_cursor_verified_volume_requires_one_exact_mount(fly_env, monkeypatch, mounts):
+    fake = _cursor_volume_case(monkeypatch)
+    fake.machines["m-replacement"]["config"]["mounts"] = mounts
     executor, _, _ = make_executor(fake)
     with pytest.raises(fly_runner.FlyRefusal, match="verified login volume"):
         asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
