@@ -1,4 +1,4 @@
-"""A task tag ``harness-provider:<name>`` requires that provider, or refuses.
+"""Provider pins require that provider; an unjustified Claude pin is ignored.
 
 Three layers, each entered through the real code: the tag reader, the router
 (real ``run_skill`` and provider loop, only the single attempt faked) and the
@@ -47,8 +47,10 @@ def isolated(monkeypatch, tmp_path):
                  "APIS_VENDOR_BINDING_FILE"):
         monkeypatch.delenv(name, raising=False)
     harness_router.reset_state()
+    apis._ignored_claude_pin_warned.clear()
     yield
     harness_router.reset_state()
+    apis._ignored_claude_pin_warned.clear()
 
 
 def task(*tags, **over):
@@ -81,9 +83,27 @@ def test_tags_that_pin_nothing(tags):
 @pytest.mark.parametrize("name", ALL)
 def test_each_supported_pin_is_read(name):
     tag = f"harness-provider:{name}"
-    assert harness_router.task_provider_pin(["apis", tag]) == name
-    assert harness_router.task_provider_pin([tag, tag]) == name
-    assert harness_router.task_provider_pin(json.dumps(["apis", tag])) == name
+    reason = ["claude-reason:Required for this task"] if name == "claude" else []
+    assert harness_router.task_provider_pin(["apis", tag, *reason]) == name
+    assert harness_router.task_provider_pin([tag, tag, *reason]) == name
+    assert harness_router.task_provider_pin(json.dumps(["apis", tag, *reason])) == name
+
+
+@pytest.mark.parametrize("reasons", [
+    [], ["claude-reason:"], ["claude-reason:   "],
+    ["claude-reason:" + "x" * 201],
+    ["claude-reason:valid", "claude-reason:also valid"],
+    ["claude-reason:line\nbreak"], ["claude-reason:control\x00"],
+    ["claude-reason:control\x85"],
+])
+def test_claude_pin_without_one_valid_reason_is_unpinned(reasons):
+    assert harness_router.task_provider_pin(["harness-provider:claude", *reasons]) is None
+
+
+def test_claude_reason_accepts_200_printable_characters():
+    assert harness_router.task_provider_pin(
+        ["harness-provider:claude", "claude-reason:" + "x" * 200]
+    ) == "claude"
 
 
 @pytest.mark.parametrize("tags", [
@@ -291,6 +311,41 @@ def test_an_unpinned_delivery_passes_nothing_new(spawned, over):
     assert "required_provider" not in calls[0] and "provider" not in calls[0]
 
 
+def test_claude_without_reason_runs_unpinned_and_warns_once(spawned, caplog):
+    calls, _ = spawned
+    snapshot = task("harness-provider:claude", description="private task text")
+    with caplog.at_level("WARNING", logger="apis"):
+        assert _spawn(snapshot).ok
+        assert _spawn(snapshot, trigger="reconcile").ok
+    assert len(calls) == 2
+    assert all("required_provider" not in call for call in calls)
+    warnings = [record.message for record in caplog.records
+                if "claude pin ignored" in record.message]
+    assert len(warnings) == 1
+    assert TASK in warnings[0]
+    assert "claude pin ignored: no claude-reason tag" in warnings[0]
+    assert "private task text" not in warnings[0]
+
+
+def test_claude_with_reason_keeps_required_provider(spawned, caplog):
+    calls, _ = spawned
+    with caplog.at_level("WARNING", logger="apis"):
+        assert _spawn(task("harness-provider:claude", "claude-reason:Needed")).ok
+    assert calls[0]["required_provider"] == "claude"
+    assert not any("claude pin ignored" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("reasons", [
+    ["claude-reason:"], ["claude-reason:" + "x" * 201],
+    ["claude-reason:one", "claude-reason:two"],
+    ["claude-reason:line\nbreak"],
+])
+def test_malformed_reason_dispatches_unpinned(spawned, reasons):
+    calls, _ = spawned
+    assert _spawn(task("harness-provider:claude", *reasons)).ok
+    assert len(calls) == 1 and "required_provider" not in calls[0]
+
+
 def test_the_fly_job_and_its_local_fallback_both_receive_the_requirement(
         spawned, monkeypatch):
     calls, results = spawned
@@ -382,6 +437,25 @@ def test_each_dispatch_entrance_runs_only_the_required_provider(
     assert seen["attempts"] == ["codex"]
     assert store.rows[TASK]["status"] == "failed"
     assert "requires harness provider 'codex'" in store.rows[TASK]["blocked_reason"]
+
+
+def test_unreasoned_claude_pin_uses_configured_providers(
+        dispatcher, monkeypatch, caplog):
+    store, seen = dispatcher
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "codex,cursor")
+    seen["outcome"] = lambda provider: SkillResult(
+        "cicada", True, 0, "", "", provider=provider)
+    snapshot = task("harness-provider:claude", description="private task text")
+    store.rows[TASK] = dict(snapshot)
+    with caplog.at_level("WARNING", logger="apis"):
+        asyncio.run(apis.dispatch_task(
+            TASK, snapshot, "created", _RecNotifier()))
+    assert len(seen["attempts"]) == 1
+    assert seen["attempts"][0] in {"codex", "cursor"}
+    warnings = [record.message for record in caplog.records
+                if "claude pin ignored" in record.message]
+    assert len(warnings) == 1 and TASK in warnings[0]
+    assert "private task text" not in warnings[0]
 
 
 def test_the_watchdog_retry_keeps_the_requirement_while_it_cools(

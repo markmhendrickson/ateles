@@ -131,8 +131,11 @@ login does not reactivate Claude for automatic swarm work.
 
 A PR-delivery task that Apis dispatches may carry the tag
 `harness-provider:claude`, `harness-provider:codex` or
-`harness-provider:cursor` (the existing `tags` field). Every attempt then uses
-that provider only: first dispatch, watchdog retry, deferred or reconciled
+`harness-provider:cursor` (the existing `tags` field). A Claude pin also needs
+exactly one `claude-reason:<text>` tag: non-empty text of at most 200 characters
+without line breaks or control characters. Without it, or with malformed or
+multiple reasons, Apis warns with the task id and runs unpinned. A valid pin
+uses that provider only: first dispatch, watchdog retry, deferred or reconciled
 dispatch, release of an approved checkpoint, the Fly job and the local run when
 Fly declines it. The pin only narrows the router's choice. The provider must be
 enabled and pass the same binary, cooling, usage, headroom and Fly checks;

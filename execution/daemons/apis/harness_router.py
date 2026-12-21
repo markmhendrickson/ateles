@@ -85,7 +85,8 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Collection, Iterable, Mapping
+import unicodedata
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,6 +120,7 @@ def configured_providers() -> list[str]:
 # A task may require one provider with the tag ``harness-provider:<name>``,
 # <name> being one of FRONTIER_PROVIDERS.
 TASK_PIN_PREFIX = "harness-provider:"
+CLAUDE_REASON_PREFIX = "claude-reason:"
 # A tag that BEGINS like this is an attempt at a pin. Deliberately wider than
 # what is accepted, so a near miss (case, spacing, ``_`` or ``=``) refuses the
 # dispatch instead of silently running unpinned. A tag that only mentions the
@@ -131,11 +133,15 @@ class ProviderPinRefused(ValueError):
     """A task's tags cannot be read as at most one supported provider pin."""
 
 
-def task_provider_pin(tags: object) -> str | None:
+def task_provider_pin(
+    tags: object, *, on_ignored_claude: Callable[[], None] | None = None
+) -> str | None:
     """The provider a task's ``tags`` require, or None when they pin none.
 
     Accepted only as the exact tag ``harness-provider:claude``, ``:codex`` or
-    ``:cursor`` (repeating one is harmless). Fails closed with
+    ``:cursor`` (repeating one is harmless). Claude additionally requires
+    exactly one valid ``claude-reason:`` tag; otherwise it runs unpinned and
+    calls ``on_ignored_claude`` once when supplied. Fails closed with
     ``ProviderPinRefused`` on any other attempt at a pin, on two different
     pins, and on a tags value that is not a list yet mentions a pin. ``tags``
     may be the list itself or its JSON text.
@@ -175,7 +181,20 @@ def task_provider_pin(tags: object) -> str | None:
             "the task pins more than one harness provider: "
             + ", ".join(sorted(pins))
         )
-    return next(iter(pins), None)
+    pin = next(iter(pins), None)
+    if pin == "claude":
+        reasons = [tag[len(CLAUDE_REASON_PREFIX):] for tag in tags
+                   if isinstance(tag, str) and tag.startswith(CLAUDE_REASON_PREFIX)]
+        valid = (len(reasons) == 1 and 0 < len(reasons[0]) <= 200
+                 and bool(reasons[0].strip())
+                 and all(unicodedata.category(char)[0] != "C"
+                         and unicodedata.category(char) not in {"Zl", "Zp"}
+                         for char in reasons[0]))
+        if not valid:
+            if on_ignored_claude is not None:
+                on_ignored_claude()
+            return None
+    return pin
 
 
 def _headroom_path() -> Path:
