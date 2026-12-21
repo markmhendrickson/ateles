@@ -141,3 +141,35 @@ def test_a_clean_launch_sends_its_complete_stdin(fly_env):
              for f in json.loads(create.content)["config"]["files"]}
     assert files["/run/job/stdin"] == job.stdin
     assert CLEAN_TASK["title"].encode() in job.stdin
+
+
+def _job_with_stdin(stdin):
+    job = _build(_stdin())
+    job.stdin = stdin
+    return job
+
+
+def test_a_job_with_no_stdin_passes_the_scan_step_explicitly(fly_env):
+    assert fly_runner.refuse_uncontained_stdin(_job_with_stdin(None)) is None
+
+
+@pytest.mark.parametrize("stdin", [123, ["prompt"], bytearray(b"prompt")])
+def test_a_job_whose_stdin_is_not_bytes_or_text_is_refused(fly_env, stdin):
+    with pytest.raises(fly_runner.FlyIneligible) as refused:
+        fly_runner.refuse_uncontained_stdin(_job_with_stdin(stdin))
+    assert refused.value.never_local
+    assert "neither bytes nor text" in str(refused.value)
+
+
+def test_an_empty_stdin_scans_clean(fly_env):
+    assert fly_runner.refuse_uncontained_stdin(_job_with_stdin(b"")) is None
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_stdin_with_a_credential_form_is_refused_by_the_scan_step(fly_env, as_text):
+    stdin = _place("body", CREDENTIALS["github_token"][0])
+    with pytest.raises(fly_runner.FlyIneligible) as refused:
+        fly_runner.refuse_uncontained_stdin(
+            _job_with_stdin(stdin.decode() if as_text else stdin))
+    assert refused.value.never_local
+    assert CREDENTIALS["github_token"][1] not in str(refused.value)

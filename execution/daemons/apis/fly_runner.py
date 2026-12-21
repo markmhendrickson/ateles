@@ -3296,7 +3296,15 @@ def refuse_uncontained_stdin(job: FlyJob) -> None:
         raise FlyIneligible(
             "credential scan: lib/daemon_runtime/credential_scan.py is not available; "
             "nothing was launched", never_local=True) from None
-    finding = credential_scan.scan(bytes(job.stdin or b""))
+    if job.stdin is None:
+        # A job with no stdin sends the machine no task-derived input, so this
+        # step has nothing to scan; absence is passed explicitly, not as b"".
+        return
+    if not isinstance(job.stdin, (bytes, str)):
+        raise FlyIneligible(
+            "credential scan: the job input is neither bytes nor text and cannot be "
+            "shown clean; nothing was launched", never_local=True)
+    finding = credential_scan.scan(job.stdin)
     if finding is None:
         return
     log.warning(f"[fly] run={job.run_id}: input refused by credential scan "
