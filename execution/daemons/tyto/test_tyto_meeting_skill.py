@@ -1,6 +1,7 @@
 """Per-recording process-meeting opt-in: analyze-meeting stays the default.
 
-An empty `<stem>.use-process-meeting` marker beside a recording opts it in.
+An empty `<recording file name>.use-process-meeting` marker beside a recording
+(the full name including its extension) opts that recording in.
 Every other marker state, and every opt-in input Tyto cannot verify, stops
 analysis for that recording with a blocker; nothing falls back to
 analyze-meeting. Launches go through the real argument-building path; only the
@@ -22,7 +23,7 @@ for directory in (_ROOT, _ROOT / 'execution/scripts', Path(__file__).parent):
 import tyto  # noqa: E402
 
 RECORDING = '20261220 1000 remote.m4a'
-MARKER = '20261220 1000 remote.use-process-meeting'
+MARKER = '20261220 1000 remote.m4a.use-process-meeting'
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def rig(tmp_path, monkeypatch):
 
     def fake_run(cmd, input=None, env=None, **kwargs):
         prompts.append(input)
-        launches.append(SimpleNamespace(cmd=cmd, env=env))
+        launches.append(SimpleNamespace(cmd=cmd, env=env, umask=kwargs.get('umask', -1)))
         return SimpleNamespace(returncode=0, stdout='done\n', stderr='')
 
     def patch(module):
@@ -89,7 +90,7 @@ def refused(rig, transcription='ent_fixture'):
     assert notifier.send.call_count == 1
     assert notifier.send.call_args.kwargs['priority'] == tyto.Priority.BLOCKER
     message = notifier.send.call_args.args[0]
-    assert '20261220 1000 remote' in message and '.m4a' not in message
+    assert RECORDING in message
     return message
 
 
@@ -171,7 +172,7 @@ def test_absent_marker_means_default(tmp_path, folder_missing):
 
 
 def test_marker_for_another_stem_does_nothing(rig):
-    (rig.rec_dir / '20261220 1100 remote.use-process-meeting').touch()
+    (rig.rec_dir / '20261220 1100 remote.m4a.use-process-meeting').touch()
     assert tyto.meeting_skill_for(rig.recording) == tyto.ANALYZE_MEETING
     assert '/analyze-meeting ent_fixture' in run(rig)
 
@@ -245,7 +246,7 @@ def test_process_launch_has_its_own_exact_tool_list(rig):
     assert allowed == [
         f'Read(/{rec}/**)', f'Read(/{workdir.resolve()}/**)',
         f'Read(/{tyto._REPO_ROOT.resolve()}/**)', f'Edit(/{workdir.resolve()}/**)',
-        'Bash(umask 077)', 'Bash(stat:*)', f'Bash({probe})',
+        'Bash(stat:*)', f'Bash({probe})',
         f'Bash(env -u TMPDIR -u TEMP -u TMP {probe})',
         *MAIN_DEFAULT_LAUNCH['allowed'][-8:],
     ]
@@ -322,3 +323,103 @@ def test_workdir_with_wrong_mode_is_refused(tmp_path):
     loose.chmod(0o755)
     with pytest.raises(OSError, match='mode is not 700'):
         tyto._verify_owner_only_dir(loose)
+
+
+# ── Marker bound to the exact recording file name ──
+
+def test_same_stem_other_extension_needs_its_own_marker(rig):
+    """Two recordings sharing a stem: only the one whose full name the marker
+    carries opts in; the other runs the default."""
+    other = rig.rec_dir / '20261220 1000 remote.mp4'
+    other.write_bytes(b'fixture audio')
+    marker(rig).touch()
+    assert tyto.meeting_skill_for(rig.recording) == tyto.PROCESS_MEETING
+    assert tyto.meeting_skill_for(other) == tyto.ANALYZE_MEETING
+    tyto._run_analysis(other, 'ent_fixture', MagicMock())
+    assert '/analyze-meeting ent_fixture' in rig.prompts[-1]
+    assert not rig.work_root.exists()
+
+
+def test_stem_only_marker_opts_nothing_in(rig):
+    (rig.rec_dir / '20261220 1000 remote.use-process-meeting').touch()
+    assert tyto.meeting_skill_for(rig.recording) == tyto.ANALYZE_MEETING
+    assert '/analyze-meeting ent_fixture' in run(rig)
+
+
+@pytest.mark.parametrize('name', ['a b.m4a', 'v1.2 call.final.wav', '.hidden.mp4', 'no-ext'])
+def test_marker_name_is_full_file_name(tmp_path, name):
+    recording = tmp_path / name
+    recording.write_bytes(b'x')
+    assert tyto.meeting_skill_for(recording) == tyto.ANALYZE_MEETING
+    (tmp_path / (name + '.use-process-meeting')).touch()
+    assert tyto.meeting_skill_for(recording) == tyto.PROCESS_MEETING
+
+
+def test_marker_case_must_match_on_case_sensitive_folder(tmp_path):
+    recording = tmp_path / 'Remote.M4A'
+    recording.write_bytes(b'x')
+    (tmp_path / 'remote.m4a.use-process-meeting').touch()
+    if (tmp_path / 'REMOTE.M4A.USE-PROCESS-MEETING').exists():
+        pytest.skip('case-insensitive folder: two names differing by case cannot coexist')
+    assert tyto.meeting_skill_for(recording) == tyto.ANALYZE_MEETING
+    (tmp_path / 'Remote.M4A.use-process-meeting').touch()
+    assert tyto.meeting_skill_for(recording) == tyto.PROCESS_MEETING
+
+
+def test_marker_in_another_folder_does_nothing(rig, tmp_path):
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / MARKER).touch()
+    assert tyto.meeting_skill_for(rig.recording) == tyto.ANALYZE_MEETING
+    assert '/analyze-meeting ent_fixture' in run(rig)
+
+
+# ── The launcher, not the model, enforces the child's mask and environment ──
+
+def test_launcher_sets_mask_only_for_process_meeting(rig):
+    run(rig)
+    assert rig.launches[0].umask == -1  # default path: no umask argument
+    marker(rig).touch()
+    tyto._run_analysis(rig.recording, 'ent_fixture', MagicMock())
+    assert rig.launches[1].umask == tyto.PROCESS_MEETING_UMASK == 0o077
+    allowed = arg(rig.launches[1].cmd, '--allowed-tools').split(',')
+    assert not any('umask' in rule for rule in allowed)
+
+
+def test_child_creates_owner_only_files_under_permissive_parent_mask(tmp_path, monkeypatch):
+    """Real launch path and real process start, with a stand-in claude that
+    writes a file into its temporary root and reports its own mask."""
+    rec_dir = tmp_path / 'recordings'
+    rec_dir.mkdir()
+    recording = rec_dir / RECORDING
+    recording.write_bytes(b'fixture audio')
+    (rec_dir / MARKER).touch()
+    skill = tmp_path / 'process.md'
+    skill.write_text('PROCESS SKILL BODY\n', encoding='utf-8')
+    work_root = tmp_path / 'work'
+    report = tmp_path / 'report'
+    fake = tmp_path / 'claude'
+    fake.write_text(
+        '#!/bin/sh\n'
+        'cat >/dev/null\n'
+        f'{{ umask; printf "%s|%s|%s\\n" "$TMPDIR" "$TEMP" "$TMP"; }} > "{report}"\n'
+        'echo made > "$TMPDIR/child-file"\n',
+        encoding='utf-8',
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(tyto, 'PROCESS_MEETING_SKILL_PATH', skill)
+    monkeypatch.setattr(tyto, 'PROCESS_MEETING_WORK_ROOT', work_root)
+    monkeypatch.setattr(tyto, '_find_claude_bin', lambda: str(fake))
+    notifier = MagicMock()
+    old = os.umask(0o022)
+    try:
+        tyto._run_analysis(recording, 'ent_fixture', notifier)
+    finally:
+        os.umask(old)
+    assert notifier.send.call_args.kwargs['priority'] == tyto.Priority.INFO
+    (workdir,) = list(work_root.iterdir())
+    tmp = workdir / 'tmp'
+    mask, roots = report.read_text(encoding='utf-8').split('\n')[:2]
+    assert int(mask, 8) == 0o077
+    assert roots == '|'.join([str(tmp)] * 3)
+    assert stat.S_IMODE((tmp / 'child-file').stat().st_mode) == 0o600

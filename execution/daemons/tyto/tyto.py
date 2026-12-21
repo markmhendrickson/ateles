@@ -101,10 +101,13 @@ Environment variables:
   TYTO_ANALYZE_NEOTOMA_SKILL  Path to analyze-neotoma-feedback/SKILL.md (auto-detected)
 
 Per-recording opt-in to process-meeting: analyze-meeting runs after every
-recording by default. An empty regular file named `<stem>.use-process-meeting`
-beside a recording (for `20261220 1000 remote.m4a`,
-`20261220 1000 remote.use-process-meeting`) runs process-meeting for that
-recording instead. The marker is inspected with lstat, never through a link.
+recording by default. An empty regular file named
+`<recording file name>.use-process-meeting` beside a recording, the full name
+including its extension (for `20261220 1000 remote.m4a`,
+`20261220 1000 remote.m4a.use-process-meeting`), runs process-meeting for that
+recording only; two recordings sharing a stem never share a marker, and a
+stem-only marker opts nothing in. Tyto launches that run with file creation
+mask 077 and TMPDIR, TEMP and TMP set to an owner-only folder it prepared. The marker is inspected with lstat, never through a link.
 Only a marker that is absent (or whose folder is absent) means the default; any
 other state (a link, a directory or device, a non-empty file, an error while
 checking it) is unknown: analysis stops for that recording, nothing is
@@ -319,6 +322,9 @@ PROCESS_MEETING_SKILL_PATH = (
     _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
 )
 PROCESS_MEETING_MARKER_SUFFIX = ".use-process-meeting"
+# File creation mask the opted-in child process starts with. Set by the
+# launcher (subprocess umask=), never by asking the model to run `umask`.
+PROCESS_MEETING_UMASK = 0o077
 # Owner-only root for opted-in runs. Each run gets a neutral, randomly named
 # WORKDIR inside it, so no recording name reaches a path.
 PROCESS_MEETING_WORK_ROOT = (
@@ -394,10 +400,11 @@ def meeting_skill_for(recording_path: Path) -> str:
     """Return the meeting skill to run for `recording_path`.
 
     analyze-meeting is the default. An empty regular file named
-    `<stem>.use-process-meeting` beside the recording opts it in to
+    `<recording file name>.use-process-meeting` beside the recording, built
+    from the exact file name including its extension, opts it in to
     process-meeting. Raises MeetingSkillUnknown for every other marker state.
     """
-    marker = recording_path.with_name(recording_path.stem + PROCESS_MEETING_MARKER_SUFFIX)
+    marker = recording_path.with_name(recording_path.name + PROCESS_MEETING_MARKER_SUFFIX)
     # lstat inspects the marker itself: a link is never followed. Only
     # FileNotFoundError (the marker or its folder is absent) means "no marker";
     # every other error, including a path component that is not a directory,
@@ -458,7 +465,8 @@ def _process_meeting_tools(recording_dir: Path, workdir: Path) -> tuple[str, ...
 
     The daemon route processes the stored transcription only, so no audio
     engine, copy, conversion or delete command is granted; Tyto has already
-    created WORKDIR and WORKDIR/tmp and set the temporary-root variables. No
+    created WORKDIR and WORKDIR/tmp, set the temporary-root variables and
+    starts the process with mask 077, so no `umask` command is granted. No
     calendar or Gmail command: v1 stores no person data and sends nothing."""
     return (
         # Read the original recording (source preservation), the run's
@@ -466,8 +474,6 @@ def _process_meeting_tools(recording_dir: Path, workdir: Path) -> tuple[str, ...
         *(f"Read(/{path.resolve()}/**)" for path in (recording_dir, workdir, _REPO_ROOT)),
         # Write the private report and working files inside WORKDIR only.
         f"Edit(/{workdir.resolve()}/**)",
-        # Owner-only file creation mask.
-        "Bash(umask 077)",
         # Verify the WORKDIR and WORKDIR/tmp modes are exactly 700.
         "Bash(stat:*)",
         # Confirm the child temporary root is WORKDIR/tmp.
@@ -559,9 +565,10 @@ The recording file was created at: **{recording_ts_str}** (UTC).
 ### 2. Prepared child environment (REQUIRED before any file-producing command)
 
 WORKDIR is `{workdir}`. Tyto created it and `WORKDIR/tmp` owner-only and set
-`TMPDIR`, `TEMP` and `TMP` to `{workdir / "tmp"}` for this run, so every child
-command inherits them. Follow the skill's opt-in daemon route: set
-`umask 077`, verify both modes are `700` with `stat`, confirm
+`TMPDIR`, `TEMP` and `TMP` to `{workdir / "tmp"}` and started this process
+with file creation mask `077`, so every child command inherits all of them.
+Follow the skill's opt-in daemon route: verify both modes are `700` with
+`stat`, confirm
 `tempfile.gettempdir()` equals that path, and run the default-temporary-location
 leak check before and after. Stop and report if any check fails. Never write
 beside the original recording.
@@ -579,10 +586,10 @@ beside the original recording.
 
 
 def _refuse_analysis(remote_path: Path, notifier: Notifier, reason: str) -> None:
-    """Stop analysis for one recording with a blocker naming only its stem."""
-    log.error(f"[{DAEMON_NAME}] Meeting analysis stopped for {remote_path.stem}: {reason}")
+    """Stop analysis for one recording with a blocker naming its file name."""
+    log.error(f"[{DAEMON_NAME}] Meeting analysis stopped for {remote_path.name}: {reason}")
     notifier.send(
-        f"Meeting analysis not started for {remote_path.stem}: {reason}",
+        f"Meeting analysis not started for {remote_path.name}: {reason}",
         priority=Priority.BLOCKER,
         handler=DAEMON_NAME,
     )
@@ -640,9 +647,10 @@ def _run_process_meeting(
         _refuse_analysis(remote_path, notifier, f"{PROCESS_MEETING} launch refused ({exc})")
         return
 
-    log.info(f"[{DAEMON_NAME}] Running meeting analysis (/{PROCESS_MEETING}) for {remote_path.stem}")
+    log.info(f"[{DAEMON_NAME}] Running meeting analysis (/{PROCESS_MEETING}) for {remote_path.name}")
     result = subprocess.run(
         cmd, input=prompt, capture_output=True, text=True, timeout=600, env=child_env,
+        umask=PROCESS_MEETING_UMASK,
     )
     if result.returncode != 0:
         log.error(
@@ -650,14 +658,14 @@ def _run_process_meeting(
             f"(rc={result.returncode}): {result.stderr.strip()[:500]}"
         )
         notifier.send(
-            f"Meeting analysis failed for {remote_path.stem}: rc={result.returncode}",
+            f"Meeting analysis failed for {remote_path.name}: rc={result.returncode}",
             priority=Priority.BLOCKER,
             handler=DAEMON_NAME,
         )
         return
-    log.info(f"[{DAEMON_NAME}] Meeting analysis (/{PROCESS_MEETING}) complete for {remote_path.stem}.")
+    log.info(f"[{DAEMON_NAME}] Meeting analysis (/{PROCESS_MEETING}) complete for {remote_path.name}.")
     notifier.send(
-        f"Meeting analysis (/{PROCESS_MEETING}) done for {remote_path.stem}",
+        f"Meeting analysis (/{PROCESS_MEETING}) done for {remote_path.name}",
         priority=Priority.INFO,
         handler=DAEMON_NAME,
     )
@@ -677,7 +685,7 @@ def _run_analysis(
     - Back-to-back meeting detection instruction.
     - Inline /analyze-neotoma-feedback skill when meeting is Neotoma-oriented.
 
-    A recording opted in by its `<stem>.use-process-meeting` marker runs
+    A recording opted in by its `<file name>.use-process-meeting` marker runs
     /process-meeting instead (`_run_process_meeting`); a marker in an unknown
     state stops analysis for the recording. Without a marker nothing below
     changes.
