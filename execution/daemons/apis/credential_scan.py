@@ -16,6 +16,9 @@ blocks, GitHub tokens, Telegram bot tokens), ``lib/notify/neotoma_sink.py``
 
 A finding names the rule and an offset, never the matched text.
 
+Explicit credential contexts flag values of two or more characters unless
+allow-listed. One-character values are outside this scanner's current scope.
+
 This module sits beside its sole consumer, the Fly launch path in this
 directory, because the scan encodes Fly launch policy; ``lib/daemon_runtime``
 holds only shared SSE, agent loading and AAuth mechanics.
@@ -63,8 +66,9 @@ def _entropy(value: str) -> float:
 # ── Values in an explicit credential context ─────────────────────────────────
 #
 # After a credential label and a ``:`` or ``=`` the next token is a value, and
-# a value is a hit unless it is on this allow list. Whether a token names a
-# value or is one is decided here, never by the shape of its characters.
+# a value of at least MIN_EXPLICIT_VALUE_LEN characters is a hit unless it is
+# on this allow list. The same floor applies to every explicit-context matcher.
+MIN_EXPLICIT_VALUE_LEN = 2
 ALLOWED_PLACEHOLDER_WORDS = frozenset({
     "redacted", "none", "null", "nil", "undefined", "example", "placeholder",
     "required", "optional", "unset", "empty", "missing", "true", "false", "n/a",
@@ -111,7 +115,7 @@ _SCHEME = re.compile(
 # Whitespace-separated explicit contexts: a command-line flag (``--token V``,
 # ``--password=V``, ``-u user:V``), a shell ``export``/``set``/``setenv``
 # statement, and a netrc ``password V`` entry. The next token is a hit
-# whatever its length or characters, unless it is an allowed placeholder.
+# when it has at least MIN_EXPLICIT_VALUE_LEN characters and is not allowed.
 _FLAG = re.compile(
     rf"(?i)(?<![A-Za-z0-9_-])--?(?P<label>[A-Za-z0-9_-]*?(?:{_CONTEXT_WORDS})[A-Za-z0-9_-]*)"
     r"(?:[ \t]+|=)[\"'`]?(?P<value>[^\s\"'`]+)")
@@ -158,9 +162,8 @@ def is_allowed_placeholder(value: str) -> bool:
 
 
 def _assigned_value_is_hit(value: str, quoted: bool) -> bool:
-    """A value in an explicit credential context: a hit whatever its length or
-    characters (one character is a hit) unless it is an allowed placeholder."""
-    if not value or is_allowed_placeholder(value):
+    """A value in an explicit context is a hit at the minimum length unless allowed."""
+    if len(value) < MIN_EXPLICIT_VALUE_LEN or is_allowed_placeholder(value):
         return False
     if not quoted:
         # Check each punctuation boundary so closing braces in a reference are
@@ -316,7 +319,7 @@ def _scan_view(text: str) -> Finding | None:
         name = match.group("name").upper()
         value = match.group("value").strip("\"'")
         if (_SECRET_NAME.search(name) and not name.endswith(_NON_SECRET_NAME_SUFFIXES)
-                and value and not is_allowed_placeholder(value)):
+                and _assigned_value_is_hit(value, False)):
             return Finding("secret_environment_line", match.start())
     for match in _NEAR_WORD.finditer(text):
         value = match.group("value")

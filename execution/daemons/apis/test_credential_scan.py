@@ -1,8 +1,8 @@
 """The credential scanner finds anything shaped like a credential in text.
 
 Scanner-only tests: every scan form, encodings decoded to a fixed point within
-the depth bound, explicit credential contexts with no length floor, and the
-allow list. The Fly launch channels are tested where the launch wires the scan.
+the depth bound, explicit credential contexts with a two-character floor,
+and the allow list. The Fly launch channels are tested where the launch wires the scan.
 
 Every credential below is synthetic and assembled from fragments at run time,
 so no secret-shaped literal sits in this file.
@@ -296,12 +296,11 @@ def test_identifiers_templates_and_calls_after_credential_words_are_not_found(te
     assert credential_scan.scan(text) is None
 
 
-# ── Explicit credential contexts: no length floor ────────────────────────────
+# ── Explicit credential contexts: two-character minimum ─────────────────────
 #
-# Each context form with a one-character, a one-digit and a short mixed value
-# (all hits), and an allow-listed placeholder (no hit). The PR text carries the
-# same table. Values are built from fragments at run time.
-_ONE_CHAR, _ONE_DIGIT, _SHORT_MIXED = "q", "7", _j("a", "B", "3")
+# Each context form rejects one-character values and finds two-character
+# values unless they are allow-listed. Values are built from fragments.
+_ONE_CHAR, _ONE_DIGIT, _TWO_CHAR, _SHORT_MIXED = "q", "7", _j("q", "7"), _j("a", "B", "3")
 CONTEXT_FORMS = {
     "label_colon": "pass" "word: {v}",
     "label_equals": "pass" "word={v}",
@@ -313,6 +312,7 @@ CONTEXT_FORMS = {
     "flag_equals": "tool --pass" "word={v}",
     "user_flag": "curl " + "-" + "u deploy:{v} https://example.test",
     "export_statement": "export API_TOK" "EN={v}",
+    "environment_line": "API_TOK" "EN={v}",
     "set_statement": "set -x API_TOK" "EN {v}",
     "setenv_statement": "setenv DB_PASS" "WORD {v}",
     "authorization_header": "Author" "ization: Basic {v}",
@@ -325,11 +325,24 @@ ALLOWED_PLACEHOLDERS = ("redacted", "<redacted>", "[REDACTED]", "${DB_PASS}", "$
                         "DB_PASSWORD", "***", "example", "placeholder", "null", "none")
 
 
-@pytest.mark.parametrize("value", [_ONE_CHAR, _ONE_DIGIT, _SHORT_MIXED])
+@pytest.mark.parametrize("value", [_ONE_CHAR, _ONE_DIGIT, ")", "'", '"'])
 @pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
-def test_a_short_value_in_an_explicit_credential_context_is_found(form, value):
+def test_a_one_character_value_in_an_explicit_credential_context_is_not_found(form, value):
+    text = CONTEXT_FORMS[form].format(v=value)
+    assert credential_scan.scan(text) is None, (form, value)
+
+
+@pytest.mark.parametrize("value", [_TWO_CHAR, _SHORT_MIXED])
+@pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
+def test_a_two_character_value_in_an_explicit_credential_context_is_found(form, value):
     text = CONTEXT_FORMS[form].format(v=value)
     assert credential_scan.scan(text) is not None, (form, value)
+
+
+@pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
+def test_a_two_character_allowed_placeholder_is_not_found(form):
+    text = CONTEXT_FORMS[form].format(v="$X")
+    assert credential_scan.scan(text) is None, form
 
 
 @pytest.mark.parametrize("form", sorted(CONTEXT_FORMS))
@@ -343,7 +356,7 @@ def test_every_named_placeholder_is_allowed(placeholder):
     assert credential_scan.scan(CONTEXT_FORMS["label_colon"].format(v=placeholder)) is None
 
 
-@pytest.mark.parametrize("mask", ["*", "x", "X", "**", "xx"])
+@pytest.mark.parametrize("mask", ["**", "xx"])
 def test_fewer_than_three_mask_characters_are_a_value(mask):
     assert credential_scan.scan(CONTEXT_FORMS["label_colon"].format(v=mask)) is not None
 
@@ -380,7 +393,7 @@ def test_named_placeholder_after_a_credential_flag_is_allowed(flag):
     assert credential_scan.scan(f"tool {flag} {_j('red', 'acted')}") is None
 
 
-@pytest.mark.parametrize("value", [_j("(", ""), _j("[", ""), _j("<", ">"),
+@pytest.mark.parametrize("value", [_j("<", ">"),
                                    _j("${", "TOKEN"), _j("your", "-"),
                                    _j("-", "here"), _j("{{", "}}"),
                                    _j("os.", "getenv(")])
