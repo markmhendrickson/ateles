@@ -106,7 +106,7 @@ GTM/brand (`corvus`, `manucode`, `ciconia`, `aythya`, `accipiter`), customer/rel
 | Category | Skills | Touches |
 | --- | --- | --- |
 | **Engineering workflow** | `commit`, `push`, `pull`, `debug`, `fix-feature-bug`, `create-feature-unit`, `create-prototype`, `run-feature-workflow`, `final-review`, `manage-error-debugging`, `report-error`, `create-release`, `publish`, `verify-deployment`, `report` | Git, test runners, GitHub Actions |
-| **Meetings & audio** | `record_meeting`, `analyze-meeting`, `import-audio` | Audio, local Whisper/FluidAudio, Neotoma, Gmail, Calendar — Tyto runs `analyze-meeting` after each recording by default; `process-meeting` is opt-in via `TYTO_MEETING_SKILL=process-meeting` or a `<stem>.use-process-meeting` marker beside the recording |
+| **Meetings & audio** | `record_meeting`, `analyze-meeting`, `import-audio` | Audio, local Whisper/FluidAudio, Neotoma, Gmail, Calendar — Tyto runs `analyze-meeting` after each recording by default; `process-meeting` is opt-in via `TYTO_MEETING_SKILL=process-meeting` or an empty `<stem>.use-process-meeting` marker beside the recording |
 | **Email & calendar** | `email-triage`, `email-triage-auto`, `find-technician-slot`, `remember-calendar` | Gmail (`gws`), Google Calendar (`gws`), Neotoma |
 | **Finance** | `run-scorecard`, `extract-amazon-order`, `quarterly-portfolio-review` | Neotoma, parquet, price feeds |
 | **Health** | `scrape-chatgpt-workout` (+ the `gorilla` persona) | ChatGPT scrape, Neotoma |
