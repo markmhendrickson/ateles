@@ -2585,7 +2585,7 @@ SEATED_FLY_PROVIDERS = ("claude", "codex")
 CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True
 
 
-def refuse_unverified_cursor_machine(machine: dict, config: FlyConfig) -> None:
+def refuse_unverified_cursor_machine(machine: dict | None, config: FlyConfig) -> None:
     """Require the selected machine to mount the volume inspected for MCPs.
 
     The Boolean above records the inspection result; its volume identity is
@@ -2597,6 +2597,8 @@ def refuse_unverified_cursor_machine(machine: dict, config: FlyConfig) -> None:
     expected = config.cursor_verified_volume_id
     if not isinstance(expected, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", expected):
         raise FlyRefusal("Cursor verified login volume identity is missing or invalid", "")
+    if not isinstance(machine, dict):
+        raise FlyRefusal("Cursor login machine read is missing or invalid", "")
     metadata = machine["config"].get("metadata")
     if not isinstance(metadata, dict) or metadata.get(LOGIN_PROVIDER_LABEL) != "cursor":
         raise FlyRefusal("Cursor login machine provider label is missing or invalid", "")
@@ -4458,8 +4460,7 @@ class FlyExecutor:
                         # Reconciliation can settle an older reservation, so
                         # verify this selection before it may touch the machine.
                         candidate = await self._read_login_machine(login_id, job)
-                        if candidate is None:
-                            raise FlyApiError(404, "Cursor login machine not found")
+                        # The reader refuses an absent Cursor machine.
                         refuse_unverified_cursor_machine(candidate, self.config)
                     await self._reconcile_login(login_id, job.run_id)
                     # Cheap pre-check: an incomplete or busy machine is refused
@@ -4521,7 +4522,11 @@ class FlyExecutor:
         """The login machine for admission. An incomplete answer is never
         availability: it is a retry-later refusal, with nothing written."""
         try:
-            return await self.client.get(machine_id)
+            machine = await self.client.get(machine_id)
+            if machine is None and job.provider == "cursor":
+                raise FlyRefusal(
+                    "Cursor login machine is absent; provider label and volume unverified", "")
+            return machine
         except FlyInvalid as exc:
             raise FlyRefusal(
                 f"{job.provider} login machine is not free (its answer is incomplete: "

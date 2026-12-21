@@ -2801,6 +2801,16 @@ def test_cursor_fly_read_failure_refuses_without_start(fly_env, monkeypatch):
 
 
 @pytest.mark.usefixtures("cursor_on")
+def test_missing_cursor_machine_refuses_before_start(fly_env, monkeypatch):
+    fake = _cursor_volume_case(monkeypatch)
+    del fake.machines["m-replacement"]
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="volume unverified"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
 def test_cursor_volume_changed_after_lease_is_refused(fly_env, monkeypatch):
     fake = _cursor_volume_case(monkeypatch)
     original_handler = fake.handler
