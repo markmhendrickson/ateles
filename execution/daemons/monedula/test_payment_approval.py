@@ -200,6 +200,68 @@ def test_no_checkpoint_means_no_payment_and_one_is_raised(env):
     assert neo.only["status"] == payment_approval.STATUS_AWAITING
 
 
+def _btc_one_off_world(env):
+    from datetime import date
+
+    from handlers.btc_transfer import BtcTransferHandler
+    from handlers.payment_profile import PaymentProfile
+
+    w, neo = env
+    w.calendars["primary"] = []
+    w.handler = BtcTransferHandler(PaymentProfile(
+        prefix="SYNTHETIC", label="Synthetic invoice", calendar_keywords=[],
+        payment_type="btc", amount_eur=10, btc_address="synthetic-address",
+        due_date=date.today().isoformat(), one_off=True,
+    ))
+    return w, neo
+
+
+def test_due_btc_one_off_raises_one_approval_without_memo(env):
+    w, neo = _btc_one_off_world(env)
+    w.tick()
+    assert neo.writes == 1
+    assert len(neo.rows) == 1
+    assert neo.only["status"] == payment_approval.STATUS_AWAITING
+    assert neo.only["rail"] == "btc"
+    assert (neo.only["amount"], neo.only["currency"]) == (10, "EUR")
+    assert neo.only["reference"] == ""
+    assert not any("memo" in key.lower() or "op_return" in key.lower()
+                   for key in neo.only)
+    w.tick(minutes=15)
+    assert neo.writes == 1
+
+
+@pytest.mark.parametrize("due", ["future", "invalid-date", ""])
+def test_btc_one_off_not_due_does_not_raise_or_crash_tick(env, due):
+    from datetime import date, timedelta
+
+    w, neo = _btc_one_off_world(env)
+    w.handler.profile.due_date = (
+        (date.today() + timedelta(days=1)).isoformat() if due == "future" else due
+    )
+    w.tick()
+    assert neo.writes == 0
+    assert neo.rows == {}
+
+
+def test_paid_btc_one_off_is_not_raised_or_sent_again(env, monkeypatch):
+    w, neo = _btc_one_off_world(env)
+    sends = []
+
+    def sent(match):
+        sends.append(match)
+        return {"status": "sent", "handler": w.handler.name, "txid": "synthetic-tx"}
+
+    monkeypatch.setattr(w.handler, "execute", sent)
+    w.tick()
+    neo.resolve(neo.only["payment_key"], "approved", "yes synthetic")
+    w.tick(minutes=15)
+    assert len(sends) == 1
+    w.tick(minutes=15)
+    assert len(sends) == 1
+    assert neo.writes == 1
+
+
 def test_record_carries_session_amount_payee_rail_and_no_payee_secrets(env):
     w, neo = env
     w.tick()
