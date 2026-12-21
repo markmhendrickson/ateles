@@ -59,7 +59,6 @@ def test_no_flag_task_is_public():
     [
         _task(repo="owner/app2"),
         _task(pr=PR + 1),
-        _task(tags=("Private-Review",)),
         _task(tags=("private-review-later",)),
         _task(tags=("other",)),
         _task(tags=None),
@@ -131,9 +130,11 @@ def test_a_result_without_a_completeness_signal_is_unknown(data):
     assert not answer.may_post_reviewer_text
 
 
-def test_has_more_false_is_a_completeness_signal():
+def test_has_more_false_without_a_total_is_unknown():
+    """This reader takes one response; only a total equal to its rows proves
+    it complete."""
     data = {"entities": [], "has_more": False}
-    assert pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data).status == pr_mod.PUBLIC
+    assert pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
 
 
 def test_a_full_page_is_unknown_even_with_a_matching_total():
@@ -232,11 +233,11 @@ def test_well_formed_rows_keep_their_answer():
         ["private-review", None],
         {"tags": ["private-review"]},
         7,
-        "private-review",
+        "[private-review",
         True,
     ],
     ids=["non-string-element", "none-element", "nested-list", "dict-element",
-         "flag-beside-malformed-element", "dict", "number", "string", "bool"],
+         "flag-beside-malformed-element", "dict", "number", "bracketed-non-json", "bool"],
 )
 def test_malformed_tags_on_a_matching_task_is_unknown(tags):
     """Every element of a matching task's tags must be a string; any other
@@ -276,9 +277,13 @@ def test_malformed_next_cursor_is_unknown(cursor):
     assert _answer([], next_cursor=cursor).status == pr_mod.UNKNOWN
 
 
-@pytest.mark.parametrize("cursor", [None, ""])
-def test_an_absent_next_cursor_keeps_the_answer(cursor):
-    assert _answer([], next_cursor=cursor).status == pr_mod.PUBLIC
+def test_an_absent_next_cursor_keeps_the_answer():
+    assert _answer([], next_cursor=None).status == pr_mod.PUBLIC
+
+
+def test_an_empty_next_cursor_is_unknown():
+    """An empty cursor is neither a continuation nor its absence."""
+    assert _answer([], next_cursor="").status == pr_mod.UNKNOWN
 
 
 def test_flag_found_among_unrelated_rows():
@@ -303,57 +308,37 @@ def test_server_filter_cannot_turn_a_malformed_flag_into_public(bad_pr):
     assert not answer.may_post_reviewer_text
 
 
-def _paged_request(second, *, total=101):
-    first = [_task(repo=REPO, pr=PR + i + 1, tags=("other",))
-             for i in range(pr_mod.QUERY_LIMIT)]
-    for i, row in enumerate(first):
-        row["entity_id"] = f"ent_{i}"
+def test_lookup_makes_exactly_one_request():
+    calls = []
 
     def request(method, path, body=None, **_kw):
-        assert "snapshot_filters" not in body
-        if "cursor" not in body:
-            return {"entities": first, "total": total, "has_more": True,
-                    "next_cursor": "page-2"}
-        assert body["cursor"] == "page-2"
-        if isinstance(second, Exception):
-            raise second
-        return second
+        calls.append((method, path))
+        return {"entities": [], "total": 0}
 
-    return request
+    assert pr_mod.private_review_status(REPO, PR, request=request).status == pr_mod.PUBLIC
+    assert calls == [("POST", "/entities/query")]
 
 
-@pytest.mark.parametrize("second", [TimeoutError("page failed"),
-                                  {"entities": [], "total": 101, "has_more": False},
-                                  {"entities": [_task(pr=PR + 101, tags=("other",))],
-                                   "total": 101, "truncated": True}])
-def test_second_page_failure_or_truncation_is_unknown(second):
-    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.UNKNOWN
+@pytest.mark.parametrize(
+    "data",
+    [{"entities": [], "total": 1, "has_more": True, "next_cursor": "page-2"},
+     {"entities": [], "total": 0, "next_cursor": "page-2"},
+     {"entities": [], "total": 0, "has_more": True},
+     {"entities": [], "total": 0, "truncated": True},
+     {"entities": [], "total": 0, "complete": False},
+     {"entities": [], "total": 0, "has_more": None}],
+    ids=["more-pages", "cursor", "has-more", "truncated", "incomplete", "has-more-null"],
+)
+def test_a_response_that_continues_is_unknown_never_paged(data):
+    """No answer is assembled from more than one response."""
+    calls = []
 
+    def request(method, path, body=None, **_kw):
+        calls.append(body)
+        return data
 
-@pytest.mark.parametrize("cursor", [None, ""])
-def test_missing_next_page_cursor_is_unknown(cursor):
-    rows = [_task(pr=PR + i + 1, tags=("other",))
-            for i in range(pr_mod.QUERY_LIMIT)]
-    for i, row in enumerate(rows):
-        row["entity_id"] = f"ent_{i}"
-    data = {"entities": rows, "total": len(rows) + 1, "has_more": True,
-            "next_cursor": cursor}
-    assert pr_mod.private_review_status(
-        REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
-
-
-@pytest.mark.parametrize("cursor", [None, ""])
-def test_complete_pages_with_only_valid_nonmatching_rows_are_public(cursor):
-    second = {"entities": [_task(pr=PR + 101, tags=("other",))],
-              "total": 101, "has_more": False, "next_cursor": cursor}
-    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PUBLIC
-
-
-@pytest.mark.parametrize("cursor", [None, ""])
-def test_matching_private_flag_on_second_page_is_private(cursor):
-    second = {"entities": [_task()], "total": 101, "has_more": False,
-              "next_cursor": cursor}
-    assert pr_mod.private_review_status(REPO, PR, request=_paged_request(second)).status == pr_mod.PRIVATE
+    assert pr_mod.private_review_status(REPO, PR, request=request).status == pr_mod.UNKNOWN
+    assert len(calls) == 1 and "cursor" not in calls[0]
 
 
 @pytest.mark.parametrize(
@@ -629,10 +614,10 @@ def test_a_flag_in_an_inconsistent_envelope_is_unknown(data):
 
 # ── one tags rule for both validation paths ─────────────────────────────────
 
-_MALFORMED_TAGS = [None, "private-review", '["other"]', 7, 7.5, True,
+_MALFORMED_TAGS = [None, "[private-review", '["other", 7]', 7, 7.5, True,
                    {"tag": "other"}, ["other", 7], ["other", None], [["other"]]]
-_MALFORMED_IDS = ["null", "string", "serialized-list", "int", "float", "bool",
-                  "dict", "int-element", "null-element", "nested-list"]
+_MALFORMED_IDS = ["null", "bracketed-non-json", "json-text-int-element", "int",
+                  "float", "bool", "dict", "int-element", "null-element", "nested-list"]
 
 
 def _task_with_raw_tags(tags, *, pr=PR, entity_id="ent_flag"):
@@ -652,16 +637,6 @@ def test_present_malformed_tags_on_a_task_naming_the_pr_is_unknown_direct(tags):
     assert direct.status == pr_mod.UNKNOWN
 
 
-@pytest.mark.parametrize("tags", _MALFORMED_TAGS, ids=_MALFORMED_IDS)
-def test_present_malformed_tags_on_a_task_naming_the_pr_is_unknown_paged(tags):
-    """The page-by-page path applies the same rule on a later page."""
-    second = {"entities": [_task_with_raw_tags(tags, entity_id="ent_last")],
-              "total": 101, "has_more": False}
-    answer = pr_mod.private_review_status(REPO, PR, request=_paged_request(second))
-    assert answer.status == pr_mod.UNKNOWN
-    assert not answer.may_post_reviewer_text
-
-
 @pytest.mark.parametrize(
     "snap_tags,expected",
     [(["other"], pr_mod.PUBLIC), ([], pr_mod.PUBLIC), ("absent", pr_mod.PUBLIC),
@@ -676,9 +651,6 @@ def test_well_formed_tags_keep_their_answer_in_both_paths(snap_tags, expected):
     assert _answer([row]).status == expected
     assert pr_mod.answer_from_response(
         REPO, PR, {"entities": [row], "total": 1}).status == expected
-    second = {"entities": [row], "total": 101, "has_more": False}
-    assert pr_mod.private_review_status(
-        REPO, PR, request=_paged_request(second)).status == expected
 
 
 def test_task_tags_is_the_single_rule():
@@ -705,47 +677,204 @@ def _ordinary(pr="absent", *, entity_id="ent_ordinary", tags="absent", repo=REPO
 
 
 def _both_paths(rows):
-    """The answer from the whole-response path, the entry point, and the paged
-    path with ``rows`` arriving on the second page."""
+    """The answer from the whole-response path and from the entry point."""
     direct = pr_mod.answer_from_response(
         REPO, PR, {"entities": rows, "total": len(rows)})
-    via_entry = _answer(rows)
-    total = pr_mod.QUERY_LIMIT + len(rows)
-    second = {"entities": rows, "total": total, "has_more": False}
-    paged = pr_mod.private_review_status(
-        REPO, PR, request=_paged_request(second, total=total))
-    return direct.status, via_entry.status, paged.status
+    return direct.status, _answer(rows).status
 
 
 @pytest.mark.parametrize("pr", _WRONG_PR, ids=_WRONG_PR_IDS)
 @pytest.mark.parametrize("tags", ["absent", [], ["build"]], ids=["no-tags", "empty", "other"])
 def test_an_untagged_task_with_a_repository_is_unrelated_in_both_paths(pr, tags):
-    assert _both_paths([_ordinary(pr, tags=tags)]) == (pr_mod.PUBLIC,) * 3
+    assert _both_paths([_ordinary(pr, tags=tags)]) == (pr_mod.PUBLIC,) * 2
 
 
 @pytest.mark.parametrize("pr", ["absent", "12", None, 0], ids=["absent", "str", "none", "zero"])
 def test_a_flagged_task_without_a_valid_pr_number_is_unknown(pr):
     row = _ordinary(pr, tags=["private-review"])
-    assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 3
+    assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 2
 
 
 @pytest.mark.parametrize("repo", [None, 7, "not a repo"], ids=["none", "int", "not-owner-name"])
 def test_a_flagged_task_with_a_malformed_repository_is_unknown(repo):
     row = _ordinary(PR, tags=["private-review"], repo=repo)
-    assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 3
+    assert _both_paths([row]) == (pr_mod.UNKNOWN,) * 2
 
 
-@pytest.mark.parametrize("tags", ["private-review", None, ["build", 7]],
-                         ids=["string", "none", "non-string-element"])
+@pytest.mark.parametrize("tags", ['["build", 7]', None, ["build", 7]],
+                         ids=["json-text-non-string", "none", "non-string-element"])
 def test_malformed_tags_on_a_task_with_a_repository_is_unknown(tags):
-    assert _both_paths([_ordinary(tags=tags)]) == (pr_mod.UNKNOWN,) * 3
+    assert _both_paths([_ordinary(tags=tags)]) == (pr_mod.UNKNOWN,) * 2
 
 
 def test_a_flag_naming_this_pr_is_private_and_another_pr_public():
-    assert _both_paths([_task()]) == (pr_mod.PRIVATE,) * 3
-    assert _both_paths([_task(pr=PR + 1)]) == (pr_mod.PUBLIC,) * 3
+    assert _both_paths([_task()]) == (pr_mod.PRIVATE,) * 2
+    assert _both_paths([_task(pr=PR + 1)]) == (pr_mod.PUBLIC,) * 2
 
 
 def test_a_flag_among_twelve_ordinary_build_tasks_is_private():
     rows = [_ordinary(entity_id=f"ent_build_{i}") for i in range(12)] + [_task()]
-    assert _both_paths(rows) == (pr_mod.PRIVATE,) * 3
+    assert _both_paths(rows) == (pr_mod.PRIVATE,) * 2
+
+
+# ── one validation, one PUBLIC path ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [[{"snapshot": {"tags": ["build"]}}],
+     [{"entity_id": "", "snapshot": {}}],
+     [{"entity_id": "ent 1", "snapshot": {}}],
+     [{"entity_id": "ent_1", "snapshot": {}}, {"entity_id": "ent_1", "snapshot": {}}],
+     [{"entity_id": "ent_1", "entity_type": "pr_review", "snapshot": {}}],
+     ["ent_1"]],
+    ids=["no-identity", "empty-identity", "spaced-identity", "repeated-identity",
+         "not-a-task", "not-an-object"],
+)
+def test_every_entry_point_checks_row_identity_and_type(rows):
+    """The exported single-response function applies the same row checks as
+    the lookup: neither can read these rows as PUBLIC."""
+    assert _both_paths(rows) == (pr_mod.UNKNOWN,) * 2
+
+
+def test_both_entry_points_call_the_one_validation(monkeypatch):
+    seen = []
+    real = pr_mod._validate_response
+    monkeypatch.setattr(pr_mod, "_validate_response", lambda data: seen.append(data) or real(data))
+    _both_paths([])
+    assert len(seen) == 2
+
+
+def test_public_is_built_in_exactly_one_place():
+    """Fails if any other code path can construct a PUBLIC answer."""
+    import ast
+    import inspect
+
+    source = inspect.getsource(pr_mod)
+    builders = []
+    for fn in ast.walk(ast.parse(source)):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Answer":
+                args = list(node.args) + [k.value for k in node.keywords]
+                if any((isinstance(a, ast.Name) and a.id == "PUBLIC")
+                       or (isinstance(a, ast.Constant) and a.value == pr_mod.PUBLIC)
+                       for a in args):
+                    builders.append(fn.name)
+    assert builders == ["_answer_public"]
+    assert source.count(f'"{pr_mod.PUBLIC}"') == 1  # the constant itself
+
+
+def test_public_needs_every_proof_field(monkeypatch):
+    fields = list(pr_mod._PublicProof.__dataclass_fields__)
+    every = dict.fromkeys(fields, True)
+    assert pr_mod._answer_public(pr_mod._PublicProof(**every)).status == pr_mod.PUBLIC
+    for name in fields:
+        proof = pr_mod._PublicProof(**{**every, name: False})
+        assert pr_mod._answer_public(proof).status == pr_mod.UNKNOWN
+    assert pr_mod._answer_public(pr_mod._PublicProof(**dict.fromkeys(fields, 1))).status == pr_mod.UNKNOWN
+    monkeypatch.setattr(pr_mod, "_answer_public", lambda proof: pr_mod.Answer(pr_mod.UNKNOWN, "x"))
+    assert _both_paths([]) == (pr_mod.UNKNOWN,) * 2
+
+
+def test_an_exception_while_classifying_is_unknown(monkeypatch):
+    def boom(_snap):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(pr_mod, "classify_task_row", boom)
+    assert _both_paths([_task(pr=PR + 1)]) == (pr_mod.UNKNOWN,) * 2
+
+
+# ── legacy string tags refuse every line boundary before parsing ────────────
+
+_LINE_BREAKS = {"lf": "\n", "cr": "\r", "vt": "\x0b", "ff": "\x0c", "fs": "\x1c",
+                "gs": "\x1d", "rs": "\x1e", "nel": "\x85", "ls": " ", "ps": " "}
+_CONTROLS = {"nul": "\x00", "soh": "\x01", "esc": "\x1b", "del": "\x7f", "c1": "\x9b",
+             "zwsp": "​"}
+_SEPARATORS = {**_LINE_BREAKS, **_CONTROLS, "tab": "\t"}
+
+
+@pytest.mark.parametrize("sep", list(_SEPARATORS.values()), ids=list(_SEPARATORS))
+@pytest.mark.parametrize(
+    "template", ["build,{}private-review", "build,private-review{}", '["build",{}"private-review"]'],
+    ids=["comma-inner", "comma-trailing", "json-between-tokens"],
+)
+def test_legacy_string_tags_with_a_separator_are_unknown(sep, template):
+    tags = template.format(sep)
+    assert pr_mod.task_tags({"tags": tags}) is None
+    assert _both_paths([_task_with_raw_tags(tags, pr=PR + 1)]) == (pr_mod.UNKNOWN,) * 2
+
+
+@pytest.mark.parametrize("tags", ["build,private-review", '["build", "private-review"]'])
+def test_clean_legacy_string_tags_flag_the_pr(tags):
+    assert _both_paths([_task_with_raw_tags(tags)]) == (pr_mod.PRIVATE,) * 2
+
+
+# ── malformed input through the whole pipeline ──────────────────────────────
+
+
+def _fullwidth(text):
+    return "".join(chr(ord(ch) + 0xFEE0) if "!" <= ch <= "~" else ch for ch in text)
+
+
+_MUTATIONS = [
+    ("leading-space", lambda c: " " + c),
+    ("trailing-space", lambda c: c + " "),
+    ("leading-tab", lambda c: "\t" + c),
+    ("trailing-tab", lambda c: c + "\t"),
+    ("trailing-newline", lambda c: c + "\n"),
+    *[(f"inner-{n}", lambda c, ch=ch: c[:3] + ch + c[3:]) for n, ch in _LINE_BREAKS.items()],
+    *[(f"trailing-{n}", lambda c, ch=ch: c + ch) for n, ch in _LINE_BREAKS.items()],
+    *[(f"inner-{n}", lambda c, ch=ch: c[:3] + ch + c[3:]) for n, ch in _CONTROLS.items()],
+    ("fullwidth", _fullwidth),
+    ("empty", lambda c: ""),
+    ("very-long", lambda c: c + "a" * 5000),
+    ("type-none", lambda c: None),
+    ("type-int", lambda c: 7),
+    ("type-list", lambda c: [c]),
+    ("type-dict", lambda c: {"value": c}),
+    ("type-bytes", lambda c: c.encode()),
+]
+_CASE_MUTATIONS = [
+    ("upper", str.upper),
+    ("title", str.title),
+    ("first-upper", lambda c: c[0].upper() + c[1:]),
+    ("unicode-dash", lambda c: c.replace("-", "‐")),
+]
+
+
+def _pipeline(*, repo=REPO, entity_id="ent_flag", repository=REPO, tag="private-review"):
+    """A flag on ANOTHER PR of this repository: clean, it reads PUBLIC."""
+    row = {"entity_id": entity_id,
+           "snapshot": {"repository": repository, "pr_number": PR + 1, "tags": ["build", tag]}}
+    data = {"entities": [row], "total": 1}
+    via_entry = pr_mod.private_review_status(repo, PR, request=lambda *a, **k: data)
+    direct = pr_mod.answer_from_response(repo, PR, data)
+    return via_entry.status, direct.status
+
+
+# Case variants apply to the flag tag only: a repository's case names the same
+# GitHub repository by design (test_case_variants_of_the_repository_name_the_same_flag),
+# and an entity id is opaque.
+_FIELDS = {"tag": "private-review", "repository": REPO, "entity_id": "ent_flag", "repo": REPO}
+_TABLE = [
+    (f"{field}-{name}", field, fn(clean))
+    for field, clean in _FIELDS.items()
+    for name, fn in _MUTATIONS + (_CASE_MUTATIONS if field == "tag" else [])
+]
+
+
+def test_the_canonical_clean_input_is_public():
+    assert _pipeline() == (pr_mod.PUBLIC,) * 2
+
+
+@pytest.mark.parametrize("field,value", [(f, v) for _i, f, v in _TABLE],
+                         ids=[i for i, _f, _v in _TABLE])
+def test_every_malformed_input_is_unknown_through_the_pipeline(field, value):
+    assert _pipeline(**{field: value}) == (pr_mod.UNKNOWN,) * 2
+
+
+def test_the_malformed_table_size():
+    assert len(_MUTATIONS) == 39
+    assert len(_TABLE) == 4 * 39 + len(_CASE_MUTATIONS)
