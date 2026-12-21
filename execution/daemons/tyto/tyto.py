@@ -671,6 +671,20 @@ def _run_process_meeting(
     )
 
 
+# What Tyto's appended analyze-meeting prompt says about a matched calendar
+# event. It defers to the skill's Person-data checks and grants nothing beyond
+# them: no attendee is stored, matched to a speaker, linked or emailed here.
+ANALYZE_MEETING_CALENDAR_RULE = """\
+For each matched calendar event, follow the skill's **Person-data checks** exactly:
+the ELIGIBILITY CHECK decides which attendees may be stored, matched to a speaker
+label or used for a recap; the CONTACT-LINK CHECK decides which participants are
+linked; the REUSE CHECK decides whether an already-stored event is linked; and the
+skill's Step 1 decides whether a `calendar_event` is stored at all. Nothing in these
+Tyto instructions permits storing, naming, linking or emailing anyone those checks
+exclude.
+"""
+
+
 def _run_analysis(
     remote_path: Path,
     transcription_entity_id: str | None,
@@ -779,13 +793,7 @@ In Step 1 of /analyze-meeting, use `gws calendar events list --timezone Europe/M
 to query events in a **±90-minute window** around this timestamp. Do this for EACH
 detected meeting segment (if multiple), using the segment's approximate start time.
 
-For each matched calendar event:
-- Extract title, attendees (name + email), start/end time.
-- Cross-reference attendees with speaker labels in the transcript to resolve real names
-  for diarized [Speaker_0], [Speaker_1], etc. labels.
-- Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
-- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
-
+{ANALYZE_MEETING_CALENDAR_RULE}
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.
 """

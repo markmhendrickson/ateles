@@ -82,10 +82,19 @@ Website surfaces (read the canonical catalogs once, then open specific component
 
 These files are consulted only to ground the "Proposed website changes" section below. Do not read the whole tree pre-emptively — open files on demand based on which surfaces the feedback substantively touches.
 
+## Person-data checks (before any contact is linked or written)
+
+The checks are defined once, in the "Person-data checks" section of the analyze-meeting skill (`.claude/skills/analyze-meeting/SKILL.md`). This skill applies them by name and does not restate them.
+
+- Run the **CONTACT-LINK CHECK** on every person this analysis would name, link or store: before any `REFERS_TO` edge to a `contact` / `person`, before any `contact` is written, and before a `contact_entity_id` is recorded anywhere (`backed_by`, follow-up tasks, the `<stem>_neotoma_relations.json` sidecar). A person who passes is LINKED.
+- Anyone not LINKED gets no edge, no new `contact` and no contact id. Refer to them by a role label (`the evaluator`, `Speaker 2`) in every output: the report and its `<slug>`, `title`, `contact_name`, stored quotes, follow-up tasks and the reply, applying the analyze-meeting skill's WITHHELD SET and REDACTION PASS. Their feedback is still analysed. Surface an objection to the operator by role label and do not enrich that entity.
+- When this skill runs in the same turn as /analyze-meeting, reuse that run's LINKED or not-linked result per participant; never link someone it left unlinked.
+- Fail closed: a check that cannot be completed (retrieval error, partial read) has failed.
+
 ## Step 2: Resolve the source + extract verbatim quotes
 
 1. Resolve per input mode above and capture the raw content.
-2. Identify the contact: name, channel, date. If the contact exists as a `contact` or `person` in Neotoma, capture their `entity_id`; otherwise plan to create one in Step 5.
+2. Identify the contact: name, channel, date. Run the CONTACT-LINK CHECK (Person-data checks above); capture the `entity_id` only of a LINKED contact, and otherwise use a role label.
 3. Identify any pre-existing `product_feedback` or `conversation` entity for this item via `retrieve_entity_by_identifier` / `retrieve_entities`. Reuse if present.
 4. Pull verbatim quotes from the source. Never paraphrase into quote syntax — paraphrased content must be labeled as such.
 
@@ -152,7 +161,7 @@ If the feedback implies no concrete site change, the section is an explicit empt
 
 Output location: `/Users/markmhendrickson/repos/neotoma/docs/private/customer-development/<slug>_feedback_analysis.md`
 
-`<slug>` = lowercased, underscore-separated, derived from contact + short topic (for example `dick_hardt_readme_robot_written`, `evaluator_call_2026_04_21_activation`). If the directory does not yet exist, create it — it is a new sibling to the existing `docs/private/insights/`, `docs/private/icp/`, `docs/private/strategy/`. The report-first format matches the shape of items already in `docs/private/insights/`.
+`<slug>` = lowercased, underscore-separated, derived from a LINKED contact's name (otherwise the role label) + short topic (for example `dick_hardt_readme_robot_written`, `evaluator_call_2026_04_21_activation`). If the directory does not yet exist, create it — it is a new sibling to the existing `docs/private/insights/`, `docs/private/icp/`, `docs/private/strategy/`. The report-first format matches the shape of items already in `docs/private/insights/`.
 
 Template:
 
@@ -249,7 +258,7 @@ One entry per proposal. If no concrete site change is warranted, render `_No web
 
 ## Follow-up tasks
 
-- At most 3 highest-leverage actions. Each links to the contact.
+- At most 3 highest-leverage actions. Each links to the contact when it is LINKED.
 ```
 
 Axes not substantively covered render as:
@@ -283,7 +292,7 @@ the evaluator ``contact`` and the ``feedback_analysis`` row for that call:
 
 ### Retrieve first
 
-- `contact` / `person` by name or email.
+- `contact` / `person` by name or email; a match is used only once the CONTACT-LINK CHECK passes.
 - Any pre-existing `product_feedback` for this item (by identifier or recent listing).
 - `conversation` entity if the source is a chat, meeting, or email thread that is already stored.
 
@@ -330,7 +339,7 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
      - `gate4_trust_barrier` — `blocked` | `friction` | `resolved` | `not_applicable`; supply-chain / security concerns blocked or slowed adoption?
      - `gate4_prior_bad_experience` — `blocked` | `friction` | `resolved` | `not_applicable`; prior bad experience with fuzzy / native memory created distrust?
 4. `product_feedback` — create only if none exists; reuse the retrieved one otherwise.
-5. `contact` — create only if the contact does not exist.
+5. `contact` — never created here: a person with no existing `contact` fails the CONTACT-LINK CHECK (Person-data checks above).
 
 Attach the raw source via `file_path` (for file input) or `file_content` + `mime_type` (for pasted text) on the combined store path, so the raw artifact is preserved per `[PROVENANCE]`. URLs capture the scraper response payload in `api_response_data` or as a saved scrape artifact passed via `file_path`.
 
@@ -341,7 +350,7 @@ Batch in the same `store_structured` call via `relationships` when possible:
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
 - `REFERS_TO`: `feedback_analysis` → `product_feedback`.
-- `REFERS_TO`: `feedback_analysis` → `contact`.
+- `REFERS_TO`: `feedback_analysis` → `contact` (LINKED contacts only).
 - `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation).
 - `EMBEDS`: `agent_message` → file asset returned by the unstructured path (call `create_relationship` after the combined store, using `unstructured.asset_entity_id`).
 
@@ -358,13 +367,13 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 
 Reply with:
 - One-line headline (strongest signal in this feedback).
-- Top 3 follow-up actions, each linked to the contact.
+- Top 3 follow-up actions, each linked to the contact when it is LINKED.
 - Absolute report path.
 - Any proposed ICP or positioning doc edits.
 - Memetic shortlist: up to 3 verbatim phrases/frames + the single surface to ship each on next (empty list if the source yielded no memetic signal).
 - Proposed website changes: up to 3 highest-leverage site changes — each as `<surface_type> @ <route>` with the exact source file and a one-line change summary (empty list if none warranted).
 
-Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing the `feedback_analysis` and any created `product_feedback` / `contact` entities under Created (plus any retrieved entities under Retrieved).
+Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing the `feedback_analysis` and any created `product_feedback` entity under Created (plus any retrieved entities under Retrieved).
 
 ## Behavior rules
 

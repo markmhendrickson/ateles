@@ -126,6 +126,18 @@ MAIN_DEFAULT_LAUNCH = {
 }
 
 
+# main's calendar instructions, which stored every attendee and the matched
+# event outside the analyze-meeting skill's Person-data checks.
+MAIN_CALENDAR_RULE = """\
+For each matched calendar event:
+- Extract title, attendees (name + email), start/end time.
+- Cross-reference attendees with speaker labels in the transcript to resolve real names
+  for diarized [Speaker_0], [Speaker_1], etc. labels.
+- Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
+- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
+"""
+
+
 def default_build(rig, module):
     """The default prompt hash and normalized launch kwargs `module` builds."""
     module._run_analysis(rig.recording, 'ent_fixture', MagicMock())
@@ -143,6 +155,10 @@ def default_build(rig, module):
         return rule
 
     launch = {**kwargs, 'allowed': tuple(norm(rule) for rule in kwargs['allowed'])}
+    # The calendar rule is the one deliberate change since main; put main's
+    # text back so the hash still pins every other byte of the prompt.
+    assert prompt.count(module.ANALYZE_MEETING_CALENDAR_RULE) == 1
+    prompt = prompt.replace(module.ANALYZE_MEETING_CALENDAR_RULE, MAIN_CALENDAR_RULE)
     digest = hashlib.sha256(
         prompt.replace(str(rig.recording), '<REC>').encode('utf-8')
     ).hexdigest()
@@ -155,6 +171,22 @@ def test_no_marker_builds_exactly_what_main_builds(rig):
     assert launch == MAIN_DEFAULT_LAUNCH
     assert digest == MAIN_DEFAULT_PROMPT_SHA256
     assert not rig.work_root.exists()
+
+
+def test_default_prompt_defers_person_data_to_the_skill_checks(rig):
+    """Tyto's appended text names the skill's checks and carries no instruction
+    of its own to store, cross-reference or email calendar attendees."""
+    prompt = run(rig)
+    appended = prompt.split('FEEDBACK SKILL BODY', 1)[1].lower()
+    assert "follow the skill's **person-data checks** exactly" in appended
+    for check in ('eligibility check', 'contact-link check', 'reuse check'):
+        assert check in appended
+    for widening in (
+        'cross-reference attendees', 'extract title, attendees',
+        'store a `calendar_event`', 'use attendee emails',
+        'link it to the `meeting_analysis`', 'resolve real names',
+    ):
+        assert widening not in appended, widening
 
 
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
