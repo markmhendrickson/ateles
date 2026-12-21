@@ -759,6 +759,9 @@ class FlyConfig:
     login_volume_gb: float = DEFAULT_LOGIN_VOLUME_GB
     rootfs_gb: float = DEFAULT_ROOTFS_GB
     cursor_login_dirs: tuple[str, ...] = (".cursor", ".config/cursor")
+    # Identity of the volume inspected for Cursor MCP declarations. This is
+    # supplied with the inspection, never inferred from the selected machine.
+    cursor_verified_volume_id: str | None = None
     # The Fly-only dispatch timeout (FLY_DISPATCH_TIMEOUT), or None when unset.
     dispatch_timeout_seconds: int | None = None
     # Problems found while loading the limit settings (names, never values).
@@ -818,6 +821,7 @@ class FlyConfig:
             cursor_login_dirs=tuple(
                 _csv(env.get("APIS_FLY_CURSOR_LOGIN_DIRS", "")) or (".cursor", ".config/cursor")
             ),
+            cursor_verified_volume_id=env.get("APIS_FLY_CURSOR_VERIFIED_VOLUME_ID"),
         )
 
     def pause_state(self) -> "fly_pause.PauseState":
@@ -2494,7 +2498,10 @@ def login_label(machine: dict) -> str | None:
     metadata does not carry the key, else the provider for a log line, or
     ``"unrecognized"`` for a value that is not a known provider name. Any
     labelled machine, recognized or not, is left alone (fail closed)."""
-    metadata = machine["config"].get("metadata")
+    machine_config = machine.get("config")
+    if not isinstance(machine_config, dict):
+        raise FlyRefusal("Cursor login machine configuration is unreadable", "")
+    metadata = machine_config.get("metadata")
     if not isinstance(metadata, dict) or LOGIN_PROVIDER_LABEL not in metadata:
         return None
     value = metadata[LOGIN_PROVIDER_LABEL]
@@ -2576,6 +2583,29 @@ SEATED_FLY_PROVIDERS = ("claude", "codex")
 # No mcp.json exists anywhere there; recursive mcpServers search matched 0 files.
 # Recheck after any volume or sign-in change; set False if an MCP declaration appears.
 CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True
+
+
+def refuse_unverified_cursor_machine(machine: dict, config: FlyConfig) -> None:
+    """Require the selected machine to mount the volume inspected for MCPs.
+
+    The Boolean above records the inspection result; its volume identity is
+    supplied separately so changing the configured machine cannot transfer
+    that result to an unchecked volume.
+    """
+    if not CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP:
+        raise FlyRefusal("Cursor login volume has no current MCP inspection confirmation", "")
+    expected = config.cursor_verified_volume_id
+    if not isinstance(expected, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", expected):
+        raise FlyRefusal("Cursor verified login volume identity is missing or invalid", "")
+    metadata = machine["config"].get("metadata")
+    if not isinstance(metadata, dict) or metadata.get(LOGIN_PROVIDER_LABEL) != "cursor":
+        raise FlyRefusal("Cursor login machine provider label is missing or invalid", "")
+    mounts = machine_config.get("mounts")
+    if (not isinstance(mounts, list) or len(mounts) != 1
+            or not isinstance(mounts[0], dict)
+            or mounts[0].get("volume") != expected
+            or mounts[0].get("path") != "/data/cursor"):
+        raise FlyRefusal("Cursor login machine does not mount the verified login volume", "")
 
 # Tools a role may hold and still be given Neotoma tools on Fly: none of them
 # reaches the network or runs a command.
@@ -4432,6 +4462,8 @@ class FlyExecutor:
                         pre = await self._settle_login_machine(pre)
                     if pre is None:
                         raise FlyApiError(404, f"{job.provider} login machine not found")
+                    if job.provider == "cursor":
+                        refuse_unverified_cursor_machine(pre, self.config)
                     await self._refuse_shared_login_volume(login_id, pre)
                     self._refuse_unless_free(pre, job)
                     self._refuse_if_halted(job)
@@ -4859,6 +4891,8 @@ class FlyExecutor:
             machine = await read()
         if machine is None:
             raise FlyApiError(404, f"{job.provider} login machine not found")
+        if job.provider == "cursor":
+            refuse_unverified_cursor_machine(machine, self.config)
         # The config written below carries these mounts: check them again.
         await self._refuse_shared_login_volume(machine_id, machine)
         self._refuse_unless_free(machine, job)

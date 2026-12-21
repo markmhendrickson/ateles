@@ -248,11 +248,17 @@ Codex jobs run with `--ignore-user-config`.
 
 Cursor runs on Fly after a 2026-12-21 read-only check confirmed its signed-in
 login volume declares no MCP server. Admission requires exactly one configured
-Cursor login machine, so the runner cannot select a different, unchecked volume.
-Before adding another machine, check each volume for MCP declarations and relax
-the guard in a reviewed change. A job's command cannot exclude a server
-declared there, so any volume or sign-in change requires another check; set
-`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` if an MCP declaration appears.
+Cursor login machine. Set `APIS_FLY_CURSOR_VERIFIED_VOLUME_ID` to the volume ID
+recorded during that inspection; without it Cursor is refused. The runner reads
+the selected machine from Fly before launch and under its lease, and requires
+the exact `ateles_login_provider=cursor` metadata label and that sole volume
+mounted at `/data/cursor`. Replacing the machine setting cannot transfer the
+inspection result to another volume. Before replacing the volume or signing in
+again, inspect the new volume for MCP declarations and update the confirmation
+and volume ID together. A job's command cannot exclude a server declared there;
+set `CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` if one appears. Before
+adding another machine, check each volume and relax the one-machine guard in a
+reviewed change.
 Cursor jobs run without `--approve-mcps` and receive no Neotoma tools. Set
 `APIS_FLY_CURSOR_OFF=1` to restore the previous Fly refusal without a code
 change. Unset, empty, `0`, `false`, `no`, and `off` (case-insensitive, trimmed)

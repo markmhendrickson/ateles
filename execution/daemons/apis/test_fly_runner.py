@@ -2731,6 +2731,90 @@ def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
     return fake
 
 
+def _cursor_volume_case(monkeypatch, *, label="cursor", volume="vol-inspected"):
+    monkeypatch.delenv("APIS_FLY_CURSOR_OFF", raising=False)
+    monkeypatch.delenv("APIS_FLY_CURSOR_MACHINE_IDS", raising=False)
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-replacement")
+    monkeypatch.setenv("APIS_FLY_CURSOR_VERIFIED_VOLUME_ID", "vol-inspected")
+    fake = FakeFly()
+    fake.machines["m-replacement"] = {
+        "id": "m-replacement", "state": "stopped", "login": True, "instance_id": "v1",
+        "config": {"metadata": {"ateles_login_provider": label},
+                   "mounts": [{"volume": volume, "path": "/data/cursor"}]},
+    }
+    return fake
+
+
+@pytest.mark.usefixtures("cursor_on")
+@pytest.mark.parametrize("label", [None, "codex", "Cursor", " cursor ", ["cursor"]])
+def test_replacement_cursor_machine_without_exact_label_is_refused(
+        fly_env, monkeypatch, label):
+    fake = _cursor_volume_case(monkeypatch, label=label)
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="provider label"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+@pytest.mark.parametrize("volume", ["vol-other", "", None, ["vol-inspected"]])
+def test_cursor_label_on_other_or_unreadable_volume_is_refused(
+        fly_env, monkeypatch, volume):
+    fake = _cursor_volume_case(monkeypatch, volume=volume)
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="verified login volume"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+def test_cursor_fly_read_failure_refuses_without_start(fly_env, monkeypatch):
+    fake = _cursor_volume_case(monkeypatch)
+    fake.bad["get"] = "null"
+    executor, _, _ = make_executor(fake)
+    with pytest.raises((fly_runner.FlyRefusal, fly_runner.FlyLaunchError)):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+def test_cursor_volume_changed_after_lease_is_refused(fly_env, monkeypatch):
+    fake = _cursor_volume_case(monkeypatch)
+    original_handler = fake.handler
+
+    def change_after_lease(request):
+        response = original_handler(request)
+        if request.method == "POST" and request.url.path.endswith("/lease"):
+            fake.machines["m-replacement"]["config"]["mounts"][0]["volume"] = "vol-other"
+        return response
+
+    fake.handler = change_after_lease
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="verified login volume"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+@pytest.mark.parametrize("verified", ["", " vol-inspected ", "VOL_INSPECTED?"])
+def test_cursor_missing_or_malformed_inspection_identity_refuses(
+        fly_env, monkeypatch, verified):
+    fake = _cursor_volume_case(monkeypatch)
+    monkeypatch.setenv("APIS_FLY_CURSOR_VERIFIED_VOLUME_ID", verified)
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="verified login volume identity"):
+        asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert not fake.stored and not fake.calls("POST", "/start")
+
+
+@pytest.mark.usefixtures("cursor_on")
+def test_cursor_verified_machine_and_volume_are_admitted(fly_env, monkeypatch):
+    fake = _cursor_volume_case(monkeypatch)
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    asyncio.run(executor.run(_cursor_job(cmd=["/x/cursor-agent", "--print", "p"])))
+    assert fake.calls("POST", "/start")
+
+
 def test_shared_volume_between_two_peers_refuses_the_distinct_selected_machine(
         fly_env, monkeypatch):  # fmt: skip
     # The selected (first free) machine has its own volume; the OTHER two

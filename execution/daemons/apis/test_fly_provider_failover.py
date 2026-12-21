@@ -416,9 +416,13 @@ def test_a_second_refused_claim_moves_on_again(unforced, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
     run, claim, _, seen, executor = unforced
     executor.config.login_machines["cursor"] = "m-cursor"
+    executor.config.cursor_verified_volume_id = "vol-inspected"
     fake = seen["fake"]
     fake.machines["m-cursor"] = {"id": "m-cursor", "state": "stopped", "login": True,
-                                 "instance_id": "v1", "config": {"mounts": []}}  # fmt: skip
+                                 "instance_id": "v1",
+                                 "config": {"metadata": {"ateles_login_provider": "cursor"},
+                                            "mounts": [{"volume": "vol-inspected",
+                                                        "path": "/data/cursor"}]}}  # fmt: skip
     monkeypatch.setattr(
         fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"claude", "codex", "cursor"}))
     claim(lambda m: _refuse(*HOST_FULL) if m in ("m-codex", "m-cursor") else None)
