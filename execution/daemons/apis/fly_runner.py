@@ -3281,6 +3281,31 @@ def build_job(
     )
 
 
+def refuse_uncontained_stdin(job: FlyJob) -> None:
+    """Refuse a job whose complete stdin holds anything shaped like a credential.
+
+    Every Fly launch goes through ``FlyExecutor.run``, which calls this before
+    any token, reservation or machine call, on the exact bytes the machine is
+    sent (the prompt and every task-derived part the dispatcher put in it).
+    The log names the rule and offset only, never the matched text; the
+    refusal never falls back to a local run.
+    """
+    try:
+        from lib.daemon_runtime import credential_scan  # noqa: PLC0415
+    except ImportError:
+        raise FlyIneligible(
+            "credential scan: lib/daemon_runtime/credential_scan.py is not available; "
+            "nothing was launched", never_local=True) from None
+    finding = credential_scan.scan(bytes(job.stdin or b""))
+    if finding is None:
+        return
+    log.warning(f"[fly] run={job.run_id}: input refused by credential scan "
+                f"(rule={finding.rule} offset={finding.offset})")  # fmt: skip
+    raise FlyIneligible(
+        "the job input holds text shaped like a credential; remove it from the task "
+        "or prompt before dispatching again; nothing was launched", never_local=True)
+
+
 def _check_delivery(delivery: Any, *, repository: str, stdin: bytes, github_requested: bool,
                     timeout: float) -> dict:  # fmt: skip
     """A delivery spec the job runner will accept, or ``FlyIneligible`` (the
@@ -4108,6 +4133,7 @@ class FlyExecutor:
         # Before any credential, ledger write or machine call.
         self._refuse_if_halted(job)
         self.config.require_valid_limits()
+        refuse_uncontained_stdin(job)
         tokens = _TokenOwner(self._revoke)
         launch = _LaunchState()
         self._active.add(job.run_id)
