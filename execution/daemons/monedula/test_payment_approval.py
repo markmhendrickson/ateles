@@ -231,6 +231,80 @@ def test_due_btc_one_off_raises_one_approval_without_memo(env):
     assert neo.writes == 1
 
 
+@pytest.mark.parametrize("raw", [" 2026-01-01", "2026-01-01 ", "20260101", "2026-02-30"])
+def test_loaded_one_off_invalid_date_is_stranded_and_never_approved(env, monkeypatch, tmp_path, raw):
+    import io
+    import json
+    from handlers import payment_profile
+    from strandings import REASON_BAD_DUE_DATE
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    w, neo = env
+    snapshot = {
+        "label": "Synthetic invoice", "prefix": "SYNTHETIC", "status": "active",
+        "payment_type": "btc", "amount_eur": 10, "btc_address": "synthetic-address",
+        "calendar_keywords": [], "due_date": raw,
+    }
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://neotoma.example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "tok-placeholder")
+    payload = {"entities": [{"entity_id": "ent_synthetic", "snapshot": snapshot}]}
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: Response(json.dumps(payload).encode()))
+    strandings = []
+    assert payment_profile.load_profiles_from_neotoma(strandings) == []
+    assert [s.reason for s in strandings] == [REASON_BAD_DUE_DATE]
+    assert "YYYY-MM-DD" in strandings[0].detail
+    assert "correct" in strandings[0].detail.lower()
+    from strandings import build_escalation_entity, escalate
+    escalation = build_escalation_entity(strandings[0], observed_at="2026-01-01T00:00:00Z")
+    assert escalation["status"] == "open"
+    assert "Synthetic invoice" in escalation["body"]
+    assert "HELD" in escalation["body"] and "Correct" in escalation["body"]
+    posted = []
+    alerts = []
+    monkeypatch.setattr("strandings._post_escalation", lambda entity, key: posted.append(entity) or True)
+    escalate(
+        strandings,
+        notify=lambda message, **kwargs: alerts.append(message),
+        state_file=tmp_path / "strandings.json",
+        now=1000.0,
+    )
+    assert posted and "HELD" in posted[0]["body"] and "Correct" in posted[0]["body"]
+    assert alerts and "HELD" in alerts[0] and "Correct" in alerts[0]
+    assert neo.writes == 0
+
+    monkeypatch.setenv("MONEDULA_PROFILES", "SYNTHETIC")
+    monkeypatch.setenv("SYNTHETIC_DUE_DATE", raw)
+    monkeypatch.setenv("SYNTHETIC_AMOUNT_EUR", "10")
+    env_strandings = []
+    assert payment_profile.load_profiles(env_strandings) == []
+    assert [s.reason for s in env_strandings] == [REASON_BAD_DUE_DATE]
+
+
+@pytest.mark.parametrize("rail", ["btc", "wise"])
+def test_one_off_approval_describes_invoice_and_payment_decision(env, monkeypatch, rail):
+    w, neo = _btc_one_off_world(env)
+    if rail == "wise":
+        from handlers.wise_transfer import WiseTransferHandler
+        w.handler.profile.payment_type = "wise"
+        w.handler = WiseTransferHandler(w.handler.profile)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    w.tick()
+    notice = next(a for a in alerts if "payment approval needed" in a)
+    assert "Synthetic invoice" in notice
+    assert w.handler.profile.due_date in notice
+    assert "10 EUR" in notice and rail in notice.lower()
+    assert "yes synthetic" in notice and "no" in notice
+    assert "attend" not in notice.lower() and "session" not in notice.lower()
+    assert neo.writes == 1
+
+
 @pytest.mark.parametrize("due", [
     "future", "invalid-date", "", " 2026-01-01", "2026-01-01 ",
     "20260101", "2026-W01-1", "٢٠٢٦-٠١-٠١",
@@ -287,6 +361,47 @@ def test_malformed_approval_row_holds_valid_approval_and_alerts(env, monkeypatch
         return response
 
     monkeypatch.setattr(payment_approval, "_request", mixed_query)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    w.tick(minutes=15)
+    assert w.handler.execute_calls == []
+    assert any("payment approval could not be raised or read" in alert for alert in alerts)
+
+
+@pytest.mark.parametrize("variant", [
+    "empty_snapshot_fallback", "nested_empty_snapshot", "two_collections",
+    "two_collections_bad", "unknown_shape", "bad_full_snapshot", "wrong_full_id",
+])
+def test_ambiguous_or_unreadable_approval_lookup_holds_payment(env, monkeypatch, variant):
+    w, neo = env
+    w.tick()
+    key = neo.only["payment_key"]
+    neo.resolve(key, "approved", "yes yoga")
+    original_request = neo.request
+
+    def malformed_request(method, path, body=None):
+        response = original_request(method, path, body)
+        if path == "/entities/query":
+            if variant == "empty_snapshot_fallback":
+                response["entities"][0] = {
+                    "entity_id": neo.ids[key], "snapshot": {}, "payment_key": key,
+                }
+            elif variant == "nested_empty_snapshot":
+                response["entities"][0]["snapshot"] = {"snapshot": {}}
+            elif variant == "two_collections":
+                response["items"] = []
+            elif variant == "two_collections_bad":
+                response["results"] = "unreadable"
+            elif variant == "unknown_shape":
+                response = {"records": response["entities"]}
+        elif variant == "bad_full_snapshot" and path.startswith("/entities/"):
+            response["snapshot"] = {"snapshot": {}}
+            response["payment_key"] = key
+        elif variant == "wrong_full_id" and path.startswith("/entities/"):
+            response["entity_id"] = "ent_other"
+        return response
+
+    monkeypatch.setattr(payment_approval, "_request", malformed_request)
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
     w.tick(minutes=15)

@@ -84,21 +84,26 @@ def matching_events(profile: Any, events: list[dict]) -> list[dict]:
     return [event for event in events if event_matches_profile(profile, event)]
 
 
+def valid_due_date(raw: Any) -> bool:
+    """Accept only a real calendar date in the exact YYYY-MM-DD form."""
+    if not isinstance(raw, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw) is None:
+        return False
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
+
+
 def due_date_matches(profile: Any, name: str) -> list[dict]:
     """Match a one-off due today or earlier; malformed dates never fire."""
     raw = profile.due_date
-    if not isinstance(raw, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw) is None:
+    if not valid_due_date(raw):
         log.warning(
             f"[{name}] invalid due_date {raw!r} (expected YYYY-MM-DD) — not matching"
         )
         return []
-    try:
-        due = date.fromisoformat(raw)
-    except ValueError:
-        log.warning(
-            f"[{name}] invalid due_date {raw!r} (expected YYYY-MM-DD) — not matching"
-        )
-        return []
+    due = date.fromisoformat(raw)
 
     today = date.today()
     if due > today:

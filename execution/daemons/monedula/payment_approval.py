@@ -243,10 +243,12 @@ def expected_fields(item: Any) -> dict[str, Any]:
 
 
 def _snapshot(entity: dict) -> dict:
-    snap = entity.get("snapshot") or entity.get("fields") or entity
-    if isinstance(snap, dict) and isinstance(snap.get("snapshot"), dict):
+    snap = entity.get("snapshot")
+    if not isinstance(snap, dict) or not snap:
+        return {}
+    if "snapshot" in snap:
         snap = snap["snapshot"]  # /entities/{id} nests the snapshot one level
-    return snap if isinstance(snap, dict) else {}
+    return snap if isinstance(snap, dict) and snap else {}
 
 
 def _title(item: Any) -> str:
@@ -278,14 +280,10 @@ def find_entity(payment_key: str) -> dict | None:
         },
     )
     if isinstance(data, dict):
-        if "entities" in data:
-            rows = data["entities"]
-        elif "items" in data:
-            rows = data["items"]
-        elif "results" in data:
-            rows = data["results"]
-        else:
+        present = [key for key in ("entities", "items", "results") if key in data]
+        if len(present) != 1:
             raise ApprovalError("Neotoma query returned an unexpected shape")
+        rows = data[present[0]]
     elif isinstance(data, list):
         rows = data
     else:
@@ -299,7 +297,7 @@ def find_entity(payment_key: str) -> dict | None:
             not isinstance(row, dict)
             or not isinstance(row.get("entity_id"), str)
             or not row["entity_id"]
-            or not isinstance(row.get("snapshot"), dict)
+            or not _snapshot(row)
             or _snapshot(row).get(KEY_FIELD) != payment_key
         ):
             raise ApprovalError("payment_approval query returned a malformed row")
@@ -313,8 +311,7 @@ def find_entity(payment_key: str) -> dict | None:
     full = _request("GET", f"/entities/{entity_id}")
     if not isinstance(full, dict):
         raise ApprovalError("Neotoma entity read returned an unexpected shape")
-    full.setdefault("entity_id", entity_id)
-    if _snapshot(full).get(KEY_FIELD) != payment_key:
+    if full.get("entity_id") != entity_id or _snapshot(full).get(KEY_FIELD) != payment_key:
         raise ApprovalError("payment_approval read does not match the key looked up")
     return full
 
@@ -557,6 +554,14 @@ def collect(
             log.error(f"payment_approval notify failed: {type(exc).__name__}")
 
     def describe(item: Any) -> str:
+        profile = getattr(item.handler, "profile", None)
+        if getattr(profile, "one_off", False):
+            rail = str(getattr(profile, "payment_type", ""))
+            return (
+                f"{item.label} invoice due {item.payment_date} "
+                f"{item.amount_eur} {_currency()} via {rail} "
+                f"[{str(item.obligation)[:12]}]"
+            )
         return (
             f"{item.handler_name} session {item.payment_date} "
             f"{item.amount_eur} {_currency()} [{str(item.obligation)[:12]}]"
@@ -564,6 +569,7 @@ def collect(
 
     unavailable = 0
     for item in items:
+        one_off = bool(getattr(getattr(item.handler, "profile", None), "one_off", False))
         key = match_key(item)
         raised_now = False
         try:
@@ -579,14 +585,21 @@ def collect(
                 if entity is None:
                     raise ApprovalError("payment_approval did not read back after write")
             if raised_now:
+                instruction = (
+                    f"It awaits your payment decision; nothing is paid until you answer. "
+                    f"To approve this invoice, answer 'yes {item.handler_name}'; "
+                    "to skip it, answer 'no'."
+                    if one_off else
+                    "It awaits your answer via the coordinator session; nothing "
+                    f"is paid until you answer. To approve, answer 'attended "
+                    f"{item.handler_name}' (or 'yes {item.handler_name}'); to skip "
+                    "it, answer 'no'."
+                )
                 say(
                     item,
                     "raised",
                     f"monedula: payment approval needed for {describe(item)}. "
-                    "It awaits your answer via the coordinator session; nothing "
-                    f"is paid until you answer. To approve, answer 'attended "
-                    f"{item.handler_name}' (or 'yes {item.handler_name}'); to skip "
-                    "it, answer 'no'.",
+                    + instruction,
                     "blocker",
                 )
         except ApprovalError as exc:
@@ -646,14 +659,20 @@ def collect(
             result.awaiting.add(key)
             interval = _stale_interval(entity)
             if interval:
+                instruction = (
+                    f"To approve this invoice, answer 'yes {item.handler_name}'; "
+                    "to skip it, answer 'no'."
+                    if one_off else
+                    "Is the coordinator session watching payment_approval records? "
+                    f"To approve, answer 'attended {item.handler_name}' (or 'yes "
+                    f"{item.handler_name}'); to skip it, answer 'no'."
+                )
                 say(
                     item,
                     "stale",
                     f"monedula: payment approval for {describe(item)} has been "
                     f"awaiting your answer for over {interval * stale_hours():g}h. "
-                    "Is the coordinator session watching payment_approval records? "
-                    f"To approve, answer 'attended {item.handler_name}' (or 'yes "
-                    f"{item.handler_name}'); to skip it, answer 'no'.",
+                    + instruction,
                     "blocker",
                     suffix=f":{interval}",
                 )

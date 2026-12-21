@@ -52,9 +52,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 try:
-    from ..handler_base import valid_configured_series_id
+    from ..handler_base import valid_configured_series_id, valid_due_date
 except ImportError:
-    from handler_base import valid_configured_series_id
+    from handler_base import valid_configured_series_id, valid_due_date
 
 # Cloudflare fronts the hosted Neotoma instance and blocks urllib's default
 # User-Agent with a 1010 "browser signature" 403. Any explicit UA passes.
@@ -246,6 +246,7 @@ def load_profiles_from_neotoma(
         REASON_BAD_PAYMENT_TYPE,
         REASON_BAD_RECIPIENT_ID,
         REASON_BAD_CALENDAR_SERIES_ID,
+        REASON_BAD_DUE_DATE,
         NEOTOMA_TIMEOUT_SEC,
         REASON_FETCH_FAILED,
         REASON_FETCH_REJECTED,
@@ -455,7 +456,15 @@ def load_profiles_from_neotoma(
             )
             return
 
-        due_date = _text_field(snap, "due_date").strip()
+        raw_due_date = snap.get("due_date", "")
+        if raw_due_date != "" and not valid_due_date(raw_due_date):
+            log.warning(f"payment_profile {label!r} invalid due_date — held")
+            _strand(
+                item.get("entity_id"), label, REASON_BAD_DUE_DATE,
+                "Invalid due_date; payment is HELD. Correct the profile due_date to an exact YYYY-MM-DD calendar date.",
+            )
+            return
+        due_date = raw_due_date
         one_off = _bool_field(snap, "one_off") or (not calendar_keywords and bool(due_date))
 
         # A profile needs at least one trigger: calendar keywords (recurring,
@@ -693,11 +702,22 @@ def _load_profile(
         return os.environ.get(f"{prefix}_{key}", default).strip()
 
     label = env("LABEL") or prefix.capitalize()
+    raw_due_date = os.environ.get(f"{prefix}_DUE_DATE", "")
+    if raw_due_date and not valid_due_date(raw_due_date):
+        log.warning(f"[{prefix}] invalid due date — profile held")
+        if strandings is not None:
+            from strandings import REASON_BAD_DUE_DATE, Stranding
+
+            strandings.append(Stranding(
+                entity_id="", label=label, reason=REASON_BAD_DUE_DATE,
+                detail="Invalid due_date; payment is HELD. Correct the profile due_date to an exact YYYY-MM-DD calendar date.",
+            ))
+        return None
     keywords_raw = env("CALENDAR_KEYWORDS")
     calendar_keywords = [
         k.strip().lower() for k in keywords_raw.split(",") if k.strip()
     ]
-    if not calendar_keywords:
+    if not calendar_keywords and not raw_due_date:
         log.warning(f"[{prefix}] {prefix}_CALENDAR_KEYWORDS not set — profile skipped")
         return None
 
@@ -772,8 +792,8 @@ def _load_profile(
         wise_iban=env("WISE_IBAN"),
         wise_recipient_name=env("WISE_RECIPIENT_NAME"),
         wise_recipient_id=recipient_id,
-        due_date=env("DUE_DATE"),
-        one_off=env("ONE_OFF") == "1",
+        due_date=raw_due_date,
+        one_off=env("ONE_OFF") == "1" or (not calendar_keywords and bool(raw_due_date)),
         # btc
         btc_address=env("BTC_ADDRESS"),
         # neotoma
