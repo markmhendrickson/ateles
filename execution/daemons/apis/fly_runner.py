@@ -45,6 +45,7 @@ import copy
 import fcntl
 import json
 import logging
+import hashlib
 import math
 import os
 import re
@@ -156,7 +157,7 @@ class FlyIneligible(Exception):
 
 def _command_too_large(provider: str, size: int) -> "FlyConfigInvalid":
     return FlyConfigInvalid(
-        f"the {provider} command has an argument of {size} bytes, over the Fly runner's "
+        f"the {safe_ref(provider)} command has an argument of {size} bytes, over the Fly runner's "
         f"{MAX_ARGV_ELEMENT_BYTES}-byte limit for one argument (Linux refuses one over "
         "131072 bytes); nothing was launched"
     )
@@ -3063,7 +3064,7 @@ def build_job(
         raise FlyConfigInvalid(
             f"the dispatch timeout is outside 1 to {MAX_JOB_TIMEOUT_SECONDS} seconds")
     if provider not in RUNNER_BINARIES:
-        raise FlyIneligible(f"provider {provider!r} has no Fly runner", provider_specific=True)
+        raise FlyIneligible(f"provider {safe_ref(provider)!r} has no Fly runner", provider_specific=True)
     for flag, why in (
         (local_review, "local_review runs stay on the Mac"),
         (inference_only, "inference_only runs stay on the Mac"),
@@ -3088,7 +3089,8 @@ def build_job(
         raise FlyIneligible("seated and gate-owning runs stay on the Mac")
     if provider in LOGIN_PROVIDERS and provider not in config.login_machines:
         raise FlyIneligible(
-            f"no {provider} login machine configured ({login_machine_setting(provider)})",
+            f"no {safe_ref(provider)} login machine configured "
+            f"({safe_ref(login_machine_setting(provider))})",
             provider_specific=True,
         )
 
@@ -3100,7 +3102,7 @@ def build_job(
     if token_is_shared:
         own_token = ""  # The shared daemon bearer must never enter a Fly job.
     shared_token_without_key = (
-        f"{token_name} equals the shared daemon bearer and no valid AAuth key exists for {role!r}"
+        f"{safe_ref(token_name)} equals the shared daemon bearer and no valid AAuth key exists for {safe_ref(role)!r}"
     )
     jwk_path = role_jwk_path(role)
     jwk_text = ""
@@ -3111,20 +3113,20 @@ def build_job(
         except (OSError, ValueError):
             if token_is_shared:
                 raise FlyIneligible(shared_token_without_key) from None
-            raise FlyIneligible(f"the AAuth key file for {role!r} is unreadable") from None
+            raise FlyIneligible(f"the AAuth key file for {safe_ref(role)!r} is unreadable") from None
         if not isinstance(jwk, dict):
             if token_is_shared:
                 raise FlyIneligible(shared_token_without_key)
-            raise FlyIneligible(f"the AAuth key file for {role!r} is unreadable")
+            raise FlyIneligible(f"the AAuth key file for {safe_ref(role)!r} is unreadable")
         if not _validated_role_jwk(role, jwk):
             if token_is_shared:
                 raise FlyIneligible(shared_token_without_key)
-            raise FlyIneligible(f"the AAuth key file for {role!r} is not that role's private key")
+            raise FlyIneligible(f"the AAuth key file for {safe_ref(role)!r} is not that role's private key")
     if not own_token and not jwk_text:
         if token_is_shared:
             raise FlyIneligible(shared_token_without_key)
         raise FlyIneligible(
-            f"role {role!r} has no Neotoma identity of its own ({token_name} or an AAuth "
+            f"role {safe_ref(role)!r} has no Neotoma identity of its own ({safe_ref(token_name)} or an AAuth "
             "key); the shared daemon bearer never leaves the Mac"
         )
     tools_allowed = cloud_neotoma_tools_allowed(provider, role_tools)
@@ -3170,22 +3172,22 @@ def build_job(
             # A local config-write failure leaves no slot.
             if mcp_config_slot(cmd, mcp_config_path) is None:
                 raise FlyIneligible(
-                    f"role {role!r} is granted Neotoma tools but its MCP config could not "
+                    f"role {safe_ref(role)!r} is granted Neotoma tools but its MCP config could not "
                     "be provided (no --mcp-config slot)")
             if jwk_text and provider not in FLY_NEOTOMA_PROXY_PROVIDERS:
                 raise FlyIneligible(
-                    f"the Fly runner cannot yet give a {provider} job its Neotoma tools",
+                    f"the Fly runner cannot yet give a {safe_ref(provider)} job its Neotoma tools",
                     provider_specific=True)
             if not jwk_text and not own_token:
                 raise FlyIneligible(
-                    f"role {role!r} is granted Neotoma tools but has no AAuth key or own "
+                    f"role {safe_ref(role)!r} is granted Neotoma tools but has no AAuth key or own "
                     "Neotoma identity")
         # The key also signs the runner's own result record.
         if jwk_text:
             admitted, reason = role_admission(role, jwk, base_url)
             if not admitted:
                 raise FlyIneligible(
-                    f"role {role!r}'s AAuth key is not admitted by Neotoma ({reason})")
+                    f"role {safe_ref(role)!r}'s AAuth key is not admitted by Neotoma ({reason})")
 
     probe = list(dict.fromkeys([
         "NEOTOMA_BEARER_TOKEN", "TELEGRAM_BOT_TOKEN", "APIS_GITHUB_WEBHOOK_SECRET",
@@ -3212,7 +3214,7 @@ def build_job(
         grant = neotoma_tool_grant if isinstance(neotoma_tool_grant, dict) else {}
         if CODEX_NEOTOMA_SERVER not in grant:
             raise FlyIneligible(
-                f"role {role!r} is granted Neotoma tools but its codex tool grant was not "
+                f"role {safe_ref(role)!r} is granted Neotoma tools but its codex tool grant was not "
                 "provided")
         codex_tools = grant[CODEX_NEOTOMA_SERVER]
         if codex_tools is not None:
@@ -3252,8 +3254,8 @@ def build_job(
         # Judged last, so any other reason keeps its own handling. This one is
         # a refusal: the rule never turns a Fly run into a local one.
         raise FlyConfigInvalid(
-            f"role {role!r} has no AAuth key: this job gets no Neotoma tools, so "
-            f"{token_name} is not shipped and the runner would have no identity for its "
+            f"role {safe_ref(role)!r} has no AAuth key: this job gets no Neotoma tools, so "
+            f"{safe_ref(token_name)} is not shipped and the runner would have no identity for its "
             "result record; nothing was launched")
     return FlyJob(
         run_id=f"fly-{uuid.uuid4().hex[:16]}",
@@ -3316,6 +3318,30 @@ class _Unscannable(Exception):
     pass
 
 
+_SAFE_REF = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def safe_ref(value: Any) -> str:
+    """*value* for a diagnostic, or a fixed placeholder and a short digest.
+
+    The one way a job field reaches a log line, exception or notification
+    written before the credential scan has passed: the value is returned only
+    when it is text that fully matches a strict identifier pattern (letters,
+    digits, ``-``, ``_``; at most 64 characters) AND the credential scan finds
+    nothing in it. Anything else, including a scan that cannot run, is shown as
+    ``<unchecked:...>`` with a 12-character SHA-256 digest. Never raises.
+    """
+    try:
+        if isinstance(value, str) and _SAFE_REF.fullmatch(value):
+            from lib.daemon_runtime import credential_scan  # noqa: PLC0415
+            if credential_scan.scan(value) is None:
+                return value
+        raw = value if isinstance(value, bytes) else repr(value).encode("utf-8", "replace")
+        return f"<unchecked:{hashlib.sha256(raw).hexdigest()[:12]}>"
+    except Exception:  # noqa: BLE001 - total by contract
+        return "<unchecked>"
+
+
 def _scan_channel(credential_scan: Any, value: Any) -> Any:
     """The first finding in *value* (text, bytes, or nested lists and maps of
     them), or None. A value of any other kind raises ``_Unscannable``."""
@@ -3376,7 +3402,7 @@ def refuse_uncontained_job(job: FlyJob) -> None:
                 "shown clean; nothing was launched", never_local=True) from None
         if finding is None:
             continue
-        log.warning(f"[fly] run={job.run_id}: input refused by credential scan "
+        log.warning(f"[fly] run={safe_ref(job.run_id)}: input refused by credential scan "
                     f"(field={name} rule={finding.rule} offset={finding.offset})")  # fmt: skip
         raise FlyIneligible(
             f"the job {name} holds text shaped like a credential; remove it from the "
@@ -4192,7 +4218,7 @@ class FlyExecutor:
                 job.launch_requested and not isinstance(exc, _NOTHING_RAN)
             ):
                 raise
-            log.warning(f"[fly] run={job.run_id}: refused "
+            log.warning(f"[fly] run={safe_ref(job.run_id)}: refused "
                         f"({type(exc).__name__}): {state.message()}")  # fmt: skip
             raise _halt_refusal(state) from None
 
@@ -4202,7 +4228,7 @@ class FlyExecutor:
         up-front check and its start, and a queued job is not a running one."""
         state = self.config.launch_halt(job.role)
         if state.paused:
-            log.warning(f"[fly] run={job.run_id}: refused before start: "
+            log.warning(f"[fly] run={safe_ref(job.run_id)}: refused before start: "
                         f"{state.message()}")  # fmt: skip
             raise _halt_refusal(state)
 
