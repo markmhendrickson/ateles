@@ -217,6 +217,13 @@ async def plan(config: fly_runner.FlyConfig, access: FlyAccess,
     if any(source_volume == mount["volume"] for mid, machine in machines.items()
            if mid != source_id for mount in mounts_for(machine)):
         raise PlanError(f"source {provider.capitalize()} volume is shared with another machine")
+    source_size = volumes[source_volume]["size_gb"]
+    if source_size != config.login_volume_gb:
+        raise PlanError(
+            f"source {provider.capitalize()} volume is {source_size} GB, but runner "
+            f"login_volume_gb is {int(config.login_volume_gb)} GB; create the volume "
+            "at the configured size and use it as the source, or change the setting "
+            "in a reviewed change first")
     region = source.get("region")
     image = source["config"].get("image")
     if (not isinstance(region, str) or not SAFE_REGION.fullmatch(region)
