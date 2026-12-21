@@ -979,13 +979,21 @@ async def _spawn_harness_skill(
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch
     # goes through. Other pins that cannot be honoured refuse before any effect.
-    # A Claude pin without one valid reason is treated as unpinned.
+    # A Claude pin without one valid reason is treated as unpinned only after
+    # the task is confirmed eligible for provider pins.
+    ignored_claude_pin = False
+
+    def mark_ignored_claude_pin() -> None:
+        nonlocal ignored_claude_pin
+        ignored_claude_pin = True
+
     try:
         pin = task_provider_pin(
             snapshot.get("tags"),
-            on_ignored_claude=lambda: _warn_ignored_claude_pin(entity_id),
+            on_ignored_claude=mark_ignored_claude_pin,
         )
-        if pin and not build_delivery.is_delivery_dispatch(skill, action_class):
+        if (pin or ignored_claude_pin) and not build_delivery.is_delivery_dispatch(
+                skill, action_class):
             raise ProviderPinRefused(
                 "a harness provider pin is supported only on a PR-delivery task")
     except ProviderPinRefused as exc:
@@ -994,6 +1002,8 @@ async def _spawn_harness_skill(
         if snapshot.get("task_type") == "existing_pr_correction":
             return _correction_not_started(skill, reason)
         return SkillResult(skill, False, None, "", "", error=reason)
+    if ignored_claude_pin:
+        _warn_ignored_claude_pin(entity_id)
     # Passed to every run_skill call below, only when the task pins a provider.
     pinned: dict[str, str] = {"required_provider": pin} if pin else {}
 

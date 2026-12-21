@@ -346,6 +346,27 @@ def test_malformed_reason_dispatches_unpinned(spawned, reasons):
     assert len(calls) == 1 and "required_provider" not in calls[0]
 
 
+@pytest.mark.parametrize("reasons", [
+    [], ["claude-reason:"], ["claude-reason:Needed"],
+], ids=["missing", "malformed", "valid"])
+@pytest.mark.parametrize("skill, action_type", [
+    ("cicada", "local_edit"), ("pavo", "open_or_merge_pr"),
+], ids=["non-delivery-action", "non-delivery-role"])
+def test_claude_pin_on_non_delivery_task_is_refused(
+        spawned, caplog, reasons, skill, action_type):
+    calls, _ = spawned
+    with caplog.at_level("WARNING", logger="apis"):
+        result = _spawn(task("harness-provider:claude", *reasons,
+                             action_type=action_type, assigned_to=skill), skill=skill)
+    assert not result.ok and calls == []
+    assert result.error == (
+        "build not started: harness provider pin refused: "
+        "a harness provider pin is supported only on a PR-delivery task"
+    )
+    assert not any("claude pin ignored" in record.message
+                   for record in caplog.records)
+
+
 def test_the_fly_job_and_its_local_fallback_both_receive_the_requirement(
         spawned, monkeypatch):
     calls, results = spawned
