@@ -20,9 +20,11 @@ value (``re.fullmatch``), so surrounding whitespace or a trailing line boundary
 is malformed, never trimmed.
 
 Completion. The lookup is one request. Its response is complete only when it
-says so itself: an integer ``total`` equal to the rows returned, no
-``next_cursor``, and ``has_more``/``truncated``/``complete`` (when present)
-reading false/false/true. Anything else, including a response holding more
+says so itself: no ``next_cursor``/``next_offset``,
+``has_more``/``truncated``/``complete`` (when present) reading
+false/false/true, and either an integer ``total`` equal to the rows returned
+or, with no total, an explicit ``has_more: false``. A total that is present
+must equal the row count even when ``has_more`` is false. Anything else, including a response holding more
 tasks than one page returns, is UNKNOWN: this reader does not page, so no
 answer is ever assembled from more than one response. Every entry point runs
 the same validation (`_validate_response`).
@@ -365,6 +367,27 @@ def _answer_public(proof: _PublicProof) -> Answer:
     return Answer(UNKNOWN, "flag lookup could not prove this PR unflagged")
 
 
+# Keys that carry a continuation of the result; any non-None value means the
+# response is not the whole result.
+_CONTINUATION_KEYS = ("next_cursor", "next_offset")
+
+
+def _response_complete(data: dict, rows: list) -> bool:
+    """Whether one response proves itself the whole result.
+
+    Either an integer ``total`` equal to the rows returned, or an explicit
+    ``has_more`` of ``False`` (one read with nothing left to page, so no total
+    is needed). A total that is present must still equal the row count, so a
+    disagreeing total is never rescued by ``has_more: false``. The caller has
+    already refused any continuation key and any non-False ``has_more``."""
+    if len(rows) > QUERY_LIMIT:
+        return False
+    if "total" in data:
+        total = data["total"]
+        return type(total) is int and total == len(rows)
+    return "has_more" in data and data["has_more"] is False
+
+
 def _validate_response(data: object) -> Answer | list[tuple[str, dict, list[str]]]:
     """The one validation every entry point runs on a query response.
 
@@ -377,13 +400,13 @@ def _validate_response(data: object) -> Answer | list[tuple[str, dict, list[str]
     rows = data.get("entities")
     if not isinstance(rows, list):
         return Answer(UNKNOWN, "flag lookup returned no entity list")
-    if "next_cursor" in data and data["next_cursor"] is not None:
-        return Answer(UNKNOWN, "flag lookup result continues past this response")
+    for key in _CONTINUATION_KEYS:
+        if key in data and data[key] is not None:
+            return Answer(UNKNOWN, "flag lookup result continues past this response")
     for key, complete in (("has_more", False), ("truncated", False), ("complete", True)):
         if key in data and data[key] is not complete:
             return Answer(UNKNOWN, f"flag lookup result is truncated or malformed ({key})")
-    total = data.get("total")
-    if type(total) is not int or total != len(rows) or total > QUERY_LIMIT:
+    if not _response_complete(data, rows):
         return Answer(UNKNOWN, "flag lookup result is not complete in one response (total)")
     flagged: list[tuple[str, dict, list[str]]] = []
     seen_ids: set[str] = set()
@@ -433,7 +456,7 @@ def _answer_from_response(repo: str, pr: int, data: object) -> Answer:
     return _answer_public(_PublicProof(
         repository_canonical=normalize_repository(want) == want,
         pr_number_valid=_valid_pr_number(pr),
-        response_complete=type(data.get("total")) is int and data["total"] == len(data["entities"]),
+        response_complete=_response_complete(data, data["entities"]),
         rows_validated=isinstance(flagged, list),
         flag_absent=not matches,
     ))

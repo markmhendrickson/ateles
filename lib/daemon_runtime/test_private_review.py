@@ -130,11 +130,57 @@ def test_a_result_without_a_completeness_signal_is_unknown(data):
     assert not answer.may_post_reviewer_text
 
 
-def test_has_more_false_without_a_total_is_unknown():
-    """This reader takes one response; only a total equal to its rows proves
-    it complete."""
-    data = {"entities": [], "has_more": False}
-    assert pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data).status == pr_mod.UNKNOWN
+def _status(data):
+    return pr_mod.private_review_status(REPO, PR, request=lambda *a, **k: data).status
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"entities": [], "has_more": False},
+     {"entities": [_task(tags=("other",))], "has_more": False},
+     {"entities": [_task(tags=("other",))], "has_more": False, "total": 1}],
+    ids=["no-total", "no-total-one-row", "matching-total"],
+)
+def test_has_more_false_on_one_response_is_public(data):
+    """One read that says nothing is left to page is complete; a total is not
+    required, and a present total that matches keeps it complete."""
+    assert _status(data) == pr_mod.PUBLIC
+
+
+def test_has_more_false_still_finds_a_flag():
+    assert _status({"entities": [_task()], "has_more": False}) == pr_mod.PRIVATE
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"entities": [], "has_more": False, "total": 1},
+     {"entities": [_task(tags=("other",))], "has_more": False, "total": 0},
+     {"entities": [], "has_more": False, "total": "0"},
+     {"entities": [], "has_more": False, "total": None},
+     {"entities": [], "has_more": True},
+     {"entities": [], "has_more": True, "total": 0},
+     {"entities": []},
+     {"entities": [], "has_more": "false"},
+     {"entities": [], "has_more": 0},
+     {"entities": [], "has_more": False, "next_cursor": "abc"},
+     {"entities": [], "has_more": False, "next_offset": 100},
+     {"entities": [], "has_more": False, "next_offset": 0},
+     {"entities": [], "total": 0, "next_offset": 100},
+     {"entities": "nope", "has_more": False}],
+    ids=["mismatched-total-above", "mismatched-total-below", "total-string",
+         "total-null", "has-more-true", "has-more-true-with-total", "has-more-absent",
+         "has-more-string", "has-more-zero", "cursor", "offset", "offset-zero",
+         "offset-with-total", "rows-malformed"],
+)
+def test_has_more_rule_fails_closed(data):
+    assert _status(data) == pr_mod.UNKNOWN
+
+
+def test_has_more_false_over_one_page_of_rows_is_unknown():
+    rows = [{**_task(repo="x/y", tags=("other",)), "entity_id": f"ent_{i}"}
+            for i in range(pr_mod.QUERY_LIMIT + 1)]
+    assert _status({"entities": rows[:-1], "has_more": False}) == pr_mod.PUBLIC
+    assert _status({"entities": rows, "has_more": False}) == pr_mod.UNKNOWN
 
 
 def test_a_full_page_is_unknown_even_with_a_matching_total():
