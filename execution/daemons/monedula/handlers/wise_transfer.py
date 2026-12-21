@@ -32,6 +32,7 @@ try:
         PaymentHandler,
         STATUS_FUNDING_PENDING,
         STATUS_SUBMISSION_UNKNOWN,
+        due_date_matches,
         event_matches_profile,
         matching_events,
     )
@@ -40,6 +41,7 @@ except ImportError:
         PaymentHandler,
         STATUS_FUNDING_PENDING,
         STATUS_SUBMISSION_UNKNOWN,
+        due_date_matches,
         event_matches_profile,
         matching_events,
     )
@@ -158,7 +160,7 @@ class WiseTransferHandler(PaymentHandler):
         # with NO keywords is a one-off that may fire on a date alone — this is
         # what stops a stray due_date from bypassing the attendance gate.
         if not self.profile.calendar_keywords and self.profile.due_date:
-            return _due_date_matches(self.profile, self.name)
+            return due_date_matches(self.profile, self.name)
 
         matched = []
         for event in matching_events(self.profile, events):
@@ -364,47 +366,6 @@ class WiseTransferHandler(PaymentHandler):
         else:
             error = result.get("error", "unknown error")
             return f"❌ {self.profile.label} payment failed: {error}"
-
-
-# ---------------------------------------------------------------------------
-# One-off due-date trigger
-# ---------------------------------------------------------------------------
-
-
-def _due_date_matches(profile: PaymentProfile, name: str) -> list[dict]:
-    """Match a one-off profile whose due_date is today or already past.
-
-    Returns at most one match. A malformed due_date does NOT fire the payment —
-    it logs and returns nothing, so a typo can never cause an unintended
-    transfer.
-    """
-    raw = (profile.due_date or "").strip()
-    try:
-        due = date.fromisoformat(raw)
-    except ValueError:
-        log.warning(
-            f"[{name}] invalid due_date {raw!r} (expected ISO YYYY-MM-DD) — not matching"
-        )
-        return []
-
-    today = date.today()
-    if due > today:
-        log.info(f"[{name}] due {due.isoformat()}, not yet due — skipping.")
-        return []
-
-    overdue_days = (today - due).days
-    log.info(
-        f"[{name}] one-off payment due {due.isoformat()}"
-        + (f" ({overdue_days}d overdue)" if overdue_days else " (today)")
-    )
-    return [
-        {
-            "trigger": "due_date",
-            "due_date": due.isoformat(),
-            "overdue_days": overdue_days,
-            "summary": profile.label,
-        }
-    ]
 
 
 # ---------------------------------------------------------------------------

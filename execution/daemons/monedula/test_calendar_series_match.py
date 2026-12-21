@@ -682,7 +682,10 @@ def test_empty_read_from_a_configured_source_is_reported_and_marks_the_load_degr
 def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, value, monkeypatch):
     """A malformed field raises nowhere: that one profile is held with its own stranding, a healthy
     sibling still loads, and no process-settings profile is used."""
-    from strandings import REASON_FETCH_FAILED, REASON_FETCH_REJECTED, REASON_MALFORMED_PROFILE
+    from strandings import (
+        REASON_BAD_DUE_DATE, REASON_FETCH_FAILED, REASON_FETCH_REJECTED,
+        REASON_MALFORMED_PROFILE,
+    )
 
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
@@ -698,7 +701,11 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     assert [p.label for p in profiles] == ["Good profile"]
     assert len(stranded) == 1 and stranded[0].reason in (
         REASON_MALFORMED_PROFILE, "invalid_amount", "invalid_wise_recipient_id",
-        "unknown_payment_type", "invalid_wise_legal_type")
+        "unknown_payment_type", "invalid_wise_legal_type", REASON_BAD_DUE_DATE)
+    if field == "due_date":
+        assert stranded[0].reason == REASON_BAD_DUE_DATE and (
+            "Correct the profile due_date" in stranded[0].detail
+        )
     assert stranded[0].reason not in (REASON_FETCH_FAILED, REASON_FETCH_REJECTED)
     assert monedula._profile_load_degraded(profiles, stranded) is False
 
@@ -765,6 +772,14 @@ def test_text_fields_read_missing_null_and_text_values_as_text(name):
     assert _text_field({name: None}, name) == ""
     assert _text_field({name: ""}, name) == ""
     assert _text_field({name: "synthetic"}, name) == "synthetic"
+
+
+@pytest.mark.parametrize("stored", [None, 0, False, [], "2026-02-30", "2026-02-28"])
+def test_due_date_accessor_keeps_the_stored_value_for_validation(stored):
+    from handlers.payment_profile import _due_date_field
+
+    assert _due_date_field({"due_date": stored}) == stored
+    assert _due_date_field({}) == ""
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -904,6 +919,8 @@ def test_every_stored_field_is_read_through_a_typed_accessor():
                 offenders.append((name, line.strip()))
     assert offenders == [], offenders
     typed = set(re.findall(r'_(?:text|bool)_field\(snap, "([a-z_]+)"', source))
+    if "_due_date_field(snap)" in source:
+        typed.add("due_date")
     assert {"due_date", "one_off", "wise_legal_type", "wise_iban", "wise_recipient_name",
             "contact_id", "contact_category", "contact_platform", "wise_reference",
             "btc_address", "neotoma_task_id"} <= typed
