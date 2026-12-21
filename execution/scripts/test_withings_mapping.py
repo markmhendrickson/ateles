@@ -471,3 +471,93 @@ def test_csv_activity_data_column_that_is_not_an_object_is_unreadable():
            "Activity type": "Walk", "Data": "[1, 2]"}
     with pytest.raises(wm.MappingError):
         wm.activity_from_csv(row, TZ)
+
+
+_ABSENT = object()  # marks a CSV column left out of the row entirely
+
+
+def _with(row: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    for key, value in overrides.items():
+        if value is _ABSENT:
+            row.pop(key, None)
+        else:
+            row[key] = value
+    return row
+
+
+def _csv_activity(**overrides: Any) -> dict[str, Any]:
+    return _with({"from": "2026-03-01T08:00:00+01:00", "to": "2026-03-01T08:45:00+01:00",
+                  "Activity type": "Walk", "Data": json.dumps({"calories": 10.5, "steps": 100})}, overrides)
+
+
+def _csv_night(**overrides: Any) -> dict[str, Any]:
+    return _with({"from": "2026-02-28T23:30:00+01:00", "to": "2026-03-01T07:15:00+01:00", "wake up": "2"},
+                 overrides)
+
+
+def _csv_weight(**overrides: Any) -> dict[str, Any]:
+    return _with({"Date": "2026-03-01 08:00:00", "Weight (kg)": "70.5"}, overrides)
+
+
+# Each value is judged as given, never after a falsy default has turned it
+# into an empty object or an empty string.
+_NOT_AN_OBJECT = [_ABSENT, None, "", 0, False, [], "   ", [{"steps": 1}], "Walk", "[1, 2]", "{bad json", 7]
+_NOT_AN_OBJECT_IDS = ["missing", "null", "empty-string", "zero", "false", "empty-list", "whitespace", "list",
+                      "non-empty-string", "json-list", "bad-json", "number"]
+
+
+@pytest.mark.parametrize("value", _NOT_AN_OBJECT, ids=_NOT_AN_OBJECT_IDS)
+def test_csv_activity_data_that_is_not_an_object_is_refused_not_defaulted(value):
+    with pytest.raises(wm.MappingError):
+        wm.activity_from_csv(_csv_activity(Data=value), TZ)
+
+
+@pytest.mark.parametrize("value", [json.dumps({"steps": 100}), {"steps": 100}], ids=["json-text", "parsed-object"])
+def test_csv_activity_data_object_is_mapped(value):
+    row = wm.activity_from_csv(_csv_activity(Data=value), TZ)
+    assert row["steps"] == 100 and row["activity_type"] == "Walk"
+
+
+def test_csv_activity_data_empty_object_is_genuinely_empty():
+    row = wm.activity_from_csv(_csv_activity(Data="{}"), TZ)
+    assert set(row) == {"entity_type", "record_key", "source", "start", "end", "activity_type"}
+
+
+@pytest.mark.parametrize("value", [_ABSENT, None, "", 0, False, [], "   ", ["Walk"], {"name": "Walk"}],
+                         ids=["missing", "null", "empty-string", "zero", "false", "empty-list", "whitespace",
+                              "list", "object"])
+def test_csv_activity_type_missing_or_not_text_is_refused(value):
+    with pytest.raises(wm.MappingError):
+        wm.activity_from_csv(_csv_activity(**{"Activity type": value}), TZ)
+
+
+_NOT_A_TIMESTAMP = [_ABSENT, None, "", 0, False, [], "   ", ["2026-03-01T08:00:00+01:00"], "not a time",
+                    {"at": "2026-03-01T08:00:00+01:00"}, 20260301]
+_NOT_A_TIMESTAMP_IDS = ["missing", "null", "empty-string", "zero", "false", "empty-list", "whitespace", "list",
+                        "non-empty-string", "object", "integer-date"]
+
+
+@pytest.mark.parametrize("value", _NOT_A_TIMESTAMP, ids=_NOT_A_TIMESTAMP_IDS)
+@pytest.mark.parametrize("column", ["from", "to"])
+def test_csv_activity_timestamp_not_text_is_refused(column, value):
+    with pytest.raises(wm.MappingError):
+        wm.activity_from_csv(_csv_activity(**{column: value}), TZ)
+
+
+@pytest.mark.parametrize("value", _NOT_A_TIMESTAMP, ids=_NOT_A_TIMESTAMP_IDS)
+@pytest.mark.parametrize("column", ["from", "to"])
+def test_csv_sleep_timestamp_not_text_is_refused(column, value):
+    with pytest.raises(wm.MappingError):
+        wm.sleep_from_csv(_csv_night(**{column: value}), TZ)
+
+
+@pytest.mark.parametrize("value", _NOT_A_TIMESTAMP, ids=_NOT_A_TIMESTAMP_IDS)
+def test_csv_scale_date_not_text_is_refused(value):
+    with pytest.raises(wm.MappingError):
+        wm.scale_from_csv(_csv_weight(Date=value), TZ)
+
+
+def test_csv_rows_with_text_timestamps_still_map():
+    assert wm.activity_from_csv(_csv_activity(), TZ)["activity_type"] == "Walk"
+    assert wm.sleep_from_csv(_csv_night(), TZ)["wakeup_count"] == 2
+    assert wm.scale_from_csv(_csv_weight(), TZ)

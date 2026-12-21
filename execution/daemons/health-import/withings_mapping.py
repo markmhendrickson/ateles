@@ -226,7 +226,12 @@ def _from_epoch(value: Any) -> datetime:
 
 
 def _from_csv_time(value: Any, tz: tzinfo) -> datetime:
-    text = str(value or "").strip()
+    # A CSV cell is text. Check the original value's type before reading it:
+    # coercing first would turn 0, False or [] into "" and an integer such as
+    # 20261201 into a string fromisoformat accepts as a date.
+    if not isinstance(value, str):
+        raise MappingError("CSV timestamp missing or not text")
+    text = value.strip()
     if not text:
         raise MappingError("empty CSV timestamp")
     try:
@@ -513,18 +518,45 @@ def sleeps_from_api(nights: Any, tz: tzinfo) -> list[dict[str, Any]]:
 # ── CSV export shapes ────────────────────────────────────────────────────────
 
 
-def activity_from_csv(row: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
-    raw = row.get("Data") or "{}"
-    try:
-        data = json.loads(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        raise MappingError("bad activity Data column") from None
-    if not isinstance(data, Mapping):
+def _csv_data_object(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The activity ``Data`` column as an object, validated before any default.
+
+    The column holds every value, like the API's ``data`` container: absent,
+    blank, or anything but a JSON object is unreadable, not "no values".
+    Mapping it as empty would store a row with no readings, and the existence
+    check would then skip that key for good. An already-parsed object is
+    accepted as is.
+    """
+    if "Data" not in row:
+        raise MappingError("activity Data column missing")
+    raw = row["Data"]
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise MappingError("bad activity Data column")
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise MappingError("bad activity Data column") from None
+    if not isinstance(raw, Mapping):
         raise MappingError("bad activity Data column")
+    return raw
+
+
+def _csv_activity_type(row: Mapping[str, Any]) -> str:
+    # The activity type is part of the record key; a missing, blank or
+    # non-text value would store a row keyed on an empty type.
+    value = row.get("Activity type")
+    if not isinstance(value, str) or not value.strip():
+        raise MappingError("activity type missing or not text")
+    return value.strip()
+
+
+def activity_from_csv(row: Mapping[str, Any], tz: tzinfo) -> dict[str, Any]:
+    data = _csv_data_object(row)
     return _activity_row(
         _from_csv_time(row.get("from"), tz),
         _from_csv_time(row.get("to"), tz),
-        str(row.get("Activity type") or "").strip(),
+        _csv_activity_type(row),
         data,
         tz,
     )
