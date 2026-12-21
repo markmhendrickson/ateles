@@ -142,7 +142,8 @@ Paths, keys and identifiers use the OPAQUE PROVENANCE REFERENCE instead of the p
 | `meeting_analysis.report_path`, the report file name, the reply's report path | `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` under the repo root (Step 6); never the transcript's directory, whose name can also carry a person's name |
 | `meeting-…` idempotency key, and any `canonical_name` or identifier derived for a stored entity | `meeting-<ref12>`; other identifiers are derived from fields already through the pass |
 | The raw transcript attached to the `store` | not attached when the withheld set is non-empty (the `transcription` entity or the private source path keeps it); when attached, under the file name `<ref12>.txt` |
-| Report `**Source path (operator-private):**` | the real path; the one exemption, because the report is local and never stored or sent |
+| Report `**Source path (operator-private):**` | the real path; exempt because the report is local and never stored or sent |
+| Completion marker beside a file transcript (Step 6) | named after the transcript's existing stem, content `Analysis written: <ref12>` only; exempt because it is local, holds no analysis and is never stored or sent |
 
 The pass is in addition to Step 3's scrub for public issues, not a replacement: Step 3 removes every name from a public body; this pass removes withheld-set identifiers from every field, private ones included.
 
@@ -300,6 +301,8 @@ Each recap is stored in Neotoma as a `recap_message` entity (not `email_draft`) 
 ## Step 6: Write the report
 
 Output location, for every source type: `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md` under the repo root.
+
+For a file source, ALSO write a completion marker at `<transcript_dir>/<transcript_stem>_meeting_analysis.md`, the sidecar the recording watchers (piculet, cyphorhinus) check to report that analysis is complete. Its only content is `Analysis written: <ref12>`: no title, path, name or analysis text. The marker's name repeats a file name already on that disk, it is never stored in Neotoma, attached, sent or put in the reply.
 
 The path never uses the transcript's directory, its stem or a title (`<ref12>`: OPAQUE PROVENANCE REFERENCE, Person-data checks above).
 
