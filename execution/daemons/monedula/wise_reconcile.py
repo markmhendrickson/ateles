@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -84,6 +85,7 @@ def _utc_now() -> datetime:
 
 def read_transfer_status(
     token: str, transfer_id: int, transport: Callable[[str, str], Any],
+    expected_amount: Decimal | int | None = None,
 ) -> tuple[str, str]:
     """Return ``(current status, observation time)`` for one transfer read."""
     if not isinstance(transfer_id, int) or transfer_id <= 0:
@@ -92,7 +94,21 @@ def read_transfer_status(
     # than a read that was requested after it.
     observed_at = _utc_now().isoformat()
     body = transport(token, f"/v1/transfers/{transfer_id}")
-    return current_status(body, transfer_id), observed_at
+    status = current_status(body, transfer_id)
+    if status == "outgoing_payment_sent" and expected_amount is not None:
+        from handlers.payment_profile import parse_amount_eur
+
+        try:
+            if body.get("sourceCurrency") != "EUR" or body.get("targetCurrency") != "EUR":
+                raise ValueError("unexpected currency")
+            funded = body.get("sourceValue")
+            if isinstance(funded, float):
+                funded = str(funded)  # test transports may supply JSON-decoded floats
+            if parse_amount_eur(funded) != parse_amount_eur(expected_amount):
+                raise ValueError("funded amount differs from amount owed")
+        except (TypeError, ValueError) as exc:
+            raise TransferReadError("Wise funded amount does not match amount owed") from exc
+    return status, observed_at
 
 
 def next_check_at(confirmed_at: datetime, now: datetime) -> datetime | None:

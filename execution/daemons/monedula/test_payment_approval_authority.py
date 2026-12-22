@@ -206,7 +206,7 @@ def test_a_raised_record_notifies_the_operator_once(env, alerts):
     assert first["priority"] == "blocker"
     assert first["key"].endswith(neo.only["payment_key"])
     assert "yoga" in first["message"] and "2026-11-11" in first["message"]
-    assert "10 EUR" in first["message"] and neo.only["payment_key"][:12] in first["message"]
+    assert "10.00 EUR" in first["message"] and neo.only["payment_key"][:12] in first["message"]
     assert "coordinator" in first["message"]
 
 

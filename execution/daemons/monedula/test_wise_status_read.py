@@ -11,6 +11,7 @@ import logging
 import sys
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -38,13 +39,14 @@ def _without(field: str) -> dict:
 class Rail:
     """A pending, funded attempt plus a replaceable Wise response and clock."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                 amount: Decimal | int = 1) -> None:
         self.profile = PaymentProfile(
             prefix="SYNTHETIC",
             label="Synthetic",
             calendar_keywords=[],
             payment_type="wise",
-            amount_eur=1,
+            amount_eur=amount,
             one_off=True,
             due_date="2026-01-01",
             entity_id="synthetic-profile",
@@ -156,6 +158,32 @@ def test_sent_transfer_is_confirmed_end_to_end(rail):
     )
     assert rail.neotoma.entities["synthetic-task"]["status"] == "done"
     assert any("confirmed sent" in text for text in rail.alerts)
+
+
+def test_one_cent_short_stays_pending_and_notifies(tmp_path, monkeypatch):
+    rail = Rail(tmp_path, monkeypatch, Decimal("1.01"))
+    before = rail.path.read_bytes()
+    assert rail.tick() is False
+    assert rail.path.read_bytes() == before
+    assert rail.neotoma.posts == []
+    assert any("funded amount" in text and "do not pay again" in text
+               for text in rail.alerts)
+
+
+def test_exact_cents_funded_marks_done(tmp_path, monkeypatch):
+    rail = Rail(tmp_path, monkeypatch, Decimal("1.01"))
+    rail.body = {**transfer_body(SENT), "sourceValue": Decimal("1.01")}
+    assert rail.tick() is True
+    assert rail.row()["state"] == "done"
+    assert rail.neotoma.entities["synthetic-task"]["status"] == "done"
+
+
+@pytest.mark.parametrize("field", ["sourceCurrency", "targetCurrency"])
+def test_non_eur_transfer_cannot_be_marked_done(rail, field):
+    rail.body = {**transfer_body(SENT), field: "USD"}
+    assert rail.tick() is False
+    assert rail.row()["state"] == "funding_pending"
+    assert any("funded amount" in text for text in rail.alerts)
 
 
 def test_observation_is_stamped_before_the_request_is_sent(monkeypatch):

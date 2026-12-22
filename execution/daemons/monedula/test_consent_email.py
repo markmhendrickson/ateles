@@ -2554,8 +2554,8 @@ def test_multi_item_request_gives_each_item_its_accepted_form():
     assert cal_form == f"ATTENDED {cal_marker}   or   SKIP {cal_marker}"
     assert one_form == f"APPROVE {one_marker}   or   SKIP {one_marker}"
     lines = body.splitlines()
-    assert lines[lines.index("Studio Example (EUR 60):") + 1].strip() == cal_form
-    assert lines[lines.index("Invoice Example (EUR 25):") + 1].strip() == one_form
+    assert lines[lines.index("Studio Example (EUR 60.00):") + 1].strip() == cal_form
+    assert lines[lines.index("Invoice Example (EUR 25.00):") + 1].strip() == one_form
     assert f"APPROVE {cal_marker}" not in body
     assert f"ATTENDED {one_marker}" not in body
     assert "calendar need ATTENDED" in body and "one-off payments need APPROVE" in body

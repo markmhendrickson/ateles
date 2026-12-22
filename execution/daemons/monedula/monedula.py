@@ -2111,12 +2111,20 @@ def _reconcile_wise_entries(handlers: list) -> bool:
             )
             continue
         try:
-            status, occurred_at = read_transfer_status(token, transfer_id, _wise_get)
+            live_handler = wise_handlers.get(entry.get("profile_entity_id"))
+            status, occurred_at = read_transfer_status(
+                token, transfer_id, _wise_get,
+                live_handler.profile.amount_eur if live_handler is not None else None,
+            )
             recorded = payment_journal.load(path)["obligations"][obligation]
             relation = compare_observation(
                 status, occurred_at, recorded.get("last_status"),
                 recorded.get("last_occurred_at"),
             )
+            if (status == "outgoing_payment_sent" and relation == "later"
+                    and recorded.get("state") != payment_journal.STATE_DONE
+                    and live_handler is None):
+                raise TransferReadError("Wise amount cannot be checked without its profile")
             if relation == "earlier":
                 _warn_wise_read_out_of_order(obligation)
                 clean = False
@@ -2136,7 +2144,7 @@ def _reconcile_wise_entries(handlers: list) -> bool:
             log.error("Wise transfer read failed for %s: %s", obligation[:12], type(exc).__name__)
             clean = False
             detail = (
-                "status response was not usable; outcome unknown; do not pay again."
+                "status response was not usable or funded amount did not match; outcome unknown; do not pay again."
                 if isinstance(exc, TransferReadError)
                 else "read failed; outcome unknown; do not pay again."
             )

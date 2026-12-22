@@ -8,6 +8,7 @@ import sys
 import json
 import time
 import copy
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,6 +24,31 @@ from test_payment_approval import env as approval_env  # noqa: E402,F401
 from test_payment_approval_authority import _approve  # noqa: E402
 from test_telegram_gate import sent_messages, _install_handlers  # noqa: E402,F401
 from test_session_payments import _event, world  # noqa: E402,F401
+
+
+@pytest.mark.parametrize("amount,wire_amount", [
+    (Decimal("80.00"), "80"),
+    (Decimal("100.04"), "100.04"),
+    (Decimal("33.33"), "33.33"),
+    (Decimal("1153.30"), "1153.30"),
+])
+def test_quote_json_sends_exact_numeric_amount(monkeypatch, amount, wire_amount):
+    import io
+    import urllib.request
+
+    sent = []
+
+    def post(request, timeout):
+        sent.append(request.data)
+        return io.BytesIO(b'{"id":"synthetic-quote"}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", post)
+    assert wise._create_quote("synthetic-token", 1, amount) == "synthetic-quote"
+    expected = json.dumps({
+        "sourceCurrency": "EUR", "targetCurrency": "EUR",
+        "sourceAmount": 0, "profile": 1, "payOut": "BANK_TRANSFER",
+    }).replace('"sourceAmount": 0', f'"sourceAmount": {wire_amount}').encode()
+    assert sent == [expected]
 
 
 def _read_at(monkeypatch, stamp: str) -> None:
@@ -1329,7 +1355,9 @@ def test_default_approval_pending_then_confirmed_updates_session_once(
 
     monkeypatch.setattr(wise, "_create_transfer", create)
     monkeypatch.setattr(wise, "_fund_transfer", fund)
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
+        **transfer_body("outgoing_payment_sent"), "sourceValue": 10.0,
+    })
     effects = []
     alerts = []
     import monedula

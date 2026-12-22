@@ -219,6 +219,23 @@ def payee_display_name(handler: Any) -> str:
     )
 
 
+def _exact_amount(value: Any) -> str:
+    from handlers.payment_profile import parse_amount_eur
+
+    try:
+        return str(parse_amount_eur(value))
+    except (TypeError, ValueError) as exc:
+        raise ApprovalError("payment amount is malformed; payment held") from exc
+
+
+def _amount_matches(stored: Any, expected: str) -> bool:
+    # Older pending approvals stored integral EUR as an integer. Only that
+    # legacy form may compare equal to the exact two-place representation.
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        return expected == f"{stored}.00"
+    return isinstance(stored, str) and stored == expected
+
+
 def expected_fields(item: Any) -> dict[str, Any]:
     """The bound fields of the payment ``item`` would make right now, taken
     from the live handler (the same source ``execute`` pays from)."""
@@ -235,7 +252,7 @@ def expected_fields(item: Any) -> dict[str, Any]:
         "handler": str(item.handler_name),
         "session": str(item.match_id or item.payment_date),
         "session_date": str(item.payment_date),
-        "amount": int(item.amount_eur),
+        "amount": _exact_amount(item.amount_eur),
         "currency": CURRENCY,
         "rail": rail,
         "payee_display_name": payee_display_name(handler),
@@ -417,7 +434,8 @@ def raise_request(item: Any) -> dict:
     if back is None:
         raise ApprovalError("payment_approval did not read back after write")
     for name, want in fields.items():
-        if back.get(name) != want:
+        if not (_amount_matches(back.get(name), want) if name == "amount"
+                else back.get(name) == want):
             raise ApprovalError(f"payment_approval field {name!r} did not persist")
     if back.get("status") != STATUS_AWAITING:
         raise ApprovalError("payment_approval did not read back as awaiting_operator")
@@ -450,11 +468,15 @@ def judge(item: Any, entity: dict, parse_reply: Callable[[str | None, list[str]]
     if auth_status == STATUS_REJECTED:
         return Verdict("skipped", "rejected")
 
-    want = expected_fields(item)
+    try:
+        want = expected_fields(item)
+    except ApprovalError:
+        return Verdict("blocked", "payment amount is malformed")
     if record.get(KEY_FIELD) != str(item.obligation):
         return Verdict("blocked", "record is for a different payment")
     for name in BOUND_FIELDS:
-        if record.get(name) != want[name]:
+        if not (_amount_matches(record.get(name), want[name]) if name == "amount"
+                else record.get(name) == want[name]):
             return Verdict("blocked", f"approval does not match the payment ({name})")
 
     if not isinstance(answer, str) or not answer.strip():
