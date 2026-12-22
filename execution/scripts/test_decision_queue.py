@@ -182,6 +182,15 @@ def klass(b, t, newer=False):
             dq.LIVE_EFFECT,
         ),
         (
+            brief(
+                reason=UNSCORED_HIGH,
+                blast_radius="high",
+                plan_summary="Action: outbound_message.",
+            ),
+            task(blocked_reason=UNSCORED_HIGH),
+            dq.LIVE_EFFECT,
+        ),
+        (
             brief(),
             task(title="Decide the retention rule for call transcripts"),
             dq.LIVE_ASKS_FOR_DECISION,
@@ -452,6 +461,7 @@ def test_effect_action_types_match_the_gates_own_high_blast_set():
     outward = {
         "payment",
         "send_external_comms",
+        "outbound_message",
         "publish",
         "release",
         "delete_entity_or_data",
