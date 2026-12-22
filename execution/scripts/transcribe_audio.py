@@ -3249,14 +3249,17 @@ _TRANSCRIPTION_REQUIRED_FIELDS = (
 )
 
 
-# The payload itself. A store whose transcript cannot be read back has not
-# landed, so this is verified even if the schema lookup says it is undeclared —
-# an undeclared transcript is a broken schema, not a field to skip.
-_TRANSCRIPTION_ALWAYS_VERIFIED_FIELDS = ("transcription_text",)
+# A store whose transcript or audio identity cannot be read back has not
+# landed, even if the schema lookup says those fields are undeclared.
+_TRANSCRIPTION_ALWAYS_VERIFIED_FIELDS = ("transcription_text", "audio_content_sha256")
 
 # Recorded when the audio is too large for the remote transport and the
 # transcription is stored without it. Read back like any other field it sets.
 _ATTACHMENT_STATUS_FIELDS = ("audio_attachment_status", "audio_attachment_note")
+_AUDIO_RECORD_FIELDS = (
+    "audio_retention", "audio_retention_reason", "audio_retention_locator",
+    "audio_hash_unavailable_reason",
+)
 
 
 def _declared_transcription_fields() -> set[str] | None:
@@ -3288,16 +3291,18 @@ def _fields_to_verify(expected: dict, declared: set[str] | None) -> list[str]:
 
     With the schema known, a required field the schema does not declare is
     reported on stderr (it was stored, but only as a raw fragment) and skipped;
-    the transcript itself is always verified.
+    transcript text, audio identity, and retention are always verified.
     """
-    wanted = list(_TRANSCRIPTION_REQUIRED_FIELDS) + [
-        field for field in _ATTACHMENT_STATUS_FIELDS if field in expected
-    ]
+    wanted = [field for field in _TRANSCRIPTION_REQUIRED_FIELDS
+              if field != "audio_content_sha256" or expected.get(field)]
+    wanted.extend(field for field in (*_ATTACHMENT_STATUS_FIELDS, *_AUDIO_RECORD_FIELDS)
+                  if field in expected)
     if declared is None:
         return wanted
     undeclared = [
         field for field in wanted
         if field not in declared and field not in _TRANSCRIPTION_ALWAYS_VERIFIED_FIELDS
+        and field not in _AUDIO_RECORD_FIELDS
     ]
     if undeclared:
         print(
@@ -3608,6 +3613,7 @@ def _recover_prior_transcription_write(
 # src/cli/index.ts, MAX_UPLOADABLE_BYTES). A file over it can never be attached
 # over the hosted transport, so retrying only repeats the refusal.
 _DEFAULT_REMOTE_UPLOAD_MAX_BYTES = int(10 * 1024 * 1024 * 0.72)
+_MAX_RETAINED_AUDIO_BYTES = 1024 * 1024
 
 
 def _remote_upload_max_bytes() -> int:
@@ -3733,6 +3739,14 @@ def save_transcription(
     Returns:
         Dictionary with saved transcription metadata including ``entity_id``
     """
+    transcript = transcription_result.get("transcription_text")
+    duration = _json_safe_float(transcription_result.get("audio_duration_seconds"))
+    if not isinstance(transcript, str) or not transcript.strip():
+        raise RuntimeError("Transcription ingestion incomplete: full transcript text unavailable")
+    if duration is not None and duration > 30 and len(transcript.strip()) < 40:
+        print("refusing transcription store: text shorter than 40 characters for audio longer than 30 seconds", file=sys.stderr, flush=True)
+        raise RuntimeError("Transcription ingestion incomplete: text shorter than 40 characters for long audio")
+
     if not _neotoma_cli_available():
         raise RuntimeError(
             "Configured Neotoma CLI runtime unavailable; check NEOTOMA_CLI_SCRIPT "
@@ -3766,31 +3780,28 @@ def save_transcription(
         audio_file_path_rel = str(audio_path)
 
     title = f"Transcription — {audio_path.name}"
-    duration = _json_safe_float(transcription_result.get("audio_duration_seconds"))
     file_present = resolved_audio.is_file()
     extras = dict(extra_entity_fields or {})
 
-    # File-backed stores fail closed when the audio is missing. Metadata-only
-    # imports (attach_audio_file=False) may supply size/hash from the result.
-    if attach_audio_file and not file_present:
-        raise RuntimeError("Transcription ingestion incomplete: audio file missing")
+    # A missing recording may still leave a complete transcript and size.
+    # A caller requiring the attachment must fail before any metadata store.
+    if attach_audio_file and not file_present and require_audio_attachment:
+        raise RuntimeError("ERR_AUDIO_ATTACHMENT_REQUIRED: audio file missing")
     if require_audio_attachment and not attach_audio_file:
         raise RuntimeError("ERR_AUDIO_ATTACHMENT_REQUIRED: metadata-only storage is not accepted")
 
-    content_hash = _audio_content_hash(audio_path) if file_present else None
-    if not content_hash:
+    content_hash, hash_reason = _audio_content_hash_or_reason(audio_path)
+    if not content_hash and not file_present:
         content_hash = (
             transcription_result.get("audio_content_sha256")
             or extras.get("audio_content_sha256")
         )
+    if content_hash:
+        hash_reason = None
     if file_present:
         try:
             size_i = int(audio_path.stat().st_size)
-        except OSError as exc:
-            if attach_audio_file:
-                raise RuntimeError(
-                    "Transcription ingestion incomplete: audio file unreadable"
-                ) from exc
+        except OSError:
             size_i = transcription_result.get("file_size_bytes", extras.get("file_size_bytes"))
     else:
         size_i = transcription_result.get("file_size_bytes", extras.get("file_size_bytes"))
@@ -3842,8 +3853,8 @@ def save_transcription(
     entity["original_source_file"] = original_source_file or audio_path.name
     entity["transcription_text"] = transcription_result["transcription_text"]
     entity["data_source"] = data_source
-    if not entity["audio_content_sha256"]:
-        raise RuntimeError("Transcription ingestion incomplete: audio hash unavailable")
+    if not content_hash:
+        entity["audio_hash_unavailable_reason"] = hash_reason or "audio_bytes_unavailable"
     attachment_requested = attach_audio_file
 
     # Refuse a requested attachment above the caller limit before writing metadata.
@@ -3853,7 +3864,17 @@ def save_transcription(
             "NEOTOMA_MAX_TRANSCRIPTION_WAV_BYTES", str(2 * 1024 * 1024 * 1024 - 1024)
         )
     )
-    attach_wav = bool(attach_audio_file and file_present)
+    attach_wav = bool(attach_audio_file and file_present and content_hash)
+    if attach_audio_file and not file_present:
+        attachment_requested = False
+        entity["audio_attachment_status"] = "omitted_audio_missing"
+        entity["audio_attachment_note"] = "audio file unavailable at store time"
+    if attach_audio_file and not attach_wav and file_present:
+        if require_audio_attachment:
+            raise RuntimeError("ERR_AUDIO_ATTACHMENT_REQUIRED: audio bytes unreadable")
+        attachment_requested = False
+        entity["audio_attachment_status"] = "omitted_audio_unreadable"
+        entity["audio_attachment_note"] = "audio bytes could not be read for hashing"
     if attach_wav:
         try:
             wav_bytes = resolved_audio.stat().st_size
@@ -3862,6 +3883,13 @@ def save_transcription(
                 "Transcription ingestion incomplete: audio file unreadable"
             )
         else:
+            if wav_bytes > _MAX_RETAINED_AUDIO_BYTES:
+                if require_audio_attachment:
+                    raise RuntimeError("ERR_AUDIO_ATTACHMENT_REQUIRED: audio exceeds retention limit")
+                attach_wav = False
+                attachment_requested = False
+                entity["audio_attachment_status"] = "omitted_retention_policy"
+                entity["audio_attachment_note"] = "audio exceeds the 1 MiB retention limit"
             if wav_bytes > max_wav_attach:
                 raise RuntimeError(
                     "Transcription ingestion incomplete: requested audio exceeds attachment limit"
@@ -3894,6 +3922,31 @@ def save_transcription(
                     file=sys.stderr,
                     flush=True,
                 )
+
+    if attach_wav:
+        entity["audio_retention"] = "neotoma_source"
+        entity["audio_retention_locator"] = f"sha256:{content_hash}"
+    else:
+        entity["audio_retention"] = "not_kept"
+        entity["audio_retention_reason"] = (
+            "exceeds_remote_upload_limit" if entity.get("audio_attachment_status") == "omitted_exceeds_remote_upload_limit"
+            else "exceeds_retention_limit" if entity.get("audio_attachment_status") == "omitted_retention_policy"
+            else "audio_unreadable" if entity.get("audio_attachment_status") == "omitted_audio_unreadable"
+            else "audio_missing" if entity.get("audio_attachment_status") == "omitted_audio_missing"
+            else "metadata_only_requested"
+        )
+
+    declared_fields = _declared_transcription_fields()
+    if declared_fields is not None:
+        essential = {"transcription_text", "audio_retention"}
+        essential.add("audio_content_sha256" if content_hash else "audio_hash_unavailable_reason")
+        essential.add("audio_retention_locator" if attach_wav else "audio_retention_reason")
+        missing_schema = essential - declared_fields
+        if missing_schema:
+            raise RuntimeError(
+                "Transcription ingestion incomplete: schema does not declare "
+                + ", ".join(sorted(missing_schema))
+            )
 
     idem = idempotency_key or _transcription_idempotency_key(audio_path)
     file_idem = file_idempotency_key or _transcription_file_idempotency_key(audio_path)
@@ -3967,7 +4020,7 @@ def save_transcription(
         if not require_exact_result:
             _verify_transcription_storage(
                 entity_id, entity, source_id if attach_wav else None,
-                declared_fields=_declared_transcription_fields(),
+                declared_fields=declared_fields,
             )
     elif proc.returncode != 0 or not raw:
         err = (proc.stderr or "").strip() or raw or f"exit {proc.returncode}"
@@ -4009,7 +4062,7 @@ def save_transcription(
         if not require_exact_result:
             _verify_transcription_storage(
                 entity_id, entity, source_id if attach_wav else None,
-                declared_fields=_declared_transcription_fields(),
+                declared_fields=declared_fields,
             )
     if require_exact_result and verified_result is None:
         verified_result = _verify_exact_transcription_storage(
