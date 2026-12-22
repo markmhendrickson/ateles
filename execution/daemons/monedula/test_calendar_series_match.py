@@ -736,6 +736,8 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     _env_profile(monkeypatch)
     bad = _profile(payment_type="btc", btc_address="synthetic-address")
     bad["snapshot"]["label"] = "Bad profile"
+    if field == "due_date":
+        bad["snapshot"]["calendar_keywords"] = []
     bad["snapshot"][field] = value
     good = _profile(payment_type="btc", btc_address="synthetic-address")
     good["snapshot"]["label"] = "Good profile"
@@ -987,7 +989,8 @@ def test_post_payment_archives_only_a_genuinely_one_off_profile(stored, archived
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     _env_profile(monkeypatch)
-    entity = _profile(payment_type="wise", calendar_recurring_event_id=SERIES)
+    entity = (_profile(payment_type="wise", calendar_keywords=[], due_date="2026-11-24")
+              if archived else _profile(payment_type="wise", calendar_recurring_event_id=SERIES))
     if stored is not None:
         entity["snapshot"]["one_off"] = stored
     _serve(monkeypatch, {"entities": [entity]})
@@ -1001,6 +1004,26 @@ def test_post_payment_archives_only_a_genuinely_one_off_profile(stored, archived
     monkeypatch.setattr(wise_transfer, "_find_next_event_due_date", lambda profile: None)
     wise_transfer._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
     assert bool(closed) is archived
+
+
+def test_calendar_profile_with_bad_due_date_is_not_archived_as_one_off(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    entity = _profile(payment_type="wise", calendar_keywords=["movement"],
+                      due_date="not-a-date", one_off=True)
+    _serve(monkeypatch, {"entities": [entity]})
+    stranded = []
+    (profile,) = load_profiles_from_neotoma(stranded)
+    assert stranded == [] and profile.due_date == ""
+
+    closed = []
+    monkeypatch.setattr(wise_transfer, "_find_task_id", lambda profile: "ent_synthetic_task")
+    monkeypatch.setattr(wise_transfer.task_writes, "make_client", lambda: (_InertClient(), "base"))
+    monkeypatch.setattr(wise_transfer.task_writes, "append_note", lambda *a, **k: True)
+    monkeypatch.setattr(wise_transfer, "_close_one_off", lambda *a, **k: closed.append(a))
+    monkeypatch.setattr(wise_transfer, "_find_next_event_due_date", lambda profile: None)
+    wise_transfer._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
+    assert closed == []
 
 
 @pytest.mark.parametrize("stored", ["yes", "0", 1, ["x"]])
