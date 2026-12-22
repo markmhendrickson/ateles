@@ -43,6 +43,7 @@ Environment variables:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -51,6 +52,8 @@ import subprocess
 import sys
 import tempfile
 from datetime import UTC, datetime
+from email.utils import parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 # ── Path bootstrap ────────────────────────────────────────────────────────────
@@ -402,18 +405,129 @@ def _save_state(state: dict) -> bool:
 # ── Gmail poll via gws CLI ────────────────────────────────────────────────────
 
 
+class _PlainText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"br", "p", "div", "li"}:
+            self.chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        self.chunks.append(data)
+
+
+def _iso_date(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        return (
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except ValueError:
+        try:
+            return parsedate_to_datetime(value).astimezone(UTC).isoformat().replace("+00:00", "Z")
+        except (TypeError, ValueError, IndexError):
+            return ""
+
+
+def _fetch_message_detail(message_id: str) -> dict | None:
+    """Fetch one full Gmail message; failure must not discard the triage row."""
+    try:
+        result = subprocess.run(
+            ["gws", "gmail", "users", "messages", "get", "--params",
+             json.dumps({"userId": "me", "id": message_id, "format": "full"})],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            log.warning(
+                f"[{DAEMON_NAME}] detail fetch failed for {message_id} "
+                f"(rc={result.returncode})"
+            )
+            return None
+        data = json.loads(_strip_keyring_preamble(result.stdout))
+        if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+            raise ValueError("missing Gmail payload")
+        return data
+    except Exception as exc:  # noqa: BLE001 — one bad detail cannot stop the poll
+        log.warning(
+            f"[{DAEMON_NAME}] detail fetch failed for {message_id}: "
+            f"{type(exc).__name__}"
+        )
+        return None
+
+
+def _detail_fields(detail: dict) -> dict:
+    payload = detail["payload"]
+    headers = {h.get("name", "").lower(): h.get("value", "")
+               for h in payload.get("headers", []) if isinstance(h, dict)}
+    plain = ""
+    html = ""
+    has_html = False
+    filenames: list[str] = []
+
+    def visit(part: dict) -> None:
+        nonlocal plain, html, has_html
+        filename = part.get("filename")
+        if filename:
+            filenames.append(filename)
+        mime_type = part.get("mimeType")
+        if mime_type == "text/html":
+            has_html = True
+        encoded = (part.get("body") or {}).get("data", "")
+        if encoded and mime_type in {"text/plain", "text/html"}:
+            decoded = base64.urlsafe_b64decode(
+                encoded + "=" * (-len(encoded) % 4)
+            ).decode("utf-8", "replace")
+            if mime_type == "text/plain" and not plain:
+                plain = decoded
+            elif mime_type == "text/html" and not html:
+                html = decoded
+        for child in part.get("parts", []):
+            if isinstance(child, dict):
+                visit(child)
+
+    visit(payload)
+    if not plain and html:
+        parser = _PlainText()
+        parser.feed(html)
+        plain = "".join(parser.chunks).strip()
+    received_at = ""
+    if detail.get("internalDate"):
+        received_at = (
+            datetime.fromtimestamp(int(detail["internalDate"]) / 1000, UTC)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    return {
+        "thread_id": detail.get("threadId", ""),
+        "sender": headers.get("from", ""),
+        "to_address": parseaddr(headers.get("to", ""))[1],
+        "body_text": plain,
+        "sent_at": _iso_date(headers.get("date", "")),
+        "received_at": received_at,
+        "attachment_filenames": filenames,
+        "has_html": has_html,
+        "in_reply_to": headers.get("in-reply-to", ""),
+        "language": headers.get("content-language", ""),
+    }
+
+
 def _poll_gmail_messages(max_count: int) -> list[dict]:
     """
     Poll Gmail for unread messages in INBOX using the `gws gmail` CLI.
 
-    Returns a list of dicts with: id, sender, subject, snippet, date_iso.
+    Returns internal message dicts with identity, headers, body and attachments.
 
     Uses `gws gmail +triage --format json`, which can return an array of
     rows or an object containing `messages`. Rows include id, from, subject,
     and date.
 
-    Fields are normalised to the internal shape:
-      id, sender (from "from"), subject, snippet (empty), date_iso (from "date").
+    Each row is enriched with a full message fetch. Failed detail fetches leave
+    the triage row available for storage with its pointer and an empty body.
     """
     try:
         result = subprocess.run(
@@ -453,16 +567,31 @@ def _poll_gmail_messages(max_count: int) -> list[dict]:
         # Normalise field names to internal shape
         messages = []
         for msg in raw_messages:
-            messages.append(
-                {
-                    "id": msg.get("id", ""),
-                    "sender": msg.get("from", ""),
-                    "subject": msg.get("subject", "(no subject)"),
-                    "snippet": "",  # +triage does not expose snippet
-                    "date_iso": msg.get("date", ""),
-                    "labels": msg.get("labels", []),
-                }
-            )
+            message = {
+                "id": msg.get("id", ""),
+                "sender": msg.get("from", ""),
+                "subject": msg.get("subject", "(no subject)"),
+                "snippet": "",  # +triage does not expose snippet
+                "date_iso": _iso_date(msg.get("date", "")),
+                "labels": msg.get("labels", []),
+                "body_text": "",
+            }
+            if message["id"]:
+                detail = _fetch_message_detail(message["id"])
+                if detail is not None:
+                    try:
+                        fields = _detail_fields(detail)
+                        if not fields["sender"]:
+                            fields["sender"] = message["sender"]
+                        message.update(fields)
+                        if fields["received_at"]:
+                            message["date_iso"] = fields["received_at"]
+                    except Exception as exc:  # noqa: BLE001 — keep the pointer
+                        log.warning(
+                            f"[{DAEMON_NAME}] detail decode failed for "
+                            f"{message['id']}: {type(exc).__name__}"
+                        )
+            messages.append(message)
         return messages
 
     except FileNotFoundError:
@@ -643,14 +772,32 @@ async def _store_email_entity(message: dict) -> str | None:
                 # was carried over unchanged and nothing failed loudly.)
                 "entity_type": "email_message",
                 "canonical_name": f"email_message:gmail:{msg_id}",
-                "message_id": message.get("id", ""),
-                "sender": message.get("sender", ""),
+                "gmail_message_id": message.get("id", ""),
+                "gmail_thread_id": message.get("thread_id", ""),
+                "from_address": parseaddr(message.get("sender", ""))[1],
+                "from_name": parseaddr(message.get("sender", ""))[0],
+                "to_address": message.get("to_address", ""),
                 "subject": message.get("subject", ""),
-                "snippet": message.get("snippet", ""),
-                "date": message.get("date_iso", ""),
-                "labels": message.get("labels", []),
-                "classification": message.get("classification", "informational"),
-                "source": "gmail",
+                "body_text": message.get("body_text", ""),
+                "body_excerpt": message.get("body_excerpt", "")
+                or message.get("body_text", "").split("\n", 1)[0][:200],
+                "received_at": _iso_date(
+                    message.get("received_at", "") or message.get("date_iso", "")
+                ),
+                "sent_at": _iso_date(message.get("sent_at", "")),
+                "category": message.get("classification", "informational"),
+                "attachment_filenames": message.get("attachment_filenames", []),
+                "attachment_count": len(message.get("attachment_filenames", [])),
+                "has_attachments": bool(message.get("attachment_filenames", [])),
+                "has_html": message.get("has_html", False),
+                "in_reply_to": message.get("in_reply_to", ""),
+                "language": message.get("language", ""),
+                "summary": message.get("summary", ""),
+                "mailbox": "gmail",
+                **(
+                    {"notes": "labels: " + ", ".join(message["labels"])}
+                    if message.get("labels") else {}
+                ),
             }
         ],
         "idempotency_key": f"turdus-email-{msg_id}",
