@@ -67,6 +67,10 @@ log = logging.getLogger(__name__)
 _WISE_LEGAL_TYPES = {"PRIVATE", "BUSINESS"}
 
 
+class _JsonFraction(Decimal):
+    """Keep the source notation of a fractional JSON number for amount validation."""
+
+
 @dataclass
 class PaymentProfile:
     prefix: str  # env var prefix, e.g. "THERAPY"
@@ -146,8 +150,14 @@ def parse_amount_eur(raw: Any) -> Decimal:
     """Parse plain, positive EUR notation exactly, with at most two decimals."""
     if isinstance(raw, bool):
         raise TypeError("amount_eur must be a number, not a boolean")
-    # A float has already lost its source literal's precision. The Neotoma
-    # response decoder supplies Decimal for JSON fractional numbers instead.
+    if isinstance(raw, _JsonFraction):
+        # A JSON number with a decimal point is float notation, even when its
+        # digits happen to be exactly representable. Require stored cents as text.
+        if -raw.as_tuple().exponent > 2:
+            raise ValueError("amount_eur has more than two decimal places")
+        raise TypeError("amount_eur must be plain decimal notation")
+    # A Python float has already lost its source literal's precision. The
+    # Neotoma decoder marks JSON fractional numbers separately above.
     if not isinstance(raw, (str, int, Decimal)):
         raise TypeError("amount_eur must be a number")
     text = str(raw)
@@ -336,7 +346,7 @@ def load_profiles_from_neotoma(
 
         def _fetch():
             with urllib.request.urlopen(req, timeout=NEOTOMA_TIMEOUT_SEC) as resp:
-                return json.loads(resp.read(), parse_float=Decimal)
+                return json.loads(resp.read(), parse_float=_JsonFraction)
 
         data = call_with_retry(_fetch, "Neotoma payment_profile fetch")
     except urllib.error.HTTPError as exc:

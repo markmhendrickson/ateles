@@ -114,7 +114,7 @@ def test_non_positive_amount_is_recorded_as_stranded(monkeypatch):
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("80", 80), ("80.00", 80), (80, 80), (80.0, 80),
+    ("80", 80), ("80.00", 80), (80, 80),
 ])
 def test_whole_euro_neotoma_amounts_load(monkeypatch, raw, expected):
     _serve(monkeypatch, {"entities": [_profile(amount_eur=raw)]})
@@ -122,6 +122,13 @@ def test_whole_euro_neotoma_amounts_load(monkeypatch, raw, expected):
     profiles = load_profiles_from_neotoma(strandings)
     assert [profile.amount_eur for profile in profiles] == [expected]
     assert strandings == []
+
+
+def test_float_neotoma_amount_is_stranded(monkeypatch):
+    _serve(monkeypatch, {"entities": [_profile(amount_eur=80.0)]})
+    strandings: list = []
+    assert load_profiles_from_neotoma(strandings) == []
+    assert [stranding.reason for stranding in strandings] == [REASON_BAD_AMOUNT]
 
 
 def test_json_decimal_recipient_id_remains_accepted(monkeypatch):
