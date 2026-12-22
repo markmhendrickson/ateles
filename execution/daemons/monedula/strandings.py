@@ -146,6 +146,7 @@ REASON_BAD_AMOUNT = "invalid_amount"
 REASON_BAD_LEGAL_TYPE = "invalid_wise_legal_type"
 REASON_BAD_RECIPIENT_ID = "invalid_wise_recipient_id"
 REASON_BAD_CALENDAR_SERIES_ID = "invalid_calendar_series_id"
+REASON_BAD_DUE_DATE = "invalid_due_date"
 REASON_MALFORMED_PROFILE = "malformed_profile"
 # Not a per-profile defect: the whole profile fetch failed, so *every* profile
 # is stranded and the daemon cannot even enumerate them. Logged 1,753 times as
@@ -448,9 +449,10 @@ def _alert_text(fresh: list[Stranding], outcomes: dict[str, str], streak: int) -
         )
     if profiles:
         labels = ", ".join(s.label for s in profiles)
+        corrections = " ".join(f"{s.label}: {s.detail}" for s in profiles)
         stories.append(
             f"monedula: payment_profiles_stranded — {len(profiles)} profile(s) "
-            f"STRANDED and cannot be paid — {labels}."
+            f"STRANDED and cannot be paid — {labels}. {corrections}"
         )
     by = {k: [s for s in fresh if outcomes.get(s.key) == k] for k in (
         OUTCOME_CONFIRMED, OUTCOME_NOT_STORED, OUTCOME_UNCONFIRMED, OUTCOME_DEFERRED)}

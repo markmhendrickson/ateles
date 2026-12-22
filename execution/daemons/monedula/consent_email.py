@@ -400,10 +400,10 @@ def build_pending_items(
     the request generation, so it approves nothing else."""
     items: list[PendingItem] = []
     for handler, matches in triggered:
-        label, amount, is_calendar = _profile_fields(handler)
+        label, amount, profile_is_calendar = _profile_fields(handler)
         match_list = matches or [None]
         profile = getattr(handler, "profile", None)
-        if getattr(profile, "calendar_recurring_event_id", ""):
+        if profile_is_calendar and getattr(profile, "calendar_recurring_event_id", ""):
             match_list = [
                 m for m in match_list
                 if isinstance(m, dict) and isinstance(m.get("event"), dict)
@@ -411,6 +411,14 @@ def build_pending_items(
             ]
         multi = len(match_list) > 1
         for idx, match in enumerate(match_list):
+            # The handler's match identifies the trigger. Keep the profile value
+            # only for older handlers whose match has no explicit shape.
+            is_calendar = profile_is_calendar
+            if isinstance(match, dict):
+                if isinstance(match.get("event"), dict):
+                    is_calendar = True
+                elif match.get("trigger") == "due_date":
+                    is_calendar = False
             # A real calendar event id always identifies the session, so the
             # obligation is the same on every tick however many sessions the
             # handler matched and whenever the tick runs.

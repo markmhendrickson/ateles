@@ -1910,7 +1910,8 @@ def _apply_confirmed_wise_effects(path: Path, obligation: str, entry: dict, hand
         and bool(entry.get("payment_date"))
         and profile.entity_id == entry["profile_entity_id"]
         and profile.neotoma_task_id == entry["task_id"]
-        and (not profile.one_off or profile.due_date == entry["payment_date"])
+        and (not profile.one_off or profile.calendar_keywords
+             or profile.due_date == entry["payment_date"])
         and obligation_key(handler, entry["payment_date"],
                            "" if entry.get("match_id") == entry["payment_date"]
                            else entry.get("match_id", ""))

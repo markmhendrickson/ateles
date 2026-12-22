@@ -160,6 +160,50 @@ def test_unset_series_loads_as_keyword_only(rail, value, monkeypatch):
     assert _load_profile("TEST").calendar_recurring_event_id == ""
 
 
+@pytest.mark.parametrize("rail,handler_type", [("btc", BtcTransferHandler), ("wise", WiseTransferHandler)])
+def test_calendar_profile_with_null_due_date_still_loads_and_matches_event(
+    rail, handler_type, monkeypatch,
+):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(
+        payment_type=rail, calendar_keywords=["movement"], due_date=None,
+        one_off=True,
+    )]})
+    strandings = []
+    profiles = load_profiles_from_neotoma(strandings)
+    assert len(profiles) == 1 and strandings == []
+    assert profiles[0].due_date == ""
+    assert len(handler_type(profiles[0]).matches([_session("instance")])) == 1
+
+
+@pytest.mark.parametrize("rail,handler_type", [("btc", BtcTransferHandler), ("wise", WiseTransferHandler)])
+def test_calendar_profile_with_invalid_unused_due_date_loads_on_both_sources(
+    rail, handler_type, monkeypatch,
+):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(
+        payment_type=rail, calendar_keywords=["movement"],
+        due_date="not-a-date", one_off=True,
+    )]})
+    strandings = []
+    (profile,) = load_profiles_from_neotoma(strandings)
+    assert strandings == [] and profile.due_date == ""
+    assert len(handler_type(profile).matches([_session("instance")])) == 1
+
+    monkeypatch.setenv("TEST_CALENDAR_KEYWORDS", "movement")
+    monkeypatch.setenv("TEST_PAYMENT_TYPE", rail)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "10")
+    monkeypatch.setenv("TEST_ONE_OFF", "1")
+    monkeypatch.setenv("TEST_DUE_DATE", "not-a-date")
+    env_strandings = []
+    env_profile = _load_profile("TEST", env_strandings)
+    assert env_profile is not None and env_strandings == []
+    assert env_profile.due_date == ""
+    assert len(handler_type(env_profile).matches([_session("instance")])) == 1
+
+
 @pytest.mark.parametrize("handler_type,rail", RAILS)
 @pytest.mark.parametrize("field,value", [
     ("id", " " + SERIES), ("id", SERIES + " "),
@@ -682,13 +726,18 @@ def test_empty_read_from_a_configured_source_is_reported_and_marks_the_load_degr
 def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, value, monkeypatch):
     """A malformed field raises nowhere: that one profile is held with its own stranding, a healthy
     sibling still loads, and no process-settings profile is used."""
-    from strandings import REASON_FETCH_FAILED, REASON_FETCH_REJECTED, REASON_MALFORMED_PROFILE
+    from strandings import (
+        REASON_BAD_DUE_DATE, REASON_FETCH_FAILED, REASON_FETCH_REJECTED,
+        REASON_MALFORMED_PROFILE,
+    )
 
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     _env_profile(monkeypatch)
     bad = _profile(payment_type="btc", btc_address="synthetic-address")
     bad["snapshot"]["label"] = "Bad profile"
+    if field == "due_date":
+        bad["snapshot"]["calendar_keywords"] = []
     bad["snapshot"][field] = value
     good = _profile(payment_type="btc", btc_address="synthetic-address")
     good["snapshot"]["label"] = "Good profile"
@@ -698,7 +747,11 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     assert [p.label for p in profiles] == ["Good profile"]
     assert len(stranded) == 1 and stranded[0].reason in (
         REASON_MALFORMED_PROFILE, "invalid_amount", "invalid_wise_recipient_id",
-        "unknown_payment_type", "invalid_wise_legal_type")
+        "unknown_payment_type", "invalid_wise_legal_type", REASON_BAD_DUE_DATE)
+    if field == "due_date":
+        assert stranded[0].reason == REASON_BAD_DUE_DATE and (
+            "Correct the profile due_date" in stranded[0].detail
+        )
     assert stranded[0].reason not in (REASON_FETCH_FAILED, REASON_FETCH_REJECTED)
     assert monedula._profile_load_degraded(profiles, stranded) is False
 
@@ -765,6 +818,14 @@ def test_text_fields_read_missing_null_and_text_values_as_text(name):
     assert _text_field({name: None}, name) == ""
     assert _text_field({name: ""}, name) == ""
     assert _text_field({name: "synthetic"}, name) == "synthetic"
+
+
+@pytest.mark.parametrize("stored", [None, 0, False, [], "2026-02-30", "2026-02-28"])
+def test_due_date_accessor_keeps_the_stored_value_for_validation(stored):
+    from handlers.payment_profile import _due_date_field
+
+    assert _due_date_field({"due_date": stored}) == stored
+    assert _due_date_field({}) == ""
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -904,6 +965,8 @@ def test_every_stored_field_is_read_through_a_typed_accessor():
                 offenders.append((name, line.strip()))
     assert offenders == [], offenders
     typed = set(re.findall(r'_(?:text|bool)_field\(snap, "([a-z_]+)"', source))
+    if "_due_date_field(snap)" in source:
+        typed.add("due_date")
     assert {"due_date", "one_off", "wise_legal_type", "wise_iban", "wise_recipient_name",
             "contact_id", "contact_category", "contact_platform", "wise_reference",
             "btc_address", "neotoma_task_id"} <= typed
@@ -926,7 +989,8 @@ def test_post_payment_archives_only_a_genuinely_one_off_profile(stored, archived
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     _env_profile(monkeypatch)
-    entity = _profile(payment_type="wise", calendar_recurring_event_id=SERIES)
+    entity = (_profile(payment_type="wise", calendar_keywords=[], due_date="2026-11-24")
+              if archived else _profile(payment_type="wise", calendar_recurring_event_id=SERIES))
     if stored is not None:
         entity["snapshot"]["one_off"] = stored
     _serve(monkeypatch, {"entities": [entity]})
@@ -940,6 +1004,26 @@ def test_post_payment_archives_only_a_genuinely_one_off_profile(stored, archived
     monkeypatch.setattr(wise_transfer, "_find_next_event_due_date", lambda profile: None)
     wise_transfer._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
     assert bool(closed) is archived
+
+
+def test_calendar_profile_with_bad_due_date_is_not_archived_as_one_off(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    entity = _profile(payment_type="wise", calendar_keywords=["movement"],
+                      due_date="not-a-date", one_off=True)
+    _serve(monkeypatch, {"entities": [entity]})
+    stranded = []
+    (profile,) = load_profiles_from_neotoma(stranded)
+    assert stranded == [] and profile.due_date == ""
+
+    closed = []
+    monkeypatch.setattr(wise_transfer, "_find_task_id", lambda profile: "ent_synthetic_task")
+    monkeypatch.setattr(wise_transfer.task_writes, "make_client", lambda: (_InertClient(), "base"))
+    monkeypatch.setattr(wise_transfer.task_writes, "append_note", lambda *a, **k: True)
+    monkeypatch.setattr(wise_transfer, "_close_one_off", lambda *a, **k: closed.append(a))
+    monkeypatch.setattr(wise_transfer, "_find_next_event_due_date", lambda profile: None)
+    wise_transfer._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
+    assert closed == []
 
 
 @pytest.mark.parametrize("stored", ["yes", "0", 1, ["x"]])

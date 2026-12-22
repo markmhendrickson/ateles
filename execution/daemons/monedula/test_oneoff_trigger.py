@@ -23,8 +23,12 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from handlers.payment_profile import PaymentProfile
+import pytest
+
+from handlers.btc_transfer import BtcTransferHandler
+from handlers.payment_profile import PaymentProfile, load_profiles_from_neotoma
 from handlers.wise_transfer import WiseTransferHandler, _load_contact
+from test_strandings import _profile, _serve
 
 TODAY = date.today()
 
@@ -51,6 +55,54 @@ def _recurring(**kw) -> PaymentProfile:
         amount_eur=60,
         **kw,
     )
+
+
+def _btc(due: date | str, *, keywords: list[str] | None = None) -> BtcTransferHandler:
+    return BtcTransferHandler(PaymentProfile(
+        prefix="SYNTHETIC", label="Synthetic invoice",
+        calendar_keywords=[] if keywords is None else keywords,
+        payment_type="btc", amount_eur=10, btc_address="synthetic-address",
+        due_date=due if isinstance(due, str) else due.isoformat(), one_off=True,
+    ))
+
+
+def test_btc_one_off_matches_once_on_due_date_and_ignores_events() -> None:
+    matches = _btc(TODAY).matches([{"summary": "Synthetic invoice"}] * 2)
+    assert len(matches) == 1
+    assert matches[0]["trigger"] == "due_date"
+    assert matches[0]["due_date"] == TODAY.isoformat()
+
+
+def test_btc_one_off_not_yet_due_does_not_match() -> None:
+    assert _btc(TODAY + timedelta(days=1)).matches([]) == []
+
+
+def test_btc_one_off_bad_or_absent_date_does_not_match() -> None:
+    for due in ("invalid-date", "2026-13-01", ""):
+        assert _btc(due).matches([]) == []
+
+
+def test_btc_recurring_and_calendar_profiles_keep_calendar_trigger() -> None:
+    recurring = _btc(TODAY, keywords=["synthetic session"])
+    assert recurring.matches([]) == []
+    event = {"summary": "Synthetic session"}
+    assert recurring.matches([event]) == [{"event": event, "summary": event["summary"]}]
+    calendar_only = _btc("", keywords=["synthetic session"])
+    assert calendar_only.matches([event]) == [{"event": event, "summary": event["summary"]}]
+
+
+@pytest.mark.parametrize("status", ["archived", "paid"])
+def test_closed_or_paid_btc_profile_is_not_loaded(monkeypatch, status) -> None:
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://synthetic.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "tok-placeholder")
+    _serve(monkeypatch, {"entities": [
+        _profile(payment_type="btc", calendar_keywords=[],
+                 due_date=TODAY.isoformat(), status=status),
+        _profile(label="Other synthetic profile"),
+    ]})
+    profiles = load_profiles_from_neotoma()
+    assert len(profiles) == 1
+    assert profiles[0].label == "Other synthetic profile"
 
 
 # ── The due-date trigger fires on or after the date, never before ────────────
@@ -80,7 +132,8 @@ def test_does_not_match_before_due() -> None:
 
 
 def test_malformed_due_date_does_not_match() -> None:
-    for bad in ("31/07/2026", "soon", "2026-13-01", ""):
+    for bad in ("31/07/2026", "soon", "2026-13-01", "", "20260101",
+                "2026-W01-1", " 2026-01-01", "2026-01-01 ", "٢٠٢٦-٠١-٠١"):
         h = WiseTransferHandler(_oneoff(bad))
         assert h.matches([]) == [], f"{bad!r} must not trigger a payment"
 
