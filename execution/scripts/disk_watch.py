@@ -16,12 +16,12 @@ from pathlib import Path
 
 GIB = 1024**3
 DATA_VOLUME = Path("/System/Volumes/Data")
-ROOT_VOLUME = Path("/")
 LOG_FILE = Path.home() / "Library" / "Logs" / "ateles" / "disk-watch.csv"
 WORK_DIRS = tuple(
     Path.home() / name for name in (".ateles-work", "repos", ".codex", ".claude")
 )
 SUPPRESS_SECONDS = 12 * 3600
+RECEIPT_CLOCK_SKEW_SECONDS = 5
 
 
 def threshold(name: str, default: float) -> float:
@@ -32,7 +32,9 @@ def threshold(name: str, default: float) -> float:
 
 
 def free_and_used() -> tuple[float, float]:
-    volume = DATA_VOLUME if DATA_VOLUME.exists() else ROOT_VOLUME
+    volume = Path(os.environ.get("ATELES_DISK_WATCH_DATA_VOLUME", str(DATA_VOLUME)))
+    if not volume.is_absolute() or not volume.exists():
+        raise ValueError(f"data volume unavailable: {volume}")
     usage = shutil.disk_usage(volume)
     return usage.free / GIB, usage.used / GIB
 
@@ -70,14 +72,16 @@ def send_alert(message: str) -> bool:
     return Notifier().send(message, Priority.CRITICAL, handler="disk-watch") is True
 
 
-def last_sent_at(handle, level: str) -> float | None:
+def last_sent_at(handle, level: str, now: float) -> float | None:
     handle.seek(0)
     last = None
     for row in csv.reader(handle):
         if len(row) != 4:
             raise ValueError("unreadable disk watch history")
-        if row[3] == level or (level == "alert" and row[3] in ("card", "read_error")):
-            last = datetime.fromisoformat(row[0]).timestamp()
+        if row[3] == level:
+            sent_at = datetime.fromisoformat(row[0]).timestamp()
+            if sent_at <= now + RECEIPT_CLOCK_SKEW_SECONDS:
+                last = sent_at
     return last
 
 
@@ -100,7 +104,7 @@ def _run_logged(now: float | None = None) -> None:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             try:
-                previous = last_sent_at(handle, level)
+                previous = last_sent_at(handle, level, now)
             except (ValueError, csv.Error):
                 # A damaged history cannot prove that a notice was delivered.
                 previous = None

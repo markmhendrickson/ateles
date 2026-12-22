@@ -37,7 +37,6 @@ def watch(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(dw, "DATA_VOLUME", tmp_path)
-    monkeypatch.setattr(dw, "ROOT_VOLUME", tmp_path)
     monkeypatch.setattr(
         dw.shutil,
         "disk_usage",
@@ -112,6 +111,94 @@ def test_failed_disk_read_alerts(watch, monkeypatch):
     dw.run(now=100_000)
     assert len(messages) == 1
     assert "unknown" in messages[0]
+
+
+def test_missing_data_volume_sends_direct_unknown_notice(watch, monkeypatch, tmp_path):
+    dw, messages = watch
+    monkeypatch.setattr(dw, "DATA_VOLUME", tmp_path / "missing")
+
+    def unexpected_read(_path):
+        pytest.fail("disk usage must not fall back to another volume")
+
+    monkeypatch.setattr(dw.shutil, "disk_usage", unexpected_read)
+    with pytest.raises(ValueError, match="data volume unavailable"):
+        dw.run(now=100_000)
+    assert len(messages) == 1
+    assert "status unknown" in messages[0]
+
+
+def test_explicit_root_data_volume_can_be_measured(watch, monkeypatch):
+    dw, messages = watch
+    monkeypatch.setattr(dw, "DATA_VOLUME", Path("/unavailable-data-volume"))
+    monkeypatch.setenv("ATELES_DISK_WATCH_DATA_VOLUME", "/")
+    measured = []
+
+    def disk_usage(path):
+        measured.append(path)
+        return SimpleNamespace(free=20 * dw.GIB, used=80 * dw.GIB)
+
+    monkeypatch.setattr(dw.shutil, "disk_usage", disk_usage)
+    dw.run(now=100_000)
+    assert measured == [Path("/")]
+    assert "20.0 GB" in messages[0]
+
+
+@pytest.mark.parametrize("configured_volume", ["", "relative-volume"])
+def test_invalid_configured_volume_sends_unknown_notice(
+    watch, monkeypatch, configured_volume
+):
+    dw, messages = watch
+    monkeypatch.setenv("ATELES_DISK_WATCH_DATA_VOLUME", configured_volume)
+    with pytest.raises(ValueError, match="data volume unavailable"):
+        dw.run(now=100_000)
+    assert messages == [
+        "Disk watch could not evaluate or record free space; status unknown."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first_free_gib", "first_error", "second_free_gib", "second_error", "expected"),
+    [
+        (20, True, 20, False, "20.0 GB"),
+        (20, True, 14, False, "CARD NEEDED"),
+        (20, False, 20, True, "unknown"),
+        (14, False, 20, False, "20.0 GB"),
+    ],
+)
+def test_receipts_do_not_suppress_other_alert_kinds(
+    watch,
+    monkeypatch,
+    first_free_gib,
+    first_error,
+    second_free_gib,
+    second_error,
+    expected,
+):
+    dw, messages = watch
+
+    def read(free_gib, error):
+        if error:
+            raise OSError("read failed")
+        return SimpleNamespace(free=free_gib * dw.GIB, used=80 * dw.GIB)
+
+    monkeypatch.setattr(
+        dw.shutil, "disk_usage", lambda _path: read(first_free_gib, first_error)
+    )
+    dw.run(now=100_000)
+    monkeypatch.setattr(
+        dw.shutil, "disk_usage", lambda _path: read(second_free_gib, second_error)
+    )
+    dw.run(now=100_001)
+    assert len(messages) == 2
+    assert expected in messages[1]
+
+
+def test_future_receipt_does_not_suppress_current_warning(watch):
+    dw, messages = watch
+    dw.run(now=100_000 + 13 * 3600)
+    dw.run(now=100_000)
+    assert len(messages) == 2
+    assert "20.0 GB" in messages[1]
 
 
 def test_du_timeout_reports_unknown(watch, monkeypatch, tmp_path):
