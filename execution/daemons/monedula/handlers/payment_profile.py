@@ -12,7 +12,7 @@ Each profile is identified by a PREFIX (e.g. "THERAPY", "YOGA") and reads:
   <PREFIX>_CONTACT_ID     (wise only) Neotoma contact_id prefix for IBAN lookup
   <PREFIX>_CONTACT_CATEGORY  (wise only) Fallback category for contact lookup
   <PREFIX>_CONTACT_PLATFORM  (wise only) Fallback platform for contact lookup
-  <PREFIX>_AMOUNT_EUR     Transfer amount in EUR (integer)
+  <PREFIX>_AMOUNT_EUR     EUR amount (Wise: up to two decimals; BTC: whole euros)
   <PREFIX>_WISE_REFERENCE (wise only) Wise transfer reference string
   <PREFIX>_WISE_LEGAL_TYPE (wise only) Recipient legalType: PRIVATE (default) | BUSINESS
   <PREFIX>_BTC_ADDRESS    (btc only) Destination BTC address
@@ -180,6 +180,8 @@ def parse_amount_eur(raw: Any) -> Decimal:
 def _amount_hold_detail(error: Exception) -> str:
     """Give the operator the correction for the rejected amount, without its raw value."""
     reason = str(error)
+    if reason == "BTC amount must be whole EUR":
+        return "BTC amount must be whole EUR; set a positive whole-euro amount."
     if reason == "amount_eur must be positive":
         return "amount_eur must be positive; set a positive EUR amount."
     if reason == "amount_eur has more than two decimal places":

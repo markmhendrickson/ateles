@@ -160,7 +160,7 @@ FIELD_SPECS: dict[str, tuple[str, str]] = {
     "handler": ("string", "Monedula handler (payment profile) name"),
     "session": ("string", "Calendar event id, or the session date when there is none"),
     "session_date": ("string", "Session date (Madrid-local, ISO)"),
-    "amount": ("number", "Whole-unit amount to pay"),
+    "amount": ("string", "Exact EUR amount to pay, with two decimal places"),
     "currency": ("string", "ISO currency code"),
     "rail": ("string", "wise or btc"),
     "payee_display_name": ("string", "Payee name for display; never an IBAN or address"),
@@ -173,7 +173,7 @@ FIELD_SPECS: dict[str, tuple[str, str]] = {
     "title": ("string", "Human-readable title"),
 }
 CANONICAL_NAME_FIELDS = [KEY_FIELD]
-ENTITY_SCHEMA_VERSION = "1.0"
+ENTITY_SCHEMA_VERSION = "1.1"
 
 
 class ApprovalError(Exception):

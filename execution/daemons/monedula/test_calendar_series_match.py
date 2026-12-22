@@ -882,6 +882,24 @@ def test_unsafe_amount_builds_no_handler_and_exact_wise_cents_match_series(rail,
     else:
         assert handlers == []
         assert [s.reason for s in stranded] == ["invalid_amount"]
+        if rail == "btc" and amount in ("10.5", "10.50"):
+            assert "whole-euro amount" in stranded[0].detail
+        if rail == "wise" and amount == "10.505":
+            assert "exact cents amount" in stranded[0].detail
+
+
+@pytest.mark.parametrize("rail,expected", [
+    ("btc", "whole-euro amount"), ("wise", "exact cents amount"),
+])
+def test_environment_amount_hold_names_rail_rule(monkeypatch, rail, expected):
+    from handlers.payment_profile import load_profiles
+
+    _env_profile(monkeypatch, rail)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "10.50" if rail == "btc" else "10.505")
+    stranded = []
+    assert load_profiles(stranded) == []
+    assert len(stranded) == 1
+    assert expected in stranded[0].detail
 
 
 def test_env_cent_amount_builds_no_handler(monkeypatch):

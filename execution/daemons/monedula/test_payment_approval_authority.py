@@ -275,6 +275,47 @@ def test_schema_script_fields_equal_the_module_contract():
     assert not (payment_approval.FORBIDDEN_FIELD_NAMES & declared)
 
 
+def test_registered_cents_contract_and_legacy_integer_read(env):
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    sys.path.insert(0, str(scripts))
+    import register_payment_approval_schema as reg
+    from decimal import Decimal
+
+    payload = reg.build_payload()
+    assert payload["schema_version"] == "1.1"
+    amount_field = payload["schema_definition"]["fields"]["amount"]
+    assert amount_field["type"] == "string"
+    assert "two decimal places" in amount_field["description"]
+    registered = {}
+
+    def request(method, path, body):
+        if method == "POST":
+            registered.update(body)
+            return {"ok": True}
+        return {**registered, "active": True}
+
+    assert reg.apply(request) == 0
+    assert reg.verify({**registered, "active": True}) == []
+    assert reg.verify({**registered, "schema_version": "1.0", "active": True})
+    wrong_type = {**registered, "active": True, "schema_definition": {
+        **registered["schema_definition"],
+        "fields": {**registered["schema_definition"]["fields"],
+                   "amount": {"type": "number"}},
+    }}
+    assert reg.verify(wrong_type)
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal("10.01")
+    w.tick()
+    assert neo.only["amount"] == "10.01"
+    assert isinstance(neo.only["amount"], str)
+    assert payment_approval.find_record(neo.only["payment_key"])["amount"] == "10.01"
+    # Older integer records compare only to an exact whole-euro obligation.
+    neo.only["amount"] = 10
+    stored = payment_approval.find_record(neo.only["payment_key"])
+    assert payment_approval._amount_matches(stored["amount"], "10.00")
+    assert not payment_approval._amount_matches(stored["amount"], "10.01")
+
+
 def test_every_field_raise_request_writes_is_declared(env):
     w, neo = env
     w.tick()

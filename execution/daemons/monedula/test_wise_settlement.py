@@ -257,6 +257,17 @@ def attempt(tmp_path):
     return path
 
 
+def _synthetic_wise_handler():
+    from handlers.payment_profile import PaymentProfile
+
+    return wise.WiseTransferHandler(PaymentProfile(
+        prefix="SYNTHETIC", label="Synthetic", calendar_keywords=[],
+        payment_type="wise", amount_eur=1, entity_id="synthetic-profile",
+        neotoma_task_id="synthetic-task", wise_recipient_id=5,
+        wise_recipient_name="Synthetic",
+    ))
+
+
 _WISE_BINDING = {
     "handler_name": "synthetic", "profile_entity_id": "synthetic-profile",
     "task_id": "synthetic-task", "approved_terms_hash": "synthetic-hash",
@@ -610,7 +621,7 @@ def test_unusable_status_response_keeps_wise_outcome_held(attempt, monkeypatch, 
 def test_status_read_settles_pending_transfer(attempt):
     journal.record_transfer_created(attempt, "obligation", 3)
     status, occurred_at = wise_reconcile.read_transfer_status(
-        "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent")
+        "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent"), 1
     )
     assert journal.record_wise_status(attempt, "obligation", 3, status, occurred_at)
     assert journal.load(attempt)["obligations"]["obligation"]["outcome_status"] == "sent"
@@ -707,7 +718,7 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     row = journal.load(attempt)["obligations"]["obligation"]
     assert row["last_status"] == "outgoing_payment_sent"
     assert row["timestamp_conflict_status"] == "bounced_back"
@@ -726,7 +737,7 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
 
 
 @pytest.mark.parametrize("later_status,category", [
-    ("outgoing_payment_sent", "confirmed sent"),
+    ("outgoing_payment_sent", "sent, amount unverified"),
     ("bounced_back", "returned"),
 ])
 def test_discrepancy_report_guidance_follows_the_comparison_with_a_later_snapshot(
@@ -773,7 +784,7 @@ def test_reconciliation_detects_equal_instant_conflict_before_paid_effects(
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     row = journal.load(attempt)["obligations"]["obligation"]
     assert row["last_status"] == initial
     assert row["timestamp_conflict_status"] == read
@@ -865,7 +876,7 @@ def test_stale_return_read_does_not_raise_a_false_discrepancy(attempt, monkeypat
     _read_at(monkeypatch, "2026-01-01T00:00:00+00:00")
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda message, **kw: alerts.append(message))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     assert not alerts
     assert journal.load(attempt)["obligations"]["obligation"].get("discrepancy_status") is None
 
@@ -909,7 +920,7 @@ def test_replacement_requires_terminal_failure_and_new_approval(attempt):
 ])
 def test_malformed_transfer_body_holds(body):
     with pytest.raises(wise_reconcile.TransferReadError):
-        wise_reconcile.read_transfer_status("synthetic", 3, lambda *_: body)
+        wise_reconcile.read_transfer_status("synthetic", 3, lambda *_: body, 1)
 
 
 def test_transport_failure_holds():
@@ -917,7 +928,7 @@ def test_transport_failure_holds():
         raise TimeoutError("synthetic timeout")
 
     with pytest.raises(TimeoutError):
-        wise_reconcile.read_transfer_status("synthetic", 3, fail)
+        wise_reconcile.read_transfer_status("synthetic", 3, fail, 1)
 
 
 def test_discrepancy_report_is_read_only_and_unmatched_without_id():
@@ -950,7 +961,7 @@ def test_report_command_does_not_edit_journal_or_marker(attempt, tmp_path, monke
                                   str(attempt), "--transfer-snapshots", str(snapshots)])
     assert wise_reconcile._report_command() == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["rows"][0]["category"] == "confirmed sent"
+    assert result["rows"][0]["category"] == "sent, amount unverified"
     assert (attempt.read_bytes(), marker.read_bytes()) == before
 
 
@@ -1014,7 +1025,7 @@ def test_reconciliation_recovers_unscheduled_confirmed_transfer(attempt, monkeyp
     assert due > time.time()
     assert reads == []
     journal.schedule_wise_check(attempt, "obligation", time.time() - 1)
-    assert monedula._reconcile_wise_entries([])
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()])
     assert reads == [3]
 
 
@@ -1790,7 +1801,7 @@ def test_reconcile_schedule_write_failure_uses_journal_alert(attempt, monkeypatc
                         (_ for _ in ()).throw(journal.JournalError("synthetic write failure")))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda msg, **kw: alerts.append(msg))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     assert any("payment journal could not be read or written" in msg for msg in alerts)
 
 
@@ -1889,7 +1900,7 @@ def test_overdue_pending_transfer_alerts_without_another_submission(attempt, mon
     monkeypatch.setattr(wise, "_wise_get", lambda *a: transfer_body("processing"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([])
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()])
     assert any("two days" in text and "do not pay again" in text for text in alerts)
     assert journal.load(attempt)["obligations"]["obligation"]["state"] == "funding_pending"
 

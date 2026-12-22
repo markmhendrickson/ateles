@@ -166,7 +166,9 @@ def test_one_cent_short_stays_pending_and_notifies(tmp_path, monkeypatch):
     assert rail.tick() is False
     assert rail.path.read_bytes() == before
     assert rail.neotoma.posts == []
-    assert any("funded amount" in text and "do not pay again" in text
+    assert any("funded amount 1.00 EUR differs from expected 1.01 EUR" in text
+               and "payment record and task remain pending" in text
+               and "Check the transfer in Wise; do not pay again" in text
                for text in rail.alerts)
 
 
@@ -183,7 +185,7 @@ def test_non_eur_transfer_cannot_be_marked_done(rail, field):
     rail.body = {**transfer_body(SENT), field: "USD"}
     assert rail.tick() is False
     assert rail.row()["state"] == "funding_pending"
-    assert any("funded amount" in text for text in rail.alerts)
+    assert any("status response was not usable" in text for text in rail.alerts)
 
 
 def test_observation_is_stamped_before_the_request_is_sent(monkeypatch):
@@ -197,7 +199,7 @@ def test_observation_is_stamped_before_the_request_is_sent(monkeypatch):
         order.append("request")
         return transfer_body(SENT)
 
-    assert wise_reconcile.read_transfer_status("synthetic", 3, transport) == (
+    assert wise_reconcile.read_transfer_status("synthetic", 3, transport, 1) == (
         SENT,
         when.isoformat(),
     )
@@ -206,7 +208,7 @@ def test_observation_is_stamped_before_the_request_is_sent(monkeypatch):
 
 def test_observation_time_is_timezone_aware_utc():
     _, observed_at = wise_reconcile.read_transfer_status(
-        "synthetic", 3, lambda *_: transfer_body(SENT)
+        "synthetic", 3, lambda *_: transfer_body(SENT), 1
     )
     assert datetime.fromisoformat(observed_at).utcoffset().total_seconds() == 0
 
@@ -239,6 +241,9 @@ def test_each_return_after_sent_raises_the_discrepancy_alert(rail, status):
             {**transfer_body(SENT), "status": ["outgoing_payment_sent"]},
             id="non-string-status",
         ),
+        pytest.param(_without("sourceValue"), id="missing-source-value"),
+        pytest.param({**transfer_body(SENT), "sourceValue": "invalid"},
+                     id="malformed-source-value"),
     ],
 )
 def test_unusable_response_records_nothing(rail, body):
@@ -251,6 +256,83 @@ def test_unusable_response_records_nothing(rail, body):
         "status response was not usable" in text and "do not pay again" in text
         for text in rail.alerts
     )
+
+
+def test_sent_transfer_without_live_profile_stays_pending(rail):
+    before = rail.path.read_bytes()
+    assert monedula._reconcile_wise_entries([]) is False
+    assert rail.path.read_bytes() == before
+    assert rail.row()["state"] == "funding_pending"
+    assert rail.neotoma.posts == []
+    assert any("payment record and task remain pending" in text
+               and "do not pay again" in text for text in rail.alerts)
+
+
+@pytest.mark.parametrize("source_value", [None, "invalid", "0.99"])
+def test_sent_effects_recovery_requires_exact_amount(rail, source_value):
+    journal.record_wise_status(
+        rail.path, "obligation", 3, SENT, rail.now.isoformat()
+    )
+    before = rail.path.read_bytes()
+    rail.body = {**transfer_body(SENT), "sourceValue": source_value}
+    assert rail.tick() is False
+    assert rail.path.read_bytes() == before
+    assert rail.neotoma.posts == []
+    assert journal.session_state(journal.load(rail.path), "synthetic:session") != "settled"
+    expected_detail = ("funded amount 0.99 EUR differs from expected 1.00 EUR"
+                       if source_value == "0.99" else "amount or status could not be verified")
+    assert any(expected_detail in text and "payment record and task remain pending" in text
+               and "do not pay again" in text for text in rail.alerts)
+
+
+def test_sent_effects_recovery_without_live_profile_stays_pending(rail):
+    journal.record_wise_status(rail.path, "obligation", 3, SENT, rail.now.isoformat())
+    before = rail.path.read_bytes()
+    assert monedula._reconcile_wise_entries([]) is False
+    assert rail.path.read_bytes() == before
+    assert rail.neotoma.posts == []
+    assert journal.session_state(journal.load(rail.path), "synthetic:session") != "settled"
+    assert any("payment record and task remain pending" in text for text in rail.alerts)
+
+
+def test_sent_effects_recovery_with_exact_amount_applies_effects(rail):
+    journal.record_wise_status(rail.path, "obligation", 3, SENT, rail.now.isoformat())
+    assert rail.tick() is True
+    assert rail.row()["effects_applied"] is True
+    assert rail.neotoma.entities["synthetic-task"]["status"] == "done"
+    assert journal.session_state(journal.load(rail.path), "synthetic:session") == "settled"
+
+
+def test_sent_effects_recovery_holds_if_status_is_no_longer_sent(rail):
+    journal.record_wise_status(rail.path, "obligation", 3, SENT, rail.now.isoformat())
+    before = rail.path.read_bytes()
+    rail.body = transfer_body("bounced_back")
+    assert rail.tick() is False
+    assert rail.path.read_bytes() == before
+    assert rail.neotoma.posts == []
+    assert any("amount or status could not be verified" in text for text in rail.alerts)
+
+
+@pytest.mark.parametrize("failure", ["missing-token", "read-failed"])
+def test_sent_effects_recovery_holds_when_read_unavailable(rail, monkeypatch, failure):
+    journal.record_wise_status(rail.path, "obligation", 3, SENT, rail.now.isoformat())
+    before = rail.path.read_bytes()
+    if failure == "missing-token":
+        monkeypatch.delenv("WISE_API_TOKEN")
+    else:
+        monkeypatch.setattr(wise, "_wise_get", lambda *_: (_ for _ in ()).throw(
+            TimeoutError("synthetic timeout")))
+    assert rail.tick() is False
+    assert rail.path.read_bytes() == before
+    assert rail.neotoma.posts == []
+    assert any("payment record and task remain pending" in text for text in rail.alerts)
+
+
+def test_status_read_refuses_absent_expected_amount():
+    with pytest.raises(wise_reconcile.TransferReadError, match="without its profile"):
+        wise_reconcile.read_transfer_status(
+            "synthetic", 3, lambda *_: pytest.fail("must fail before network")
+        )
 
 
 def test_unfamiliar_status_stays_unresolved(rail):
@@ -319,7 +401,7 @@ def test_report_with_observed_at_classifies_raw_bodies(
     row = _run_report(
         rail, tmp_path, monkeypatch, capsys, {"observed_at": "2026-03-02T00:00:00Z"}
     )
-    assert (row["category"], row["wise_status"]) == ("confirmed sent", SENT)
+    assert (row["category"], row["wise_status"]) == ("sent, amount unverified", SENT)
 
 
 @pytest.mark.parametrize(

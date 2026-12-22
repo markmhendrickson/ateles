@@ -158,9 +158,11 @@ explicit legacy break-glass override and is never chosen automatically.
 
 ### Enabling checklist (in order)
 
-1. **Register the schema.** `python3 execution/scripts/register_payment_approval_schema.py`
+1. **Register the schema after merge and before reloading Monedula.** The Platform
+   lead runs `python3 execution/scripts/register_payment_approval_schema.py`
    (dry run), then `... --apply`. Verify: the script prints
-   `registered and verified: payment_approval`.
+   `registered and verified: payment_approval v1.1`. Existing integer approvals
+   remain readable for exact whole-euro payments.
 2. **Set the approver identity on the Monedula daemon** (its launchd environment or
    the private env it loads): `MONEDULA_PAYMENT_APPROVER_SUB` and
    `MONEDULA_PAYMENT_APPROVER_JKT`, to the values in "Approver identity" above.
@@ -572,8 +574,10 @@ shape is `{"coverage":{"from":"YYYY-MM-DD","to":"YYYY-MM-DD","complete":true},
 "transfers":{"<transfer-id>":<GET /v1/transfers/{id} response body>}}`. Store
 each response body unchanged. Set `observed_at` to the time, with a timezone,
 taken just **before** the first of those requests was sent; do not copy a
-transfer's `created` field. Without a usable `observed_at`, no row is classified
-`confirmed sent` or `returned`: readable rows are `unresolved`. So is a row the
+transfer's `created` field. A sent status is labelled `sent, amount unverified`
+because the report has no live approved amount to compare. Without a usable
+`observed_at`, no row is classified `sent, amount unverified` or `returned`:
+readable rows are `unresolved`. So is a row the
 journal observed after `observed_at`. A body whose `id` does not match its key,
 or with no status, is `unmatched`. The report does not fetch Wise or infer a
 match for legacy rows without transfer IDs. It reads both input files without

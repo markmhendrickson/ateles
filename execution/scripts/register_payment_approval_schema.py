@@ -81,14 +81,16 @@ Requester = Callable[[str, str, "dict[str, Any] | None"], "dict[str, Any]"]
 def verify(schema: dict[str, Any]) -> list[str]:
     """Problems found reading the registered schema back (empty means good)."""
     problems = []
+    if schema.get("schema_version") != contract.ENTITY_SCHEMA_VERSION:
+        problems.append("registered schema version differs from the payment approval contract")
     definition = schema.get("schema_definition") or {}
     fields = definition.get("fields") or {}
     for name, (ftype, _desc) in contract.FIELD_SPECS.items():
         if name not in fields:
             problems.append(f"field {name!r} missing from the registered schema")
-        elif isinstance(fields[name], dict) and fields[name].get("type") not in (None, ftype):
+        elif not isinstance(fields[name], dict) or fields[name].get("type") != ftype:
             problems.append(
-                f"field {name!r} has type {fields[name].get('type')!r}, expected {ftype!r}"
+                f"field {name!r} does not have required type {ftype!r}"
             )
     if definition.get("canonical_name_fields") not in (None, contract.CANONICAL_NAME_FIELDS):
         problems.append("canonical_name_fields differ from the expected identity")
