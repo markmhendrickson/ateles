@@ -1,19 +1,25 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Template only. Render HOME and CHECKOUT using the existing daemon plist renderer; install on the operator host after merge. -->
+<!--
+  Template only. Render with execution/scripts/render_daemon_plist.py,
+  passing the operator home directory as its home argument.
+  The job uses the deployment checkout at <HOME>/ateles-rc-src, as the other
+  launchd daemons do. Create <HOME>/Library/Logs/ateles before installation.
+  Do not install or load this template as part of a build.
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.ateles.disk-watch</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{{CHECKOUT}}/.venv/bin/python3</string>
-    <string>{{CHECKOUT}}/execution/scripts/disk_watch.py</string>
+    <string><HOME>/ateles-rc-src/.venv/bin/python3</string>
+    <string><HOME>/ateles-rc-src/execution/scripts/disk_watch.py</string>
   </array>
   <key>StartInterval</key><integer>1800</integer>
   <key>RunAtLoad</key><true/>
   <key>EnvironmentVariables</key>
-  <dict><key>HOME</key><string>{{HOME}}</string><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
-  <key>StandardOutPath</key><string>{{HOME}}/Library/Logs/ateles/disk-watch.out.log</string>
-  <key>StandardErrorPath</key><string>{{HOME}}/Library/Logs/ateles/disk-watch.err.log</string>
+  <dict><key>HOME</key><string><HOME></string><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>StandardOutPath</key><string><HOME>/Library/Logs/ateles/disk-watch.out.log</string>
+  <key>StandardErrorPath</key><string><HOME>/Library/Logs/ateles/disk-watch.err.log</string>
 </dict>
 </plist>

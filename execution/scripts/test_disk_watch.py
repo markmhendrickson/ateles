@@ -77,6 +77,22 @@ def test_below_15_uses_card_needed_fallback(watch, monkeypatch):
     assert "CARD NEEDED" in messages[0]
 
 
+def test_card_condition_is_independent_of_warning_condition(watch):
+    dw, _ = watch
+    assert dw.needs_notice(12, 10, 15)
+
+
+def test_reversed_thresholds_send_direct_unknown_notice(watch, monkeypatch):
+    dw, messages = watch
+    monkeypatch.setenv("ATELES_DISK_WATCH_ALERT_GB", "10")
+    monkeypatch.setenv("ATELES_DISK_WATCH_CARD_GB", "15")
+    with pytest.raises(ValueError, match="alert threshold must be at least"):
+        dw.run(now=100_000)
+    assert messages == [
+        "Disk watch could not evaluate or record free space; status unknown."
+    ]
+
+
 def test_crossing_card_threshold_alerts_even_after_warning(watch, monkeypatch):
     dw, messages = watch
     dw.run(now=100_000)
@@ -201,6 +217,29 @@ def test_future_receipt_does_not_suppress_current_warning(watch):
     assert "20.0 GB" in messages[1]
 
 
+@pytest.mark.parametrize("position", ["before", "after"])
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        "short,row",
+        "not-a-date,20.0,80.0,alert",
+        "1970-01-02T03:46:40+00:00,20.0,80.0,unrecognized",
+        "1970-01-02T03:46:40+00:00,unrecognized,80.0,0",
+        "1970-01-02T03:46:40+00:00,20.0,unrecognized,0",
+        "1970-01-02T03:46:40+00:00,nan,80.0,0",
+        "1970-01-02T03:46:40+00:00,unknown,80.0,0",
+    ],
+)
+def test_any_malformed_history_row_cannot_suppress_notice(watch, bad_row, position):
+    dw, messages = watch
+    valid = "1970-01-02T03:46:40+00:00,20.0,80.0,alert"
+    rows = [bad_row, valid] if position == "before" else [valid, bad_row]
+    dw.LOG_FILE.write_text("\n".join(rows) + "\n")
+    dw.run(now=100_001)
+    assert len(messages) == 1
+    assert "20.0 GB" in messages[0]
+
+
 def test_du_timeout_reports_unknown(watch, monkeypatch, tmp_path):
     dw, messages = watch
     for folder in dw.WORK_DIRS:
@@ -230,20 +269,91 @@ def test_failed_delivery_retries_and_keeps_growth_log(watch, monkeypatch):
     monkeypatch.setattr(
         dw, "send_alert", lambda message: messages.append(message) or False
     )
-    dw.run(now=100_000)
-    dw.run(now=100_001)
+    with pytest.raises(RuntimeError, match="delivery not confirmed"):
+        dw.run(now=100_000)
+    with pytest.raises(RuntimeError, match="delivery not confirmed"):
+        dw.run(now=100_001)
     assert len(messages) == 2
     assert len(dw.LOG_FILE.read_text().splitlines()) == 2
 
 
-def test_launchd_template_runs_every_30_minutes():
-    template = SCRIPT.with_name("com.ateles.disk-watch.plist.template").read_text()
-    document = template.replace("{{HOME}}", "/tmp/synthetic-home").replace(
-        "{{CHECKOUT}}", "/tmp/synthetic-checkout"
+def test_launchd_template_renders_every_path_with_shared_renderer(tmp_path):
+    template = SCRIPT.with_name("com.ateles.disk-watch.plist.template")
+    rendered = tmp_path / "disk-watch.plist"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT.with_name("render_daemon_plist.py")),
+            str(template),
+            str(rendered),
+            "--home",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
     )
-    plist = plistlib.loads(document.encode())
+    assert result.returncode == 0, result.stderr
+    document = rendered.read_bytes()
+    assert b"{{" not in document
+    assert b"<HOME>" not in document
+    plist = plistlib.loads(document)
     assert plist["StartInterval"] == 1800
-    assert plist["ProgramArguments"][1].endswith("/execution/scripts/disk_watch.py")
+    assert plist["ProgramArguments"] == [
+        str(tmp_path / "ateles-rc-src/.venv/bin/python3"),
+        str(tmp_path / "ateles-rc-src/execution/scripts/disk_watch.py"),
+    ]
+    assert plist["StandardErrorPath"].startswith(str(tmp_path))
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_launchd_minimal_environment_bootstraps_transport_or_fails(
+    tmp_path, configured
+):
+    settings = tmp_path / ".config" / "neotoma" / ".env"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        "ATELES_NOTIFY_EMAIL=1\nOPERATOR_EMAIL=operator@example.invalid\n"
+        if configured
+        else ""
+    )
+    code = f"""
+import importlib.util
+import os
+from pathlib import Path
+from unittest.mock import patch
+from lib import notify
+spec = importlib.util.spec_from_file_location('disk_watch', {str(SCRIPT)!r})
+watch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watch)
+watch.LOG_FILE = Path(os.environ['HOME']) / 'disk-watch.csv'
+watch.free_and_used = lambda: (20.0, 80.0)
+watch.directory_sizes = lambda: []
+class Route:
+    def has_transport(self):
+        return os.environ.get('ATELES_NOTIFY_EMAIL') == '1' and bool(os.environ.get('OPERATOR_EMAIL'))
+    def send(self, message, priority, handler):
+        print('NOTICE:' + message)
+        return True
+with patch.object(notify, 'Notifier', Route):
+    watch.run(now=100000)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=SCRIPT.parents[2],
+        env={
+            "HOME": str(tmp_path),
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+    )
+    if configured:
+        assert result.returncode == 0, result.stderr
+        assert "NOTICE:Mac data volume free space: 20.0 GB" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "no configured notification transport" in result.stderr
+        assert "NOTICE:" not in result.stdout
 
 
 def test_log_write_failure_alerts_directly(watch, tmp_path, monkeypatch):

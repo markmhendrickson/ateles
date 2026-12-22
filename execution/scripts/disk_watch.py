@@ -22,6 +22,11 @@ WORK_DIRS = tuple(
 )
 SUPPRESS_SECONDS = 12 * 3600
 RECEIPT_CLOCK_SKEW_SECONDS = 5
+RECEIPT_KINDS = frozenset(("0", "alert", "card", "read_error"))
+
+
+class NoNotificationTransport(RuntimeError):
+    """The daemon has no configured route for an operator alert."""
 
 
 def threshold(name: str, default: float) -> float:
@@ -67,9 +72,29 @@ def send_alert(message: str) -> bool:
     repo = Path(__file__).resolve().parents[2]
     if str(repo) not in sys.path:
         sys.path.insert(0, str(repo))
+    # The launchd plist contains no transport settings. Like the other daemon
+    # entry points, load the materialized shared environment before lib.notify.
+    import lib.daemon_runtime  # noqa: F401,PLC0415
     from lib.notify import Notifier, Priority  # noqa: PLC0415
 
-    return Notifier().send(message, Priority.CRITICAL, handler="disk-watch") is True
+    notifier = Notifier()
+    if not notifier.has_transport():
+        raise NoNotificationTransport("no configured notification transport")
+    return notifier.send(message, Priority.CRITICAL, handler="disk-watch") is True
+
+
+def _valid_capacity(value: str) -> bool:
+    if value == "unknown":
+        return True
+    try:
+        number = float(value)
+    except ValueError:
+        return False
+    return math.isfinite(number) and number >= 0
+
+
+def needs_notice(free_gb: float, alert_gb: float, card_gb: float) -> bool:
+    return free_gb < alert_gb or free_gb < card_gb
 
 
 def last_sent_at(handle, level: str, now: float) -> float | None:
@@ -78,8 +103,22 @@ def last_sent_at(handle, level: str, now: float) -> float | None:
     for row in csv.reader(handle):
         if len(row) != 4:
             raise ValueError("unreadable disk watch history")
+        try:
+            stamp = datetime.fromisoformat(row[0])
+            if stamp.tzinfo is None:
+                raise ValueError("timestamp lacks timezone")
+            sent_at = stamp.timestamp()
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("unreadable disk watch history") from exc
+        if (
+            not math.isfinite(sent_at)
+            or not _valid_capacity(row[1])
+            or not _valid_capacity(row[2])
+            or (row[1] == "unknown") != (row[2] == "unknown")
+            or row[3] not in RECEIPT_KINDS
+        ):
+            raise ValueError("unreadable disk watch history")
         if row[3] == level:
-            sent_at = datetime.fromisoformat(row[0]).timestamp()
             if sent_at <= now + RECEIPT_CLOCK_SKEW_SECONDS:
                 last = sent_at
     return last
@@ -89,9 +128,11 @@ def _run_logged(now: float | None = None) -> None:
     now = time.time() if now is None else now
     alert_gb = threshold("ATELES_DISK_WATCH_ALERT_GB", 30)
     card_gb = threshold("ATELES_DISK_WATCH_CARD_GB", 15)
+    if alert_gb < card_gb:
+        raise ValueError("alert threshold must be at least the card threshold")
     try:
         free_gb, used_gb = free_and_used()
-        problem = free_gb < alert_gb
+        problem = needs_notice(free_gb, alert_gb, card_gb)
     except OSError:
         free_gb = used_gb = None
         problem = True
@@ -105,10 +146,11 @@ def _run_logged(now: float | None = None) -> None:
         try:
             try:
                 previous = last_sent_at(handle, level, now)
-            except (ValueError, csv.Error):
+            except (ValueError, csv.Error, UnicodeError):
                 # A damaged history cannot prove that a notice was delivered.
                 previous = None
             delivered = False
+            delivery_failure = None
             if problem and (previous is None or now - previous >= SUPPRESS_SECONDS):
                 capacity = "unknown" if free_gb is None else f"{free_gb:.1f} GB"
                 kind = (
@@ -121,10 +163,13 @@ def _run_logged(now: float | None = None) -> None:
                 try:
                     delivered = send_alert(message)
                 except Exception as exc:
-                    print(
-                        f"disk-watch notification failed: {type(exc).__name__}",
-                        file=sys.stderr,
+                    delivery_failure = (
+                        "no configured notification transport"
+                        if isinstance(exc, NoNotificationTransport)
+                        else type(exc).__name__
                     )
+                if not delivered and delivery_failure is None:
+                    delivery_failure = "delivery not confirmed"
             handle.seek(0, os.SEEK_END)
             csv.writer(handle).writerow(
                 [
@@ -136,6 +181,10 @@ def _run_logged(now: float | None = None) -> None:
             )
             handle.flush()
             os.fsync(handle.fileno())
+            if delivery_failure is not None:
+                raise RuntimeError(
+                    f"disk-watch notification failed: {delivery_failure}"
+                )
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
@@ -151,8 +200,13 @@ def run(now: float | None = None) -> None:
                 "Disk watch could not evaluate or record free space; status unknown."
             )
         except Exception as notify_exc:
+            reason = (
+                "no configured notification transport"
+                if isinstance(notify_exc, NoNotificationTransport)
+                else type(notify_exc).__name__
+            )
             print(
-                f"disk-watch fallback notification failed: {type(notify_exc).__name__}",
+                f"disk-watch fallback notification failed: {reason}",
                 file=sys.stderr,
             )
         raise
