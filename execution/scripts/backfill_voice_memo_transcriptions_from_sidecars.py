@@ -120,9 +120,9 @@ def backfill_one(audio_path: Path, *, dry_run: bool = False) -> str:
             {
                 "transcription_text": text,
                 "language": "auto",
-                # No audio_duration_seconds / engine metadata survives in the
-                # sidecar alone — omitted rather than fabricated. A live
-                # transcription (not this backfill) is the source for those.
+                # The sidecar has no duration, so read it from the audio to
+                # apply the same short-text guard as live transcription.
+                "audio_duration_seconds": ta.get_audio_duration(audio_path),
             },
             observation_source="import",
             attach_audio_file=True,

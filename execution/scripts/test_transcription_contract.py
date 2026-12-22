@@ -39,7 +39,9 @@ def storage(tmp_path, monkeypatch):
         if args[0] == "schemas":
             if not state["schema_lookup"]:
                 return None
-            fields = state["declared"] if state["declared"] is not None else set(state["entity"])
+            fields = state["declared"] if state["declared"] is not None else set(state["entity"]) if "entity" in state else None
+            if fields is None:
+                return None
             return {"schema": {"entity_type": "transcription",
                                "fields": {f: {"type": "string"} for f in fields}}}
         if args[:2] == ["entities", "search"]:
@@ -110,21 +112,17 @@ _SCHEMA_1_3_0 = {
 }
 
 
-def test_undeclared_provenance_fields_do_not_fail_a_landed_store(storage, capsys):
+def test_schema_without_hash_or_retention_cannot_claim_complete_store(storage):
     state, save = storage
     state["declared"] = set(_SCHEMA_1_3_0)
-    assert save()["entity_id"] == "ent_fixture"
-    captured = capsys.readouterr()
-    assert "NEOTOMA_TRANSCRIPTION_ENTITY_ID=ent_fixture" in captured.out
-    # The gap is reported, not hidden.
-    for field in ("audio_content_sha256", "original_source_file", "capture_method",
-                  "transcription_engine", "consent_basis"):
-        assert field in captured.err
+    with pytest.raises(RuntimeError, match="audio_content_sha256"):
+        save()
+    assert "entity" not in state
 
 
 def test_declared_provenance_field_that_is_dropped_still_fails(storage):
     state, save = storage
-    state["declared"] = set(_SCHEMA_1_3_0) | {"capture_method"}
+    state["declared"] = set(_SCHEMA_1_3_0) | {"audio_content_sha256", "capture_method", "audio_retention", "audio_retention_locator"}
     state["drop"] = "capture_method"
     with pytest.raises(RuntimeError, match="read-back mismatch for capture_method"):
         save()
@@ -132,7 +130,7 @@ def test_declared_provenance_field_that_is_dropped_still_fails(storage):
 
 def test_transcript_is_verified_even_when_the_schema_omits_it(storage):
     state, save = storage
-    state["declared"] = set(_SCHEMA_1_3_0) - {"transcription_text"}
+    state["declared"] = (set(_SCHEMA_1_3_0) - {"transcription_text"}) | {"audio_content_sha256", "audio_retention", "audio_retention_locator"}
     with pytest.raises(RuntimeError, match="transcription_text"):
         save()
 
@@ -161,6 +159,8 @@ def test_oversize_audio_is_stored_without_attachment_and_says_why(storage, monke
     assert "ingest" not in state["cmd"] and "--source-file" not in state["cmd"]
     assert state["cmd"][:2] == ["neotoma", "store"]
     assert state["entity"]["audio_attachment_status"] == "omitted_exceeds_remote_upload_limit"
+    assert state["entity"]["audio_retention"] == "not_kept"
+    assert state["entity"]["audio_retention_reason"] == "exceeds_remote_upload_limit"
     assert "remote upload limit is 4 bytes" in state["entity"]["audio_attachment_note"]
     assert "without the audio attachment" in capsys.readouterr().err
 
@@ -174,6 +174,22 @@ def test_oversize_attachment_status_is_read_back(storage, monkeypatch):
         save()
 
 
+def test_audio_above_retention_limit_is_not_uploaded(storage):
+    state, save = storage
+    state["audio"].write_bytes(b"R" * (ta._MAX_RETAINED_AUDIO_BYTES + 1))
+    save()
+    assert "--source-file" not in state["cmd"]
+    assert state["entity"]["audio_retention"] == "not_kept"
+    assert state["entity"]["audio_retention_reason"] == "exceeds_retention_limit"
+
+
+def test_dropped_retention_marker_fails_readback(storage):
+    state, save = storage
+    state["drop"] = "audio_retention"
+    with pytest.raises(RuntimeError, match="audio_retention"):
+        save()
+
+
 def test_default_remote_limit_matches_the_neotoma_cli():
     assert ta._DEFAULT_REMOTE_UPLOAD_MAX_BYTES == 7549747
 
@@ -183,6 +199,9 @@ def test_audio_under_the_remote_limit_is_still_attached(storage, monkeypatch):
     monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", "https://neotoma.example.invalid")
     save()
     assert "--source-file" in state["cmd"]
+    assert state["entity"]["audio_content_sha256"] == ta._audio_content_hash(state["audio"])
+    assert state["entity"]["audio_retention"] == "neotoma_source"
+    assert state["entity"]["audio_retention_locator"] == "sha256:" + ta._audio_content_hash(state["audio"])
     assert "audio_attachment_status" not in state["entity"]
 
 
@@ -318,7 +337,7 @@ def test_metadata_only_missing_file_still_stores(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ta,
         "_neotoma_cli_json",
-        lambda args: {
+        lambda args: None if args[0] == "schemas" else {
             "entity": {"id": "ent_meta", "snapshot": state["entity"]}
         },
     )
@@ -337,6 +356,38 @@ def test_metadata_only_missing_file_still_stores(tmp_path, monkeypatch):
     assert "--file-path" not in state["cmd"]
     assert state["entity"]["file_size_bytes"] == 2048
     assert state["entity"]["audio_content_sha256"] == "a" * 64
+    assert state["entity"]["audio_retention"] == "not_kept"
+
+
+def test_missing_audio_hash_records_reason_on_metadata_only_store(tmp_path, monkeypatch):
+    missing = tmp_path / "absent.wav"
+    state = {}
+    monkeypatch.setattr(ta, "_neotoma_cli_available", lambda: True)
+    monkeypatch.setattr(ta, "_neotoma_auth_preflight", lambda: (True, "ok"))
+    monkeypatch.setattr(ta, "_neotoma_prod_cli_argv", lambda args: ["neotoma", *args])
+    def run(cmd, **kwargs):
+        state["entity"] = json.loads(Path(cmd[cmd.index("--file") + 1]).read_text())[0]
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"structured": {"entities": [{"entity_id": "ent_meta"}]}}), stderr="")
+    monkeypatch.setattr(ta.subprocess, "run", run)
+    monkeypatch.setattr(ta, "_neotoma_cli_json", lambda args: None if args[0] == "schemas" else {"entity": {"snapshot": state["entity"]}})
+    ta.save_transcription(missing, {"transcription_text": "Complete synthetic transcript.", "file_size_bytes": 2048}, attach_audio_file=False)
+    assert state["entity"]["audio_content_sha256"] is None
+    assert state["entity"]["audio_hash_unavailable_reason"]
+    assert state["entity"]["audio_retention"] == "not_kept"
+
+
+def test_full_text_in_temporary_json_reaches_record(storage):
+    state, save = storage
+    save()
+    assert state["entity"]["transcription_text"] == "Synthetic transcript."
+
+
+def test_short_text_for_long_audio_is_rejected_before_store(storage, capsys):
+    state, _ = storage
+    with pytest.raises(RuntimeError, match="shorter than 40"):
+        ta.save_transcription(state["audio"], {"transcription_text": "stub", "audio_duration_seconds": 31})
+    assert "refusing transcription store" in capsys.readouterr().err
+    assert "entity" not in state
 
 
 def test_file_backed_missing_audio_fails_closed(tmp_path, monkeypatch):
