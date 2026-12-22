@@ -763,8 +763,6 @@ gate model is in [docs/foundation/gates_and_workflows.md](docs/foundation/gates_
 
 ## Related posts
 
-- [Your agent fleet now signs its writes](https://markmhendrickson.com/posts/your-agent-fleet-now-signs-its-writes)
-- [Your agent's memory is a markdown file](https://markmhendrickson.com/posts/your-agents-memory-is-a-markdown-file)
 - [Building a truth layer for persistent agent memory](https://markmhendrickson.com/posts/truth-layer-agent-memory)
 - [Agent command centers need one source of truth](https://markmhendrickson.com/posts/agent-command-centers-source-of-truth)
 - [Six agentic trends I'm betting on](https://markmhendrickson.com/posts/six-agentic-trends-betting-on)
