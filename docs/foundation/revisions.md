@@ -291,6 +291,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 | 147 | the PR1129 ARCH consistency repair of 2026-10-23 | WM-35 plants a terminal-but-unlanded child and unmet planning criterion, and requires the derived parent completion read to refuse each until landing and effect evidence are present |
 | 148 | the PR1129 aggregate-parent admission repair of 2026-10-24 | WM-13 and WM-35 cover positive workflow peers, childless and last-child-removed parents, fail-closed classification, live/frontier exclusion, and nonvacuous completion. |
 | 152 | the promised-edits pass of 2026-10-28 | GH-19 added for decision 162's two planted refusals, WF-27 for decision 163's, WF-28 for decision 164's; X-12 notes that decision 163 leaves the closing condition it reads as it is |
+| 154 | the record-backed value conformance pass of 2026-12-22 | PR-9a added beside PR-9 to test the record-backed value rule and its failing literal and fallback cases, per plan decision `operator_data_over_code_principle_2026_12_22` |
 
 ## `data_model.md`
 

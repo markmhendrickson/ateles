@@ -5,7 +5,7 @@
 
 Every rule `principles.md` owns, one entry each: the rule's own statement from `conformance_suite.md`'s matrix, and a link to the heading that argues it. The argument, the cost, the prior art, and the walkthrough are in [`principles.md`](../principles.md) and are not repeated here (decision 66).
 
-11 rules.
+12 rules.
 
 ## [1. A mechanism that does not bind is not a control](../principles.md#1-a-mechanism-that-does-not-bind-is-not-a-control)
 
@@ -42,6 +42,7 @@ Every rule `principles.md` owns, one entry each: the rule's own statement from `
 ## [9. One source, defined once; a comment claiming parity is not parity](../principles.md#9-one-source-defined-once-a-comment-claiming-parity-is-not-parity)
 
 - **PR-9** — the rule this heading states *[M (parity), R (that no unlisted copy exists)]*
+- **PR-9a** — a value that varies by operator, role, policy or deployment has a record as its home and is read from that record at run time; a fallback copy is held equal by a test *[M (record read and fallback parity), R (no unlisted literal value)]*
 
 ## [10. Handing work to the swarm is not completion](../principles.md#10-handing-work-to-the-swarm-is-not-completion)
 
