@@ -94,6 +94,7 @@ HIGH_BLAST_ACTION_TYPES = frozenset(
         "wage",
         "invoice_pay",
         "send_external_comms",
+        "outbound_message",
         "publish",
         "release",
         "delete_entity_or_data",

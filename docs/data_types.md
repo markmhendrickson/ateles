@@ -13,6 +13,12 @@ Schema IDs are stable Neotoma UUIDs; use them when calling `retrieve_entity_by_i
 
 Per-plan autonomy calibration for swarm execution. Defines permission scope, quality criteria, blocking checkpoints, and fallback instructions.
 
+#### Outbound message classification
+
+`outbound_message` is HIGH blast in the code fallback. The active execution policy must also list it in `high_blast_action_types`; an unlisted type remains NEVER under the fail-closed rule. After reading the current policy, the Platform lead can apply this one-line Neotoma correction, preserving every existing entry: `correct(entity_id="ent_dfce6edecefe3eb7fc9e0337", fields={"high_blast_action_types": sorted(set(current_high_blast_action_types) | {"outbound_message"})}, observation_source="policy_update")`. Read the policy back to verify the change.
+
+This classification does not release a send. An outbound message remains at the HIGH checkpoint until a separate approval binding verifies the exact approved text and one-time use against live records. That integrity check cannot by itself prove who wrote a `decision_request`, because agent sessions can write Neotoma. No approval binding is implemented by this classification change.
+
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `title` | string | ✓ | Human-readable label |

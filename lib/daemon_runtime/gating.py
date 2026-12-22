@@ -89,6 +89,7 @@ _FALLBACK_HIGH_BLAST = frozenset(
         "wage",
         "invoice_pay",
         "send_external_comms",
+        "outbound_message",
         "publish",
         "release",
         "delete_entity_or_data",

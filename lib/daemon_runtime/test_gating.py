@@ -409,6 +409,21 @@ def test_blast_radius_for_classification():
     assert pol.blast_radius_for(None) == BlastRadius.LOW
 
 
+def test_outbound_message_is_high_blast_and_unknown_remains_never():
+    policy = _default()
+    assert policy.blast_radius_for("outbound_message") == BlastRadius.HIGH
+    assert policy.blast_radius_for("unrelated_made_up_type") == BlastRadius.NEVER
+    for confidence in (0.0, 1.0):
+        decision = evaluate_gate(
+            confidence=confidence,
+            action_type="outbound_message",
+            policy=policy,
+            successful_recurrences=100,
+        )
+        assert decision.blast_radius == BlastRadius.HIGH
+        assert decision.action != GateAction.AUTO_EXECUTE
+
+
 # ── Checkpoint resolution ────────────────────────────────────────────────────
 
 

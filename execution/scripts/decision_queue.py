@@ -139,6 +139,7 @@ EFFECT_ACTION_TYPES = frozenset(
     {
         "payment",
         "send_external_comms",
+        "outbound_message",
         "publish",
         "delete_entity_or_data",
         "external_api_write",
