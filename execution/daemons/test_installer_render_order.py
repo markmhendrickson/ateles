@@ -12,6 +12,7 @@ when a template is refused, and the recovery message when a load fails.
 from __future__ import annotations
 
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -43,6 +44,9 @@ SIMPLE_INSTALLERS = {
     ),
     "strix": ("com.ateles.strix.plist", "com.ateles.strix", []),
     "cotinga": ("com.ateles.cotinga.plist", "com.ateles.cotinga", []),
+    "desktop-inbox": (
+        "com.ateles.desktop-inbox.plist", "com.ateles.desktop-inbox", ["--load"],
+    ),
 }
 ALL_INSTALLERS = [*SIMPLE_INSTALLERS, "phoenicurus-release"]
 
@@ -429,3 +433,41 @@ def test_whole_output_reports_the_observed_process_for_a_running_job(installer):
 
     assert result.returncode == 0, result.stderr
     assert f"{name} installed; job running (pid 4242)." in result.stdout
+
+
+def test_desktop_inbox_plain_install_does_not_load(tmp_path):
+    name = "desktop-inbox"
+    plist = "com.ateles.desktop-inbox.plist"
+    label = "com.ateles.desktop-inbox"
+    source = DAEMONS / name / "install.sh"
+    daemon_dir, home, installed, stub = _tree(tmp_path, source, name, plist, label)
+    _set_job(stub, label, None)
+    (daemon_dir / plist).write_text(GOOD_TEMPLATE.format(label=label))
+
+    result = _run(daemon_dir, home, stub, label)
+
+    assert result.returncode == 0, result.stderr
+    assert _verbs(stub) == []
+    assert "NEWMARK" in installed.read_text()
+    assert "without loading" in result.stdout
+
+
+def test_desktop_inbox_real_template_has_schedule_watch_paths_and_private_log(tmp_path):
+    name = "desktop-inbox"
+    plist = "com.ateles.desktop-inbox.plist"
+    label = "com.ateles.desktop-inbox"
+    source = DAEMONS / name / "install.sh"
+    daemon_dir, home, installed, stub = _tree(tmp_path, source, name, plist, label)
+    shutil.copy(DAEMONS / name / plist, daemon_dir / plist)
+
+    result = _run(daemon_dir, home, stub, label, ["--load"])
+
+    assert result.returncode == 0, result.stderr
+    data = plistlib.loads(installed.read_bytes())
+    assert data["StartInterval"] == 60
+    assert data["RunAtLoad"] is True
+    assert data["ThrottleInterval"] >= 1
+    assert data["WatchPaths"] == [str(home / "Desktop")]
+    assert data["StandardOutPath"] == str(home / "Library/Logs/ateles/desktop-inbox.log")
+    assert data["StandardErrorPath"] == data["StandardOutPath"]
+    assert all("ateles-rc-src" in arg for arg in data["ProgramArguments"][:2])

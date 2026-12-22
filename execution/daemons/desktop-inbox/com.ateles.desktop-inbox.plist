@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.ateles.desktop-inbox</string>
+  <key>ProgramArguments</key><array>
+    <string><HOME>/ateles-rc-src/.venv/bin/python3</string>
+    <string><HOME>/ateles-rc-src/execution/daemons/desktop-inbox/watcher.py</string>
+    <string>scan</string>
+  </array>
+  <key>WorkingDirectory</key><string><HOME>/ateles-rc-src</string>
+  <key>StartInterval</key><integer>60</integer>
+  <!-- WATCH_PATHS -->
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string><HOME>/Library/Logs/ateles/desktop-inbox.log</string>
+  <key>StandardErrorPath</key><string><HOME>/Library/Logs/ateles/desktop-inbox.log</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>HOME</key><string><HOME></string>
+    <!-- ROOTS_ENV -->
+  </dict>
+</dict></plist>
