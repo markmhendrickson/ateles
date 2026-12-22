@@ -865,7 +865,8 @@ def test_unsafe_amount_builds_no_handler_and_exact_wise_cents_match_series(rail,
     entity = _profile(payment_type=rail, btc_address="synthetic-address",
                       wise_recipient_id=7, wise_recipient_name="Example Recipient",
                       neotoma_task_id="synthetic-task",
-                      calendar_recurring_event_id=SERIES, amount_eur=amount)
+                      calendar_recurring_event_id=SERIES, amount_eur=amount,
+                      calendar_keywords=["movement", "class"])
     _serve(monkeypatch, {"entities": [entity]})
     stranded = []
     handlers = load_handlers(stranded)
