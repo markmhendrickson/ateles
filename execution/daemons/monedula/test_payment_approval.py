@@ -398,6 +398,55 @@ def test_malformed_approval_row_holds_valid_approval_and_alerts(env, monkeypatch
     assert any("payment approval could not be raised or read" in alert for alert in alerts)
 
 
+def test_unreadable_existing_approval_notice_reports_unknown_status(env, monkeypatch):
+    w, neo = env
+    w.tick()
+    key = neo.only["payment_key"]
+    neo.resolve(key, "approved", "attended yoga")
+    neo.fail_query_for = {key}
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+
+    w.tick(minutes=15)
+
+    assert w.handler.execute_calls == []
+    notice = next(a for a in alerts if "payment approval could not be raised or read" in a)
+    assert "record status is unknown" in notice.lower()
+    assert "does not exist" not in notice.lower()
+    assert "no approval request exists" not in notice.lower()
+    assert "payment is held" in notice.lower()
+    assert key[:12] in notice
+    assert payment_approval.COORDINATOR_DESTINATION in notice
+    assert "investigate" in notice.lower() and "recover" in notice.lower()
+
+
+def test_failed_read_back_after_write_notice_reports_unknown_status(env, monkeypatch):
+    w, neo = env
+    request = neo.request
+
+    def unreadable_read_back(method, path, body=None):
+        if path == "/entities/query" and neo.writes:
+            raise payment_approval.ApprovalError("query failed")
+        return request(method, path, body)
+
+    monkeypatch.setattr(payment_approval, "_request", unreadable_read_back)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+
+    w.tick()
+
+    assert neo.writes == 1 and len(neo.rows) == 1
+    assert w.handler.execute_calls == []
+    notice = next(a for a in alerts if "payment approval could not be raised or read" in a)
+    assert "record status is unknown" in notice.lower()
+    assert "does not exist" not in notice.lower()
+    assert "no approval request exists" not in notice.lower()
+    assert "payment is held" in notice.lower()
+    assert neo.only["payment_key"][:12] in notice
+    assert payment_approval.COORDINATOR_DESTINATION in notice
+    assert "investigate" in notice.lower() and "recover" in notice.lower()
+
+
 @pytest.mark.parametrize("variant", [
     "empty_snapshot_fallback", "nested_empty_snapshot", "two_collections",
     "two_collections_bad", "unknown_shape", "bad_full_snapshot", "wrong_full_id",

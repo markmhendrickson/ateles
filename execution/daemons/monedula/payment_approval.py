@@ -613,9 +613,10 @@ def collect(
                 item,
                 "unavailable",
                 f"monedula: payment approval could not be raised or read for "
-                f"{describe(item)} (see the daemon log). That payment is held and "
-                "the next tick retries; no approval request exists yet, so no "
-                "stale alert can fire for it.",
+                f"{describe(item)}. The approval record status is unknown because "
+                "it could not be verified. That payment is held and the next tick "
+                f"retries. Investigate the record and recover {COORDINATOR_DESTINATION}; "
+                "see the daemon log.",
                 "blocker",
             )
             result.states[key] = "blocked"
