@@ -146,7 +146,9 @@ def test_neotoma_amount_uses_original_json_literal(monkeypatch):
 
 @pytest.mark.parametrize("raw,detail", [
     (-3, "must be positive"), ("text", "plain decimal number"),
-    ("1.001", "decimal places"), (100.04, "whole number"),
+    ("1.001", "decimal places"), ("100.004", "decimal places"),
+    ("1e2", "plain decimal number"), ("1,000", "plain decimal number"),
+    ("", "plain decimal number"),
     (True, "plain decimal number"), (None, "plain decimal number"),
     (float("nan"), "plain decimal number"), ("NaN", "plain decimal number"),
 ])
@@ -161,7 +163,8 @@ def test_bad_neotoma_amount_has_accurate_stranding(monkeypatch, raw, detail):
 @pytest.mark.parametrize("raw,detail", [
     ("0", "must be positive"), ("-3", "must be positive"),
     ("text", "plain decimal number"), ("1.001", "decimal places"),
-    ("100.04", "whole number"),
+    ("100.004", "decimal places"), ("1e2", "plain decimal number"),
+    ("1,000", "plain decimal number"), ("", "plain decimal number"),
 ])
 def test_bad_env_amount_has_operator_visible_stranding(monkeypatch, raw, detail):
     monkeypatch.setenv("MONEDULA_PROFILES", "TEST")
@@ -173,16 +176,29 @@ def test_bad_env_amount_has_operator_visible_stranding(monkeypatch, raw, detail)
     assert detail in strandings[0].detail
 
 
-def test_env_and_neotoma_cent_holds_give_same_recovery(monkeypatch):
-    _serve(monkeypatch, {"entities": [_profile(amount_eur="100.04")]})
+def test_env_and_neotoma_malformed_cent_holds_give_same_recovery(monkeypatch):
+    _serve(monkeypatch, {"entities": [_profile(amount_eur="100.004")]})
     neotoma_strandings: list = []
     assert load_profiles_from_neotoma(neotoma_strandings) == []
     monkeypatch.setenv("MONEDULA_PROFILES", "TEST")
     monkeypatch.setenv("TEST_CALENDAR_KEYWORDS", "test")
-    monkeypatch.setenv("TEST_AMOUNT_EUR", "100.04")
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "100.004")
     env_strandings: list = []
     assert load_profiles(env_strandings) == []
+    assert [s.reason for s in env_strandings] == [REASON_BAD_AMOUNT]
+    assert [s.reason for s in neotoma_strandings] == [REASON_BAD_AMOUNT]
+    assert "decimal places" in env_strandings[0].detail
     assert env_strandings[0].detail == neotoma_strandings[0].detail
+
+    _serve(monkeypatch, {"entities": [_profile(amount_eur="100.04")]})
+    neotoma_strandings = []
+    neotoma_profiles = load_profiles_from_neotoma(neotoma_strandings)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "100.04")
+    env_strandings = []
+    env_profiles = load_profiles(env_strandings)
+    assert [p.amount_eur for p in neotoma_profiles] == [p.amount_eur for p in env_profiles]
+    assert [str(p.amount_eur) for p in env_profiles] == ["100.04"]
+    assert neotoma_strandings == env_strandings == []
 
 
 @pytest.mark.parametrize("raw", ["abc", 1.5, True, -3, 0, "1e3"])
