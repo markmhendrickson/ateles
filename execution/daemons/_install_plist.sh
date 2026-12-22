@@ -98,6 +98,7 @@ ateles_install_summary() {
 
 install_rendered_plist() {
   local name="$1" label="$2" template="$3" dest="$4"
+  local load_mode="${5:-load}"
   local dir rendered backup="" before after unload_status
   ATELES_INSTALLED_JOB_STATE=""
 
@@ -110,6 +111,18 @@ install_rendered_plist() {
     echo "ERROR: $name was not installed: its plist template could not be rendered safely." >&2
     echo "       Nothing was changed. Any registered $name job was left untouched." >&2
     return 1
+  fi
+
+  if [ "$load_mode" = "install-only" ]; then
+    before="$(_ateles_job_state "$label")"
+    if [ "$before" != "not registered" ]; then
+      rm -f "$rendered"
+      echo "ERROR: $name is already registered or its state is unknown; use --load to update it safely." >&2
+      return 1
+    fi
+    mv -f "$rendered" "$dest"
+    echo "$name plist installed without loading the job."
+    return 0
   fi
 
   before="$(_ateles_job_state "$label")"

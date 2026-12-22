@@ -110,6 +110,8 @@ TEST_RUNNER_NAMES: frozenset[str] = frozenset(
 
 DAEMON_CONFIG_NAMES: frozenset[str] = frozenset(
     {
+        "DESKTOP_INBOX_ROOTS",
+        "DESKTOP_INBOX_STATE_DIR",
         "APIS_A2A_ENABLE",
         "APIS_A2A_HOST",
         "APIS_A2A_PORT",
