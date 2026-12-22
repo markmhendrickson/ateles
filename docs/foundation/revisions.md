@@ -488,6 +488,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 | 133 | the roles-as-slots ruling of 2026-10-13 | the review end's role list marked as example names of the reference workflows; no invariant changed; recorded late, in the follow-up that also restored the 133 row for `migration.md` |
 | 134 | the builder-never-reviews ruling of 2026-10-13 | the review end's role list drops `pm`, which is declared `work`, and states that a review step is one declared `review`, in place of the sentence that nothing distinguishes a review step from a working step; no invariant changed |
 | 135 | the conditioned-payment ruling of 2026-10-13 | the list of necessary returns excepts a `payment` released on its own parameters from the never-set, with no invariant changed |
+| 153 | the data-over-code ruling pass of 2026-12-22 | principle 9 gains the record-backed value rule and its limits, per plan decision `operator_data_over_code_principle_2026_12_22` |
 
 ## `scenarios.md`
 
