@@ -862,6 +862,24 @@ def test_successful_run_envelope_has_no_spurious_reason(
     assert env["stdout"] == "branch-name"
 
 
+def test_fly_deliverable_warning_is_in_success_envelope(fake_repo, monkeypatch, capsys) -> None:
+    async def _ok(skill, prompt, **kwargs):
+        return SkillResult(
+            skill, True, 0, "[Report](/tmp/report.md)", "", provider="codex",
+            deliverable_may_be_lost=["/tmp/report.md"],
+        )
+
+    monkeypatch.setattr(dispatch_role, "run_skill", _ok)
+    monkeypatch.setattr(dispatch_role, "_load_agent_def", lambda r: _stub_def())
+    rc = dispatch_role.main(
+        ["--role", "cicada", "--task", "x", "--provider", "codex", "--json"]
+    )
+    assert rc == 0
+    env = _envelope(capsys)
+    assert env["ok"] is True
+    assert env["deliverable_may_be_lost"] == ["/tmp/report.md"]
+
+
 def test_refused_role_writes_a_failure_envelope(fake_repo, monkeypatch, capsys) -> None:
     """A refusal is still a dispatch that produced no work. Under --json it
     owes the caller an envelope, not just a stderr line."""

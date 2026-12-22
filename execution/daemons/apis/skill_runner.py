@@ -49,7 +49,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -2060,6 +2060,33 @@ def notify_dispatch_failure(
 # ── SkillResult ────────────────────────────────────────────────────────────────
 
 
+def _append_fly_deliverable_note(task_entity_id: str, note: str) -> bool:
+    """Append a warning through the task's existing versioned notes field."""
+    from lib.daemon_runtime.gating import (  # noqa: PLC0415
+        fetch_task_snapshot, fetch_task_snapshot_and_version,
+    )
+    from lib.daemon_runtime.task_lifecycle import set_task_field_if_version  # noqa: PLC0415
+
+    for _ in range(3):
+        snapshot, version = fetch_task_snapshot_and_version(task_entity_id)
+        if not isinstance(snapshot, dict) or not version:
+            return False
+        previous = snapshot.get("notes") or ""
+        if not isinstance(previous, str):
+            return False
+        value = previous + ("\n" if previous else "") + note
+        written = set_task_field_if_version(
+            task_entity_id, "notes", value, expected_version=version,
+            handler="apis", key_suffix=f"fly-deliverable-{time.time_ns()}",
+        )
+        if written.ok:
+            saved = fetch_task_snapshot(task_entity_id)
+            return isinstance(saved, dict) and saved.get("notes") == value
+        if not written.conflict:
+            return False
+    return False
+
+
 @dataclass
 class SkillResult:
     skill: str
@@ -2098,6 +2125,9 @@ class SkillResult:
     # Fly runner keeps the last 256 KB). The stdout then starts with a marker
     # line saying so; a caller that needs the complete output must check this.
     output_truncated: bool = False
+    # Machine-local files named in a short successful Fly reply may disappear
+    # when the machine stops. Empty on all other results.
+    deliverable_may_be_lost: list[str] = field(default_factory=list)
     # Fly executor (ateles#1456): the remote run id, the state its machine was
     # left in ("terminated" or "unconfirmed"; an unconfirmed machine keeps its
     # reservation for the reaper), and whether the run's outcome is unknown
@@ -5048,12 +5078,34 @@ async def _run_skill_once(
             ),
             usage=_usage,
             output_truncated=bool(_fly_job is not None and _fly_job.stdout_truncated),
+            deliverable_may_be_lost=(
+                list(_fly_job.deliverable_may_be_lost) if _fly_job is not None else []
+            ),
             remote_outcome_unknown=bool(_fly_job is not None and _fly_job.outcome_unknown),
             remote_run_id=_fly_job.run_id if _fly_job is not None else "",
             remote_machine_state=_fly_job.remote_state if _fly_job is not None else "",
             **_fly_delivery_fields(
                 _fly_job, unknown=bool(_fly_job is not None and _fly_job.outcome_unknown)),
         )
+        if result.ok and result.deliverable_may_be_lost:
+            _warning = (
+                "deliverable_may_be_lost: short successful Fly output references "
+                "machine-local files: " + ", ".join(result.deliverable_may_be_lost)
+            )
+            if _fly_job.missing_deliverable_tool_note:
+                _warning += "; unavailable tool: " + _fly_job.missing_deliverable_tool_note
+            result.stderr = (result.stderr.rstrip() + "\n" if result.stderr else "") + _warning + "\n"
+            _fly_note += " deliverable_may_be_lost=true"
+            log.warning("[apis] %s: %s", skill, _warning)
+            if task_entity_id:
+                try:
+                    _noted = await asyncio.to_thread(
+                        _append_fly_deliverable_note, task_entity_id, _warning)
+                except Exception as exc:  # noqa: BLE001 — reporting must not change job outcome
+                    log.warning("[apis] %s: Fly deliverable task note failed: %s", skill, type(exc).__name__)
+                else:
+                    if not _noted:
+                        log.warning("[apis] %s: Fly deliverable task note could not be verified", skill)
         if _fly_job is not None and _fly_job.remote_state == "unconfirmed":
             log.warning(
                 f"[apis] {skill}: remote run {_fly_job.run_id} finished and its result was "

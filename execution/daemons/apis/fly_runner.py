@@ -87,6 +87,12 @@ RECORD_REFUSED_MESSAGE = (
 )
 # run_job.py keeps the LAST this-many bytes of stdout (STDOUT_CAP_BYTES there).
 RUNNER_STDOUT_CAP_BYTES = 256 * 1024
+# A short reply consisting of machine-local file links is unlikely to contain
+# the deliverable itself. This is a warning, not a verdict on the job's exit.
+DELIVERABLE_WARNING_MAX_BYTES = 2048
+MACHINE_LOCAL_PATH = re.compile(
+    r"(?<![\w/])(?:/dev/shm|/tmp|/app|/run/job)(?:/[^\s)\]>\"'`]+)?"
+)
 MCP_CONFIG_PLACEHOLDER = "@@ATELES_JOB_MCP_CONFIG@@"
 KEY_ONLY_NEOTOMA_TOOLS_NOTE = (
     "Ran on Fly with the role's AAuth key only: this run had no Neotoma MCP tools."
@@ -2437,6 +2443,8 @@ class FlyJob:
     # runner kept only the tail of an oversized stdout.
     machine_id: str = ""
     stdout_truncated: bool = False
+    deliverable_may_be_lost: list[str] = field(default_factory=list)
+    missing_deliverable_tool_note: str = ""
     # "terminated" or "unconfirmed" once the executor tried to settle a
     # machine for this job; and whether the job's outcome is unknown (a
     # lost wait or a missing result record).
@@ -5143,6 +5151,21 @@ class FlyExecutor:
             log.error(f"[fly] run={job.run_id} credential probe failed: {record['refused']}")
         stdout = redact_nonces(record["stdout"])
         stderr = redact_nonces(record["stderr_tail"])
+        if (rc == 0 and not record["stdout_truncated"]
+                and len(stdout.encode("utf-8")) < DELIVERABLE_WARNING_MAX_BYTES):
+            job.deliverable_may_be_lost = list(dict.fromkeys(
+                match.group(0) for match in MACHINE_LOCAL_PATH.finditer(stdout)
+            ))[:5]
+            if job.deliverable_may_be_lost:
+                for line in stderr.splitlines():
+                    lower = line.lower()
+                    if ("git clone" in lower or "network" in lower) and any(
+                            term in lower for term in (
+                                "unavailable", "not available", "not found", "disabled",
+                                "failed", "denied", "blocked", "could not")):
+                        job.missing_deliverable_tool_note = line[:200]
+                        break
+                log.warning("[fly] run=%s: successful short output references machine-local files", job.run_id)
         if record["stdout_truncated"]:
             # Never silent: the caller's stdout says so on its first line (a
             # verdict parsed from the LAST line is unaffected), stderr says
