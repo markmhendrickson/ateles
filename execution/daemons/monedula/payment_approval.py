@@ -554,9 +554,9 @@ def collect(
         except Exception as exc:  # noqa: BLE001 - alerting must not break the tick
             log.error(f"payment_approval notify failed: {type(exc).__name__}")
 
-    def describe(item: Any, *, one_off: bool = True) -> str:
+    def describe(item: Any) -> str:
         profile = getattr(item.handler, "profile", None)
-        if one_off and getattr(profile, "one_off", False):
+        if not item.is_calendar:
             rail = str(getattr(profile, "payment_type", ""))
             return (
                 f"{item.label} invoice due {item.payment_date} "
@@ -570,7 +570,6 @@ def collect(
 
     unavailable = 0
     for item in items:
-        one_off = bool(getattr(getattr(item.handler, "profile", None), "one_off", False))
         key = match_key(item)
         raised_now = False
         try:
@@ -590,7 +589,7 @@ def collect(
                     f"It awaits your payment decision {COORDINATOR_DESTINATION}; nothing is paid until you answer. "
                     f"To approve this invoice, answer 'yes {item.handler_name}'; "
                     "to skip it, answer 'no'."
-                    if one_off else
+                    if not item.is_calendar else
                     f"It awaits your answer {COORDINATOR_DESTINATION}; nothing "
                     f"is paid until you answer. To approve, answer 'attended "
                     f"{item.handler_name}' (or 'yes {item.handler_name}'); to skip "
@@ -663,11 +662,13 @@ def collect(
                 say(
                     item,
                     "stale",
-                    f"monedula: payment approval for {describe(item, one_off=False)} has been "
+                    f"monedula: payment approval for {describe(item)} has been "
                     f"awaiting your answer for over {interval * stale_hours():g}h. "
                     "Is the coordinator session watching payment_approval records? "
-                    f"To approve, answer 'attended {item.handler_name}' (or 'yes "
-                    f"{item.handler_name}'); to skip it, answer 'no'.",
+                    + (f"To approve this invoice, answer 'yes {item.handler_name}'; "
+                       "to skip it, answer 'no'." if not item.is_calendar else
+                       f"To approve, answer 'attended {item.handler_name}' (or 'yes "
+                       f"{item.handler_name}'); to skip it, answer 'no'."),
                     "blocker",
                     suffix=f":{interval}",
                 )

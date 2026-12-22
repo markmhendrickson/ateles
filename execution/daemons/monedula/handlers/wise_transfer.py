@@ -977,7 +977,7 @@ def _update_task_impl(profile: PaymentProfile, result: dict) -> bool:
 
         # A one-off invoice has no "next" occurrence: close the task and archive
         # the profile so the next daily run cannot pay the same invoice twice.
-        if profile.one_off:
+        if profile.one_off and not profile.calendar_keywords:
             if result.get("status") != "sent":
                 log.info(
                     f"[{profile.name}] one-off payment not sent - leaving task and "

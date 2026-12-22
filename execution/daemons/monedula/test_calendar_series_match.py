@@ -160,6 +160,50 @@ def test_unset_series_loads_as_keyword_only(rail, value, monkeypatch):
     assert _load_profile("TEST").calendar_recurring_event_id == ""
 
 
+@pytest.mark.parametrize("rail,handler_type", [("btc", BtcTransferHandler), ("wise", WiseTransferHandler)])
+def test_calendar_profile_with_null_due_date_still_loads_and_matches_event(
+    rail, handler_type, monkeypatch,
+):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(
+        payment_type=rail, calendar_keywords=["movement"], due_date=None,
+        one_off=True,
+    )]})
+    strandings = []
+    profiles = load_profiles_from_neotoma(strandings)
+    assert len(profiles) == 1 and strandings == []
+    assert profiles[0].due_date == ""
+    assert len(handler_type(profiles[0]).matches([_session("instance")])) == 1
+
+
+@pytest.mark.parametrize("rail,handler_type", [("btc", BtcTransferHandler), ("wise", WiseTransferHandler)])
+def test_calendar_profile_with_invalid_unused_due_date_loads_on_both_sources(
+    rail, handler_type, monkeypatch,
+):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    _serve(monkeypatch, {"entities": [_profile(
+        payment_type=rail, calendar_keywords=["movement"],
+        due_date="not-a-date", one_off=True,
+    )]})
+    strandings = []
+    (profile,) = load_profiles_from_neotoma(strandings)
+    assert strandings == [] and profile.due_date == ""
+    assert len(handler_type(profile).matches([_session("instance")])) == 1
+
+    monkeypatch.setenv("TEST_CALENDAR_KEYWORDS", "movement")
+    monkeypatch.setenv("TEST_PAYMENT_TYPE", rail)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "10")
+    monkeypatch.setenv("TEST_ONE_OFF", "1")
+    monkeypatch.setenv("TEST_DUE_DATE", "not-a-date")
+    env_strandings = []
+    env_profile = _load_profile("TEST", env_strandings)
+    assert env_profile is not None and env_strandings == []
+    assert env_profile.due_date == ""
+    assert len(handler_type(env_profile).matches([_session("instance")])) == 1
+
+
 @pytest.mark.parametrize("handler_type,rail", RAILS)
 @pytest.mark.parametrize("field,value", [
     ("id", " " + SERIES), ("id", SERIES + " "),

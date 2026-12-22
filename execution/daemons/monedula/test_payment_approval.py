@@ -308,6 +308,33 @@ def test_one_off_approval_describes_invoice_and_payment_decision(env, monkeypatc
     assert neo.writes == 1
 
 
+def test_calendar_match_with_one_off_flag_uses_attendance_notice(env, monkeypatch):
+    w, neo = _btc_one_off_world(env)
+    w.handler.profile.calendar_keywords = ["yoga"]
+    w.calendars["primary"] = [_event("evt-1")]
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    w.tick()
+    notice = next(a for a in alerts if "payment approval needed" in a)
+    assert "session" in notice and "attended synthetic" in notice
+    assert payment_approval.COORDINATOR_DESTINATION in notice
+    assert "invoice" not in notice.lower()
+    assert neo.writes == 1
+
+
+def test_due_date_match_without_one_off_flag_uses_invoice_notice(env, monkeypatch):
+    w, neo = _btc_one_off_world(env)
+    w.handler.profile.one_off = False
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    w.tick()
+    notice = next(a for a in alerts if "payment approval needed" in a)
+    assert "invoice due" in notice and "payment decision" in notice
+    assert "yes synthetic" in notice
+    assert "attended" not in notice.lower()
+    assert neo.writes == 1
+
+
 @pytest.mark.parametrize("due", [
     "future", "invalid-date", "", " 2026-01-01", "2026-01-01 ",
     "20260101", "2026-W01-1", "٢٠٢٦-٠١-٠١",

@@ -483,14 +483,16 @@ def load_profiles_from_neotoma(
 
         raw_due_date = _due_date_field(snap)
         declared_one_off = _bool_field(snap, "one_off")
-        if (raw_due_date != "" or (declared_one_off and not calendar_keywords)) and not valid_due_date(raw_due_date):
+        if not calendar_keywords and (raw_due_date != "" or declared_one_off) and not valid_due_date(raw_due_date):
             log.warning(f"payment_profile {label!r} invalid due_date — held")
             _strand(
                 item.get("entity_id"), label, REASON_BAD_DUE_DATE,
                 "Invalid due_date; payment is HELD. Correct the profile due_date to an exact YYYY-MM-DD calendar date.",
             )
             return
-        due_date = raw_due_date
+        due_date = (
+            raw_due_date if not calendar_keywords or valid_due_date(raw_due_date) else ""
+        )
         one_off = declared_one_off or (not calendar_keywords and bool(due_date))
 
         # A profile needs at least one trigger: calendar keywords (recurring,
@@ -724,7 +726,7 @@ def _load_profile(
     calendar_keywords = [
         k.strip().lower() for k in keywords_raw.split(",") if k.strip()
     ]
-    if (raw_due_date or (env("ONE_OFF") == "1" and not calendar_keywords)) and not valid_due_date(raw_due_date):
+    if not calendar_keywords and (raw_due_date or env("ONE_OFF") == "1") and not valid_due_date(raw_due_date):
         log.warning(f"[{prefix}] invalid due date — profile held")
         if strandings is not None:
             from strandings import REASON_BAD_DUE_DATE, Stranding
@@ -813,7 +815,9 @@ def _load_profile(
         wise_iban=env("WISE_IBAN"),
         wise_recipient_name=env("WISE_RECIPIENT_NAME"),
         wise_recipient_id=recipient_id,
-        due_date=raw_due_date,
+        due_date=(
+            raw_due_date if not calendar_keywords or valid_due_date(raw_due_date) else ""
+        ),
         one_off=env("ONE_OFF") == "1" or (not calendar_keywords and bool(raw_due_date)),
         # btc
         btc_address=env("BTC_ADDRESS"),
