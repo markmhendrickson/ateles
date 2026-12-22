@@ -17,7 +17,10 @@ client is installed on `httpx` itself, not on `turdus`.
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -123,7 +126,7 @@ def test_store_email_entity_payload_shape(monkeypatch):
     assert entity["entity_type"] == "email_message"
     assert entity["canonical_name"] == "email_message:gmail:msg-1"
     # Flat, not nested: /store drops an unrecognized "snapshot" key wholesale.
-    assert entity["sender"] == _MESSAGE["sender"]
+    assert entity["from_address"] == "billing@vendor.example"
     assert entity["subject"] == _MESSAGE["subject"]
 
 
@@ -230,8 +233,100 @@ def test_store_email_entity_payload_is_flat(monkeypatch):
     )["json"]["entities"][0]
     assert "snapshot" not in entity
     assert entity["entity_type"] == "email_message"
-    assert entity["message_id"] == "msg-1"
-    assert entity["source"] == "gmail"
+    assert entity["gmail_message_id"] == "msg-1"
+    assert entity["mailbox"] == "gmail"
+
+
+def test_email_payload_uses_declared_fields_and_full_body(monkeypatch):
+    turdus = _load_turdus(monkeypatch)
+    capture = {}
+    _install_fake_client(monkeypatch, {"entities": [{"entity_id": "ent_email_1"}]}, capture=capture)
+    message = dict(_MESSAGE, thread_id="thread-1", to_address="reader@example.net",
+                   body_text="First line\nSecond line", body_excerpt="First line",
+                   sent_at="2026-07-07T23:59:00Z", in_reply_to="<prior@example.net>",
+                   language="en", summary="An invented invoice.",
+                   attachment_filenames=["invoice.pdf"], has_html=True)
+    asyncio.run(turdus._store_email_entity(message))
+    entity = capture["calls"][0]["json"]["entities"][0]
+    assert entity == {
+        "entity_type": "email_message", "canonical_name": "email_message:gmail:msg-1",
+        "gmail_message_id": "msg-1", "gmail_thread_id": "thread-1",
+        "from_address": "billing@vendor.example", "from_name": "Vendor",
+        "to_address": "reader@example.net", "subject": "Your invoice is ready",
+        "body_text": "First line\nSecond line", "body_excerpt": "First line",
+        "received_at": "2026-07-08T00:00:00Z", "sent_at": "2026-07-07T23:59:00Z",
+        "category": "actionable", "attachment_filenames": ["invoice.pdf"],
+        "attachment_count": 1, "has_attachments": True, "has_html": True,
+        "in_reply_to": "<prior@example.net>", "language": "en",
+        "summary": "An invented invoice.", "mailbox": "gmail",
+        "notes": "labels: INBOX",
+    }
+    assert not {"message_id", "sender", "snippet", "date", "labels", "source",
+                "classification"} & entity.keys()
+
+
+def test_poll_fetches_full_detail_and_decodes_body(monkeypatch):
+    turdus = _load_turdus(monkeypatch)
+    calls = []
+    detail = {"id": "msg-1", "threadId": "thread-1", "internalDate": "1783468800000",
+              "payload": {"headers": [{"name": "From", "value": "Vendor <billing@vendor.example>"},
+                                      {"name": "To", "value": "reader@example.net"}],
+                          "parts": [{"mimeType": "text/plain", "body": {
+                              "data": base64.urlsafe_b64encode(b"Entire invented body\nNext line").decode()}}]}}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        data = [{"id": "msg-1", "from": "Vendor <billing@vendor.example>",
+                 "subject": "Invented", "date": "2026-07-08T00:00:00Z"}] if "+triage" in cmd else detail
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(turdus.subprocess, "run", fake_run)
+    [message] = turdus._poll_gmail_messages(1)
+    assert message["body_text"] == "Entire invented body\nNext line"
+    assert message["thread_id"] == "thread-1"
+    assert calls[1][:5] == ["gws", "gmail", "users", "messages", "get"]
+
+
+def test_html_only_detail_keeps_whole_text_and_attachments(monkeypatch):
+    turdus = _load_turdus(monkeypatch)
+    detail = {"threadId": "thread-2", "payload": {
+        "headers": [{"name": "From", "value": "Writer <writer@example.net>"},
+                    {"name": "Date", "value": "Wed, 08 Jul 2026 10:00:00 +0000"}],
+        "parts": [{"mimeType": "text/html", "body": {"data":
+                   base64.urlsafe_b64encode(b"<p>First line</p><p>Second line</p>").decode()}},
+                  {"mimeType": "application/pdf", "filename": "invented.pdf",
+                   "body": {"attachmentId": "att-1"}}]}}
+    fields = turdus._detail_fields(detail)
+    assert fields["body_text"] == "First line\nSecond line"
+    assert fields["has_html"] is True
+    assert fields["attachment_filenames"] == ["invented.pdf"]
+    assert fields["sent_at"] == "2026-07-08T10:00:00Z"
+
+
+def test_poll_keeps_pointer_when_detail_fetch_fails(monkeypatch, caplog):
+    turdus = _load_turdus(monkeypatch)
+
+    def fake_run(cmd, **kwargs):
+        if "+triage" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([
+                {"id": "msg-1", "from": "Sender <sender@example.net>",
+                 "subject": "Invented", "date": "2026-07-08T00:00:00Z"}]), "")
+        return subprocess.CompletedProcess(cmd, 1, "", "invented failure")
+
+    monkeypatch.setattr(turdus.subprocess, "run", fake_run)
+    [message] = turdus._poll_gmail_messages(1)
+    assert message["id"] == "msg-1"
+    assert message["sender"] == "Sender <sender@example.net>"
+    assert message["body_text"] == ""
+    capture = {}
+    _install_fake_client(monkeypatch, {"entities": [{"entity_id": "ent_email_1"}]}, capture=capture)
+    asyncio.run(turdus._store_email_entity(message))
+    entity = capture["calls"][0]["json"]["entities"][0]
+    assert entity["gmail_message_id"] == "msg-1"
+    assert entity["from_address"] == "sender@example.net"
+    assert entity["received_at"] == "2026-07-08T00:00:00Z"
+    assert entity["body_text"] == ""
+    assert "detail fetch failed" in caplog.text
 
 
 def test_create_task_for_email_links_task_to_email_entity(monkeypatch):
