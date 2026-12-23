@@ -787,6 +787,7 @@ def test_mapped_or_scalar_keywords_strand_the_profile_and_build_no_handler(
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     _env_profile(monkeypatch, rail)
     entity = _profile(payment_type=rail, btc_address="synthetic-address",
+                      calendar_keywords=["movement"],
                       calendar_recurring_event_id=SERIES)
     entity["snapshot"]["calendar_keywords"] = ["movement"]
     entity["snapshot"][field] = value
@@ -853,21 +854,52 @@ def test_amount_eur_refuses_unsafe_notation(raw):
 
 
 @pytest.mark.parametrize("rail", ["btc", "wise"])
-@pytest.mark.parametrize("amount", [True, 10.5, "10.5"])
-def test_coerced_amount_builds_no_handler_that_can_match_a_series_event(rail, amount, monkeypatch):
-    """The effect: a boolean or fractional amount holds the profile, so no handler is built and no
-    series-matching event can raise an approval with a coerced amount."""
+@pytest.mark.parametrize("amount", [True, 10.5, "10.505", "10.5", "10.50"])
+def test_unsafe_amount_builds_no_handler_and_exact_wise_cents_match_series(rail, amount, monkeypatch):
+    """Unsafe amounts cannot reach approval; valid Wise cents retain their exact amount."""
     from handlers import load_handlers
 
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     _env_profile(monkeypatch, rail)
     entity = _profile(payment_type=rail, btc_address="synthetic-address",
-                      calendar_recurring_event_id=SERIES, amount_eur=amount)
+                      wise_recipient_id=7, wise_recipient_name="Example Recipient",
+                      neotoma_task_id="synthetic-task",
+                      calendar_recurring_event_id=SERIES, amount_eur=amount,
+                      calendar_keywords=["movement", "class"])
     _serve(monkeypatch, {"entities": [entity]})
     stranded = []
-    assert load_handlers(stranded) == []
-    assert [s.reason for s in stranded] == ["invalid_amount"]
+    handlers = load_handlers(stranded)
+    if rail == "wise" and amount in ("10.5", "10.50"):
+        (handler,) = handlers
+        assert isinstance(handler, WiseTransferHandler)
+        assert str(handler.profile.amount_eur) == "10.50"
+        (match,) = handler.matches([_session("instance")])
+        preview = handler.preview(match)
+        assert "€10.50 Wise" in preview
+        assert "€10.51 Wise" not in preview
+        assert stranded == []
+    else:
+        assert handlers == []
+        assert [s.reason for s in stranded] == ["invalid_amount"]
+        if rail == "btc" and amount in ("10.5", "10.50"):
+            assert "whole-euro amount" in stranded[0].detail
+        if rail == "wise" and amount == "10.505":
+            assert "exact cents amount" in stranded[0].detail
+
+
+@pytest.mark.parametrize("rail,expected", [
+    ("btc", "whole-euro amount"), ("wise", "exact cents amount"),
+])
+def test_environment_amount_hold_names_rail_rule(monkeypatch, rail, expected):
+    from handlers.payment_profile import load_profiles
+
+    _env_profile(monkeypatch, rail)
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "10.50" if rail == "btc" else "10.505")
+    stranded = []
+    assert load_profiles(stranded) == []
+    assert len(stranded) == 1
+    assert expected in stranded[0].detail
 
 
 def test_env_cent_amount_builds_no_handler(monkeypatch):

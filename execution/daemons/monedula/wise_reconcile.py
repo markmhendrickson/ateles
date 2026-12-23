@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +27,15 @@ FIRST_BUSINESS_DAYS = 3
 
 class TransferReadError(ValueError):
     """The transfer response cannot prove a current payment state."""
+
+
+class FundedAmountMismatch(TransferReadError):
+    """A sent transfer has a usable amount that differs from the obligation."""
+
+    def __init__(self, expected: Decimal, funded: Decimal) -> None:
+        self.expected = expected
+        self.funded = funded
+        super().__init__("Wise funded amount does not match amount owed")
 
 
 def _stamp(value: Any) -> datetime:
@@ -84,6 +94,7 @@ def _utc_now() -> datetime:
 
 def read_transfer_status(
     token: str, transfer_id: int, transport: Callable[[str, str], Any],
+    expected_amount: Decimal | int | None = None,
 ) -> tuple[str, str]:
     """Return ``(current status, observation time)`` for one transfer read."""
     if not isinstance(transfer_id, int) or transfer_id <= 0:
@@ -92,7 +103,25 @@ def read_transfer_status(
     # than a read that was requested after it.
     observed_at = _utc_now().isoformat()
     body = transport(token, f"/v1/transfers/{transfer_id}")
-    return current_status(body, transfer_id), observed_at
+    status = current_status(body, transfer_id)
+    if status == "outgoing_payment_sent":
+        if expected_amount is None:
+            raise TransferReadError("Wise amount cannot be checked without its profile")
+        from handlers.payment_profile import parse_amount_eur
+
+        if body.get("sourceCurrency") != "EUR" or body.get("targetCurrency") != "EUR":
+            raise TransferReadError("Wise transfer currency was not usable")
+        try:
+            funded = body.get("sourceValue")
+            if isinstance(funded, float):
+                funded = str(funded)  # test transports may supply JSON-decoded floats
+            funded_amount = parse_amount_eur(funded)
+            expected = parse_amount_eur(expected_amount)
+        except (TypeError, ValueError) as exc:
+            raise TransferReadError("Wise funded amount missing or malformed") from exc
+        if funded_amount != expected:
+            raise FundedAmountMismatch(expected, funded_amount)
+    return status, observed_at
 
 
 def next_check_at(confirmed_at: datetime, now: datetime) -> datetime | None:
@@ -160,7 +189,7 @@ def discrepancy_report(
                 elif relation == "earlier":
                     category = "unresolved"
                 elif status == "outgoing_payment_sent":
-                    category = "confirmed sent"
+                    category = "sent, amount unverified"
                 elif status in RETURN_STATUSES:
                     category = "returned"
                 else:

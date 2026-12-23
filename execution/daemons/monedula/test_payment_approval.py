@@ -11,6 +11,7 @@ import hashlib
 import re
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -223,7 +224,7 @@ def test_due_btc_one_off_raises_one_approval_without_memo(env):
     assert len(neo.rows) == 1
     assert neo.only["status"] == payment_approval.STATUS_AWAITING
     assert neo.only["rail"] == "btc"
-    assert (neo.only["amount"], neo.only["currency"]) == (10, "EUR")
+    assert (neo.only["amount"], neo.only["currency"]) == ("10.00", "EUR")
     assert neo.only["reference"] == ""
     assert not any("memo" in key.lower() or "op_return" in key.lower()
                    for key in neo.only)
@@ -300,7 +301,7 @@ def test_one_off_approval_describes_invoice_and_payment_decision(env, monkeypatc
     notice = next(a for a in alerts if "payment approval needed" in a)
     assert "Synthetic invoice" in notice
     assert w.handler.profile.due_date in notice
-    assert "10 EUR" in notice and rail in notice.lower()
+    assert "10.00 EUR" in notice and rail in notice.lower()
     assert "yes synthetic" in notice and "no" in notice
     assert payment_approval.COORDINATOR_DESTINATION in notice
     assert "attend" not in notice.lower()
@@ -512,7 +513,136 @@ def test_record_carries_session_amount_payee_rail_and_no_payee_secrets(env):
     row = neo.only
     assert row["handler"] == "yoga"
     assert row["session"] == "evt-1" and row["session_date"] == "2026-11-11"
-    assert (row["amount"], row["currency"], row["rail"]) == (10, "EUR", "wise")
+    assert (row["amount"], row["currency"], row["rail"]) == ("10.00", "EUR", "wise")
+
+
+@pytest.mark.parametrize("amount", ["80.01", "100.04", "33.33", "1153.30"])
+def test_cents_approval_request_binds_exact_amount(env, monkeypatch, amount):
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal(amount)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kw: alerts.append(message))
+    w.tick()
+    assert neo.only["amount"] == amount
+    assert any(amount in alert for alert in alerts)
+
+
+@pytest.mark.parametrize("amount", ["80.00", "100.04", "33.33", "1153.30"])
+def test_env_profile_loads_exact_eur_amount(monkeypatch, amount):
+    from handlers.payment_profile import load_profiles
+
+    monkeypatch.setenv("MONEDULA_PROFILES", "SYNTHETIC")
+    monkeypatch.setenv("SYNTHETIC_CALENDAR_KEYWORDS", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PAYMENT_TYPE", "wise")
+    monkeypatch.setenv("SYNTHETIC_AMOUNT_EUR", amount)
+    strandings = []
+    (profile,) = load_profiles(strandings)
+    assert profile.amount_eur == Decimal(amount)
+    assert str(profile.amount_eur) == amount
+    assert strandings == []
+
+
+@pytest.mark.parametrize("amount", ["", "text", "1e2", "1.001", "-1", "0"])
+def test_malformed_amount_holds_before_approval_request(monkeypatch, amount):
+    from handlers.payment_profile import load_profiles
+
+    monkeypatch.setenv("MONEDULA_PROFILES", "SYNTHETIC")
+    monkeypatch.setenv("SYNTHETIC_CALENDAR_KEYWORDS", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PAYMENT_TYPE", "wise")
+    monkeypatch.setenv("SYNTHETIC_AMOUNT_EUR", amount)
+    strandings = []
+    assert load_profiles(strandings) == []
+    assert len(strandings) == 1
+    assert "amount_eur" in strandings[0].detail
+
+
+def test_neotoma_profile_loads_cents(monkeypatch):
+    import io
+    import json
+    from handlers.payment_profile import load_profiles_from_neotoma
+
+    payload = {"entities": [{
+        "entity_id": "ent_synthetic00000000000000",
+        "snapshot": {"prefix": "SYNTHETIC", "label": "Synthetic",
+                     "status": "active", "payment_type": "wise",
+                     "amount_eur": "100.04", "calendar_keywords": ["synthetic"]},
+    }]}
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k:
+                        io.BytesIO(json.dumps(payload).encode()))
+    strandings = []
+    (profile,) = load_profiles_from_neotoma(strandings)
+    assert str(profile.amount_eur) == "100.04"
+    assert strandings == []
+
+
+@pytest.mark.parametrize("amount", ["", "text", "1e2", "1.001", "-1", "0"])
+def test_malformed_pending_amount_cannot_raise_approval(env, amount):
+    w, neo = env
+    (item,) = consent_email.build_pending_items(
+        [(w.handler, [{"event": _event("evt-1")}])], "2026-11-11"
+    )
+    item.amount_eur = amount
+    with pytest.raises(payment_approval.ApprovalError, match="amount is malformed"):
+        payment_approval.raise_request(item)
+    assert neo.writes == 0
+
+
+@pytest.mark.parametrize("approved,actual", [("80.00", "80.01"), ("100.04", "100.40")])
+def test_approval_cannot_release_another_amount(env, approved, actual):
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal(approved)
+    w.tick()
+    neo.resolve(neo.only["payment_key"], "approved", "yes yoga")
+    w.handler.profile.amount_eur = Decimal(actual)
+    w.tick(minutes=15)
+    assert w.handler.execute_calls == []
+
+
+def test_legacy_integer_amount_approval_releases_only_matching_whole_euros(env):
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal("80.00")
+    w.tick()
+    row = neo.only
+    row["amount"] = 80
+    neo.resolve(row["payment_key"], "approved", "yes yoga")
+    w.tick(minutes=15)
+    assert len(w.handler.execute_calls) == 1
+
+
+@pytest.mark.parametrize("approved,actual", [
+    ("80.00", "80.01"), ("100.04", "100.40"),
+])
+def test_signed_amount_comparison_refuses_one_cent_or_more(env, approved, actual):
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal(approved)
+    w.tick()
+    row = neo.only
+    neo.resolve(row["payment_key"], "approved", "yes yoga")
+    (item,) = consent_email.build_pending_items(
+        [(w.handler, [{"event": _event("evt-1")}])], "2026-11-11"
+    )
+    item.obligation = row["payment_key"]
+    item.amount_eur = actual
+    verdict = payment_approval.judge(
+        item, payment_approval.find_entity(row["payment_key"]),
+        lambda answer, names: {"yoga"},
+    )
+    assert verdict.state == "blocked"
+    assert "amount" in verdict.reason
+
+
+def test_legacy_integer_approval_refuses_cents_before_payment(env):
+    w, neo = env
+    w.handler.profile.amount_eur = Decimal("80.00")
+    w.tick()
+    row = neo.only
+    row["amount"] = 80
+    neo.resolve(row["payment_key"], "approved", "yes yoga")
+    w.handler.profile.amount_eur = Decimal("80.01")
+    w.tick(minutes=15)
+    assert w.handler.execute_calls == []
     assert row["payee_display_name"] == "Test Payee" and row["reference"] == "ref"
     assert row["blocking"] is True and row["confidence_threshold"] == 1.0
     assert not (payment_approval.FORBIDDEN_FIELD_NAMES & set(row))

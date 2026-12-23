@@ -8,6 +8,7 @@ import sys
 import json
 import time
 import copy
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,6 +24,31 @@ from test_payment_approval import env as approval_env  # noqa: E402,F401
 from test_payment_approval_authority import _approve  # noqa: E402
 from test_telegram_gate import sent_messages, _install_handlers  # noqa: E402,F401
 from test_session_payments import _event, world  # noqa: E402,F401
+
+
+@pytest.mark.parametrize("amount,wire_amount", [
+    (Decimal("80.00"), "80"),
+    (Decimal("100.04"), "100.04"),
+    (Decimal("33.33"), "33.33"),
+    (Decimal("1153.30"), "1153.30"),
+])
+def test_quote_json_sends_exact_numeric_amount(monkeypatch, amount, wire_amount):
+    import io
+    import urllib.request
+
+    sent = []
+
+    def post(request, timeout):
+        sent.append(request.data)
+        return io.BytesIO(b'{"id":"synthetic-quote"}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", post)
+    assert wise._create_quote("synthetic-token", 1, amount) == "synthetic-quote"
+    expected = json.dumps({
+        "sourceCurrency": "EUR", "targetCurrency": "EUR",
+        "sourceAmount": 0, "profile": 1, "payOut": "BANK_TRANSFER",
+    }).replace('"sourceAmount": 0', f'"sourceAmount": {wire_amount}').encode()
+    assert sent == [expected]
 
 
 def _read_at(monkeypatch, stamp: str) -> None:
@@ -229,6 +255,17 @@ def attempt(tmp_path):
                           profile_entity_id="synthetic-profile", task_id="synthetic-task",
                           approved_terms_hash="synthetic-hash", payment_date="2026-01-01", match_id="2026-01-01")
     return path
+
+
+def _synthetic_wise_handler():
+    from handlers.payment_profile import PaymentProfile
+
+    return wise.WiseTransferHandler(PaymentProfile(
+        prefix="SYNTHETIC", label="Synthetic", calendar_keywords=[],
+        payment_type="wise", amount_eur=1, entity_id="synthetic-profile",
+        neotoma_task_id="synthetic-task", wise_recipient_id=5,
+        wise_recipient_name="Synthetic",
+    ))
 
 
 _WISE_BINDING = {
@@ -584,10 +621,29 @@ def test_unusable_status_response_keeps_wise_outcome_held(attempt, monkeypatch, 
 def test_status_read_settles_pending_transfer(attempt):
     journal.record_transfer_created(attempt, "obligation", 3)
     status, occurred_at = wise_reconcile.read_transfer_status(
-        "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent")
+        "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent"), 1
     )
     assert journal.record_wise_status(attempt, "obligation", 3, status, occurred_at)
     assert journal.load(attempt)["obligations"]["obligation"]["outcome_status"] == "sent"
+
+
+def test_non_sent_read_without_profile_can_record_return(attempt):
+    journal.record_transfer_created(attempt, "obligation", 3)
+    status, occurred_at = wise_reconcile.read_transfer_status(
+        "synthetic", 3, lambda *_: transfer_body("bounced_back")
+    )
+    assert status == "bounced_back"
+    assert not journal.record_wise_status(attempt, "obligation", 3, status, occurred_at)
+    assert journal.load(attempt)["obligations"]["obligation"]["last_status"] == status
+
+
+def test_sent_read_without_profile_holds_before_recording(attempt):
+    journal.record_transfer_created(attempt, "obligation", 3)
+    with pytest.raises(wise_reconcile.TransferReadError, match="without its profile"):
+        wise_reconcile.read_transfer_status(
+            "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent")
+        )
+    assert "last_status" not in journal.load(attempt)["obligations"]["obligation"]
 
 
 @pytest.mark.parametrize("status", sorted(wise_reconcile.TRANSFER_STATUSES))
@@ -681,7 +737,7 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     row = journal.load(attempt)["obligations"]["obligation"]
     assert row["last_status"] == "outgoing_payment_sent"
     assert row["timestamp_conflict_status"] == "bounced_back"
@@ -700,7 +756,7 @@ def test_equal_instant_conflict_blocks_reconciliation_effects(attempt, monkeypat
 
 
 @pytest.mark.parametrize("later_status,category", [
-    ("outgoing_payment_sent", "confirmed sent"),
+    ("outgoing_payment_sent", "sent, amount unverified"),
     ("bounced_back", "returned"),
 ])
 def test_discrepancy_report_guidance_follows_the_comparison_with_a_later_snapshot(
@@ -747,7 +803,7 @@ def test_reconciliation_detects_equal_instant_conflict_before_paid_effects(
                         pytest.fail("paid effects applied during timestamp conflict"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     row = journal.load(attempt)["obligations"]["obligation"]
     assert row["last_status"] == initial
     assert row["timestamp_conflict_status"] == read
@@ -839,7 +895,7 @@ def test_stale_return_read_does_not_raise_a_false_discrepancy(attempt, monkeypat
     _read_at(monkeypatch, "2026-01-01T00:00:00+00:00")
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda message, **kw: alerts.append(message))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     assert not alerts
     assert journal.load(attempt)["obligations"]["obligation"].get("discrepancy_status") is None
 
@@ -883,7 +939,7 @@ def test_replacement_requires_terminal_failure_and_new_approval(attempt):
 ])
 def test_malformed_transfer_body_holds(body):
     with pytest.raises(wise_reconcile.TransferReadError):
-        wise_reconcile.read_transfer_status("synthetic", 3, lambda *_: body)
+        wise_reconcile.read_transfer_status("synthetic", 3, lambda *_: body, 1)
 
 
 def test_transport_failure_holds():
@@ -891,7 +947,7 @@ def test_transport_failure_holds():
         raise TimeoutError("synthetic timeout")
 
     with pytest.raises(TimeoutError):
-        wise_reconcile.read_transfer_status("synthetic", 3, fail)
+        wise_reconcile.read_transfer_status("synthetic", 3, fail, 1)
 
 
 def test_discrepancy_report_is_read_only_and_unmatched_without_id():
@@ -924,7 +980,7 @@ def test_report_command_does_not_edit_journal_or_marker(attempt, tmp_path, monke
                                   str(attempt), "--transfer-snapshots", str(snapshots)])
     assert wise_reconcile._report_command() == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["rows"][0]["category"] == "confirmed sent"
+    assert result["rows"][0]["category"] == "sent, amount unverified"
     assert (attempt.read_bytes(), marker.read_bytes()) == before
 
 
@@ -988,7 +1044,7 @@ def test_reconciliation_recovers_unscheduled_confirmed_transfer(attempt, monkeyp
     assert due > time.time()
     assert reads == []
     journal.schedule_wise_check(attempt, "obligation", time.time() - 1)
-    assert monedula._reconcile_wise_entries([])
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()])
     assert reads == [3]
 
 
@@ -1111,7 +1167,8 @@ def test_latest_wise_status_controls_real_effects(attempt, monkeypatch, one_off,
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setattr(wise, "_find_next_event_due_date", lambda *_: "2026-12-01")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: pytest.fail("network read not mocked by scenario"))
+    monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
 
@@ -1266,12 +1323,14 @@ def test_confirmed_older_invoice_updates_only_its_approved_profile(attempt, monk
         "new-profile": {"status": "active"},
     })
     alerts = []
+    monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     assert not monedula._reconcile_wise_entries([wise.WiseTransferHandler(new)])
     assert fake.posts == []
     assert not journal.load(attempt)["obligations"]["obligation"].get("effects_applied")
-    assert any("cannot be tied" in text for text in alerts)
+    assert any("amount or status could not be verified" in text for text in alerts)
 
     assert monedula._reconcile_wise_entries([
         wise.WiseTransferHandler(old), wise.WiseTransferHandler(new)
@@ -1329,7 +1388,9 @@ def test_default_approval_pending_then_confirmed_updates_session_once(
 
     monkeypatch.setattr(wise, "_create_transfer", create)
     monkeypatch.setattr(wise, "_fund_transfer", fund)
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: {
+        **transfer_body("outgoing_payment_sent"), "sourceValue": 10.0,
+    })
     effects = []
     alerts = []
     import monedula
@@ -1762,7 +1823,7 @@ def test_reconcile_schedule_write_failure_uses_journal_alert(attempt, monkeypatc
                         (_ for _ in ()).throw(journal.JournalError("synthetic write failure")))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda msg, **kw: alerts.append(msg))
-    assert monedula._reconcile_wise_entries([]) is False
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()]) is False
     assert any("payment journal could not be read or written" in msg for msg in alerts)
 
 
@@ -1861,7 +1922,7 @@ def test_overdue_pending_transfer_alerts_without_another_submission(attempt, mon
     monkeypatch.setattr(wise, "_wise_get", lambda *a: transfer_body("processing"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
-    assert monedula._reconcile_wise_entries([])
+    assert monedula._reconcile_wise_entries([_synthetic_wise_handler()])
     assert any("two days" in text and "do not pay again" in text for text in alerts)
     assert journal.load(attempt)["obligations"]["obligation"]["state"] == "funding_pending"
 

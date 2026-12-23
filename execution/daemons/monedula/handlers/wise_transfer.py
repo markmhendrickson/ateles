@@ -24,6 +24,7 @@ import logging
 import os
 import subprocess
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -499,7 +500,7 @@ def _wise_get(token: str, path: str) -> Any:
     url = f"{WISE_BASE_URL}{path}"
     req = urllib.request.Request(url, headers=_wise_headers(token))
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+        return json.loads(resp.read(), parse_float=Decimal)
 
 
 def _wise_post(token: str, path: str, body: dict) -> dict:
@@ -507,7 +508,16 @@ def _wise_post(token: str, path: str, body: dict) -> dict:
     import urllib.request
 
     url = f"{WISE_BASE_URL}{path}"
-    data = json.dumps(body).encode()
+    source_amount = body.get("sourceAmount")
+    if isinstance(source_amount, Decimal):
+        # JSON's standard encoder cannot emit Decimal. Replace only this known
+        # field after encoding the rest, preserving its exact numeric literal.
+        marker = '"sourceAmount": 0'
+        data = json.dumps({**body, "sourceAmount": 0}).replace(
+            marker, f'"sourceAmount": {source_amount}', 1
+        ).encode()
+    else:
+        data = json.dumps(body).encode()
     req = urllib.request.Request(
         url, data=data, headers=_wise_headers(token), method="POST"
     )
@@ -691,11 +701,14 @@ def _get_or_create_recipient(
     return account_id
 
 
-def _create_quote(token: str, profile_id: int, amount_eur: int) -> str:
+def _create_quote(token: str, profile_id: int, amount_eur: Decimal | int) -> str:
+    from .payment_profile import parse_amount_eur
+
+    amount = parse_amount_eur(amount_eur)
     body = {
         "sourceCurrency": "EUR",
         "targetCurrency": "EUR",
-        "sourceAmount": amount_eur,
+        "sourceAmount": int(amount) if amount == amount.to_integral_value() else amount,
         "profile": profile_id,
         "payOut": "BANK_TRANSFER",
     }
@@ -795,7 +808,7 @@ def _execute_wise_transfer(
     token: str,
     iban: str,
     recipient_name: str,
-    amount_eur: int,
+    amount_eur: Decimal | int,
     reference: str,
     label: str = "payment",
     legal_type: str = "PRIVATE",

@@ -99,7 +99,7 @@ HandlerState = Literal[
 class PendingItem:
     handler_name: str
     label: str
-    amount_eur: int
+    amount_eur: str
     payment_date: str
     is_calendar: bool
     token: str
@@ -250,7 +250,7 @@ def _base_obligation_key(
             str(payment_date),
             str(match_id),
             payee_identity(handler),
-            str(amount),
+            str(int(amount.split(".")[0])) if amount.endswith(".00") else amount,
             CURRENCY,
         ]
     )
@@ -321,10 +321,11 @@ def unclassified_wise_attempt_note(entry: dict) -> str:
     return ""
 
 
-def _profile_fields(handler: Any) -> tuple[str, int, bool]:
+def _profile_fields(handler: Any) -> tuple[str, str, bool]:
     profile = getattr(handler, "profile", None)
     label = str(getattr(profile, "label", None) or handler.name)
-    amount = int(getattr(profile, "amount_eur", 0) or 0)
+    from handlers.payment_profile import parse_amount_eur
+    amount = str(parse_amount_eur(getattr(profile, "amount_eur", None)))
     keywords = getattr(profile, "calendar_keywords", None) or []
     is_calendar = bool(keywords)
     return label, amount, is_calendar

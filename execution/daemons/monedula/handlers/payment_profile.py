@@ -12,7 +12,7 @@ Each profile is identified by a PREFIX (e.g. "THERAPY", "YOGA") and reads:
   <PREFIX>_CONTACT_ID     (wise only) Neotoma contact_id prefix for IBAN lookup
   <PREFIX>_CONTACT_CATEGORY  (wise only) Fallback category for contact lookup
   <PREFIX>_CONTACT_PLATFORM  (wise only) Fallback platform for contact lookup
-  <PREFIX>_AMOUNT_EUR     Transfer amount in EUR (integer)
+  <PREFIX>_AMOUNT_EUR     EUR amount (Wise: up to two decimals; BTC: whole euros)
   <PREFIX>_WISE_REFERENCE (wise only) Wise transfer reference string
   <PREFIX>_WISE_LEGAL_TYPE (wise only) Recipient legalType: PRIVATE (default) | BUSINESS
   <PREFIX>_BTC_ADDRESS    (btc only) Destination BTC address
@@ -67,13 +67,17 @@ log = logging.getLogger(__name__)
 _WISE_LEGAL_TYPES = {"PRIVATE", "BUSINESS"}
 
 
+class _JsonFraction(Decimal):
+    """Keep the source notation of a fractional JSON number for amount validation."""
+
+
 @dataclass
 class PaymentProfile:
     prefix: str  # env var prefix, e.g. "THERAPY"
     label: str  # human label, e.g. "Therapy"
     calendar_keywords: list[str]  # event title match keywords
     payment_type: Literal["wise", "btc"]
-    amount_eur: int
+    amount_eur: Decimal | int  # Wise cents; BTC remains integral EUR
     calendar_recurring_event_id: str = ""  # optional exact calendar series id
 
     # Wise-specific
@@ -146,8 +150,14 @@ def parse_amount_eur(raw: Any) -> Decimal:
     """Parse plain, positive EUR notation exactly, with at most two decimals."""
     if isinstance(raw, bool):
         raise TypeError("amount_eur must be a number, not a boolean")
-    # A float has already lost its source literal's precision. The Neotoma
-    # response decoder supplies Decimal for JSON fractional numbers instead.
+    if isinstance(raw, _JsonFraction):
+        # A JSON number with a decimal point is float notation, even when its
+        # digits happen to be exactly representable. Require stored cents as text.
+        if -raw.as_tuple().exponent > 2:
+            raise ValueError("amount_eur has more than two decimal places")
+        raise TypeError("amount_eur must be plain decimal notation")
+    # A Python float has already lost its source literal's precision. The
+    # Neotoma decoder marks JSON fractional numbers separately above.
     if not isinstance(raw, (str, int, Decimal)):
         raise TypeError("amount_eur must be a number")
     text = str(raw)
@@ -170,15 +180,15 @@ def parse_amount_eur(raw: Any) -> Decimal:
 def _amount_hold_detail(error: Exception) -> str:
     """Give the operator the correction for the rejected amount, without its raw value."""
     reason = str(error)
+    if reason == "BTC amount must be whole EUR":
+        return "BTC amount must be whole EUR; set a positive whole-euro amount."
     if reason == "amount_eur must be positive":
-        return "amount_eur must be positive; set a positive whole-euro amount."
+        return "amount_eur must be positive; set a positive EUR amount."
     if reason == "amount_eur has more than two decimal places":
-        return "amount_eur has more than two decimal places; set an exact whole-euro amount."
-    if reason == "approval amount cannot represent cents":
-        return "amount_eur is not a whole number of euros; set a whole-euro amount."
+        return "amount_eur has more than two decimal places; set an exact cents amount."
     if reason == "amount_eur is outside the supported decimal range":
-        return "amount_eur is outside the supported decimal range; set a smaller whole-euro amount."
-    return "amount_eur must be a plain decimal number; set a positive whole-euro amount."
+        return "amount_eur is outside the supported decimal range; set a smaller EUR amount."
+    return "amount_eur must be a plain decimal number; set a positive EUR amount."
 
 
 def _bool_field(snap: dict, name: str) -> bool:
@@ -338,7 +348,7 @@ def load_profiles_from_neotoma(
 
         def _fetch():
             with urllib.request.urlopen(req, timeout=NEOTOMA_TIMEOUT_SEC) as resp:
-                return json.loads(resp.read(), parse_float=Decimal)
+                return json.loads(resp.read(), parse_float=_JsonFraction)
 
         data = call_with_retry(_fetch, "Neotoma payment_profile fetch")
     except urllib.error.HTTPError as exc:
@@ -534,11 +544,9 @@ def load_profiles_from_neotoma(
         amount_raw = snap.get("amount_eur", 0)
         try:
             parsed_amount = parse_amount_eur(amount_raw)
-            # The signed approval still binds an integer EUR amount. Keep
-            # fractional profiles held until that boundary can carry cents.
-            if parsed_amount != parsed_amount.to_integral_value():
-                raise ValueError("approval amount cannot represent cents")
-            amount_eur = int(parsed_amount)
+            if payment_type == "btc" and parsed_amount != parsed_amount.to_integral_value():
+                raise ValueError("BTC amount must be whole EUR")
+            amount_eur = int(parsed_amount) if payment_type == "btc" else parsed_amount
         except (ValueError, TypeError, OverflowError) as exc:
             log.warning(
                 f"payment_profile {label!r} invalid amount_eur={amount_raw!r} — skipped"
@@ -763,9 +771,9 @@ def _load_profile(
     amount_raw = env("AMOUNT_EUR", "0")
     try:
         parsed_amount = parse_amount_eur(amount_raw)
-        if parsed_amount != parsed_amount.to_integral_value():
-            raise ValueError("approval amount cannot represent cents")
-        amount_eur = int(parsed_amount)
+        if payment_type == "btc" and parsed_amount != parsed_amount.to_integral_value():
+            raise ValueError("BTC amount must be whole EUR")
+        amount_eur = int(parsed_amount) if payment_type == "btc" else parsed_amount
     except (ValueError, TypeError, OverflowError) as exc:
         log.warning(
             f"[{prefix}] Invalid {prefix}_AMOUNT_EUR={amount_raw!r} — profile skipped"
