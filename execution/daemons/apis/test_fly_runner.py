@@ -2946,6 +2946,49 @@ def _fair_queue_setup(monkeypatch):
     return held, attempts
 
 
+def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000)
+    ledger.queue_enter("build", "codex", "ent_build", "owner-a", 900)
+    ledger.queue_enter("review", "codex", "ent_review", "owner-b", 950, review=True)
+
+    rows, _ = ledger.queue_snapshot("codex", 1000)
+    assert [row["run_id"] for row in rows] == ["build", "review"]
+    assert rows[0]["review"] is False
+    assert rows[1]["review"] is True
+
+    async def inline_read(func, *args):
+        return func(*args)
+
+    monkeypatch.setattr(fly_runner.asyncio, "to_thread", inline_read)
+
+    async def go():
+        held["caller"] = "build"
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / "build", 0.05, review=False,
+                ledger=ledger, run_id="build", clock=lambda: 1000)
+        assert attempts == []
+
+        held["caller"] = "review"
+        machine, review_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "review", 1, review=True,
+            ledger=ledger, run_id="review", clock=lambda: 1000)
+        assert machine == "machine"
+        assert attempts == ["review"]
+
+        review_lock.release()
+        ledger.queue_leave("review")
+        held["caller"] = "build"
+        _, build_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "build", 1, review=False,
+            ledger=ledger, run_id="build", clock=lambda: 1000)
+        build_lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["review", "build"]
+
+
 def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, tmp_path):
     held, attempts = _fair_queue_setup(monkeypatch)
     ledger = _FairQueueLedger([_fair_row("early", 900), _fair_row("late", 950)])
