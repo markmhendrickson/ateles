@@ -181,6 +181,31 @@ def test_crash_after_new_waiter_entry_replays_only_newest(world):
     assert "fly-newer" not in world.doc["queue_waiters"]
 
 
+def test_two_dead_tasks_keep_their_own_recovery_inputs(world, monkeypatch):
+    second_task = "ent_queue_second"
+    second_key = "owner/repo#43"
+    second_run = "fly-queued-second"
+    world.doc["queue_waiters"][second_run] = {
+        **world.doc["queue_waiters"][RUN], "task_id": second_task}
+    world.doc["deliveries"][second_key] = {
+        **world.receipt, "task_id": second_task,
+        "existing_pr": {**world.receipt["existing_pr"], "pr_number": "43"}}
+
+    def read(task_id):
+        row = copy.deepcopy(world.row)
+        if task_id == second_task:
+            row["pr_number"] = 43
+        return row, "v1"
+
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read)
+    recover(world)
+    assert {task for task, _, _ in world.dispatches} == {TASK, second_task}
+    assert {args["_queue_recovery_receipt"]["task_id"]
+            for _, _, args in world.dispatches} == {TASK, second_task}
+    assert len(world.notice.sent) == 1
+    assert second_task in world.notice.sent[0][0]
+
+
 def test_ledger_keeps_waiter_owner_and_claims_it_once(tmp_path, monkeypatch):
     path = tmp_path / "ledger.json"
     old = {"id": "old", "pid": 101, "start": "old-start", "host": "local"}

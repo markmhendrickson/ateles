@@ -2740,7 +2740,7 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
             continue
         scheduled = False
 
-        def alert(reason: str) -> None:
+        def alert(reason: str, *, task_id=task_id, run_id=run_id) -> None:
             counts["alerted"] += 1
             notifier.send(
                 f"Fly queued build {task_id} needs reconciliation: {reason}",
@@ -2827,7 +2827,8 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
             if held != receipt:
                 alert("the delivery receipt changed before re-queue")
                 continue
-            async def resume():
+            async def resume(*, task_id=task_id, noted=noted, receipt=receipt,
+                             key=key, run_id=run_id, waiter=waiter, alert=alert):
                 cancelled = False
                 try:
                     await dispatch_task(
