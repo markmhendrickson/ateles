@@ -82,7 +82,8 @@ class TestMirrorsMatchFreshRender:
         (independent of unrelated pre-existing drift elsewhere in the tree)."""
         base_url, token = render_agent_docs._load_env()
         agents = render_agent_docs.fetch_agents(base_url, token)
-        targets = render_agent_docs._targets(agents)
+        roster = render_agent_docs.fetch_roster(base_url, token)
+        targets = render_agent_docs._targets(agents, roster)
 
         stale_corrected: list[str] = []
         for path, content in targets.items():
@@ -102,3 +103,44 @@ class TestMirrorsMatchFreshRender:
         assert not stale_corrected, (
             f"corrected-agent mirrors are stale relative to Neotoma: {stale_corrected}"
         )
+
+
+def test_index_uses_display_name_and_falls_back_to_role_key() -> None:
+    agents = [{"name": "cicada"}, {"name": "apis"}]
+    roster = {"roles": {"code": "cicada", "qa": "cicada", "dispatcher": "apis"},
+              "role_display_names": {"code": "Builder"}}
+    index = render_agent_docs.index_md(agents, roster)
+    assert "| cicada | code, qa | Builder, qa |" in index
+    assert "| apis | dispatcher | dispatcher |" in index
+
+
+def test_unknown_display_name_warns_and_is_ignored(capsys) -> None:
+    index = render_agent_docs.index_md(
+        [{"name": "cicada"}],
+        {"roles": {"code": "cicada"},
+         "role_display_names": {"code": "Builder", "ghost": "Ghost"}},
+    )
+    assert "Ghost" not in index
+    assert "unknown roster role 'ghost' ignored" in capsys.readouterr().err
+
+
+def test_renderer_only_reads_neotoma(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(render_agent_docs, "_request", lambda *args, **kwargs: calls.append(args) or {
+        "entities": [{"snapshot": {"roster_key": "default", "roles": {"code": "cicada"}}}]})
+    assert render_agent_docs.fetch_roster("https://example.invalid", "token")["roles"] == {"code": "cicada"}
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/entities/query")
+    assert calls[0][2]["entity_type"] == "swarm_roster"
+
+
+def test_roster_table_marks_missing_agent_status() -> None:
+    import render_roster_table
+
+    table = render_roster_table.table_md(
+        {"roles": {"code": "cicada", "qa": "unknown-agent"},
+         "role_display_names": {"code": "Builder"}},
+        [{"name": "cicada", "status": "active"}],
+    )
+    assert "| Builder | code | cicada | active |" in table
+    assert "| qa | qa | unknown-agent | unknown |" in table

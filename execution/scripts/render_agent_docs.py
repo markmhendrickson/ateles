@@ -129,6 +129,37 @@ def fetch_agents(base_url: str, token: str) -> list[dict]:
     return real
 
 
+def fetch_roster(base_url: str, token: str) -> dict:
+    """Read the default roster; never silently substitute another roster."""
+    data = _request(
+        f"{base_url}/entities/query", token,
+        {"entity_type": "swarm_roster", "snapshot_filters": {
+            "roster_key": {"op": "eq", "value": "default"}}, "limit": 200},
+    )
+    entities = data.get("entities") or data.get("results") or []
+    matches = [_unwrap(e) for e in entities if _unwrap(e).get("roster_key") == "default"]
+    if len(matches) != 1:
+        raise ValueError(f"expected one default swarm_roster, found {len(matches)}")
+    return matches[0]
+
+
+def _object_field(roster: dict, key: str) -> dict:
+    value = roster.get(key, {})
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError(f"swarm_roster.{key} must be an object")
+    return value
+
+
+def roster_fields(roster: dict) -> tuple[dict[str, str], dict[str, str]]:
+    roles = _object_field(roster, "roles")
+    names = _object_field(roster, "role_display_names")
+    for role in sorted(names.keys() - roles.keys()):
+        print(f"warning: display name for unknown roster role {role!r} ignored", file=sys.stderr)
+    return roles, {role: name for role, name in names.items() if role in roles}
+
+
 def _as_list(v) -> list[str]:
     """Normalize a list-ish field to a clean list of strings.
 
@@ -314,7 +345,8 @@ def skill_md(s: dict) -> str:
     return SKILL_HEADER + "\n" + "\n".join(fm) + "\n\n" + pointer + "\n\n" + body + "\n"
 
 
-def index_md(agents: list[dict]) -> str:
+def index_md(agents: list[dict], roster: dict) -> str:
+    roles, display_names = roster_fields(roster)
     L = [
         "# Ateles agents",
         "",
@@ -325,14 +357,17 @@ def index_md(agents: list[dict]) -> str:
         "generated mirror at `.claude/skills/<name>/SKILL.md` (same entity, minimal frontmatter). "
         "Per agent_policy `ent_c3c5e4a9350250cbf69e08bf`, prompts are public and PII-free.",
         "",
-        "| Agent | Tier | Genus | Status | Prompt | File |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Agent | Role key(s) | Role display name(s) | Tier | Genus | Status | Prompt | File |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for s in agents:
         name = s["name"]
         prompt = "✅" if (s.get("prompt_markdown") or "").strip() else "—"
+        agent_roles = sorted(role for role, holder in roles.items() if holder == name)
+        role_keys = ", ".join(agent_roles) or "—"
+        role_names = ", ".join(display_names.get(role) or role for role in agent_roles) or "—"
         L.append(
-            f"| {name} | {s.get('tier','')} | {s.get('genus','')} | "
+            f"| {name} | {role_keys} | {role_names} | {s.get('tier','')} | {s.get('genus','')} | "
             f"{s.get('status','')} | {prompt} | [{name}.md]({name}.md) |"
         )
     L += ["", f"*{len(agents)} agents. Generated from Neotoma — do not edit directly.*", ""]
@@ -345,10 +380,10 @@ def _has_skill(s: dict) -> bool:
     return bool((s.get("prompt_markdown") or "").strip()) and s.get("status") != "proposed"
 
 
-def _targets(agents: list[dict]) -> dict[Path, str]:
+def _targets(agents: list[dict], roster: dict) -> dict[Path, str]:
     """Map every output path → its canonical content."""
     out: dict[Path, str] = {}
-    out[AGENTS_DOC_DIR / "README.md"] = index_md(agents)
+    out[AGENTS_DOC_DIR / "README.md"] = index_md(agents, roster)
     for s in agents:
         out[AGENTS_DOC_DIR / f"{s['name']}.md"] = canonical_agent_file(s)
         if _has_skill(s):
@@ -385,8 +420,8 @@ def _orphans(agents: list[dict]) -> list[Path]:
     return sorted(orphans)
 
 
-def render(agents: list[dict]) -> int:
-    targets = _targets(agents)
+def render(agents: list[dict], roster: dict) -> int:
+    targets = _targets(agents, roster)
     for path, content in targets.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content if content.endswith("\n") else content + "\n")
@@ -404,8 +439,8 @@ def render(agents: list[dict]) -> int:
     return 0
 
 
-def check(agents: list[dict]) -> int:
-    targets = _targets(agents)
+def check(agents: list[dict], roster: dict) -> int:
+    targets = _targets(agents, roster)
     failures = []
     for path, content in targets.items():
         canonical = content if content.endswith("\n") else content + "\n"
@@ -433,7 +468,8 @@ def main() -> int:
     args = parser.parse_args()
     base_url, token = _load_env()
     agents = fetch_agents(base_url, token)
-    return check(agents) if args.check else render(agents)
+    roster = fetch_roster(base_url, token)
+    return check(agents, roster) if args.check else render(agents, roster)
 
 
 if __name__ == "__main__":
