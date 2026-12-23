@@ -795,6 +795,8 @@ NEO = "mcp__mcpsrv_neotoma__"
 WEB_READ = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities", NEO + "list_entity_types"]
 SWITCH = fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV
 READ_NAMES = ("retrieve_entities", "list_entity_types")
+MEROPS_TOOLS = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities",
+                NEO + "retrieve_entity_by_identifier", NEO + "list_entity_types"]
 
 
 @pytest.fixture
@@ -819,6 +821,43 @@ def _build_as(fly_env, role, tools, **kw):
 def test_the_switch_names_nobody_in_code():
     assert fly_runner.cloud_web_neotoma_reads_roles() == frozenset()
     assert fly_runner.cloud_web_neotoma_reads_enabled("lanius") is False
+    assert fly_runner.cloud_web_neotoma_reads_enabled("merops") is False
+
+
+def test_merops_is_default_off_and_refuses_to_launch(logins):
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops is off"):
+        _build_as(logins, "merops", MEROPS_TOOLS)
+
+
+@pytest.mark.parametrize("tools", [None, [], ["WebSearch"],
+                                   ["WebSearch", NEO + "store"],
+                                   [*MEROPS_TOOLS, "Bash"]])
+def test_merops_refuses_an_unconfined_tool_shape(logins, monkeypatch, tools):
+    monkeypatch.setenv(SWITCH, "merops")
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops needs"):
+        _build_as(logins, "merops", tools)
+
+
+def test_merops_named_exactly_gets_web_and_only_neotoma_reads(logins, monkeypatch):
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", MEROPS_TOOLS)
+    assert job.neotoma_mcp == "proxy"
+    assert job.neotoma_tool_allowlist == (
+        "retrieve_entities", "retrieve_entity_by_identifier", "list_entity_types")
+    _assert_web_confined(job, ["Read", "WebSearch", "WebFetch"], MEROPS_TOOLS)
+    _assert_ships_no_write(job, ["Read", "WebSearch", "WebFetch"],
+                           job.neotoma_tool_allowlist)
+    assert set(job.secrets) == {fly_runner.AAUTH_JWK_JOB_NAME}
+
+
+@pytest.mark.parametrize("name", [
+    "store", "correct", "delete_entity", "create_relationship", "merge_entities",
+    "publish_rendered_page", "submit_issue", "update_schema_incremental"])
+def test_merops_cannot_ship_any_write_tool(logins, monkeypatch, name):
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", [*MEROPS_TOOLS, NEO + name])
+    assert name not in job.neotoma_tool_allowlist
+    assert NEO + name not in _value(job.argv, "--allowed-tools").split(",")
 
 
 @pytest.mark.parametrize("value", [

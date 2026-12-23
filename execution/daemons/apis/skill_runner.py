@@ -4381,6 +4381,8 @@ async def _run_skill_once(
     # revokes the job's GitHub token and settles the machine on every path.
     _fly_job = None
     _fly_note = ""
+    if _role == "merops":
+        runner = "fly"
     if fly_delivery is not None:
         # A delivery runs on Fly or not at all here: the builder, not this
         # function, falls back to its local worktree path.
@@ -5471,6 +5473,8 @@ async def run_skill(
     (every call site that predates this) leaves routing and model selection
     exactly as before.
     """
+    if (role or skill).lower() == "merops":
+        runner = "fly"
     model = model_tiering.validate_model_selector(model)
     if cloud_only.enabled() and not fly_runner.wants_fly(
         "fly" if fly_delivery is not None else runner, action_class

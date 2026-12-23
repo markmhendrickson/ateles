@@ -3075,6 +3075,12 @@ def build_job(
     # Configured but with an invalid limit: Fly is disabled, and this is a
     # refusal (no local fallback), not an ineligibility.
     config.require_valid_limits()
+    # Merops is a dedicated Fly-only research role. Until the operator names it
+    # for the confined web-with-reads class, refuse the run instead of letting
+    # the ordinary tool-less path browse without its task context.
+    if role == "merops" and not cloud_web_neotoma_reads_enabled(role):
+        raise FlyConfigInvalid(
+            "merops is off until APIS_FLY_CLOUD_WEB_NEOTOMA_READS names it; nothing was launched")
     timeout = resolve_dispatch_timeout(config, timeout, default_timeout)
     if not _finite_number(timeout, 1, MAX_JOB_TIMEOUT_SECONDS):
         raise FlyConfigInvalid(
@@ -3154,6 +3160,9 @@ def build_job(
             and mcp_config_slot(cmd, mcp_config_path) is not None):
         web_read_names = cloud_web_neotoma_read_names(provider, role_tools)
     web_reads = bool(web_read_names)
+    if role == "merops" and not web_reads:
+        raise FlyConfigInvalid(
+            "merops needs its confined web and Neotoma read tools; nothing was launched")
     tools_allowed = tools_allowed or web_reads
     give_neotoma_tools = tools_allowed and not owns_pending_gate
     # With no tools to give, the role's static token stays home. A seated run

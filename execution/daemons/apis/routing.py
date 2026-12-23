@@ -26,6 +26,7 @@ from collections.abc import Iterable
 # which would otherwise swallow copy, GTM, content, compliance and release work.
 DOMAIN_ROUTES: dict[str, str] = {
     # ── Specialist domains (each has a dedicated T4 owner) ───────────────────
+    "open_web_research": "merops",  # explicit read-only public-web research
     "finance": "monedula",  # payment EXECUTION (concrete amount + payee) → Monedula
     "finance_analysis": "fringilla",  # review/reconcile/report → Fringilla
     "tax": "picus",  # tax preparation / filings → Picus
@@ -131,6 +132,15 @@ DOMAIN_ANTIPATTERNS: list[
 # has a negative test in test_routing.py asserting what it must NOT claim.
 DOMAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # ── Specialist domains ───────────────────────────────────────────────────
+    (
+        re.compile(
+            r"\b(read[- ]only (?:open[- ]web|public[- ]web|web) research|"
+            r"(?:open[- ]web|public[- ]web) research (?:brief|task)|"
+            r"research (?:brief|task) (?:using|on|from) (?:the )?public web)\b",
+            re.I,
+        ),
+        "open_web_research",
+    ),
     (
         re.compile(
             r"\b(tax returns?|tax filings?|tax prep|tax preparation|"
