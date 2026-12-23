@@ -2758,7 +2758,11 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
             receipts = _task_receipts(current, task_id)
             in_flight = [entry for entry in current["in_flight"].values()
                          if entry.get("task_id") == task_id or entry.get("run_id") == run_id]
-            machine_run = await _queue_recovery_machine_state(executor, run_id)
+            try:
+                machine_run = await asyncio.wait_for(
+                    _queue_recovery_machine_state(executor, run_id), timeout=30)
+            except asyncio.TimeoutError:
+                machine_run = None
             if in_flight or machine_run is True:
                 if await asyncio.to_thread(
                         _queue_recovery_note, task_id,
