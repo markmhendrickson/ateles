@@ -24,6 +24,26 @@ NO_SILENCE = {"silence_start": "", "silence_end": "", "timezone": "Europe/Madrid
 FAKE_CRED = ("https://neotoma.invalid", "fake-credential-value")
 
 
+@pytest.fixture(autouse=True)
+def retain_info_for_legacy_sink_cases(monkeypatch):
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "info")
+
+
+@pytest.mark.parametrize("minimum,stored", [(None, False), ("info", True), ("unexpected", False)])
+def test_minimum_level_filters_info_before_state_or_spool(monkeypatch, tmp_path, minimum, stored):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="routine", level="info", handler="apis")
+    assert bool(_read("shadow")) is stored
+    assert not _read("spool")
+    if not stored:
+        assert not list(tmp_path.glob("state-*"))
+
+
 def T(daemon, level, text, key, gen=1):
     """Expected title for a shape (key is the dedupe key or derived key)."""
     return sink.build_title(daemon, level, text, gen, sink.title_shape(f"{level}\0{key}"))
