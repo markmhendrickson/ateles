@@ -527,18 +527,50 @@ def test_operator_delivery_notice_includes_bounded_stop_facts():
     assert "elapsed_ms=1200; cli=exited_nonzero:1; commits=2; last_tool=unknown" in text
 
 
-def test_operator_delivery_notice_never_carries_the_agents_output():
-    # The run's own stdout and stderr (its ordinary result channel) are sanitized
-    # and capped on the record; the operator NOTICE for a stopped run is built from
-    # fixed facts only, so a marker the agent printed never reaches it.
+@pytest.mark.parametrize("status", ["no_changes", "not_delivered"])
+def test_operator_delivery_notice_keeps_bounded_redacted_final_message(monkeypatch, status):
     import build_delivery
+    secret = "invented-token-value-123456"
+    monkeypatch.setenv("CICADA_NEOTOMA_TOKEN", secret)
     result = skill_runner.SkillResult(
-        "cicada", False, 1, "AGENT-STDOUT-MARKER do the following", "AGENT-STDERR-MARKER",
-        fly_delivery_status="not_delivered", remote_run_id="fly-inert", fly_stop_elapsed_ms=1200,
+        "cicada", False, 0, "Final reason: " + secret + " " + "sample " * 400,
+        "AGENT-STDERR-MARKER", fly_delivery_status=status,
+        remote_run_id="fly-inert", fly_stop_elapsed_ms=1200,
         fly_cli_exit_state="exited_nonzero:1", fly_stop_commit_count=2, fly_last_tool_class="unknown")
     text = build_delivery.fly_delivery_summary(result)
-    assert "MARKER" not in text and "do the following" not in text
+    assert "Final reason:" in text and "[truncated]" in text
+    assert secret not in text and "<redacted:CICADA_NEOTOMA_TOKEN>" in text
+    assert "AGENT-STDERR-MARKER" not in text
+    assert len(text.split("Agent final message (truncated):\n", 1)[1].split("\n", 1)[0]) <= 2012
     assert "cli=exited_nonzero:1" in text
+
+
+def test_successful_delivery_notice_does_not_store_final_message():
+    import build_delivery
+    result = skill_runner.SkillResult(
+        "cicada", True, 0, "invented success words", "", fly_delivery_status="opened",
+        fly_pr_number=17, fly_pr_url="https://github.com/owner/repo/pull/17")
+    assert "invented success words" not in build_delivery.fly_delivery_summary(result)
+
+
+@pytest.mark.parametrize("status", ["no_changes", "opened"])
+def test_fly_harness_event_keeps_final_message_only_without_delivery(
+        fly_env, seam, monkeypatch, status):
+    spawned, fake_exec = seam
+    events = []
+    message = "No commit because the invented sample check failed."
+    monkeypatch.setattr(skill_runner, "_write_harness_event", lambda **kw: events.append(kw))
+    monkeypatch.setattr(skill_runner, "_fly_delivery_fields", lambda job, *, unknown: {
+        "fly_delivery_status": status})
+    executor, _, _ = make_executor(FakeFly(), record={"exit_code": 0, "stdout": message})
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(runner="fly", repository="owner/repo", github_token="")
+    assert result.fly_delivery_status == status and spawned == []
+    final = [event for event in events if event.get("success") == "true"][-1]
+    assert f"{len(message)}B stdout" in final["output_summary"]
+    assert (message in final["output_summary"]) is (status == "no_changes")
+    assert final["output_summary_limit"] == (2500 if status == "no_changes" else 500)
 
 
 def _all_request_text(fake: FakeFly) -> str:
