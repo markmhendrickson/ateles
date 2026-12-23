@@ -2969,7 +2969,89 @@ def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, t
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("case", ["stale", "review", "legacy_row", "read_error", "single"])
+def test_cross_process_equal_arrival_uses_run_id_when_later_polls_first(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = _FairQueueLedger([_fair_row("a-early", 900), _fair_row("z-late", 900)])
+
+    async def go():
+        held["caller"] = "z-late"
+        late = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "late", 1, review=False,
+            ledger=ledger, run_id="z-late", clock=lambda: 1000))
+        await asyncio.sleep(0.03)
+        assert attempts == []
+        held["caller"] = "a-early"
+        _, early_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "early", 1, review=False,
+            ledger=ledger, run_id="a-early", clock=lambda: 1000)
+        assert attempts == ["a-early"]
+        ledger.rows = [row for row in ledger.rows if row["run_id"] != "a-early"]
+        early_lock.release()
+        _, late_lock = await asyncio.wait_for(late, 1)
+        late_lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["a-early", "z-late"]
+
+
+@pytest.mark.parametrize("case", ["read_error", "missing_caller"])
+def test_cross_process_unknown_queue_state_waits_and_reports(monkeypatch, tmp_path, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    ledger = _FairQueueLedger([] if case == "missing_caller" else
+                              [_fair_row("current", 950)], fail=case == "read_error")
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        pending = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / case, 1, review=False,
+            ledger=ledger, run_id="current", clock=lambda: 1000,
+            wait_report=report))
+        await asyncio.sleep(0.03)
+        assert attempts == []
+        assert len(reports) == 1
+        assert "queue state unknown" in reports[0]
+        assert ("ledger read failed" if case == "read_error" else
+                "caller waiter row is absent") in reports[0]
+        ledger.fail = False
+        ledger.rows = [_fair_row("current", 950)]
+        _, lock = await asyncio.wait_for(pending, 1)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["current"]
+
+
+@pytest.mark.parametrize("case", ["read_error", "missing_caller"])
+def test_cross_process_unknown_queue_state_expires_without_lock(monkeypatch, tmp_path, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    ledger = _FairQueueLedger([] if case == "missing_caller" else
+                              [_fair_row("current", 950)], fail=case == "read_error")
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / case, 0.03, review=False,
+                ledger=ledger, run_id="current", clock=lambda: 1000,
+                wait_report=report)
+
+    asyncio.run(go())
+    assert attempts == []
+    assert len(reports) == 1
+    assert "queue state unknown" in reports[0]
+    assert ("ledger read failed" if case == "read_error" else
+            "caller waiter row is absent") in reports[0]
+
+
+@pytest.mark.parametrize("case", ["stale", "review", "legacy_row", "single"])
 def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
     held, attempts = _fair_queue_setup(monkeypatch)
     held["caller"] = "current"
@@ -2980,8 +3062,7 @@ def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
         current = _fair_row("current", 950, review=True)
     else:
         current = _fair_row("current", 950)
-    ledger = _FairQueueLedger([earlier, current] if case != "single" else [current],
-                              fail=case == "read_error")
+    ledger = _FairQueueLedger([earlier, current] if case != "single" else [current])
 
     async def go():
         _, lock = await fly_runner._first_free_login(
@@ -2992,7 +3073,7 @@ def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
 
     asyncio.run(go())
     assert attempts == ["current"]
-    assert caplog.text.count("login queue read failed") == (1 if case == "read_error" else 0)
+    assert "queue state unknown" not in caplog.text
 
 
 def test_single_and_plural_bindings_share_one_lock_per_machine(fly_env, monkeypatch, tmp_path):

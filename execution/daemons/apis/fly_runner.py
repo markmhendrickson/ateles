@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -3793,6 +3793,7 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
                             timeout: float, *, review: bool, ledger: FlyLedger | None = None,
                             run_id: str = "", clock: Callable[[], float] = time.time,
+                            wait_report: Callable[[str], Awaitable[None]] | None = None,
                             ) -> tuple[str, _CrossProcessLoginLock]:
     """Queue locally and take a free machine when the ledger gives us a turn."""
     loop = asyncio.get_running_loop()
@@ -3812,7 +3813,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     waiters = _LOGIN_WAITERS[key]
     waiters.append((ticket, review))
     marker = None
-    warned = False
+    reported_unknown = False
     credited = 0.0
     try:
         if review:
@@ -3842,8 +3843,11 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                 waiters[0][0])
                     if (ledger is not None or ticket is turn) and (
                             review or not locks[0].review_waiting()):
-                        eligible = True
+                        # Direct callers without a ledger still race for the lock;
+                        # only ledger-backed launches have a cross-process queue.
+                        eligible = ledger is None
                         if ledger is not None:
+                            unknown_reason: str | None = None
                             try:
                                 rows, _ = await asyncio.to_thread(
                                     ledger.queue_snapshot, provider, clock())
@@ -3855,11 +3859,16 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                                 row["entered_at"], row["run_id"])
 
                                     eligible = order(mine) == min(map(order, rows))
+                                else:
+                                    unknown_reason = "caller waiter row is absent"
                             except Exception as exc:
-                                if not warned:
-                                    log.warning("[fly] run=%s: login queue read failed (%s); "
-                                                "using lock order", run_id, type(exc).__name__)
-                                    warned = True
+                                unknown_reason = f"ledger read failed ({type(exc).__name__})"
+                            if unknown_reason is not None and not reported_unknown:
+                                message = f"login queue state unknown: {unknown_reason}; waiting to retry"
+                                log.warning("[fly] run=%s: %s", run_id, message)
+                                if wait_report is not None:
+                                    await wait_report(message)
+                                reported_unknown = True
                         if eligible:
                             for mid, lock in zip(machine_ids, locks):
                                 if await lock.try_acquire(review=review):
@@ -4368,7 +4377,8 @@ class FlyExecutor:
                     job.provider, machine_ids, self.config.ledger_path.parent,
                     max(0.0, queue_wait - (self._clock() - entered)),
                     review=review, ledger=self.ledger, run_id=job.run_id,
-                    clock=self._clock)
+                    clock=self._clock,
+                    wait_report=lambda line: self._queued_task_note(job, line))
                 job.machine_id = login_id
             except asyncio.TimeoutError:
                 raise FlyRefusal(
