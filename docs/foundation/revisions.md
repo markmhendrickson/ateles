@@ -291,6 +291,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 | 147 | the PR1129 ARCH consistency repair of 2026-10-23 | WM-35 plants a terminal-but-unlanded child and unmet planning criterion, and requires the derived parent completion read to refuse each until landing and effect evidence are present |
 | 148 | the PR1129 aggregate-parent admission repair of 2026-10-24 | WM-13 and WM-35 cover positive workflow peers, childless and last-child-removed parents, fail-closed classification, live/frontier exclusion, and nonvacuous completion. |
 | 152 | the promised-edits pass of 2026-10-28 | GH-19 added for decision 162's two planted refusals, WF-27 for decision 163's, WF-28 for decision 164's; X-12 notes that decision 163 leaves the closing condition it reads as it is |
+| 154 | the record-backed value conformance pass of 2026-12-22 | PR-9a added beside PR-9 to test the record-backed value rule and its failing literal and fallback cases, per plan decision `operator_data_over_code_principle_2026_12_22` |
 
 ## `data_model.md`
 
@@ -488,6 +489,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 | 133 | the roles-as-slots ruling of 2026-10-13 | the review end's role list marked as example names of the reference workflows; no invariant changed; recorded late, in the follow-up that also restored the 133 row for `migration.md` |
 | 134 | the builder-never-reviews ruling of 2026-10-13 | the review end's role list drops `pm`, which is declared `work`, and states that a review step is one declared `review`, in place of the sentence that nothing distinguishes a review step from a working step; no invariant changed |
 | 135 | the conditioned-payment ruling of 2026-10-13 | the list of necessary returns excepts a `payment` released on its own parameters from the never-set, with no invariant changed |
+| 154 | the data-over-code ruling pass of 2026-12-22 | principle 9 gains the record-backed value rule and its limits, per plan decision `operator_data_over_code_principle_2026_12_22` |
 
 ## `scenarios.md`
 
