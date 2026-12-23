@@ -14,7 +14,8 @@ Proposed POST /register_schema payload (Platform registration after review):
  "schema_definition":{"canonical_name_fields":["flag_key"],
  "canonical_name_strict":true,"fields":{
  "flag_key":{"type":"string"},"repository":{"type":"string"},
- "pr_number":{"type":"number"},"status":{"type":"string"},
+ "pr_number":{"type":"integer"},
+ "status":{"type":"string","description":"Only active or released."},
  "reason_label":{"type":"string"},"index_marker":{"type":"boolean"},
  "schema_version":{"type":"string"}}},
  "reducer_config":{"merge_policies":{"flag_key":{"strategy":"last_write"},
@@ -31,9 +32,12 @@ Proposed POST /store sentinel payload (after registration):
 Rollout order:
 1. The Platform lead session registers the schema above and stores the
    ``private_review_flag_index`` sentinel, then reads both back.
-2. Only then merge this PR, update the deployment checkout, and restart the
-   poster. Merging before step 1 leaves posting refused (fail closed).
-3. The Platform lead session reads back that a public PR now returns PUBLIC.
+2. Immediately before merging, the Platform lead repeats the complete task
+   scan for the private-review tag in any spelling and reads back zero. Any
+   match is first converted to a ``private_review_flag`` and read back.
+3. Only then merge this PR, update the deployment checkout, and restart the
+   poster. Merging before steps 1 and 2 leaves posting refused (fail closed).
+4. The Platform lead session reads back that a public PR now returns PUBLIC.
 
 The full text of a private verdict remains in the existing ``pr_review`` type.
 Callers re-read the decision immediately before posting; the gap between that

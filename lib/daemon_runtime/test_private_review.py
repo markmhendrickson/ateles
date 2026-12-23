@@ -52,6 +52,23 @@ def test_other_or_released_flag_is_public():
     assert _answer([_flag(status="released")]).status == pr_mod.PUBLIC
 
 
+@pytest.mark.parametrize("payload, expected", [
+    ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
+                    "repository": "owner/app", "pr_number": 12, "status": "active"}]},
+     pr_mod.PRIVATE),
+    ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
+                    "repository": "owner/app", "pr_number": 12, "status": "released"}]},
+     pr_mod.PUBLIC),
+])
+def test_documented_store_payloads_are_readable(payload, expected):
+    stored = payload["entities"][0]
+    row = {"entity_id": "ent_flag", "entity_type": stored["entity_type"],
+           "snapshot": {key: value for key, value in stored.items() if key != "entity_type"}}
+    answer = _answer([row])
+    assert answer.status == expected
+    assert answer.may_post_reviewer_text is (expected == pr_mod.PUBLIC)
+
+
 @pytest.mark.parametrize("stored", ["Owner/App", "OWNER/APP", REPO])
 def test_repository_case_variants_name_same_flag(stored):
     assert _answer([_flag(repo=stored)]).status == pr_mod.PRIVATE
@@ -125,6 +142,43 @@ def test_later_page_active_flag_is_private():
         {"entities": [_flag()], "total": 2, "next_cursor": None},
     ])
     assert answer.status == pr_mod.PRIVATE and not answer.may_post_reviewer_text
+
+
+def test_later_page_changed_total_is_unknown():
+    answer, _ = _paged_lookup([
+        {"entities": [_sentinel()], "total": 2, "next_cursor": "c1"},
+        {"entities": [_flag(pr=PR + 1)], "total": 3, "next_cursor": None},
+    ])
+    assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
+
+
+def test_terminal_page_short_of_total_is_unknown():
+    answer, _ = _paged_lookup([
+        {"entities": [_sentinel()], "total": 3, "next_cursor": "c1"},
+        {"entities": [_flag(pr=PR + 1)], "total": 3, "next_cursor": None},
+    ])
+    assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
+
+
+@pytest.mark.parametrize("later_page", [{"total": 2, "next_cursor": None},
+                                      {"entities": None, "total": 2, "next_cursor": None},
+                                      {"entities": {}, "total": 2, "next_cursor": None}])
+def test_later_page_without_entity_list_is_unknown(later_page):
+    answer, _ = _paged_lookup([
+        {"entities": [_sentinel()], "total": 2, "next_cursor": "c1"},
+        later_page,
+    ])
+    assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
+
+
+def test_repeated_entity_identity_across_pages_is_unknown():
+    repeated = _flag(pr=PR + 1)
+    repeated["entity_id"] = _sentinel()["entity_id"]
+    answer, _ = _paged_lookup([
+        {"entities": [_sentinel()], "total": 2, "next_cursor": "c1"},
+        {"entities": [repeated], "total": 2, "next_cursor": None},
+    ])
+    assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
 
 
 @pytest.mark.parametrize("cursor", ["c1", "c0"])
