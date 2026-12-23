@@ -15,7 +15,7 @@ Mode (env ``ATELES_NOTIFY_NEOTOMA_SINK``, read on every call):
     on       the record is stored in Neotoma by a bounded background worker
 
 Mapping onto the existing ``escalation`` type (declared fields only):
-    title         "[<daemon>/<level>] <first line of the alert>", one line,
+    title         "[<daemon>/<level>] <normalized first line of the alert>", one line,
                   capped; " (#N)" is appended from the second generation on
     body          fixed "untrusted" marker line + the scrubbed message (data)
     severity      critical->critical, blocker->error,
@@ -36,10 +36,11 @@ Identity, dedupe and readability. The title is the entity's canonical
 identity (``canonical_name_fields == ["title"]``), so it must be stable per
 alert *shape* yet readable. The dedupe key is the normalized shape (digits,
 hex and entity ids masked; the caller's ``dedupe_key`` when given). The
-readable text of the FIRST occurrence of a shape is remembered in the
-per-daemon state file and reused as the title for every later occurrence,
-across restarts, so "PR 1723 blocked" stays readable while "PR 1724
-blocked" collapses into it. The ``shape:`` tag carries the stable hash. A
+normalized first line of the FIRST occurrence of a shape is remembered in
+the per-daemon state file and reused as the title for every later occurrence,
+across restarts. Titles already persisted by older versions are reused as-is
+while their entity remains open, preserving Neotoma identity. The ``shape:``
+tag carries the stable hash. A
 recurrence after the entity is no longer open (we resolved it, or a human
 changed its status, which an ``on``-mode GET detects) starts a new
 generation with its own title suffix and entity, so a hand-resolved alert is
@@ -195,14 +196,19 @@ def sanitize_daemon(handler: str) -> str:
     return name or "unknown"
 
 
-def derive_key(handler: str, message: str) -> str:
-    """Stable key for the *shape* of an alert: ids, hex and digits masked."""
-    norm = scrub(message).lower()
+def _normalize_dynamic_text(text: str, *, lower: bool = False) -> str:
+    """Mask the variable values shared by shape keys and new titles."""
+    norm = scrub(text).lower() if lower else scrub(text)
     norm = _ENT_RE.sub("ent_#", norm)
     norm = _UUID_RE.sub("#", norm)
     norm = _HEX_RE.sub("#", norm)
     norm = _DIGITS_RE.sub("#", norm)
-    norm = _SPACE_RE.sub(" ", norm).strip()
+    return _SPACE_RE.sub(" ", norm).strip()
+
+
+def derive_key(handler: str, message: str) -> str:
+    """Stable key for the *shape* of an alert: ids, hex and digits masked."""
+    norm = _normalize_dynamic_text(message, lower=True)
     digest = hashlib.sha256(
         f"{sanitize_daemon(handler)}\0{norm}".encode("utf-8", "replace")
     ).hexdigest()[:8]
@@ -210,21 +216,21 @@ def derive_key(handler: str, message: str) -> str:
 
 
 def readable_text(message: str) -> str:
-    """First non-empty line of the scrubbed message, control chars stripped."""
+    """First non-empty line with variable values masked before truncation."""
     for line in scrub(message).splitlines():
-        t = _one_line(line, TEXT_MAX)
+        t = _one_line(_normalize_dynamic_text(line), TEXT_MAX)
         if t:
             return t
     return "(empty alert)"
 
 
 def build_title(daemon: str, level: str, text: str, gen: int = 1, shape: str = "") -> str:
-    """Readable title that is unique per shape: the short shape hash is part of it,
+    """Normalized title that is unique per shape: the short shape hash is part of it,
     so two different alerts with the same first line never share an entity."""
     suffix = (f" \u00b7 {shape}" if shape else "") + (f" (#{gen})" if gen > 1 else "")
     head = f"[{daemon}/{level}] "
     room = TITLE_MAX - len(head) - len(suffix)
-    return f"{head}{_one_line(text, room)}{suffix}"
+    return f"{head}{_one_line(_normalize_dynamic_text(text), room)}{suffix}"
 
 
 def title_shape(skey: str) -> str:
@@ -488,7 +494,8 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
                     elif e.get("status") != "open":
                         e["gen"] = e.get("gen", 1) + 1  # recurrence after resolution: new generation
                         e["entity_id"] = None
-                    title = build_title(daemon, level, e["text"], e["gen"], title_shape(skey))
+                        e.pop("title", None)
+                    title = e.get("title") or build_title(daemon, level, e["text"], e["gen"], title_shape(skey))
                     rec = {
                         "kind": "store",
                         "ts": datetime.now(timezone.utc).isoformat(),
