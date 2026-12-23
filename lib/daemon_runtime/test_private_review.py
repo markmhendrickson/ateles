@@ -267,14 +267,25 @@ def test_page_request_error_midway_is_unknown():
     assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
 
 
-@pytest.mark.parametrize("status", ["active", "released"])
-def test_duplicate_flag_key_is_unknown(status):
-    first = _flag(status=status)
-    second = _flag(pr=PR + 1, status=status)
+def _duplicate_flags():
+    first = _flag(status="active")
+    second = _flag(repo="OWNER/APP", status="released")
     second["entity_id"] = "ent_second"
-    second["snapshot"]["flag_key"] = first["snapshot"]["flag_key"]
+    assert first["entity_id"] != second["entity_id"]
+    assert first["snapshot"]["flag_key"] == second["snapshot"]["flag_key"]
+    for row in (first, second):
+        assert pr_mod.classify_flag_row(row["snapshot"]) == (None, REPO)
+    return first, second
+
+
+def test_duplicate_flag_key_is_unknown():
+    first, second = _duplicate_flags()
     answer = _answer([first, second])
     assert answer.status == pr_mod.UNKNOWN and not answer.may_post_reviewer_text
+
+
+def test_duplicate_flag_key_across_pages_is_unknown():
+    first, second = _duplicate_flags()
     paged, _ = _paged_lookup([
         {"entities": [_sentinel(), first], "total": 3, "next_cursor": "next"},
         {"entities": [second], "total": 3, "next_cursor": None},
