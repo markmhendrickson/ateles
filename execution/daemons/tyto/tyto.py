@@ -122,6 +122,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -174,6 +175,7 @@ from lib.daemon_runtime import (  # noqa: E402
     enforce_status_or_exit,
 )
 from lib.daemon_runtime.neotoma_signed import NEOTOMA_RC_DIR, agent_identity  # noqa: E402
+from lib.daemon_runtime.gating import query_entities  # noqa: E402
 from lib.notify import Notifier, Priority  # noqa: E402
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -351,6 +353,51 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class StoredTranscriptionLookupUnknown(RuntimeError):
+    """The stored-transcription check could not establish a complete answer."""
+
+
+def _stored_pair_match(remote_path: Path) -> str | None:
+    """Find a stored paired call by audio hash, then by its recording stem.
+
+    Every query must fit in one complete response. A partial or malformed read
+    is unknown, even when another field appeared to miss.
+    """
+    stem_match = re.match(r"^\d{8} \d{4}(?=\s)", remote_path.name)
+    stem = stem_match.group() if stem_match is not None else None
+    content_hash = _sha256_file(remote_path)
+    searches = (("audio_content_sha256", content_hash, False),) + tuple(
+        (field, stem, True)
+        for field in ("original_source_file", "import_source_file", "audio_file_name", "title")
+    ) if stem is not None else (("audio_content_sha256", content_hash, False),)
+    for field, value, contains in searches:
+        filters = {field: {"op": "contains", "value": value}} if contains else {field: value}
+        page = query_entities("transcription", snapshot_filters=filters, limit=100)
+        if not isinstance(page, dict):
+            raise StoredTranscriptionLookupUnknown(f"{field} read failed")
+        rows, total = page.get("entities"), page.get("total")
+        if (not isinstance(rows, list) or not isinstance(total, int)
+                or isinstance(total, bool) or total != len(rows)
+                or ("has_more" in page and page["has_more"] is not False)
+                or page.get("next_cursor") or page.get("offset", 0) != 0):
+            raise StoredTranscriptionLookupUnknown(f"{field} result is incomplete")
+        seen_ids = set()
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("entity_id"), str)
+                    or not row["entity_id"].strip() or row["entity_id"] in seen_ids
+                    or row.get("entity_type", "transcription") != "transcription"):
+                raise StoredTranscriptionLookupUnknown(f"{field} row is malformed")
+            seen_ids.add(row["entity_id"])
+            snapshot = row.get("snapshot")
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get(field), str):
+                raise StoredTranscriptionLookupUnknown(f"{field} snapshot is missing")
+            if not ((value in snapshot[field]) if contains else (value == snapshot[field])):
+                raise StoredTranscriptionLookupUnknown(f"{field} result does not match query")
+        if rows:
+            return rows[0]["entity_id"]
+    return None
 
 
 def _find_claude_bin() -> str | None:
@@ -1139,6 +1186,7 @@ class RecordingWatcher:
         # writer can append more audio while preserving/restoring mtime.
         self._seen: dict[Path, tuple[int, int]] = {}  # path → (mtime_ns, size)
         self._transcribed: set[Path] = set() # remote paths already transcribed
+        self._stored_matches: dict[Path, str] = {}
         # Persistent backlog guard (call-recording folder). The voice-memo
         # guard re-seeds on every start and leans on its age window; a call
         # folder has no age window, and its handled set lived only in memory,
@@ -1222,6 +1270,12 @@ class RecordingWatcher:
                 isinstance(item, str) for item in handled
             ):
                 raise ValueError("invalid handled entry")
+            stored_matches = payload.get("stored_matches", {})
+            if not isinstance(stored_matches, dict) or not all(
+                isinstance(path, str) and isinstance(entity_id, str) and entity_id.strip()
+                for path, entity_id in stored_matches.items()
+            ):
+                raise ValueError("invalid stored_matches entry")
             self._backlog_seeded_at = seeded_at
             for item in handled:
                 path = self._recording_identity_path(Path(item))
@@ -1229,6 +1283,11 @@ class RecordingWatcher:
                 # a stale handled entry shadow it.
                 if path not in self._pending_retries and path not in self._hard_failed:
                     self._transcribed.add(path)
+            for name, entity_id in stored_matches.items():
+                path = self._recording_identity_path(Path(name))
+                if path not in self._transcribed:
+                    raise ValueError("stored match is not handled")
+                self._stored_matches[path] = entity_id
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self._retry_state_available = False
             kind = "Call recording" if self._paired else "Voice Memo"
@@ -1272,6 +1331,10 @@ class RecordingWatcher:
         if self._persist_backlog_guard:
             payload["backlog_seeded_at"] = self._backlog_seeded_at
             payload["handled"] = sorted(str(path) for path in self._transcribed)
+            payload["stored_matches"] = {
+                str(path): entity_id
+                for path, entity_id in sorted(self._stored_matches.items(), key=lambda item: str(item[0]))
+            }
         tmp_path = self._retry_state_path.with_suffix(
             self._retry_state_path.suffix + ".tmp"
         )
@@ -1718,6 +1781,31 @@ class RecordingWatcher:
                 log.debug(f"[{DAEMON_NAME}] Waiting for mic file to settle: {mic_path.name}")
                 continue
 
+            if self._paired and mic_path is not None:
+                try:
+                    stored_id = await asyncio.to_thread(_stored_pair_match, path)
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, StoredTranscriptionLookupUnknown) else type(exc).__name__
+                    log.error(f"[{DAEMON_NAME}] Stored transcription lookup unknown for {path.name}: {reason}; holding pair")
+                    if not self._mark_hard_failed(path, "stored_transcription_lookup_unknown"):
+                        return
+                    self._notifier.send(
+                        f"Stored transcription lookup unknown for {path.name}: {reason}; pair held",
+                        priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                    )
+                    if not self._mark_hard_failure_notified(path):
+                        return
+                    continue
+                if stored_id is not None:
+                    self._transcribed.add(path)
+                    self._stored_matches[path] = stored_id
+                    if not self._clear_pending(path):
+                        self._transcribed.discard(path)
+                        self._stored_matches.pop(path, None)
+                        return
+                    log.info(f"[{DAEMON_NAME}] Stored transcription {stored_id} matches {path.name}; pair handled")
+                    continue
+
             # Voice Memos record retry eligibility durably before invoking a
             # backend, then clear it only after successful transcription.
             durable_retry = self._retry_state_path is not None
@@ -1868,6 +1956,30 @@ class RecordingWatcher:
         for source in (path, mic):
             if source is not None and time.time() - source.stat().st_mtime < self.SETTLE_SECS:
                 raise RuntimeError("Selected recording is still settling; no transcription started")
+        if self._paired and mic is not None:
+            try:
+                stored_id = _stored_pair_match(path)
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, StoredTranscriptionLookupUnknown) else type(exc).__name__
+                self._mark_hard_failed(path, "stored_transcription_lookup_unknown")
+                raise RuntimeError(f"Stored transcription lookup unknown: {reason}; pair held") from exc
+            if stored_id is not None:
+                pending = self._pending_retries.pop(path, None)
+                attempts = self._attempts.pop(path, None)
+                held = self._hard_failed.pop(path, None)
+                self._transcribed.add(path)
+                self._stored_matches[path] = stored_id
+                if not self._save_retry_state():
+                    self._transcribed.discard(path)
+                    self._stored_matches.pop(path, None)
+                    if pending is not None:
+                        self._pending_retries[path] = pending
+                    if attempts is not None:
+                        self._attempts[path] = attempts
+                    if held is not None:
+                        self._hard_failed[path] = held
+                    raise RuntimeError("Stored match could not be committed to recovery journal")
+                return stored_id
         try:
             entity_id = self._run_transcription(path, mic, store_only=store_only)
         except Exception as exc:
