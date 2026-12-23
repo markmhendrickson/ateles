@@ -551,7 +551,7 @@ def test_a_push_during_the_post_is_reported_not_swallowed(monkeypatch, tmp_path,
 
 # ── private reviews ─────────────────────────────────────────────────────────
 #
-# A PR flagged private-review (a Neotoma task tagged `private-review` naming
+# A PR flagged private-review (a Neotoma private_review_flag naming
 # the repository, in any case, and the PR) gets only a stub on GitHub; the full verdict is
 # stored in Neotoma first and read back. The stub is checked with the approval
 # tool's own functions, so a change to what the gate reads breaks these.
@@ -573,6 +573,8 @@ PRIVATE_BLOCKING = (
     f"[BLOCKING] correctness: {REVIEWER_TEXT}\n"
 )
 
+
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "schema_version": "1.0"}}
 
 class _Neotoma:
     """A fake Neotoma: the flag lookup, the private-record store, its read-back."""
@@ -609,7 +611,7 @@ class _Neotoma:
             rows = [] if flag_pr is None and not self.flag_row_present else [{
                 "entity_id": "ent_flag",
                 "snapshot": {"repository": self.flag_repo, "pr_number": flag_pr,
-                             "tags": ["private-review"]},
+                             "status": "active"},
             }]
             if body is not None and "snapshot_filters" in body:
                 # The old PR-number predicate hid malformed flag identities.
@@ -617,8 +619,8 @@ class _Neotoma:
                 if str(flag_pr) not in {str(value) for value in allowed}:
                     rows = []
             if self.completeness is not None:
-                return {"entities": rows, **self.completeness}
-            return {"entities": rows, "total": len(rows)}
+                return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], **self.completeness}
+            return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
         if (method, path) == ("POST", "/store"):
             self.stored = dict(body["entities"][0])
             if self.client is not None:
@@ -820,6 +822,15 @@ def test_flagged_dry_run_stores_and_posts_nothing(monkeypatch, tmp_path, capsys)
     assert "stub" in capsys.readouterr().out
 
 
+def test_unknown_dry_run_refuses_to_preview_a_public_post(monkeypatch, tmp_path, capsys):
+    client = _Client()
+    _with_neotoma(monkeypatch, _Neotoma(client, flag_error=True))
+    assert _run(monkeypatch, tmp_path, client, body=PRIVATE_SIGNED,
+                extra=["--dry-run"]) == 1
+    assert client.writes == []
+    assert "nothing posted" in capsys.readouterr().out
+
+
 # ── round 2: completeness, repository identity, the read at the sink ────────
 
 
@@ -917,7 +928,7 @@ def test_private_sink_rereads_the_flag_before_posting_the_stub(monkeypatch, tmp_
     [
         {"entity_id": "ent_bad"},
         {"entity_id": "ent_bad", "snapshot": {"repository": REPO, "pr_number": PR,
-                                              "tags": ["private-review", 7]}},
+                                              "status": "ACTIVE"}},
     ],
     ids=["malformed-row", "malformed-matching-tags"],
 )

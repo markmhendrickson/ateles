@@ -1,89 +1,37 @@
-"""Private reviews: is this pull request flagged private-review, and where its
-full verdict text is kept.
+"""Private-review lookup and private verdict storage.
 
-One question, asked by every path that posts reviewer text to a PR: "is this
-PR private-review?" The flag is a Neotoma ``task`` carrying the tag
-``private-review`` with a ``repository`` (``owner/name``, compared
-case-insensitively, see below) and an
-integer ``pr_number``. It is never a
-GitHub label: a label is visible on the PR and anyone with triage rights can
-remove it.
+A single unfiltered ``private_review_flag`` query decides whether reviewer text
+may be posted. The former ``private-review`` tag on ``task`` is no longer
+consulted: a one-page task query cannot prove absence on the hosted store.
+Only a complete response containing a well-formed index sentinel and entirely
+well-formed flag rows can prove PUBLIC. Any error or ambiguity is UNKNOWN and
+withholds reviewer text. An active flag for the PR proves PRIVATE. A released
+flag is not active. The sentinel prevents an unregistered or empty entity type
+from reading as PUBLIC. No Neotoma schema or data is written by the lookup.
 
-Repository identity. GitHub resolves ``Owner/App`` and ``owner/app`` to the
-same pull request, so the flag is keyed on ONE normalized spelling: lowercase
-``owner/name`` (`normalize_repository`). The lookup does not filter on
-``repository`` server-side (an exact ``eq`` would miss a flag stored in another
-case); it reads ONE response without snapshot filters and compares each row's
-normalized repository and PR number locally. A stored repository that does not
-normalize is a malformed row: UNKNOWN. Every pattern is applied to the whole
-value (``re.fullmatch``), so surrounding whitespace or a trailing line boundary
-is malformed, never trimmed.
+Proposed POST /register_schema payload (Platform registration after review):
+{"entity_type":"private_review_flag","schema_version":"1.0",
+ "schema_definition":{"canonical_name_fields":["flag_key"],
+ "canonical_name_strict":true,"fields":{
+ "flag_key":{"type":"string"},"repository":{"type":"string"},
+ "pr_number":{"type":"number"},"status":{"type":"string"},
+ "reason_label":{"type":"string"},"index_marker":{"type":"boolean"},
+ "schema_version":{"type":"string"}}},
+ "reducer_config":{"merge_policies":{"flag_key":{"strategy":"last_write"},
+ "repository":{"strategy":"last_write"},"pr_number":{"strategy":"last_write"},
+ "status":{"strategy":"last_write"},"reason_label":{"strategy":"last_write"},
+ "index_marker":{"strategy":"last_write"},
+ "schema_version":{"strategy":"last_write"}}},
+ "user_specific":false,"activate":true}
+Proposed POST /store sentinel payload (after registration):
+{"entities":[{"entity_type":"private_review_flag",
+ "flag_key":"private_review_flag_index","index_marker":true,
+ "schema_version":"1.0"}]}.
 
-Completion. The lookup is one request. Its response is complete only when it
-says so itself: no ``next_cursor``/``next_offset``,
-``has_more``/``truncated``/``complete`` (when present) reading
-false/false/true, and either an integer ``total`` equal to the rows returned
-or, with no total, an explicit ``has_more: false``. A total that is present
-must equal the row count even when ``has_more`` is false. Anything else, including a response holding more
-tasks than one page returns, is UNKNOWN: this reader does not page, so no
-answer is ever assembled from more than one response. Every entry point runs
-the same validation (`_validate_response`).
-
-PUBLIC has one positive path (`_answer_public`): it is returned only when
-every check of a `_PublicProof` is explicitly true. Every other outcome,
-including an exception anywhere in the lookup, is UNKNOWN.
-
-The answer has three values, and only one of them allows posting:
-
-* ``public``  — the lookup completed and found no flag. Post as today.
-* ``private`` — a flag task matches exactly. Post no reviewer text; only the
-  stub `post_lens_verdict.py` composes from structured values.
-* ``unknown`` — the lookup could not be completed: no Neotoma configuration,
-  an HTTP or transport error, a timeout, a truncated or malformed result, a
-  response that is not complete by itself (see Completion), a row that is not
-  a task or has no well-formed identity, a task tagged private-review whose
-  repository is not a string or whose PR number is not a strict integer, or a
-  task whose ``tags`` value is present but unreadable (``null`` included;
-  `task_tags`). A string ``tags`` value is read only as a JSON array of strings
-  or a plain comma-separated list of simple tags, and only after every line
-  boundary and control character has been refused. An element that reads as
-  the private-review tag in another spelling (case, whitespace, fullwidth or
-  other compatibility forms) is unreadable. Only an absent ``tags`` key, an
-  empty list or a blank string means no tags. A task whose tags are valid and
-  lack the private-review tag is unrelated, whatever its repository or PR number (`classify_task_row`).
-  Post NOTHING.
-
-Every PR number read back from Neotoma is compared as a strict integer
-(`is_strict_int`): a boolean (``True == 1`` in Python), a numeric-looking
-string, a float or None never matches. A flag row carrying such a value makes
-the lookup UNKNOWN rather than skipping the row, so a flag stored in an
-unexpected shape withholds posting instead of reading as public.
-
-Unknown is never treated as public (docs/foundation/principles.md, fail closed
-on the field that carries the safety meaning): a lookup failure that read as
-"not flagged" would publish exactly the text the flag exists to hold back.
-
-The full text of a flagged PR's verdict goes into the EXISTING ``pr_review``
-entity type, with the fields the dispatcher already writes and reads back
-(``store_private_verdict``). ``finding_ids`` is reserved for parsed review
-findings, so this writer leaves it empty. The SHA-256 of the body is verified
-against the read-back ``content``; no new schema or field is introduced. A
-store that reports any undeclared field, or whose read-back differs from what
-was sent, raises, and the caller posts nothing.
-
-Read the flag at the sink. A posting path asks again immediately before each
-call that publishes, never reusing an earlier answer across writes
-(`post_lens_verdict.post_verdict` before its POST/PATCH,
-`harness_lens_runner.post_verdict` before every attempt, the dispatcher's
-`_publish_reviewer_text` before each comment write and its formal-review
-payload builder at the review POST, and `loxia_review` at its comment write). The boundary that
-remains is the gap between that last read and GitHub accepting the write: a flag
-added inside it is not seen. Nothing in this module can close that gap, because
-the flag store and GitHub share no transaction.
-
-Transport is ``lib.capabilities.neotoma_http`` (no hardcoded host, never
-follows a redirect, never prints the token). Callers may pass ``request`` to
-substitute it; tests do.
+The full text of a private verdict remains in the existing ``pr_review`` type.
+Callers re-read the decision immediately before posting; the gap between that
+read and GitHub accepting the write cannot be atomic across the two systems.
+Transport is ``lib.capabilities.neotoma_http``; tests substitute ``request``.
 """
 
 from __future__ import annotations
@@ -171,9 +119,9 @@ def normalize_repository(repo: object) -> str | None:
 
 
 def flag_query(repo: str, pr: int) -> dict:
-    """Unfiltered task query; no server predicate may hide a malformed flag."""
+    """Unfiltered flag query; no server predicate may hide a malformed flag."""
     return {
-        "entity_type": "task",
+        "entity_type": "private_review_flag",
         "include_snapshots": True,
         "limit": QUERY_LIMIT,
     }
@@ -303,26 +251,38 @@ def _legacy_string_tags(text: str) -> list[str] | None:
     return items
 
 
-def classify_task_row(snap: dict) -> tuple[str | None, str | None, list[str]]:
-    """The one row rule both validation paths apply.
-
-    Returns ``(problem, repository, tags)``. A task can flag a PR only if its
-    tags carry the private-review tag, so a task whose tags are valid and do
-    not carry it is unrelated (``repository`` None, no problem) whatever its
-    ``repository`` or ``pr_number`` say. Malformed tags, or a flagged task
-    whose repository or PR number is malformed or missing, is a ``problem``:
-    the lookup is UNKNOWN. Otherwise ``repository`` is the normalized one."""
-    tags = task_tags(snap)
-    if tags is None:
-        return "flag lookup returned a row with a malformed tags field", None, []
-    if PRIVATE_REVIEW_TAG not in tags:
-        return None, None, tags
+def classify_flag_row(snap: dict) -> tuple[str | None, str | None]:
+    """Validate one dedicated flag row; return (problem, normalized repository)."""
     stored = normalize_repository(snap.get("repository"))
     if stored is None:
-        return "flag lookup returned a row with a malformed repository", None, tags
+        return "flag lookup returned a row with a malformed repository", None
     if not _valid_pr_number(snap.get("pr_number")):
-        return "flag lookup returned a row with a malformed PR number", None, tags
-    return None, stored, tags
+        return "flag lookup returned a row with a malformed PR number", None
+    status = snap.get("status")
+    if status not in ("active", "released") or type(status) is not str:
+        return "flag lookup returned a row with a malformed status", None
+    label = snap.get("reason_label")
+    if "reason_label" in snap and (
+        not isinstance(label, str)
+        or not 0 < len(label) <= 256
+        or not _is_one_clean_line(label)
+    ):
+        return "flag lookup returned a row with a malformed reason label", None
+    # A legacy-looking or near-spelled tag on a flag record is ambiguous.
+    if "tags" in snap:
+        tags = task_tags(snap)
+        if tags is None or any(_is_near_flag_tag(t) or t == PRIVATE_REVIEW_TAG for t in tags):
+            return "flag lookup returned an ambiguous legacy tag", None
+    return None, stored
+
+
+def _index_sentinel(snap: dict) -> bool:
+    return (
+        set(snap) == {"flag_key", "index_marker", "schema_version"}
+        and snap["index_marker"] is True
+        and snap["flag_key"] == "private_review_flag_index"
+        and snap["schema_version"] == "1.0"
+    )
 
 
 def is_strict_int(value: object) -> bool:
@@ -354,6 +314,7 @@ class _PublicProof:
     pr_number_valid: bool = False
     response_complete: bool = False
     rows_validated: bool = False
+    index_present: bool = False
     flag_absent: bool = False
 
 
@@ -363,7 +324,7 @@ def _answer_public(proof: _PublicProof) -> Answer:
     if type(proof) is _PublicProof and all(
         getattr(proof, name) is True for name in _PublicProof.__dataclass_fields__
     ):
-        return Answer(PUBLIC, "no private-review task names this PR")
+        return Answer(PUBLIC, "no active private-review flag names this PR")
     return Answer(UNKNOWN, "flag lookup could not prove this PR unflagged")
 
 
@@ -388,13 +349,8 @@ def _response_complete(data: dict, rows: list) -> bool:
     return "has_more" in data and data["has_more"] is False
 
 
-def _validate_response(data: object) -> Answer | list[tuple[str, dict, list[str]]]:
-    """The one validation every entry point runs on a query response.
-
-    Returns the flagged rows as ``(repository, snapshot, tags)``, or an
-    UNKNOWN Answer when the response is not complete by itself or any row is
-    malformed. Every row is validated before any is classified, so a matching
-    flag beside a malformed row is still UNKNOWN."""
+def _validate_response(data: object) -> Answer | tuple[list[tuple[str, dict]], bool]:
+    """Validate the complete flag set and exactly one index sentinel."""
     if not isinstance(data, dict):
         return Answer(UNKNOWN, "flag lookup returned a malformed response")
     rows = data.get("entities")
@@ -408,11 +364,12 @@ def _validate_response(data: object) -> Answer | list[tuple[str, dict, list[str]
             return Answer(UNKNOWN, f"flag lookup result is truncated or malformed ({key})")
     if not _response_complete(data, rows):
         return Answer(UNKNOWN, "flag lookup result is not complete in one response (total)")
-    flagged: list[tuple[str, dict, list[str]]] = []
+    flagged: list[tuple[str, dict]] = []
     seen_ids: set[str] = set()
+    sentinel_count = 0
     for row in rows:
-        if not isinstance(row, dict) or row.get("entity_type", "task") != "task":
-            return Answer(UNKNOWN, "flag lookup returned a non-task row")
+        if not isinstance(row, dict) or row.get("entity_type", "private_review_flag") != "private_review_flag":
+            return Answer(UNKNOWN, "flag lookup returned a non-flag row")
         row_id = row.get("entity_id")
         if not isinstance(row_id, str) or not _ENTITY_ID_RE.fullmatch(row_id) or row_id in seen_ids:
             return Answer(UNKNOWN, "flag lookup returned a missing or repeated row identity")
@@ -420,12 +377,21 @@ def _validate_response(data: object) -> Answer | list[tuple[str, dict, list[str]
         snap = _query_row_snapshot(row)
         if snap is None:
             return Answer(UNKNOWN, "flag lookup returned a malformed row")
-        problem, stored, tags = classify_task_row(snap)
+        marker_key = snap.get("flag_key")
+        if (
+            "index_marker" in snap
+            or isinstance(marker_key, str)
+            and _letters_and_digits(marker_key) == _letters_and_digits("private_review_flag_index")
+        ):
+            if not _index_sentinel(snap):
+                return Answer(UNKNOWN, "flag lookup returned a malformed index sentinel")
+            sentinel_count += 1
+            continue
+        problem, stored = classify_flag_row(snap)
         if problem is not None:
             return Answer(UNKNOWN, problem)
-        if stored is not None:
-            flagged.append((stored, snap, tags))
-    return flagged
+        flagged.append((stored, snap))
+    return flagged, sentinel_count == 1
 
 
 def answer_from_response(repo: str, pr: int, data: object) -> Answer:
@@ -444,21 +410,23 @@ def _answer_from_response(repo: str, pr: int, data: object) -> Answer:
         return Answer(UNKNOWN, "repository is not owner/name")
     if not _valid_pr_number(pr):
         return Answer(UNKNOWN, "PR number is not a positive integer")
-    flagged = _validate_response(data)
-    if isinstance(flagged, Answer):
-        return flagged
-    matches = [
-        tags for stored, snap, tags in flagged
-        if stored == want and _pr_matches(snap.get("pr_number"), pr)
-    ]
-    if matches and all(PRIVATE_REVIEW_TAG in tags for tags in matches):
-        return Answer(PRIVATE, f"a task tagged {PRIVATE_REVIEW_TAG} names {want}#{pr}")
+    validated = _validate_response(data)
+    if isinstance(validated, Answer):
+        return validated
+    flagged, index_present = validated
+    if not index_present:
+        return Answer(UNKNOWN, "flag lookup has no valid index sentinel")
+    matches = [snap for stored, snap in flagged
+               if stored == want and _pr_matches(snap.get("pr_number"), pr)]
+    if any(snap["status"] == "active" for snap in matches):
+        return Answer(PRIVATE, f"an active private-review flag names {want}#{pr}")
     return _answer_public(_PublicProof(
         repository_canonical=normalize_repository(want) == want,
         pr_number_valid=_valid_pr_number(pr),
         response_complete=_response_complete(data, data["entities"]),
         rows_validated=isinstance(flagged, list),
-        flag_absent=not matches,
+        index_present=index_present,
+        flag_absent=not any(snap["status"] == "active" for snap in matches),
     ))
 
 
