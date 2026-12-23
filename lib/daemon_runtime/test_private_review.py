@@ -22,8 +22,8 @@ def _sentinel():
 
 def _flag(*, repo=REPO, pr=PR, status="active"):
     return {"entity_id": "ent_flag", "entity_type": "private_review_flag",
-            "snapshot": {"flag_key": f"{repo}#{pr}", "repository": repo,
-                         "pr_number": pr, "status": status}}
+            "snapshot": {"flag_key": f"{repo.lower() if isinstance(repo, str) else repo}#{pr}", "repository": repo,
+                         "pr_number": pr, "status": status, "schema_version": "1.0"}}
 
 
 def _answer(rows=None, **extra):
@@ -54,10 +54,12 @@ def test_other_or_released_flag_is_public():
 
 @pytest.mark.parametrize("payload, expected", [
     ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
-                    "repository": "owner/app", "pr_number": 12, "status": "active"}]},
+                    "repository": "owner/app", "pr_number": 12, "status": "active",
+                    "schema_version": "1.0"}]},
      pr_mod.PRIVATE),
     ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
-                    "repository": "owner/app", "pr_number": 12, "status": "released"}]},
+                    "repository": "owner/app", "pr_number": 12, "status": "released",
+                    "schema_version": "1.0"}]},
      pr_mod.PUBLIC),
 ])
 def test_documented_store_payloads_are_readable(payload, expected):
@@ -83,13 +85,45 @@ def test_non_strict_pr_number_is_unknown(value):
     {"flag_key": None},
     {"repository": "owner /app"}, {"repository": None},
     {"status": "ACTIVE"}, {"status": "active "}, {"status": None},
-    {"reason_label": None}, {"tags": ["private-review"]},
-    {"tags": ["ＰＲＩＶＡＴＥ－ＲＥＶＩＥＷ"]},
 ])
 def test_malformed_or_ambiguous_flag_is_unknown(change):
     row = _flag()
     row["snapshot"].update(change)
     assert _answer([row]).status == pr_mod.UNKNOWN
+
+
+@pytest.mark.parametrize("defect", [
+    "key_pr_mismatch", "key_repository_mismatch", "schema_version_2",
+    "schema_version_missing", "extra_field", "reason_label", "tags",
+])
+@pytest.mark.parametrize("placement", ["later_page", "different_pr"])
+def test_malformed_flag_anywhere_withholds_reviewer_text(defect, placement):
+    bad = _flag(pr=PR + 1 if placement == "different_pr" else PR)
+    bad["entity_id"] = "ent_bad"
+    snap = bad["snapshot"]
+    if defect == "key_pr_mismatch":
+        snap["flag_key"] = f"{REPO}#{snap['pr_number'] + 1}"
+    elif defect == "key_repository_mismatch":
+        snap["flag_key"] = f"other/app#{snap['pr_number']}"
+    elif defect == "schema_version_2":
+        snap["schema_version"] = "2.0"
+    elif defect == "schema_version_missing":
+        del snap["schema_version"]
+    elif defect == "extra_field":
+        snap["undeclared"] = "value"
+    elif defect == "reason_label":
+        snap["reason_label"] = "private"
+    else:
+        snap["tags"] = ["ordinary"]
+    if placement == "later_page":
+        answer, _ = _paged_lookup([
+            {"entities": [_sentinel()], "total": 2, "next_cursor": "next"},
+            {"entities": [bad], "total": 2, "next_cursor": None},
+        ])
+    else:
+        answer = _answer([bad])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
 
 
 def test_malformed_row_beside_active_flag_is_unknown():

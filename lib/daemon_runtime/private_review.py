@@ -8,6 +8,11 @@ well-formed flag rows can prove PUBLIC. Any error or ambiguity is UNKNOWN and
 withholds reviewer text. An active flag for the PR proves PRIVATE. A released
 flag is not active. The sentinel prevents an unregistered or empty entity type
 from reading as PUBLIC. No Neotoma schema or data is written by the lookup.
+Each flag record has exactly ``flag_key``, ``repository``, ``pr_number``,
+``status`` and ``schema_version``. Its key is the normalized repository,
+``#``, then the decimal PR number; ``schema_version`` is exactly ``"1.0"``.
+The sentinel has exactly ``flag_key``, ``index_marker`` and ``schema_version``.
+This is the scope cut after review round 3 of the repair unit.
 
 Proposed POST /register_schema payload (Platform registration after review):
 {"entity_type":"private_review_flag","schema_version":"1.0",
@@ -16,11 +21,11 @@ Proposed POST /register_schema payload (Platform registration after review):
  "flag_key":{"type":"string"},"repository":{"type":"string"},
  "pr_number":{"type":"integer"},
  "status":{"type":"string","description":"Only active or released."},
- "reason_label":{"type":"string"},"index_marker":{"type":"boolean"},
+ "index_marker":{"type":"boolean"},
  "schema_version":{"type":"string"}}},
  "reducer_config":{"merge_policies":{"flag_key":{"strategy":"last_write"},
  "repository":{"strategy":"last_write"},"pr_number":{"strategy":"last_write"},
- "status":{"strategy":"last_write"},"reason_label":{"strategy":"last_write"},
+ "status":{"strategy":"last_write"},
  "index_marker":{"strategy":"last_write"},
  "schema_version":{"strategy":"last_write"}}},
  "user_specific":false,"activate":true}
@@ -28,6 +33,10 @@ Proposed POST /store sentinel payload (after registration):
 {"entities":[{"entity_type":"private_review_flag",
  "flag_key":"private_review_flag_index","index_marker":true,
  "schema_version":"1.0"}]}.
+Example flag payload (after registration):
+{"entities":[{"entity_type":"private_review_flag",
+ "flag_key":"owner/app#12","repository":"Owner/App","pr_number":12,
+ "status":"active","schema_version":"1.0"}]}.
 
 Rollout order:
 1. The Platform lead session registers the schema above and stores the
@@ -48,14 +57,11 @@ Transport is ``lib.capabilities.neotoma_http``; tests substitute ``request``.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import quote
-
-PRIVATE_REVIEW_TAG = "private-review"
 
 PUBLIC = "public"
 PRIVATE = "private"
@@ -80,14 +86,6 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 # A row identity: printable ASCII with no space, bounded.
 _ENTITY_ID_RE = re.compile(r"[\x21-\x7e]{1,256}")
-# One item of a legacy comma-separated tags string. ASCII only, so no other
-# punctuation, quote, bracket, brace, backslash or whitespace can appear.
-_SIMPLE_TAG_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-MAX_LEGACY_TAGS = 64
-# One element of a list-typed ``tags`` value: non-empty and bounded.
-MAX_TAG_CHARS = 256
-MAX_LEGACY_TAGS_CHARS = 4096
-
 Request = Callable[..., Any]
 
 
@@ -165,134 +163,28 @@ def _query_row_snapshot(row: object) -> dict | None:
     return snap
 
 
-def task_tags(snap: dict) -> list[str] | None:
-    """The tags of a task snapshot, or None when the field is unreadable.
-
-    The one rule both response validation paths apply: an ABSENT ``tags`` key
-    or an empty list means no tags; a list of strings is the tags. Older tasks
-    store a string, read in exactly two syntaxes (`_legacy_string_tags`).
-    Anything else (``None``, a number, a dict, bytes, a list holding a
-    non-string, any other string syntax) is unreadable, so a row carrying it
-    makes the lookup UNKNOWN rather than reading as untagged and therefore
-    PUBLIC."""
-    if "tags" not in snap:
-        return []
-    tags = snap["tags"]
-    if isinstance(tags, str):
-        parsed = _legacy_string_tags(tags)
-    elif isinstance(tags, list) and all(
-        isinstance(tag, str) and 0 < len(tag) <= MAX_TAG_CHARS and _is_one_clean_line(tag)
-        for tag in tags
-    ):
-        parsed = tags
-    else:
-        return None
-    if parsed is None or any(_is_near_flag_tag(tag) for tag in parsed):
-        return None
-    return parsed
-
-
-def _is_near_flag_tag(tag: str) -> bool:
-    """True when *tag* is not exactly the private-review tag but reads as it.
-
-    The flag tag is compared by exact string equality, so a spelling that a
-    person would read as the same tag (other case, surrounding or inner
-    whitespace, compatibility forms such as fullwidth letters, another dash
-    or an underscore, any control or format character) is unreadable rather
-    than unrelated: the row makes the lookup UNKNOWN. Two spellings read the
-    same when their letters and digits agree after compatibility
-    normalization and case folding."""
-    if tag == PRIVATE_REVIEW_TAG:
-        return False
-    return _letters_and_digits(tag) == _letters_and_digits(PRIVATE_REVIEW_TAG)
-
-
 def _letters_and_digits(text: str) -> str:
     folded = unicodedata.normalize("NFKC", text).casefold()
     return "".join(ch for ch in folded if ch.isalnum())
 
 
-def _is_one_clean_line(text: str) -> bool:
-    """True only when *text* holds no line boundary and no control, format or
-    separator character.
-
-    One check for every tag reader: ``str.splitlines`` names every line
-    boundary Python knows (LF, CR, VT, FF, FS, GS, RS, NEL, LS, PS), and the
-    category test covers every other control (Cc), format (Cf), line (Zl) and
-    paragraph (Zp) separator character."""
-    if text and text.splitlines() != [text]:
-        return False
-    return not any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text)
-
-
-def _legacy_string_tags(text: str) -> list[str] | None:
-    """A string-typed ``tags`` value, or None when its syntax is unsupported.
-
-    Fail closed: only two syntaxes are read. (1) A JSON array whose elements
-    are all strings, written without escape sequences. (2) A plain
-    comma-separated list in which every item, trimmed, is a simple tag
-    (`_SIMPLE_TAG_RE`). Either holds at most `MAX_LEGACY_TAGS` items and the
-    whole string at most `MAX_LEGACY_TAGS_CHARS` characters; a blank string is
-    no tags. Every other form (another bracket or brace form, quoting, escapes,
-    empty items, nested or non-string JSON, any line boundary or control,
-    format or separator character (`_is_one_clean_line`, checked on the whole
-    string before either syntax is parsed)) is None."""
-    if len(text) > MAX_LEGACY_TAGS_CHARS or not _is_one_clean_line(text):
-        return None
-    # Only the ASCII space is trimmed; any other whitespace fails the item
-    # pattern below.
-    text = text.strip(" ")
-    if not text:
-        return []
-    if text.startswith("["):
-        if "\\" in text:
-            return None
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            return None
-        if (
-            not isinstance(parsed, list)
-            or len(parsed) > MAX_LEGACY_TAGS
-            or not all(isinstance(tag, str) and 0 < len(tag) <= MAX_TAG_CHARS for tag in parsed)
-        ):
-            return None
-        return parsed
-    items = [item.strip(" ") for item in text.split(",")]
-    if len(items) > MAX_LEGACY_TAGS or not all(_SIMPLE_TAG_RE.fullmatch(item) for item in items):
-        return None
-    return items
-
-
 def classify_flag_row(snap: dict) -> tuple[str | None, str | None]:
     """Validate one dedicated flag row; return (problem, normalized repository)."""
-    flag_key = snap.get("flag_key")
-    if (
-        not isinstance(flag_key, str)
-        or not 0 < len(flag_key) <= 256
-        or not _is_one_clean_line(flag_key)
-    ):
-        return "flag lookup returned a row with a malformed flag key", None
+    if set(snap) != {"flag_key", "repository", "pr_number", "status", "schema_version"}:
+        return "flag lookup returned a row with malformed fields", None
     stored = normalize_repository(snap.get("repository"))
     if stored is None:
         return "flag lookup returned a row with a malformed repository", None
-    if not _valid_pr_number(snap.get("pr_number")):
+    number = snap.get("pr_number")
+    if not _valid_pr_number(number):
         return "flag lookup returned a row with a malformed PR number", None
+    if snap["flag_key"] != f"{stored}#{number}":
+        return "flag lookup returned a row with a malformed flag key", None
     status = snap.get("status")
     if status not in ("active", "released") or type(status) is not str:
         return "flag lookup returned a row with a malformed status", None
-    label = snap.get("reason_label")
-    if "reason_label" in snap and (
-        not isinstance(label, str)
-        or not 0 < len(label) <= 256
-        or not _is_one_clean_line(label)
-    ):
-        return "flag lookup returned a row with a malformed reason label", None
-    # A legacy-looking or near-spelled tag on a flag record is ambiguous.
-    if "tags" in snap:
-        tags = task_tags(snap)
-        if tags is None or any(_is_near_flag_tag(t) or t == PRIVATE_REVIEW_TAG for t in tags):
-            return "flag lookup returned an ambiguous legacy tag", None
+    if snap["schema_version"] != "1.0" or type(snap["schema_version"]) is not str:
+        return "flag lookup returned a row with a malformed schema version", None
     return None, stored
 
 

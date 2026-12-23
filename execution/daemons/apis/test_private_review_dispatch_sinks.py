@@ -44,7 +44,7 @@ def _flag(monkeypatch, case, repo="owner/repo", pr=87):
         if case == "unknown":
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
-                              "flag_key": "fixture-flag", "status": "active"}}] if case == "private" else []
+                              "flag_key": f"{repo.lower()}#{pr}", "status": "active", "schema_version": "1.0"}}] if case == "private" else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     monkeypatch.setattr(private_review, "_default_request", request)
@@ -203,7 +203,7 @@ class _FlagState:
             if self.case == "unknown":
                 raise TimeoutError("lookup timed out")
             rows = [{"entity_id": "ent_flag", "snapshot": {
-                "repository": repo, "pr_number": pr, "flag_key": "fixture-flag", "status": "active",
+                "repository": repo, "pr_number": pr, "flag_key": f"{repo.lower()}#{pr}", "status": "active", "schema_version": "1.0",
             }}] if self.case == "private" else []
             return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 

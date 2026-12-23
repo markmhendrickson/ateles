@@ -560,7 +560,7 @@ def _flag_lookup(*, flagged=False, error=False):
         if error:
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": "owner/repo", "pr_number": 87,
-                              "flag_key": "fixture-flag", "status": "active"}}] if flagged else []
+                              "flag_key": "owner/repo#87", "status": "active", "schema_version": "1.0"}}] if flagged else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     return request

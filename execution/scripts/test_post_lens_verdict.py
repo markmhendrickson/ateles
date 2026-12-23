@@ -611,7 +611,7 @@ class _Neotoma:
             rows = [] if flag_pr is None and not self.flag_row_present else [{
                 "entity_id": "ent_flag",
                 "snapshot": {"repository": self.flag_repo, "pr_number": flag_pr,
-                             "flag_key": "fixture-flag", "status": "active"},
+                             "flag_key": f"{self.flag_repo.lower()}#{flag_pr}", "status": "active", "schema_version": "1.0"},
             }]
             if body is not None and "snapshot_filters" in body:
                 # The old PR-number predicate hid malformed flag identities.
