@@ -1391,6 +1391,7 @@ def _write_harness_event(
     dispatch_id: str = "",
     input_summary: str = "",
     output_summary: str = "",
+    output_summary_limit: int = 500,
     duration_ms: int | None = None,
     usage: "DispatchUsage | None" = None,
     resolved_tier: "model_tiering.ResolvedTier | None" = None,
@@ -1468,7 +1469,7 @@ def _write_harness_event(
             f"{tier_marker} {output_summary}" if output_summary else tier_marker
         )
     if output_summary:
-        entity["output_summary"] = output_summary[:500]
+        entity["output_summary"] = output_summary[:output_summary_limit]
     if duration_ms is not None:
         entity["duration_ms"] = duration_ms
     if usage is not None:
@@ -1847,6 +1848,19 @@ def _redact_output_text(text: str) -> str:
         else:
             out.append(line)
     return "".join(out)
+
+
+def fly_final_message(result: "SkillResult", limit: int = 2000) -> str:
+    """Bound the Fly agent's final stdout after credential redaction and display sanitizing."""
+    if result.fly_delivery_status in {"opened", "updated"} or not result.stdout:
+        return ""
+    clean = sanitize_text(_redact_output_text(result.stdout), keep_newlines=True).strip()
+    if len(clean) <= limit:
+        return clean
+    cut = clean[:limit]
+    if not clean[limit].isspace() and any(ch.isspace() for ch in cut):
+        cut = cut[:max(i for i, ch in enumerate(cut) if ch.isspace())]
+    return cut.rstrip() + " [truncated]"
 
 
 def _redact_secrets(text: str) -> str:
@@ -5078,6 +5092,8 @@ async def _run_skill_once(
             )
 
         # ── Stage 2: harness_event at completion ──────────────────────────────────
+        _fly_final = fly_final_message(result) if result.fly_delivery_status else ""
+        _fly_final_note = f" agent_final_message={_fly_final}" if _fly_final else ""
         if result.ok:
             log.info(
                 f"[apis] {skill} dispatch via {provider} ok "
@@ -5095,8 +5111,9 @@ async def _run_skill_once(
                     success="true",
                     output_summary=(
                         f"provider={provider} {len(result.stdout)}B stdout rc=0"
-                        f" {_usage.summary()}{_fly_note}"
+                        f"{_fly_final_note} {_usage.summary()}{_fly_note}"
                     ),
+                    output_summary_limit=2500 if _fly_final else 500,
                     duration_ms=duration_ms,
                     usage=_usage,
                     resolved_tier=resolved_tier,
@@ -5139,10 +5156,12 @@ async def _run_skill_once(
                     success="false",
                     output_summary=(
                         f"provider={provider} rc={returncode}{_fly_note} "
+                        f"{len(result.stdout)}B stdout{_fly_final_note} "
                         f"{_usage.summary()} "
                         f"full_output={path_note} "
                         f"{result.stderr[:200]}"
                     ),
+                    output_summary_limit=2500 if _fly_final else 500,
                     duration_ms=duration_ms,
                     # A failed dispatch still spent tokens. Recording usage only
                     # on success would systematically under-count exactly the
