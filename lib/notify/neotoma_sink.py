@@ -1,10 +1,8 @@
 """
 lib/notify/neotoma_sink.py — also store each daemon alert in Neotoma.
 
-The operator wants every daemon alert to reach him through his harness
-session, which watches Neotoma. ``Notifier.send`` hands each alert here, at
-every level, in addition to (never instead of) its existing delivery. The
-alert becomes an ``escalation`` record. This module never changes what
+``Notifier.send`` hands qualifying alerts here in addition to its existing
+delivery. The alert becomes an ``escalation`` record. This module never changes what
 ``send`` returns and never raises into the caller. It sends nothing to a
 person: no push, email or chat.
 
@@ -13,6 +11,10 @@ Mode (env ``ATELES_NOTIFY_NEOTOMA_SINK``, read on every call):
     shadow   (default) the would-store record is appended to
              ``shadow-YYYYMMDD.jsonl``; no network call is made
     on       the record is stored in Neotoma by a bounded background worker
+
+Minimum level (env ``ATELES_NOTIFY_NEOTOMA_SINK_MIN_LEVEL``, read on every
+call): ``info|warn|operator_decision|blocker|critical``; default ``warn``.
+Unknown values use ``warn``. Lower levels are neither stored nor spooled.
 
 Mapping onto the existing ``escalation`` type (declared fields only):
     title         "[<daemon>/<level>] <first line of the alert>", one line,
@@ -98,6 +100,7 @@ from typing import Any, Iterator
 log = logging.getLogger(__name__)
 
 MODE_ENV = "ATELES_NOTIFY_NEOTOMA_SINK"
+MIN_LEVEL_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_MIN_LEVEL"
 WINDOW_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_WINDOW_SECONDS"
 EXPIRE_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_EXPIRE_SECONDS"
 DIR_ENV = "ATELES_NOTIFY_SINK_DIR"
@@ -163,6 +166,11 @@ _last_maintenance = 0.0
 def mode() -> str:
     raw = os.environ.get(MODE_ENV, "shadow").strip().lower()
     return raw if raw in ("off", "shadow", "on") else "shadow"
+
+
+def min_level() -> str:
+    raw = os.environ.get(MIN_LEVEL_ENV, "warn").strip().lower()
+    return raw if raw in LEVEL_RANK else "warn"
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -450,7 +458,7 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
     """Hand one alert to the sink. Never raises, never blocks on the network."""
     try:
         m = mode()
-        if m == "off" or level not in SEVERITY:
+        if m == "off" or level not in SEVERITY or LEVEL_RANK[level] < LEVEL_RANK[min_level()]:
             return
         _prune()
         daemon = sanitize_daemon(handler)

@@ -1,0 +1,95 @@
+"""Offline effect tests for the reports-session alert inbox."""
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from execution.scripts import alert_inbox as inbox
+
+
+def row(entity_id, level="warn", status="open", *, minutes=0, notify=True):
+    tags = (["notify"] if notify else []) + [f"level:{level}", "daemon:apis"]
+    return {"entity_id": entity_id, "entity_type": "escalation",
+            "created_at": (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(),
+            "snapshot": {"entity_type": "escalation", "title": f"alert {entity_id}",
+                         "body": "message", "status": status, "tags": tags}}
+
+
+def fake_query(monkeypatch, rows):
+    def request(method, path, payload=None):
+        assert method == "POST" and path == "/entities/query"
+        assert payload["limit"] == inbox.PAGE_SIZE
+        assert payload["snapshot_filters"] == {"status": {"op": "eq", "value": "open"}}
+        offset = payload["offset"]
+        eligible = [r for r in rows if r["snapshot"]["status"] == "open"]
+        return {"entities": eligible[offset:offset + inbox.PAGE_SIZE], "total": len(eligible)}
+    monkeypatch.setattr(inbox, "_request", request)
+
+
+def test_list_orders_newest_first_and_counts_only_open_notify(monkeypatch, capsys):
+    fake_query(monkeypatch, [row("ent_old", minutes=30), row("ent_new", "blocker"),
+                            row("ent_closed", status="resolved"), row("ent_other", notify=False),
+                            row("ent_info", "info")])
+    inbox.list_alerts("warn")
+    lines = capsys.readouterr().out.splitlines()
+    assert "ent_new" in lines[0] and lines[0].startswith("BLOCKER")
+    assert "ent_old" in lines[1] and lines[1].startswith("WARN")
+    assert lines[2] == "counts info=0 warn=1 operator_decision=0 blocker=1 critical=0"
+
+
+def test_watch_prints_once_across_polls_and_recovers_after_store_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
+    calls = iter([RuntimeError("store unavailable"), [row("ent_a")], [row("ent_a"), row("ent_b")]])
+    def query(_minimum):
+        value = next(calls)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    monkeypatch.setattr(inbox, "_open_alerts", query)
+    sleep_calls = []
+    def sleep(_interval):
+        sleep_calls.append(1)
+        if len(sleep_calls) == 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(inbox.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        inbox.watch("warn", 1)
+    out = capsys.readouterr().out
+    assert out.count("ent_a") == 2  # once in title, once as id
+    assert out.count("ent_b") == 2
+    assert "alert inbox error (RuntimeError); retrying" in out
+    assert inbox._state_path().stat().st_mode & 0o777 == 0o600
+
+
+def test_ack_corrects_and_reads_back_and_refuses_other_escalation(monkeypatch, capsys):
+    data = row("ent_a")
+    calls = []
+    def request(method, path, payload=None):
+        calls.append((method, path, payload))
+        if method == "GET":
+            return data
+        assert path == "/correct"
+        data["snapshot"][payload["field"]] = payload["value"]
+        return {"ok": True}
+    monkeypatch.setattr(inbox, "_request", request)
+    inbox.ack("ent_a", "reviewed")
+    assert data["snapshot"]["status"] == "resolved"
+    assert "resolution:acknowledged" in data["snapshot"]["tags"]
+    assert "reviewed" in data["snapshot"]["body"]
+    assert "status=resolved" in capsys.readouterr().out
+    other = row("ent_other", notify=False)
+    monkeypatch.setattr(inbox, "_request", lambda *a, **k: other)
+    with pytest.raises(RuntimeError, match="not a notify"):
+        inbox.ack("ent_other")
+
+
+def test_credentials_never_appear_in_output(monkeypatch, capsys):
+    secret = "synthetic-private-token"
+    monkeypatch.setattr(inbox.sink, "_credentials", lambda: ("https://fake.invalid", secret))
+    def broken(*_args, **_kwargs):
+        raise RuntimeError(f"request failed with {secret}")
+    import httpx
+    monkeypatch.setattr(httpx, "request", broken)
+    assert inbox.main(["list"]) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
