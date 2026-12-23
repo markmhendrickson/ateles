@@ -9,12 +9,78 @@ import sys
 import json
 import subprocess
 import shutil
+import time
+from collections import Counter
+from threading import Lock
 import pytest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import server as srv
+
+
+def test_fifty_nine_claims_share_ancestors_and_finish_with_truthful_coverage():
+    claims = [{"task_entity_id": f"ent_task{i}"} for i in range(59)]
+    digest = {"entity_id": "ent_digest", "entity_type": "session_digest",
+              "snapshot": {"session_key": "synthetic:board", "tasks_claimed": claims,
+                           "artifacts": ["Historical artifact"]}}
+    calls = Counter()
+    guard = Lock()
+
+    def get(path):
+        time.sleep(0.02)
+        with guard:
+            calls[path] += 1
+        if path == "/entities/ent_plan":
+            return {"entity_type": "plan", "snapshot": {"title": "Display plan"}}
+        if path.startswith("/entities/ent_task") and not path.endswith("relationships?expand_entities=true"):
+            return {"entity_type": "task", "snapshot": {"title": path.rsplit("/", 1)[-1], "status": "open"}}
+        if path.startswith("/entities/ent_task") and path.endswith("relationships?expand_entities=true"):
+            task = path.split("/")[2]
+            edge = {"relationship_type": "PART_OF", "source_entity_id": task,
+                    "target_entity_id": "ent_shared", "is_live": 1}
+            return _relationship_response(edge)
+        if path == "/entities/ent_shared":
+            return {"entity_type": "plan", "snapshot": {"title": "Shared parent"}}
+        if path == "/entities/ent_shared/relationships?expand_entities=true":
+            return _relationship_response()
+        raise AssertionError(path)
+
+    def page(kind, **kwargs):
+        if kind == "checkpoint_brief":
+            time.sleep(0.02)
+            # The owning collection can report a failed read; zero is unproven.
+            return None
+        raise AssertionError(kind)
+
+    started = time.monotonic()
+    with (patch.object(srv, "_find_session_digest", return_value=digest),
+          patch.object(srv, "_get", side_effect=get),
+          patch.object(srv, "_retrieve_page", side_effect=page),
+          patch.object(srv, "_planning_registry", return_value=({}, False, ["Registry unknown"]))):
+        result = srv._get_session_workboard("synthetic:board", "ent_plan", include_history=True)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, elapsed  # Serial task, checkpoint and relationship reads take >3s.
+    assert len(result["rows"]) == 60
+    assert len(result["history"]["tasks_claimed"]) == 59
+    assert calls["/entities/ent_shared"] == 1
+    assert calls["/entities/ent_shared/relationships?expand_entities=true"] == 1
+    assert all(len(row["planning_ascent"]) == 1 for row in result["rows"][1:])
+    assert all(row["priority"] == "recorded" for row in result["rows"][1:])
+    assert sum("operator attention is unknown" in gap for gap in result["read_gaps"]) == 59
+
+
+def test_counted_empty_checkpoint_with_unknown_read_contract_is_not_absence():
+    page = {"entities": [], "total": 0,
+            "read_contract": {"coverage": {"state": "unknown",
+                                           "reasons": ["schema_registry_ambiguous", "unsupported_continuation"],
+                                           "scope_exhausted": None},
+                              "request_options": {"ignored": []}}}
+    gaps = []
+    with patch.object(srv, "_retrieve_page", return_value=page):
+        assert not srv._open_operator_checkpoint({}, {}, "ent_task", gaps)
+    assert any("coverage" in gap and "unknown" in gap for gap in gaps)
 
 
 def test_app_is_bound_to_a_declared_resource():
