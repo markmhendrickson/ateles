@@ -6,8 +6,8 @@ With ``APIS_CLOUD_ONLY`` on, this dispatcher
   refuses before it spawns, and a Fly run that would have fallen back to the
   host is refused too. Fly launches are otherwise unchanged, with their own
   gates;
-* runs none of its start-up or periodic catch-up and clean-up. Live events are
-  still handled.
+* runs none of its general start-up or periodic catch-up and clean-up. The
+  narrow Fly dead-waiter recovery remains active; live events are handled.
 
 Off means the variable is unset or exactly ``""``, ``"0"`` or ``"false"``. Any
 other value turns the mode on, so a mistyped value restricts rather than
@@ -31,7 +31,7 @@ FAILURE_CLASS = "local launch refused (cloud-only mode)"
 
 # Said wherever a notice would otherwise promise an automatic resume or retry.
 NO_RESUME_NOTE = (
-    f"Cloud-only mode ({ENV_VAR}) runs no automatic resume or retry, so while "
+    f"Cloud-only mode ({ENV_VAR}) runs no general automatic resume or retry, so while "
     "it is on this needs a re-run by hand."
 )
 

@@ -1219,6 +1219,9 @@ class FlyLedger:
             # Keep the map small: drop owners that hold nothing any more.
             holding = {e["owner"] for e in data["in_flight"].values()
                        if isinstance(e, dict) and isinstance(e.get("owner"), str)}
+            waiters = data["queue_waiters"] if "queue_waiters" in data else {}
+            holding.update(e["owner"] for e in waiters.values()
+                           if isinstance(e, dict) and isinstance(e.get("owner"), str))
             for oid in [o for o in owners if o not in holding and o != self.owner["id"]]:
                 del owners[oid]
         try:
@@ -1456,8 +1459,10 @@ class FlyLedger:
         """Record a waiter before it begins competing for a login machine."""
         with self._locked():
             snap = self._snapshot(self._clock())
-            waiters = {rid: row for rid, row in snap.queue_waiters.items()
-                       if now - row["updated_at"] <= 1200}
+            # Keep stale rows for restart recovery. queue_snapshot excludes
+            # them from position estimates; silently pruning loses the only
+            # durable pointer to a stranded task.
+            waiters = dict(snap.queue_waiters)
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
                                "entered_at": now, "updated_at": now}
             doc = snap.document()
@@ -1486,6 +1491,40 @@ class FlyLedger:
                 self._save(doc)
                 if run_id in self._snapshot(self._clock()).queue_waiters:
                     raise FlyLedgerError("queue removal did not read back")
+
+    def queue_leave_if(self, run_id: str, expected: dict) -> bool:
+        """Remove a duplicate stale waiter only while its full row is unchanged."""
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            if snap.queue_waiters.get(run_id) != expected:
+                return False
+            doc = snap.document()
+            del doc["queue_waiters"][run_id]
+            self._save(doc)
+            if run_id in self._snapshot(self._clock()).queue_waiters:
+                raise FlyLedgerError("duplicate queue removal did not read back")
+            return True
+
+    def queue_claim_dead(self, run_id: str, expected: dict, owner: str, now: float) -> bool:
+        """Transfer one dead waiter's recovery claim to this process atomically.
+
+        The old row remains a durable claim until the resumed dispatch ends. A
+        second dispatcher cannot claim it, and a crash makes it reclaimable.
+        """
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            if snap.queue_waiters.get(run_id) != expected:
+                return False
+            previous = snap.owners.get(expected["owner"])
+            if not owner_provably_dead(previous):
+                return False
+            doc = snap.document()
+            claimed = {**expected, "owner": owner, "updated_at": now}
+            doc["queue_waiters"][run_id] = claimed
+            self._save(doc)
+            if self._snapshot(self._clock()).queue_waiters.get(run_id) != claimed:
+                raise FlyLedgerError("queue recovery claim did not read back")
+            return True
 
     def queue_snapshot(self, provider: str, now: float) -> tuple[list[dict], float | None]:
         """Active waiters and mean of the last five completed runs."""

@@ -821,7 +821,10 @@ def worktree_instructions(wt: BuildWorktree) -> str:
 # (not eligible, a refused token mint, a launch request that provably did not
 # take effect); those never reach the receipt as a status, and the receipt
 # reserved for them is removed. Automatic retry of a launched failure is not
-# provided: it would be a separate, deliberate change. The one exception is a
+# provided: it would be a separate, deliberate change. A dead Fly login
+# waiter, proven never to have launched, may
+# re-enter the wait under its unchanged launching receipt after checking the
+# task, PR head, ledger reservations and Fly machines. Separately, a
 # FURTHER correction of the same existing PR: a settled ``updated`` or
 # ``pr_failed`` correction receipt whose pushed commit is exactly the next
 # correction's admitted (live) head is replaced by that correction's reservation
@@ -1693,7 +1696,7 @@ def _release_delivery(plan: FlyDeliveryPlan, token: str) -> bool:
     return _delivery_ledger().release_delivery(canonical_key(plan.key), token)
 
 
-async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
+async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked, *, recovery_receipt=None):
     """Run *launch* (the builder's ``run_skill`` call with the delivery spec)
     under the durable record. Returns the dispatch's SkillResult, ``blocked(
     reason)`` when a delivery for this key is already recorded, or None when
@@ -1710,8 +1713,17 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
     existing PR whose pushed commit is exactly this correction's admitted head
     (``supersedable_correction``) is replaced by this dispatch's reservation,
     with the old receipt's identity audited first."""
-    reason = fly_delivery_blocker(plan.key)
-    if reason:
+    reason = fly_delivery_blocker(plan.key) if recovery_receipt is None else ""
+    if recovery_receipt is not None:
+        # A claimed queue waiter is the only caller. Re-read the exact receipt:
+        # an intervening settlement or clear cannot authorize a second run.
+        held = _delivery_ledger().snapshot().get("deliveries", {}).get(canonical_key(plan.key))
+        if (held != recovery_receipt or held.get("status") != "launching"
+                or held.get("run_id") or not held.get("token")
+                or held.get("task_id") != plan.task_id):
+            return blocked("the recovered Fly receipt changed; not launching")
+        token = held["token"]
+    elif reason:
         try:
             token = _supersede_settled_correction(plan)
         except (OSError, ValueError):

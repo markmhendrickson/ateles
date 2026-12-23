@@ -949,12 +949,18 @@ CATCH_UPS = {
     "resume_pipelines", "labelled_panels", "repeating_panels", "closed_markers",
     "review_sweep", "held_checkpoints",
 }
-LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
+LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm",
+        "fly_queue_recovery"}
 
 
 def _run_main(monkeypatch, tmp_path):
     """Run apis.main() with every edge faked; return what it called."""
     called: set[str] = set()
+
+    async def inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
 
     def rec(name, result=None):
         async def fake(*a, **kw):
@@ -998,6 +1004,7 @@ def _run_main(monkeypatch, tmp_path):
     monkeypatch.setattr(apis, "start_deferred_recovery", rec("deferred_recovery"))
     monkeypatch.setattr(apis, "recover_unlaunched_fly_tasks", rec("unlaunched_fly"))
     monkeypatch.setattr(apis, "recover_stranded_tasks", rec("unlaunched_fly"))
+    monkeypatch.setattr(apis, "recover_fly_queue_waiters", rec("fly_queue_recovery"))
     monkeypatch.setattr(apis, "repeating_panel_sweep", rec("repeating_panels"))
     monkeypatch.setattr(apis, "deferred_review_sweep_pass", rec("review_sweep"))
     monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", held)

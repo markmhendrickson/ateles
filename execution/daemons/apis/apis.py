@@ -702,7 +702,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -922,6 +921,8 @@ async def _spawn_harness_skill(
     run_agent_session_id: str | None = None,
     _lifecycle_version: str | None = None,
     _lifecycle_provenance: _ApprovedCorrectionLifecycle | None = None,
+    _queue_recovery_receipt: dict | None = None,
+    _queue_recovery_provider: str | None = None,
 ) -> "object":
     """
     Spawn a T4 agent for a task event. The subprocess mechanics live in
@@ -1016,7 +1017,7 @@ async def _spawn_harness_skill(
             # A further correction whose settled receipt qualifies proceeds to
             # run_fly_delivery, which supersedes it; every other receipt refuses
             # here, with no local fallback (the same supersedable_correction).
-            blocker = build_delivery.fly_delivery_entrance_blocker(
+            blocker = "" if _queue_recovery_receipt is not None else build_delivery.fly_delivery_entrance_blocker(
                 build_delivery.fly_delivery_key(
                     repository, key[1] if key else None, entity_id
                 ),
@@ -1036,7 +1037,10 @@ async def _spawn_harness_skill(
                 key=key, run_agent_session_id=run_agent_session_id, notifier=notifier,
                 action_class=action_class, target=target, task_snapshot=snapshot,
                 task_lifecycle_version=_lifecycle_version,
-                task_lifecycle_provenance=_lifecycle_provenance, **pinned,
+                task_lifecycle_provenance=_lifecycle_provenance,
+                recovery_receipt=_queue_recovery_receipt,
+                **({"required_provider": _queue_recovery_provider}
+                   if _queue_recovery_provider else pinned),
             )  # fmt: skip
             if fly_result is not None:
                 return fly_result
@@ -1592,7 +1596,8 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                                  repository: str, key, run_agent_session_id: str | None,
                                  notifier, action_class: str, target=None, task_snapshot=None,
                                  task_lifecycle_version=None, task_lifecycle_provenance=None,
-                                 required_provider: str | None = None):  # fmt: skip
+                                 required_provider: str | None = None,
+                                 recovery_receipt: dict | None = None):  # fmt: skip
     """A task-routed build delivered on Fly, or None to run it locally."""
     try:
         receipt_key = build_delivery.fly_delivery_key(
@@ -1664,7 +1669,8 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
             return SkillResult(skill, False, None, "", "", error=reason,
                                fly_delivery_status="unknown")  # fmt: skip
 
-        result = await build_delivery.run_fly_delivery(plan, launch, refused)
+        result = await build_delivery.run_fly_delivery(
+            plan, launch, refused, recovery_receipt=recovery_receipt)
         # A correction is dispatched to one provider at a time. When Fly refused
         # that provider before anything launched, for a reason that is the
         # provider alone, and this attempt's own prelaunch receipt was proven
@@ -2641,6 +2647,233 @@ _tasks_in_dispatch: dict[str, int] = {}
 # read with the expected status, so a task another worker moved meanwhile is
 # never overwritten, and a terminal task is never written at all.
 _RECOVERY_INTERVAL_S = 300
+
+
+def _queue_recovery_note(task_id: str, message: str) -> dict | None:
+    """Append a dated, versioned note and prove the write before replay."""
+    try:
+        snap, version = fetch_task_snapshot_and_version(task_id)
+        if (not isinstance(snap, dict) or not version
+                or normalize_status(snap.get("status")) != TaskStatus.EXECUTING.value
+                or not isinstance(snap.get("notes") or "", str)):
+            return None
+        line = f"{datetime.now(timezone.utc).isoformat()}: {message}"
+        notes = (snap.get("notes") or "") + ("\n" if snap.get("notes") else "") + line
+        written = set_task_field_if_version(
+            task_id, "notes", notes, expected_version=version, handler=DAEMON_NAME,
+            key_suffix=f"fly-queue-recovery-{time.time_ns()}")
+        if not written.ok or not written.version:
+            return None
+        fresh, observed_version = fetch_task_snapshot_and_version(task_id)
+        if (not isinstance(fresh, dict) or fresh.get("notes") != notes
+                or observed_version != written.version):
+            return None
+        return fresh
+    except Exception:  # noqa: BLE001 — unknown write outcome never permits replay
+        return None
+
+
+async def _queue_recovery_machine_state(executor, run_id: str) -> bool | None:
+    """True if Fly still names the old run, None if a complete read is unavailable."""
+    import fly_runner
+
+    try:
+        machines = await executor.client.list()
+        if len(machines) > 100:
+            return None  # bounded scan; absence in a partial scan proves nothing
+        ids = {machine["id"] for machine in machines}
+        for setting in executor.config.login_machines.values():
+            ids.update(fly_runner.login_machine_ids(setting))
+        for machine_id in ids:
+            machine = await executor.client.get(machine_id)
+            if machine is None:
+                continue
+            config = machine.get("config")
+            if not isinstance(config, dict):
+                return None
+            metadata = config.get("metadata")
+            if not isinstance(metadata, dict):
+                return None
+            if metadata.get("ateles_run_id") == run_id:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 — failed or partial Fly read is unknown
+        return None
+
+
+_queue_recovery_runs: set[asyncio.Task] = set()
+
+
+async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> dict[str, int]:
+    """Recover only Fly waiters whose former process is provably dead.
+
+    A claimed waiter remains in the existing ledger while its replacement is
+    running. A restart can reclaim it; a concurrent dispatcher cannot.
+    """
+    import fly_runner
+    from lib.daemon_runtime.artifact_resolver import read_back_delivered_pr
+    from lib import github_app_token
+
+    counts = {"requeued": 0, "noted": 0, "alerted": 0}
+    executor = fly_runner.get_executor()
+    ledger = executor.ledger
+    doc = await asyncio.to_thread(ledger.snapshot)
+    dead_waiters = [
+        (run_id, waiter) for run_id, waiter in doc.get("queue_waiters", {}).items()
+        if waiter.get("task_id") and waiter.get("owner") != executor.instance_id
+        and fly_runner.owner_provably_dead(doc["owners"].get(waiter["owner"]))
+    ]
+    for run_id, waiter in dead_waiters[:limit]:
+        task_id = waiter.get("task_id")
+        # A crash can land after the replacement entered its own waiter but
+        # before the old recovery claim was removed. Keep only the newest
+        # pointer to this task; replaying both would duplicate the build.
+        siblings = [(rid, row) for rid, row in doc["queue_waiters"].items()
+                    if row.get("task_id") == task_id]
+        newest = max(siblings, key=lambda item: (item[1]["entered_at"], item[0]))[0]
+        if newest != run_id:
+            await asyncio.to_thread(ledger.queue_leave_if, run_id, waiter)
+            continue
+        claimed = await asyncio.to_thread(
+            ledger.queue_claim_dead, run_id, waiter, executor.instance_id, time.time())
+        if not claimed:
+            continue
+        scheduled = False
+
+        def alert(reason: str) -> None:
+            counts["alerted"] += 1
+            notifier.send(
+                f"Fly queued build {task_id} needs reconciliation: {reason}",
+                priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                dedupe_key=f"fly-queue-recovery:{task_id}:{run_id}")
+
+        try:
+            # The claim itself is durable; always read the full ledger again.
+            current = await asyncio.to_thread(ledger.snapshot)
+            snap, version = await asyncio.to_thread(fetch_task_snapshot_and_version, task_id)
+            if (not isinstance(snap, dict) or not version
+                    or normalize_status(snap.get("status")) != TaskStatus.EXECUTING.value):
+                alert("the task is unreadable or no longer executing")
+                continue
+            receipts = _task_receipts(current, task_id)
+            in_flight = [entry for entry in current["in_flight"].values()
+                         if entry.get("task_id") == task_id or entry.get("run_id") == run_id]
+            machine_run = await _queue_recovery_machine_state(executor, run_id)
+            if in_flight or machine_run is True:
+                if await asyncio.to_thread(
+                        _queue_recovery_note, task_id,
+                        "Fly queued build found after dispatcher restart; "
+                        "a run is in flight, so it was not re-queued."):
+                    counts["noted"] += 1
+                else:
+                    alert("a run exists but its task note could not be confirmed")
+                continue
+            if machine_run is None:
+                reason = "Fly machine state could not be proven"
+            elif len(receipts) != 1:
+                reason = "the delivery receipt is missing or ambiguous"
+            else:
+                key, receipt = receipts[0]
+                if not _receipt_owned(key, receipt, task_id, snap):
+                    reason = "the delivery receipt does not match the task"
+                elif (receipt.get("status") != "launching" or receipt.get("run_id")
+                      or not isinstance(receipt.get("token"), str) or not receipt["token"]
+                      or any(receipt.get(field) for field in
+                             ("commit", "push_state", "pushed_commit", "pr_url"))):
+                    reason = "the receipt has run or push evidence"
+                else:
+                    admitted = receipt.get("existing_pr")
+                    try:
+                        target = build_delivery.existing_pr_target(
+                            snap, _dispatch_repo_from_snapshot(snap))
+                    except Exception:
+                        target = None
+                    if (target is None or not isinstance(admitted, dict)
+                            or admitted.get("head_sha") != target.head_sha
+                            or str(admitted.get("pr_number")) != str(target.number)
+                            or admitted.get("branch") != target.branch
+                            or admitted.get("base_branch") != target.base_branch):
+                        reason = "the receipt's admitted PR head is unavailable or changed"
+                    else:
+                        try:
+                            readback = await asyncio.to_thread(
+                                read_back_delivered_pr, repo=_dispatch_repo_from_snapshot(snap),
+                                number=target.number, base=target.base_branch,
+                                branch=target.branch, commit=target.head_sha, attempts=1,
+                                require_open=True,
+                                token_provider=lambda repo: github_app_token.identity_token(
+                                    "pr_opener", repo))
+                        except Exception:
+                            readback = "PR head read failed"
+                        reason = f"PR head could not be proven unchanged ({readback})" if readback else ""
+            if reason:
+                if await asyncio.to_thread(
+                        _queue_recovery_note, task_id,
+                        "Fly queued build found after dispatcher restart; "
+                        f"not re-queued: {reason}."):
+                    counts["noted"] += 1
+                alert(reason)
+                continue
+            noted = await asyncio.to_thread(
+                _queue_recovery_note, task_id,
+                "Fly queued build recovered after dispatcher restart; "
+                "re-entering the Fly wait under its existing delivery receipt.")
+            if noted is None:
+                alert("the recovery task note could not be confirmed")
+                continue
+            counts["noted"] += 1
+            # Re-read after the note and claim. A changed receipt cannot launch.
+            held = (await asyncio.to_thread(ledger.snapshot))["deliveries"].get(key)
+            if held != receipt:
+                alert("the delivery receipt changed before re-queue")
+                continue
+            async def resume():
+                cancelled = False
+                try:
+                    await dispatch_task(
+                        task_id, noted, "fly_queue_recovery", notifier=notifier,
+                        _queue_recovery_receipt=receipt,
+                        _queue_recovery_provider=waiter["provider"])
+                    after = await asyncio.to_thread(ledger.snapshot)
+                    if (after.get("deliveries", {}).get(key) == receipt
+                            and not any(rid != run_id and row.get("task_id") == task_id
+                                        for rid, row in after.get("queue_waiters", {}).items())
+                            and not any(row.get("task_id") == task_id for row in
+                                        after["in_flight"].values())):
+                        alert("the resumed dispatch ended without a reported run")
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                except Exception as exc:  # noqa: BLE001 — preserve the receipt
+                    alert(f"resumed dispatch failed ({type(exc).__name__})")
+                finally:
+                    # A shutdown before the new waiter enters must leave the
+                    # claim recoverable on the next start. Once a new waiter
+                    # exists, it is the durable pointer instead.
+                    remove_old = not cancelled
+                    if cancelled:
+                        try:
+                            rows = (await asyncio.to_thread(ledger.snapshot))["queue_waiters"]
+                            remove_old = any(rid != run_id and row.get("task_id") == task_id
+                                             for rid, row in rows.items())
+                        except Exception:
+                            remove_old = False
+                    if remove_old:
+                        await asyncio.to_thread(ledger.queue_leave, run_id)
+
+            task = asyncio.create_task(resume(), name=f"fly-queue-recovery-{task_id}")
+            _queue_recovery_runs.add(task)
+            task.add_done_callback(_queue_recovery_runs.discard)
+            scheduled = True
+            counts["requeued"] += 1
+        except Exception as exc:  # noqa: BLE001 — one waiter cannot stop the scan
+            alert(f"recovery stopped before replay ({type(exc).__name__})")
+        finally:
+            if not scheduled:
+                await asyncio.to_thread(ledger.queue_leave, run_id)
+    # Let queued resume tasks enter their first step before this pass returns.
+    await asyncio.sleep(0)
+    return counts
 # [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
 _RECOVERY_RECONCILE_NOTE = (
     "Fly run {run_id} settled without proof that the branch was delivered "
@@ -4003,6 +4236,8 @@ async def _dispatch_task(
     detach_after_accept: bool = False,
     _approved_correction_lifecycle: _ApprovedCorrectionLifecycle | None = None,
     release_key: str = "",
+    _queue_recovery_receipt: dict | None = None,
+    _queue_recovery_provider: str | None = None,
 ) -> bool | None:
     """
     Route a task to the appropriate T4 skill and spawn it via a bundled-plan CLI.
@@ -4035,6 +4270,10 @@ async def _dispatch_task(
             replay of the SAME checkpoint stays idempotent.
     """
     title = snapshot.get("title", "(untitled)")
+    recovering_queue = _queue_recovery_receipt is not None
+    if recovering_queue and (trigger != "fly_queue_recovery" or
+                             normalize_status(snapshot.get("status")) != TaskStatus.EXECUTING.value):
+        return
     current_status = snapshot.get("status")
     # Keep the existing guards ahead of decision-field validation. A malformed
     # status cannot be normalized, and is reported after those guards run.
@@ -4127,7 +4366,7 @@ async def _dispatch_task(
     # The reason is computed ONCE and the hold below is written from it: were it
     # recomputed there, a run settling in between would leave an approved release
     # refused here and written nowhere, stranded behind its consumed checkpoint.
-    fly_refusal = "" if fly_defer_holder is not None else _fly_run_refusal_reason(snapshot, entity_id)
+    fly_refusal = "" if recovering_queue or fly_defer_holder is not None else _fly_run_refusal_reason(snapshot, entity_id)
     if fly_refusal:
         log.warning(f"[{DAEMON_NAME}] dispatch (trigger={trigger}) for {entity_id}: "
                     f"{fly_refusal} — not routing")
@@ -4578,7 +4817,9 @@ async def _dispatch_task(
 
     # Lifecycle: the dispatcher resolved an owner — record ROUTED so the task can
     # never read "pending" while it is actually in flight.
-    if correction_lifecycle is not None:
+    if recovering_queue:
+        pass  # The task already entered executing under its original approval.
+    elif correction_lifecycle is not None:
         correction_lifecycle = _advance_correction_lifecycle(
             correction_lifecycle, TaskStatus.ROUTED, clear_reason=True)
         if correction_lifecycle is None:
@@ -4615,7 +4856,7 @@ async def _dispatch_task(
     # Under-specified → park in awaiting_input, record the assessment, and ask the
     # operator for the SPECIFIC missing context. Skipped on operator-approved
     # re-dispatch (gate_override) — the operator already willed it forward.
-    if READINESS_GATE and not gate_override:
+    if READINESS_GATE and not gate_override and not recovering_queue:
         assessment = assess_readiness(
             snapshot,
             has_owner=bool(deciding_assignee) or skill is not None,
@@ -4662,7 +4903,7 @@ async def _dispatch_task(
 
     # ── Execution gate ──────────────────────────────────────────────────────
     # Skipped when re-dispatching an operator-approved checkpoint.
-    if not gate_override:
+    if not gate_override and not recovering_queue:
         policy = resolve_policy_for_agent(skill)
         resolved_action = _resolve_gate_action_type(skill, snapshot, policy)
         action_type = resolved_action.value
@@ -4937,7 +5178,9 @@ async def _dispatch_task(
         return True if correction_lifecycle is not None else None
 
     # Lifecycle: about to spawn the T4 agent.
-    if correction_lifecycle is not None:
+    if recovering_queue:
+        pass  # Preserve the executing generation; queue notes use versioned writes.
+    elif correction_lifecycle is not None:
         correction_lifecycle = _advance_correction_lifecycle(
             correction_lifecycle, TaskStatus.EXECUTING)
         if correction_lifecycle is None:
@@ -5064,6 +5307,8 @@ async def _dispatch_task(
                 role=role,
                 run_conversation_id=run_conversation_id,
                 run_agent_session_id=run_agent_session_id,
+                _queue_recovery_receipt=_queue_recovery_receipt,
+                _queue_recovery_provider=_queue_recovery_provider,
                 **lifecycle_binding,
             )
         except Exception as exc:
@@ -8123,7 +8368,7 @@ async def main() -> None:
     if cloud_only.enabled():
         started += (
             f"; cloud-only mode ({cloud_only.ENV_VAR}) is on: no model or agent "
-            "runs on this host and no catch-up runs"
+            "runs on this host; only Fly dead-waiter recovery runs at startup"
         )
     notifier.send(
         started,
@@ -8228,6 +8473,18 @@ async def main() -> None:
                 await recover_stranded_tasks(notifier)
             except Exception as exc:  # noqa: BLE001 — never stop the loop
                 log.error("[%s] recover_stranded_tasks failed (%s)", DAEMON_NAME,
+                          type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
+
+    async def fly_queue_recovery_sweep() -> None:
+        # Narrow Fly waiter recovery remains active in cloud-only mode. It
+        # reads only the existing ledger, task, PR and machine records.
+        while True:
+            try:
+                counts = await recover_fly_queue_waiters(notifier)
+                log.info("[%s] Fly queue recovery: %s", DAEMON_NAME, counts)
+            except Exception as exc:  # noqa: BLE001 — no partial read authorizes a replay
+                log.error("[%s] Fly queue recovery failed (%s)", DAEMON_NAME,
                           type(exc).__name__)
             await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
@@ -8417,6 +8674,7 @@ async def main() -> None:
         reconciler.run(reconcile_dispatch),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
+        fly_queue_recovery_sweep(),
         resume_sweep(),
         labelled_panel_sweep(),
         clear_closed_issue_markers_sweep(),
