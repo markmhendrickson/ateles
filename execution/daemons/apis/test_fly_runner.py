@@ -2081,8 +2081,11 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     job.task_id = "ent_timeout"
 
     class TimedOut:
-        async def acquire(self, *, timeout, review):
-            raise asyncio.TimeoutError
+        def review_waiting(self):
+            return False
+
+        async def try_acquire(self, *, review=False):
+            return False
 
     async def no_reap():
         return None
@@ -2114,15 +2117,15 @@ def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, m
     class QueuePassed(Exception):
         pass
 
-    class WaitingLock:
-        async def acquire(self, *, timeout, review):
-            assert review is (not delivering)
-            assert timeout == expected
-            if timeout < 3:  # machine becomes free after the ordinary limit
-                raise asyncio.TimeoutError
-            raise QueuePassed
+    async def wait_for_login(provider, machine_ids, lock_dir, timeout, *, review,
+                             ledger, run_id, clock):
+        assert review is (not delivering)
+        assert timeout == expected
+        if timeout < 3:  # machine becomes free after the ordinary limit
+            raise asyncio.TimeoutError
+        raise QueuePassed
 
-    monkeypatch.setattr(fly_runner, "_login_lock", lambda *args, **kwargs: WaitingLock())
+    monkeypatch.setattr(fly_runner, "_first_free_login", wait_for_login)
     if expected >= 3:
         with pytest.raises(QueuePassed):
             asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda token: None),
@@ -2869,6 +2872,110 @@ def test_multiple_login_machine_queue_serves_waiting_review_first(fly_env, tmp_p
         assert [label for label, _ in order] == ["review", "build"]
 
     asyncio.run(go())
+
+
+class _FairQueueLedger:
+    def __init__(self, rows, *, fail=False):
+        self.rows = rows
+        self.fail = fail
+
+    def queue_snapshot(self, provider, now):
+        if self.fail:
+            raise fly_runner.FlyLedgerError("queue unavailable")
+        return ([row for row in self.rows if row["provider"] == provider
+                 and now - row["updated_at"] <= 1200], None)
+
+
+def _fair_row(run_id, entered, *, review=False, updated=1000):
+    return {"run_id": run_id, "provider": "codex", "entered_at": entered,
+            "updated_at": updated, "review": review}
+
+
+def _fair_queue_setup(monkeypatch):
+    held = {"run_id": None}
+    attempts = []
+
+    class FakeLock:
+        _reviews_waiting = 0
+
+        def __init__(self, run_id):
+            self.run_id = run_id
+
+        def review_waiting(self):
+            return False
+
+        async def _mark_review_waiting(self, loop, deadline):
+            return os.open(os.devnull, os.O_RDONLY)
+
+        async def try_acquire(self, *, review=False):
+            attempts.append(self.run_id)
+            if held["run_id"] is not None:
+                return False
+            held["run_id"] = self.run_id
+            return True
+
+        def release(self):
+            assert held["run_id"] == self.run_id
+            held["run_id"] = None
+
+    locks = {}
+
+    def lock_for(provider, lock_dir, machine_id, *, legacy=True):
+        return locks.setdefault(held["caller"], FakeLock(held["caller"]))
+
+    monkeypatch.setattr(fly_runner, "_login_lock", lock_for)
+    monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.01)
+    return held, attempts
+
+
+def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = _FairQueueLedger([_fair_row("early", 900), _fair_row("late", 950)])
+
+    async def go():
+        held["caller"] = "late"
+        late = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "late", 1, review=False,
+            ledger=ledger, run_id="late", clock=lambda: 1000))
+        await asyncio.sleep(0.03)
+        # A distinct lock directory models the other process's local queue.
+        held["caller"] = "early"
+        machine, early_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "early", 1, review=False,
+            ledger=ledger, run_id="early", clock=lambda: 1000)
+        assert machine == "machine"
+        assert attempts == ["early"]
+        ledger.rows = [row for row in ledger.rows if row["run_id"] != "early"]
+        early_lock.release()
+        _, late_lock = await asyncio.wait_for(late, 1)
+        late_lock.release()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("case", ["stale", "review", "read_error", "single"])
+def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    earlier = _fair_row("earlier", 900, updated=0 if case == "stale" else 1000)
+    if case == "review":
+        current = _fair_row("current", 950, review=True)
+    else:
+        current = _fair_row("current", 950)
+    ledger = _FairQueueLedger([earlier, current] if case != "single" else [current],
+                              fail=case == "read_error")
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / case, 0.2,
+            review=case == "review", ledger=ledger, run_id="current",
+            clock=lambda: 2001 if case == "stale" else 1000)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["current"]
+    assert caplog.text.count("login queue read failed") == (1 if case == "read_error" else 0)
 
 
 def test_single_and_plural_bindings_share_one_lock_per_machine(fly_env, monkeypatch, tmp_path):
