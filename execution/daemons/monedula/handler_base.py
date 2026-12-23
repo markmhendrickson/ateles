@@ -10,7 +10,7 @@ triggered by calendar events.  Subclasses implement three methods:
 
 The result dict returned by execute() must include at least:
   {
-    "status":   "sent" | "funding_pending" | "submission_unknown" | "failed" | "manual_required",
+    "status":   "sent" | "funding_pending" | "submission_unknown" | "failed" | "manual_required" | "unknown",
     "handler":  <handler name>,
     ...handler-specific fields...
   }
@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 STATUS_FUNDING_PENDING = "funding_pending"
 STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
+OUTCOME_UNKNOWN = "unknown"
 
 
 MAX_CALENDAR_ID_LENGTH = 1024
@@ -158,7 +159,7 @@ class PaymentHandler(abc.ABC):
 
         Must return a dict with at least:
           {
-            "status":  "sent" | "funding_pending" | "submission_unknown" | "failed" | "manual_required",
+            "status":  "sent" | "funding_pending" | "submission_unknown" | "failed" | "manual_required" | "unknown",
             "handler": self.name,
           }
         Additional fields are handler-specific (e.g. txid, transfer_id, iban).

@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (shared fixture is imported, not redefined)
 """The BTC handler's claude CLI runs on the subscription login, not a metered key.
 
 Regression: the handler passed the daemon's whole environment to `claude
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from handlers import btc_transfer
+from handler_base import OUTCOME_UNKNOWN
 from handlers.payment_profile import PaymentProfile
 from test_payment_approval import env  # noqa: F401 - pytest fixture
 
@@ -88,8 +90,7 @@ def test_credit_balance_output_is_an_unknown_outcome(fake_cli, refusal):
     _, reply = fake_cli
     reply["stdout"] = refusal + "\n"
 
-    with pytest.raises(btc_transfer.PaymentOutcomeUnknown, match="outcome unknown"):
-        _handler().execute({"summary": "Yoga"})
+    assert _handler().execute({"summary": "Yoga"})["status"] == OUTCOME_UNKNOWN
 
 
 @pytest.mark.parametrize("refusal", REFUSAL_VARIANTS)
@@ -97,8 +98,7 @@ def test_credit_balance_on_stderr_is_an_unknown_outcome(fake_cli, refusal):
     _, reply = fake_cli
     reply["stderr"] = refusal + "\n"
 
-    with pytest.raises(btc_transfer.PaymentOutcomeUnknown, match="Credit balance is too low"):
-        _handler().execute({"summary": "Yoga"})
+    assert _handler().execute({"summary": "Yoga"})["status"] == OUTCOME_UNKNOWN
 
 
 @pytest.mark.parametrize("refusal", REFUSAL_VARIANTS)
@@ -129,17 +129,160 @@ def test_credit_refusal_holds_the_obligation_as_unknown(env, monkeypatch, refusa
             return real.execute({"summary": "Yoga"})
 
     monkeypatch.setattr(w.handler, "execute", refuse)
-    try:
-        w.tick(minutes=15)
-    except btc_transfer.PaymentOutcomeUnknown:
-        pass
+    w.tick(minutes=15)
     assert payment_journal.obligation_state(w.journal, key) == "intent"
-    try:
-        w.tick(minutes=15)
-    except btc_transfer.PaymentOutcomeUnknown:
-        pass
+    w.tick(minutes=15)
     assert len(w.handler.execute_calls) == 1
     assert payment_journal.obligation_state(w.journal, key) == "intent"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "subprocess_error", "malformed", "non_dict_json", "missing"])
+def test_unproven_cli_outcome_is_unknown(fake_cli, monkeypatch, failure):
+    _, reply = fake_cli
+    if failure == "malformed":
+        reply["stdout"] = "PAYMENT_RESULT: {bad json}\n"
+    elif failure == "non_dict_json":
+        reply["stdout"] = "PAYMENT_RESULT: []\n"
+    elif failure == "missing":
+        reply["stdout"] = "no result\n"
+    else:
+        def broken_run(*args, **kwargs):
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("claude", 300)
+            raise OSError("synthetic subprocess failure")
+        monkeypatch.setattr(btc_transfer.subprocess, "run", broken_run)
+    assert _handler().execute({"summary": "Yoga"})["status"] == OUTCOME_UNKNOWN
+
+
+@pytest.mark.parametrize("failure", ["timeout", "subprocess_error", "malformed", "non_dict_json", "missing"])
+def test_unproven_cli_outcome_holds_without_stopping_next_payment(env, monkeypatch, failure):
+    import monedula
+    import payment_journal
+    from test_session_payments import _event
+
+    w, neo = env
+    w.handler.profile.payment_type = "btc"
+    w.calendars["primary"] = [_event("evt-1"), _event("evt-2")]
+    w.tick()
+    for key in list(neo.rows):
+        neo.resolve(key, "approved", "attended yoga")
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append(message))
+    real = _handler()
+
+    def cli(args, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("claude", 300)
+        if failure == "subprocess_error":
+            raise OSError("synthetic subprocess failure")
+        output = ({"malformed": "PAYMENT_RESULT: {bad json}\n",
+                   "non_dict_json": "PAYMENT_RESULT: []\n"}.get(failure, "no result\n"))
+        return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+
+    def execute(match):
+        w.handler.execute_calls.append(match)
+        if len(w.handler.execute_calls) == 2:
+            return {"status": "sent"}
+        with monkeypatch.context() as m:
+            m.setattr(btc_transfer, "_find_claude", lambda: "/usr/bin/claude")
+            m.setattr(btc_transfer.subprocess, "run", cli)
+            return real.execute(match)
+
+    monkeypatch.setattr(w.handler, "execute", execute)
+    assert w.tick(minutes=15) is False
+    assert len(w.handler.execute_calls) == 2
+    assert payment_journal.session_state(w.journal, "yoga:evt-1") == "pending"
+    assert payment_journal.session_state(w.journal, "yoga:evt-2") == "settled"
+    assert sum(entry["state"] == "intent" for entry in w.journal["obligations"].values()) == 1
+    assert any("payment outcome UNKNOWN" in message for message in alerts)
+    assert all("did NOT complete" not in message for message in alerts)
+    w.tick(minutes=15)
+    assert len(w.handler.execute_calls) == 2
+
+
+def test_missing_cli_is_proven_pre_submission(monkeypatch):
+    monkeypatch.setattr(btc_transfer, "_find_claude", lambda: None)
+    result = _handler().execute({"summary": "Yoga"})
+    assert result["status"] == "failed"
+    assert result["failure_stage"] == "pre_submission"
+
+
+def test_missing_cli_is_recorded_as_failed(env, monkeypatch):
+    import payment_journal
+
+    w, neo = env
+    w.handler.profile.payment_type = "btc"
+    w.tick()
+    key = neo.only["payment_key"]
+    neo.resolve(key, "approved", "attended yoga")
+    real = _handler()
+    monkeypatch.setattr(btc_transfer, "_find_claude", lambda: None)
+    monkeypatch.setattr(w.handler, "execute", real.execute)
+    w.tick(minutes=15)
+    assert payment_journal.obligation_state(w.journal, key) == "failed"
+    assert w.journal["obligations"][key]["outcome_status"] == "failed"
+
+
+@pytest.mark.parametrize("channel", ["payment_approval", "telegram"])
+@pytest.mark.parametrize("result", [{"status": OUTCOME_UNKNOWN}, {"status": "unexpected"},
+                                    {"status": None}, None])
+def test_unknown_return_holds_session_and_other_payment_runs(env, monkeypatch, channel, result):
+    import monedula
+    import payment_journal
+    from test_session_payments import _event
+
+    w, neo = env
+    w.handler.profile.payment_type = "btc"
+    w.calendars["primary"] = [_event("evt-1"), _event("evt-2")]
+    monkeypatch.setenv("MONEDULA_CONSENT_CHANNEL", channel)
+    alerts = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: alerts.append((message, kwargs)))
+    recorded = []
+    original_record_outcome = payment_journal.record_outcome
+
+    def record_outcome(path, obligation, status):
+        recorded.append(status)
+        return original_record_outcome(path, obligation, status)
+
+    monkeypatch.setattr(payment_journal, "record_outcome", record_outcome)
+    if channel == "telegram":
+        monkeypatch.setattr(monedula, "telegram_poll_approval", lambda **kwargs:
+                            monedula.TelegramPollResult(kind="reply", text="attended yoga"))
+    else:
+        w.tick()
+        for key in list(neo.rows):
+            neo.resolve(key, "approved", "attended yoga")
+
+    def execute(match):
+        w.handler.execute_calls.append(match)
+        return result if len(w.handler.execute_calls) == 1 else {"status": "sent"}
+
+    monkeypatch.setattr(w.handler, "execute", execute)
+    assert w.tick(minutes=15) is False
+    assert len(w.handler.execute_calls) == 2
+    assert recorded == ["sent"]
+    assert payment_journal.session_state(w.journal, "yoga:evt-1") == "pending"
+    assert payment_journal.session_state(w.journal, "yoga:evt-2") == "settled"
+    assert sum(entry["state"] == "intent" for entry in w.journal["obligations"].values()) == 1
+    assert any("payment outcome UNKNOWN" in message for message, _ in alerts)
+    assert not any("did NOT complete" in message for message, _ in alerts)
+    assert sum("monedula:payment_outcome:" in str(kwargs.get("dedupe_key"))
+               for _, kwargs in alerts) == (1 if channel == "payment_approval" else 0)
+    w.tick(minutes=15)
+    assert len(w.handler.execute_calls) == 2
+
+
+@pytest.mark.parametrize("status", ["sent", "manual_required", "failed"])
+def test_recognised_return_records_outcome(env, monkeypatch, status):
+    import payment_journal
+
+    w, neo = env
+    w.handler.profile.payment_type = "btc"
+    w.tick()
+    neo.resolve(neo.only["payment_key"], "approved", "attended yoga")
+    monkeypatch.setattr(w.handler, "execute", lambda match: {"status": status})
+    w.tick(minutes=15)
+    assert payment_journal.obligation_state(w.journal, neo.only["payment_key"]) in ("done", "failed")
 
 
 def test_telegram_credit_refusal_holds_and_alerts_on_later_tick(env, monkeypatch):
@@ -164,10 +307,10 @@ def test_telegram_credit_refusal_holds_and_alerts_on_later_tick(env, monkeypatch
 
     def unknown(match):
         w.handler.execute_calls.append(match)
-        raise btc_transfer.PaymentOutcomeUnknown("synthetic credit refusal")
+        raise RuntimeError("synthetic credit refusal")
 
     monkeypatch.setattr(w.handler, "execute", unknown)
-    with pytest.raises(btc_transfer.PaymentOutcomeUnknown):
+    with pytest.raises(RuntimeError, match="synthetic credit refusal"):
         w.tick()
 
     (obligation,) = w.journal["obligations"]
@@ -210,10 +353,10 @@ def test_lost_journal_after_unknown_outcome_holds_each_route(env, monkeypatch, c
 
     def unknown(match):
         w.handler.execute_calls.append(match)
-        raise btc_transfer.PaymentOutcomeUnknown("synthetic unknown outcome")
+        raise RuntimeError("synthetic unknown outcome")
 
     monkeypatch.setattr(w.handler, "execute", unknown)
-    with pytest.raises(btc_transfer.PaymentOutcomeUnknown):
+    with pytest.raises(RuntimeError, match="synthetic unknown outcome"):
         w.tick(minutes=15)
     path = consent_email.journal_path()
     marker = path.with_name(".monedula_payment_journal.initialized")

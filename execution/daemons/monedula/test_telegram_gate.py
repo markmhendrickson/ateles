@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (shared fixture is imported, not redefined)
 """
 EFFECT-level tests for Monedula's Telegram consent gate (#554).
 
@@ -89,7 +90,7 @@ class _RecordingHandler:
 
     def execute(self, match):
         self.execute_calls.append(match)
-        return {"status": "unapproved payment executed"}
+        return {"status": "sent"}
 
 
 @pytest.fixture
