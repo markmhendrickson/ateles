@@ -1,0 +1,302 @@
+import contextlib
+import io
+import json
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from services.calendar_feed import bootstrap, generator, publish, server
+
+TOKEN = 'a' * 64
+OTHER = 'b' * 64
+SECRET = 's' * 32
+CALENDAR = generator.render({}, []).encode()
+
+
+def event_calendar(title):
+    history = {'c' * 64 + '@content-calendar.invalid': {
+        'event': {'title': title, 'date': '2026-12-20', 'marker': 'Scheduled', 'url': None},
+        'modified': '2026-12-15T00:00:00+00:00', 'removed': None}}
+    return generator.render(history, []).encode()
+
+
+@pytest.fixture
+def running_server():
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        (root / 'deny.json').write_text(json.dumps(['Example Client']))
+        (root / 'feeds').mkdir()
+        instance = SimpleNamespace(data_dir=root / 'feeds', deny_list_path=root / 'deny.json',
+                                   secret=SECRET, failures={}, failure_lock=__import__('threading').Lock())
+        yield instance, root
+
+
+def request(instance, method, path, body=None, headers=None):
+    handler = server.FeedHandler.__new__(server.FeedHandler)
+    handler.server = instance
+    handler.path = path
+    handler.client_address = ('127.0.0.1', 0)
+    handler.headers = {**(headers or {})}
+    if body is not None:
+        handler.headers.setdefault('Content-Length', str(len(body)))
+    handler.rfile = io.BytesIO(body or b'')
+    handler.wfile = io.BytesIO()
+    result_headers = {}
+    result_status = []
+    handler.send_response_only = lambda status, message=None: result_status.append(status)
+    handler.send_header = lambda name, value: result_headers.__setitem__(name, value)
+    handler.end_headers = lambda: None
+    getattr(handler, 'do_' + method)()
+    return result_status[0], result_headers, handler.wfile.getvalue()
+
+
+class FakeOpener:
+    def __init__(self, instance):
+        self.instance = instance
+
+    def open(self, request_value, timeout):
+        from urllib.parse import urlsplit
+        headers = {name.title(): value for name, value in request_value.header_items()}
+        status, _, _ = request(self.instance, request_value.get_method(),
+                               urlsplit(request_value.full_url).path,
+                               request_value.data, headers)
+        class Response:
+            def __init__(self, status):
+                self.status = status
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return None
+        return Response(status)
+
+
+def put(instance, token=TOKEN, body=CALENDAR, secret=SECRET, content_type='text/calendar'):
+    headers = {'Authorization': 'Bearer ' + secret, 'Content-Type': content_type}
+    return request(instance, 'PUT', '/p/' + token + '.ics', body, headers)
+
+
+def test_read_route_and_headers(running_server):
+    instance, _ = running_server
+    assert put(instance)[0] == 204
+    status, headers, body = request(instance, 'GET', '/f/' + TOKEN + '.ics')
+    assert (status, body) == (200, CALENDAR)
+    assert headers['Content-Type'] == 'text/calendar; charset=utf-8'
+    assert headers['Cache-Control'] == 'private, max-age=300'
+    assert headers['X-Robots-Tag'] == 'noindex, nofollow'
+    assert 'Set-Cookie' not in headers
+    assert 'Server' not in headers
+
+
+@pytest.mark.parametrize('path', [
+    '/f/' + 'a' * 63 + '.ics', '/f/' + 'a' * 65 + '.ics', '/f/' + 'z' * 64 + '.ics',
+    '/f/', '/', '/f/../' + TOKEN + '.ics', '/f/%2e%2e/' + TOKEN + '.ics',
+    '/p/' + TOKEN + '.ics', '/f/' + TOKEN + '.ics?x=1',
+])
+def test_bad_read_paths_identical_404(running_server, path):
+    instance, _ = running_server
+    assert put(instance)[0] == 204
+    assert request(instance, 'GET', path)[::2] == (404, b'Not found\n')
+
+
+def test_wrong_method_on_read_path(running_server):
+    instance, _ = running_server
+    assert put(instance)[0] == 204
+    assert request(instance, 'POST', '/f/' + TOKEN + '.ics')[::2] == (404, b'Not found\n')
+    assert request(instance, 'HEAD', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_wrong_get_content_type(running_server):
+    instance, _ = running_server
+    assert put(instance)[0] == 204
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics', headers={'Content-Type': 'text/plain'})[0] == 404
+
+
+def test_wrong_put_content_type(running_server):
+    instance, _ = running_server
+    assert put(instance, content_type='text/plain')[0] == 404
+
+
+def test_auth_missing_wrong_and_constant_time(running_server):
+    instance, _ = running_server
+    assert request(instance, 'PUT', '/p/' + TOKEN + '.ics', CALENDAR,
+                   {'Content-Type': 'text/calendar'})[0] == 401
+    with patch.object(server.hmac, 'compare_digest', wraps=server.hmac.compare_digest) as compare:
+        assert put(instance, secret='w' * 32)[0] == 401
+        assert compare.called
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_non_ascii_auth_is_detail_free_401(running_server):
+    instance, _ = running_server
+    assert request(instance, 'PUT', '/p/' + TOKEN + '.ics', CALENDAR,
+                   {'Content-Type': 'text/calendar', 'Authorization': 'Bearer ø'})[::2] == (
+                       401, b'Unauthorized\n')
+
+
+def test_short_or_missing_secret_refuses_start(tmp_path):
+    for value in (None, '', 'short'):
+        with pytest.raises(ValueError):
+            server.FeedServer(('127.0.0.1', 0), tmp_path / 'feeds', tmp_path / 'deny.json', value)
+
+
+def test_rate_limit_failure_per_address(running_server):
+    instance, _ = running_server
+    for _ in range(5):
+        assert put(instance, secret='w' * 32)[0] == 401
+    assert put(instance)[0] == 401
+
+
+def test_atomic_write_preserves_old_on_replace_failure(running_server):
+    instance, root = running_server
+    assert put(instance)[0] == 204
+    target = root / 'feeds' / (TOKEN + '.ics')
+    old = target.read_bytes()
+    changed = event_calendar('A public lesson')
+    with patch.object(server.os, 'replace', side_effect=OSError('fixture failure')):
+        assert put(instance, body=changed)[0] == 503
+    assert target.read_bytes() == old
+    assert sorted((root / 'feeds').iterdir()) == [target]
+
+
+def test_size_cap(running_server):
+    instance, _ = running_server
+    one = event_calendar('A public lesson')
+    start = one.index(b'BEGIN:VEVENT')
+    end = one.index(b'END:VEVENT') + len(b'END:VEVENT\r\n')
+    oversized = one[:start] + one[start:end] * 2300 + one[end:]
+    assert len(oversized) > server.MAX_BODY
+    assert put(instance, body=oversized)[0] == 404
+
+
+def test_bad_calendar_envelope(running_server):
+    instance, _ = running_server
+    assert put(instance, body=b'NOT A CALENDAR')[0] == 404
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_deny_list_rejects_body(running_server):
+    instance, _ = running_server
+    body = event_calendar('Example Client update')
+    assert put(instance, body=body)[0] == 404
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_delete_removes_access(running_server):
+    instance, _ = running_server
+    assert put(instance)[0] == 204
+    assert request(instance, 'DELETE', '/p/' + TOKEN + '.ics', headers={'Authorization': 'Bearer ' + SECRET})[0] == 204
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_read_fails_closed_when_deny_list_is_missing_or_changed(running_server):
+    instance, root = running_server
+    assert put(instance, body=event_calendar('A public lesson'))[0] == 204
+    (root / 'deny.json').write_text(json.dumps(['A public lesson']))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+    (root / 'deny.json').unlink()
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_symlink_cannot_escape_feed_directory(running_server):
+    instance, root = running_server
+    outside = root / 'outside.ics'
+    outside.write_bytes(CALENDAR)
+    (root / 'feeds' / (TOKEN + '.ics')).symlink_to(outside)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_token_never_logged(running_server):
+    instance, _ = running_server
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        put(instance)
+        request(instance, 'GET', '/f/' + TOKEN + '.ics')
+    assert TOKEN not in output.getvalue()
+    assert 'calendar_feed request=' in output.getvalue()
+
+
+def test_healthz_exact(running_server):
+    instance, _ = running_server
+    assert request(instance, 'GET', '/healthz')[::2] == (200, b'ok')
+    assert request(instance, 'GET', '/healthz/')[0] == 404
+
+
+def test_publisher_upload_and_stale_delete(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    base = 'http://localhost:8080'
+    assert publish.publish(local, base, SECRET, FakeOpener(instance)) == (1, 0)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
+    (local / (TOKEN + '.ics')).unlink()
+    assert publish.publish(local, base, SECRET, FakeOpener(instance)) == (0, 1)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+    assert json.loads((local / publish.MANIFEST).read_text()) == []
+
+
+def test_publisher_reconciles_interrupted_manifest(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    assert put(instance)[0] == 204
+    (local / publish.MANIFEST).write_text(json.dumps([TOKEN]))
+    base = 'http://localhost:8080'
+    assert publish.publish(local, base, SECRET, FakeOpener(instance)) == (0, 1)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_publisher_refuses_bad_local_file(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    (local / (TOKEN + '.ics')).write_bytes(b'bad')
+    base = 'http://localhost:8080'
+    with pytest.raises(ValueError):
+        publish.publish(local, base, SECRET, FakeOpener(instance))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_publisher_failed_upload_keeps_recovery_manifest(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    class FailedOpener:
+        def open(self, request_value, timeout):
+            raise OSError('fixture failure')
+    with pytest.raises(OSError):
+        publish.publish(local, 'http://localhost:8080', SECRET, FailedOpener())
+    assert json.loads((local / publish.MANIFEST).read_text()) == [TOKEN]
+
+
+def test_publisher_rejects_symlinked_feed(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    outside = root / 'outside.ics'
+    outside.write_bytes(CALENDAR)
+    (local / (TOKEN + '.ics')).symlink_to(outside)
+    with pytest.raises(ValueError):
+        publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+
+
+def test_bootstrap_drops_privileges_before_serving(tmp_path):
+    user = SimpleNamespace(pw_uid=10001, pw_gid=10001)
+    dropped = []
+    with patch.object(bootstrap, 'Path', side_effect=lambda value: tmp_path / value.lstrip('/')):
+        with patch.object(bootstrap.pwd, 'getpwnam', return_value=user):
+            with patch.object(bootstrap.os, 'chown'):
+                with patch.object(bootstrap.os, 'setgroups'):
+                    with patch.object(bootstrap.os, 'setgid', side_effect=lambda value: dropped.append('gid')):
+                        with patch.object(bootstrap.os, 'setuid', side_effect=lambda value: dropped.append('uid')):
+                            with patch.object(bootstrap.server, 'main', side_effect=lambda: dropped.append('serve')):
+                                bootstrap.main()
+    assert dropped == ['gid', 'uid', 'serve']
