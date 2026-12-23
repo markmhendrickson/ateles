@@ -23,6 +23,7 @@ except ImportError:
     from handler_base import PaymentHandler, due_date_matches, event_matches_profile, matching_events  # type: ignore[no-redef]
 from . import task_writes
 from .payment_profile import PaymentProfile
+from .wise_transfer import _close_one_off
 
 log = logging.getLogger(__name__)
 
@@ -272,7 +273,8 @@ def _update_task(profile: PaymentProfile, txid: str) -> None:
 def _update_task_impl(profile: PaymentProfile, txid: str) -> None:
     """Update Neotoma task with payment note and rolled due_date (REST + read-back)."""
     task_id = profile.neotoma_task_id
-    if not task_id:
+    one_off = profile.one_off and not profile.calendar_keywords
+    if not task_id and not one_off:
         log.error(
             f"[{profile.name}] payment settled, but no neotoma_task_id configured - task NOT updated"
         )
@@ -284,6 +286,12 @@ def _update_task_impl(profile: PaymentProfile, txid: str) -> None:
     client, base = connection
 
     with client:
+        if not task_id:
+            log.error(
+                f"[{profile.name}] payment settled, but no neotoma_task_id configured - task NOT updated"
+            )
+            _close_one_off(profile, task_id, client=client, base=base)
+            return
         today = date.today()
         mempool_url = f"https://mempool.space/tx/{txid}"
         note = (
@@ -297,6 +305,10 @@ def _update_task_impl(profile: PaymentProfile, txid: str) -> None:
                 f"[{profile.name}] payment settled, but Neotoma task {task_id} notes NOT "
                 f"updated; re-apply by hand: {note!r}"
             )
+
+        if one_off:
+            _close_one_off(profile, task_id, client=client, base=base)
+            return
 
         next_due = _find_next_event_due_date(profile)
         if not next_due:
