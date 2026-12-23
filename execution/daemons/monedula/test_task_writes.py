@@ -71,6 +71,46 @@ def test_btc_update_task_writes_notes_and_due_date(monkeypatch, no_subprocess) -
     assert "status" not in fake.entities[TASK]
 
 
+def test_btc_one_off_closes_task_and_profile_after_send(monkeypatch, no_subprocess) -> None:
+    profile_id = "ent_profile_1"
+    fake = FakeNeotoma({
+        TASK: {"status": "awaiting_approval", "notes": "prior"},
+        profile_id: {"status": "active"},
+    })
+    _wire(monkeypatch, fake, btc_transfer)
+    profile = _profile()
+    profile.payment_type = "btc"
+    profile.calendar_keywords = []
+    profile.one_off = True
+    profile.due_date = "2026-12-01"
+    profile.entity_id = profile_id
+
+    btc_transfer._update_task(profile, "synthetic-tx")
+
+    assert fake.entities[TASK]["status"] == "done"
+    assert fake.entities[profile_id]["status"] == "archived"
+    assert "txid=synthetic-tx" in fake.entities[TASK]["notes"]
+    assert "due_date" not in fake.entities[TASK]
+
+
+def test_btc_one_off_archive_readback_failure_is_reported(monkeypatch, caplog) -> None:
+    profile_id = "ent_profile_1"
+    fake = FakeNeotoma({TASK: {"notes": "prior"}, profile_id: {"status": "active"}},
+                       drop_writes=True)
+    _wire(monkeypatch, fake, btc_transfer)
+    profile = _profile()
+    profile.payment_type = "btc"
+    profile.calendar_keywords = []
+    profile.one_off = True
+    profile.entity_id = profile_id
+
+    with caplog.at_level(logging.ERROR):
+        btc_transfer._update_task(profile, "synthetic-tx")
+
+    assert fake.entities[profile_id]["status"] == "active"
+    assert "ONE-OFF CLEANUP FAILED (profile status=archived)" in caplog.text
+
+
 def test_notes_are_merged_not_overwritten(monkeypatch) -> None:
     fake = FakeNeotoma({TASK: {"notes": "keep me"}})
     client, base = fake.connection()
