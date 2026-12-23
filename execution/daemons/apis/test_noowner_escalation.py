@@ -52,9 +52,18 @@ class _Notifier:
 
     def __init__(self):
         self.sent: list[str] = []
+        self.details: list[tuple] = []
+        self.dedupe_keys: set[str] = set()
 
     def send(self, message, priority=None, handler=None, **kwargs):
+        key = kwargs.get("dedupe_key")
+        if key in self.dedupe_keys and key is not None:
+            return False
+        if key is not None:
+            self.dedupe_keys.add(key)
         self.sent.append(message)
+        self.details.append((priority, key))
+        return True
 
     def clear_dedupe(self, key):
         pass
@@ -109,6 +118,19 @@ def test_genuinely_unroutable_task_still_escalates():
     assert len(n.sent) == 1
     assert "unroutable" in n.sent[0]
     assert "ent_x" in n.sent[0]
+    assert n.details[0][0] == apis.Priority.BLOCKER
+
+
+def test_done_task_without_owner_after_restart_raises_nothing(monkeypatch, tmp_path):
+    n = _Notifier()
+    task = {"title": "Finished work", "status": "done", "tags": [],
+            "assigned_to": "codex-recordings-desk"}
+    _dispatch("ent_finished", task, n)
+    monkeypatch.setattr(apis, "_unroutable", UnroutableLedger(path=tmp_path / "l.json"))
+    monkeypatch.setattr(apis, "_created_seen", {})
+    _dispatch("ent_finished", task, n)
+    assert n.sent == []
+    assert apis._unroutable.drain(force=True) is None
 
 
 def test_a_routable_task_is_never_escalated(monkeypatch):
@@ -1321,7 +1343,34 @@ def test_unrecognised_status_is_unknown_and_never_routed(monkeypatch, status):
     writes = _refusal_harness(monkeypatch)
     n = _Notifier()
     _dispatch("ent_unrec_status", _assigned(status=status), n)
-    _assert_refused(writes, n, "ent_unrec_status", "the task's status is unrecognised")
+    _assert_refused(writes, n, "ent_unrec_status", "task status is unrecognised")
+    assert repr(status[:80]) in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
+
+
+def test_unrecognised_status_warns_once_per_task_and_day(monkeypatch):
+    writes = _refusal_harness(monkeypatch)
+    n = _Notifier()
+    task = {"title": "Private task data", "status": "legacy_waiting", "tags": []}
+    _dispatch("ent_unknown_status", task, n)
+    _dispatch("ent_unknown_status", task, n)
+    assert writes == []
+    assert len(n.sent) == 1
+    assert "legacy_waiting" in n.sent[0]
+    assert "Private task data" not in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
+    assert "unrecognised-status:ent_unknown_status:" in n.details[0][1]
+    _ledger_untouched()
+
+
+def test_unrecognised_status_value_is_truncated(monkeypatch):
+    _refusal_harness(monkeypatch)
+    n = _Notifier()
+    status = "x" * 80 + "hidden_suffix"
+    _dispatch("ent_long_status", {"status": status, "tags": []}, n)
+    assert "'" + "x" * 80 + "'" in n.sent[0]
+    assert "hidden_suffix" not in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
 
 
 @pytest.mark.parametrize("status", ["PENDING ", " Pending", "open", None],
@@ -1350,7 +1399,8 @@ def test_unrecognised_status_on_prewrite_reread_is_unknown(monkeypatch):
     n = _Notifier()
     _dispatch("ent_unrec_reread", {"title": "Unknown work", "tags": []}, n)
     assert writes == []
-    assert "the re-read's status is unrecognised" in _alert(n, "ent_unrec_reread")
+    assert "'banana'" in _alert(n, "ent_unrec_reread")
+    assert n.details[0][0] == apis.Priority.WARN
     _ledger_untouched()
 
 

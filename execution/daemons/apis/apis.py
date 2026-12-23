@@ -3978,6 +3978,17 @@ def _report_unreadable_noowner_reread(
     )
 
 
+def _report_unrecognised_status(entity_id: str, status: str, notifier) -> None:
+    """Report an unknown lifecycle value once per task per UTC day."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    notifier.send(
+        f"{entity_id}: ownership unknown — task status is unrecognised: {status[:80]!r}. "
+        "Task was left as filed; reconcile its status.",
+        priority=Priority.WARN, handler=DAEMON_NAME,
+        dedupe_key=f"{DAEMON_NAME}:unrecognised-status:{entity_id}:{day}",
+    )
+
+
 async def dispatch_task(entity_id: str, *args, **kwargs) -> bool | None:
     """``_dispatch_task`` (its docstring has the contract), with the task held
     in ``_tasks_in_dispatch`` until it returns, so the restart-recovery sweep
@@ -4186,9 +4197,12 @@ async def _dispatch_task(
     # here, before owner resolution, any routing write or the execution gate.
     field_problem = _decision_field_problem(snapshot)
     if field_problem:
-        _report_unreadable_noowner_reread(
-            entity_id, field_problem, "no route/owner", notifier,
-        )
+        if field_problem == "the task's status is unrecognised":
+            _report_unrecognised_status(entity_id, current_status, notifier)
+        else:
+            _report_unreadable_noowner_reread(
+                entity_id, field_problem, "no route/owner", notifier,
+            )
         return
 
     # The snapshot read fine, so any prior unreadable streak for this task is
@@ -4465,9 +4479,12 @@ async def _dispatch_task(
         # a readable re-read showing the task changed is left as filed below.
         unreadable = _noowner_reread_unreadable(fresh, version, snapshot)
         if unreadable:
-            _report_unreadable_noowner_reread(
-                entity_id, unreadable, no_owner_reason, notifier,
-            )
+            if unreadable == "the re-read's status is unrecognised":
+                _report_unrecognised_status(entity_id, fresh["status"], notifier)
+            else:
+                _report_unreadable_noowner_reread(
+                    entity_id, unreadable, no_owner_reason, notifier,
+                )
             return
         if not await _task_status_still(
             entity_id, current_status, "no-owner block", require_new_unblocked=True,
