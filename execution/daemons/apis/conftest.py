@@ -393,7 +393,7 @@ def _no_private_review_flag(monkeypatch):
         if method == "POST" and path == "/entities/query":
             return {"entities": [{"entity_id": "ent_index", "entity_type": "private_review_flag",
                                   "snapshot": {"flag_key": "private_review_flag_index",
-                                               "index_marker": True, "schema_version": "1.0"}}],
+                                               "index_marker": True, "record_version": "1.0"}}],
                     "total": 1}
         raise RuntimeError("no Neotoma private-review store in dispatcher tests")
 

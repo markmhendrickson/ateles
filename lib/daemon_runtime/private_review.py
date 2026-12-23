@@ -9,43 +9,48 @@ withholds reviewer text. An active flag for the PR proves PRIVATE. A released
 flag is not active. The sentinel prevents an unregistered or empty entity type
 from reading as PUBLIC. No Neotoma schema or data is written by the lookup.
 Each flag record has exactly ``flag_key``, ``repository``, ``pr_number``,
-``status`` and ``schema_version``. Its key is the normalized repository,
-``#``, then the decimal PR number; ``schema_version`` is exactly ``"1.0"``.
-The sentinel has exactly ``flag_key``, ``index_marker`` and ``schema_version``.
+``status`` and ``record_version``. Its key is the normalized repository,
+``#``, then the decimal PR number; ``record_version`` is exactly ``"1.0"``.
+The sentinel has exactly ``flag_key``, ``index_marker`` and ``record_version``.
 This is the scope cut after review round 3 of the repair unit.
 
-Proposed POST /register_schema payload (Platform registration after review):
+Registered POST /register_schema payload (23 Dec 2026):
 {"entity_type":"private_review_flag","schema_version":"1.0",
  "schema_definition":{"canonical_name_fields":["flag_key"],
  "canonical_name_strict":true,"fields":{
  "flag_key":{"type":"string"},"repository":{"type":"string"},
- "pr_number":{"type":"integer"},
+ "pr_number":{"type":"number"},
  "status":{"type":"string","description":"Only active or released."},
  "index_marker":{"type":"boolean"},
- "schema_version":{"type":"string"}}},
+ "schema_version":{"type":"string"},
+ "record_version":{"type":"string"}}},
  "reducer_config":{"merge_policies":{"flag_key":{"strategy":"last_write"},
  "repository":{"strategy":"last_write"},"pr_number":{"strategy":"last_write"},
  "status":{"strategy":"last_write"},
  "index_marker":{"strategy":"last_write"},
- "schema_version":{"strategy":"last_write"}}},
+ "schema_version":{"strategy":"last_write"},
+ "record_version":{"strategy":"last_write"}}},
  "user_specific":false,"activate":true}
-Proposed POST /store sentinel payload (after registration):
+Existing POST /store sentinel payload (stored 23 Dec 2026):
 {"entities":[{"entity_type":"private_review_flag",
  "flag_key":"private_review_flag_index","index_marker":true,
- "schema_version":"1.0"}]}.
-Example flag payload (after registration):
+ "record_version":"1.0"}]}.
+Example flag payload:
 {"entities":[{"entity_type":"private_review_flag",
  "flag_key":"owner/app#12","repository":"Owner/App","pr_number":12,
- "status":"active","schema_version":"1.0"}]}.
+ "status":"active","record_version":"1.0"}]}.
 
 Rollout order:
-1. The Platform lead session registers the schema above and stores the
-   ``private_review_flag_index`` sentinel, then reads both back.
+1. Done 23 Dec 2026: the Platform lead registered the schema above and stored
+   the ``private_review_flag_index`` sentinel with ``record_version`` ``"1.0"``.
+   The registered ``schema_version`` field is reserved by the store and is
+   unused on records; ``pr_number`` is registered as ``number`` while the reader
+   requires a whole-number JSON value and excludes booleans.
 2. Immediately before merging, the Platform lead repeats the complete task
    scan for the private-review tag in any spelling and reads back zero. Any
    match is first converted to a ``private_review_flag`` and read back.
 3. Only then merge this PR, update the deployment checkout, and restart the
-   poster. Merging before steps 1 and 2 leaves posting refused (fail closed).
+   poster. Merging before step 2 leaves posting refused (fail closed).
 4. The Platform lead session reads back that a public PR now returns PUBLIC.
 
 The full text of a private verdict remains in the existing ``pr_review`` type.
@@ -170,7 +175,7 @@ def _letters_and_digits(text: str) -> str:
 
 def classify_flag_row(snap: dict) -> tuple[str | None, str | None]:
     """Validate one dedicated flag row; return (problem, normalized repository)."""
-    if set(snap) != {"flag_key", "repository", "pr_number", "status", "schema_version"}:
+    if set(snap) != {"flag_key", "repository", "pr_number", "status", "record_version"}:
         return "flag lookup returned a row with malformed fields", None
     stored = normalize_repository(snap.get("repository"))
     if stored is None:
@@ -183,17 +188,17 @@ def classify_flag_row(snap: dict) -> tuple[str | None, str | None]:
     status = snap.get("status")
     if status not in ("active", "released") or type(status) is not str:
         return "flag lookup returned a row with a malformed status", None
-    if snap["schema_version"] != "1.0" or type(snap["schema_version"]) is not str:
-        return "flag lookup returned a row with a malformed schema version", None
+    if snap["record_version"] != "1.0" or type(snap["record_version"]) is not str:
+        return "flag lookup returned a row with a malformed record version", None
     return None, stored
 
 
 def _index_sentinel(snap: dict) -> bool:
     return (
-        set(snap) == {"flag_key", "index_marker", "schema_version"}
+        set(snap) == {"flag_key", "index_marker", "record_version"}
         and snap["index_marker"] is True
         and snap["flag_key"] == "private_review_flag_index"
-        and snap["schema_version"] == "1.0"
+        and snap["record_version"] == "1.0"
     )
 
 

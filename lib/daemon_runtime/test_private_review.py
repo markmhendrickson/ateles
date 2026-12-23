@@ -17,13 +17,13 @@ BODY = "<!-- review:arch commit=" + HEAD + " -->\nfull reviewer text\n"
 def _sentinel():
     return {"entity_id": "ent_index", "entity_type": "private_review_flag",
             "snapshot": {"flag_key": "private_review_flag_index",
-                         "index_marker": True, "schema_version": "1.0"}}
+                         "index_marker": True, "record_version": "1.0"}}
 
 
 def _flag(*, repo=REPO, pr=PR, status="active"):
     return {"entity_id": "ent_flag", "entity_type": "private_review_flag",
             "snapshot": {"flag_key": f"{repo.lower() if isinstance(repo, str) else repo}#{pr}", "repository": repo,
-                         "pr_number": pr, "status": status, "schema_version": "1.0"}}
+                         "pr_number": pr, "status": status, "record_version": "1.0"}}
 
 
 def _answer(rows=None, **extra):
@@ -52,14 +52,50 @@ def test_other_or_released_flag_is_public():
     assert _answer([_flag(status="released")]).status == pr_mod.PUBLIC
 
 
+@pytest.mark.parametrize("status, expected", [
+    ("released", pr_mod.PUBLIC),
+    ("active", pr_mod.PRIVATE),
+])
+def test_stored_record_version_rows_decide_review_status(status, expected):
+    sentinel = {"entity_id": "ent_index", "entity_type": "private_review_flag",
+                "snapshot": {"flag_key": "private_review_flag_index",
+                             "index_marker": True, "record_version": "1.0"}}
+    flag = {"entity_id": "ent_flag", "entity_type": "private_review_flag",
+            "snapshot": {"flag_key": "owner/app#12", "repository": REPO,
+                         "pr_number": PR, "status": status, "record_version": "1.0"}}
+    answer = pr_mod.answer_from_response(REPO, PR,
+        {"entities": [sentinel, flag], "total": 2})
+    assert answer.status == expected
+    assert answer.may_post_reviewer_text is (expected == pr_mod.PUBLIC)
+
+
+def test_old_shape_sentinel_without_record_version_is_unknown():
+    sentinel = {"entity_id": "ent_index", "entity_type": "private_review_flag",
+                "snapshot": {"flag_key": "private_review_flag_index",
+                             "index_marker": True, "schema_version": "1.0"}}
+    answer = pr_mod.answer_from_response(REPO, PR,
+        {"entities": [sentinel], "total": 1})
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
+def test_old_shape_flag_without_record_version_is_unknown():
+    flag = _flag()
+    del flag["snapshot"]["record_version"]
+    flag["snapshot"]["schema_version"] = "1.0"
+    answer = _answer([flag])
+    assert answer.status == pr_mod.UNKNOWN
+    assert not answer.may_post_reviewer_text
+
+
 @pytest.mark.parametrize("payload, expected", [
     ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
                     "repository": "owner/app", "pr_number": 12, "status": "active",
-                    "schema_version": "1.0"}]},
+                    "record_version": "1.0"}]},
      pr_mod.PRIVATE),
     ({"entities": [{"entity_type": "private_review_flag", "flag_key": "owner/app#12",
                     "repository": "owner/app", "pr_number": 12, "status": "released",
-                    "schema_version": "1.0"}]},
+                    "record_version": "1.0"}]},
      pr_mod.PUBLIC),
 ])
 def test_documented_store_payloads_are_readable(payload, expected):
@@ -93,8 +129,8 @@ def test_malformed_or_ambiguous_flag_is_unknown(change):
 
 
 @pytest.mark.parametrize("defect", [
-    "key_pr_mismatch", "key_repository_mismatch", "schema_version_2",
-    "schema_version_missing", "extra_field", "reason_label", "tags",
+    "key_pr_mismatch", "key_repository_mismatch", "record_version_2",
+    "record_version_missing", "extra_field", "reason_label", "tags",
 ])
 @pytest.mark.parametrize("placement", ["later_page", "different_pr"])
 def test_malformed_flag_anywhere_withholds_reviewer_text(defect, placement):
@@ -105,10 +141,10 @@ def test_malformed_flag_anywhere_withholds_reviewer_text(defect, placement):
         snap["flag_key"] = f"{REPO}#{snap['pr_number'] + 1}"
     elif defect == "key_repository_mismatch":
         snap["flag_key"] = f"other/app#{snap['pr_number']}"
-    elif defect == "schema_version_2":
-        snap["schema_version"] = "2.0"
-    elif defect == "schema_version_missing":
-        del snap["schema_version"]
+    elif defect == "record_version_2":
+        snap["record_version"] = "2.0"
+    elif defect == "record_version_missing":
+        del snap["record_version"]
     elif defect == "extra_field":
         snap["undeclared"] = "value"
     elif defect == "reason_label":
@@ -302,7 +338,7 @@ def test_missing_or_malformed_sentinel_is_unknown():
     assert pr_mod.answer_from_response(REPO, PR,
         {"entities": [_flag()], "total": 1}).status == pr_mod.UNKNOWN
     marker = _sentinel()
-    marker["snapshot"]["schema_version"] = "2.0"
+    marker["snapshot"]["record_version"] = "2.0"
     assert pr_mod.answer_from_response(REPO, PR, {"entities": [marker], "total": 1}).status == pr_mod.UNKNOWN
     marker = _sentinel()
     marker["snapshot"]["flag_key"] = "Private Review Flag Index"

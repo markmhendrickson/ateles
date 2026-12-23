@@ -552,7 +552,7 @@ def test_diff_reads_pr_head_ref_without_touching_worktree(tmp_path, monkeypatch)
 _PRIVATE_REVIEW_TEXT = "## Loxia Review 🪶\nVerdict: REQUEST_CHANGES\n- reviewer-finding-marker-4f9c2a71 in lib/hidden_path.py"
 
 
-PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "schema_version": "1.0"}}
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "record_version": "1.0"}}
 
 def _flag_lookup(*, flagged=False, error=False):
     def request(method, path, body=None, **_kw):
@@ -560,7 +560,7 @@ def _flag_lookup(*, flagged=False, error=False):
         if error:
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": "owner/repo", "pr_number": 87,
-                              "flag_key": "owner/repo#87", "status": "active", "schema_version": "1.0"}}] if flagged else []
+                              "flag_key": "owner/repo#87", "status": "active", "record_version": "1.0"}}] if flagged else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     return request

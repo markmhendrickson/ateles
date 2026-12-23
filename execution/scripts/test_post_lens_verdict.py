@@ -574,7 +574,7 @@ PRIVATE_BLOCKING = (
 )
 
 
-PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "schema_version": "1.0"}}
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "record_version": "1.0"}}
 
 class _Neotoma:
     """A fake Neotoma: the flag lookup, the private-record store, its read-back."""
@@ -611,7 +611,7 @@ class _Neotoma:
             rows = [] if flag_pr is None and not self.flag_row_present else [{
                 "entity_id": "ent_flag",
                 "snapshot": {"repository": self.flag_repo, "pr_number": flag_pr,
-                             "flag_key": f"{self.flag_repo.lower()}#{flag_pr}", "status": "active", "schema_version": "1.0"},
+                             "flag_key": f"{self.flag_repo.lower()}#{flag_pr}", "status": "active", "record_version": "1.0"},
             }]
             if body is not None and "snapshot_filters" in body:
                 # The old PR-number predicate hid malformed flag identities.

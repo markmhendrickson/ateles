@@ -4983,7 +4983,7 @@ def test_main_without_session_id_records_daemon_ledger_row(
 # stores the full text in Neotoma first.
 
 
-PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "schema_version": "1.0"}}
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "record_version": "1.0"}}
 
 def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r", pr: int = 1):
     def request(method, path, body=None, **_kw):
@@ -4991,7 +4991,7 @@ def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r
         if error:
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
-                              "flag_key": f"{repo.lower()}#{pr}", "status": "active", "schema_version": "1.0"}}] if flagged else []
+                              "flag_key": f"{repo.lower()}#{pr}", "status": "active", "record_version": "1.0"}}] if flagged else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     return request
@@ -5020,7 +5020,7 @@ def test_post_verdict_withholds_a_malformed_flag_hidden_by_server_filter(monkeyp
     def request(method, path, body=None, **_kw):
         assert (method, path) == ("POST", "/entities/query")
         row = {"entity_id": "ent_flag", "snapshot": {
-            "repository": "o/r", "pr_number": bad_pr, "flag_key": f"o/r#{bad_pr}", "status": "active", "schema_version": "1.0"}}
+            "repository": "o/r", "pr_number": bad_pr, "flag_key": f"o/r#{bad_pr}", "status": "active", "record_version": "1.0"}}
         rows = [row] if "snapshot_filters" not in body else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
@@ -5063,7 +5063,7 @@ def _flag_sequence(answers, *, repo="o/r", pr=1):
         if answer == "incomplete":
             return {"entities": []}
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
-                              "flag_key": f"{repo.lower()}#{pr}", "status": "active", "schema_version": "1.0"}}] if answer is True else []
+                              "flag_key": f"{repo.lower()}#{pr}", "status": "active", "record_version": "1.0"}}] if answer is True else []
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     request.seen = seen
