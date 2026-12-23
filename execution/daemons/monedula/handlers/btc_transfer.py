@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from ..handler_base import PaymentHandler, due_date_matches, event_matches_profile, matching_events
+    from ..handler_base import OUTCOME_UNKNOWN, PaymentHandler, due_date_matches, event_matches_profile, matching_events
 except ImportError:
-    from handler_base import PaymentHandler, due_date_matches, event_matches_profile, matching_events  # type: ignore[no-redef]
+    from handler_base import OUTCOME_UNKNOWN, PaymentHandler, due_date_matches, event_matches_profile, matching_events  # type: ignore[no-redef]
 from . import task_writes
 from .payment_profile import PaymentProfile
 
@@ -47,16 +47,6 @@ _METERED_CREDENTIALS = (
 # not show tool calls, so this text cannot prove that no wallet call ran before
 # it: the outcome stays unknown (docs/foundation/payments.md, the unknown case).
 _CREDIT_BALANCE_TOO_LOW = "Credit balance is too low"
-
-
-class PaymentOutcomeUnknown(RuntimeError):
-    """The transfer may or may not have been sent.
-
-    Raised rather than returned, so the payment loop takes its unknown-outcome
-    path: the journal keeps the intent with no outcome, the operator is told
-    the outcome is unknown, and later ticks hold the obligation rather than
-    closing or retrying it until a rail read settles it.
-    """
 
 
 class BtcTransferHandler(PaymentHandler):
@@ -127,13 +117,13 @@ class BtcTransferHandler(PaymentHandler):
             )
         except subprocess.TimeoutExpired:
             return {
-                "status": "failed",
+                "status": OUTCOME_UNKNOWN,
                 "handler": self.name,
                 "error": "claude subprocess timed out after 300s",
             }
         except Exception as exc:
             return {
-                "status": "failed",
+                "status": OUTCOME_UNKNOWN,
                 "handler": self.name,
                 "error": f"claude subprocess error: {exc}",
             }
@@ -153,18 +143,16 @@ class BtcTransferHandler(PaymentHandler):
             # the unknown case, not a failure: the chain is checked before any
             # retry or manual payment.
             log.error(f"[{self.name}] claude CLI refused: {_CREDIT_BALANCE_TOO_LOW}")
-            raise PaymentOutcomeUnknown(
-                f"{self.name}: claude CLI refused ({_CREDIT_BALANCE_TOO_LOW}); "
-                "outcome unknown, check the chain before any retry or manual payment"
-            )
+            return {"status": OUTCOME_UNKNOWN, "handler": self.name,
+                    "error": f"claude CLI refused ({_CREDIT_BALANCE_TOO_LOW})"}
         if payment_result is None:
             log.error(
-                f"[{self.name}] No PAYMENT_RESULT line found in output:\n{output[:1000]}"
+                f"[{self.name}] No valid PAYMENT_RESULT found in output:\n{output[:1000]}"
             )
             return {
-                "status": "failed",
+                "status": OUTCOME_UNKNOWN,
                 "handler": self.name,
-                "error": "No PAYMENT_RESULT line in claude output",
+                "error": "No valid PAYMENT_RESULT in claude output",
                 "raw_output": output[:500],
             }
 
@@ -249,12 +237,16 @@ def _parse_payment_result(output: str) -> dict | None:
         if line.startswith("PAYMENT_RESULT:"):
             json_str = line[len("PAYMENT_RESULT:") :].strip()
             try:
-                return json.loads(json_str)
+                parsed = json.loads(json_str)
             except json.JSONDecodeError as exc:
                 log.error(
                     f"Failed to parse PAYMENT_RESULT JSON: {exc}\n  line={line!r}"
                 )
                 return None
+            if not isinstance(parsed, dict):
+                log.error("PAYMENT_RESULT must be a JSON object")
+                return None
+            return parsed
     return None
 
 

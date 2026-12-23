@@ -57,7 +57,7 @@ if str(_REPO_ROOT) not in sys.path:
 from lib.daemon_runtime.logging_setup import configure_daemon_logging  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import is_backlog  # noqa: E402
 from handlers.wise_transfer import WiseTransferHandler  # noqa: E402
-from handler_base import STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN  # noqa: E402
+from handler_base import OUTCOME_UNKNOWN, STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN  # noqa: E402
 
 # The notifier is built lazily and RETRIED on every use while it is missing.
 # It used to be built once at import with the failure swallowed, so a Neotoma
@@ -2649,18 +2649,19 @@ def main() -> bool:
                 unknown.append(label)
                 _notify_unknown_outcome(unknown, yesterday_str)
                 raise
-            status = (
-                str(result.get("status") or "unreported")
-                if isinstance(result, dict)
-                else "unreported"
+            raw_status = result.get("status") if isinstance(result, dict) else None
+            status = raw_status if isinstance(raw_status, str) else "unreported"
+            valid_statuses = (
+                (STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN,
+                 "not_submitted", "funding_rejected") if wise
+                else ("sent", "manual_required", "failed")
             )
-            if wise:
-                if status not in (STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN,
-                                  "not_submitted", "funding_rejected"):
-                    unknown.append(label)
-                    _notify_unknown_outcome(unknown, yesterday_str)
-                    return _journal_failure("Wise handler returned without pending settlement")
-            else:
+            if not isinstance(result, dict) or status == OUTCOME_UNKNOWN or status not in valid_statuses:
+                unknown.append(label)
+                if _job:
+                    _job.failed(f"{handler.name} payment outcome unknown")
+                continue
+            if not wise:
                 try:
                     payment_journal.record_outcome(jpath, item.obligation, status)
                 except payment_journal.JournalError as exc:
@@ -2941,17 +2942,20 @@ def main() -> bool:
                     _job.failed(f"{handler.name} payment error: {type(_exc).__name__}")
                 _notify_unknown_outcome([label], yesterday_str)
                 raise
-            status = (
-                str(result.get("status") or "unreported")
-                if isinstance(result, dict)
-                else "unreported"
+            raw_status = result.get("status") if isinstance(result, dict) else None
+            status = raw_status if isinstance(raw_status, str) else "unreported"
+            valid_statuses = (
+                (STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN,
+                 "not_submitted", "funding_rejected") if wise
+                else ("sent", "manual_required", "failed")
             )
-            if wise:
-                if status not in (STATUS_FUNDING_PENDING, STATUS_SUBMISSION_UNKNOWN,
-                                  "not_submitted", "funding_rejected"):
-                    _notify_unknown_outcome([label], yesterday_str)
-                    return _telegram_journal_failure("Wise handler returned without pending settlement")
-            else:
+            if not isinstance(result, dict) or status == OUTCOME_UNKNOWN or status not in valid_statuses:
+                unknown.append(label)
+                _notify_unknown_outcome([label], yesterday_str)
+                if _job:
+                    _job.failed(f"{handler.name} payment outcome unknown")
+                continue
+            if not wise:
                 try:
                     payment_journal.record_outcome(jpath, obligation, status)
                 except payment_journal.JournalError as exc:

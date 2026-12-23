@@ -49,7 +49,6 @@ def test_a_sent_payment_is_confirmed_as_info(env, alerts):
     [
         {"status": "manual_required", "error": "no token", "iban": IBAN_LIKE},
         {"status": "failed", "error": "rail error"},
-        {},
     ],
 )
 def test_manual_required_or_failed_is_a_blocker_that_never_reads_as_paid(env, alerts, result):
