@@ -4983,14 +4983,16 @@ def test_main_without_session_id_records_daemon_ledger_row(
 # stores the full text in Neotoma first.
 
 
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "schema_version": "1.0"}}
+
 def _flag_lookup(*, flagged: bool = False, error: bool = False, repo: str = "o/r", pr: int = 1):
     def request(method, path, body=None, **_kw):
         assert (method, path) == ("POST", "/entities/query")
         if error:
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
-                              "tags": ["private-review"]}}] if flagged else []
-        return {"entities": rows, "total": len(rows)}
+                              "flag_key": "fixture-flag", "status": "active"}}] if flagged else []
+        return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     return request
 
@@ -5018,9 +5020,9 @@ def test_post_verdict_withholds_a_malformed_flag_hidden_by_server_filter(monkeyp
     def request(method, path, body=None, **_kw):
         assert (method, path) == ("POST", "/entities/query")
         row = {"entity_id": "ent_flag", "snapshot": {
-            "repository": "o/r", "pr_number": bad_pr, "tags": ["private-review"]}}
+            "repository": "o/r", "pr_number": bad_pr, "flag_key": "fixture-flag", "status": "active"}}
         rows = [row] if "snapshot_filters" not in body else []
-        return {"entities": rows, "total": len(rows)}
+        return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     monkeypatch.setattr(private_review, "_default_request", request)
     monkeypatch.setattr(hlr.subprocess, "run", _no_gh)
@@ -5061,8 +5063,8 @@ def _flag_sequence(answers, *, repo="o/r", pr=1):
         if answer == "incomplete":
             return {"entities": []}
         rows = [{"entity_id": "ent_flag", "snapshot": {"repository": repo, "pr_number": pr,
-                              "tags": ["private-review"]}}] if answer is True else []
-        return {"entities": rows, "total": len(rows)}
+                              "flag_key": "fixture-flag", "status": "active"}}] if answer is True else []
+        return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *rows], "total": len(rows) + 1}
 
     request.seen = seen
     return request
