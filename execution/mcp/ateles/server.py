@@ -63,9 +63,10 @@ import re
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -637,6 +638,27 @@ def _evidence_entity_ids(claim: dict) -> list[str]:
     )
 
 
+def _workboard_page_contract_unknown(page: Any) -> bool:
+    """An owning collection's explicit uncertainty overrides a counted page."""
+    if not isinstance(page, dict):
+        return False
+    if "read_contract" not in page:
+        return False  # Earlier counted HTTP envelope.
+    contract = page["read_contract"]
+    if not isinstance(contract, dict):
+        return True
+    coverage = contract.get("coverage")
+    options = contract.get("request_options")
+    return (
+        not isinstance(coverage, dict)
+        or coverage.get("state") != "complete"
+        or coverage.get("scope_exhausted") is not True
+        or coverage.get("reasons") != []
+        or not isinstance(options, dict)
+        or options.get("ignored") != []
+    )
+
+
 def _find_session_digest(session_key: str) -> dict | None:
     """Find by stored session_key, not by the current harness or worktree."""
     page = _retrieve_page(
@@ -648,6 +670,8 @@ def _find_session_digest(session_key: str) -> dict | None:
         raise ValueError(
             _describe_transport_error() or "session_digest query could not be read"
         )
+    if _workboard_page_contract_unknown(page):
+        raise ValueError("session_digest query scope or coverage is unknown")
     rows = page.get("entities") if isinstance(page, dict) else None
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError("session_digest query returned malformed records")
@@ -692,13 +716,34 @@ def _parse_timestamp(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else None
 
 
+def _workboard_cached_get(cache: dict, path: str) -> dict | None:
+    """Share one owning read among concurrent rows in this board request."""
+    lock = cache.get("_workboard_lock")
+    if lock is None:
+        if path not in cache:
+            cache[path] = _get(path)
+        return cache[path]
+    with lock:
+        value = cache.get(path)
+        if path not in cache:
+            value = Future()
+            cache[path] = value
+            reader = True
+        else:
+            reader = False
+    if reader:
+        try:
+            value.set_result(_get(path))
+        except BaseException as exc:
+            value.set_exception(exc)
+    return value.result() if isinstance(value, Future) else value
+
+
 def _workboard_relationships(
     entity_id: str, cache: dict
 ) -> tuple[list[dict] | None, str | None]:
     path = f"/entities/{entity_id}/relationships?expand_entities=true"
-    if path not in cache:
-        cache[path] = _get(path)
-    data = cache[path]
+    data = _workboard_cached_get(cache, path)
     if not isinstance(data, dict) or not isinstance(data.get("relationships"), list):
         return None, f"Relationships for {entity_id} could not be read"
     rels = data["relationships"]
@@ -825,9 +870,7 @@ def _live_execution_evidence(
     incomplete = False
     for reference in candidates:
         path = f"/entities/{reference}"
-        if path not in cache:
-            cache[path] = _get(path)
-        record = cache[path]
+        record = _workboard_cached_get(cache, path)
         if not isinstance(record, dict):
             incomplete = True
             continue
@@ -970,6 +1013,8 @@ def _open_operator_checkpoint(
     if malformed:
         unknown(f"Checkpoints for {task_id} could not be read completely")
         return found
+    if _workboard_page_contract_unknown(page):
+        unknown(f"Checkpoint collection coverage for {task_id} is unknown")
     if partial:
         unknown(partial)
     for checkpoint in page["entities"]:
@@ -1039,9 +1084,7 @@ def _planning_ascent(entity_id: str, cache: dict) -> tuple[list[dict], list[str]
     current = entity_id
 
     def read(path):
-        if path not in cache:
-            cache[path] = _get(path)
-        return cache[path]
+        return _workboard_cached_get(cache, path)
 
     # This is a request resource budget, not a number of planning levels.
     # Cached reads do not consume it, and exhaustion remains explicit unknown
@@ -1231,8 +1274,9 @@ def _claim_row(claim: Any, planning_cache: dict | None = None) -> dict | None:
             "Historical activity locator cannot be used; current execution is derived independently"
         )
     task_id: str | None = None
+    cache = planning_cache if planning_cache is not None else {}
     for entity_id in evidence:
-        candidate = _get(f"/entities/{entity_id}")
+        candidate = _workboard_cached_get(cache, f"/entities/{entity_id}")
         if (
             entity_id == claim.get("task_entity_id")
             and _entity_type(candidate) != "task"
@@ -1267,7 +1311,6 @@ def _claim_row(claim: Any, planning_cache: dict | None = None) -> dict | None:
     # Historical completion, send, and handoff flags cannot discharge today's
     # obligations. Keep the row until an owning verifier supplies actual
     # completion/recovery evidence. UI filters change visibility only.
-    cache = planning_cache if planning_cache is not None else {}
     live_execution = (
         _live_execution_evidence(board, task_id, cache, read_gaps)
         if record_kind == "task"
@@ -1339,6 +1382,31 @@ def _format_workboard(rows: list[dict]) -> str:
     return "\n".join(table)
 
 
+def _unread_claim_row(claim: Any) -> dict:
+    """Keep digest membership visible when its owning reads miss the deadline."""
+    normalized = {"task_entity_id": claim} if isinstance(claim, str) else claim
+    normalized = normalized if isinstance(normalized, dict) else {}
+    evidence = _evidence_entity_ids(normalized)
+    return {
+        "kind": "task",
+        "priority": "recorded",
+        "work": _text(normalized.get("claim")) or (evidence[0] if evidence else "Unresolved digest claim"),
+        "state": "Recorded state: unknown",
+        "assigned_principal": "unknown",
+        "lease_holder": "unknown",
+        "runner": "unknown",
+        "declared_step_owner": "unknown",
+        "record_owner": "unknown",
+        "next_action": "Read the owning task before acting",
+        "evidence": evidence,
+        "state_source": "session_digest_history",
+        "entity_id": evidence[0] if evidence else None,
+        "read_gaps": ["Owning task reads missed the workboard deadline; current state, checkpoints and planning are unknown"],
+        "planning_ascent": [],
+        "planning_read_gaps": ["Planning coverage is unknown"],
+    }
+
+
 def _workboard_session_rows() -> tuple[list[dict], list[str], dict]:
     """A bounded native-session read, never an ownership or liveness authority."""
     page = _retrieve_page("agent_session", limit=50)
@@ -1402,6 +1470,7 @@ def _workboard_session_rows() -> tuple[list[dict], list[str], dict]:
     total = page.get("total")
     complete = (
         not gaps
+        and not _workboard_page_contract_unknown(page)
         and isinstance(total, int)
         and not isinstance(total, bool)
         and total == len(page["entities"])
@@ -1440,6 +1509,7 @@ def _get_session_workboard(
         r"ent_[A-Za-z0-9_]+", display_plan_id
     ):
         return {"error": "display_plan_id must be an entity id"}
+    deadline = time.monotonic() + 43
     try:
         digest_entity = _find_session_digest(session_key)
     except ValueError as exc:
@@ -1497,31 +1567,56 @@ def _get_session_workboard(
             "The digest has no valid tasks_claimed list; managed-work coverage is unknown"
         ]
     )
-    planning_cache: dict = {}
+    planning_cache: dict = {"_workboard_lock": Lock()}
+    session_gaps: list[str] = []
+    session_coverage: dict = {"requested": False}
     if isinstance(claims, list):
         invalid_claims: dict[str, int] = {}
-        for claim in claims:
-            row = _claim_row(claim, planning_cache)
-            if row is None:
-                reason = (
-                    "invalid entity locator"
-                    if isinstance(claim, str)
-                    else "missing claim text or entity locator"
-                    if isinstance(claim, dict)
-                    else "unsupported claim shape"
-                )
-                invalid_claims[reason] = invalid_claims.get(reason, 0) + 1
+        pool = ThreadPoolExecutor(max_workers=12)
+        try:
+            futures = [pool.submit(_claim_row, claim, planning_cache) for claim in claims]
+            registry_future = pool.submit(_planning_registry, planning_cache)
+            sessions_future = pool.submit(_workboard_session_rows) if include_sessions else None
+            pending = [*futures, registry_future]
+            if sessions_future is not None:
+                pending.append(sessions_future)
+            wait(pending, timeout=max(0, deadline - time.monotonic()))
+            for claim, future in zip(claims, futures):
+                if not future.done():
+                    rows.append(_unread_claim_row(claim))
+                    continue
+                row = future.result()
+                if row is None:
+                    reason = (
+                        "invalid entity locator"
+                        if isinstance(claim, str)
+                        else "missing claim text or entity locator"
+                        if isinstance(claim, dict)
+                        else "unsupported claim shape"
+                    )
+                    invalid_claims[reason] = invalid_claims.get(reason, 0) + 1
+                else:
+                    rows.append(row)
+            if registry_future.done():
+                declarations, registry_complete, registry_gaps = registry_future.result()
             else:
-                rows.append(row)
+                declarations, registry_complete, registry_gaps = ({}, False, ["Registry read missed the workboard deadline; planning levels are unknown"])
+            if sessions_future is not None:
+                if sessions_future.done():
+                    sessions, session_gaps, session_coverage = sessions_future.result()
+                    rows.extend(sessions)
+                else:
+                    session_gaps = ["Session registry read missed the workboard deadline; session coverage is unknown"]
+                    session_coverage = {"requested": True, "complete": False}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         if invalid_claims:
             counts = "; ".join(f"{reason}: {count}" for reason, count in invalid_claims.items())
             digest_gaps.append(
                 f"{sum(invalid_claims.values())} digest claims could not be rendered "
                 f"({counts}); managed-work coverage is partial"
             )
-    session_gaps: list[str] = []
-    session_coverage: dict = {"requested": False}
-    if include_sessions:
+    if include_sessions and not isinstance(claims, list):
         sessions, session_gaps, session_coverage = _workboard_session_rows()
         rows.extend(sessions)
     rows.sort(
@@ -1529,7 +1624,8 @@ def _get_session_workboard(
             str(row["priority"]), len(_WORKBOARD_ORDER)
         )
     )
-    declarations, registry_complete, registry_gaps = _planning_registry(planning_cache)
+    if not isinstance(claims, list):
+        declarations, registry_complete, registry_gaps = _planning_registry(planning_cache)
     result: dict[str, Any] = {
         "session_key": session_key,
         "harness": _text(digest.get("harness")),
