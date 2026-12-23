@@ -253,6 +253,13 @@ def _legacy_string_tags(text: str) -> list[str] | None:
 
 def classify_flag_row(snap: dict) -> tuple[str | None, str | None]:
     """Validate one dedicated flag row; return (problem, normalized repository)."""
+    flag_key = snap.get("flag_key")
+    if (
+        not isinstance(flag_key, str)
+        or not 0 < len(flag_key) <= 256
+        or not _is_one_clean_line(flag_key)
+    ):
+        return "flag lookup returned a row with a malformed flag key", None
     stored = normalize_repository(snap.get("repository"))
     if stored is None:
         return "flag lookup returned a row with a malformed repository", None

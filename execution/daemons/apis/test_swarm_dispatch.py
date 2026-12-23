@@ -11827,7 +11827,7 @@ def test_formal_review_body_carries_reviewer_text_only_on_a_public_pr(
         if case == "unknown":
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {
-            "repository": "owner/repo", "pr_number": 87, "status": "active"}}]
+            "repository": "owner/repo", "pr_number": 87, "flag_key": "fixture-flag", "status": "active"}}]
         return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *(rows if case == "private" else [])], "total": 2 if case == "private" else 1}
 
     monkeypatch.setattr(private_review, "_default_request", lookup)

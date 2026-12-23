@@ -63,6 +63,7 @@ def test_non_strict_pr_number_is_unknown(value):
 
 
 @pytest.mark.parametrize("change", [
+    {"flag_key": None},
     {"repository": "owner /app"}, {"repository": None},
     {"status": "ACTIVE"}, {"status": "active "}, {"status": None},
     {"reason_label": None}, {"tags": ["private-review"]},
