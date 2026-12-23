@@ -12,6 +12,13 @@ for directory in (_ROOT, _ROOT / 'execution/scripts', Path(__file__).parent):
     sys.path.insert(0, str(directory))
 import tyto  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _complete_stored_lookup_miss(monkeypatch):
+    monkeypatch.setattr(
+        tyto, 'query_entities', lambda *args, **kwargs: {'entities': [], 'total': 0}
+    )
+
 KINDS = ['directory', 'fifo', 'outside_symlink', 'internal_symlink', 'dangling_symlink', 'loop_symlink']
 
 def invalid(path, kind, tmp_path):

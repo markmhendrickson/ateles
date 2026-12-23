@@ -25,6 +25,13 @@ from test_transcription_results import complete_result  # noqa: E402
 from test_transcription_contract import storage as storage  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _complete_stored_lookup_miss(monkeypatch):
+    monkeypatch.setattr(
+        tyto, 'query_entities', lambda *args, **kwargs: {'entities': [], 'total': 0}
+    )
+
+
 @pytest.mark.parametrize('paired,alias_kind,denied', [
     (False, None, False), (True, None, False),
     *[(paired, alias, True) for paired in (False, True) for alias in ('case', 'unicode', 'hardlink')],

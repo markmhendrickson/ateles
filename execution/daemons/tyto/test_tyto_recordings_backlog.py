@@ -92,6 +92,7 @@ def _watcher(monkeypatch) -> tuple[tyto.RecordingWatcher, list[tuple[Path, Path 
 
     monkeypatch.setattr(watcher, "_handle_recording", _record)
     monkeypatch.setattr(watcher, "_is_settled", lambda *a: True)
+    monkeypatch.setattr(tyto, "query_entities", lambda *a, **k: {"entities": [], "total": 0})
     return watcher, calls
 
 
@@ -102,6 +103,93 @@ def _poll(watcher: tyto.RecordingWatcher, times: int = 1) -> None:
 
 def _journal() -> dict:
     return json.loads(tyto.RECORDING_RETRY_STATE.read_text())
+
+
+def test_stored_hand_transcription_skips_pair_and_journals_entity(home, monkeypatch):
+    watcher, calls = _watcher(monkeypatch)
+    remote = _write_pair(tyto.RECORDINGS_DIR, "20260301 1000", sidecars=False)
+    fields = []
+
+    def lookup(_entity_type, *, snapshot_filters, limit):
+        assert limit == 100
+        field = next(iter(snapshot_filters))
+        fields.append(field)
+        if field == "original_source_file":
+            return {"entities": [{"entity_id": "ent_hand_copy", "snapshot": {
+                "original_source_file": "20260301 1000 mic.mp4 + 20260301 1000 system.mp4",
+            }}], "total": 1}
+        return {"entities": [], "total": 0}
+
+    monkeypatch.setattr(tyto, "query_entities", lookup)
+    _poll(watcher)
+
+    assert calls == []
+    assert fields == ["audio_content_sha256", "original_source_file"]
+    assert _journal()["stored_matches"] == {str(remote): "ent_hand_copy"}
+    assert str(remote) in _journal()["handled"]
+
+
+def test_new_pair_with_complete_misses_is_transcribed(home, monkeypatch):
+    watcher, calls = _watcher(monkeypatch)
+    remote = _write_pair(tyto.RECORDINGS_DIR, "20260301 1000", sidecars=False)
+    queried = []
+
+    def lookup(_entity_type, *, snapshot_filters, limit):
+        queried.extend(snapshot_filters)
+        return {"entities": [], "total": 0}
+
+    monkeypatch.setattr(tyto, "query_entities", lookup)
+    _poll(watcher)
+    assert calls == [(remote, (tyto.RECORDINGS_DIR / "20260301 1000 mic.mp4").resolve())]
+    assert queried == ["audio_content_sha256", "original_source_file", "import_source_file",
+                       "audio_file_name", "title"]
+
+
+@pytest.mark.parametrize("answer", [None, {"entities": [], "total": 1}])
+def test_lookup_unknown_holds_pair_without_transcription(home, monkeypatch, caplog, answer):
+    watcher, calls = _watcher(monkeypatch)
+    remote = _write_pair(tyto.RECORDINGS_DIR, "20260301 1000", sidecars=False)
+    monkeypatch.setattr(tyto, "query_entities", lambda *a, **k: answer)
+    _poll(watcher)
+    assert calls == []
+    assert str(remote) not in _journal()["handled"]
+    assert _journal()["hard_failed"][0]["error_code"] == "stored_transcription_lookup_unknown"
+    assert "holding pair" in caplog.text
+
+
+def test_journaled_retry_checks_stored_transcription_before_running(home, monkeypatch):
+    remote = _write_pair(tyto.RECORDINGS_DIR, "20260301 1000", sidecars=False)
+    _v2_journal(pending=[{"path": str(remote), "retry_after": 0, "attempts": 1}])
+    watcher, calls = _watcher(monkeypatch)
+
+    def lookup(_entity_type, *, snapshot_filters, limit):
+        field = next(iter(snapshot_filters))
+        if field == "title":
+            return {"entities": [{"entity_id": "ent_prior", "snapshot": {
+                "title": "Synthetic call 20260301 1000",
+            }}], "total": 1}
+        return {"entities": [], "total": 0}
+
+    monkeypatch.setattr(tyto, "query_entities", lookup)
+    _poll(watcher)
+    assert calls == []
+    assert _journal()["pending"] == []
+    assert _journal()["stored_matches"] == {str(remote): "ent_prior"}
+
+
+def test_selected_paired_recovery_checks_stored_transcription(home, monkeypatch):
+    watcher, _calls = _watcher(monkeypatch)
+    remote = _write_pair(tyto.RECORDINGS_DIR, "20260301 1000", sidecars=False)
+    _age(remote, tyto.RECORDINGS_DIR / "20260301 1000 mic.mp4", secs=60)
+    monkeypatch.setattr(tyto, "query_entities", lambda *a, **k: {
+        "entities": [{"entity_id": "ent_prior", "snapshot": {
+            "audio_content_sha256": tyto._sha256_file(remote),
+        }}], "total": 1,
+    })
+    monkeypatch.setattr(watcher, "_run_transcription", lambda *a, **k: pytest.fail("transcribed"))
+
+    assert watcher.process_selected_recording(remote, store_only=True, recover_held=False) == "ent_prior"
+    assert _journal()["stored_matches"] == {str(remote): "ent_prior"}
 
 
 def test_pre_existing_pairs_are_marked_handled_and_not_transcribed(home, monkeypatch, caplog):

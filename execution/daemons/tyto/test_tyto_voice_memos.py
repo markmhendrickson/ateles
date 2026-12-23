@@ -55,6 +55,7 @@ def _isolated_signing_identity(monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(tyto, "_verify_transcription_cli_runtime", lambda _env: None)
+    monkeypatch.setattr(tyto, "query_entities", lambda *a, **k: {"entities": [], "total": 0})
 
 
 def test_unsupported_signer_stops_before_transcription(tmp_path, monkeypatch):
