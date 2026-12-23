@@ -1851,6 +1851,8 @@ _FLY_STATUS_TEXT = {
     "push_failed": "could not confirm its push of {branch}; no pull request was opened",
     "pr_failed": ("pushed {branch} ({commit}), but the pull request step did not complete; "
                   "the branch is on the remote"),
+    "saved_unfinished": ("saved committed work on {branch} ({commit}) as unfinished; "
+                         "no pull request was opened"),
     "no_time": "ran out of time",
     "unknown": "has an UNKNOWN outcome (run {run}); it may have pushed {branch}",
     "unreported": ("finished, but its result record carries no delivery status (run {run}); "
@@ -1883,7 +1885,7 @@ def delivery_push_state(result) -> str:
     for state in ("confirmed", "not_started", "unknown"):
         if reason.startswith(f"[push={state}] "):
             return state
-    if result.fly_delivery_status in {"opened", "updated", "pr_failed"}:
+    if result.fly_delivery_status in {"opened", "updated", "pr_failed", "saved_unfinished"}:
         return "confirmed"
     if reason.startswith("the branch was pushed; no time was left"):
         return "confirmed"
@@ -1908,6 +1910,10 @@ def fly_delivery_summary(result, key: str = "") -> str:
         run=result.remote_run_id or "not known", status=status or "none")
     existing = getattr(result, "fly_existing_pr_number", None)
     state = delivery_push_state(result)
+    if existing and status == "saved_unfinished":
+        text = (f"Fly correction of existing PR #{existing} saved committed work on "
+                f"{result.fly_delivery_branch} ({result.fly_delivery_commit[:12]}) as unfinished; "
+                "the correction was not marked complete")
     if existing and status in {"push_failed", "pr_failed", "no_time"}:
         text = f"Fly correction of existing PR #{existing} ended with {status}"
     if status in {"no_time", "push_failed"}:

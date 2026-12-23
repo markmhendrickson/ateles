@@ -527,6 +527,25 @@ def test_operator_delivery_notice_includes_bounded_stop_facts():
     assert "elapsed_ms=1200; cli=exited_nonzero:1; commits=2; last_tool=unknown" in text
 
 
+def test_timed_out_branch_notice_names_saved_commit_and_unfinished_state():
+    import build_delivery
+    commit = "a" * 40
+    got = fly_runner.delivery_result_from_record({
+        "delivery_status": "saved_unfinished", "delivery_branch": "cicada/recover-work",
+        "delivery_commit": commit, "delivery_reason": "[push=confirmed] timed-out CLI",
+        "cli_exit_state": "timed_out", "stop_commit_count": 1})
+    assert got["delivery_status"] == "saved_unfinished"
+    result = skill_runner.SkillResult(
+        "cicada", False, 124, "", "", fly_delivery_status=got["delivery_status"],
+        fly_delivery_branch=got["delivery_branch"], fly_delivery_commit=got["delivery_commit"],
+        fly_delivery_reason=got["delivery_reason"], fly_cli_exit_state=got["cli_exit_state"],
+        fly_stop_commit_count=got["stop_commit_count"])
+    notice = build_delivery.fly_delivery_summary(result)
+    assert "saved committed work on cicada/recover-work (aaaaaaaaaaaa) as unfinished" in notice
+    assert "no pull request was opened" in notice
+    assert "commits=1" in notice
+
+
 def test_operator_delivery_notice_never_carries_the_agents_output():
     # The run's own stdout and stderr (its ordinary result channel) are sanitized
     # and capped on the record; the operator NOTICE for a stopped run is built from
