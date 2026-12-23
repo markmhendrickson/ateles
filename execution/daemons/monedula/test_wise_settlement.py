@@ -627,6 +627,25 @@ def test_status_read_settles_pending_transfer(attempt):
     assert journal.load(attempt)["obligations"]["obligation"]["outcome_status"] == "sent"
 
 
+def test_non_sent_read_without_profile_can_record_return(attempt):
+    journal.record_transfer_created(attempt, "obligation", 3)
+    status, occurred_at = wise_reconcile.read_transfer_status(
+        "synthetic", 3, lambda *_: transfer_body("bounced_back")
+    )
+    assert status == "bounced_back"
+    assert not journal.record_wise_status(attempt, "obligation", 3, status, occurred_at)
+    assert journal.load(attempt)["obligations"]["obligation"]["last_status"] == status
+
+
+def test_sent_read_without_profile_holds_before_recording(attempt):
+    journal.record_transfer_created(attempt, "obligation", 3)
+    with pytest.raises(wise_reconcile.TransferReadError, match="without its profile"):
+        wise_reconcile.read_transfer_status(
+            "synthetic", 3, lambda *_: transfer_body("outgoing_payment_sent")
+        )
+    assert "last_status" not in journal.load(attempt)["obligations"]["obligation"]
+
+
 @pytest.mark.parametrize("status", sorted(wise_reconcile.TRANSFER_STATUSES))
 def test_only_confirmed_transfer_status_records_paid(attempt, status):
     journal.record_transfer_created(attempt, "obligation", 3)
@@ -1148,7 +1167,8 @@ def test_latest_wise_status_controls_real_effects(attempt, monkeypatch, one_off,
     monkeypatch.setattr(consent_email, "STATE_FILE", attempt.parent / "consent.json")
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setattr(wise, "_find_next_event_due_date", lambda *_: "2026-12-01")
-    monkeypatch.setattr(wise, "_wise_get", lambda *_: pytest.fail("network read not mocked by scenario"))
+    monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     alerts = []
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
 
@@ -1303,12 +1323,14 @@ def test_confirmed_older_invoice_updates_only_its_approved_profile(attempt, monk
         "new-profile": {"status": "active"},
     })
     alerts = []
+    monkeypatch.setenv("WISE_API_TOKEN", "synthetic-token")
+    monkeypatch.setattr(wise, "_wise_get", lambda *_: transfer_body("outgoing_payment_sent"))
     monkeypatch.setattr(task_writes, "make_client", fake.connection)
     monkeypatch.setattr(monedula, "_notify", lambda text, **kw: alerts.append(text))
     assert not monedula._reconcile_wise_entries([wise.WiseTransferHandler(new)])
     assert fake.posts == []
     assert not journal.load(attempt)["obligations"]["obligation"].get("effects_applied")
-    assert any("cannot be tied" in text for text in alerts)
+    assert any("amount or status could not be verified" in text for text in alerts)
 
     assert monedula._reconcile_wise_entries([
         wise.WiseTransferHandler(old), wise.WiseTransferHandler(new)

@@ -305,12 +305,12 @@ def test_sent_effects_recovery_with_exact_amount_applies_effects(rail):
 
 def test_sent_effects_recovery_holds_if_status_is_no_longer_sent(rail):
     journal.record_wise_status(rail.path, "obligation", 3, SENT, rail.now.isoformat())
-    before = rail.path.read_bytes()
     rail.body = transfer_body("bounced_back")
     assert rail.tick() is False
-    assert rail.path.read_bytes() == before
+    assert rail.row()["timestamp_conflict_status"] == "bounced_back"
+    assert rail.row().get("effects_applied") is not True
     assert rail.neotoma.posts == []
-    assert any("amount or status could not be verified" in text for text in rail.alerts)
+    assert any("two Wise reads" in text for text in rail.alerts)
 
 
 @pytest.mark.parametrize("failure", ["missing-token", "read-failed"])
@@ -331,7 +331,7 @@ def test_sent_effects_recovery_holds_when_read_unavailable(rail, monkeypatch, fa
 def test_status_read_refuses_absent_expected_amount():
     with pytest.raises(wise_reconcile.TransferReadError, match="without its profile"):
         wise_reconcile.read_transfer_status(
-            "synthetic", 3, lambda *_: pytest.fail("must fail before network")
+            "synthetic", 3, lambda *_: transfer_body(SENT)
         )
 
 

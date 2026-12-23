@@ -97,8 +97,6 @@ def read_transfer_status(
     expected_amount: Decimal | int | None = None,
 ) -> tuple[str, str]:
     """Return ``(current status, observation time)`` for one transfer read."""
-    if expected_amount is None:
-        raise TransferReadError("Wise amount cannot be checked without its profile")
     if not isinstance(transfer_id, int) or transfer_id <= 0:
         raise TransferReadError("Wise transfer id invalid")
     # Stamped before the request is sent: a slow response must not look newer
@@ -107,6 +105,8 @@ def read_transfer_status(
     body = transport(token, f"/v1/transfers/{transfer_id}")
     status = current_status(body, transfer_id)
     if status == "outgoing_payment_sent":
+        if expected_amount is None:
+            raise TransferReadError("Wise amount cannot be checked without its profile")
         from handlers.payment_profile import parse_amount_eur
 
         if body.get("sourceCurrency") != "EUR" or body.get("targetCurrency") != "EUR":

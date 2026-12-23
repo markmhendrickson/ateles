@@ -2056,47 +2056,12 @@ def _reconcile_wise_entries(handlers: list) -> bool:
             payment_journal.set_session_state(
                 path, session_key, payment_journal.SESSION_SETTLED
             )
+        effects_recovery = (current.get("state") == payment_journal.STATE_DONE
+                            and current_kind == "wise_modern_unresolved"
+                            and current_reason == "effects not applied")
         if current.get("state") == payment_journal.STATE_DONE:
-            if (current_kind == "wise_modern_unresolved"
-                    and current_reason == "effects not applied"):
-                try:
-                    live_handler = wise_handlers.get(current.get("profile_entity_id"))
-                    token = os.environ.get("WISE_API_TOKEN", "").strip()
-                    if not token:
-                        raise TransferReadError("Wise token unavailable")
-                    status, observed_at = read_transfer_status(
-                        token, transfer_id, _wise_get,
-                        live_handler.profile.amount_eur if live_handler else None,
-                    )
-                    if (status != "outgoing_payment_sent"
-                            or compare_observation(
-                                status, observed_at, current.get("last_status"),
-                                current.get("last_occurred_at"),
-                            ) in {"earlier", "conflict"}):
-                        raise TransferReadError("Wise transfer is no longer confirmed sent")
-                    if not _apply_confirmed_wise_effects(path, obligation, current, wise_handlers):
-                        clean = False
-                except Exception as exc:  # transfer read, network, or journal failure
-                    log.error("Wise confirmed effects recovery held: %s", type(exc).__name__)
-                    if isinstance(exc, FundedAmountMismatch):
-                        detail = (
-                            f"funded amount {exc.funded} EUR differs from expected "
-                            f"{exc.expected} EUR; payment record and task remain pending. "
-                            "Check the transfer in Wise; do not pay again."
-                        )
-                    else:
-                        detail = (
-                            "amount or status could not be verified; payment record and task "
-                            "remain pending. Check the transfer in Wise; do not pay again."
-                        )
-                    _notify(
-                        f"monedula: Wise transfer [{obligation[:12]}] {detail}",
-                        priority="blocker", dedupe_key=f"monedula:wise_recovery:{obligation}",
-                    )
-                    clean = False
-                continue
             due = current.get("next_check_at")
-            if due is None and "next_check_at" not in current:
+            if due is None and "next_check_at" not in current and not effects_recovery:
                 from datetime import datetime, timezone
                 from wise_reconcile import next_check_at
 
@@ -2120,7 +2085,9 @@ def _reconcile_wise_entries(handlers: list) -> bool:
                 )
                 clean = False
                 continue
-            if (due is None or time.time() < due) and not current.get("timestamp_conflict_status"):
+            if ((due is None or time.time() < due)
+                    and not current.get("timestamp_conflict_status")
+                    and not effects_recovery):
                 # The next monitoring read is not due yet.
                 continue
         elif current.get("last_status") == "bounced_back" and time.time() < current.get(
@@ -2130,10 +2097,14 @@ def _reconcile_wise_entries(handlers: list) -> bool:
         token = os.environ.get("WISE_API_TOKEN", "").strip()
         if not token:
             clean = False
+            detail = ("amount or status could not be verified; payment record and task "
+                      "remain pending. Check the transfer in Wise; do not pay again."
+                      if effects_recovery else
+                      "could not be checked; outcome unknown; do not pay again.")
             _notify(
                 f"monedula: Wise transfer [{obligation[:12]}] "
                 + (_wise_hold_text(current) if current.get("timestamp_conflict_status") else
-                   "could not be checked; outcome unknown; do not pay again."),
+                   detail),
                 priority="blocker", dedupe_key=f"monedula:wise_read:{obligation}",
             )
             continue
@@ -2179,6 +2150,9 @@ def _reconcile_wise_entries(handlers: list) -> bool:
                 )
             else:
                 detail = "read failed; outcome unknown; payment record and task remain pending; do not pay again."
+            if effects_recovery and not isinstance(exc, FundedAmountMismatch):
+                detail = ("amount or status could not be verified; payment record and task "
+                          "remain pending. Check the transfer in Wise; do not pay again.")
             _notify(
                 f"monedula: Wise transfer [{obligation[:12]}] "
                 + (_wise_hold_text(current) if current.get("timestamp_conflict_status") else detail),
