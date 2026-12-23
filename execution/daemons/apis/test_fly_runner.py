@@ -2133,8 +2133,10 @@ def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, m
         pass
 
     async def wait_for_login(provider, machine_ids, lock_dir, timeout, *, review,
-                             ledger, run_id, clock):
+                             ledger=None, run_id="", clock=fly_runner.time.time,
+                             wait_report=None):
         assert review is (not delivering)
+        assert callable(wait_report)
         assert timeout == expected
         if timeout < 3:  # machine becomes free after the ordinary limit
             raise asyncio.TimeoutError
