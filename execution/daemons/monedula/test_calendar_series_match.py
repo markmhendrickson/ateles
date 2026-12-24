@@ -18,7 +18,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 import consent_email  # noqa: E402
 import monedula  # noqa: E402
 import payment_journal  # noqa: E402
-from handler_base import event_matches_profile, valid_calendar_id  # noqa: E402
+from handler_base import (  # noqa: E402
+    event_matches_profile,
+    title_matches_profile,
+    valid_calendar_id,
+)
 from handlers import btc_transfer, wise_transfer  # noqa: E402
 from handlers.btc_transfer import BtcTransferHandler  # noqa: E402
 from handlers.payment_profile import (  # noqa: E402
@@ -59,6 +63,51 @@ def _session(eid, *, recurring=SERIES, title="Movement class", end=SESSION_END):
     if recurring is not None:
         event["recurringEventId"] = recurring
     return event
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("keywords,title", [
+    (["therapy", "terapia"], "Move the car and charge it (after therapy)"),
+    (["yoga"], "Charge the car after yoga"),
+    (["therapy"], "Charge the car before therapy"),
+    (["yoga"], "Charge the car post-yoga"),
+    (["terapia"], "Cargar el coche tras terapia"),
+    (["terapia"], "Cargar el coche después de terapia"),
+    (["terapia"], "Carregar el cotxe després de teràpia"),
+    (["therapy"], "Errand [therapy]"),
+])
+def test_context_keyword_does_not_raise_session_match(handler_type, rail, keywords, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = keywords
+    event = _session("errand", recurring=None, title=title)
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("keywords,title", [
+    (["therapy"], "Therapy"),
+    (["terapia"], "Terapia con Gabriela"),
+    (["yoga"], "Yoga con Manel"),
+    (["yoga"], "Yoga"),
+    (["terapia"], "TERÀPIA con Gabriela"),
+])
+def test_session_title_still_matches(handler_type, rail, keywords, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = keywords
+    event = _session("session", recurring=None, title=title)
+    assert title_matches_profile(profile, event)
+    assert len(handler_type(profile).matches([event])) == 1
+
+
+@pytest.mark.parametrize("summary,keywords", [
+    (None, ["yoga"]), (7, ["yoga"]), ("Yoga", []),
+    ("Yoga", [""]), ("Yoga (unfinished", ["yoga"]),
+])
+def test_ambiguous_or_missing_title_or_keywords_fail_closed(summary, keywords):
+    profile = _payment_profile(series="")
+    profile.calendar_keywords = keywords
+    assert not title_matches_profile(profile, {"summary": summary})
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)

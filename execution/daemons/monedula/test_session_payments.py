@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import consent_email  # noqa: E402
 import monedula  # noqa: E402
 import payment_journal  # noqa: E402
+from handler_base import matching_events  # noqa: E402
 from conftest import initialize_test_journal  # noqa: E402
 from lib.approval.email_channel import ReadRepliesOutcome  # noqa: E402
 from lib.approval.tokens import subject_marker  # noqa: E402
@@ -61,8 +62,7 @@ class _Handler:
     def matches(self, events):
         return [
             {"event": e, "summary": e["summary"]}
-            for e in events
-            if "yoga" in (e.get("summary") or "").lower()
+            for e in matching_events(self.profile, events)
         ]
 
     def preview(self, match):
@@ -259,6 +259,19 @@ def test_session_in_window_raises_once_and_is_not_raised_again(world):
     world.tick(minutes=15)
     world.tick(minutes=15)
     assert len(world.sends) == 1, "the same session was raised again"
+
+
+def test_context_event_does_not_raise_approval_but_real_session_raises_once(world):
+    world.calendars["primary"] = [
+        _event("errand", "Charge the car after yoga"),
+        _event("session", "Yoga con Manel"),
+    ]
+    world.tick()
+    assert len(world.sends) == 1
+    assert list(payment_journal.pending_sessions(world.journal)) == ["yoga:session"]
+    world.tick(minutes=15)
+    world.tick(minutes=15)
+    assert len(world.sends) == 1
 
 
 def test_session_raised_once_across_midnight_and_restart(world, monkeypatch):

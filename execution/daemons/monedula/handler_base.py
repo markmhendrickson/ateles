@@ -70,12 +70,46 @@ def event_matches_profile(profile: Any, event: dict) -> bool:
 
 
 def title_matches_profile(profile: Any, event: dict) -> bool:
-    """Keyword check shared by matching and mismatch notice counting."""
+    """Match a session keyword in the event title, excluding context clauses."""
     if not isinstance(event, dict):
         return False
-    summary = event.get("summary") or ""
-    return isinstance(summary, str) and any(
-        keyword in summary.lower() for keyword in profile.calendar_keywords
+    summary = event.get("summary")
+    keywords = getattr(profile, "calendar_keywords", None)
+    if not isinstance(summary, str) or not isinstance(keywords, (list, tuple)):
+        return False
+    if not keywords or any(not isinstance(word, str) or not word.strip() for word in keywords):
+        return False
+
+    # Remove nested bracketed context without joining words on either side.
+    title = summary
+    while True:
+        stripped = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", title)
+        if stripped == title:
+            break
+        title = stripped
+    if any(char in title for char in "()[]"):
+        return False
+
+    def normalize(value: str) -> str:
+        decomposed = unicodedata.normalize("NFKD", value.casefold())
+        return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+    title = normalize(title)
+    normalized_keywords = [" ".join(normalize(word).split()) for word in keywords]
+    if any(not word for word in normalized_keywords):
+        return False
+    # A trailing time clause describes another activity, not the event itself.
+    title = re.split(
+        r"(?<!\w)(?:after|before|post|tras|despues\s+de|despres\s+de)[\s-]+",
+        title,
+        maxsplit=1,
+    )[0]
+    return any(
+        re.search(
+            r"(?<!\w)" + re.escape(word).replace(r"\ ", r"\s+") + r"(?!\w)",
+            title,
+        ) is not None
+        for word in normalized_keywords
     )
 
 
