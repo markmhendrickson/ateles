@@ -11813,6 +11813,8 @@ def test_accepted_binding_review_returns_exact_readback_receipt(monkeypatch, cap
     assert "principal=pat" in log_text
 
 
+PRIVATE_REVIEW_INDEX_ROW = {"entity_id": "ent_index", "entity_type": "private_review_flag", "snapshot": {"flag_key": "private_review_flag_index", "index_marker": True, "record_version": "1.0"}}
+
 @pytest.mark.parametrize("case", ["public", "private", "unknown"])
 def test_formal_review_body_carries_reviewer_text_only_on_a_public_pr(
     monkeypatch, caplog, case
@@ -11825,8 +11827,8 @@ def test_formal_review_body_carries_reviewer_text_only_on_a_public_pr(
         if case == "unknown":
             raise TimeoutError("lookup timed out")
         rows = [{"entity_id": "ent_flag", "snapshot": {
-            "repository": "owner/repo", "pr_number": 87, "tags": ["private-review"]}}]
-        return {"entities": rows if case == "private" else [], "total": 1 if case == "private" else 0}
+            "repository": "owner/repo", "pr_number": 87, "flag_key": "owner/repo#87", "status": "active", "record_version": "1.0"}}]
+        return {"entities": [PRIVATE_REVIEW_INDEX_ROW, *(rows if case == "private" else [])], "total": 2 if case == "private" else 1}
 
     monkeypatch.setattr(private_review, "_default_request", lookup)
     receipt, _, _, posts, ctx = _emit_binding_review(monkeypatch, caplog)

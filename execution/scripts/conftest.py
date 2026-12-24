@@ -37,7 +37,10 @@ def _no_private_review_flag(monkeypatch):
 
     def _inert(method, path, body=None, **_kwargs):
         if method == "POST" and path == "/entities/query":
-            return {"entities": [], "total": 0}
+            return {"entities": [{"entity_id": "ent_index", "entity_type": "private_review_flag",
+                                  "snapshot": {"flag_key": "private_review_flag_index",
+                                               "index_marker": True, "record_version": "1.0"}}],
+                    "total": 1}
         raise RuntimeError("no Neotoma in script tests")
 
     monkeypatch.setattr(private_review, "_default_request", _inert)
