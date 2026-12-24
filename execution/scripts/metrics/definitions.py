@@ -240,20 +240,15 @@ SPECS: list[dict[str, Any]] = [
           collector=_OPS, pooling=POOLING_ENOUGH,
           probe={"expect": "completed dispatches in the last full week > 0"}),
     _spec("S3p", "operator_intervention_proxy",
-          "Interim proxy for S3: checkpoints whose status records a decision, per week (value); "
-          "decision_shape_check events per week in detail.",
+          "Decision requests answered in the week; untimed answered or closed requests are counted in detail.",
           "swarm_ops", "swarm",
-          {"read": "checkpoint_brief and decision_shape_check observations",
-           "derive": "checkpoints first reaching a decided status (approved, approved_no_release, rejected, redirected) per week"},
+          {"read": "decision_request snapshots", "derive": "answered_at in the week"},
           "events", "down_good", ["automation"],
           baseline_status="exists",
-          baseline_note="Proxy only. The record carries no resolver identity, so this is an upper bound on operator "
-                        "interventions: decided statuses may include non-operator resolutions. Machine approvals "
-                        "(auto-build, by-dispatch), pending_* states, superseded, resolved and prepared are not counted. "
-                        "A week with no checkpoint record at all has no reading (absence is not zero); a week with "
-                        "records and no decision is a measured zero. S3 proper needs write attribution by principal.",
+          baseline_note="Counts answered decision requests by answered_at. Answered or closed records without that "
+                        "timestamp are excluded from the value and counted in detail; S3 proper still needs principal attribution.",
           collector=_OPS, pooling=POOLING_ENOUGH,
-          probe={"expect": "checkpoints decided in the last 8 weeks > 0"}),
+          probe={"expect": "decision requests answered in the last 8 weeks > 0"}),
     _spec("S3", "operator_interventions_per_task",
           "Writes attributed to the operator principal on a task after its first claim.",
           "swarm_ops", "swarm",
@@ -262,17 +257,15 @@ SPECS: list[dict[str, Any]] = [
           baseline_status="capture",
           baseline_note="Not derivable today: needs principal attribution on writes (foundation work). Use S3p meanwhile."),
     _spec("S4", "reviewed_heads_per_pr",
-          "Distinct head commits that received a formal review, mean per reviewed merged PR, per week of merge.",
+          "Distinct head commits named by lens verdict comments, mean per reviewed merged PR, per week of merge.",
           "swarm_ops", "pull_request",
-          {"read": "GitHub pull requests and reviews", "derive": "distinct review commit_ids per merged PR"},
+          {"read": "GitHub pull requests and issue comments", "derive": "distinct lens verdict commit markers per merged PR"},
           "reviewed_heads", "down_good", ["review_process", "lens_change"],
           baseline_status="exists",
-          baseline_note="Counts formal reviews only; lens verdicts posted as plain comments are not seen, so a "
-                        "prediction about lens or review-process changes is scored on a metric blind to that work. "
-                        "Reviews submitted after merge are not filtered out. PRs with no formal review are counted "
+          baseline_note="Counts distinct reviewed heads from lens verdict comments. PRs with no verdict comment are counted "
                         "in detail, not in the mean.",
           collector=_OPS, pooling=POOLING_ENOUGH,
-          probe={"expect": "merged PRs with a formal review in the last 8 weeks > 0"}),
+          probe={"expect": "merged PRs with a lens verdict comment in the last 8 weeks > 0"}),
     _spec("S5", "cost_per_task",
           "Mean wall-clock minutes per completed, timed dispatch in the week. A proxy for cost, and not per task: "
           "most dispatches carry no task id. Dollar cost is not the marginal cost here. Tokens appear in detail "
