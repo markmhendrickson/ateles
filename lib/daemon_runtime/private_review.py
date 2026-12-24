@@ -50,7 +50,9 @@ Rollout order:
    scan for the private-review tag in any spelling and reads back zero. Any
    match is first converted to a ``private_review_flag`` and read back.
 3. Only then merge this PR, update the deployment checkout, and restart the
-   poster. Merging before step 2 leaves posting refused (fail closed).
+   poster. Merging before step 2 is unsafe: the reader no longer consults
+   task tags, so a PR that still carries an unconverted task flag would be
+   classified PUBLIC and reviewer text could be posted on a private PR.
 4. The Platform lead session reads back that a public PR now returns PUBLIC.
 
 The full text of a private verdict remains in the existing ``pr_review`` type.
