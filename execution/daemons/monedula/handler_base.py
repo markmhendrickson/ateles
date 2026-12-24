@@ -80,21 +80,35 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
     if not keywords or any(not isinstance(word, str) or not word.strip() for word in keywords):
         return False
 
-    # Remove nested bracketed context without joining words on either side.
-    title = summary
+    def normalize(value: str) -> str:
+        decomposed = unicodedata.normalize(
+            "NFKD", unicodedata.normalize("NFKC", value).casefold()
+        )
+        return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+    # Normalize compatibility brackets before removing context. Keep removed
+    # clauses so a hidden time marker cannot turn an errand into a session.
+    title = normalize(summary)
+    context_clauses = []
+
+    def remove_context(match: re.Match[str]) -> str:
+        context_clauses.append(match.group())
+        return " "
+
     while True:
-        stripped = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", title)
-        if stripped == title:
+        stripped, count = re.subn(
+            r"\([^()]*\)|\[[^\[\]]*\]",
+            remove_context,
+            title,
+        )
+        if not count:
             break
         title = stripped
     if any(char in title for char in "()[]"):
         return False
-
-    def normalize(value: str) -> str:
-        decomposed = unicodedata.normalize("NFKD", value.casefold())
-        return "".join(char for char in decomposed if not unicodedata.combining(char))
-
-    title = normalize(title)
+    time_clause = r"(?<!\w)(?:after|before|post|tras|despues\s+de|despres\s+de)(?!\w)"
+    if any(re.search(time_clause, clause) for clause in context_clauses):
+        return False
     normalized_keywords = [" ".join(normalize(word).split()) for word in keywords]
     if any(not word for word in normalized_keywords):
         return False

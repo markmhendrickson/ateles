@@ -32,6 +32,7 @@ from handlers.payment_profile import (  # noqa: E402
     load_profiles_from_neotoma,
 )
 from handlers.wise_transfer import WiseTransferHandler  # noqa: E402
+from fake_neotoma import FakeNeotoma  # noqa: E402
 from strandings import REASON_BAD_CALENDAR_SERIES_ID  # noqa: E402
 from test_payment_approval import env  # noqa: E402,F401
 from test_session_payments import SESSION_END, _event  # noqa: E402
@@ -75,6 +76,10 @@ def _session(eid, *, recurring=SERIES, title="Movement class", end=SESSION_END):
     (["terapia"], "Cargar el coche después de terapia"),
     (["terapia"], "Carregar el cotxe després de teràpia"),
     (["therapy"], "Errand [therapy]"),
+    (["therapy"], "Errand （therapy）"),
+    (["therapy"], "Errand ［therapy］"),
+    (["therapy"], "Errand ﹙therapy﹚"),
+    (["therapy"], "Move the car (after) therapy"),
 ])
 def test_context_keyword_does_not_raise_session_match(handler_type, rail, keywords, title):
     profile = _payment_profile(rail, "")
@@ -103,11 +108,15 @@ def test_session_title_still_matches(handler_type, rail, keywords, title):
 @pytest.mark.parametrize("summary,keywords", [
     (None, ["yoga"]), (7, ["yoga"]), ("Yoga", []),
     ("Yoga", [""]), ("Yoga (unfinished", ["yoga"]),
+    ("Yoga", ["yoga", None]), ("Yoga", [7]),
 ])
 def test_ambiguous_or_missing_title_or_keywords_fail_closed(summary, keywords):
     profile = _payment_profile(series="")
     profile.calendar_keywords = keywords
     assert not title_matches_profile(profile, {"summary": summary})
+    event = _session("malformed", recurring=None, title=summary)
+    assert BtcTransferHandler(profile).matches([event]) == []
+    assert WiseTransferHandler(profile).matches([event]) == []
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
@@ -317,6 +326,70 @@ def test_next_event_search_filters_by_series(module, monkeypatch):
     assert module._find_next_event_due_date(profile) is None
     response_events.append(_session("instance"))
     assert module._find_next_event_due_date(profile) == "2026-11-12"
+
+
+@pytest.mark.parametrize("module,rail,keyword", [
+    (btc_transfer, "btc", "yoga"),
+    (wise_transfer, "wise", "therapy"),
+])
+def test_paid_session_rolls_due_from_next_real_session_not_earlier_errand(
+    module, rail, keyword, monkeypatch,
+):
+    from datetime import date, timedelta
+
+    from handlers import task_writes
+
+    fake = FakeNeotoma({"synthetic-task": {"status": "awaiting_approval", "notes": "prior"}})
+    monkeypatch.setattr(task_writes, "make_client", fake.connection)
+    monkeypatch.setattr("shutil.which", lambda _name: "/synthetic/gws")
+    if rail == "wise":
+        monkeypatch.setattr(module, "_find_task_id", lambda _profile: "synthetic-task")
+
+    errand_day = date.today() + timedelta(days=2)
+    session_day = date.today() + timedelta(days=5)
+    events = [
+        _session("errand", recurring=None, title=f"Charge the car after {keyword}"),
+        _session("session", recurring=None, title=keyword.title()),
+    ]
+    for event, day in zip(events, (errand_day, session_day)):
+        event["start"] = {"dateTime": f"{day.isoformat()}T18:00:00+01:00"}
+
+    def fake_gws(command, **_kwargs):
+        params = json.loads(command[command.index("--params") + 1])
+        assert params["q"] == keyword
+        return subprocess.CompletedProcess(command, 0, json.dumps({"items": events}), "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_gws)
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = [keyword]
+    profile.neotoma_task_id = "synthetic-task"
+    if rail == "wise":
+        assert module._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
+    else:
+        module._update_task_impl(profile, "synthetic-txid")
+    assert fake.entities["synthetic-task"]["due_date"] == (
+        session_day + timedelta(days=1)
+    ).isoformat()
+    assert fake.entities["synthetic-task"]["status"] == "awaiting_approval"
+
+
+@pytest.mark.parametrize("handler_type,rail,keyword,title", [
+    (WiseTransferHandler, "wise", "therapy", "Move the car and charge it (after therapy)"),
+    (BtcTransferHandler, "btc", "yoga", "Charge the car after yoga"),
+])
+def test_contextual_errand_never_creates_approval_or_journal_entry_on_repeat_ticks(
+    env, handler_type, rail, keyword, title,
+):
+    world, neo = env
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = [keyword]
+    world.handler = handler_type(profile)
+    world.calendars = {"primary": [_session("errand", recurring=None, title=title)]}
+    for minutes in (0, 15, 15):
+        world.tick(minutes=minutes)
+        assert neo.writes == 0
+        assert neo.rows == {}
+        assert payment_journal.session_state(world.journal, "test:errand") is None
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
