@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -1172,7 +1172,10 @@ class FlyLedger:
         if not isinstance(waiters, dict) or not all(
             isinstance(key, str) and key
             and isinstance(value, dict)
-            and set(value) == {"provider", "task_id", "owner", "entered_at", "updated_at"}
+            and {"provider", "task_id", "owner", "entered_at", "updated_at"} <= set(value)
+            and set(value) <= {"provider", "task_id", "owner", "entered_at", "updated_at", "review"}
+            # Older waiter rows have no review field; they remain builds.
+            and ("review" not in value or isinstance(value["review"], bool))
             and value["provider"] in LOGIN_PROVIDERS
             and isinstance(value["task_id"], str)
             and isinstance(value["owner"], str)
@@ -1452,14 +1455,14 @@ class FlyLedger:
             return self._snapshot(self._clock() if now is None else now).document()
 
     def queue_enter(self, run_id: str, provider: str, task_id: str,
-                    owner: str, now: float) -> None:
+                    owner: str, now: float, *, review: bool = False) -> None:
         """Record a waiter before it begins competing for a login machine."""
         with self._locked():
             snap = self._snapshot(self._clock())
             waiters = {rid: row for rid, row in snap.queue_waiters.items()
                        if now - row["updated_at"] <= 1200}
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
-                               "entered_at": now, "updated_at": now}
+                               "entered_at": now, "updated_at": now, "review": review}
             doc = snap.document()
             doc["queue_waiters"] = waiters
             self._save(doc)
@@ -3788,8 +3791,11 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
 
 
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
-                            timeout: float, *, review: bool) -> tuple[str, _CrossProcessLoginLock]:
-    """Queue FIFO locally and take the first unlocked machine across processes."""
+                            timeout: float, *, review: bool, ledger: FlyLedger | None = None,
+                            run_id: str = "", clock: Callable[[], float] = time.time,
+                            wait_report: Callable[[str], Awaitable[None]] | None = None,
+                            ) -> tuple[str, _CrossProcessLoginLock]:
+    """Queue locally and take a free machine when the ledger gives us a turn."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     key = (provider, Path(lock_dir))
@@ -3798,7 +3804,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     queue = _LOGIN_QUEUES[key]
     locks = [_login_lock(provider, lock_dir, mid, legacy=mid == machine_ids[0])
              for mid in machine_ids]
-    if len(locks) == 1:
+    if len(locks) == 1 and ledger is None:
         await locks[0].acquire(timeout=timeout, review=review)
         return machine_ids[0], locks[0]
     ticket = object()
@@ -3807,11 +3813,27 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     waiters = _LOGIN_WAITERS[key]
     waiters.append((ticket, review))
     marker = None
+    reported_unknown = False
+    credited = 0.0
     try:
         if review:
             marker = await locks[0]._mark_review_waiting(loop, deadline)
             locks[0]._reviews_waiting += 1
         while True:
+            if (ledger is not None and len(locks) == 1 and not review
+                    and credited < LOGIN_REVIEW_YIELD_MAX_SECONDS
+                    and locks[0].review_waiting() and not locks[0].locked()
+                    and not locks[0].held_elsewhere()):
+                # The single-machine path previously credited a build for
+                # standing aside while the machine was free for a review.
+                started = loop.time()
+                await asyncio.sleep(min(LOGIN_LOCK_POLL_SECONDS,
+                                        LOGIN_REVIEW_YIELD_MAX_SECONDS - credited))
+                credit = min(loop.time() - started,
+                             LOGIN_REVIEW_YIELD_MAX_SECONDS - credited)
+                credited += credit
+                deadline += credit
+                continue
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError
@@ -3819,10 +3841,38 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                 async with queue:
                     turn = next((token for token, priority in waiters if priority),
                                 waiters[0][0])
-                    if ticket is turn and (review or not locks[0].review_waiting()):
-                        for mid, lock in zip(machine_ids, locks):
-                            if await lock.try_acquire(review=review):
-                                return mid, lock
+                    if (ledger is not None or ticket is turn) and (
+                            review or not locks[0].review_waiting()):
+                        # Direct callers without a ledger still race for the lock;
+                        # only ledger-backed launches have a cross-process queue.
+                        eligible = ledger is None
+                        if ledger is not None:
+                            unknown_reason: str | None = None
+                            try:
+                                rows, _ = await asyncio.to_thread(
+                                    ledger.queue_snapshot, provider, clock())
+                                mine = next((row for row in rows if row["run_id"] == run_id), None)
+                                if mine is not None:
+                                    def order(row):
+                                        # An absent review flag has build priority.
+                                        return (not ("review" in row and row["review"]),
+                                                row["entered_at"], row["run_id"])
+
+                                    eligible = order(mine) == min(map(order, rows))
+                                else:
+                                    unknown_reason = "caller waiter row is absent"
+                            except Exception as exc:
+                                unknown_reason = f"ledger read failed ({type(exc).__name__})"
+                            if unknown_reason is not None and not reported_unknown:
+                                message = f"login queue state unknown: {unknown_reason}; waiting to retry"
+                                log.warning("[fly] run=%s: %s", run_id, message)
+                                if wait_report is not None:
+                                    await wait_report(message)
+                                reported_unknown = True
+                        if eligible:
+                            for mid, lock in zip(machine_ids, locks):
+                                if await lock.try_acquire(review=review):
+                                    return mid, lock
             await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
                                     LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
     finally:
@@ -4313,22 +4363,22 @@ class FlyExecutor:
             stop_updates = asyncio.Event()
             entry_position = 1
             try:
+                review = is_lens_review_role(job.role)
                 await asyncio.to_thread(self.ledger.queue_enter, job.run_id, job.provider,
-                                        job.task_id, self.instance_id, entered)
+                                        job.task_id, self.instance_id, entered, review=review)
                 registered = True
                 entry_position = await self._queue_status(job, lock, entered, queue_wait)
                 updater = asyncio.create_task(
                     self._queue_updates(job, lock, entered, queue_wait, stop_updates))
-                # FIFO within this process (asyncio.Lock wakes waiters in
-                # arrival order); another process's job is waited out on the
-                # lock file. A lens review goes ahead of waiting builds in
-                # every process (a build that stands aside for a review queued
-                # in THIS process rejoins the back of this process's queue).
+                # The ledger orders waiters across processes; the review
+                # marker keeps builds behind waiting lens reviews.
                 # Queue time does not count against the dispatch timeout.
                 login_id, lock = await _first_free_login(
                     job.provider, machine_ids, self.config.ledger_path.parent,
                     max(0.0, queue_wait - (self._clock() - entered)),
-                    review=is_lens_review_role(job.role))
+                    review=review, ledger=self.ledger, run_id=job.run_id,
+                    clock=self._clock,
+                    wait_report=lambda line: self._queued_task_note(job, line))
                 job.machine_id = login_id
             except asyncio.TimeoutError:
                 raise FlyRefusal(

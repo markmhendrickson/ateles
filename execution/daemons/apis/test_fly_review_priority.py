@@ -270,7 +270,7 @@ def test_launch_marks_a_lens_review_job_as_a_review(fly_env, monkeypatch):
     seen: list[tuple[str, bool]] = []
 
     class Recording(fly_runner._CrossProcessLoginLock):
-        async def acquire(self, timeout=None, *, review=False):
+        async def try_acquire(self, *, review=False):
             seen.append((self.provider, review))
             raise asyncio.TimeoutError  # stop before any Fly call
 
