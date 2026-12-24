@@ -601,14 +601,15 @@ def test_sweep_routes_through_apis_dispatch_task_so_the_gate_applies():
     assert "dispatch_fn(" in src
     assert "gate_override" not in src, "the sweep must not bypass the gate"
 
-    # apis.py wires that closure to dispatch_task, which applies the gate unless
-    # gate_override is passed — and the reconciler closure does not pass it.
+    # apis.py wires that closure to dispatch_task. Only an explicit override or
+    # a validated Fly queue recovery skips the gate; the sweep supplies neither.
     wiring = inspect.getsource(apis.main)
     assert "reconcile_dispatch" in wiring
     assert "TaskReconciler" in wiring
 
     gate_src = inspect.getsource(apis._dispatch_task)
-    assert "if not gate_override:" in gate_src
+    assert 'recovering_queue = _queue_recovery_receipt is not None' in gate_src
+    assert 'if not gate_override and not recovering_queue:' in gate_src
     assert "GateAction.AUTO_EXECUTE" in gate_src
 
 

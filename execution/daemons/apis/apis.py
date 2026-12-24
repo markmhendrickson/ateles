@@ -5312,8 +5312,9 @@ async def _dispatch_task(
                 role=role,
                 run_conversation_id=run_conversation_id,
                 run_agent_session_id=run_agent_session_id,
-                _queue_recovery_receipt=_queue_recovery_receipt,
-                _queue_recovery_provider=_queue_recovery_provider,
+                **({"_queue_recovery_receipt": _queue_recovery_receipt,
+                    "_queue_recovery_provider": _queue_recovery_provider}
+                   if recovering_queue else {}),
                 **lifecycle_binding,
             )
         except Exception as exc:
