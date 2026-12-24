@@ -54,6 +54,9 @@ FORBIDDEN_CONTEXT_PATTERNS = (
     re.compile(r"\.sops\.enc"),
 )
 
+# Models released after the image's Claude Code pin cannot run on that image.
+MIN_CLAUDE_CODE_VERSION = (2, 1, 290)
+
 
 def _instruction_lines(path: Path) -> list[str]:
     """Dockerfile/TOML lines that are not comments (comments may name the
@@ -95,6 +98,17 @@ def _tracked_files() -> list[str]:
 
 
 class TestImageContext:
+    def test_claude_code_pin_supports_newer_models(self):
+        dockerfile = (_RUNNER_DIR / "Dockerfile").read_text()
+        pins = re.findall(r"^ARG CLAUDE_CODE_VERSION=(\d+)\.(\d+)\.(\d+)$",
+                          dockerfile, re.MULTILINE)
+        assert len(pins) == 1, "expected exactly one Claude Code version pin"
+        version = tuple(map(int, pins[0]))
+        assert version >= MIN_CLAUDE_CODE_VERSION, (
+            f"Claude Code {version} is older than the model support minimum "
+            f"{MIN_CLAUDE_CODE_VERSION}"
+        )
+
     def test_legacy_daemon_runbook_stops_before_historical_provisioning(self):
         """The superseded host must be visible before its accepted runbook (#1008)."""
         readme = (_REPO_ROOT / "deploy/cloud/README.md").read_text()
