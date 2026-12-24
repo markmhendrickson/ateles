@@ -32,6 +32,7 @@ Environment variables:
   TELEGRAM_CHAT_ID          Telegram chat ID
   TELEGRAM_TOPIC_APUS       Telegram topic ID for Apus notifications (optional)
   APUS_WEBHOOK_SECRET       HMAC-SHA256 secret for Neotoma webhook signature verification
+  APUS_WEBHOOK_SECRET_NEXT  Incoming value during a staged rotation
   APUS_PORT                 Port to listen on (default: 8741)
   APUS_AGENT_DEFINITION_ID  Neotoma entity ID for Apus's agent_definition (optional)
   ATELES_REPO_PATH          Local path to markmhendrickson/ateles clone
@@ -80,6 +81,7 @@ log = logging.getLogger("apus")
 DAEMON_NAME = "apus"
 APUS_PORT = int(os.environ.get("APUS_PORT", "8741"))
 WEBHOOK_SECRET = os.environ.get("APUS_WEBHOOK_SECRET", "")
+WEBHOOK_SECRET_NEXT = os.environ.get("APUS_WEBHOOK_SECRET_NEXT", "")
 
 # Path to the mirror-rebuild script (used by /rebuild endpoint)
 MIRROR_REBUILD_SCRIPT = Path(
@@ -168,18 +170,18 @@ async def handle_webhook(request: web.Request) -> web.Response:
     # 1. Verify HMAC signature. An unset/empty secret refuses the delivery
     # (fail closed): absence of configuration must never disable authentication.
     if not _webhook_secret():
-        log.error(
-            "[apus] APUS_WEBHOOK_SECRET is not set - refusing delivery %s",
-            delivery_id,
-        )
+        log.error("[apus] APUS_WEBHOOK_SECRET is not set - refusing delivery")
         return web.Response(status=503, text="Webhook authentication not configured")
     sig_header = request.headers.get("X-Neotoma-Signature", "")
     body = await request.read()
     if not _verify_signature(body, sig_header):
-        log.warning(
-            f"[apus] Signature verification failed for delivery {delivery_id}"
-        )
+        log.warning("[apus] Signature verification failed for delivery")
         return web.Response(status=401, text="Signature mismatch")
+
+    # The rotator checks live admission without applying a mirror delivery.
+    if (request.headers.get("X-Apus-Rotation-Probe") == "1"
+            and body == b'{"profile":"rotation-verify"}'):
+        return web.json_response({"status": "pong"})
 
     # 2. Parse payload
     try:
@@ -410,17 +412,37 @@ def _webhook_secret() -> str:
     return WEBHOOK_SECRET if (WEBHOOK_SECRET or "").strip() else ""
 
 
+def _webhook_secret_next() -> str:
+    """The staged value, or empty when unset or whitespace-only."""
+    return WEBHOOK_SECRET_NEXT if (WEBHOOK_SECRET_NEXT or "").strip() else ""
+
+
+def _log_webhook_secret_status() -> None:
+    log.info(
+        "[%s] staged webhook secret present: %s",
+        DAEMON_NAME,
+        "yes" if _webhook_secret_next() else "no",
+    )
+
+
 def _verify_signature(body: bytes, sig_header: str) -> bool:
     """Verify HMAC-SHA256 webhook signature. Fails closed: no secret or no
     signature header means False, never "allow all"."""
     secret = _webhook_secret()
-    if not secret or not sig_header:
-        return False
-    expected = (
-        "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    )
+    next_secret = _webhook_secret_next()
+    expected = "sha256=" + hmac.new(
+        (secret or "\0").encode(), body, hashlib.sha256
+    ).hexdigest()
+    next_expected = "sha256=" + hmac.new(
+        (next_secret or secret).encode(), body, hashlib.sha256
+    ).hexdigest()
     # Compare as bytes: str compare_digest raises TypeError on non-ASCII input.
-    return hmac.compare_digest(expected.encode(), sig_header.encode("utf-8", "replace"))
+    actual = sig_header.encode("utf-8", "replace")
+    primary_matches = hmac.compare_digest(expected.encode(), actual)
+    staged_matches = hmac.compare_digest(next_expected.encode(), actual)
+    return bool(secret and sig_header) and (
+        primary_matches or (bool(next_secret) and staged_matches)
+    )
 
 
 def _log_delivery_to_neotoma(
@@ -493,6 +515,7 @@ async def main() -> None:
             f"[{DAEMON_NAME}] APUS_WEBHOOK_SECRET not set - "
             "every webhook delivery will be refused (503) until it is configured"
         )
+    _log_webhook_secret_status()
 
     # 4. Start webhook server
     app = web.Application()

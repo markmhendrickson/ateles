@@ -22,8 +22,11 @@ ent_52d71d10709080d847d07ab1 as first users of that ruling:
                              issuer: none (internal-only); consumers: apis
                              (github_gateway.py /approve-email + /approve-release)
                              and turdus (presents the header)
+    apus_webhook_secret    APUS_WEBHOOK_SECRET
+                             issuer update: Neotoma owning team (checkpoint);
+                             consumer: apus (/webhook)
 
-WHERE THE VALUES LIVE. Both secrets are ordinary members of the Design B
+WHERE THE VALUES LIVE. The secrets are ordinary members of the Design B
 secrets pipeline (docs/secrets_management.md): canonical in 1Password, mapped
 by the private manifest (`secrets/manifest.env-map.json`) block named in
 `RotationTarget.manifest_file`, snapshotted to `secrets/<block>.sops.enc`, and
@@ -111,7 +114,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -121,6 +124,7 @@ import secrets_lib as sl  # noqa: E402
 
 REDACTED = "<redacted>"
 DEFAULT_BASE_URL = "http://127.0.0.1:8742"
+APUS_BASE_URL = "http://localhost:8741"
 # The checkout the daemons run from (CLAUDE.md, "Which checkout a daemon runs
 # from"). The presenter check imports the daemon's code from HERE, not from
 # the worktree this script happens to live in.
@@ -156,15 +160,16 @@ class RotationTarget:
     name: str
     env_var: str
     next_env_var: str
-    manifest_file: str  # manifest block (and secrets/<block>.sops.enc) carrying it
+    manifest_file: str  # empty means resolve the block from the private manifest
     daemon_plist: str  # launchctl label of the daemon that VERIFIES the secret
-    has_external_issuer: bool  # True only for github_webhook_secret
+    has_external_issuer: bool  # GitHub webhook configuration needs an update
     consumers: tuple[str, ...]
     verify_path: str  # HTTP path on the daemon to probe for live verification
     # launchctl labels of daemons that PRESENT the secret to `daemon_plist`.
     # Restarted after promotion (before the verifier) and checked from their
     # own side; each needs an entry in PRESENTER_VERIFIERS.
     presenter_plists: tuple[str, ...] = ()
+    issuer_checkpoint_only: bool = False
 
 
 # Both live in their own manifest block. Keeping them out of the `neotoma`
@@ -197,7 +202,33 @@ TARGETS: dict[str, RotationTarget] = {
         verify_path="/approve-email",
         presenter_plists=("com.ateles.turdus",),
     ),
+    "apus_webhook_secret": RotationTarget(
+        name="apus_webhook_secret",
+        env_var="APUS_WEBHOOK_SECRET",
+        next_env_var="APUS_WEBHOOK_SECRET_NEXT",
+        manifest_file="",
+        daemon_plist="com.ateles.apus",
+        has_external_issuer=False,
+        consumers=("apus (apus.py — /webhook)",),
+        verify_path="/webhook",
+        issuer_checkpoint_only=True,
+    ),
 }
+
+
+def _resolve_target_manifest(target: RotationTarget) -> RotationTarget:
+    """Find an unpinned target's unique private manifest block at run time."""
+    if target.manifest_file:
+        return target
+    manifest = sl.load_manifest()
+    blocks = [
+        name for name in manifest.get("files", {})
+        if sl.resolve_refs(manifest, name, os.environ.get("ENVIRONMENT"))
+        .get(target.env_var)
+    ]
+    if len(blocks) != 1:
+        raise ValueError(f"{target.env_var} must map to exactly one manifest block")
+    return replace(target, manifest_file=blocks[0])
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +403,13 @@ def raise_issuer_checkpoint(target: RotationTarget, *, reason: str) -> str:
     rejected either way — and a human resolves it. This function only
     reports; `run_rotation` is what stops.
     """
+    if target.issuer_checkpoint_only:
+        return (
+            f"CHECKPOINT: {target.name} issuer update requires the Neotoma owning team "
+            f"({reason}). Dual-admit is left ON ({target.next_env_var} still staged). "
+            "Confirm the Neotoma issuer update before promoting or retiring the old "
+            "value. Do not publish this snapshot until the checkpoint is resolved."
+        )
     return (
         f"CHECKPOINT: {target.name} issuer update failed ({reason}) after "
         "dual-admit verification already passed. Dual-admit is left ON "
@@ -748,9 +786,41 @@ def verify_approve_email_secret(
     return VerificationResult(False, f"unexpected status={status}", status)
 
 
+def verify_apus_webhook_secret(
+    new_secret: str,
+    *,
+    base_url: str = APUS_BASE_URL,
+    http_post: Callable[..., tuple[int, str]] | None = None,
+) -> VerificationResult:
+    """Check signed admission and refusal at the local Apus receiver."""
+    body = b'{"profile":"rotation-verify"}'
+    post = http_post or _default_post
+
+    def send(value: str) -> int:
+        signature = "sha256=" + hmac.new(value.encode(), body, hashlib.sha256).hexdigest()
+        status, _ = post(
+            f"{base_url}/webhook",
+            {"X-Neotoma-Signature": signature, "X-Apus-Rotation-Probe": "1",
+             "Content-Type": "application/json"}, body,
+        )
+        return status
+
+    accepted = send(new_secret)
+    if accepted != 200:
+        return VerificationResult(False, f"signed probe rejected (status={accepted})", accepted)
+    wrong_value = secrets.token_urlsafe(32)
+    while hmac.compare_digest(wrong_value, new_secret):
+        wrong_value = secrets.token_urlsafe(32)
+    wrong = send(wrong_value)
+    if wrong != 401:
+        return VerificationResult(False, f"wrong signature not refused (status={wrong})", wrong)
+    return VerificationResult(True, "signed probe accepted (200), wrong signature refused (401)", 200)
+
+
 VERIFIERS: dict[str, Callable[..., VerificationResult]] = {
     "github_webhook_secret": verify_github_webhook_secret,
     "approve_email_secret": verify_approve_email_secret,
+    "apus_webhook_secret": verify_apus_webhook_secret,
 }
 
 
@@ -950,6 +1020,7 @@ class RotationReport:
     verification: VerificationResult | None = None
     snapshot_changed: bool = False
     canonical_touched: bool = False
+    manifest_file: str = ""
 
     def add(self, line) -> None:
         self.steps.append(str(line))
@@ -978,6 +1049,8 @@ class RotationReport:
 def _dry_run_plan(
     report: RotationReport, target: RotationTarget, base_url: str, hooks: list
 ) -> RotationReport:
+    if not target.manifest_file:
+        target = replace(target, manifest_file="<private manifest block>")
     report.add("[dry-run] preflight: restart flag, manifest mapping, snapshot = dotenv = "
                "1Password on the current value, no leftover _NEXT")
     report.add("[dry-run] would generate a new value in memory (never logged)")
@@ -985,7 +1058,7 @@ def _dry_run_plan(
     report.add(restart_daemon(target.daemon_plist, dry_run=True))
     report.add(
         f"[dry-run] would POST a signed probe to {base_url}{target.verify_path} "
-        "under the NEW value (dual-admit; GitHub not yet touched)"
+        "under the NEW value (dual-admit)"
     )
     report.add("[dry-run] would write the new value to the manifest's 1Password "
                "reference and read it back")
@@ -995,11 +1068,16 @@ def _dry_run_plan(
             f"[dry-run] would PATCH GitHub webhook config ({named}) to the new value "
             "ONLY IF that probe passes (requires --i-know-this-calls-real-github)"
         )
+    if target.issuer_checkpoint_only:
+        report.add("[dry-run] would raise an issuer checkpoint for the Neotoma owning "
+                   "team; dual-admit remains staged until its update is resolved")
+        return report
     report.add(promote_and_retire(target, "", dry_run=True))
     for label in target.presenter_plists:
         report.add(restart_daemon(label, dry_run=True))
     report.add(restart_daemon(target.daemon_plist, dry_run=True))
-    checks = ["apis accepts the new value", "apis rejects the old value (401)"]
+    checks = [f"{target.daemon_plist} accepts the new value",
+              f"{target.daemon_plist} rejects the old value (401)"]
     checks += [f"{label} presents an accepted value" for label in target.presenter_plists]
     if target.has_external_issuer:
         checks.append("a GitHub-signed ping is delivered with 200")
@@ -1067,12 +1145,22 @@ def run_rotation(
     github_hook_id: str | None = None,
     github_hooks: list[tuple[str, str]] | tuple = (),
     allow_real_github_write: bool = False,
-    base_url: str = DEFAULT_BASE_URL,
+    base_url: str | None = None,
     daemon_checkout: Path = DEFAULT_DAEMON_CHECKOUT,
 ) -> RotationReport:
     """Run the full staged sequence for one target and return a report.
     The module docstring's SEQUENCE section is the specification."""
     report = RotationReport(target_name=target.name, dry_run=dry_run)
+    if base_url is None:
+        base_url = APUS_BASE_URL if target.name == "apus_webhook_secret" else DEFAULT_BASE_URL
+    if not dry_run:
+        try:
+            target = _resolve_target_manifest(target)
+        except Exception as exc:  # noqa: BLE001 — unreadable mapping changes nothing
+            report.add(f"REFUSED: manifest mapping unavailable ({type(exc).__name__})")
+            report.refused = True
+            return report
+    report.manifest_file = target.manifest_file
     hooks = list(github_hooks)
     if github_repo and github_hook_id:
         hooks.append((github_repo, str(github_hook_id)))
@@ -1123,6 +1211,15 @@ def run_rotation(
         return report
 
     # 6. issuer. A failure here is a checkpoint: GitHub's state is unconfirmed.
+    if target.issuer_checkpoint_only:
+        report.add(raise_issuer_checkpoint(
+            target, reason="issuer update is owned separately and is not automated here"))
+        restored, line = _restore_canonical(ref, old_value)
+        report.add(line)
+        if not restored:
+            report.add(f"1Password ({ref}) may still hold the NEW value — resolve before publishing")
+        report.checkpoint_raised = True
+        return report
     if target.has_external_issuer:
         for repo, hook_id in hooks:
             try:
@@ -1260,8 +1357,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the plan with no values and no side effects.",
     )
     parser.add_argument(
-        "--base-url", default=DEFAULT_BASE_URL,
-        help="Apis gateway base URL for the live-verification probe.",
+        "--base-url", default=None,
+        help="Local receiver base URL for the live-verification probe.",
     )
     parser.add_argument(
         "--daemon-checkout", type=Path, default=DEFAULT_DAEMON_CHECKOUT,
@@ -1312,7 +1409,7 @@ def _follow_up(report: RotationReport, target: RotationTarget) -> str | None:
     """What to do with the private-repo snapshot, by outcome. None if nothing."""
     if not report.snapshot_changed:
         return None
-    snap = f"secrets/{target.manifest_file}.sops.enc"
+    snap = f"secrets/{report.manifest_file}.sops.enc"
     if report.rolled_forward:
         return (f"REQUIRED: commit the snapshot so other machines materialize the new "
                 f"value:\n    cd {sl.SECRETS_BASE} && git add {snap} && git commit -m "
