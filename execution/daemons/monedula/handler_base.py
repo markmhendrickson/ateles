@@ -32,6 +32,7 @@ STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
 
 
 MAX_CALENDAR_ID_LENGTH = 1024
+NEUTRAL_SESSION_WORDS = frozenset({"session", "sesion", "sessio", "class", "clase", "classe"})
 
 
 def valid_calendar_id(value: Any) -> bool:
@@ -70,12 +71,47 @@ def event_matches_profile(profile: Any, event: dict) -> bool:
 
 
 def title_matches_profile(profile: Any, event: dict) -> bool:
-    """Keyword check shared by matching and mismatch notice counting."""
+    """Match only a plain session title made of profile and neutral words."""
     if not isinstance(event, dict):
         return False
-    summary = event.get("summary") or ""
-    return isinstance(summary, str) and any(
-        keyword in summary.lower() for keyword in profile.calendar_keywords
+    summary = event.get("summary")
+    keywords = getattr(profile, "calendar_keywords", None)
+    if not isinstance(summary, str) or not isinstance(keywords, (list, tuple)) or not keywords:
+        return False
+
+    def normalize(value: str) -> str:
+        value = unicodedata.normalize("NFKC", value)
+        value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
+        value = unicodedata.normalize("NFKD", value.casefold())
+        return "".join(char for char in value if not unicodedata.combining(char))
+
+    # Removing invisible controls could join two words into an allowed token.
+    # Such titles and keywords are ambiguous, so refuse them before normalization.
+    if any(
+        not (char.isalpha() or char.isspace() or unicodedata.category(char).startswith("M"))
+        or unicodedata.category(char) in {"Cf", "Cc"}
+        for char in summary
+    ):
+        return False
+    title = normalize(summary)
+    tokens = title.split()
+    if not tokens or any(not token.isalpha() for token in tokens):
+        return False
+
+    normalized_keywords = set()
+    for keyword in keywords:
+        if not isinstance(keyword, str) or any(
+            not (char.isalpha() or unicodedata.category(char).startswith("M"))
+            for char in keyword
+        ):
+            return False
+        word = normalize(keyword)
+        if not word or not word.isalpha():
+            return False
+        normalized_keywords.add(word)
+
+    return bool(normalized_keywords.intersection(tokens)) and all(
+        token in normalized_keywords or token in NEUTRAL_SESSION_WORDS for token in tokens
     )
 
 

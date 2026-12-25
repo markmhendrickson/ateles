@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import consent_email  # noqa: E402
 import monedula  # noqa: E402
 import payment_journal  # noqa: E402
+from handler_base import matching_events  # noqa: E402
 from conftest import initialize_test_journal  # noqa: E402
 from lib.approval.email_channel import ReadRepliesOutcome  # noqa: E402
 from lib.approval.tokens import subject_marker  # noqa: E402
@@ -61,8 +62,7 @@ class _Handler:
     def matches(self, events):
         return [
             {"event": e, "summary": e["summary"]}
-            for e in events
-            if "yoga" in (e.get("summary") or "").lower()
+            for e in matching_events(self.profile, events)
         ]
 
     def preview(self, match):

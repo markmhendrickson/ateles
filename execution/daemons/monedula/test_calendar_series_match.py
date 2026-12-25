@@ -18,7 +18,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 import consent_email  # noqa: E402
 import monedula  # noqa: E402
 import payment_journal  # noqa: E402
-from handler_base import event_matches_profile, valid_calendar_id  # noqa: E402
+from handler_base import (  # noqa: E402
+    event_matches_profile,
+    title_matches_profile,
+    valid_calendar_id,
+)
 from handlers import btc_transfer, wise_transfer  # noqa: E402
 from handlers.btc_transfer import BtcTransferHandler  # noqa: E402
 from handlers.payment_profile import (  # noqa: E402
@@ -28,6 +32,7 @@ from handlers.payment_profile import (  # noqa: E402
     load_profiles_from_neotoma,
 )
 from handlers.wise_transfer import WiseTransferHandler  # noqa: E402
+from fake_neotoma import FakeNeotoma  # noqa: E402
 from strandings import REASON_BAD_CALENDAR_SERIES_ID  # noqa: E402
 from test_payment_approval import env  # noqa: E402,F401
 from test_session_payments import SESSION_END, _event  # noqa: E402
@@ -59,6 +64,159 @@ def _session(eid, *, recurring=SERIES, title="Movement class", end=SESSION_END):
     if recurring is not None:
         event["recurringEventId"] = recurring
     return event
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("keyword,title", [
+    ("yoga", "Yoga"),
+    ("therapy", "Therapy session"),
+    ("terapia", "TERÀPIA sesión"),
+    ("ioga", "Ioga sessió"),
+    ("yoga", "Ｙｏｇａ classe"),
+])
+def test_plain_session_title_matches_on_both_rails(handler_type, rail, keyword, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = [keyword]
+    event = _session("session", recurring=None, title=title)
+    assert title_matches_profile(profile, event)
+    assert len(handler_type(profile).matches([event])) == 1
+
+
+CONTEXT_MARKERS = [
+    "before", "after", "then", "during", "antes", "después", "tras", "abans",
+    "després", "durant",
+]
+CONTEXT_SEPARATORS = [
+    " ", "-", "–", "—", ":", ",", "/", "－", "：", "，", "／",
+    "()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉",
+]
+BRACKET_SEPARATORS = {"()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉"}
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
+@pytest.mark.parametrize("separator", CONTEXT_SEPARATORS)
+@pytest.mark.parametrize("marker", CONTEXT_MARKERS)
+def test_context_marker_matrix_never_matches(handler_type, rail, position, separator, marker):
+    context = f"{separator[0]}{marker}{separator[1]}" if separator in BRACKET_SEPARATORS else marker
+    titles = {
+        "leading": f"{context}{' ' if separator in BRACKET_SEPARATORS else separator}Yoga",
+        "middle": f"Yoga {' ' if separator in BRACKET_SEPARATORS else separator}{context} Yoga",
+        "trailing": f"Yoga{' ' if separator in BRACKET_SEPARATORS else separator}{context}",
+    }
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["yoga"]
+    event = _session("context", recurring=None, title=titles[position])
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("title", [
+    "Yo\u200bga after yoga", "Yoga af\u200bter yoga", "Yoga after yo\u200bga",
+    "Yoga an\u200btes yoga", "Yoga des\u200bprés yoga", "Yoga\u202e session",
+    "Yoga\n session", "Yoga 12", "Yoga!", "Yoga (after work)",
+])
+def test_invisible_controls_and_other_context_fail_closed(handler_type, rail, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["yoga"]
+    event = _session("context", recurring=None, title=title)
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
+@pytest.mark.parametrize("marker", ["after", "antes", "després"])
+@pytest.mark.parametrize("format_char", ["\u200b", "\u200e", "\u202e"])
+@pytest.mark.parametrize("insertion", ["keyword", "marker"])
+def test_format_character_inside_keyword_or_marker_never_matches(
+    handler_type, rail, position, marker, format_char, insertion,
+):
+    context = f"{marker[:2]}{format_char}{marker[2:]}" if insertion == "marker" else marker
+    keyword = f"Yo{format_char}ga" if insertion == "keyword" else "Yoga"
+    titles = {
+        "leading": f"{context} {keyword} Yoga",
+        "middle": f"Yoga {context} {keyword}",
+        "trailing": f"{keyword} Yoga {context}",
+    }
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["yoga"]
+    event = _session("context", recurring=None, title=titles[position])
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("title,keywords", [
+    (None, ["yoga"]), (7, ["yoga"]), ("", ["yoga"]),
+    ("Yoga", []), ("Yoga", [""]), ("Yoga", ["yoga", None]),
+    ("Yoga", [7]), ("Yoga", "yoga"), ("Yoga", ["yoga session"]),
+    ("Yoga", ["yo\u200bga"]),
+])
+def test_invalid_title_or_keywords_never_match_or_raise(title, keywords):
+    for handler_type, rail in RAILS:
+        profile = _payment_profile(rail, "")
+        profile.calendar_keywords = keywords
+        event = _session("invalid", recurring=None, title=title)
+        assert not title_matches_profile(profile, event)
+        assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_contextual_event_creates_no_approval_on_repeat_ticks(env, handler_type, rail):
+    world, neo = env
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["yoga"]
+    world.handler = handler_type(profile)
+    world.calendars = {"primary": [_session("context", recurring=None, title="Yoga (after work)")]}
+    for minutes in (0, 15, 15):
+        world.tick(minutes=minutes)
+        assert neo.writes == 0
+        assert neo.rows == {}
+        assert payment_journal.session_state(world.journal, "test:context") is None
+
+
+@pytest.mark.parametrize("module,rail,keyword", [
+    (btc_transfer, "btc", "yoga"),
+    (wise_transfer, "wise", "therapy"),
+])
+def test_next_due_skips_contextual_title(module, rail, keyword, monkeypatch):
+    from datetime import date, timedelta
+
+    from handlers import task_writes
+
+    fake = FakeNeotoma({"synthetic-task": {"status": "awaiting_approval", "notes": "prior"}})
+    monkeypatch.setattr(task_writes, "make_client", fake.connection)
+    monkeypatch.setattr("shutil.which", lambda _name: "/synthetic/gws")
+    if rail == "wise":
+        monkeypatch.setattr(module, "_find_task_id", lambda _profile: "synthetic-task")
+
+    errand_day = date.today() + timedelta(days=2)
+    session_day = date.today() + timedelta(days=5)
+    events = [
+        _session("context", recurring=None, title=f"{keyword.title()} after work"),
+        _session("session", recurring=None, title=keyword.title()),
+    ]
+    for event, day in zip(events, (errand_day, session_day)):
+        event["start"] = {"dateTime": f"{day.isoformat()}T18:00:00+01:00"}
+
+    def fake_gws(command, **_kwargs):
+        params = json.loads(command[command.index("--params") + 1])
+        assert params["q"] == keyword
+        return subprocess.CompletedProcess(command, 0, json.dumps({"items": events}), "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_gws)
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = [keyword]
+    profile.neotoma_task_id = "synthetic-task"
+    if rail == "wise":
+        assert module._update_task_impl(profile, {"status": "sent", "transfer_id": "synthetic"})
+    else:
+        module._update_task_impl(profile, "synthetic-txid")
+    assert fake.entities["synthetic-task"]["due_date"] == (
+        session_day + timedelta(days=1)
+    ).isoformat()
+    assert fake.entities["synthetic-task"]["status"] == "awaiting_approval"
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
