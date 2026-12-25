@@ -1599,6 +1599,11 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                                  required_provider: str | None = None,
                                  recovery_receipt: dict | None = None):  # fmt: skip
     """A task-routed build delivered on Fly, or None to run it locally."""
+    dispatch_digest = _queue_dispatch_digest(task_snapshot, skill)
+    if not dispatch_digest:
+        reason = "build not started: approved dispatch identity could not be recorded"
+        return (_correction_not_started(skill, reason) if target else
+                SkillResult(skill, False, None, "", "", error=reason))
     try:
         receipt_key = build_delivery.fly_delivery_key(
             repository, target.number if target else key[1] if key else None, entity_id)
@@ -1608,6 +1613,7 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
             repository, f"task-{entity_id[-8:]}", key=receipt_key,
             issue_number=key[1] if key else None, target=target, source_key=source_key,
             task_id=entity_id,
+            dispatch_digest=dispatch_digest,
         )
     except build_delivery.BuildWorktreeError as exc:
         if target:
@@ -2704,6 +2710,48 @@ async def _queue_recovery_machine_state(executor, run_id: str) -> bool | None:
 _queue_recovery_runs: set[asyncio.Task] = set()
 
 
+def _queue_dispatch_digest(snapshot: dict | None, skill: str | None) -> str:
+    """Bind a queued build to the work and routing cleared for dispatch."""
+    import json
+
+    if not isinstance(snapshot, dict) or not skill:
+        return ""
+    try:
+        fields = {name: snapshot.get(name) for name in (
+            "action_type", "assigned_to", "owner", "repo", "dispatch_repo",
+            "github_repo", "repository", "title", "body", "description",
+            "brief", "context", "tags", "task_type")}
+        fields["skill"] = skill
+        fields["action_class"] = _dispatch_action_class(skill, snapshot)
+        fields["provider_pin"] = task_provider_pin(snapshot.get("tags"))
+        encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=True, allow_nan=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+    except (TypeError, ValueError, ProviderPinRefused):
+        return ""
+
+
+def _queue_dispatch_identity_matches(snapshot: dict, receipt: dict) -> bool:
+    import fly_runner
+
+    try:
+        if _decision_field_problem(snapshot):
+            return False
+        skill = _resolve_skill(
+            _routing_tags(snapshot),
+            assigned_to=_canonical_assignee(snapshot.get("assigned_to")),
+            owner=(None if snapshot.get("task_type") == "existing_pr_correction"
+                   else snapshot.get("owner")))
+        return (build_delivery.is_delivery_dispatch(
+                    skill, _dispatch_action_class(skill, snapshot))
+                and fly_runner.delivery_opted_in()
+                and isinstance(receipt.get("dispatch_digest"), str)
+                and bool(receipt["dispatch_digest"])
+                and receipt["dispatch_digest"] == _queue_dispatch_digest(snapshot, skill))
+    except (TypeError, ValueError, OperatorIdentityUnavailable):
+        return False
+
+
 async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> dict[str, int]:
     """Recover only Fly waiters whose former process is provably dead.
 
@@ -2780,11 +2828,14 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
                 key, receipt = receipts[0]
                 if not _receipt_owned(key, receipt, task_id, snap):
                     reason = "the delivery receipt does not match the task"
+                elif not _queue_dispatch_identity_matches(snap, receipt):
+                    reason = "the approved dispatch identity or Fly routing changed or is absent"
                 elif (receipt.get("status") != "launching" or receipt.get("run_id")
+                      or "recovery_claimed" in receipt
                       or not isinstance(receipt.get("token"), str) or not receipt["token"]
                       or any(receipt.get(field) for field in
                              ("commit", "push_state", "pushed_commit", "pr_url"))):
-                    reason = "the receipt has run or push evidence"
+                    reason = "the receipt has run, recovery claim or push evidence"
                 else:
                     repository = None
                     try:
@@ -2832,9 +2883,14 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
             except Exception:
                 noted_target = None
             if (normalize_status(noted.get("status")) != TaskStatus.EXECUTING.value
+                    or not _queue_dispatch_identity_matches(noted, receipt)
                     or not build_delivery.recovery_receipt_matches_target(
                         key, receipt, noted_repository, noted_target)):
-                alert("the task's admitted PR target changed before re-queue")
+                await asyncio.to_thread(
+                    _queue_recovery_note, task_id,
+                    "Fly queued build not re-queued: the approved dispatch identity "
+                    "or PR target changed before re-queue.")
+                alert("the task's approved dispatch identity or PR target changed before re-queue")
                 continue
             # Re-read after the note and claim. A changed receipt cannot launch.
             held = (await asyncio.to_thread(ledger.snapshot))["deliveries"].get(key)
@@ -4289,6 +4345,21 @@ async def _dispatch_task(
     if recovering_queue and (trigger != "fly_queue_recovery" or
                              normalize_status(snapshot.get("status")) != TaskStatus.EXECUTING.value):
         return
+    if recovering_queue:
+        try:
+            current, version = await asyncio.to_thread(
+                fetch_task_snapshot_and_version, entity_id)
+            identity_ok = (bool(version) and isinstance(current, dict)
+                           and normalize_status(current.get("status")) == TaskStatus.EXECUTING.value
+                           and _queue_dispatch_identity_matches(current, _queue_recovery_receipt))
+        except Exception:
+            identity_ok = False
+        if not identity_ok:
+            await asyncio.to_thread(
+                _queue_recovery_note, entity_id,
+                "Fly queued build not re-queued: approved dispatch identity "
+                "or Fly routing changed before dispatch.")
+            return
     current_status = snapshot.get("status")
     # Keep the existing guards ahead of decision-field validation. A malformed
     # status cannot be normalized, and is reported after those guards run.

@@ -43,6 +43,7 @@ def network_guard(monkeypatch):
 
 @pytest.fixture
 def world(monkeypatch):
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
     async def inline(function, *args, **kwargs):
         return function(*args, **kwargs)
 
@@ -54,6 +55,8 @@ def world(monkeypatch):
            "context": json.dumps({"branch": "cicada/fix", "base_branch": "main"})}
     receipt = {"status": "launching", "run_id": "", "token": "old-token",
                "task_id": TASK, "branch": "cicada/fix",
+               "dispatch_digest": getattr(apis, "_queue_dispatch_digest",
+                                          lambda snapshot, skill: "approved")(row, "cicada"),
                "existing_pr": {"pr_number": "42", "head_sha": HEAD,
                                "branch": "cicada/fix", "base_branch": "main"}}
     doc = {"queue_waiters": {RUN: {"provider": "codex", "task_id": TASK,
@@ -240,6 +243,78 @@ def test_in_flight_run_only_adds_note(world):
     assert "a run is in flight" in world.notes[0]
 
 
+def test_fly_machine_carrying_run_only_adds_note_and_removes_waiter(world, monkeypatch):
+    executor = fly_runner.get_executor()
+
+    async def listed():
+        return [{"id": "machine-1"}]
+
+    async def machine(machine_id):
+        return {"config": {"metadata": {"ateles_run_id": RUN}}}
+
+    monkeypatch.setattr(executor.client, "list", listed)
+    monkeypatch.setattr(executor.client, "get", machine)
+    counts = recover(world)
+    assert counts["noted"] == 1
+    assert world.dispatches == []
+    assert "a run is in flight" in world.notes[0]
+    assert world.notice.sent == []
+    assert RUN not in world.doc["queue_waiters"]
+
+
+@pytest.mark.parametrize("field, value", [
+    ("action_type", "local_edit"), ("assigned_to", "waxwing"),
+    ("description", "Different approved work"),
+])
+def test_changed_approved_dispatch_identity_refuses_requeue(world, field, value):
+    world.row[field] = value
+    recover(world)
+    assert world.dispatches == []
+    assert "approved dispatch identity" in world.notes[0]
+    assert RUN not in world.doc["queue_waiters"]
+
+
+def test_missing_dispatch_digest_refuses_requeue(world):
+    world.receipt.pop("dispatch_digest")
+    recover(world)
+    assert world.dispatches == []
+    assert "approved dispatch identity" in world.notes[0]
+    assert RUN not in world.doc["queue_waiters"]
+
+
+def test_prior_recovery_claim_refuses_requeue_after_restart(world):
+    world.receipt["recovery_claimed"] = True
+    recover(world)
+    assert world.dispatches == []
+    assert "recovery claim" in world.notes[0]
+    assert len(world.notice.sent) == 1
+    assert RUN not in world.doc["queue_waiters"]
+
+
+def test_routing_no_longer_fly_refuses_requeue(world, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES")
+    recover(world)
+    assert world.dispatches == []
+    assert "Fly routing changed" in world.notes[0]
+    assert RUN not in world.doc["queue_waiters"]
+
+
+def test_original_task_dispatch_binds_digest_to_delivery_plan(world, monkeypatch):
+    seen = []
+
+    def plan(*args, **kwargs):
+        seen.append(kwargs)
+        return None
+
+    monkeypatch.setattr(build_delivery, "plan_fly_delivery", plan)
+    asyncio.run(apis._run_fly_delivery_task(
+        "cicada", "work", entity_id=TASK, role="cicada",
+        repository="owner/repo", key=("owner/repo", 42),
+        run_agent_session_id=None, notifier=world.notice,
+        action_class="open_or_merge_pr", task_snapshot=world.row))
+    assert seen[0]["dispatch_digest"] == world.receipt["dispatch_digest"]
+
+
 def test_two_starts_do_not_double_queue(world):
     recover(world)
     recover(world)
@@ -308,7 +383,7 @@ def test_recovered_delivery_uses_original_receipt_and_settles_once(
         repository="owner/repo", branch="cicada/fix", base_branch="main",
         key=KEY, issue_number=42,
         target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
-        task_id=TASK)
+        task_id=TASK, dispatch_digest="approved")
     receipt = build_delivery._reservation_entry(plan, "original-token")
     assert ledger.reserve_delivery(KEY, receipt)
     monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
@@ -330,7 +405,8 @@ def test_recovered_delivery_uses_original_receipt_and_settles_once(
     assert first.remote_run_id == "fly-new"
     assert isinstance(second, str) and "changed" in second
     assert launches == [True]
-    assert settled["token"] == "original-token"
+    assert settled["token"] != "original-token"
+    assert settled["dispatch_digest"] == "approved"
     assert settled["run_id"] == "fly-new"
 
 
@@ -340,7 +416,7 @@ def test_changed_target_after_recovery_preflight_refuses_launch(tmp_path, monkey
         repository="owner/repo", branch="cicada/fix", base_branch="main",
         key=KEY, issue_number=42,
         target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
-        task_id=TASK)
+        task_id=TASK, dispatch_digest="approved")
     receipt = build_delivery._reservation_entry(admitted, "original-token")
     assert ledger.reserve_delivery(KEY, receipt)
     monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
@@ -354,7 +430,7 @@ def test_changed_target_after_recovery_preflight_refuses_launch(tmp_path, monkey
         repository="owner/repo", branch="cicada/fix", base_branch="main",
         key=KEY, issue_number=42,
         target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", "b" * 40),
-        task_id=TASK)
+        task_id=TASK, dispatch_digest="approved")
     result = asyncio.run(build_delivery.run_fly_delivery(
         changed, launch, lambda reason: reason, recovery_receipt=receipt))
     assert "changed" in result
@@ -367,7 +443,7 @@ def test_changed_receipt_after_recovery_preflight_refuses_launch(tmp_path, monke
         repository="owner/repo", branch="cicada/fix", base_branch="main",
         key=KEY, issue_number=42,
         target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
-        task_id=TASK)
+        task_id=TASK, dispatch_digest="approved")
     receipt = build_delivery._reservation_entry(plan, "original-token")
     assert ledger.reserve_delivery(KEY, receipt)
     monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
@@ -383,4 +459,42 @@ def test_changed_receipt_after_recovery_preflight_refuses_launch(tmp_path, monke
     result = asyncio.run(build_delivery.run_fly_delivery(
         plan, launch, lambda reason: reason, recovery_receipt=receipt))
     assert "changed" in result
+    assert launched == []
+
+
+@pytest.mark.parametrize("mutation", ["clear", "replace", "write_error"])
+def test_receipt_mutated_before_atomic_recovery_claim_never_launches(
+        tmp_path, monkeypatch, mutation):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    binding = ({"dispatch_digest": "approved"}
+               if "dispatch_digest" in build_delivery.FlyDeliveryPlan.__dataclass_fields__ else {})
+    plan = build_delivery.FlyDeliveryPlan(
+        repository="owner/repo", branch="cicada/fix", base_branch="main",
+        key=KEY, issue_number=42,
+        target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
+        task_id=TASK, **binding)
+    receipt = build_delivery._reservation_entry(plan, "original-token")
+    assert ledger.reserve_delivery(KEY, receipt)
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
+    original_replace = ledger.replace_delivery
+    launched = []
+
+    def interleaved_replace(key, expected, entry):
+        if mutation == "clear":
+            assert ledger.release_delivery(KEY, "original-token")
+        elif mutation == "write_error":
+            raise fly_runner.FlyLedgerError("write outcome unknown")
+        else:
+            assert original_replace(KEY, receipt, {**receipt, "token": "another-token"})
+        return original_replace(key, expected, entry)
+
+    monkeypatch.setattr(ledger, "replace_delivery", interleaved_replace)
+
+    async def launch():
+        launched.append(True)
+        return None
+
+    result = asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: reason, recovery_receipt=receipt))
+    assert ("could not be claimed" if mutation == "write_error" else "changed") in result
     assert launched == []

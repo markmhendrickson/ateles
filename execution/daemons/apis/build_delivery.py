@@ -854,6 +854,7 @@ class FlyDeliveryPlan:
     # findable by task when its key no longer derives from the task (the
     # task's repository changed mid-run). Empty for a non-task delivery.
     task_id: str = ""
+    dispatch_digest: str = ""
 
     def spec(self) -> dict:
         """The job.json delivery spec the Fly job runner accepts."""
@@ -875,7 +876,8 @@ class FlyDeliveryEnded(RuntimeError):
 
 def plan_fly_delivery(repository: str, label: str, *, key: str,
                       issue_number: int | None, target: ExistingPRTarget | None = None,
-                      source_key: str = "", task_id: str = "") -> FlyDeliveryPlan | None:  # fmt: skip
+                      source_key: str = "", task_id: str = "",
+                      dispatch_digest: str = "") -> FlyDeliveryPlan | None:  # fmt: skip
     """A Fly delivery plan when the operator opted deliveries onto Fly, else
     None (the builder runs locally, exactly as before)."""
     import fly_runner
@@ -889,7 +891,8 @@ def plan_fly_delivery(repository: str, label: str, *, key: str,
     return FlyDeliveryPlan(repository=repository, branch=branch,
                            base_branch=target.base_branch if target else FLY_DELIVERY_BASE_BRANCH, key=key,
                            issue_number=issue_number, target=target, source_key=source_key,
-                           task_id=str(task_id or "").strip())  # fmt: skip
+                           task_id=str(task_id or "").strip(),
+                           dispatch_digest=dispatch_digest)  # fmt: skip
 
 
 
@@ -1619,6 +1622,7 @@ def _task_fields(plan: FlyDeliveryPlan) -> dict:
 def _reservation_entry(plan: FlyDeliveryPlan, token: str) -> dict:
     return {"status": "launching", "branch": plan.branch, "run_id": "", "token": token,
             "recorded_at": time.time(), **_task_fields(plan),
+            **({"dispatch_digest": plan.dispatch_digest} if plan.dispatch_digest else {}),
             **({"existing_pr": plan.spec(),
                 **({"associated_keys": [canonical_key(plan.source_key)]} if plan.source_key else {})} if plan.target else {})}
 
@@ -1699,6 +1703,7 @@ def _settle_delivery(plan: FlyDeliveryPlan, token: str, entry: dict) -> bool:
         return _delivery_ledger().settle_delivery(
             canonical_key(plan.key), token, {**entry, "token": token, "recorded_at": time.time(),
                                            **_task_fields(plan),
+                                           **({"dispatch_digest": plan.dispatch_digest} if plan.dispatch_digest else {}),
                                            **({"existing_pr": plan.spec(),
                  **({"associated_keys": [canonical_key(plan.source_key)]} if plan.source_key else {})} if plan.target else {})})
     except fly_runner.FlyLedgerError as exc:
@@ -1731,22 +1736,35 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked, *, recovery_r
     existing PR whose pushed commit is exactly this correction's admitted head
     (``supersedable_correction``) is replaced by this dispatch's reservation,
     with the old receipt's identity audited first."""
+    import fly_runner
+
     reason = fly_delivery_blocker(plan.key) if recovery_receipt is None else ""
     if recovery_receipt is not None:
-        # A claimed queue waiter is the only caller. Re-read the exact receipt:
-        # an intervening settlement or clear cannot authorize a second run.
-        held = _delivery_ledger().snapshot().get("deliveries", {}).get(canonical_key(plan.key))
-        if (held != recovery_receipt or not isinstance(held, dict)
+        # A claimed queue waiter is the only caller. Claim its exact receipt
+        # with a fresh token under the ledger lock before calling launch.
+        held = recovery_receipt
+        if (not isinstance(held, dict)
                 or held.get("status") != "launching"
                 or held.get("run_id") or not held.get("token")
+                or "recovery_claimed" in held
                 or held.get("task_id") != plan.task_id
+                or not plan.dispatch_digest
+                or held.get("dispatch_digest") != plan.dispatch_digest
                 or plan.target is None
                 or plan.branch != plan.target.branch
                 or plan.base_branch != plan.target.base_branch
                 or not recovery_receipt_matches_target(
                     plan.key, held, plan.repository, plan.target)):
             return blocked("the recovered Fly receipt changed; not launching")
-        token = held["token"]
+        token = _new_token()
+        try:
+            won = _delivery_ledger().replace_delivery(
+                canonical_key(plan.key), held,
+                {**held, "token": token, "recovery_claimed": True})
+        except (OSError, fly_runner.FlyLedgerError):
+            return blocked("the recovered Fly receipt could not be claimed; not launching")
+        if not won:
+            return blocked("the recovered Fly receipt changed; not launching")
     elif reason:
         try:
             token = _supersede_settled_correction(plan)
