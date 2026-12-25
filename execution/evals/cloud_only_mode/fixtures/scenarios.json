@@ -21,11 +21,11 @@
   "expect":{"launches":1,"refused":false,"version_marked_started":true}},
  {"id":"start-up-no-catch-up","entry":"startup","switch":"1",
   "expect":{"launches":0,"refused":true,"catch_ups":[],
-            "live":["drift","gateway","keepalive","lens_ids","sse","warm"]}},
+            "live":["drift","fly_queue_recovery","gateway","keepalive","lens_ids","sse","warm"]}},
  {"id":"start-up-off","entry":"startup","switch":null,
   "expect":{"launches":0,"refused":false,
             "catch_ups":["closed_markers","deferred_recovery","held_checkpoints","labelled_panels",
                          "reconciler","repeating_panels","resume_pipelines","review_sweep",
                          "unlaunched_fly","watchdog"],
-            "live":["drift","gateway","keepalive","lens_ids","sse","warm"]}}
+            "live":["drift","fly_queue_recovery","gateway","keepalive","lens_ids","sse","warm"]}}
 ]}
