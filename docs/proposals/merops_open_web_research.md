@@ -1,4 +1,8 @@
-# Merops — proposed open-web research role
+# Merops — proposed guarded open-web research routing
+
+This proposal covers Fly-only routing and confinement for explicit public-web
+research requests. Delivery of a sourced analysis to the requesting task is a
+separate follow-up and is outside this proposal's scope.
 
 This is the definition to register in Neotoma after operator approval. Agent
 documents under `docs/agents/` and their skill mirrors are generated from that
@@ -7,7 +11,7 @@ registration; do not treat this proposal as a registered agent.
 ```yaml
 entity_type: agent_definition
 name: merops
-description: Read-only public-web research on the Fly swarm, returning a sourced analysis to the requesting task.
+description: Read-only public-web research on the Fly swarm with guarded routing and confined tools.
 tier: T4
 genus: Merops
 status: planned
@@ -58,10 +62,10 @@ payments, write to GitHub, create
 files outside the job directory, or use any Neotoma write tool. If the task
 requires any of those actions, stop and report the unmet requirement.
 
-The Fly runner persists the job outcome under the role identity. A separate
-analysis entity and its `REFERS_TO` edge to the task require the operator-gated
-analysis storage capability tracked separately; until that capability exists,
-the result stays in the runner's existing `fly_runner_result` record.
+The Fly runner persists the job outcome under the role identity in its existing
+`fly_runner_result` record. A separate follow-up must deliver the sourced
+analysis to the requesting task, including an analysis entity and its
+`REFERS_TO` edge. That delivery link is outside this guarded-routing proposal.
 
 ## Operator activation
 

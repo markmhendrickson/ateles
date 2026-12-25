@@ -3537,6 +3537,8 @@ async def _run_skill_once(
             error="fly runner refused: merops role name must be exact; nothing was launched",
             provider=provider, fly_nothing_launched=True,
         )
+    if skill == "merops":
+        runner = "fly"
     model = model_tiering.validate_model_selector(model)
     _role = (role or skill).lower()
     # One id per dispatch attempt: it ties the tier ledger's start row to its
@@ -4389,8 +4391,6 @@ async def _run_skill_once(
     # revokes the job's GitHub token and settles the machine on every path.
     _fly_job = None
     _fly_note = ""
-    if _role == "merops":
-        runner = "fly"
     if fly_delivery is not None:
         # A delivery runs on Fly or not at all here: the builder, not this
         # function, falls back to its local worktree path.

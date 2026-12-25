@@ -848,6 +848,35 @@ def test_direct_merops_launch_rejects_an_alias_before_local_spawn(seam, role):
     assert spawned == []
 
 
+def test_direct_exact_merops_launch_forces_fly_before_local_spawn(
+        fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(
+            entity_id="e", name=role, prompt_markdown="You are merops.",
+            tool_allowlist=MEROPS_TOOLS, aauth_sub="merops@ateles-swarm"),
+    )
+    skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "merops"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# merops\n")
+    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES", raising=False)
+    monkeypatch.setattr(skill_runner, "_refresh_usage_snapshot", lambda *a, **k: None)
+
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "merops", "research", role="merops", provider="claude",
+            runner="local", repository="owner/repo"))
+    assert not result.ok
+    assert "fly runner refused: merops is off" in result.error
+    assert spawned == []
+
+
 @pytest.mark.parametrize("tools", [None, [], ["WebSearch"],
                                    ["WebSearch", NEO + "store"],
                                    [*MEROPS_TOOLS, "Bash"]])
