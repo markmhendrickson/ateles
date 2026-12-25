@@ -255,14 +255,24 @@ every dot entry of its own HOME (`CLOUD_CONFINED_DENIED_PATHS`); the CLI applies
 those `Read` rules to `Grep`, `Glob`, `Edit`, `Write` and `@` mentions too.
 Codex jobs run with `--ignore-user-config`.
 
-Cursor is off on Fly, because a job's command cannot exclude an MCP server
-declared in Cursor's login volume. The runner refuses every Cursor job, the
-router may try another provider on Fly, and nothing runs on the Mac instead,
-including a build delivery's local path and a task pinned to Cursor
-(shapes that only ever run on the Mac are unchanged). To turn it on, confirm
-that the volume declares no MCP server and set
-`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True` in `fly_runner.py` in a
-reviewed change; a Cursor job then runs without `--approve-mcps`.
+Cursor runs on Fly after a 2026-12-21 read-only check confirmed its signed-in
+login volume declares no MCP server. Admission requires exactly one configured
+Cursor login machine. Set `APIS_FLY_CURSOR_VERIFIED_VOLUME_ID` to the volume ID
+recorded during that inspection; without it Cursor is refused. The runner reads
+the selected machine from Fly before launch and under its lease, and requires
+the exact `ateles_login_provider=cursor` metadata label and that sole volume
+mounted at `/data/cursor`. Replacing the machine setting cannot transfer the
+inspection result to another volume. Before replacing the volume or signing in
+again, inspect the new volume for MCP declarations and update the confirmation
+and volume ID together. A job's command cannot exclude a server declared there;
+set `CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` if one appears. Before
+adding another machine, check each volume and relax the one-machine guard in a
+reviewed change.
+Cursor jobs run without `--approve-mcps` and receive no Neotoma tools. Set
+`APIS_FLY_CURSOR_OFF=1` to restore the previous Fly refusal without a code
+change. Unset, empty, `0`, `false`, `no`, and `off` (case-insensitive, trimmed)
+allow Cursor; every other value refuses it. Seated and gate-owning Cursor runs
+still stay on the Mac.
 
 Where tools are given, the job reaches Neotoma through the runner's root-owned
 signing proxy, which signs each request with the role's AAuth key; the child
