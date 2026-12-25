@@ -104,7 +104,7 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
     if series_id:
         lowered_summary = summary.lower()
         return any(
-            keyword.lower() in lowered_summary
+            keyword in lowered_summary
             for keyword in keywords
         )
 

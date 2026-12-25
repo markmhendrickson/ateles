@@ -128,6 +128,22 @@ def test_series_bound_keyword_keeps_lowercase_comparison(handler_type, rail):
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_series_bound_configured_keyword_case_is_preserved(handler_type, rail):
+    profile = _payment_profile(rail)
+    profile.calendar_keywords = ["Yoga"]
+    capitalized = _session("capitalized", title="Yoga")
+    lowercase = _session("lowercase", title="yoga")
+
+    assert not title_matches_profile(profile, capitalized)
+    assert handler_type(profile).matches([capitalized]) == []
+    profile.calendar_keywords = ["yoga"]
+    assert title_matches_profile(profile, lowercase)
+    assert [
+        match["event"]["id"] for match in handler_type(profile).matches([lowercase])
+    ] == ["lowercase"]
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
 @pytest.mark.parametrize("title,keywords", [
     (None, ["movement"]), (7, ["movement"]), ("", ["movement"]),
     ("Movement", []), ("Movement", [""]),
