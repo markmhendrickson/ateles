@@ -3529,6 +3529,14 @@ async def _run_skill_once(
     ground truth (where one exists) and fails the result over to a frontier
     provider rather than accepting a wrong local answer as ``ok``.
     """
+    if (fly_runner.is_merops_role(role or skill)
+            or fly_runner.is_merops_role(skill)) and (
+                (role is not None and role != "merops") or skill != "merops"):
+        return SkillResult(
+            skill, False, None, "", "",
+            error="fly runner refused: merops role name must be exact; nothing was launched",
+            provider=provider, fly_nothing_launched=True,
+        )
     model = model_tiering.validate_model_selector(model)
     _role = (role or skill).lower()
     # One id per dispatch attempt: it ties the tier ledger's start row to its
@@ -5473,7 +5481,15 @@ async def run_skill(
     (every call site that predates this) leaves routing and model selection
     exactly as before.
     """
-    if (role or skill).lower() == "merops":
+    if (fly_runner.is_merops_role(role or skill)
+            or fly_runner.is_merops_role(skill)) and (
+                (role is not None and role != "merops") or skill != "merops"):
+        return SkillResult(
+            skill, False, None, "", "",
+            error="fly runner refused: merops role name must be exact; nothing was launched",
+            provider=provider, fly_nothing_launched=True,
+        )
+    if fly_runner.is_merops_role(role or skill):
         runner = "fly"
     model = model_tiering.validate_model_selector(model)
     if cloud_only.enabled() and not fly_runner.wants_fly(

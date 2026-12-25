@@ -829,6 +829,25 @@ def test_merops_is_default_off_and_refuses_to_launch(logins):
         _build_as(logins, "merops", MEROPS_TOOLS)
 
 
+@pytest.mark.parametrize("role", ["Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
+def test_merops_alias_cannot_build_a_less_confined_job(logins, monkeypatch, role):
+    monkeypatch.setenv(SWITCH, "merops")
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops role name"):
+        _build_as(logins, role, MEROPS_TOOLS)
+
+
+@pytest.mark.parametrize("role", ["Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
+def test_direct_merops_launch_rejects_an_alias_before_local_spawn(seam, role):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "merops", "research", role=role, provider="claude", runner="local"))
+    assert not result.ok
+    assert result.fly_nothing_launched
+    assert "merops role name must be exact" in result.error
+    assert spawned == []
+
+
 @pytest.mark.parametrize("tools", [None, [], ["WebSearch"],
                                    ["WebSearch", NEO + "store"],
                                    [*MEROPS_TOOLS, "Bash"]])
@@ -860,9 +879,23 @@ def test_merops_cannot_ship_any_write_tool(logins, monkeypatch, name):
     assert NEO + name not in _value(job.argv, "--allowed-tools").split(",")
 
 
+def test_merops_proxy_refuses_a_write_before_signing(logins, monkeypatch):
+    from test_fly_neotoma_proxy import _in_memory_mcp_request
+
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", [*MEROPS_TOOLS, NEO + "store"])
+    body = (b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+            b'"params":{"name":"store","arguments":{}}}')
+    status, _, signatures, forwarded = _in_memory_mcp_request(
+        body, job.neotoma_tool_allowlist)
+    assert status == 403
+    assert signatures == [] and forwarded == []
+
+
 @pytest.mark.parametrize("failure", ["configuration", "launch"])
+@pytest.mark.parametrize("role", ["merops", "Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
 def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
-        fly_env, seam, monkeypatch, failure):  # fmt: skip
+        fly_env, seam, monkeypatch, failure, role):  # fmt: skip
     """The public dispatch path must not use the Mac after a Fly refusal."""
     spawned, fake_exec = seam
     monkeypatch.setattr(
@@ -882,8 +915,8 @@ def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
 
     monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     key = _valid_role_jwk()
-    key["sub"] = "merops@ateles-swarm"
-    (fly_env / "keys" / "merops.jwk.json").write_text(json.dumps(key))
+    key["sub"] = f"{role}@ateles-swarm"
+    (fly_env / "keys" / f"{role}.jwk.json").write_text(json.dumps(key))
     skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "merops"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text("# merops\n")
@@ -909,14 +942,29 @@ def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
         monkeypatch.setenv(SWITCH, "merops")
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner.run_skill(
-            "merops", "research", role="merops", provider="claude",
+            "merops", "research", role=role, provider="claude",
             runner="local", repository="owner/repo",
         ))
     assert not result.ok
     assert "fly runner refused" in result.error
-    assert len(attempted) == (1 if failure == "launch" else 0)
+    assert len(attempted) == (1 if failure == "launch" and role == "merops" else 0)
     assert spawned == []
-    assert mcp_paths and all(path and not Path(path).exists() for path in mcp_paths)
+    if role == "merops":
+        assert mcp_paths
+    assert all(path and not Path(path).exists() for path in mcp_paths)
+
+
+def test_merops_proposal_defines_unreadable_task_and_no_sources_outcomes():
+    proposal = (_DAEMON_DIR.parent.parent.parent / "docs" / "proposals"
+                / "merops_open_web_research.md").read_text()
+    prompt = proposal.split("## Prompt\n", 1)[1].split("## Operator activation", 1)[0]
+    prompt = " ".join(prompt.split())
+    assert "If the requesting task is missing or unreadable, refuse before any search" in prompt
+    assert "one-line reason" in prompt
+    assert "no suitable sources found" in prompt
+    assert all(field in prompt for field in (
+        "`requesting_task_id`", "`queries_tried`", "`date_checked`",
+        "`findings: []`", "`sources: []`", "`uncertainty`"))
 
 
 @pytest.mark.parametrize("value", [

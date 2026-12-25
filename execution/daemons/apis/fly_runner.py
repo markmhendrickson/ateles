@@ -52,6 +52,7 @@ import socket
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -2621,6 +2622,12 @@ _CLOUD_NEOTOMA_PREFIX = f"mcp__{CODEX_NEOTOMA_SERVER}__"
 _CLOUD_NEOTOMA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
+def is_merops_role(value: object) -> bool:
+    """Recognize alternate spellings so they cannot escape Merops's Fly gate."""
+    return (isinstance(value, str)
+            and unicodedata.normalize("NFKC", value).strip().casefold() == "merops")
+
+
 def cloud_web_neotoma_reads_roles() -> frozenset[str]:
     """The roles the operator named for the web-with-reads class. Fails closed:
     one malformed entry makes the whole value name nobody."""
@@ -3068,6 +3075,8 @@ def build_job(
     fallback)."""
     from skill_runner import neotoma_token_env_name
 
+    if is_merops_role(role) and role != "merops":
+        raise FlyConfigInvalid("merops role name must be exact; nothing was launched")
     config = config or FlyConfig.from_env()
     missing = config.missing()
     if missing:
