@@ -1,12 +1,16 @@
 """Customer-reply send with injected adapter and ledger.
 
-The mapping ledger is keyed by ``(draft_id, draft_version)``. A provisional
-unknown record prevents retry after an interrupted send. A real integration
-must provide durable, atomic ledger semantics.
+The mapping ledger is keyed by ``(draft_id, draft_version)``. Its ``setdefault``
+must atomically create the provisional unknown record or return the existing
+record. A real integration must provide durable, atomic claim semantics.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
+from hashlib import sha256
+from hmac import compare_digest
+import json
 from typing import Protocol
 
 
@@ -14,6 +18,48 @@ class MailAdapter(Protocol):
     def send(self, message: object) -> str | None: ...
 
     def read_back(self, provider_id: str) -> dict | None: ...
+
+
+def _approved_message_snapshot(message: object) -> tuple[str, dict] | None:
+    if not isinstance(message, dict) or not isinstance(message.get("body"), str):
+        return None
+    recipients = message.get("to")
+    if not (isinstance(recipients, str) or
+            isinstance(recipients, list) and all(isinstance(item, str)
+                                                 for item in recipients)):
+        return None
+    try:
+        content = json.dumps(message, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    return sha256(content).hexdigest(), json.loads(content)
+
+
+def _valid_time(value: object) -> bool:
+    if not isinstance(value, str) or "T" not in value:
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_record(record: object, key: tuple) -> bool:
+    if not isinstance(record, dict) or record.get("key") != key:
+        return False
+    result = record.get("result")
+    reason = record.get("reason_category")
+    time = record.get("time")
+    if result == "sent":
+        return reason is None and _valid_time(time)
+    if result == "not_sent":
+        return (reason in ("adapter_refused", "provider_refused") and
+                (time is None or _valid_time(time)))
+    if result == "unknown":
+        return reason in ("send_unknown", "read_back_unknown") and time is None
+    return False
 
 
 def _confirmation(record: dict, policy: dict) -> str:
@@ -55,29 +101,29 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
         return _response({"result": "not_sent", "reason_category": "approval_mismatch",
                           "time": None}, policy)
 
+    approved_hash = approval_decision.get("content_hash")
+    snapshot = _approved_message_snapshot(draft.get("message"))
+    if (not isinstance(approved_hash, str) or snapshot is None or
+            not compare_digest(approved_hash, snapshot[0])):
+        return _response({"result": "not_sent", "reason_category": "content_mismatch",
+                          "time": None}, policy)
+
     key = (draft_id, version)
-    if key in ledger:
-        prior = ledger[key]
-        if (not isinstance(prior, dict) or prior.get("key") != key or
-                prior.get("result") not in ("sent", "not_sent", "unknown") or
-                "reason_category" not in prior or "time" not in prior or
-                prior["reason_category"] not in
-                (None, "adapter_refused", "provider_refused", "send_unknown",
-                 "read_back_unknown") or
-                (prior["result"] == "sent" and not isinstance(prior["time"], str))):
+    # A failed claim prevents any adapter call. An interrupted or failed final
+    # write leaves the claimed unknown record in place.
+    record = {"draft_id": draft_id, "draft_version": version, "key": key,
+              "provider_id": None, "result": "unknown", "time": None,
+              "reason_category": "send_unknown"}
+    claim = record.copy()
+    prior = ledger.setdefault(key, claim)
+    if prior is not claim:
+        if not _valid_record(prior, key):
             return _response({"result": "unknown", "reason_category": "ledger_unknown",
                               "time": None}, policy)
         return _response(prior, policy)
 
-    # Reserve before the irreversible operation. Failure here propagates and
-    # prevents any adapter call. An interrupted or failed final write stays unknown.
-    record = {"draft_id": draft_id, "draft_version": version, "key": key,
-              "provider_id": None, "result": "unknown", "time": None,
-              "reason_category": "send_unknown"}
-    ledger[key] = record.copy()
-
     try:
-        provider_id = adapter.send(draft["message"])
+        provider_id = adapter.send(snapshot[1])
     except Exception:
         return _response(record, policy)
 

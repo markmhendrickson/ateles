@@ -1,6 +1,10 @@
 """Isolated customer-reply send tests; all mail and ledger state is in memory."""
 
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+from threading import Barrier
 
 import pytest
 
@@ -18,7 +22,10 @@ LANGUAGE_TABLE = {
 }
 DRAFT = {"draft_id": "draft-a", "draft_version": 3,
          "message": {"to": "staff-a@example.test", "body": "Fictitious reply."}}
-APPROVAL = {"kind": "approve", "draft_id": "draft-a", "draft_version": 3}
+APPROVAL = {"kind": "approve", "draft_id": "draft-a", "draft_version": 3,
+            "content_hash": sha256(json.dumps(DRAFT["message"], sort_keys=True,
+                                               separators=(",", ":"), ensure_ascii=False
+                                               ).encode("utf-8")).hexdigest()}
 
 
 class FakeMailAdapter:
@@ -86,6 +93,45 @@ def test_only_exact_approved_draft_sends(approval):
     assert adapter.sends == []
 
 
+@pytest.mark.parametrize("message", [
+    {**DRAFT["message"], "body": "Different reply."},
+    {**DRAFT["message"], "to": "staff-b@example.test"},
+])
+def test_changed_content_with_same_id_and_version_never_sends(message):
+    adapter = FakeMailAdapter()
+    changed = {**DRAFT, "message": message}
+    result = run(adapter=adapter, draft=changed)
+    assert result["result"] == "not_sent"
+    assert result["reason_category"] == "content_mismatch"
+    assert adapter.sends == []
+
+
+def test_approval_without_content_hash_never_sends():
+    adapter = FakeMailAdapter()
+    approval = {key: value for key, value in APPROVAL.items() if key != "content_hash"}
+    result = run(adapter=adapter, approval=approval)
+    assert result["reason_category"] == "content_mismatch"
+    assert adapter.sends == []
+
+
+def test_send_uses_approved_message_snapshot():
+    draft = {**DRAFT, "message": DRAFT["message"].copy()}
+
+    class MutatingLedger(dict):
+        def __setitem__(self, key, value):
+            draft["message"]["body"] = "Changed after approval check."
+            return super().__setitem__(key, value)
+
+        def setdefault(self, key, value):
+            draft["message"]["body"] = "Changed after approval check."
+            return super().setdefault(key, value)
+
+    adapter = FakeMailAdapter()
+    result = run(adapter=adapter, draft=draft, ledger=MutatingLedger())
+    assert result["result"] == "sent"
+    assert adapter.sends == [DRAFT["message"]]
+
+
 def test_read_back_confirms_send_and_ledger_precedes_confirmation():
     class ObservedLedger(dict):
         def __setitem__(self, key, value):
@@ -129,13 +175,45 @@ def test_confirmation_is_built_after_final_ledger_write(monkeypatch):
     assert run(ledger=ledger)["result"] == "sent"
 
 
-@pytest.mark.parametrize("stored", [None, "bad", {"result": "sent"}])
+VALID_RECORD = {"draft_id": "draft-a", "draft_version": 3, "key": ("draft-a", 3),
+                "provider_id": "provider-a", "result": "sent", "time": NOW.isoformat(),
+                "reason_category": None}
+
+
+@pytest.mark.parametrize("stored", [
+    None, "bad", {"result": "sent"},
+    {**VALID_RECORD, "time": "not-a-timestamp", "reason_category": "provider_refused"},
+    {**VALID_RECORD, "time": "not-a-timestamp"},
+    {**VALID_RECORD, "reason_category": "provider_refused"},
+    {**VALID_RECORD, "result": "not_sent", "reason_category": None},
+    {**VALID_RECORD, "result": "not_sent", "reason_category": "provider_refused",
+     "time": "not-a-timestamp"},
+    {**VALID_RECORD, "result": "unknown", "reason_category": "provider_refused",
+     "time": None},
+    {**VALID_RECORD, "result": "unknown", "reason_category": "send_unknown"},
+])
 def test_malformed_ledger_record_fails_closed(stored):
     adapter = FakeMailAdapter()
     result = run(adapter=adapter, ledger={("draft-a", 3): stored})
     assert result["result"] == "unknown"
     assert result["do_not_resend"] is True
     assert adapter.sends == []
+
+
+def test_concurrent_calls_claim_one_key_before_send():
+    barrier = Barrier(2)
+
+    class RacingLedger(dict):
+        def __contains__(self, key):
+            present = super().__contains__(key)
+            barrier.wait(timeout=5)
+            return present
+
+    adapter, ledger = FakeMailAdapter(), RacingLedger()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: run(adapter=adapter, ledger=ledger), range(2)))
+    assert len(adapter.sends) == 1
+    assert {result["result"] for result in results} <= {"sent", "unknown"}
 
 
 @pytest.mark.parametrize("mode,expected,reason", [
@@ -178,7 +256,7 @@ def test_ledger_reservation_blocks_retry_after_interruption():
 
 def test_failed_reservation_prevents_send():
     class BrokenLedger(dict):
-        def __setitem__(self, key, value):
+        def setdefault(self, key, value):
             raise OSError("write failed")
 
     adapter = FakeMailAdapter()
