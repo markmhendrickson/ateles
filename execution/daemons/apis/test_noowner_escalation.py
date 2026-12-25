@@ -549,10 +549,10 @@ def _conditional_writes(monkeypatch, status_write, reason_write=None, readback=N
     return writes
 
 
-def _alert(n, eid):
-    """The one 'ownership unknown' alert for the task, and no other page about it."""
+def _alert(n, eid, expected="ownership unknown"):
+    """The one alert for the task, and no other page about it."""
     about = [m for m in n.sent if eid in m]
-    assert len(about) == 1 and "ownership unknown" in about[0], n.sent
+    assert len(about) == 1 and expected in about[0], n.sent
     return about[0]
 
 
@@ -1308,8 +1308,8 @@ def test_pr_correction_and_build_released_still_honor_a_session_assignee(_world,
 
 # ── every field the routing decision reads is validated at the decision point ─
 # An unrecognised status, or a malformed / not-well-formed value of any field the
-# decision reads, makes ownership UNKNOWN: no routing write, no execution, no
-# ledger entry, and the one ownership-unknown alert.
+# decision reads, holds dispatch: no routing write, no execution, no ledger entry,
+# and one alert. Only genuinely unknown ownership uses the ownership-unknown wording.
 
 
 class _ReachedRouting(Exception):
@@ -1333,19 +1333,20 @@ def _assigned(**fields):
             "tags": [], **fields}
 
 
-def _assert_refused(writes, n, eid, phrase):
+def _assert_refused(writes, n, eid, phrase, *, expected_alert="ownership unknown"):
     assert writes == [], "a routing write landed on an unknown decision"
-    assert phrase in _alert(n, eid)
+    assert phrase in _alert(n, eid, expected_alert)
     _ledger_untouched()
 
 
 @pytest.mark.parametrize("status", ["banana", "", " ", "queued!", "pending-ish",
                                     "waiting", "in_progress"])
-def test_unrecognised_status_is_unknown_and_never_routed(monkeypatch, status):
+def test_unrecognised_status_holds_dispatch_and_never_routes(monkeypatch, status):
     writes = _refusal_harness(monkeypatch)
     n = _Notifier()
     _dispatch("ent_unrec_status", _assigned(status=status), n)
-    _assert_refused(writes, n, "ent_unrec_status", "task status is unrecognised")
+    _assert_refused(writes, n, "ent_unrec_status", "task status is unrecognised",
+                    expected_alert="Dispatch is held for this task; reconcile its status.")
     assert repr(status[:80]) in n.sent[0]
     assert n.details[0][0] == apis.Priority.WARN
 
@@ -1478,12 +1479,14 @@ def test_recognised_terminal_status_is_left_alone_as_before(monkeypatch, status)
     _ledger_untouched()
 
 
-def test_unrecognised_status_on_prewrite_reread_is_unknown(monkeypatch):
+def test_unrecognised_status_on_prewrite_reread_holds_dispatch(monkeypatch):
     writes = _unreadable_reread(monkeypatch, ({"status": "banana", "tags": []}, "v1"))
     n = _Notifier()
     _dispatch("ent_unrec_reread", {"title": "Unknown work", "tags": []}, n)
     assert writes == []
-    assert "'banana'" in _alert(n, "ent_unrec_reread")
+    assert "'banana'" in _alert(
+        n, "ent_unrec_reread", "Dispatch is held for this task; reconcile its status."
+    )
     assert n.details[0][0] == apis.Priority.WARN
     _ledger_untouched()
 

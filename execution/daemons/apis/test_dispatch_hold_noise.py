@@ -214,14 +214,15 @@ def test_other_recognised_status_is_not_left_as_filed(world, status):
 
 
 @pytest.mark.parametrize("status", ["bogus_status", "approved", "ready"])
-def test_unrecognised_status_is_ownership_unknown(world, status):
+def test_unrecognised_status_holds_dispatch(world, status):
     # A status no lifecycle mapping recognises must not reach a routing write
     # or the gate: the transition helper treats an unknown origin as
-    # permissive. The decision is unknown and alerted instead.
+    # permissive. Dispatch is held and the status is reported instead.
     notifier = _run(_guessed(status=status))
     assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
-    assert len(notifier.sent) == 1 and "ownership unknown" in notifier.sent[0]
+    assert len(notifier.sent) == 1
     assert "status is unrecognised" in notifier.sent[0]
+    assert "Dispatch is held for this task; reconcile its status." in notifier.sent[0]
 
 
 def test_guessed_owner_with_effect_action_inferred_from_text_still_holds(world):
