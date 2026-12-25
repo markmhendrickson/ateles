@@ -1,0 +1,140 @@
+"""A dead Fly queue waiter is reported, never relaunched."""
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import fly_queue_report as report
+import fly_runner
+
+
+RUN = "fly-0123456789abcdef"
+TASK = "ent_task"
+
+
+class Notices:
+    def __init__(self):
+        self.messages = []
+        self.keys = set()
+
+    def send(self, message, *, dedupe_key, **_):
+        if dedupe_key not in self.keys:
+            self.messages.append(message)
+            self.keys.add(dedupe_key)
+        return True
+
+    def release_dedupe(self, key):
+        self.keys.discard(key)
+
+
+def _setup(monkeypatch, *, dead=True, active=False, complete=True):
+    notes = {"value": "", "version": "v1", "writes": 0}
+    owner = {"id": "owner", "pid": 999999, "start": "1", "host": "test", "heartbeat": 1}
+    row = {"provider": "codex", "task_id": TASK, "owner": "owner",
+           "entered_at": 1, "updated_at": 1, "review": False}
+
+    class Ledger:
+        path = Path(__file__)
+
+        def __init__(self, _):
+            pass
+
+        def snapshot(self):
+            return {"owners": {"owner": owner}, "queue_waiters": {RUN: row}}
+
+    async def collect(_):
+        return {"complete": complete,
+                "machines": [{"run_id": RUN if active else None, "job_run_id": None}]}
+
+    def read(_):
+        return {"notes": notes["value"]}, notes["version"]
+
+    def write(_, field, value, *, expected_version, **_kw):
+        assert field == "notes" and expected_version == notes["version"]
+        notes["value"] = value
+        notes["version"] = "v2"
+        notes["writes"] += 1
+        return type("Write", (), {"ok": True})()
+
+    monkeypatch.setattr(report.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(report.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=Path(__file__)))
+    monkeypatch.setattr(report.fly_runner, "owner_provably_dead", lambda _: dead)
+    monkeypatch.setattr(report.fly_machine_status, "collect", collect)
+    monkeypatch.setattr(report.fly_machine_status, "_check_envelope", lambda _: None)
+    monkeypatch.setattr(report, "fetch_task_snapshot_and_version", read)
+    monkeypatch.setattr(report, "set_task_field_if_version", write)
+    return notes
+
+
+def test_dead_waiter_gets_one_dated_note_and_one_alert(monkeypatch):
+    notes = _setup(monkeypatch)
+    notices = Notices()
+    asyncio.run(report.report_dead_waiters(notices))
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 1
+    assert notes["value"].startswith("20")
+    assert report.PREFIX + f"waiter {RUN}: owner process is dead" in notes["value"]
+    assert len(notices.messages) == 1 and TASK in notices.messages[0]
+
+
+def test_live_owner_is_ignored(monkeypatch):
+    notes = _setup(monkeypatch, dead=False)
+    notices = Notices()
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 0 and notices.messages == []
+
+
+def test_machine_run_gets_in_flight_note_without_alert(monkeypatch):
+    notes = _setup(monkeypatch, active=True)
+    notices = Notices()
+    asyncio.run(report.report_dead_waiters(notices))
+    assert "a run is in flight, so it was not re-queued" in notes["value"]
+    assert notices.messages == []
+
+
+def test_incomplete_machine_read_blocks_all_task_notes(monkeypatch):
+    notes = _setup(monkeypatch, complete=False)
+    notices = Notices()
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 0
+    assert len(notices.messages) == 1 and "unknown" in notices.messages[0]
+
+
+def test_unreadable_ledger_blocks_all_task_notes(monkeypatch):
+    notes = _setup(monkeypatch)
+    notices = Notices()
+
+    def unreadable(_):
+        raise fly_runner.FlyLedgerError("unreadable")
+
+    monkeypatch.setattr(report.fly_runner, "FlyLedger", unreadable)
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 0
+    assert len(notices.messages) == 1 and "unknown" in notices.messages[0]
+
+
+def test_reporter_has_no_delivery_or_dispatch_calls():
+    source = Path(report.__file__).read_text()
+    assert "run_fly_delivery(" not in source
+    assert "dispatch_task(" not in source
+
+
+def test_report_scheduled_in_cloud_only_mode():
+    source = (Path(__file__).parent / "apis.py").read_text()
+    sweep = source.split("    async def fly_queue_report_sweep() -> None:", 1)[1]
+    sweep = sweep.split("    # 7.", 1)[0]
+    assert "cloud_only.skip_catch_up" not in sweep
+    assert "await fly_queue_report.report_dead_waiters(notifier)" in sweep
+    assert "await asyncio.sleep(_RECOVERY_INTERVAL_S)" in sweep
+    assert "        fly_queue_report_sweep()," in source
+
+
+def test_ledger_keeps_stale_waiter_and_its_owner(tmp_path, monkeypatch):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json",
+                                  owner=fly_runner.this_process_owner("former"))
+    ledger.queue_enter(RUN, "codex", TASK, "former", 1)
+    ledger.owner = fly_runner.this_process_owner("current")
+    ledger.queue_enter("fly-1111111111111111", "codex", TASK, "current", 1300)
+    doc = ledger.snapshot()
+    assert RUN in doc["queue_waiters"] and "former" in doc["owners"]

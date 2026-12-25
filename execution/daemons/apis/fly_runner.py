@@ -1219,9 +1219,10 @@ class FlyLedger:
         if self.owner is not None:
             owners = data["owners"]
             owners[self.owner["id"]] = {**self.owner, "heartbeat": self._clock()}
-            # Keep the map small: drop owners that hold nothing any more.
+            # A queued waiter still needs its owner record after a restart.
             holding = {e["owner"] for e in data["in_flight"].values()
                        if isinstance(e, dict) and isinstance(e.get("owner"), str)}
+            holding.update(row["owner"] for row in data.get("queue_waiters", {}).values())
             for oid in [o for o in owners if o not in holding and o != self.owner["id"]]:
                 del owners[oid]
         try:
@@ -1459,8 +1460,7 @@ class FlyLedger:
         """Record a waiter before it begins competing for a login machine."""
         with self._locked():
             snap = self._snapshot(self._clock())
-            waiters = {rid: row for rid, row in snap.queue_waiters.items()
-                       if now - row["updated_at"] <= 1200}
+            waiters = dict(snap.queue_waiters)
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
                                "entered_at": now, "updated_at": now, "review": review}
             doc = snap.document()

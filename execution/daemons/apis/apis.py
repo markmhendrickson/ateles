@@ -695,6 +695,7 @@ import github_gateway  # noqa: E402
 import audit_queue  # noqa: E402
 
 import build_delivery  # noqa: E402
+import fly_queue_report  # noqa: E402
 import cloud_only  # noqa: E402
 import model_tiering  # noqa: E402
 import producer_confidence  # noqa: E402
@@ -8231,6 +8232,16 @@ async def main() -> None:
                           type(exc).__name__)
             await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
+    async def fly_queue_report_sweep() -> None:
+        # Reporting stays active in cloud-only mode; this never dispatches work.
+        while True:
+            try:
+                await fly_queue_report.report_dead_waiters(notifier)
+            except Exception as exc:  # noqa: BLE001 — preserve the dispatcher loop
+                log.error("[%s] Fly queue report failed (%s)", DAEMON_NAME,
+                          type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
+
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`
     #    work left mid-flight by a restart, but the GitHub issue pipeline
     #    creates no task entity, so it was invisible to that sweeper — a
@@ -8417,6 +8428,7 @@ async def main() -> None:
         reconciler.run(reconcile_dispatch),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
+        fly_queue_report_sweep(),
         resume_sweep(),
         labelled_panel_sweep(),
         clear_closed_issue_markers_sweep(),
