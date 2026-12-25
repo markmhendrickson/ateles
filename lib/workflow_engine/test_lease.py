@@ -95,6 +95,20 @@ def test_expiry_renewal_return_and_no_lapse_write_wm7_wm8_wm9():
     assert client.read_lease("task-1").returned_at == edge.expires_at
 
 
+@pytest.mark.parametrize("invalid_ttl", [timedelta(0), timedelta(microseconds=-1)])
+def test_claim_and_renew_reject_nonpositive_ttl_without_writing_lease(invalid_ttl):
+    client = record()
+    with pytest.raises(ValueError):
+        claim(client, writer(client), "task-1", "mine", NOW, invalid_ttl)
+    assert client.lease_write_count == 0
+
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    writes = client.lease_write_count
+    with pytest.raises(ValueError):
+        renew(client, writer(client), "task-1", "mine", NOW, invalid_ttl)
+    assert client.lease_write_count == writes
+
+
 def test_assignment_does_not_create_lease_and_restricts_claim_wm4_wm15():
     client = record(assigned_to="mine")
     assert read_state(client, "task-1", NOW) is None
