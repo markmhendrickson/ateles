@@ -9,10 +9,12 @@ are supplied by the host; this file never persists them.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
+import re
+import statistics
 import sys
 import tempfile
-import statistics
 import urllib.parse
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -46,10 +48,29 @@ def metric_request(method, path, body=None, **kwargs):
 
 
 def assert_prod_target() -> None:
-    host = (urllib.parse.urlparse(neotoma_http.base_url()).hostname or "").lower()
-    if not host or host in {"localhost", "127.0.0.1", "::1"} or set(host.split(".")) & {
-        "dev", "staging", "stage", "test", "qa", "sandbox", "preview", "local"
-    }:
+    approved = os.environ.get("NEOTOMA_PROD_BASE_URL", "")
+    target = os.environ.get("NEOTOMA_BASE_URL", "")
+    neotoma_http.base_url()  # validate the transport setting before considering credentials
+    def origin(value: str) -> tuple[str, str, int]:
+        parsed = urllib.parse.urlsplit(value)
+        host = parsed.hostname or ""
+        if (not value or value != value.strip() or parsed.scheme != "https" or
+                not host or parsed.username is not None or parsed.password is not None or
+                parsed.path or parsed.query or parsed.fragment or
+                not host.isascii() or host.endswith(".") or "%" in parsed.netloc or
+                parsed.netloc != host and parsed.netloc != f"{host}:{parsed.port or 443}"):
+            raise ValueError("non-production Neotoma target")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("non-production Neotoma target")
+        if (host == "localhost" or "." not in host or host.rsplit(".", 1)[-1].isdigit() or
+                any(not part or not part.replace("-", "").isalnum() for part in host.split("."))):
+            raise ValueError("non-production Neotoma target")
+        return parsed.scheme, host, parsed.port or 443
+    if origin(target) != origin(approved) or target != approved:
         raise ValueError("non-production Neotoma target")
     neotoma_http.bearer_token()
 
@@ -83,12 +104,17 @@ def summary(readings: list[dict[str, Any]], *, now: datetime, repos: list[str],
         rows = by_key.get((metric, artifact), [])
         by_end = {r["window_end"]: r for r in rows if r.get("status") == "ok"}
         pool = [r for r in rows if r.get("status") == "ok" and
+                ((r.get("detail") or {}).get("definition_version") or "1") == definitions.definition_version(metric) and
                 weekly.parse_ts(latest) - timedelta(weeks=4) < weekly.parse_ts(r["window_end"]) <= weekly.parse_ts(latest)]
         newest = max((r["window_end"] for r in rows), default=None)
         if newest and newest < latest:
             stale.append(f"{metric} ({artifact}; newest {newest})")
         def shown(row):
-            return f"{row['value']:g}" if row else "not measured yet"
+            if not row:
+                return "not measured yet"
+            version = (row.get("detail") or {}).get("definition_version") or "1"
+            label = f" [definition v{version}]" if version != definitions.definition_version(metric) else ""
+            return f"{row['value']:g}{label}"
         pooled = pool_value(metric, pool)
         pool_text = f"{pooled:g} ({len(pool)}/4 weeks)" if pooled is not None else "not measured yet"
         lines.append(f"| {metric} | {artifact} | {shown(by_end.get(latest))} | "
@@ -193,8 +219,34 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repos = args.repo or repo_baseline.env_list("METRICS_REPOS")
     logins = {x.lower() for x in (args.swarm_login or repo_baseline.env_list("METRICS_SWARM_LOGINS"))}
+    missing = [name for name, value in (("METRICS_NPM_PACKAGE", args.npm_package),
+               ("METRICS_REPOS", repos), ("METRICS_SWARM_ARTIFACT", args.swarm_artifact),
+               ("METRICS_SWARM_LOGINS", logins),
+               ("NEOTOMA_PROD_BASE_URL", os.environ.get("NEOTOMA_PROD_BASE_URL")),
+               ("NEOTOMA_BASE_URL", os.environ.get("NEOTOMA_BASE_URL"))) if not value]
+    invalid = []
+    if args.npm_package and not repo_baseline.PACKAGE_RE.fullmatch(args.npm_package):
+        invalid.append("METRICS_NPM_PACKAGE (npm package format)")
+    if repos and any(not repo_baseline.REPO_RE.fullmatch(repo) for repo in repos):
+        invalid.append("METRICS_REPOS (owner/repository format)")
+    if logins and any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?", login)
+                      for login in logins):
+        invalid.append("METRICS_SWARM_LOGINS (GitHub login format)")
+    if missing or invalid:
+        print("KPI weekly configuration failed: " +
+              ("missing " + ", ".join(missing) + "; " if missing else "") +
+              ("invalid " + ", ".join(invalid) + "; " if invalid else "") +
+              "update the host's materialized daemon environment as described in "
+              "execution/daemons/kpi-weekly/install.sh", file=sys.stderr)
+        return 1
     try:
         assert_prod_target()
+    except (ValueError, neotoma_http.NeotomaConfigError):
+        print("KPI weekly configuration failed: invalid NEOTOMA_BASE_URL or NEOTOMA_PROD_BASE_URL "
+              "(production origin); update the host's materialized daemon environment as described in "
+              "execution/daemons/kpi-weekly/install.sh", file=sys.stderr)
+        return 1
+    try:
         run(now=datetime.now(timezone.utc), package=args.npm_package, repos=repos,
             swarm_artifact=args.swarm_artifact, swarm_logins=logins, cache_dir=args.cache_dir)
     except Exception as exc:  # noqa: BLE001 - report type only, never a response or credential

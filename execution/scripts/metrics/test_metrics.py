@@ -280,9 +280,9 @@ def test_decisions_count_answered_at_not_checkpoint_approvals():
 
 
 def test_review_heads_require_verdict_comments():
-    comments = [{"body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
-                {"body": "<!-- review:qa commit=1234567 -->"}]
-    assert ops.parse_verdict_heads(comments) == ["abcdef0"]
+    comments = [{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=1234567 -->"}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["abcdef0"]
 
 
 def test_review_rounds_weekly_counts_unreviewed_separately():
@@ -381,11 +381,12 @@ def s3p(rows, **kw):
     return [r for r in ops.build_readings(**base) if r["metric_ref"] == "S3p_operator_intervention_proxy"]
 
 
-def test_s3p_empty_leading_weeks_have_no_reading():
+def test_s3p_empty_leading_weeks_are_measured_zero():
     rows = [cp("c1", "2026-10-07T10:00:00Z", "answered")]
     readings = s3p(rows, first_week=datetime(2026, 8, 3, tzinfo=UTC))  # 9 weeks before the first record
-    assert [r["window_end"] for r in readings] == ["2026-10-12T00:00:00Z"]
-    assert readings[0]["value"] == 1.0
+    assert len(readings) == 10
+    assert all(r["value"] == 0 for r in readings[:-1])
+    assert readings[-1]["value"] == 1.0
 
 
 def test_s3p_uses_answered_at_not_checkpoint_status():
@@ -403,11 +404,11 @@ def test_s3p_missing_answered_at_is_reported():
 def test_s3p_automatic_holds_do_not_contribute():
     checkpoint = {"entity_id": "hold", "observed_at": "2026-10-07T00:00:00Z",
                   "fields": {"status": "approved_via_auto_build"}}
-    assert s3p([], checkpoint_rows=[checkpoint], first_week=datetime(2026, 10, 5, tzinfo=UTC)) == []
+    assert s3p([], checkpoint_rows=[checkpoint], first_week=datetime(2026, 10, 5, tzinfo=UTC))[0]["value"] == 0
 
 
-def test_s3p_without_any_checkpoint_rows_has_no_reading_rather_than_zeros():
-    assert s3p([], first_week=datetime(2026, 6, 15, tzinfo=UTC)) == []
+def test_s3p_complete_empty_feed_has_zero_readings():
+    assert all(r["value"] == 0 for r in s3p([], first_week=datetime(2026, 6, 15, tzinfo=UTC)))
 
 
 def test_s3p_untimed_only_is_not_silent_zero():
@@ -786,22 +787,77 @@ def test_task_history_short_read_refused():
         neotoma_io.fetch_entity_observations("e", ("status",), requester=srv)
 
 
+@pytest.mark.parametrize("mode", ["changed_total", "duplicate", "repeated_page"])
+def test_entity_history_refuses_unstable_pages(mode):
+    one = {"id": "ob-1", "observed_at": "2026-10-06T00:00:00Z", "fields": {"status": "open"}}
+    two = {"id": "ob-2", "observed_at": "2026-10-07T00:00:00Z", "fields": {"status": "done"}}
+    def srv(method, path, body=None):
+        if "offset=0" in path:
+            return {"observations": [one], "total": 2}
+        if mode == "changed_total":
+            return {"observations": [two], "total": 3}
+        return {"observations": [one], "total": 2}
+    with pytest.raises(neotoma_io.ReadLimitError, match="total changed|duplicate"):
+        neotoma_io.fetch_entity_observations("e", ("status",), page=1, requester=srv, pause=0)
+
+
+def test_untrusted_verdict_marker_is_not_a_reviewed_head():
+    marker = "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"
+    comments = [{"user": {"login": "someone-else"}, "body": marker},
+                {"user": {"login": "review-agent[bot]"}, "body": marker.replace("abcdef0", "1234567")}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["1234567"]
+
+
+def test_trusted_review_logins_come_from_app_configuration(monkeypatch):
+    monkeypatch.setattr(ops.github_app_token, "bot_login", lambda: "shared-review[bot]")
+    monkeypatch.setattr(ops.github_app_token, "reviewer_lenses_in_scope", lambda: ["qa"])
+    monkeypatch.setattr(ops.github_app_token, "identity_configured", lambda identity: True)
+    monkeypatch.setattr(ops.github_app_token, "identity_bot_login", lambda identity: "qa-review[bot]")
+    assert ops.trusted_review_logins() == {"shared-review[bot]", "qa-review[bot]"}
+
+
+def test_complete_empty_decision_feed_measures_five_zero_weeks():
+    windows = weekly.weeks_back(NOW, 5)
+    rows = ops.weekly_decision_rows([], windows)
+    assert len(rows) == 5
+    assert all(r["answered"] == 0 and r["missing_answered_at"] == 0 for r in rows)
+    readings = ops.build_readings(subprocess_rows=[], task_rows=[], checkpoint_rows=[], shape_rows=[],
+                                  review_prs=[], decision_rows=[], now=NOW, swarm_artifact=SWARM,
+                                  first_week=windows[0][0])
+    zeros = [r for r in readings if r["metric_ref"] == "S3p_operator_intervention_proxy"]
+    assert len(zeros) == 5 and all(r["value"] == 0 and r["status"] == "ok" for r in zeros)
+    unavailable = ops.build_readings(subprocess_rows=[], task_rows=[], checkpoint_rows=[], shape_rows=[],
+                                     review_prs=[], decision_rows=None, now=NOW, swarm_artifact=SWARM,
+                                     first_week=windows[0][0])
+    assert not any(r["metric_ref"] == "S3p_operator_intervention_proxy" for r in unavailable)
+
+
+def test_definition_versions_are_written_with_changed_readings():
+    specs = {r["metric_id"]: r for r in definitions.build_definitions()}
+    for metric in ("S3p_operator_intervention_proxy", "S4_reviewed_heads_per_pr"):
+        assert specs[metric]["query"]["definition_version"] == "2"
+        reading = weekly.make_reading(metric_id=metric, artifact="swarm:test", start=WEEK[0],
+                                      end=WEEK[1], value=1, unit="events", collector="fixture", sourced_at=NOW)
+        assert reading["detail"]["definition_version"] == "2"
+
+
 def test_verdict_comments_count_distinct_heads_not_formal_signoff():
-    comments = [{"body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
-                {"body": "<!-- review:arch commit=abcdef0 -->\n**SIGNED_OFF**"},
-                {"body": "<!-- review:qa commit=1234567 -->\n**BLOCKED**"},
+    comments = [{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:arch commit=abcdef0 -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=1234567 -->\n**BLOCKED**"},
                 {"body": "a final sign-off with no reviewed head"}]
-    assert ops.parse_verdict_heads(comments) == ["1234567", "abcdef0"]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["1234567", "abcdef0"]
 
 
-def test_review_fetch_uses_issue_comments_for_reviewed_heads():
+def test_review_fetch_uses_issue_comments_for_reviewed_heads(monkeypatch):
+    monkeypatch.setattr(ops, "trusted_review_logins", lambda: {"review-agent[bot]"})
     def fetch(url, accept="application/json"):
         if "/pulls?" in url:
             return ([{"number": 7, "updated_at": "2026-10-10T00:00:00Z",
                       "merged_at": "2026-10-09T00:00:00Z"}], {})
         if "/issues/7/comments?" in url:
-            return ([{"body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
-                     {"body": "<!-- review:arch commit=1234567 -->\n**BLOCKED**"}], {})
+            return ([{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=abcdef0 -->\n**SIGNED_OFF**"},
+                     {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:arch commit=1234567 -->\n**BLOCKED**"}], {})
         raise AssertionError(url)
     rows = ops.fetch_reviews(["o/r"], datetime(2026, 10, 5, tzinfo=UTC), [], fetch=fetch)
     assert rows[0]["review_commits"] == ["1234567", "abcdef0"]
@@ -847,14 +903,36 @@ def test_recent_fetch_keeps_all_dispatch_observations_on_shared_entity(tmp_path,
         if path == "/observations/query":
             return {"observations": [], "total": 0}
         return {"observations": [
-            {"observed_at": "2026-10-06T00:00:00Z", "fields": {"event_at": "2026-10-06T00:00:00Z", "success": "partial"}},
-            {"observed_at": "2026-10-06T00:01:00Z", "fields": {"event_at": "2026-10-06T00:01:00Z", "success": "true"}}],
+            {"observed_at": "2026-10-06T00:00:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "partial"}},
+            {"observed_at": "2026-10-06T00:01:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:01:00Z", "success": "true"}}],
             "total": 2}
     monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
     monkeypatch.setattr(neotoma_io.time, "sleep", lambda _: None)
     ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv,
                      now=datetime(2026, 10, 6, 12, tzinfo=UTC))
     assert len(neotoma_io.read_cache(tmp_path / "subprocess.jsonl")) == 2
+
+
+def test_recent_fetch_discovers_dispatch_under_non_dispatch_latest_snapshot(tmp_path, monkeypatch):
+    def srv(method, path, body=None, **_):
+        if path == "/entities/query":
+            if body["entity_type"] == "harness_event":
+                assert "snapshot_filters" not in body
+                return {"entities": [{"entity_id": "shared", "snapshot": {
+                    "event_type": "decision_shape_check", "event_at": "2026-01-01T00:00:00Z"}}], "total": 1}
+            return {"entities": [], "total": 0}
+        if path == "/observations/query":
+            return {"observations": [], "total": 0}
+        return {"observations": [
+            {"id": "old", "observed_at": "2026-10-06T00:00:00Z", "fields": {
+                "event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "true"}},
+            {"id": "latest", "observed_at": "2026-10-07T00:00:00Z", "fields": {
+                "event_type": "decision_shape_check", "event_at": "2026-10-07T00:00:00Z"}}], "total": 2}
+    monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
+    ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv,
+                     now=datetime(2026, 10, 8, tzinfo=UTC))
+    rows = neotoma_io.read_cache(tmp_path / "subprocess.jsonl")
+    assert len(rows) == 1 and rows[0]["fields"]["success"] == "true"
 
 
 def test_fetch_subprocess_and_shape_checks_page_through_every_entity():

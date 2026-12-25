@@ -102,9 +102,82 @@ def test_request_guard_rejects_non_metric_write(monkeypatch):
 
 
 def test_non_production_target_is_refused(monkeypatch):
-    monkeypatch.setattr(kpi.neotoma_http, "base_url", lambda: "https://dev.example.test")
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", "https://neotoma.example.org")
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://dev.example.test")
     with pytest.raises(ValueError, match="non-production"):
         kpi.assert_prod_target()
-    monkeypatch.setattr(kpi.neotoma_http, "base_url", lambda: "https://neotoma.example.org")
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://neotoma.example.org")
     monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: "inert-test-value")
     kpi.assert_prod_target()
+
+
+@pytest.mark.parametrize("target", [
+    "http://localhost", "https://LOCALHOST", "https://localhost.", "https://127.0.0.1",
+    "https://127.1", "https://127.0.0.2", "https://[::1]", "https://0.0.0.0",
+    "https://2130706433", "https://0177.0.0.1", "https://neotoma.example.org.",
+    "https://NEOTOMA.example.org", "https://user@neotoma.example.org",
+    "https://neotoma.example.org.evil.test", "https://%6e eotoma.example.org",
+])
+def test_prod_origin_guard_refuses_variants_before_credential(target, monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", "https://neotoma.example.org")
+    monkeypatch.setenv("NEOTOMA_BASE_URL", target)
+    monkeypatch.setattr(kpi.neotoma_http, "base_url", lambda: target)
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: pytest.fail("credential obtained"))
+    with pytest.raises(ValueError):
+        kpi.assert_prod_target()
+
+
+def test_main_keeps_all_four_allowlisted_inputs_to_collector(monkeypatch, tmp_path):
+    from lib.environment_allowlist import is_allowed_environment_name
+    configured = {"METRICS_NPM_PACKAGE": "sample-package", "METRICS_REPOS": "example/sample",
+                  "METRICS_SWARM_ARTIFACT": "swarm:sample", "METRICS_SWARM_LOGINS": "sample-agent[bot]",
+                  "NEOTOMA_BASE_URL": "https://neotoma.example.org",
+                  "NEOTOMA_PROD_BASE_URL": "https://neotoma.example.org"}
+    for name, value in configured.items():
+        assert is_allowed_environment_name(name)
+        monkeypatch.setenv(name, value)
+    seen = {}
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
+    monkeypatch.setattr(kpi, "app_fetch", lambda repos: None)
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_recent",
+                        lambda cache, cutoff, **kw: seen.update(fetch_repos=kw["repos"]))
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "load_cache", lambda _: {
+        name: [] for name in kpi.swarm_ops_baseline.STREAMS})
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "stream_fetched_at", lambda _: {})
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "build_readings",
+                        lambda **kw: seen.update(swarm_artifact=kw["swarm_artifact"]) or [])
+    monkeypatch.setattr(kpi.repo_baseline, "collect", lambda **kw: (
+        seen.update(package=kw["package"], repos=kw["repos"], logins=kw["swarm_logins"]) or
+        [row("D1_npm_downloads_weekly", "npm:sample-package", "2026-12-28T00:00:00Z", 1)]))
+    monkeypatch.setattr(kpi.neotoma_io, "query_all", lambda *a, **k: [])
+    monkeypatch.setattr(kpi.neotoma_io, "store_and_verify", lambda *a, **k: [])
+    monkeypatch.setattr(kpi, "write_summary", lambda *a: None)
+    assert kpi.main(["--cache-dir", str(tmp_path)]) == 0
+    assert seen == {"fetch_repos": ["example/sample"], "swarm_artifact": "swarm:sample",
+                    "package": "sample-package", "repos": ["example/sample"],
+                    "logins": {"sample-agent[bot]"}}
+
+
+def test_main_names_missing_and_invalid_configuration_without_values(monkeypatch, capsys):
+    for name in ("METRICS_NPM_PACKAGE", "METRICS_REPOS", "METRICS_SWARM_ARTIFACT",
+                 "METRICS_SWARM_LOGINS", "NEOTOMA_BASE_URL", "NEOTOMA_PROD_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    assert kpi.main([]) == 1
+    err = capsys.readouterr().err
+    assert all(name in err for name in ("METRICS_NPM_PACKAGE", "METRICS_REPOS", "METRICS_SWARM_ARTIFACT",
+                                        "METRICS_SWARM_LOGINS", "NEOTOMA_PROD_BASE_URL"))
+    assert "install.sh" in err and "missing" in err
+    monkeypatch.setenv("METRICS_NPM_PACKAGE", "secret bad package")
+    monkeypatch.setenv("METRICS_REPOS", "bad/repo slug")
+    assert kpi.main([]) == 1
+    err = capsys.readouterr().err
+    assert "invalid METRICS_NPM_PACKAGE" in err and "METRICS_REPOS" in err
+    assert "secret bad package" not in err and "bad/repo slug" not in err
+
+
+def test_summary_labels_previous_definition_version():
+    old = row("S3p_operator_intervention_proxy", "swarm:test", "2026-12-28T00:00:00Z", 3)
+    old["detail"] = {"definition_version": "1"}
+    doc = kpi.summary([old], now=NOW, repos=[], package="product", swarm_artifact="swarm:test")
+    assert "3 [definition v1]" in doc
+    assert "not measured yet" in doc  # old meaning does not enter the current-version pool

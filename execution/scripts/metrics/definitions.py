@@ -29,6 +29,11 @@ POOLING_LOW_VOLUME = (
 )
 POOLING_ENOUGH = "Weekly points are usable on their own; pool 4 weeks when the noise floor exceeds the expected change."
 NOISE_RULE = "F = max(2 x MAD of baseline points, minimum detectable change)"
+DEFINITION_VERSIONS = {"S3p_operator_intervention_proxy": "2", "S4_reviewed_heads_per_pr": "2"}
+
+
+def definition_version(metric_id: str) -> str:
+    return DEFINITION_VERSIONS.get(metric_id, "1")
 
 _COMMON: dict[str, Any] = {
     "cadence": "weekly",
@@ -54,8 +59,10 @@ def _spec(metric_id: str, title: str, description: str, source_system: str, arti
     if cadence:
         values["cadence"] = cadence
     values.update(
-        metric_id=metric_id, title=title, description=description, source_system=source_system,
-        artifact_kind=artifact_kind, query=query, unit=unit, polarity=polarity,
+        metric_id=metric_id, title=title,
+        description=description, source_system=source_system,
+        artifact_kind=artifact_kind, query={**query, "definition_version": definition_version(metric_id)},
+        unit=unit, polarity=polarity,
         default_for_kinds=kinds, baseline_status=baseline_status, baseline_note=baseline_note,
         collector=collector or None, leading_indicator=leading_indicator or None, pooling=pooling,
         known_positive_probe=probe,

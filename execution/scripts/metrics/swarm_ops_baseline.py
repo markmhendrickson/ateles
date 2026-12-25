@@ -47,6 +47,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from execution.scripts.metrics import neotoma_io, repo_baseline, weekly  # noqa: E402
+from lib import github_app_token  # noqa: E402
 
 COLLECTOR = "swarm_ops_baseline.py"
 # Only the fields a derivation reads are cached (the rest, such as task titles, is personal data
@@ -109,28 +110,13 @@ def fetch_recent(cache_dir: Path, since: datetime, *, requester=neotoma_io.reque
     stamp = weekly.iso(since)
     paths = cache_paths(cache_dir)
     subprocess_rows = []
-    seen_entities: set[str] = set()
-    day = since.date()
-    while day <= now.date():
-        entities = neotoma_io.query_recent("harness_event", since=None, requester=requester,
-            snapshot_filters={"event_type": {"op": "eq", "value": "subprocess"},
-                              "event_at": {"op": "contains", "value": day.isoformat()}})
-        for e in entities:
-            entity_id = e["entity_id"]
-            if entity_id in seen_entities:
-                continue
-            seen_entities.add(entity_id)
-            if (e.get("observation_count") or 1) > 1:
-                history = neotoma_io.fetch_entity_observations(entity_id, SUBPROCESS_KEEP,
-                                                               requester=requester, pause=0.1)
-                subprocess_rows.extend(r for r in history
-                                       if (r["fields"].get("event_at") or r.get("observed_at")) and
-                                       since <= weekly.parse_ts(r["fields"].get("event_at") or r["observed_at"]) <= now)
-            else:
-                subprocess_rows.append({"entity_id": entity_id, "observed_at": e.get("last_observation_at"),
-                                        "fields": neotoma_io.trim(e.get("snapshot") or {}, SUBPROCESS_KEEP)})
-        day += timedelta(days=1)
-        neotoma_io.time.sleep(neotoma_io.PAGE_PAUSE)
+    for e in neotoma_io.query_recent("harness_event", since=None, requester=requester):
+        history = neotoma_io.fetch_entity_observations(e["entity_id"], SUBPROCESS_KEEP,
+                                                       requester=requester, pause=0.1)
+        subprocess_rows.extend(r for r in history
+                               if r["fields"].get("event_type") == "subprocess" and
+                               (r["fields"].get("event_at") or r.get("observed_at")) and
+                               since <= weekly.parse_ts(r["fields"].get("event_at") or r["observed_at"]) <= now)
     observations = neotoma_io.query_recent("checkpoint_brief", since=stamp, observations=True,  # vocab-ok: live entity type until the checkpoint rename migrates
                                            page=200, requester=requester)
     checkpoint_rows = [{"entity_id": o.get("entity_id"), "observed_at": o.get("observed_at"),
@@ -198,11 +184,11 @@ def fetch_reviews(repos: list[str], cutoff: datetime, existing: list[dict[str, A
                   fetch=None) -> list[dict[str, Any]]:
     """Merged PRs since ``cutoff`` with the heads named by lens verdict comments.
 
-    Incremental: PRs already in ``existing`` are not re-read. Public GitHub API.
+    Re-read comments each time so older caches cannot retain untrusted verdict markers.
     """
     getter = fetch or repo_baseline.http_get
-    have = {(r["repo"], r["number"]) for r in existing}
-    out = list(existing)
+    trusted = trusted_review_logins()
+    out: list[dict[str, Any]] = []
     for repo in repos:
         repo_baseline.validate_repo(repo)
         url = (f"{repo_baseline.GITHUB_API}/repos/{repo}/pulls?state=closed&sort=updated"
@@ -210,23 +196,36 @@ def fetch_reviews(repos: list[str], cutoff: datetime, existing: list[dict[str, A
         for pr in repo_baseline.paginate(url, fetch=getter):
             if weekly.parse_ts(pr["updated_at"]) < cutoff:
                 break
-            if not pr.get("merged_at") or (repo, pr["number"]) in have:
+            if not pr.get("merged_at"):
                 continue
             comments = list(repo_baseline.paginate(
                 f"{repo_baseline.GITHUB_API}/repos/{repo}/issues/{pr['number']}/comments?per_page=100",
                 fetch=getter))
             out.append({"repo": repo, "number": pr["number"], "merged_at": pr["merged_at"],
-                        "review_commits": parse_verdict_heads(comments)})
+                        "review_commits": parse_verdict_heads(comments, trusted)})
     return out
 
 
-def parse_verdict_heads(comments: list[dict[str, Any]]) -> list[str]:
+def trusted_review_logins() -> set[str]:
+    """Resolve bot identities from the configured App roster; refuse an unreadable roster."""
+    logins = {github_app_token.bot_login().casefold()}
+    for lens in github_app_token.reviewer_lenses_in_scope():
+        identity = github_app_token.reviewer_identity(lens)
+        if github_app_token.identity_configured(identity):
+            logins.add(github_app_token.identity_bot_login(identity).casefold())
+    if not logins or "" in logins:
+        raise RuntimeError("review App login unavailable")
+    return logins
+
+
+def parse_verdict_heads(comments: list[dict[str, Any]], trusted_logins: set[str]) -> list[str]:
     """Distinct reviewed heads, using the approval tool's lens marker shape."""
     import re
     marker = re.compile(r"<!--\s*review:[a-z0-9_-]+\s+commit=([0-9a-f]{7,40})\s*-->", re.I)
     verdict = re.compile(r"\*\*(?:APPROVE|REQUEST_CHANGES|COMMENT|BLOCKED|SIGNED_OFF)\*\*")
     return sorted({match.group(1).lower() for comment in comments
                    if isinstance(comment.get("body"), str) and verdict.search(comment["body"])
+                   and str((comment.get("user") or {}).get("login") or "").casefold() in trusted_logins
                    for match in marker.finditer(comment["body"])})
 
 
@@ -365,9 +364,8 @@ def weekly_decision_rows(rows: list[dict[str, Any]], windows) -> list[dict[str, 
     for start, end in windows:
         count = sum(start <= at < end for at in answered)
         untimed = missing if end == last_end else 0
-        if count or untimed:
-            out.append({"start": start, "end": end, "answered": count,
-                        "missing_answered_at": untimed})
+        out.append({"start": start, "end": end, "answered": count,
+                    "missing_answered_at": untimed})
     return out
 
 
@@ -470,7 +468,7 @@ def build_readings(*, subprocess_rows, task_rows, checkpoint_rows, shape_rows, r
             detail={"tasks_done": r["n"], "first_recorded_done_excluded": r["first_recorded_done"],
                     "p90_hours": round(r["p90_hours"], 2), "by_kind": r["by_kind"]}))
 
-    for r in weekly_decision_rows(decision_rows or [], windows):
+    for r in weekly_decision_rows(decision_rows, windows) if decision_rows is not None else []:
         readings.append(mk(
             metric_id="S3p_operator_intervention_proxy", artifact=swarm_artifact, start=r["start"], end=r["end"],
             value=r["answered"], unit="events", collector=COLLECTOR,

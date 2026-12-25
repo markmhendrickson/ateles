@@ -333,6 +333,8 @@ def fetch_entity_observations(entity_id: str, keep: tuple[str, ...], *, page: in
     """Every observation of one entity (newest first), trimmed to ``keep`` fields."""
     out: list[dict[str, Any]] = []
     offset = 0
+    total_expected: int | None = None
+    seen: set[str] = set()
     quoted = urllib.parse.quote(str(entity_id), safe="")
     limit_pages = MAX_PAGES if max_pages is None else max_pages
     for _ in range(limit_pages):
@@ -341,7 +343,16 @@ def fetch_entity_observations(entity_id: str, keep: tuple[str, ...], *, page: in
         total = res.get("total")
         if not isinstance(batch, list) or not isinstance(total, int):
             raise ReadLimitError(f"entity {entity_id}: missing observations or total")
+        if total_expected is None:
+            total_expected = total
+        elif total != total_expected:
+            raise ReadLimitError(f"entity {entity_id}: total changed during observation read")
         for ob in batch:
+            identity = str(ob.get("id") or ob.get("observation_id") or
+                           (ob.get("observed_at"), json.dumps(ob.get("fields"), sort_keys=True)))
+            if identity in seen:
+                raise ReadLimitError(f"entity {entity_id}: duplicate observation")
+            seen.add(identity)
             out.append({"entity_id": entity_id, "observed_at": ob.get("observed_at"),
                         "fields": trim(ob.get("fields") or {}, keep)})
         offset += len(batch)
