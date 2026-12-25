@@ -1350,6 +1350,25 @@ def test_unrecognised_status_is_unknown_and_never_routed(monkeypatch, status):
     assert n.details[0][0] == apis.Priority.WARN
 
 
+@pytest.mark.parametrize("assigned_to", ["cicada", None], ids=["assigned", "unowned"])
+def test_unrecognised_status_alert_names_dispatch_hold(monkeypatch, assigned_to):
+    writes = _refusal_harness(monkeypatch)
+    n = _Notifier()
+    task = {"title": "Neutral task", "status": "legacy_waiting", "tags": []}
+    if assigned_to is not None:
+        task["assigned_to"] = assigned_to
+
+    _dispatch("ent_unrec_alert", task, n)
+
+    assert writes == []
+    assert n.sent == [
+        "ent_unrec_alert: task status is unrecognised: 'legacy_waiting'. "
+        "Dispatch is held for this task; reconcile its status."
+    ]
+    assert n.details[0][0] == apis.Priority.WARN
+    _ledger_untouched()
+
+
 def test_unrecognised_status_warns_once_per_task_and_day(monkeypatch):
     writes = _refusal_harness(monkeypatch)
     n = _Notifier()

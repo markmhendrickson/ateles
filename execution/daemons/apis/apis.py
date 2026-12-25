@@ -3983,8 +3983,8 @@ def _report_unrecognised_status(entity_id: str, status: object, notifier) -> Non
     day = datetime.now(timezone.utc).date().isoformat()
     status_text = str(status)[:80]
     notifier.send(
-        f"{entity_id}: ownership unknown — task status is unrecognised: {status_text!r}. "
-        "Task was left as filed; reconcile its status.",
+        f"{entity_id}: task status is unrecognised: {status_text!r}. "
+        "Dispatch is held for this task; reconcile its status.",
         priority=Priority.WARN, handler=DAEMON_NAME,
         dedupe_key=f"{DAEMON_NAME}:unrecognised-status:{entity_id}:{day}",
     )
