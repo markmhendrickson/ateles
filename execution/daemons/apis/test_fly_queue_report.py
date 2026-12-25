@@ -114,6 +114,128 @@ def test_unreadable_ledger_blocks_all_task_notes(monkeypatch):
     assert len(notices.messages) == 1 and "unknown" in notices.messages[0]
 
 
+def test_missing_owner_record_blocks_without_note(monkeypatch):
+    notes = _setup(monkeypatch)
+    monkeypatch.setattr(report.fly_runner.FlyLedger, "snapshot", lambda _: {
+        "owners": {},
+        "queue_waiters": {RUN: {"provider": "codex", "task_id": TASK,
+                                "owner": "missing", "review": False}},
+    })
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert notes["writes"] == 0
+    assert notices.keys == {"fly-queue-report:unknown"}
+    assert notices.messages == [
+        "Fly queued build report blocked: ledger or machine state is unknown; "
+        "no task note was written."
+    ]
+
+
+def _assert_malformed_queue_identity_blocks(monkeypatch, run_id, task_id):
+    notes = _setup(monkeypatch)
+    monkeypatch.setattr(report.fly_runner.FlyLedger, "snapshot", lambda _: {
+        "owners": {"owner": {"id": "owner"}},
+        "queue_waiters": {run_id: {"provider": "codex", "task_id": task_id,
+                                   "owner": "owner", "review": False}},
+    })
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert notes["writes"] == 0
+    assert notices.keys == {"fly-queue-report:unknown"}
+    assert notices.messages == [
+        "Fly queued build report blocked: ledger or machine state is unknown; "
+        "no task note was written."
+    ]
+
+
+def test_malformed_run_id_blocks_without_note(monkeypatch):
+    _assert_malformed_queue_identity_blocks(monkeypatch, "malformed-run", TASK)
+
+
+def test_malformed_task_id_blocks_without_note(monkeypatch):
+    _assert_malformed_queue_identity_blocks(monkeypatch, RUN, "bad id")
+
+
+def _assert_note_failure(notices):
+    assert notices.keys == {f"fly-queue-report:note:{RUN}"}
+    assert notices.messages == [
+        f"Fly queued build report blocked for task {TASK}: "
+        "task note could not be confirmed."
+    ]
+
+
+def test_task_snapshot_failure_emits_note_alert(monkeypatch):
+    notes = _setup(monkeypatch)
+
+    def unreadable(_):
+        raise RuntimeError("task read failed")
+
+    monkeypatch.setattr(report, "fetch_task_snapshot_and_version", unreadable)
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert notes["writes"] == 0
+    _assert_note_failure(notices)
+
+
+def test_failed_versioned_note_write_emits_note_alert(monkeypatch):
+    notes = _setup(monkeypatch)
+    attempts = []
+
+    def rejected(task_id, field, value, *, expected_version, **_):
+        attempts.append((task_id, field, expected_version))
+        return SimpleNamespace(ok=False)
+
+    monkeypatch.setattr(report, "set_task_field_if_version", rejected)
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert attempts == [(TASK, "notes", "v1")]
+    assert notes["writes"] == 0
+    _assert_note_failure(notices)
+
+
+def test_mismatched_note_read_back_emits_note_alert(monkeypatch):
+    notes = _setup(monkeypatch)
+    reads = 0
+
+    def stale_read(_):
+        nonlocal reads
+        reads += 1
+        return {"notes": ""}, "v1"
+
+    monkeypatch.setattr(report, "fetch_task_snapshot_and_version", stale_read)
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert reads == 2
+    assert notes["writes"] == 1
+    _assert_note_failure(notices)
+
+
+def test_matching_note_still_emits_dedupe_journal_alert(monkeypatch):
+    notes = _setup(monkeypatch)
+    notes["value"] = "2026-01-01T00:00:00+00:00: " + report.PREFIX + \
+        f"waiter {RUN}: owner process is dead"
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert notes["writes"] == 0
+    assert notices.keys == {f"fly-queue-report:{RUN}"}
+    assert notices.messages == [
+        f"Fly queued build found after dispatcher restart: task {TASK}; "
+        f"waiter {RUN}: owner process is dead; not re-queued."
+    ]
+
+
 def test_reporter_has_no_delivery_or_dispatch_calls():
     source = Path(report.__file__).read_text()
     assert "run_fly_delivery(" not in source
