@@ -274,16 +274,15 @@ def test_task_lifecycles_swarm_only_and_skip_created_done():
     assert row["by_kind"]["analysis"] == {"n": 1, "median_hours": pytest.approx(48.0)}
 
 
-def test_checkpoints_resolve_once_and_open_statuses_do_not_count():
-    cps = ops.resolved_checkpoints(load_jsonl("checkpoint_obs.jsonl"))
-    assert [c["status"] for c in cps] == ["approved"]
-    (row,) = ops.weekly_intervention_rows(cps, load_jsonl("checkpoint_obs.jsonl"), load_jsonl("shape_obs.jsonl"),
-                                          SWARM_WINDOWS)
-    assert row["resolved_checkpoints"] == 1 and row["decision_shape_checks"] == 2
+def test_decisions_count_answered_at_not_checkpoint_approvals():
+    (row,) = ops.weekly_decision_rows([{"snapshot": {"answered_at": "2026-10-07T10:00:00Z"}}], SWARM_WINDOWS)
+    assert row["answered"] == 1 and row["missing_answered_at"] == 0
 
 
-def test_review_commits_distinct_and_pending_excluded():
-    assert ops.parse_review_commits(load_json("reviews.json")) == ["aaa", "bbb"]
+def test_review_heads_require_verdict_comments():
+    comments = [{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->"}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 
 
 def test_review_rounds_weekly_counts_unreviewed_separately():
@@ -299,7 +298,8 @@ def test_swarm_readings_mark_thin_weeks_partial_and_stay_out_of_baselines():
     readings = ops.build_readings(
         subprocess_rows=load_jsonl("subprocess_obs.jsonl"), task_rows=load_jsonl("task_obs.jsonl"),
         checkpoint_rows=load_jsonl("checkpoint_obs.jsonl"), shape_rows=load_jsonl("shape_obs.jsonl"),
-        review_prs=[], now=NOW, swarm_artifact=SWARM, first_week=datetime(2026, 10, 5, tzinfo=timezone.utc))
+        review_prs=[], decision_rows=[{"snapshot": {"answered_at": "2026-10-07T10:00:00Z"}}],
+        now=NOW, swarm_artifact=SWARM, first_week=datetime(2026, 10, 5, tzinfo=timezone.utc))
     by_metric = {r["metric_ref"]: r for r in readings}
     assert set(by_metric) == {"S1_time_to_completion", "S2_dispatch_failure_rate", "S3p_operator_intervention_proxy",
                               "S5_cost_per_task"}
@@ -334,6 +334,7 @@ def _all_fixture_readings():
         subprocess_rows=load_jsonl("subprocess_obs.jsonl"), task_rows=load_jsonl("task_obs.jsonl"),
         checkpoint_rows=load_jsonl("checkpoint_obs.jsonl"), shape_rows=load_jsonl("shape_obs.jsonl"),
         review_prs=[{"repo": "o/r", "number": 1, "merged_at": "2026-10-07T00:00:00Z", "review_commits": ["a"]}],
+        decision_rows=[cp("d1", "2026-10-07T10:00:00Z", "answered")],
         now=NOW, swarm_artifact=SWARM, first_week=WEEK[0])
 
     def fetch(url, accept="application/json"):
@@ -369,77 +370,66 @@ def test_s5_definition_says_per_dispatch_not_per_task():
 # --- S3p: absence is not zero; only decided statuses count ------------------------------------------
 
 def cp(entity, at, status):
-    return {"entity_id": entity, "observed_at": at, "fields": {"status": status}}
+    return {"entity_id": entity, "snapshot": {"answered_at": at, "status": status}}
 
 
 def s3p(rows, **kw):
-    base = dict(subprocess_rows=[], task_rows=[], checkpoint_rows=rows, shape_rows=[], review_prs=[], now=NOW,
+    base = dict(subprocess_rows=[], task_rows=[], checkpoint_rows=[], shape_rows=[], review_prs=[],
+                decision_rows=rows, now=NOW,
                 swarm_artifact=SWARM)
     base.update(kw)
     return [r for r in ops.build_readings(**base) if r["metric_ref"] == "S3p_operator_intervention_proxy"]
 
 
-def test_s3p_empty_leading_weeks_have_no_reading():
-    rows = [cp("c1", "2026-10-06T10:00:00Z", "awaiting_operator"), cp("c1", "2026-10-07T10:00:00Z", "approved")]
+def test_s3p_empty_leading_weeks_are_measured_zero():
+    rows = [cp("c1", "2026-10-07T10:00:00Z", "answered")]
     readings = s3p(rows, first_week=datetime(2026, 8, 3, tzinfo=UTC))  # 9 weeks before the first record
-    assert [r["window_end"] for r in readings] == ["2026-10-12T00:00:00Z"]
-    assert readings[0]["value"] == 1.0
+    assert len(readings) == 10
+    assert all(r["value"] == 0 for r in readings[:-1])
+    assert readings[-1]["value"] == 1.0
 
 
-def test_s3p_default_start_is_the_first_observed_checkpoint():
-    rows = [cp("c1", "2026-09-22T10:00:00Z", "awaiting_operator"), cp("c1", "2026-10-07T10:00:00Z", "approved")]
-    readings = s3p(rows)
-    assert readings[0]["window_end"] == "2026-09-28T00:00:00Z"  # the week of 09-22, nothing earlier
+def test_s3p_uses_answered_at_not_checkpoint_status():
+    rows = [cp("c1", "2026-10-07T10:00:00Z", "answered")]
+    assert s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))[0]["value"] == 1
 
 
-def test_s3p_week_with_records_but_no_decision_is_a_measured_zero_and_a_gap_week_is_skipped():
-    rows = [cp("c1", "2026-09-22T10:00:00Z", "awaiting_operator"),     # week ending 09-28: record, no decision
-            cp("c2", "2026-10-07T10:00:00Z", "awaiting_operator"),     # week ending 10-12: record, no decision
-            cp("c3", "2026-10-08T10:00:00Z", "approved")]
-    readings = {r["window_end"]: r for r in s3p(rows)}
-    assert "2026-10-05T00:00:00Z" not in readings                      # no record at all that week
-    assert readings["2026-09-28T00:00:00Z"]["value"] == 0.0 and readings["2026-09-28T00:00:00Z"]["status"] == "ok"
-    assert readings["2026-10-12T00:00:00Z"]["value"] == 1.0
+def test_s3p_missing_answered_at_is_reported():
+    rows = [cp("c1", "2026-10-08T10:00:00Z", "answered"),
+            {"entity_id": "c2", "snapshot": {"status": "closed"}}]
+    reading = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))[0]
+    assert reading["value"] == 1 and reading["detail"]["missing_answered_at"] == 1
 
 
-def test_s3p_machine_approvals_and_pending_states_are_not_operator_decisions():
-    rows = []
-    for i, status in enumerate(["approved_via_auto_build", "approved_via_autobuild", "approved_by_dispatch",
-                                "pending_review", "pending_operator_decision", "pending_operator_review",
-                                "pending_operator_approval", "superseded", "resolved", "prepared", "open"]):
-        rows.append(cp(f"m{i}", "2026-10-06T10:00:00Z", status))
-    rows += [cp("d1", "2026-10-06T10:00:00Z", "approved"), cp("d2", "2026-10-06T11:00:00Z", "rejected"),
-             cp("d3", "2026-10-06T12:00:00Z", "approved_no_release"), cp("d4", "2026-10-06T13:00:00Z", "redirected")]
-    (reading,) = s3p(rows)
-    assert reading["value"] == 4.0
+def test_s3p_automatic_holds_do_not_contribute():
+    checkpoint = {"entity_id": "hold", "observed_at": "2026-10-07T00:00:00Z",
+                  "fields": {"status": "approved_via_auto_build"}}
+    assert s3p([], checkpoint_rows=[checkpoint], first_week=datetime(2026, 10, 5, tzinfo=UTC))[0]["value"] == 0
 
 
-def test_s3p_without_any_checkpoint_rows_has_no_reading_rather_than_zeros():
-    assert s3p([], first_week=datetime(2026, 6, 15, tzinfo=UTC)) == []
+def test_s3p_complete_empty_feed_has_zero_readings():
+    assert all(r["value"] == 0 for r in s3p([], first_week=datetime(2026, 6, 15, tzinfo=UTC)))
 
 
-def test_s3p_shape_check_count_is_not_recorded_before_that_source_existed():
-    rows = [cp("c1", "2026-09-22T10:00:00Z", "awaiting_operator"), cp("c1", "2026-10-07T10:00:00Z", "approved")]
-    shape = [{"entity_id": "s", "observed_at": "2026-10-06T10:00:00Z",
-              "fields": {"event_type": "decision_shape_check", "event_at": "2026-10-06T10:00:00Z"}}]
-    readings = {r["window_end"]: r for r in s3p(rows, shape_rows=shape)}
-    assert readings["2026-09-28T00:00:00Z"]["detail"]["decision_shape_checks"] == "not recorded"
-    assert readings["2026-10-12T00:00:00Z"]["detail"]["decision_shape_checks"] == 1
+def test_s3p_untimed_only_is_not_silent_zero():
+    rows = [{"entity_id": "c1", "snapshot": {"status": "answered"}}]
+    (reading,) = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))
+    assert reading["detail"]["missing_answered_at"] == 1
 
 
 # --- stale caches: windows stop at the fetch, sourced_at is the fetch time, old caches are refused ----
 
 def test_windows_stop_at_the_fetch_time_and_sourced_at_is_the_fetch_time():
     fetched = datetime(2026, 9, 30, 8, 0, tzinfo=UTC)  # 13 days before NOW
-    rows = [cp("c1", "2026-09-22T10:00:00Z", "approved"), cp("c2", "2026-10-07T10:00:00Z", "approved")]
+    rows = [cp("c1", "2026-09-22T10:00:00Z", "answered"), cp("c2", "2026-10-07T10:00:00Z", "answered")]
     readings = s3p(rows, fetched_at={"checkpoints": fetched, "subprocess": fetched, "tasks": fetched,
-                                     "shape_checks": fetched, "reviews": fetched})
+                                     "shape_checks": fetched, "reviews": fetched, "decisions": fetched})
     assert [r["window_end"] for r in readings] == ["2026-09-28T00:00:00Z"]  # nothing past the last complete week at fetch
     assert all(r["sourced_at"] == "2026-09-30T08:00:00Z" for r in readings)
 
 
 def test_sourced_at_defaults_to_now_for_a_live_read():
-    (reading,) = s3p([cp("c1", "2026-10-06T10:00:00Z", "approved")])
+    (reading,) = s3p([cp("c1", "2026-10-06T10:00:00Z", "answered")])
     assert reading["sourced_at"] == "2026-10-13T12:00:00Z"
 
 
@@ -447,6 +437,8 @@ def _write_cache_dir(tmp_path, fetched_at):
     for name, fixture in (("subprocess", "subprocess_obs.jsonl"), ("tasks", "task_obs.jsonl"),
                           ("checkpoints", "checkpoint_obs.jsonl"), ("shape_checks", "shape_obs.jsonl")):
         neotoma_io.write_cache(tmp_path / f"{name}.jsonl", load_jsonl(fixture), fetched_at=fetched_at)
+    neotoma_io.write_cache(tmp_path / "decisions.jsonl",
+                           [cp("d1", "2026-10-07T10:00:00Z", "answered")], fetched_at=fetched_at)
 
 
 def test_a_stale_cache_is_refused_and_with_allow_stale_every_reading_is_partial(tmp_path, monkeypatch, capsys):
@@ -464,7 +456,7 @@ def test_a_stale_cache_is_refused_and_with_allow_stale_every_reading_is_partial(
     assert count > 0
     assert "median" not in out  # partial readings never enter a baseline summary
     stamps = ops.stream_fetched_at(tmp_path)
-    assert ops.stale_streams(stamps, later, 7) == ["checkpoints", "shape_checks", "subprocess", "tasks"]
+    assert ops.stale_streams(stamps, later, 7) == ["checkpoints", "decisions", "shape_checks", "subprocess", "tasks"]
     stale = ops.mark_stale(_all_fixture_readings(), "cache older than 7 days")
     assert {r["status"] for r in stale} == {"partial"} and max(r["coverage_ratio"] for r in stale) == 0.5
     assert weekly.summarize_readings(stale) == {}  # stale readings never enter a baseline
@@ -493,26 +485,29 @@ def test_main_refusal_of_a_stale_cache_stores_nothing(tmp_path, monkeypatch):
 def test_each_stream_reading_is_stamped_with_its_own_fetch_time():
     stamp = {name: datetime(2026, 10, 12, hour, tzinfo=UTC)
              for name, hour in (("subprocess", 9), ("tasks", 10), ("checkpoints", 11), ("shape_checks", 12),
-                                ("reviews", 13))}
+                                ("reviews", 13), ("decisions", 14))}
     prs = [{"repo": "o/r", "number": i, "merged_at": "2026-10-07T00:00:00Z", "review_commits": ["a"]}
            for i in range(3)]
     readings = ops.build_readings(
         subprocess_rows=sub_rows(25), task_rows=done_tasks(5),
         checkpoint_rows=[cp("c1", "2026-10-06T10:00:00Z", "approved")], shape_rows=[], review_prs=prs,
+        decision_rows=[cp("d1", "2026-10-07T10:00:00Z", "answered")],
         now=NOW + timedelta(days=30), swarm_artifact=SWARM, fetched_at=stamp, first_week=WEEK[0])
     assert {r["metric_ref"]: r["sourced_at"] for r in readings} == {
         "S2_dispatch_failure_rate": "2026-10-12T09:00:00Z", "S5_cost_per_task": "2026-10-12T09:00:00Z",
         "S1_time_to_completion": "2026-10-12T10:00:00Z",
-        "S3p_operator_intervention_proxy": "2026-10-12T11:00:00Z",
+        "S3p_operator_intervention_proxy": "2026-10-12T14:00:00Z",
         "S4_reviewed_heads_per_pr": "2026-10-12T13:00:00Z"}
 
 
 def test_windows_end_before_the_oldest_fetch_not_the_newest():
     old, new = datetime(2026, 9, 30, 8, tzinfo=UTC), datetime(2026, 10, 13, 8, tzinfo=UTC)
     stamp = {"subprocess": new, "tasks": new, "checkpoints": old, "shape_checks": new, "reviews": new}
-    rows = [cp("c1", "2026-09-22T10:00:00Z", "approved"), cp("c2", "2026-10-07T10:00:00Z", "approved")]
+    rows = [{"entity_id": "c1", "observed_at": "2026-09-22T10:00:00Z", "fields": {"status": "approved"}},
+            {"entity_id": "c2", "observed_at": "2026-10-07T10:00:00Z", "fields": {"status": "approved"}}]
     readings = ops.build_readings(subprocess_rows=[], task_rows=[], checkpoint_rows=rows, shape_rows=[],
-                                  review_prs=[], now=new, swarm_artifact=SWARM, fetched_at=stamp)
+                                  review_prs=[], decision_rows=[cp("d1", "2026-09-22T10:00:00Z", "answered")],
+                                  now=new, swarm_artifact=SWARM, fetched_at=stamp)
     assert [r["window_end"] for r in readings] == ["2026-09-28T00:00:00Z"]
 
 
@@ -547,8 +542,9 @@ def test_stream_fetched_at_falls_back_to_the_file_mtime_without_a_sidecar_entry(
 def test_every_reading_carries_a_coverage_note_so_a_clean_rerun_clears_a_stale_one():
     # An absent field is not written, so a clean rerun that omitted the note would leave the stale run's
     # "cache older than" note on the stored reading. The clean record must hold an explicit empty note.
-    base = dict(subprocess_rows=[], task_rows=[], checkpoint_rows=[cp("c1", "2026-10-06T10:00:00Z", "approved")],
-                shape_rows=[], review_prs=[], now=NOW, swarm_artifact=SWARM,
+    base = dict(subprocess_rows=[], task_rows=[], checkpoint_rows=[],
+                shape_rows=[], review_prs=[], decision_rows=[cp("d1", "2026-10-06T10:00:00Z", "answered")],
+                now=NOW, swarm_artifact=SWARM,
                 first_week=datetime(2026, 10, 5, tzinfo=timezone.utc))
     clean = ops.build_readings(**base)
     stale = ops.mark_stale(clean, "cache older than 7 days: checkpoints")
@@ -752,26 +748,242 @@ def test_observation_streams_advance_by_rows_returned_and_stop_at_the_cap():
         neotoma_io.fetch_entity_observations("e", ("status",), page=1, max_pages=3, requester=endless)
 
 
-def test_fetch_subprocess_and_shape_checks_page_through_every_entity():
-    queries = []
+def test_complete_cursor_paging_does_not_send_offset_or_snapshot_filters():
+    calls = []
+    def srv(method, path, body=None):
+        calls.append(body)
+        if "cursor" not in body:
+            return {"entities": [{"entity_id": "a"}], "total": 2, "next_cursor": "next"}
+        return {"entities": [{"entity_id": "b"}], "total": 2}
+    rows = neotoma_io.query_complete("task", requester=srv, pause=0)
+    assert [r["entity_id"] for r in rows] == ["a", "b"]
+    assert all("offset" not in call and "snapshot_filters" not in call for call in calls)
+    assert all("created_since" not in call and "updated_since" not in call for call in calls)
 
+
+def test_filtered_paging_refuses_offset_2000_before_request():
+    seen = []
+    def srv(method, path, body=None):
+        seen.append(body["offset"])
+        return {"entities": [{"entity_id": str(i)} for i in range(body["offset"],
+                body["offset"] + (100 if body["offset"] < 1900 else 99 if body["offset"] == 1900 else 1))], "total": 2100}
+    with pytest.raises(neotoma_io.ReadLimitError, match="offset at or above 2000"):
+        neotoma_io.query_complete("harness_event", snapshot_filters={"event_type": {"op": "eq", "value": "subprocess"}},
+                                  requester=srv, pause=0)
+    assert seen[-1] == 1999
+    assert 2000 not in seen
+
+
+def test_complete_query_refuses_short_or_duplicate_read():
+    def short(method, path, body=None):
+        return {"entities": [], "total": 3}
+    with pytest.raises(neotoma_io.ReadLimitError, match="short cursor read"):
+        neotoma_io.query_complete("task", requester=short, pause=0)
+    def duplicates(method, path, body=None):
+        return {"entities": [{"entity_id": "same"}, {"entity_id": "same"}], "total": 2}
+    with pytest.raises(neotoma_io.ReadLimitError, match="duplicate"):
+        neotoma_io.query_complete("task", requester=duplicates)
+
+
+def test_task_history_short_read_refused():
+    def srv(method, path, body=None):
+        return {"observations": [], "total": 2}
+    with pytest.raises(neotoma_io.ReadLimitError, match="short observation read"):
+        neotoma_io.fetch_entity_observations("e", ("status",), requester=srv)
+
+
+@pytest.mark.parametrize("total", [True, "1", 1.0, -1, None])
+def test_entity_history_refuses_malformed_total(total):
+    def srv(method, path, body=None):
+        result = {"observations": [{"id": "one", "fields": {"status": "done"}}]}
+        if total is not None:
+            result["total"] = total
+        return result
+    with pytest.raises(neotoma_io.ReadLimitError, match="total"):
+        neotoma_io.fetch_entity_observations("e", ("status",), requester=srv)
+
+
+def test_entity_history_refuses_overfull_page():
+    def srv(method, path, body=None):
+        return {"observations": [{"id": "one", "fields": {}}, {"id": "two", "fields": {}}],
+                "total": 1}
+    with pytest.raises(neotoma_io.ReadLimitError, match="over-full"):
+        neotoma_io.fetch_entity_observations("e", ("status",), requester=srv)
+
+
+@pytest.mark.parametrize("mode", ["changed_total", "duplicate", "repeated_page"])
+def test_entity_history_refuses_unstable_pages(mode):
+    one = {"id": "ob-1", "observed_at": "2026-10-06T00:00:00Z", "fields": {"status": "open"}}
+    two = {"id": "ob-2", "observed_at": "2026-10-07T00:00:00Z", "fields": {"status": "done"}}
+    def srv(method, path, body=None):
+        if "offset=0" in path:
+            return {"observations": [one], "total": 2}
+        if mode == "changed_total":
+            return {"observations": [two], "total": 3}
+        return {"observations": [one], "total": 2}
+    with pytest.raises(neotoma_io.ReadLimitError, match="total changed|duplicate"):
+        neotoma_io.fetch_entity_observations("e", ("status",), page=1, requester=srv, pause=0)
+
+
+def test_untrusted_verdict_marker_is_not_a_reviewed_head():
+    marker = "<!-- review:qa commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\n**SIGNED_OFF**"
+    comments = [{"user": {"login": "someone-else"}, "body": marker},
+                {"user": {"login": "review-agent[bot]"}, "body": marker.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+
+
+def test_abbreviated_and_full_verdict_marker_count_one_commit():
+    full = "a" * 40
+    comments = [{"user": {"login": "review-agent[bot]"},
+                 "body": f"<!-- review:qa commit={full[:7]} -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"},
+                 "body": f"<!-- review:arch commit={full} -->\n**SIGNED_OFF**"}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == [full]
+
+
+def test_trusted_review_logins_come_from_app_configuration(monkeypatch):
+    monkeypatch.setattr(ops.github_app_token, "bot_login", lambda: "shared-review[bot]")
+    monkeypatch.setattr(ops.github_app_token, "reviewer_lenses_in_scope", lambda: ["qa"])
+    monkeypatch.setattr(ops.github_app_token, "identity_configured", lambda identity: True)
+    monkeypatch.setattr(ops.github_app_token, "identity_bot_login", lambda identity: "qa-review[bot]")
+    assert ops.trusted_review_logins() == {"shared-review[bot]", "qa-review[bot]"}
+
+
+def test_complete_empty_decision_feed_measures_five_zero_weeks():
+    windows = weekly.weeks_back(NOW, 5)
+    rows = ops.weekly_decision_rows([], windows)
+    assert len(rows) == 5
+    assert all(r["answered"] == 0 and r["missing_answered_at"] == 0 for r in rows)
+    readings = ops.build_readings(subprocess_rows=[], task_rows=[], checkpoint_rows=[], shape_rows=[],
+                                  review_prs=[], decision_rows=[], now=NOW, swarm_artifact=SWARM,
+                                  first_week=windows[0][0])
+    zeros = [r for r in readings if r["metric_ref"] == "S3p_operator_intervention_proxy"]
+    assert len(zeros) == 5 and all(r["value"] == 0 and r["status"] == "ok" for r in zeros)
+    unavailable = ops.build_readings(subprocess_rows=[], task_rows=[], checkpoint_rows=[], shape_rows=[],
+                                     review_prs=[], decision_rows=None, now=NOW, swarm_artifact=SWARM,
+                                     first_week=windows[0][0])
+    assert not any(r["metric_ref"] == "S3p_operator_intervention_proxy" for r in unavailable)
+
+
+def test_definition_versions_are_written_with_changed_readings():
+    specs = {r["metric_id"]: r for r in definitions.build_definitions()}
+    for metric in ("S3p_operator_intervention_proxy", "S4_reviewed_heads_per_pr"):
+        assert specs[metric]["query"]["definition_version"] == "2"
+        reading = weekly.make_reading(metric_id=metric, artifact="swarm:test", start=WEEK[0],
+                                      end=WEEK[1], value=1, unit="events", collector="fixture", sourced_at=NOW)
+        assert reading["detail"]["definition_version"] == "2"
+
+
+def test_verdict_comments_count_distinct_heads_not_formal_signoff():
+    comments = [{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:arch commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\n**SIGNED_OFF**"},
+                {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->\n**BLOCKED**"},
+                {"body": "a final sign-off with no reviewed head"}]
+    assert ops.parse_verdict_heads(comments, {"review-agent[bot]"}) == ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+
+
+def test_review_fetch_uses_issue_comments_for_reviewed_heads(monkeypatch):
+    monkeypatch.setattr(ops, "trusted_review_logins", lambda: {"review-agent[bot]"})
+    def fetch(url, accept="application/json"):
+        if "/pulls?" in url:
+            return ([{"number": 7, "updated_at": "2026-10-10T00:00:00Z",
+                      "merged_at": "2026-10-09T00:00:00Z"}], {})
+        if "/issues/7/comments?" in url:
+            return ([{"user": {"login": "review-agent[bot]"}, "body": "<!-- review:qa commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->\n**SIGNED_OFF**"},
+                     {"user": {"login": "review-agent[bot]"}, "body": "<!-- review:arch commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->\n**BLOCKED**"}], {})
+        raise AssertionError(url)
+    rows = ops.fetch_reviews(["o/r"], datetime(2026, 10, 5, tzinfo=UTC), [], fetch=fetch)
+    assert rows[0]["review_commits"] == ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+
+
+def test_weekly_source_fetch_reads_full_dispatch_history_and_complete_decisions(tmp_path, monkeypatch):
+    seen = []
     def srv(method, path, body=None, **_):
+        if path == "/observations/query":
+            seen.append(body.copy())
+            if body["entity_type"] == "harness_event":
+                all_rows = [
+                    {"id": "recent", "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z",
+                     "fields": {"event_type": "subprocess", "success": "true"}},
+                    {"id": "shape", "entity_id": "shared", "observed_at": "2026-10-05T00:00:00Z",
+                     "fields": {"event_type": "decision_shape_check"}},
+                    {"id": "old", "entity_id": "shared", "observed_at": "2026-01-01T00:00:00Z",
+                     "fields": {"event_type": "subprocess", "success": "false"}},
+                ]
+                return {"observations": all_rows[body["offset"]:body["offset"] + body["limit"]], "total": 3}
+            return {"observations": [], "total": 0}
         if path == "/entities/query":
+            return {"entities": [{"entity_id": "d", "snapshot": {"answered_at": "2026-10-06T00:00:00Z"}}],
+                    "total": 1}
+        raise AssertionError(path)
+    monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
+    ops.fetch_weekly_sources(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv)
+    assert len(neotoma_io.read_cache(tmp_path / "subprocess.jsonl")) == 2
+    assert len(neotoma_io.read_cache(tmp_path / "decisions.jsonl")) == 1
+    assert all("created_since" not in body and "updated_since" not in body for body in seen)
+
+
+def test_weekly_dispatch_capacity_stores_no_cache(tmp_path, monkeypatch):
+    def full(method, path, body=None, **_):
+        assert path == "/observations/query" and body["entity_type"] == "harness_event"
+        return {"observations": [{"id": str(i), "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z",
+                                  "fields": {"event_type": "subprocess"}}
+                                 for i in range(body["offset"], body["offset"] + body["limit"])],
+                "total": 5000}
+    monkeypatch.setattr(neotoma_io, "MAX_PAGES", 2)
+    with pytest.raises(neotoma_io.ReadLimitError, match="capacity"):
+        ops.fetch_weekly_sources(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=full)
+    assert not list(tmp_path.glob("*.jsonl"))
+
+
+def test_fetch_rejects_unknown_only_without_widening(monkeypatch, tmp_path):
+    fetched = []
+    monkeypatch.setattr(ops, "fetch_all", lambda *a, **k: fetched.append(k))
+    monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: fetched.append("reviews"))
+    with pytest.raises(SystemExit) as exc:
+        ops.main(["fetch", "--cache-dir", str(tmp_path), "--only", "unknown"])
+    assert exc.value.code == 2 and fetched == []
+    with pytest.raises(SystemExit) as exc:
+        ops.main(["fetch", "--cache-dir", str(tmp_path), "--only", "tasks", "unknown"])
+    assert exc.value.code == 2 and fetched == []
+    with pytest.raises(SystemExit) as exc:
+        ops.main(["fetch", "--cache-dir", str(tmp_path), "--only"])
+    assert exc.value.code == 2 and fetched == []
+    ops.main(["fetch", "--cache-dir", str(tmp_path), "--only", "tasks"])
+    assert fetched == [{"only": {"tasks"}}]
+
+
+def test_fetch_rejects_removed_since_argument(tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "fetch_all", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as exc:
+        ops.main(["fetch", "--cache-dir", str(tmp_path), "--only", "tasks",
+                  "--since", "2026-10-05"])
+    assert exc.value.code == 2
+
+
+def test_fetch_subprocess_reads_full_harness_stream_and_shape_checks_page_entities():
+    queries = []
+    def srv(method, path, body=None, **_):
+        if path == "/observations/query":
             queries.append(body)
+            rows = [{"id": str(i), "entity_id": "shared", "observed_at": f"2026-10-06T{i % 24:02d}:00:00Z",
+                     "fields": {"event_type": "subprocess" if i % 2 else "decision_shape_check"}}
+                    for i in range(150)]
+            return {"observations": rows[body["offset"]:body["offset"] + body["limit"]], "total": 150}
+        if path == "/entities/query":
             ents = [{"entity_id": f"e{i}"} for i in range(150)]
             return {"entities": ents[body["offset"]:body["offset"] + body["limit"]], "total": 150}
-        return {"observations": [{"observed_at": "2026-10-06T00:00:00Z", "fields": {"success": "true"}}], "total": 1}
-
-    assert len(ops.fetch_subprocess(requester=srv)) == 150
+        return {"observations": [{"id": path, "observed_at": "2026-10-06T00:00:00Z", "fields": {}}],
+                "total": 1}
+    assert len(ops.fetch_subprocess(requester=srv)) == 75
     assert len(ops.fetch_shape_checks(requester=srv)) == 150
-    assert len(queries) == 4  # two pages each
-    assert queries[0]["snapshot_filters"]["event_type"]["value"] == "subprocess"
-    assert queries[2]["snapshot_filters"]["event_type"]["value"] == "decision_shape_check"
+    assert queries == [{"entity_type": "harness_event", "limit": 200, "offset": 0}]
 
 
 def test_an_empty_source_is_an_error_not_an_empty_cache():
-    empty = lambda method, path, body=None, **_: {"entities": [], "total": 0}  # noqa: E731
-    with pytest.raises(RuntimeError, match="no harness_event entities"):
+    def empty(method, path, body=None, **_):
+        return {"observations": [], "entities": [], "total": 0}
+    with pytest.raises(RuntimeError, match="no harness_event observations"):
         ops.fetch_subprocess(requester=empty)
     with pytest.raises(RuntimeError, match="no harness_event entities"):
         ops.fetch_shape_checks(requester=empty)
@@ -863,7 +1075,7 @@ def test_s4_reading_thin_boundary_artifact_and_detail(reviewed, status):
     r = build(review_prs=prs)["S4_reviewed_heads_per_pr|github:o/r"]
     assert r["status"] == status
     assert r["detail"]["reviewed_prs"] == reviewed and r["detail"]["unreviewed_prs"] == 1
-    assert r["detail"]["counts_formal_reviews_only"] is True
+    assert r["detail"]["counts_verdict_comments"] is True
 
 
 def test_s4_week_with_only_unreviewed_prs_has_no_reading():
@@ -890,7 +1102,7 @@ def test_s2_and_s5_cover_every_dispatch_the_s4_detail_names():
 
 # --- GitHub token handling in http_get -----------------------------------------------------------------------------
 
-TOKEN = "tok-synthetic-" + "0123456789"  # not a credential; gitleaks:allow
+TOKEN = "tok-synthetic-" + "0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb89"  # not a credential; gitleaks:allow
 
 
 class _Recorder(http.server.BaseHTTPRequestHandler):
@@ -984,13 +1196,13 @@ def test_a_token_with_trailing_whitespace_is_stripped_before_use(two_hosts, monk
 
 def test_a_malformed_token_never_appears_in_the_error(two_hosts, monkeypatch, capsys):
     a, b = two_hosts
-    bad = "tok-synth\netic-0123456789"  # an embedded newline survives strip()
+    bad = "tok-synth\netic-0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb89"  # an embedded newline survives strip()
     monkeypatch.setenv("GITHUB_TOKEN", bad)
     with pytest.raises(Exception) as exc:
         repo_baseline.http_get(f"{repo_baseline.GITHUB_API}/repos/o/r/issues")
     out = capsys.readouterr()
     text = str(exc.value) + repr(exc.value) + out.out + out.err
-    assert "tok-synth" not in text and "etic-0123456789" not in text
+    assert "tok-synth" not in text and "etic-0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb89" not in text
     assert a.seen == [] and b.seen == []
 
 
