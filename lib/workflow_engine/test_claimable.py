@@ -3,6 +3,8 @@
 import copy
 import json
 
+import pytest
+
 from lib.workflow_engine.claimable import open_claimable_work, read_claimable_work
 
 
@@ -57,6 +59,20 @@ def test_unmet_precondition_holds_the_step():
     result = open_claimable_work(workflow, task("pm", "ux", "arch"), preconditions={"impl": False})
     assert result.steps == ()
     assert "precondition" in result.reason
+    assert [(step.name, step.reason) for step in result.held_steps] == [
+        ("impl", "precondition not met: impl")
+    ]
+
+
+def test_missing_precondition_result_holds_the_step():
+    workflow = declaration()
+    workflow["gates"][3]["precondition"] = {"entity_type": "pull_request"}
+    result = open_claimable_work(workflow, task("pm", "ux", "arch"), preconditions={})
+    assert result.steps == ()
+    assert "unmet precondition" in result.reason
+    assert [(step.name, step.reason) for step in result.held_steps] == [
+        ("impl", "precondition missing: impl")
+    ]
 
 
 def test_unmet_peer_does_not_open_but_ready_peer_does():
@@ -65,6 +81,28 @@ def test_unmet_peer_does_not_open_but_ready_peer_does():
     done = [name for phase, name, _ in FEATURE_GATES if phase < 5]
     result = open_claimable_work(workflow, task(*done), preconditions={"legal": False})
     assert [(step.name, step.owner) for step in result.steps] == [("qa", "glareola")]
+    assert result.reason is None
+    assert [(step.name, step.reason) for step in result.held_steps] == [
+        ("legal", "precondition not met: legal")
+    ]
+
+
+@pytest.mark.parametrize("gate_status", [None, [], {"pm": 1}, {"pm": "unknown"}])
+def test_unreadable_task_gate_status_refuses_all_steps(gate_status):
+    current_task = task()
+    current_task["gate_status"] = gate_status
+    result = open_claimable_work(declaration(), current_task)
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "unreadable task state" in result.reason
+
+
+def test_missing_task_gate_status_refuses_all_steps():
+    current_task = {"project": "ateles"}
+    result = open_claimable_work(declaration(), current_task)
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "unreadable task state" in result.reason
 
 
 def test_new_declared_step_opens_without_a_code_sequence_change():
@@ -117,6 +155,36 @@ def test_reader_refuses_ambiguous_or_unreadable_declaration():
     assert "unreadable" in read_claimable_work(
         lambda *_: partial_page, "ateles", "feature", task()
     ).reason
+
+
+def test_reader_refuses_raising_query_and_malformed_row():
+    def raising_query(*_):
+        raise RuntimeError("query failed")
+
+    for query in (raising_query, lambda *_: {"entities": [None], "total": 1, "offset": 0}):
+        result = read_claimable_work(query, "ateles", "feature", task())
+        assert result.steps == ()
+        assert result.reason == "unreadable workflow definition"
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [("status", None), ("status", "unknown"), ("project", None), ("workflow_type", None)],
+)
+def test_reader_refuses_malformed_competing_declaration(bad_field, bad_value):
+    malformed = declaration()
+    malformed[bad_field] = bad_value
+    page = {
+        "entities": [
+            {"entity_id": "ent_valid", "snapshot": declaration()},
+            {"entity_id": "ent_malformed", "snapshot": malformed},
+        ],
+        "total": 2,
+        "offset": 0,
+    }
+    result = read_claimable_work(lambda *_: page, "ateles", "feature", task())
+    assert result.steps == ()
+    assert result.reason == "unreadable workflow definition"
 
 
 def test_reader_does_not_take_a_workflow_from_another_scope():

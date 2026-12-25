@@ -20,9 +20,16 @@ class ClaimableStep:
 
 
 @dataclass(frozen=True)
+class HeldStep:
+    name: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class ClaimableWork:
     steps: tuple[ClaimableStep, ...] = ()
     reason: str | None = None
+    held_steps: tuple[HeldStep, ...] = ()
 
 
 def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
@@ -76,12 +83,14 @@ def open_claimable_work(
         ):
             return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
         names.add(name)
-    statuses = task.get("gate_status", {})
+    statuses = task.get("gate_status")
     if not isinstance(statuses, Mapping):
-        return ClaimableWork(reason="malformed task: gate_status is unreadable")
+        return ClaimableWork(reason="unreadable task state: gate_status is missing or malformed")
     for name, status in statuses.items():
-        if name not in names or status not in ("pending", "signed_off", "skipped"):
-            return ClaimableWork(reason="malformed task: undeclared gate or status")
+        if name not in names or not isinstance(status, str) or status not in (
+            "pending", "signed_off", "skipped"
+        ):
+            return ClaimableWork(reason="unreadable task state: undeclared gate or status")
     completed = {name for name, status in statuses.items() if status in ("signed_off", "skipped")}
     for phase in sorted({gate["phase"] for gate in gates}):
         pending = [
@@ -90,16 +99,21 @@ def open_claimable_work(
         ]
         if not pending:
             continue
-        ready = [
-            gate for gate in pending
-            if gate.get("precondition") is None
-            or (preconditions or {}).get(gate["gate_name"]) is True
-        ]
+        ready = []
+        held = []
+        for gate in pending:
+            name = gate["gate_name"]
+            if gate.get("precondition") is None or (preconditions or {}).get(name) is True:
+                ready.append(gate)
+            else:
+                outcome = "not met" if preconditions is not None and name in preconditions else "missing"
+                held.append(HeldStep(name, f"precondition {outcome}: {name}"))
         if not ready:
             names = ", ".join(gate["gate_name"] for gate in pending)
-            return ClaimableWork(reason=f"unmet precondition for {names}")
+            return ClaimableWork(reason=f"unmet precondition for {names}", held_steps=tuple(held))
         return ClaimableWork(
-            steps=tuple(ClaimableStep(gate["gate_name"], gate["owner_agent"]) for gate in ready)
+            steps=tuple(ClaimableStep(gate["gate_name"], gate["owner_agent"]) for gate in ready),
+            held_steps=tuple(held),
         )
     return ClaimableWork()
 
@@ -138,13 +152,18 @@ def read_claimable_work(
     matches = []
     for row in rows:
         if not isinstance(row, Mapping) or not isinstance(row.get("snapshot"), Mapping):
-            return ClaimableWork(reason="unreadable workflow definition: malformed row")
+            return ClaimableWork(reason="unreadable workflow definition")
         snapshot = row["snapshot"]
-        if (
-            snapshot.get("project") == project
-            and snapshot.get("workflow_type") == workflow_type
-            and snapshot.get("status") == "active"
+        if any(
+            not isinstance(snapshot.get(field), str) or not snapshot[field]
+            for field in ("project", "workflow_type")
         ):
+            return ClaimableWork(reason="unreadable workflow definition")
+        if snapshot["project"] != project or snapshot["workflow_type"] != workflow_type:
+            continue
+        if snapshot.get("status") not in ("draft", "active", "retired"):
+            return ClaimableWork(reason="unreadable workflow definition")
+        if snapshot["status"] == "active":
             matches.append(snapshot)
     if not matches:
         return ClaimableWork(reason="undeclared workflow: no active declaration")
