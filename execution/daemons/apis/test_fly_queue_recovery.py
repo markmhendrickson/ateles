@@ -105,15 +105,17 @@ def world(monkeypatch):
 
     async def dispatch(task_id, snapshot, trigger, **kwargs):
         dispatches.append((task_id, trigger, kwargs))
-        doc["queue_waiters"]["fly-new"] = {**initial_waiter,
-                                             "owner": "current"}
+        new_run = "fly-new" if task_id == TASK else f"fly-new-{task_id}"
+        doc["queue_waiters"][new_run] = {**initial_waiter, "task_id": task_id,
+                                         "owner": "current"}
 
+    real_note = apis._queue_recovery_note
     monkeypatch.setattr(apis, "_queue_recovery_note", note)
     monkeypatch.setattr(apis, "dispatch_task", dispatch)
     monkeypatch.setattr(artifact_resolver, "read_back_delivered_pr",
                         lambda **kwargs: "")
     return SimpleNamespace(row=row, receipt=receipt, doc=doc, notes=notes,
-                           dispatches=dispatches, notice=Notice())
+                           dispatches=dispatches, notice=Notice(), real_note=real_note)
 
 
 def recover(world):
@@ -198,11 +200,14 @@ def test_failed_note_confirmation_alerts_once_and_removes_claimed_waiter(world, 
 
 
 def test_note_readback_mismatch_refuses_confirmation(world, monkeypatch):
+    monkeypatch.setattr(apis, "_queue_recovery_note", world.real_note)
     monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
                         lambda task_id: (copy.deepcopy(world.row), "v1"))
     monkeypatch.setattr(apis, "set_task_field_if_version",
                         lambda *args, **kwargs: SimpleNamespace(ok=True, version="v2"))
     assert apis._queue_recovery_note(TASK, "recovered") is None
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
 
 
 @pytest.mark.parametrize("field, value", [
@@ -269,12 +274,13 @@ def test_two_dead_tasks_keep_their_own_recovery_inputs(world, monkeypatch):
         return row, "v1"
 
     monkeypatch.setattr(apis, "fetch_task_snapshot_and_version", read)
+    monkeypatch.setattr(apis, "_queue_recovery_note",
+                        lambda task_id, message: read(task_id)[0])
     recover(world)
     assert {task for task, _, _ in world.dispatches} == {TASK, second_task}
     assert {args["_queue_recovery_receipt"]["task_id"]
             for _, _, args in world.dispatches} == {TASK, second_task}
-    assert len(world.notice.sent) == 1
-    assert second_task in world.notice.sent[0][0]
+    assert not world.notice.sent
 
 
 def test_ledger_keeps_waiter_owner_and_claims_it_once(tmp_path, monkeypatch):
