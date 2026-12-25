@@ -911,6 +911,30 @@ def _correction_not_started(skill: str, reason: str):
     return SkillResult(skill, False, None, "", "", error=reason,
                        fly_delivery_not_launched=True, fly_delivery_cleanup="not_reserved")
 
+_ignored_claude_pin_warned: dict[str, None] = {}
+_IGNORED_CLAUDE_PIN_WARNING_LIMIT = 1024
+
+
+_IGNORED_CLAUDE_PIN_MESSAGES = {
+    "missing": "no claude-reason tag",
+    "empty": "empty claude-reason tag",
+    "duplicate": "duplicate claude-reason tags",
+    "overlong": "claude-reason tag exceeds 200 characters",
+    "invalid_characters": "claude-reason tag contains invalid characters",
+}
+
+
+def _warn_ignored_claude_pin(task_id: str, category: str) -> None:
+    if task_id in _ignored_claude_pin_warned:
+        return
+    if len(_ignored_claude_pin_warned) >= _IGNORED_CLAUDE_PIN_WARNING_LIMIT:
+        _ignored_claude_pin_warned.pop(next(iter(_ignored_claude_pin_warned)))
+    _ignored_claude_pin_warned[task_id] = None
+    log.warning("[%s] task %s: claude pin ignored (%s): %s",
+                DAEMON_NAME, task_id, category,
+                _IGNORED_CLAUDE_PIN_MESSAGES[category])
+
+
 async def _spawn_harness_skill(
     skill: str,
     entity_id: str,
@@ -965,11 +989,23 @@ async def _spawn_harness_skill(
 
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch
-    # goes through. A pin that cannot be honoured as written refuses before any
-    # effect, never runs unpinned.
+    # goes through. Other pins that cannot be honoured refuse before any effect.
+    # A Claude pin without one valid reason is treated as unpinned only after
+    # the task is confirmed eligible for provider pins. Configured rotation
+    # may still select Claude.
+    ignored_claude_pin: str | None = None
+
+    def mark_ignored_claude_pin(category: str) -> None:
+        nonlocal ignored_claude_pin
+        ignored_claude_pin = category
+
     try:
-        pin = task_provider_pin(snapshot.get("tags"))
-        if pin and not build_delivery.is_delivery_dispatch(skill, action_class):
+        pin = task_provider_pin(
+            snapshot.get("tags"),
+            on_ignored_claude=mark_ignored_claude_pin,
+        )
+        if (pin or ignored_claude_pin) and not build_delivery.is_delivery_dispatch(
+                skill, action_class):
             raise ProviderPinRefused(
                 "a harness provider pin is supported only on a PR-delivery task")
     except ProviderPinRefused as exc:
@@ -978,6 +1014,8 @@ async def _spawn_harness_skill(
         if snapshot.get("task_type") == "existing_pr_correction":
             return _correction_not_started(skill, reason)
         return SkillResult(skill, False, None, "", "", error=reason)
+    if ignored_claude_pin:
+        _warn_ignored_claude_pin(entity_id, ignored_claude_pin)
     # Passed to every run_skill call below, only when the task pins a provider.
     pinned: dict[str, str] = {"required_provider": pin} if pin else {}
 
