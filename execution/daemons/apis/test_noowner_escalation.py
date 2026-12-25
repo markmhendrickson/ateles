@@ -125,13 +125,21 @@ def test_genuinely_unroutable_task_still_escalates():
 
 def test_done_task_without_owner_after_restart_raises_nothing(monkeypatch, tmp_path):
     n = _Notifier()
-    task = {"title": "Finished work", "status": "done", "tags": [],
-            "assigned_to": "codex-recordings-desk"}
+    monkeypatch.setattr(apis, "_resolve_skill",
+                        lambda *a, **k: pytest.fail("finished task reached routing"))
+    writes = []
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: writes.append((a, k)))
+    task = {"title": "Finished work", "status": "done", "tags": []}
     _dispatch("ent_finished", task, n)
+    assert n.sent == [] and writes == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
     monkeypatch.setattr(apis, "_unroutable", UnroutableLedger(path=tmp_path / "l.json"))
     monkeypatch.setattr(apis, "_created_seen", {})
     _dispatch("ent_finished", task, n)
-    assert n.sent == []
+    assert n.sent == [] and writes == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
     assert apis._unroutable.drain(force=True) is None
 
 
