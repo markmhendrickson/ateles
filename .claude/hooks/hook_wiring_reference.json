@@ -28,6 +28,11 @@
     ],
     [
       "PreToolUse",
+      "refuse_questions_tool.py",
+      "^AskUserQuestion$"
+    ],
+    [
+      "PreToolUse",
       "refuse_task_chip.py",
       "^mcp__ccd_session__spawn_task$"
     ],

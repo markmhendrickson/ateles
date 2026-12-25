@@ -106,22 +106,20 @@ _MAX_ROLE_CHARS = 600
 _RECORD_RE = re.compile(r"ent_[0-9a-f]{24}")
 
 
-def _role_restatement() -> None:
+def assigned_role_record(session_id: str) -> tuple[dict | None, bool]:
+    """Return this exact session's valid role record and whether it is invalid.
+
+    A missing or mismatched record is unknown. Readers that enforce a tool
+    restriction must fail open for both cases.
+    """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import _session_integrity as si  # lazy: an import failure must not lose REMINDER
 
-    session_id = si.read_hook_input().get("session_id")
     if not isinstance(session_id, str) or not session_id:
-        return
+        return None, False
     path = si.state_path(session_id + "-role")
     if not path.exists():
-        return
-
-    unreadable = (
-        f"[session-role] An assigned-role record exists for this session at {path} "
-        "but it could not be read or is invalid; role not restated. Ask the "
-        "operator to restate the role or repair the file."
-    )
+        return None, False
     try:
         if path.stat().st_size > _MAX_RECORD_BYTES:
             raise ValueError("oversized")
@@ -130,12 +128,11 @@ def _role_restatement() -> None:
             raise ValueError("not an object")
     except Exception as exc:  # noqa: BLE001
         si.log(f"role record unreadable: {type(exc).__name__}")
-        print(unreadable)
-        return
+        return None, True
 
     if rec.get("session_id") != session_id:
         si.log("role record session_id differs from hook session_id; ignored")
-        return
+        return None, False
     role, record = rec.get("role"), rec.get("record")
     if (
         not isinstance(role, str)
@@ -144,8 +141,29 @@ def _role_restatement() -> None:
         or not isinstance(record, str)
         or not _RECORD_RE.fullmatch(record)
     ):
-        print(unreadable)
+        return None, True
+    return rec, False
+
+
+def _role_restatement() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _session_integrity as si  # lazy: an import failure must not lose REMINDER
+
+    session_id = si.read_hook_input().get("session_id")
+    if not isinstance(session_id, str) or not session_id:
         return
+    rec, invalid = assigned_role_record(session_id)
+    if invalid:
+        path = si.state_path(session_id + "-role")
+        print(
+            f"[session-role] An assigned-role record exists for this session at {path} "
+            "but it could not be read or is invalid; role not restated. Ask the "
+            "operator to restate the role or repair the file."
+        )
+        return
+    if rec is None:
+        return
+    role, record = rec["role"], rec["record"]
     role = " ".join(role.split())
     print(
         "[session-role] This session holds an assigned role, matched by its exact "

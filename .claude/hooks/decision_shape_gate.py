@@ -29,9 +29,9 @@ WHAT IT CHECKS, all string-detectable in the assistant's own final message:
    choice between options (two or more option markers, or a decision heading,
    together with a recommendation or a stated default if unanswered), while
    the turn made no AskUserQuestion call and carries no `[decisions-unposed]`
-   marker. agent_policy ent_985436c69e2170aeba3287de: every open decision goes
-   through the harness questions tool; a prose list is allowed only through
-   the explicit `[decisions-unposed]` fallback when the tool is unavailable.
+   marker. The marker may state `[decisions-unposed] sent to decisions` after
+   the request has been routed to the Decisions desk; the desk may still use
+   the existing fallback when the questions tool is unavailable.
    On 2026-09-28/29 a session presented decisions as a numbered prose list for
    about ten consecutive turns with the tool available, and checks 1-3 said
    nothing, because each item was well-formed prose. Operator-only ACTIONS
@@ -538,7 +538,8 @@ def findings(text: str, asked_via_tool: bool = True) -> list[str]:
         )
 
     # Check 4. The marker is looked for in the RAW text, since it is often
-    # written inside backticks, which `closing_section` strips.
+    # written inside backticks, which `closing_section` strips. The complete
+    # "[decisions-unposed] sent to decisions" line carries this prefix too.
     if (
         not asked_via_tool
         and UNPOSED_MARKER not in text
@@ -546,10 +547,13 @@ def findings(text: str, asked_via_tool: bool = True) -> list[str]:
     ):
         out.append(
             "an operator decision is posed as prose, with no AskUserQuestion call "
-            "this turn. agent_policy ent_985436c69e2170aeba3287de: pose every open "
-            "decision through the questions tool (options, what each implies, "
-            "what is settled, a recommendation). Only if the tool is unavailable, "
-            "print [decisions-unposed] and each question's full text. Operator-only "
+            "this turn. Route every open decision to the Decisions desk with "
+            "options, implications, what is settled, and a recommendation. "
+            "Only the desk poses it through the questions tool. Otherwise, "
+            "send a decision_request and message to the Decisions desk, then "
+            "end with [decisions-unposed] sent to decisions. If the questions "
+            "tool is unavailable to the desk, print [decisions-unposed] and "
+            "each question's full text. Operator-only "
             "actions stay prose plus a runnable command block. If the lettered "
             "items are sequential steps rather than alternatives, nothing needs "
             "asking: carry them out and say so."

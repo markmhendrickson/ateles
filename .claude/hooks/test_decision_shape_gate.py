@@ -641,6 +641,13 @@ class TestDecisionPosedAsProse:
         )
         assert dsg.findings(text, asked_via_tool=False) == []
 
+    def test_sent_to_decisions_marker_is_accepted_and_named_in_guidance(self):
+        text = PLANTED_RED + "\n\n[decisions-unposed] sent to decisions"
+        assert dsg.findings(text, asked_via_tool=False) == []
+        found = dsg.findings(PLANTED_RED, asked_via_tool=False)
+        assert len(found) == 1
+        assert "[decisions-unposed] sent to decisions" in found[0]
+
     def test_single_decision_with_decision_cue_and_default_fires(self):
         text = (
             "The fix is pushed.\n\n"
