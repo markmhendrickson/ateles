@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
+from lib.notify import Notifier  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 _REAL_STATUS_REREAD = apis._task_status_still
@@ -52,9 +54,18 @@ class _Notifier:
 
     def __init__(self):
         self.sent: list[str] = []
+        self.details: list[tuple] = []
+        self.dedupe_keys: set[str] = set()
 
     def send(self, message, priority=None, handler=None, **kwargs):
+        key = kwargs.get("dedupe_key")
+        if key in self.dedupe_keys and key is not None:
+            return False
+        if key is not None:
+            self.dedupe_keys.add(key)
         self.sent.append(message)
+        self.details.append((priority, key))
+        return True
 
     def clear_dedupe(self, key):
         pass
@@ -109,6 +120,27 @@ def test_genuinely_unroutable_task_still_escalates():
     assert len(n.sent) == 1
     assert "unroutable" in n.sent[0]
     assert "ent_x" in n.sent[0]
+    assert n.details[0][0] == apis.Priority.BLOCKER
+
+
+def test_done_task_without_owner_after_restart_raises_nothing(monkeypatch, tmp_path):
+    n = _Notifier()
+    monkeypatch.setattr(apis, "_resolve_skill",
+                        lambda *a, **k: pytest.fail("finished task reached routing"))
+    writes = []
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: writes.append((a, k)))
+    task = {"title": "Finished work", "status": "done", "tags": []}
+    _dispatch("ent_finished", task, n)
+    assert n.sent == [] and writes == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+    monkeypatch.setattr(apis, "_unroutable", UnroutableLedger(path=tmp_path / "l.json"))
+    monkeypatch.setattr(apis, "_created_seen", {})
+    _dispatch("ent_finished", task, n)
+    assert n.sent == [] and writes == []
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+    assert apis._unroutable.drain(force=True) is None
 
 
 def test_a_routable_task_is_never_escalated(monkeypatch):
@@ -525,10 +557,10 @@ def _conditional_writes(monkeypatch, status_write, reason_write=None, readback=N
     return writes
 
 
-def _alert(n, eid):
-    """The one 'ownership unknown' alert for the task, and no other page about it."""
+def _alert(n, eid, expected="ownership unknown"):
+    """The one alert for the task, and no other page about it."""
     about = [m for m in n.sent if eid in m]
-    assert len(about) == 1 and "ownership unknown" in about[0], n.sent
+    assert len(about) == 1 and expected in about[0], n.sent
     return about[0]
 
 
@@ -1284,8 +1316,8 @@ def test_pr_correction_and_build_released_still_honor_a_session_assignee(_world,
 
 # ── every field the routing decision reads is validated at the decision point ─
 # An unrecognised status, or a malformed / not-well-formed value of any field the
-# decision reads, makes ownership UNKNOWN: no routing write, no execution, no
-# ledger entry, and the one ownership-unknown alert.
+# decision reads, holds dispatch: no routing write, no execution, no ledger entry,
+# and one alert. Only genuinely unknown ownership uses the ownership-unknown wording.
 
 
 class _ReachedRouting(Exception):
@@ -1309,19 +1341,129 @@ def _assigned(**fields):
             "tags": [], **fields}
 
 
-def _assert_refused(writes, n, eid, phrase):
+def _assert_refused(writes, n, eid, phrase, *, expected_alert="ownership unknown"):
     assert writes == [], "a routing write landed on an unknown decision"
-    assert phrase in _alert(n, eid)
+    assert phrase in _alert(n, eid, expected_alert)
     _ledger_untouched()
 
 
 @pytest.mark.parametrize("status", ["banana", "", " ", "queued!", "pending-ish",
                                     "waiting", "in_progress"])
-def test_unrecognised_status_is_unknown_and_never_routed(monkeypatch, status):
+def test_unrecognised_status_holds_dispatch_and_never_routes(monkeypatch, status):
     writes = _refusal_harness(monkeypatch)
     n = _Notifier()
     _dispatch("ent_unrec_status", _assigned(status=status), n)
-    _assert_refused(writes, n, "ent_unrec_status", "the task's status is unrecognised")
+    _assert_refused(writes, n, "ent_unrec_status", "task status is unrecognised",
+                    expected_alert="Dispatch is held for this task; reconcile its status.")
+    assert repr(status[:80]) in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
+
+
+@pytest.mark.parametrize("assigned_to", ["cicada", None], ids=["assigned", "unowned"])
+def test_unrecognised_status_alert_names_dispatch_hold(monkeypatch, assigned_to):
+    writes = _refusal_harness(monkeypatch)
+    n = _Notifier()
+    task = {"title": "Neutral task", "status": "legacy_waiting", "tags": []}
+    if assigned_to is not None:
+        task["assigned_to"] = assigned_to
+
+    _dispatch("ent_unrec_alert", task, n)
+
+    assert writes == []
+    assert n.sent == [
+        "ent_unrec_alert: task status is unrecognised: 'legacy_waiting'. "
+        "Dispatch is held for this task; reconcile its status."
+    ]
+    assert n.details[0][0] == apis.Priority.WARN
+    _ledger_untouched()
+
+
+def test_unrecognised_status_warns_once_per_task_and_day(monkeypatch):
+    writes = _refusal_harness(monkeypatch)
+    n = _Notifier()
+    task = {"title": "Private task data", "status": "legacy_waiting", "tags": []}
+    _dispatch("ent_unknown_status", task, n)
+    _dispatch("ent_unknown_status", task, n)
+    assert writes == []
+    assert len(n.sent) == 1
+    assert "legacy_waiting" in n.sent[0]
+    assert "Private task data" not in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
+    assert "unrecognised-status:ent_unknown_status:" in n.details[0][1]
+    _ledger_untouched()
+
+
+def test_unrecognised_status_report_handles_none():
+    n = _Notifier()
+    apis._report_unrecognised_status("ent_null_status", None, n)
+    assert len(n.sent) == 1
+    assert n.details[0][0] == apis.Priority.WARN
+    assert "None" in n.sent[0]
+    assert "reconcile its status" in n.sent[0]
+
+
+def test_unrecognised_status_dedupe_survives_notifier_restart(monkeypatch, tmp_path):
+    writes = _refusal_harness(monkeypatch)
+    monkeypatch.setenv("ATELES_DEDUPE_JOURNAL_PATH", str(tmp_path / "dedupe.json"))
+    monkeypatch.setenv("ATELES_DIGEST_QUEUE_PATH", str(tmp_path / "digest.json"))
+    monkeypatch.setenv("ATELES_NOTIFY_SINK_DIR", str(tmp_path / "sink"))
+    monkeypatch.setenv("ATELES_NOTIFY_NEOTOMA_SINK", "off")
+
+    class _Clock(datetime):
+        current_day = 25
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, cls.current_day, tzinfo=timezone.utc)
+
+    class _Transport:
+        def __init__(self):
+            self.sent = []
+
+        def __len__(self):
+            return 1
+
+        def notify(self, body=""):
+            self.sent.append(body)
+            return True
+
+    monkeypatch.setattr(apis, "datetime", _Clock)
+    transport = _Transport()
+
+    def restarted_notifier():
+        notifier = Notifier(rubric={"silence_start": "", "silence_end": "",
+                                    "timezone": "Europe/Madrid"})
+        notifier._email_primary = False
+        notifier._apprise = transport
+        notifier._baseline_state = lambda: "off"
+        return notifier
+
+    task = {"status": "legacy_waiting", "tags": []}
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 1
+    assert "reconcile its status" in transport.sent[0]
+    assert (tmp_path / "dedupe.json").exists()
+
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 1
+
+    _Clock.current_day = 26
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 2
+    _dispatch("ent_other_status", task, restarted_notifier())
+    assert len(transport.sent) == 3
+    assert writes == []
+    _ledger_untouched()
+
+
+def test_unrecognised_status_value_is_truncated(monkeypatch):
+    _refusal_harness(monkeypatch)
+    n = _Notifier()
+    status = "x" * 80 + "hidden_suffix"
+    _dispatch("ent_long_status", {"status": status, "tags": []}, n)
+    assert "'" + "x" * 80 + "'" in n.sent[0]
+    assert "hidden_suffix" not in n.sent[0]
+    assert n.details[0][0] == apis.Priority.WARN
 
 
 @pytest.mark.parametrize("status", ["PENDING ", " Pending", "open", None],
@@ -1345,12 +1487,15 @@ def test_recognised_terminal_status_is_left_alone_as_before(monkeypatch, status)
     _ledger_untouched()
 
 
-def test_unrecognised_status_on_prewrite_reread_is_unknown(monkeypatch):
+def test_unrecognised_status_on_prewrite_reread_holds_dispatch(monkeypatch):
     writes = _unreadable_reread(monkeypatch, ({"status": "banana", "tags": []}, "v1"))
     n = _Notifier()
     _dispatch("ent_unrec_reread", {"title": "Unknown work", "tags": []}, n)
     assert writes == []
-    assert "the re-read's status is unrecognised" in _alert(n, "ent_unrec_reread")
+    assert "'banana'" in _alert(
+        n, "ent_unrec_reread", "Dispatch is held for this task; reconcile its status."
+    )
+    assert n.details[0][0] == apis.Priority.WARN
     _ledger_untouched()
 
 
