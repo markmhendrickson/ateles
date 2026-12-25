@@ -119,6 +119,30 @@ def test_series_bound_multiword_keyword_keeps_substring_match(handler_type, rail
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_series_bound_keyword_keeps_lowercase_comparison(handler_type, rail):
+    profile = _payment_profile(rail)
+    profile.calendar_keywords = ["strasse"]
+    event = _session("own", title="Straße class")
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("title,keywords", [
+    (None, ["movement"]), (7, ["movement"]), ("", ["movement"]),
+    ("Movement", []), ("Movement", [""]),
+    ("Movement", ["class", None]), ("Movement", [None]),
+    ("Movement", [7]), ("Movement", "movement"),
+])
+def test_invalid_bound_title_or_keywords_never_match_or_raise(handler_type, rail, title, keywords):
+    profile = _payment_profile(rail)
+    profile.calendar_keywords = keywords
+    event = _session("invalid", title=title)
+    assert not title_matches_profile(profile, event)
+    assert handler_type(profile).matches([event]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
 def test_unbound_all_day_and_errands_do_not_match(handler_type, rail):
     profile = _payment_profile(rail, "")
     profile.calendar_keywords = ["movement"]
@@ -272,6 +296,34 @@ def test_unbound_contextual_title_journals_one_notice_and_all_day_is_silent(env,
         "unmatched_title:contextual"
     ]
     assert neo.writes == 0
+
+
+@pytest.mark.parametrize("bad_entry", [
+    {"state": "pending", "notified": False},
+    {"state": payment_journal.SESSION_UNMATCHED_TITLE, "notified": "false"},
+])
+def test_corrupt_unmatched_title_journal_holds_run_and_alerts(env, monkeypatch, bad_entry):
+    world, neo = env
+    profile = _payment_profile("btc", "")
+    profile.calendar_keywords = ["movement"]
+    world.handler = BtcTransferHandler(profile)
+    world.calendars = {"primary": [_session("contextual", recurring=None, title="Movement after work")]}
+    path = consent_email.journal_path()
+    journal = payment_journal.load(path)
+    journal["sessions"]["unmatched_title:contextual"] = bad_entry
+    path.write_text(json.dumps(journal))
+    notices = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: notices.append((message, kwargs)) or True)
+
+    assert monedula.main() is False
+    assert any(
+        "payment_journal_unreadable" in message and kwargs.get("priority") == "blocker"
+        for message, kwargs in notices
+    )
+    assert neo.writes == 0
+    assert neo.rows == {}
+    assert world.handler.matches(world.calendars["primary"]) == []
+    assert payment_journal.load(path)["sessions"]["unmatched_title:contextual"] == bad_entry
 
 
 @pytest.mark.parametrize("invalid_entry", ["movement class", "", None, "move-ment"])

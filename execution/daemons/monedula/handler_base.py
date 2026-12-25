@@ -94,8 +94,11 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         return False
 
     if series_id:
-        folded_summary = summary.casefold()
-        return any(keyword.casefold() in folded_summary for keyword in keywords)
+        lowered_summary = summary.lower()
+        return any(
+            keyword.lower() in lowered_summary
+            for keyword in keywords if isinstance(keyword, str) and keyword
+        )
 
     def normalize(value: str) -> str:
         value = unicodedata.normalize("NFKC", value)
