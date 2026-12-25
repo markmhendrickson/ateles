@@ -2687,7 +2687,7 @@ async def _queue_recovery_machine_state(executor, run_id: str) -> bool | None:
         for machine_id in ids:
             machine = await executor.client.get(machine_id)
             if machine is None:
-                continue
+                return None
             config = machine.get("config")
             if not isinstance(config, dict):
                 return None
@@ -2786,17 +2786,15 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
                              ("commit", "push_state", "pushed_commit", "pr_url"))):
                     reason = "the receipt has run or push evidence"
                 else:
-                    admitted = receipt.get("existing_pr")
+                    repository = None
                     try:
+                        repository = _dispatch_repo_from_snapshot(snap)
                         target = build_delivery.existing_pr_target(
-                            snap, _dispatch_repo_from_snapshot(snap))
+                            snap, repository)
                     except Exception:
                         target = None
-                    if (target is None or not isinstance(admitted, dict)
-                            or admitted.get("head_sha") != target.head_sha
-                            or str(admitted.get("pr_number")) != str(target.number)
-                            or admitted.get("branch") != target.branch
-                            or admitted.get("base_branch") != target.base_branch):
+                    if not build_delivery.recovery_receipt_matches_target(
+                            key, receipt, repository, target):
                         reason = "the receipt's admitted PR head is unavailable or changed"
                     else:
                         try:
@@ -2826,6 +2824,18 @@ async def recover_fly_queue_waiters(notifier: Notifier, *, limit: int = 50) -> d
                 alert("the recovery task note could not be confirmed")
                 continue
             counts["noted"] += 1
+            noted_repository = None
+            try:
+                noted_repository = _dispatch_repo_from_snapshot(noted)
+                noted_target = build_delivery.existing_pr_target(
+                    noted, noted_repository)
+            except Exception:
+                noted_target = None
+            if (normalize_status(noted.get("status")) != TaskStatus.EXECUTING.value
+                    or not build_delivery.recovery_receipt_matches_target(
+                        key, receipt, noted_repository, noted_target)):
+                alert("the task's admitted PR target changed before re-queue")
+                continue
             # Re-read after the note and claim. A changed receipt cannot launch.
             held = (await asyncio.to_thread(ledger.snapshot))["deliveries"].get(key)
             if held != receipt:

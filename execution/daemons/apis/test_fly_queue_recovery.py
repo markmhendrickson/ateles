@@ -126,6 +126,13 @@ def recover(world):
     return asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
+def assert_reconciliation_without_dispatch(world, *, waiter_removed=True):
+    assert world.dispatches == []
+    assert len(world.notice.sent) == 1
+    assert world.notice.sent[0][1]["dedupe_key"] == f"fly-queue-recovery:{TASK}:{RUN}"
+    assert (RUN not in world.doc["queue_waiters"]) is waiter_removed
+
+
 @pytest.mark.parametrize("cloud_mode", ["0", "1"])
 def test_dead_waiter_requeues_once_under_the_same_receipt(world, monkeypatch, cloud_mode):
     monkeypatch.setenv(cloud_only.ENV_VAR, cloud_mode)
@@ -148,6 +155,70 @@ def test_moved_pr_head_alerts_once_without_dispatch(world, monkeypatch):
     assert len(world.notice.sent) == 1
     assert "head moved" in world.notes[0]
     assert RUN not in world.doc["queue_waiters"]
+
+
+def test_missing_machine_get_alerts_once_and_removes_claimed_waiter(world, monkeypatch):
+    executor = fly_runner.get_executor()
+
+    async def listed():
+        return [{"id": "machine-1"}]
+
+    monkeypatch.setattr(executor.client, "list", listed)
+    assert asyncio.run(apis._queue_recovery_machine_state(executor, RUN)) is None
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
+
+
+@pytest.mark.parametrize("snapshot, version", [
+    (None, None), ({"status": "blocked"}, "v2"),
+])
+def test_unreadable_or_nonexecuting_task_alerts_once_and_removes_claimed_waiter(
+        world, monkeypatch, snapshot, version):
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda task_id: (snapshot, version))
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
+
+
+@pytest.mark.parametrize("receipts", ["missing", "ambiguous"])
+def test_missing_or_ambiguous_receipt_alerts_once_and_removes_claimed_waiter(
+        world, receipts):
+    if receipts == "missing":
+        world.doc["deliveries"].clear()
+    else:
+        world.doc["deliveries"]["owner/other#task:" + TASK] = copy.deepcopy(world.receipt)
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
+
+
+def test_failed_note_confirmation_alerts_once_and_removes_claimed_waiter(world, monkeypatch):
+    monkeypatch.setattr(apis, "_queue_recovery_note", lambda task_id, message: None)
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
+
+
+def test_note_readback_mismatch_refuses_confirmation(world, monkeypatch):
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda task_id: (copy.deepcopy(world.row), "v1"))
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *args, **kwargs: SimpleNamespace(ok=True, version="v2"))
+    assert apis._queue_recovery_note(TASK, "recovered") is None
+
+
+@pytest.mark.parametrize("field, value", [
+    ("head_sha", "b" * 40), ("repo", "other/repo"), ("pr_number", 43),
+    ("context", json.dumps({"branch": "cicada/other", "base_branch": "main"})),
+])
+def test_target_changed_during_note_alerts_once_and_removes_claimed_waiter(
+        world, monkeypatch, field, value):
+    def changed_note(task_id, message):
+        snapshot = copy.deepcopy(world.row)
+        snapshot[field] = value
+        return snapshot
+
+    monkeypatch.setattr(apis, "_queue_recovery_note", changed_note)
+    recover(world)
+    assert_reconciliation_without_dispatch(world)
 
 
 def test_live_owner_is_untouched(world, monkeypatch):
@@ -255,3 +326,55 @@ def test_recovered_delivery_uses_original_receipt_and_settles_once(
     assert launches == [True]
     assert settled["token"] == "original-token"
     assert settled["run_id"] == "fly-new"
+
+
+def test_changed_target_after_recovery_preflight_refuses_launch(tmp_path, monkeypatch):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    admitted = build_delivery.FlyDeliveryPlan(
+        repository="owner/repo", branch="cicada/fix", base_branch="main",
+        key=KEY, issue_number=42,
+        target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
+        task_id=TASK)
+    receipt = build_delivery._reservation_entry(admitted, "original-token")
+    assert ledger.reserve_delivery(KEY, receipt)
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
+    launched = []
+
+    async def launch():
+        launched.append(True)
+        return None
+
+    changed = build_delivery.FlyDeliveryPlan(
+        repository="owner/repo", branch="cicada/fix", base_branch="main",
+        key=KEY, issue_number=42,
+        target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", "b" * 40),
+        task_id=TASK)
+    result = asyncio.run(build_delivery.run_fly_delivery(
+        changed, launch, lambda reason: reason, recovery_receipt=receipt))
+    assert "changed" in result
+    assert launched == []
+
+
+def test_changed_receipt_after_recovery_preflight_refuses_launch(tmp_path, monkeypatch):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    plan = build_delivery.FlyDeliveryPlan(
+        repository="owner/repo", branch="cicada/fix", base_branch="main",
+        key=KEY, issue_number=42,
+        target=build_delivery.ExistingPRTarget(42, "cicada/fix", "main", HEAD),
+        task_id=TASK)
+    receipt = build_delivery._reservation_entry(plan, "original-token")
+    assert ledger.reserve_delivery(KEY, receipt)
+    monkeypatch.setattr(build_delivery, "_delivery_ledger", lambda: ledger)
+    launched = []
+
+    async def launch():
+        launched.append(True)
+        return None
+
+    # A second ledger read at the delivery entrance sees a different receipt.
+    changed = {**receipt, "token": "another-token"}
+    assert ledger.replace_delivery(KEY, receipt, changed)
+    result = asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: reason, recovery_receipt=receipt))
+    assert "changed" in result
+    assert launched == []

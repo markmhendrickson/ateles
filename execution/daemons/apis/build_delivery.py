@@ -1623,6 +1623,24 @@ def _reservation_entry(plan: FlyDeliveryPlan, token: str) -> dict:
                 **({"associated_keys": [canonical_key(plan.source_key)]} if plan.source_key else {})} if plan.target else {})}
 
 
+def recovery_receipt_matches_target(key: str, receipt: dict, repository: str | None,
+                                    target: ExistingPRTarget | None) -> bool:
+    """The admitted correction target must still be the target being launched."""
+    if target is None or not isinstance(receipt, dict):
+        return False
+    try:
+        if canonical_key(key) != fly_delivery_key(repository, target.number):
+            return False
+        admitted = receipt.get("existing_pr")
+        return (isinstance(admitted, dict)
+                and str(admitted.get("pr_number")) == str(target.number)
+                and admitted.get("head_sha") == target.head_sha
+                and admitted.get("branch") == target.branch
+                and admitted.get("base_branch") == target.base_branch)
+    except (TypeError, ValueError, BuildWorktreeError):
+        return False
+
+
 def _supersede_settled_correction(plan: FlyDeliveryPlan) -> str | None:
     """Replace a settled existing-PR correction receipt with this dispatch's
     reservation when ``supersedable_correction`` holds, and return the new
@@ -1718,9 +1736,15 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked, *, recovery_r
         # A claimed queue waiter is the only caller. Re-read the exact receipt:
         # an intervening settlement or clear cannot authorize a second run.
         held = _delivery_ledger().snapshot().get("deliveries", {}).get(canonical_key(plan.key))
-        if (held != recovery_receipt or held.get("status") != "launching"
+        if (held != recovery_receipt or not isinstance(held, dict)
+                or held.get("status") != "launching"
                 or held.get("run_id") or not held.get("token")
-                or held.get("task_id") != plan.task_id):
+                or held.get("task_id") != plan.task_id
+                or plan.target is None
+                or plan.branch != plan.target.branch
+                or plan.base_branch != plan.target.base_branch
+                or not recovery_receipt_matches_target(
+                    plan.key, held, plan.repository, plan.target)):
             return blocked("the recovered Fly receipt changed; not launching")
         token = held["token"]
     elif reason:
