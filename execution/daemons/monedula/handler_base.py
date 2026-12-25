@@ -32,6 +32,11 @@ STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
 
 
 MAX_CALENDAR_ID_LENGTH = 1024
+TIME_MARKER = re.compile(
+    r"(?<!\w)(?:before|after|then|post|pre|during|until|since|following|"
+    r"prior(?:[^\w]|_)+to|antes|despues|luego|tras|durante|hasta|desde|previo|"
+    r"posterior|abans|despres|durant|fins|des(?:[^\w]|_)+de|previ)(?!\w)"
+)
 
 
 def valid_calendar_id(value: Any) -> bool:
@@ -86,19 +91,16 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         )
         return "".join(char for char in decomposed if not unicodedata.combining(char))
 
-    # Normalize compatibility brackets before removing context. Keep removed
-    # clauses so a hidden time marker cannot turn an errand into a session.
+    # Reject context markers in the entire normalized title before removing
+    # brackets, including markers inside clauses that will be discarded.
     title = normalize(summary)
-    context_clauses = []
-
-    def remove_context(match: re.Match[str]) -> str:
-        context_clauses.append(match.group())
-        return " "
+    if TIME_MARKER.search(title):
+        return False
 
     while True:
         stripped, count = re.subn(
             r"\([^()]*\)|\[[^\[\]]*\]",
-            remove_context,
+            " ",
             title,
         )
         if not count:
@@ -106,18 +108,9 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         title = stripped
     if any(char in title for char in "()[]"):
         return False
-    time_clause = r"(?<!\w)(?:after|before|post|tras|despues\s+de|despres\s+de)(?!\w)"
-    if any(re.search(time_clause, clause) for clause in context_clauses):
-        return False
     normalized_keywords = [" ".join(normalize(word).split()) for word in keywords]
     if any(not word for word in normalized_keywords):
         return False
-    # A trailing time clause describes another activity, not the event itself.
-    title = re.split(
-        r"(?<!\w)(?:after|before|post|tras|despues\s+de|despres\s+de)[\s-]+",
-        title,
-        maxsplit=1,
-    )[0]
     return any(
         re.search(
             r"(?<!\w)" + re.escape(word).replace(r"\ ", r"\s+") + r"(?!\w)",

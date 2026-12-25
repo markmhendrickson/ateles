@@ -89,6 +89,50 @@ def test_context_keyword_does_not_raise_session_match(handler_type, rail, keywor
     assert handler_type(profile).matches([event]) == []
 
 
+TIME_MARKERS = [
+    "before", "after", "then", "post", "pre", "during", "until", "since",
+    "following", "prior to", "prior-to",
+    "antes", "antes de", "después", "después de", "despues", "despues de",
+    "luego", "tras",
+    "durante", "hasta", "desde", "previo", "posterior",
+    "abans", "abans de", "després", "després de", "despres", "despres de",
+    "durant", "fins",
+    "des de", "des—de", "previ",
+]
+TIME_SEPARATORS = [
+    " ", "-", "–", "—", ":", ",", ";", "/",
+    "－", "：", "，", "；", "／", "()", "[]", "{}", "<>",
+    "（）", "［］", "｛｝", "〈〉",
+]
+BRACKET_SEPARATORS = {"()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉"}
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("position", ["leading", "middle", "trailing"])
+@pytest.mark.parametrize("separator", TIME_SEPARATORS)
+@pytest.mark.parametrize("marker", TIME_MARKERS)
+def test_contextual_time_marker_matrix_rejects_whole_title(
+    handler_type, rail, position, separator, marker,
+):
+    if separator in BRACKET_SEPARATORS:
+        wrapped = f"{separator[0]}{marker}{separator[1]}"
+        titles = {
+            "leading": f"{wrapped} Charge the car therapy",
+            "middle": f"Charge the car {wrapped} therapy",
+            "trailing": f"Charge the car therapy {wrapped}",
+        }
+    else:
+        titles = {
+            "leading": f"{marker}{separator}Charge the car therapy",
+            "middle": f"Charge the car {marker}{separator}therapy",
+            "trailing": f"Charge the car therapy{separator}{marker}",
+        }
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["therapy"]
+    event = _session("errand", recurring=None, title=titles[position])
+    assert handler_type(profile).matches([event]) == []
+
+
 @pytest.mark.parametrize("handler_type,rail", RAILS)
 @pytest.mark.parametrize("keywords,title", [
     (["therapy"], "Therapy"),
@@ -376,6 +420,7 @@ def test_paid_session_rolls_due_from_next_real_session_not_earlier_errand(
 @pytest.mark.parametrize("handler_type,rail,keyword,title", [
     (WiseTransferHandler, "wise", "therapy", "Move the car and charge it (after therapy)"),
     (BtcTransferHandler, "btc", "yoga", "Charge the car after yoga"),
+    (WiseTransferHandler, "wise", "terapia", "Cargar el coche antes de terapia"),
 ])
 def test_contextual_errand_never_creates_approval_or_journal_entry_on_repeat_ticks(
     env, handler_type, rail, keyword, title,
