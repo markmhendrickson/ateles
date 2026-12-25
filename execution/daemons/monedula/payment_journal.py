@@ -921,6 +921,7 @@ SESSION_PENDING = "pending"
 SESSION_SETTLED = "settled"  # paid, or already recorded as paid
 SESSION_SKIPPED = "skipped"  # explicit operator SKIP
 SESSION_DROPPED = "dropped"  # event or profile no longer exists
+SESSION_UNMATCHED_TITLE = "unmatched_title"  # observed, but never proposed for payment
 SESSION_TERMINAL = frozenset({SESSION_SETTLED, SESSION_SKIPPED, SESSION_DROPPED})
 
 
@@ -941,6 +942,38 @@ def pending_sessions(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for k, v in data["sessions"].items()
         if isinstance(v, dict) and (v.get("state") or SESSION_PENDING) == SESSION_PENDING
     }
+
+
+def note_unmatched_title(path: Path, event_id: str) -> bool:
+    """Record one rejected title per event id; return whether its notice is pending."""
+    key = f"unmatched_title:{event_id}"
+    data = load(path)
+    entry = data["sessions"].get(key)
+    if entry is None:
+        data["sessions"][key] = {
+            "state": SESSION_UNMATCHED_TITLE,
+            "first_seen": time.time(),
+            "notified": False,
+        }
+        _write(path, data)
+        entry = load(path)["sessions"].get(key)
+    if not isinstance(entry, dict) or entry.get("state") != SESSION_UNMATCHED_TITLE:
+        raise JournalError("unmatched title record malformed")
+    if type(entry.get("notified")) is not bool:
+        raise JournalError("unmatched title notice state malformed")
+    return entry.get("notified") is not True
+
+
+def mark_unmatched_title_notified(path: Path, event_id: str) -> None:
+    key = f"unmatched_title:{event_id}"
+    data = load(path)
+    entry = data["sessions"].get(key)
+    if not isinstance(entry, dict) or entry.get("state") != SESSION_UNMATCHED_TITLE:
+        raise JournalError("unmatched title record missing")
+    entry["notified"] = True
+    _write(path, data)
+    if load(path)["sessions"].get(key, {}).get("notified") is not True:
+        raise JournalError("unmatched title notice did not persist")
 
 
 def note_pending(path: Path, key: str, *, ended_at: float | None = None) -> None:

@@ -150,6 +150,17 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   the count and date without event titles or identifiers. No payment approval
   is raised for those events. If one should be paid, check the profile's
   configured series id before the next tick.
+- **Unbound title keywords:** profiles without a calendar series id must use one
+  single-word alphabetic keyword per `calendar_keywords` entry. Their timed
+  events match only plain titles containing a keyword and optional neutral
+  session words. Series-bound profiles retain their previous substring keyword
+  behavior, including multiword keywords. An invalid unbound entry holds that
+  profile and produces a notice naming its profile id and the invalid entry's
+  position, without showing the keyword. Correct that entry to a single word
+  in the profile configuration. A timed event containing a keyword whose title
+  has extra words or punctuation is journaled once by event id and gets a
+  notice with the event id and manual-approval recovery. All-day reminders
+  remain silent.
 - **Cutover:** a session already paid under the pre-window obligation key is
   recognised by that legacy key and marked settled, never raised again.
 

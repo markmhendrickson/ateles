@@ -93,27 +93,19 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
     ):
         return False
 
+    if series_id:
+        folded_summary = summary.casefold()
+        return any(keyword.casefold() in folded_summary for keyword in keywords)
+
     def normalize(value: str) -> str:
         value = unicodedata.normalize("NFKC", value)
         value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
         value = unicodedata.normalize("NFKD", value.casefold())
         return "".join(char for char in value if not unicodedata.combining(char))
 
-    normalized_keywords = set()
-    for keyword in keywords:
-        if not isinstance(keyword, str) or any(
-            not (char.isalpha() or unicodedata.category(char).startswith("M"))
-            for char in keyword
-        ):
-            return False
-        word = normalize(keyword)
-        if not word or not word.isalpha():
-            return False
-        normalized_keywords.add(word)
-
-    if series_id:
-        folded_summary = summary.casefold()
-        return any(keyword.casefold() in folded_summary for keyword in keywords)
+    if invalid_unbound_keyword_position(keywords) is not None:
+        return False
+    normalized_keywords = {normalize(keyword) for keyword in keywords}
 
     # Trim only the edges after compatibility normalization. Invisible controls
     # inside the remaining title could join words, so reject them below.
@@ -134,6 +126,22 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
     return bool(normalized_keywords.intersection(tokens)) and all(
         token in normalized_keywords or token in NEUTRAL_SESSION_WORDS for token in tokens
     )
+
+
+def invalid_unbound_keyword_position(keywords: Any) -> int | None:
+    """Return the one-based position of the first invalid plain-title keyword."""
+    if not isinstance(keywords, (list, tuple)):
+        return 1
+    for position, keyword in enumerate(keywords, 1):
+        if not isinstance(keyword, str) or not keyword or any(
+            not (char.isalpha() or unicodedata.category(char).startswith("M"))
+            for char in keyword
+        ):
+            return position
+        folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", keyword).casefold())
+        if not "".join(char for char in folded if not unicodedata.combining(char)).isalpha():
+            return position
+    return None
 
 
 def matching_events(profile: Any, events: list[dict]) -> list[dict]:

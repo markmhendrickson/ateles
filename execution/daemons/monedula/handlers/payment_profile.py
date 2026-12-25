@@ -53,9 +53,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 try:
-    from ..handler_base import valid_configured_series_id, valid_due_date
+    from ..handler_base import invalid_unbound_keyword_position, valid_configured_series_id, valid_due_date
 except ImportError:
-    from handler_base import valid_configured_series_id, valid_due_date
+    from handler_base import invalid_unbound_keyword_position, valid_configured_series_id, valid_due_date
 
 # Cloudflare fronts the hosted Neotoma instance and blocks urllib's default
 # User-Agent with a 1010 "browser signature" 403. Any explicit UA passes.
@@ -276,6 +276,7 @@ def load_profiles_from_neotoma(
         REASON_FETCH_FAILED,
         REASON_FETCH_REJECTED,
         REASON_MALFORMED_PROFILE,
+        REASON_BAD_PLAIN_KEYWORD,
         REASON_MISSING_LABEL,
         REASON_UNREACHABLE,
         Stranding,
@@ -471,7 +472,6 @@ def load_profiles_from_neotoma(
             )
             return
 
-        calendar_keywords = _keyword_list(snap.get("calendar_keywords", []))
         recurring_id = snap.get("calendar_recurring_event_id")
         if not valid_configured_series_id(recurring_id):
             log.warning("payment_profile has malformed calendar series id — skipped")
@@ -480,6 +480,25 @@ def load_profiles_from_neotoma(
                 "Calendar series id is invalid; this profile was held. Check its type, length and control characters.",
             )
             return
+
+        raw_keywords = snap.get("calendar_keywords", [])
+        if not recurring_id:
+            raw_entries = raw_keywords
+            if isinstance(raw_entries, str):
+                try:
+                    raw_entries = json.loads(raw_entries)
+                except ValueError:
+                    raw_entries = raw_entries.split(",")
+            position = invalid_unbound_keyword_position(raw_entries)
+            if position is not None:
+                raw_id = item.get("entity_id")
+                _strand(
+                    raw_id if isinstance(raw_id, str) else "", "(invalid calendar keyword)",
+                    REASON_BAD_PLAIN_KEYWORD,
+                    f"Keyword position {position} must be a single word.",
+                )
+                return
+        calendar_keywords = _keyword_list(raw_keywords)
 
         raw_due_date = _due_date_field(snap)
         declared_one_off = _bool_field(snap, "one_off")

@@ -108,6 +108,17 @@ def test_series_bound_emoji_title_keeps_keyword_substring_and_exact_identity(han
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_series_bound_multiword_keyword_keeps_substring_match(handler_type, rail):
+    profile = _payment_profile(rail)
+    profile.calendar_keywords = ["movement class"]
+    own = _session("own", title="Movement class")
+    other = _session("other", recurring="other-series", title="Movement class")
+    assert [m["event"]["id"] for m in handler_type(profile).matches([own, other])] == ["own"]
+    profile.calendar_recurring_event_id = ""
+    assert handler_type(profile).matches([own]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
 def test_unbound_all_day_and_errands_do_not_match(handler_type, rail):
     profile = _payment_profile(rail, "")
     profile.calendar_keywords = ["movement"]
@@ -235,6 +246,66 @@ def test_contextual_event_creates_no_approval_on_repeat_ticks(env, handler_type,
         assert neo.writes == 0
         assert neo.rows == {}
         assert payment_journal.session_state(world.journal, "test:context") is None
+
+
+@pytest.mark.parametrize("title", ["Movement after work", "Movement!"])
+def test_unbound_contextual_title_journals_one_notice_and_all_day_is_silent(env, monkeypatch, title):
+    world, neo = env
+    profile = _payment_profile("btc", "")
+    profile.calendar_keywords = ["movement"]
+    world.handler = BtcTransferHandler(profile)
+    contextual = _session("contextual", recurring=None, title=title)
+    reminder = _session("reminder", recurring=None, title="Movement after work")
+    reminder["start"] = {"date": "2026-11-11"}
+    world.calendars = {"primary": [contextual, reminder]}
+    notices = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: notices.append(message) or True)
+
+    world.tick()
+    world.tick(minutes=15)
+    assert len([message for message in notices if "was not matched" in message]) == 1
+    assert "contextual" in notices[0]
+    assert "reminder" not in notices[0]
+    assert "edit the event title to the plain form" in notices[0].lower()
+    assert "approve this payment manually" in notices[0].lower()
+    assert list(key for key in world.journal["sessions"] if key.startswith("unmatched_title:")) == [
+        "unmatched_title:contextual"
+    ]
+    assert neo.writes == 0
+
+
+@pytest.mark.parametrize("invalid_entry", ["movement class", "", None, "move-ment"])
+def test_unbound_invalid_config_reports_position_and_valid_config_is_quiet(monkeypatch, invalid_entry):
+    from handlers import load_handlers
+    from strandings import REASON_BAD_PLAIN_KEYWORD
+
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    bad = _profile(payment_type="btc", btc_address="synthetic-address")
+    bad["entity_id"] = "profile-invalid"
+    bad["snapshot"]["calendar_keywords"] = ["movement", invalid_entry]
+    good = _profile(payment_type="btc", btc_address="synthetic-address")
+    good["entity_id"] = "profile-valid"
+    good["snapshot"]["calendar_keywords"] = ["movement"]
+    _serve(monkeypatch, {"entities": [bad, good]})
+    strandings = []
+    handlers = load_handlers(strandings)
+    assert [h.profile.entity_id for h in handlers] == ["profile-valid"]
+    assert [(s.entity_id, s.reason) for s in strandings] == [
+        ("profile-invalid", REASON_BAD_PLAIN_KEYWORD)
+    ]
+    notices = []
+    monkeypatch.setattr(monedula, "_notify", lambda message, **kwargs: notices.append(message) or True)
+    monedula._notify_invalid_plain_keywords([*strandings, *strandings])
+    assert len(notices) == 1
+    assert "profile-invalid" in notices[0] and "position 2" in notices[0]
+    assert "single-word" in notices[0] and "movement class" not in notices[0]
+    _serve(monkeypatch, {"entities": [good]})
+    valid_strandings = []
+    assert [h.profile.entity_id for h in load_handlers(valid_strandings)] == ["profile-valid"]
+    monedula._notify_invalid_plain_keywords(valid_strandings)
+    assert valid_strandings == []
+    assert len(notices) == 1
 
 
 @pytest.mark.parametrize("module,rail,keyword", [
@@ -971,7 +1042,7 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     """A malformed field raises nowhere: that one profile is held with its own stranding, a healthy
     sibling still loads, and no process-settings profile is used."""
     from strandings import (
-        REASON_BAD_DUE_DATE, REASON_FETCH_FAILED, REASON_FETCH_REJECTED,
+        REASON_BAD_DUE_DATE, REASON_BAD_PLAIN_KEYWORD, REASON_FETCH_FAILED, REASON_FETCH_REJECTED,
         REASON_MALFORMED_PROFILE,
     )
 
@@ -990,7 +1061,7 @@ def test_malformed_profile_field_holds_that_profile_only_and_is_reported(field, 
     profiles = load_profiles_with_neotoma_fallback(stranded)
     assert [p.label for p in profiles] == ["Good profile"]
     assert len(stranded) == 1 and stranded[0].reason in (
-        REASON_MALFORMED_PROFILE, "invalid_amount", "invalid_wise_recipient_id",
+        REASON_MALFORMED_PROFILE, REASON_BAD_PLAIN_KEYWORD, "invalid_amount", "invalid_wise_recipient_id",
         "unknown_payment_type", "invalid_wise_legal_type", REASON_BAD_DUE_DATE)
     if field == "due_date":
         assert stranded[0].reason == REASON_BAD_DUE_DATE and (
@@ -1200,6 +1271,7 @@ def test_every_stored_field_is_read_through_a_typed_accessor():
     source = inspect.getsource(module.load_profiles_from_neotoma)
     raw_allowed = {
         "status", "label", "prefix", "calendar_recurring_event_id", "payment_type", "amount_eur",
+        "calendar_keywords",  # checked for invalid plain-title entries immediately below its read
     }
     wrappers = ("_keyword_list(", "parse_wise_recipient_id(")
     offenders = []
@@ -1319,11 +1391,11 @@ def test_wise_one_off_cannot_be_triggered_by_falsy_keywords_or_a_numeric_due_dat
     keywords, due_date, monkeypatch
 ):
     """The effect on the Wise route: a malformed keyword list or a numeric due date builds no
-    handler, produces no due-date match and records the malformed-profile stranding. (The valid
+    handler, produces no due-date match and records the invalid-keyword stranding. (The valid
     text date with a falsy keyword entry is held for the keyword entry; the numeric date alone is
     held for the date.)"""
     from handlers import load_handlers
-    from strandings import REASON_MALFORMED_PROFILE
+    from strandings import REASON_BAD_PLAIN_KEYWORD
 
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
@@ -1334,7 +1406,7 @@ def test_wise_one_off_cannot_be_triggered_by_falsy_keywords_or_a_numeric_due_dat
     _serve(monkeypatch, {"entities": [entity]})
     stranded = []
     assert load_handlers(stranded) == []
-    assert [s.reason for s in stranded] == [REASON_MALFORMED_PROFILE]
+    assert [s.reason for s in stranded] == [REASON_BAD_PLAIN_KEYWORD]
 
 
 @pytest.mark.parametrize("field,value", [("wise_iban", {}), ("wise_recipient_name", []), ("one_off", "false"),

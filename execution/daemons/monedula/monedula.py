@@ -344,6 +344,7 @@ def _notify_series_mismatches(handler: Any, events: list[dict], fallback_date: s
     profile = getattr(handler, "profile", None)
     series_id = getattr(profile, "calendar_recurring_event_id", "")
     if not series_id:
+        _notify_unmatched_titles(handler, events)
         return
     counts: dict[str, int] = {}
     for event in events:
@@ -365,6 +366,58 @@ def _notify_series_mismatches(handler: Any, events: list[dict], fallback_date: s
             "the profile's series id.",
             priority="warn",
             dedupe_key=f"monedula:series_mismatch:{profile_key}:{event_date}",
+        )
+
+
+def _notify_unmatched_titles(handler: Any, events: list[dict]) -> None:
+    """Record and report timed keyword hits rejected by the plain-title rule."""
+    import payment_journal
+    from consent_email import journal_path
+    from handler_base import invalid_unbound_keyword_position, title_matches_profile, valid_calendar_id
+
+    profile = handler.profile
+    keywords = profile.calendar_keywords
+    if invalid_unbound_keyword_position(keywords) is not None:
+        return
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        start = event.get("start")
+        summary = event.get("summary")
+        event_id = event.get("id")
+        if (not isinstance(start, dict) or not isinstance(start.get("dateTime"), str)
+                or not start["dateTime"] or not isinstance(summary, str)
+                or not valid_calendar_id(event_id)):
+            continue
+        if not any(keyword.casefold() in summary.casefold() for keyword in keywords):
+            continue
+        if title_matches_profile(profile, event):
+            continue
+        if payment_journal.note_unmatched_title(journal_path(), event_id):
+            delivered = _notify(
+                f"monedula: event {event_id} was not matched: the title has extra words "
+                "around the keyword. Edit the event title to the plain form, or approve "
+                "this payment manually.",
+                priority="warn",
+                dedupe_key=f"monedula:unmatched_title:{event_id}",
+            )
+            if delivered:
+                payment_journal.mark_unmatched_title_notified(journal_path(), event_id)
+
+
+def _notify_invalid_plain_keywords(strandings: list) -> None:
+    """Report each invalid unbound profile once during this tick."""
+    from strandings import REASON_BAD_PLAIN_KEYWORD
+
+    seen = set()
+    for stranded in strandings:
+        if stranded.reason != REASON_BAD_PLAIN_KEYWORD or stranded.entity_id in seen:
+            continue
+        seen.add(stranded.entity_id)
+        _notify(
+            f"monedula: payment profile {stranded.entity_id} has invalid calendar keyword "
+            f"{stranded.detail} Use one single-word keyword per entry for an unbound profile.",
+            priority="warn",
         )
 
 
@@ -2271,7 +2324,10 @@ def main() -> bool:
     # operational defect regardless of whether the rest of the run had
     # anything to do, and the "nothing to do" path returns early — which is
     # precisely how these stayed invisible for 17 days.
-    escalate_strandings(strandings)
+    from strandings import REASON_BAD_PLAIN_KEYWORD
+
+    _notify_invalid_plain_keywords(strandings)
+    escalate_strandings([s for s in strandings if s.reason != REASON_BAD_PLAIN_KEYWORD])
 
     # The daily claim gates the CALENDAR leg only — never the whole run.
     #
@@ -2351,7 +2407,15 @@ def main() -> bool:
     # Find triggered handlers from calendar
     triggered: list[tuple] = []  # [(handler, [match, ...]), ...]
     for handler in all_handlers:
-        _notify_series_mismatches(handler, events, yesterday_str)
+        try:
+            _notify_series_mismatches(handler, events, yesterday_str)
+        except payment_journal.JournalError as exc:
+            log.error("payment_journal_unreadable during title notice: %s", exc)
+            _notify(
+                _payment_journal_alert(str(exc)), priority="blocker",
+                dedupe_key=_payment_journal_alert_key(str(exc)), email_eligible=True,
+            )
+            return False
         matches = handler.matches(events)
         if matches:
             triggered.append((handler, matches))
