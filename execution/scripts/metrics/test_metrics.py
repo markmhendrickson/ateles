@@ -765,6 +765,42 @@ def test_observation_streams_advance_by_rows_returned_and_stop_at_the_cap():
         neotoma_io.fetch_entity_observations("e", ("status",), page=1, max_pages=3, requester=endless)
 
 
+@pytest.mark.parametrize("reader", ["query_complete", "query_complete_observations",
+                                     "fetch_entity_observations", "fetch_observation_stream"])
+def test_paged_read_refuses_response_larger_than_requested_limit(reader):
+    def overfull(method, path, body=None, **_):
+        rows = [{"entity_id": f"e{i}", "id": f"o{i}", "fields": {"status": "done"}}
+                for i in range(3)]
+        return {"entities" if reader == "query_complete" else "observations": rows, "total": 3}
+    with pytest.raises(neotoma_io.ReadLimitError, match="capacity"):
+        if reader == "query_complete":
+            neotoma_io.query_complete("task", page=2, requester=overfull)
+        elif reader == "query_complete_observations":
+            neotoma_io.query_complete("task", observations=True, page=2, requester=overfull)
+        elif reader == "fetch_entity_observations":
+            neotoma_io.fetch_entity_observations("e", ("status",), page=2, requester=overfull)
+        else:
+            neotoma_io.fetch_observation_stream("task", ("status",), page=2, requester=overfull)
+
+
+@pytest.mark.parametrize("reader", ["query_complete", "query_complete_observations",
+                                     "fetch_entity_observations", "fetch_observation_stream"])
+def test_paged_read_accepts_response_at_requested_limit(reader):
+    def full(method, path, body=None, **_):
+        rows = [{"entity_id": f"e{i}", "id": f"o{i}", "fields": {"status": "done"}}
+                for i in range(2)]
+        return {"entities" if reader == "query_complete" else "observations": rows, "total": 2}
+    if reader == "query_complete":
+        result = neotoma_io.query_complete("task", page=2, requester=full)
+    elif reader == "query_complete_observations":
+        result = neotoma_io.query_complete("task", observations=True, page=2, requester=full)
+    elif reader == "fetch_entity_observations":
+        result = neotoma_io.fetch_entity_observations("e", ("status",), page=2, requester=full)
+    else:
+        result = neotoma_io.fetch_observation_stream("task", ("status",), page=2, requester=full)
+    assert len(result) == 2
+
+
 def test_complete_cursor_paging_does_not_send_offset_or_snapshot_filters():
     calls = []
     def srv(method, path, body=None):

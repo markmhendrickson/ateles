@@ -182,6 +182,8 @@ def query_complete(entity_type: str, *, observations: bool = False,
         reported = res.get("total")
         if not isinstance(batch, list) or type(reported) is not int or reported < 0:
             raise ReadLimitError(f"{entity_type}: missing rows or total")
+        if len(batch) > page:
+            raise ReadLimitError(f"{entity_type}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
         if total is None:
             total = reported
         elif reported != total:
@@ -341,6 +343,8 @@ def fetch_entity_observations(entity_id: str, keep: tuple[str, ...], *, page: in
         total = res.get("total")
         if not isinstance(batch, list) or type(total) is not int or total < 0:
             raise ReadLimitError(f"entity {entity_id}: missing observations or total")
+        if len(batch) > page:
+            raise ReadLimitError(f"entity {entity_id}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
         if total_expected is None:
             total_expected = total
         elif total != total_expected:
@@ -384,6 +388,8 @@ def fetch_observation_stream(entity_type: str, keep: tuple[str, ...], *, page: i
         total = res.get("total")
         if not isinstance(batch, list) or type(total) is not int or total < 0:
             raise ReadLimitError(f"{entity_type}: missing observations or valid total")
+        if len(batch) > page:
+            raise ReadLimitError(f"{entity_type}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
         if total_expected is None:
             total_expected = total
         elif total != total_expected:

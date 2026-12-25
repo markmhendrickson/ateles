@@ -512,6 +512,8 @@ def load_cache(cache_dir: Path) -> dict[str, list[dict[str, Any]]]:
             raise
         if rows is None and name == "decisions":
             raise RuntimeError("decision feed unavailable: missing decisions cache; rerun the fetch step")
+        if rows is None and name == "reviews":
+            raise RuntimeError("review feed unavailable: missing reviews cache; rerun the fetch step")
         if rows is None and name != "reviews":
             raise SystemExit(f"missing cache {path}; run the fetch step first")
         out[name] = rows or []

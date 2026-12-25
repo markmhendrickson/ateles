@@ -114,6 +114,29 @@ def test_source_fetch_failure_does_not_store_or_publish_summary(tmp_path, monkey
     assert "last run failed:" in (tmp_path / "kpi-weekly-status.txt").read_text()
 
 
+def test_app_fetch_uses_repo_token_only_for_repo_urls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(kpi.github_app_token, "installation_token",
+                        lambda repo: calls.append(("mint", repo)) or f"token-for-{repo}")
+    def http_get(url, accept, *, token):
+        calls.append(("get", url, accept, token))
+        return {}
+    monkeypatch.setattr(kpi.repo_baseline, "http_get", http_get)
+    fetch = kpi.app_fetch(["owner/repo"])
+    fetch("https://api.github.com/repos/owner/repo/issues", "application/vnd.github+json")
+    fetch("https://api.npmjs.org/downloads/point/last-week/product")
+    fetch("https://example.test/other")
+    fetch("https://example.test/repos/owner/repo/issues")
+    assert calls == [
+        ("mint", "owner/repo"),
+        ("get", "https://api.github.com/repos/owner/repo/issues", "application/vnd.github+json",
+         "token-for-owner/repo"),
+        ("get", "https://api.npmjs.org/downloads/point/last-week/product", "application/json", ""),
+        ("get", "https://example.test/other", "application/json", ""),
+        ("get", "https://example.test/repos/owner/repo/issues", "application/json", ""),
+    ]
+
+
 def test_dispatch_capacity_stops_run_before_metric_store(tmp_path, monkeypatch):
     monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     calls = []
@@ -148,6 +171,32 @@ def test_missing_decision_cache_does_not_store(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="decision feed unavailable"):
         kpi.run(now=NOW, package="product", repos=["org/repo"], swarm_artifact="swarm:test",
                 swarm_logins={"agent"}, cache_dir=cache, summary_path=tmp_path / "summary.md")
+
+
+def test_missing_review_cache_after_fetch_does_not_store_or_publish(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
+    cache = tmp_path / "cache"
+    for name in kpi.swarm_ops_baseline.STREAMS:
+        kpi.neotoma_io.write_cache(cache / f"{name}.jsonl", [])
+    def fetched(*args, **kwargs):
+        (cache / "reviews.jsonl").unlink()
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_weekly_sources", fetched)
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "build_readings", lambda **kw: [])
+    monkeypatch.setattr(kpi.repo_baseline, "collect", lambda **kw: [
+        row("D1_npm_downloads_weekly", "npm:product", "2026-12-28T00:00:00Z", 12)])
+    monkeypatch.setattr(kpi.neotoma_io, "query_all", lambda *a, **k: [])
+    monkeypatch.setattr(kpi.neotoma_io, "store_and_verify", lambda *a, **k: pytest.fail("store called"))
+    path = tmp_path / "summary.md"
+    with pytest.raises(RuntimeError, match="review feed unavailable: missing reviews cache"):
+        kpi.run(now=NOW, package="product", repos=["org/repo"], swarm_artifact="swarm:test",
+                swarm_logins={"agent"}, cache_dir=cache, summary_path=path)
+    assert not path.exists()
+
+
+def test_empty_review_cache_means_zero_reviews(tmp_path):
+    for name in kpi.swarm_ops_baseline.STREAMS:
+        kpi.neotoma_io.write_cache(tmp_path / f"{name}.jsonl", [])
+    assert kpi.swarm_ops_baseline.load_cache(tmp_path)["reviews"] == []
 
 
 def test_unreadable_decision_cache_does_not_store(tmp_path, monkeypatch):

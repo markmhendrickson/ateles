@@ -94,8 +94,11 @@ def production_health(target: str) -> dict:
 
 def app_fetch(repos: list[str]):
     """Mint a repository-scoped App token at call time, without changing process env."""
+    api = urllib.parse.urlsplit(repo_baseline.GITHUB_API)
     def fetch(url: str, accept: str = "application/json"):
-        repo = next((r for r in repos if f"/repos/{r}/" in url), None)
+        parsed = urllib.parse.urlsplit(url)
+        repo = next((r for r in repos if parsed.scheme == api.scheme and parsed.netloc == api.netloc and
+                     parsed.path.startswith(f"/repos/{r}/")), None)
         token = github_app_token.installation_token(repo) if repo else ""
         return repo_baseline.http_get(url, accept, token=token)
     return fetch
