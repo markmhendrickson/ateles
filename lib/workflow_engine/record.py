@@ -38,6 +38,8 @@ a bare writer is a type error as well as a runtime refusal.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+from threading import Lock
 from typing import Protocol
 
 
@@ -119,6 +121,17 @@ class CheckpointRaised:
     reason: str
     idempotency_key: str
     needed_input: str | None = None
+
+
+@dataclass(frozen=True)
+class LeaseEdge:
+    """The principal-to-task LEASE relationship, separate from task fields."""
+
+    task_id: str
+    runner_id: str
+    claimed_at: datetime
+    expires_at: datetime
+    returned_at: datetime | None = None
 
 
 class RecordReader(Protocol):
@@ -264,6 +277,14 @@ class NonProductionCheckpointWriter:
         self._check_label(self._current_label())
         return self.writer.open_checkpoints_for_task(task_id)
 
+    def compare_and_write_lease(
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
+    ) -> bool:
+        self._check_label(self._current_label())
+        if not isinstance(self.writer, FakeRecordClient):
+            raise ProductionWriteRefused("lease writes require the in-memory record double")
+        return self.writer.compare_and_write_lease(task_id, expected, edge, new_claim=new_claim)
+
 
 def guess_instance_label(base_url: str | None) -> str:
     """
@@ -317,6 +338,31 @@ class FakeRecordClient:
     checkpoints: list[CheckpointRaised] = field(default_factory=list)
     _checkpoints_by_key: dict[str, CheckpointRaised] = field(default_factory=dict)
     write_call_count: int = 0
+    _leases: dict[str, LeaseEdge] = field(default_factory=dict)
+    lease_edges: list[LeaseEdge] = field(default_factory=list)
+    _lease_lock: Lock = field(default_factory=Lock)
+    lease_write_count: int = 0
+
+    def read_lease(self, task_id: str) -> LeaseEdge | None:
+        with self._lease_lock:
+            return self._leases.get(task_id)
+
+    def compare_and_write_lease(
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
+    ) -> bool:
+        """Atomically replace exactly the edge read by the caller."""
+        with self._lease_lock:
+            if self._leases.get(task_id) is not expected:
+                return False
+            if not new_claim:
+                index = next(i for i, previous in enumerate(self.lease_edges) if previous is expected)
+            self._leases[task_id] = edge
+            if new_claim:
+                self.lease_edges.append(edge)
+            else:
+                self.lease_edges[index] = edge
+            self.lease_write_count += 1
+            return True
 
     def register_declaration(self, decl: WorkflowDeclaration) -> None:
         self.declarations[(decl.declaration_scope, decl.workflow_type)] = decl
