@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +21,13 @@ CALENDAR = generator.render({}, []).encode()
 def event_calendar(title):
     history = {'c' * 64 + '@content-calendar.invalid': {
         'event': {'title': title, 'date': '2026-12-20', 'marker': 'Scheduled', 'url': None},
+        'modified': '2026-12-15T00:00:00+00:00', 'removed': None}}
+    return generator.render(history, []).encode()
+
+
+def url_calendar(url):
+    history = {'c' * 64 + '@content-calendar.invalid': {
+        'event': {'title': 'A public lesson', 'date': '2026-12-20', 'marker': 'Posted', 'url': url},
         'modified': '2026-12-15T00:00:00+00:00', 'removed': None}}
     return generator.render(history, []).encode()
 
@@ -162,6 +170,25 @@ def test_atomic_write_preserves_old_on_replace_failure(running_server):
     assert sorted((root / 'feeds').iterdir()) == [target]
 
 
+def test_directory_sync_failure_preserves_old_feed(running_server):
+    instance, root = running_server
+    old = event_calendar('Old public lesson')
+    assert put(instance, body=old)[0] == 204
+    target = root / 'feeds' / (TOKEN + '.ics')
+    original = server.os.fsync
+    calls = 0
+    def fail_second(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError('fixture directory sync failure')
+        return original(fd)
+    with patch.object(server.os, 'fsync', side_effect=fail_second):
+        assert put(instance, body=event_calendar('New public lesson'))[0] == 503
+    assert target.read_bytes() == old
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[::2] == (200, old)
+
+
 def test_size_cap(running_server):
     instance, _ = running_server
     one = event_calendar('A public lesson')
@@ -211,12 +238,74 @@ def test_publisher_revocation_takes_down_next_get(running_server):
     assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        assert admin_main(['--config', str(root / 'config.json'), 'revoke-local', '1' * 32]) == 0
-    assert 'Local token record updated only' in output.getvalue()
+        assert admin_main(['--config', str(root / 'config.json'), 'revoke-local', '1' * 32,
+                           '--publisher-directory', str(local)]) == 0
+    assert TOKEN not in output.getvalue()
     assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
-    (local / (TOKEN + '.ics')).unlink()
+    assert not (local / (TOKEN + '.ics')).exists()
     assert publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance)) == (0, 1)
     assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+@pytest.mark.parametrize(('encoded', 'denied'), [
+    ('Example%20Client', 'Example Client'),
+    ('Example%2520Client', 'Example Client'),
+    ('Example%2fClient', 'Example/Client'),
+    ('Example%2FClient', 'Example/Client'),
+    ('Example/Client', 'Example/Client'),
+])
+def test_encoded_deny_name_refused_on_every_surface(running_server, encoded, denied):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text(json.dumps([denied]))
+    (root / 'deny.json').write_text(json.dumps([denied]))
+    publish.initialize(local)
+    body = url_calendar('https://x.com/' + encoded + '/status/123')
+    assert put(instance, body=body)[0] == 404
+    (root / 'deny.json').write_text('[]')
+    assert put(instance, body=body)[0] == 204
+    (root / 'deny.json').write_text(json.dumps([denied]))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+    (local / (OTHER + '.ics')).write_bytes(body)
+    with pytest.raises(ValueError):
+        publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+
+
+def test_publisher_serializes_overlapping_snapshots(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    publish.initialize(local)
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    entered, release = threading.Event(), threading.Event()
+    class PausingOpener(FakeOpener):
+        def open(self, request_value, timeout):
+            entered.set()
+            assert release.wait(5)
+            return super().open(request_value, timeout)
+    errors = []
+    def run(opener):
+        try:
+            publish.publish(local, 'http://localhost:8080', SECRET, opener)
+        except Exception as error:
+            errors.append(error)
+    first = threading.Thread(target=run, args=(PausingOpener(instance),))
+    first.start()
+    assert entered.wait(5)
+    (local / (TOKEN + '.ics')).unlink()
+    (local / (OTHER + '.ics')).write_bytes(CALENDAR)
+    second = threading.Thread(target=run, args=(FakeOpener(instance),))
+    second.start()
+    second.join(0.2)
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert not errors
+    assert json.loads((local / publish.MANIFEST).read_text()) == [OTHER]
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+    assert request(instance, 'GET', '/f/' + OTHER + '.ics')[0] == 200
 
 
 @pytest.mark.parametrize(('title', 'denied'), [
@@ -303,9 +392,11 @@ def test_token_never_logged(running_server):
 
 
 def test_healthz_exact(running_server):
-    instance, _ = running_server
+    instance, root = running_server
     assert request(instance, 'GET', '/healthz')[::2] == (200, b'ok')
     assert request(instance, 'GET', '/healthz/')[0] == 404
+    (root / 'deny.json').write_text('{')
+    assert request(instance, 'GET', '/healthz')[0] == 503
 
 
 def test_publisher_upload_and_stale_delete(running_server):
@@ -377,6 +468,8 @@ def test_publisher_rejects_symlinked_feed(running_server):
 
 
 def test_bootstrap_drops_privileges_before_serving(tmp_path):
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data' / 'deny.json').write_text('[]')
     user = SimpleNamespace(pw_uid=10001, pw_gid=10001)
     dropped = []
     with patch.object(bootstrap, 'Path', side_effect=lambda value: tmp_path / value.lstrip('/')):
@@ -388,3 +481,25 @@ def test_bootstrap_drops_privileges_before_serving(tmp_path):
                             with patch.object(bootstrap.server, 'main', side_effect=lambda: dropped.append('serve')):
                                 bootstrap.main()
     assert dropped == ['gid', 'uid', 'serve']
+
+
+@pytest.mark.parametrize('state', ['missing', 'malformed', 'unreadable'])
+def test_bootstrap_refuses_unavailable_deny_state(tmp_path, state):
+    (tmp_path / 'data').mkdir()
+    deny = tmp_path / 'data' / 'deny.json'
+    if state != 'missing':
+        deny.write_text('{' if state == 'malformed' else '[]')
+    user = SimpleNamespace(pw_uid=10001, pw_gid=10001)
+    with patch.object(bootstrap, 'Path', side_effect=lambda value: tmp_path / value.lstrip('/')):
+        with patch.object(bootstrap.pwd, 'getpwnam', return_value=user):
+            with patch.object(bootstrap.os, 'chown'), patch.object(bootstrap.os, 'setgroups'):
+                with patch.object(bootstrap.os, 'setgid'), patch.object(bootstrap.os, 'setuid'):
+                    with patch.object(bootstrap.server, 'main') as serve:
+                        if state == 'unreadable':
+                            with patch.object(bootstrap.storage, 'read', side_effect=OSError('fixture read failure')):
+                                with pytest.raises((OSError, ValueError)):
+                                    bootstrap.main()
+                        else:
+                            with pytest.raises((OSError, ValueError)):
+                                bootstrap.main()
+                        serve.assert_not_called()

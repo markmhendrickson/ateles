@@ -31,6 +31,12 @@ def publish(directory, base_url, secret, opener=None):
     if not parsed.netloc or parsed.username or parsed.password or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
         raise ValueError('Invalid base URL')
     directory = Path(directory)
+    manifest = directory / MANIFEST
+    with storage.transaction(manifest):
+        return _reconcile(directory, base_url, secret, opener)
+
+
+def _reconcile(directory, base_url, secret, opener):
     files = {path.stem: path for path in directory.glob('*.ics') if server.TOKEN.fullmatch(path.stem)}
     if any(not server.TOKEN.fullmatch(path.stem) for path in directory.glob('*.ics')):
         raise ValueError('Invalid feed filename')

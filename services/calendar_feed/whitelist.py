@@ -3,7 +3,7 @@ import hashlib
 import re
 import unicodedata
 from datetime import date, datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 def normalized(value):
@@ -58,8 +58,16 @@ def scan(strings, deny_names):
         raise ValueError('Deny list must be a JSON array')
     names = [normalized_deny(text(name)) for name in deny_names]
     for value in strings:
-        if any(name in normalized_deny(value) for name in names):
-            raise ValueError('Feed refused by deny list')
+        candidate = value
+        for _ in range(6):
+            if any(name in normalized_deny(candidate) for name in names):
+                raise ValueError('Feed refused by deny list')
+            decoded = unquote(candidate, errors='strict')
+            if decoded == candidate:
+                break
+            candidate = decoded
+        else:
+            raise ValueError('Excessively encoded feed text')
 
 
 def select(plans, drafts, mode='combined'):

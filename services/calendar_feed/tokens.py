@@ -56,15 +56,25 @@ def create(path, label):
         return token
 
 
-def revoke(path, identifier):
+def revoke(path, identifier, candidates=None):
     with storage.transaction(path) as target:
         existing = rows(target)
         matching = [row for row in existing if row['id'] == identifier]
         if not matching:
             raise ValueError('Unknown token id')
+        token = None
+        if candidates is not None:
+            for candidate in candidates:
+                if not isinstance(candidate, str) or not TOKEN.fullmatch(candidate):
+                    raise ValueError('Invalid feed filename')
+                if hmac.compare_digest(hashlib.sha256(candidate.encode()).hexdigest(), matching[0]['hash']):
+                    token = candidate
+            if token is None:
+                raise ValueError('No published or local feed matches token id')
         matching[0]['revoked'] = matching[0]['revoked'] or timestamp()
         storage.write(target, existing)
         rows(target)
+        return token
 
 
 def listing(path):

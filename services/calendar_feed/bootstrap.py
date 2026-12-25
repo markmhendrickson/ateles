@@ -4,7 +4,7 @@ import pwd
 import stat
 from pathlib import Path
 
-from . import server
+from . import server, storage, whitelist
 
 
 def main():
@@ -16,13 +16,13 @@ def main():
         raise ValueError('Data directory must not be a symlink')
     os.chown(data_dir.parent, user.pw_uid, user.pw_gid)
     os.chown(data_dir, user.pw_uid, user.pw_gid)
-    if deny_list.exists():
-        if deny_list.is_symlink() or not stat.S_ISREG(deny_list.stat().st_mode):
-            raise ValueError('Deny list must be a regular file')
-        os.chown(deny_list, user.pw_uid, user.pw_gid)
+    if deny_list.is_symlink() or not stat.S_ISREG(deny_list.stat().st_mode):
+        raise ValueError('Deny list must be a regular file')
+    os.chown(deny_list, user.pw_uid, user.pw_gid)
     os.setgroups([])
     os.setgid(user.pw_gid)
     os.setuid(user.pw_uid)
+    whitelist.scan([], storage.read(deny_list))
     server.main()
 
 

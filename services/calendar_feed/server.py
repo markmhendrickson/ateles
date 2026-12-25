@@ -111,6 +111,7 @@ class FeedServer(ThreadingHTTPServer):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.deny_list_path = Path(deny_list_path)
+        whitelist.scan([], storage.read(self.deny_list_path))
         self.secret = secret
         self.failures = {}
         self.failure_lock = threading.Lock()
@@ -187,6 +188,11 @@ class FeedHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/healthz':
+            try:
+                whitelist.scan([], storage.read(self.server.deny_list_path))
+            except (OSError, ValueError, UnicodeError, TypeError):
+                self._send(503, b'Unavailable\n')
+                return
             self._send(200, b'ok')
             return
         match = self._route()
@@ -231,26 +237,61 @@ class FeedHandler(BaseHTTPRequestHandler):
             self._missing()
             return
         fd, temporary = tempfile.mkstemp(dir=self.server.data_dir)
+        target = self.server.data_dir / (token + '.ics')
+        backup = None
+        replaced = False
+        rollback_failed = False
         try:
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(body)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temporary, 0o600)
-            os.replace(temporary, self.server.data_dir / (token + '.ics'))
+            backup_fd, backup_name = tempfile.mkstemp(dir=self.server.data_dir)
+            os.close(backup_fd)
+            os.unlink(backup_name)
+            try:
+                os.link(target, backup_name)
+                backup = backup_name
+            except FileNotFoundError:
+                pass
+            os.replace(temporary, target)
+            replaced = True
             directory = os.open(self.server.data_dir, os.O_RDONLY)
             try:
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            if (self.server.data_dir / (token + '.ics')).read_bytes() != body:
+            if target.read_bytes() != body:
                 raise OSError('Write verification failed')
         except OSError:
+            if replaced:
+                try:
+                    if backup is not None:
+                        os.replace(backup, target)
+                        backup = None
+                    else:
+                        target.unlink()
+                    directory = os.open(self.server.data_dir, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                except OSError:
+                    rollback_failed = True
             self._send(503, b'Unavailable\n')
             return
         finally:
             if os.path.exists(temporary):
-                os.unlink(temporary)
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            if backup is not None and not rollback_failed and os.path.exists(backup):
+                try:
+                    os.unlink(backup)
+                except OSError:
+                    pass
         self._send(204, b'')
 
     def do_DELETE(self):

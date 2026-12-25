@@ -2,7 +2,7 @@
 import argparse
 import sys
 from pathlib import Path
-from . import generator, sources, storage, tokens
+from . import generator, publish, sources, storage, tokens
 
 
 def main(argv=None):
@@ -12,8 +12,9 @@ def main(argv=None):
     commands.add_parser('init')
     create = commands.add_parser('create')
     create.add_argument('label')
-    revoke = commands.add_parser('revoke-local', help='Update the local token record only; remote feed requires publisher DELETE')
+    revoke = commands.add_parser('revoke-local', help='Revoke by id; with --publisher-directory remove the local feed for the next publish')
     revoke.add_argument('id')
+    revoke.add_argument('--publisher-directory')
     commands.add_parser('list')
     export = commands.add_parser('export')
     export.add_argument('label')
@@ -35,8 +36,24 @@ def main(argv=None):
                 raise ValueError('Token creation requires a terminal')
             print(tokens.create(path, args.label))
         elif args.command == 'revoke-local':
-            tokens.revoke(path, args.id)
-            print('Local token record updated only. Remove the feed file and run the publisher to revoke remotely.')
+            if args.publisher_directory:
+                directory = Path(args.publisher_directory)
+                manifest = directory / publish.MANIFEST
+                with storage.transaction(manifest):
+                    if manifest.is_symlink() or not manifest.is_file():
+                        raise ValueError('Publisher manifest missing')
+                    published = storage.read(manifest)
+                    if (not isinstance(published, list) or
+                            any(not isinstance(item, str) or not tokens.TOKEN.fullmatch(item)
+                                for item in published)):
+                        raise ValueError('Invalid publisher manifest')
+                    local = [feed.stem for feed in directory.glob('*.ics')]
+                    token = tokens.revoke(path, args.id, candidates=published + local)
+                    (directory / (token + '.ics')).unlink(missing_ok=True)
+                print('Local feed removed. Run the publisher to revoke the remote link.')
+            else:
+                tokens.revoke(path, args.id)
+                print('Local token record updated only. Remove the feed file and run the publisher to revoke remotely.')
         elif args.command == 'list':
             import json
             print(json.dumps(tokens.listing(path)))
