@@ -2,11 +2,8 @@
 """Swarm-operations baseline: derived reads over existing records (build-plan step 4).
 
 Computes weekly readings for S1 time_to_completion, S2 dispatch_failure_rate,
-S4 reviewed_heads_per_pr, S5 cost_per_task (dispatch minutes, a proxy) and the
-interim S3 operator-intervention proxies, from records the swarm already
-writes: ``harness_event`` (subprocess dispatches), ``task`` (status changes),
-``checkpoint_brief`` (resolved checkpoints), ``decision_shape_check`` events and
-GitHub pull-request reviews. Nothing here writes to those records.
+S3p answered decision requests, S4 reviewed_heads_per_pr from lens verdict
+comments, and S5 cost_per_task (dispatch minutes, a proxy).
 
 Why observations, not snapshots: ``harness_event`` rows of one agent resolve to
 ONE entity (identity falls back to the agent), so a snapshot shows only the
@@ -28,8 +25,8 @@ the fetch time of their own stream, and a cache older than ``--max-cache-age-day
 (empty when nothing is missing), so a clean rerun overwrites the "cache older than" note instead of leaving it.
 
 Needs NEOTOMA_BASE_URL / NEOTOMA_BEARER_TOKEN in the process for ``fetch`` and
-``store`` (never printed). ``fetch --only reviews`` reads pull-request reviews
-from the public GitHub API (GITHUB_TOKEN from the process if set; never
+``store`` (never printed). ``fetch --only reviews`` reads pull-request verdict comments
+from the GitHub API (GITHUB_TOKEN from the process if set; never
 printed). Reads are sequential: hosted Neotoma is fragile. Cost is reported in
 dispatch wall-clock minutes (a proxy); tokens only where a harness reported
 them, and a missing token field is "not metered", never zero.
@@ -38,6 +35,7 @@ them, and a missing token field is "not metered", never zero.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections import defaultdict
@@ -50,6 +48,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from execution.scripts.metrics import neotoma_io, repo_baseline, weekly  # noqa: E402
+from lib import github_app_token  # noqa: E402
 
 COLLECTOR = "swarm_ops_baseline.py"
 # Only the fields a derivation reads are cached (the rest, such as task titles, is personal data
@@ -66,14 +65,10 @@ MIN_DISPATCHES = 20
 MIN_DONE_TASKS = 5
 MIN_REVIEWED_PRS = 3
 CACHE_MAX_AGE_DAYS = 7
-# Checkpoint statuses that record a decision. The record carries no resolver identity, so this is the
-# closest honest proxy for "an operator decided": machine approvals (approved_via_auto_build,
-# approved_by_dispatch), pending_* states, superseded, resolved and prepared are deliberately absent.
-CHECKPOINT_DECIDED_STATUSES = {"approved", "approved_no_release", "rejected", "redirected"}
 # A task is swarm work when any observation carries swarm routing metadata.
 SWARM_TASK_MARKERS = ("assigned_to", "action_type")
 DONE_STATUSES = {"done", "completed"}
-STREAMS = ("subprocess", "tasks", "checkpoints", "shape_checks", "reviews")
+STREAMS = ("subprocess", "tasks", "checkpoints", "shape_checks", "reviews", "decisions")
 
 
 # --- fetch -------------------------------------------------------------------
@@ -89,13 +84,12 @@ def _entities_of_event_type(event_type: str, requester) -> list[dict[str, Any]]:
 
 
 def fetch_subprocess(requester=neotoma_io.request) -> list[dict[str, Any]]:
-    """All subprocess dispatch observations, one entity at a time (sequential)."""
-    rows: list[dict[str, Any]] = []
-    for ent in _entities_of_event_type("subprocess", requester):
-        rows += neotoma_io.fetch_entity_observations(ent["entity_id"], SUBPROCESS_KEEP,
-                                                     requester=requester)
-        print(f"  subprocess {ent['entity_id']}: {len(rows)} rows so far", file=sys.stderr)
-    return rows
+    """All subprocess dispatch observations across the full harness event history."""
+    rows = neotoma_io.fetch_observation_stream("harness_event", SUBPROCESS_KEEP,
+                                               page=200, requester=requester)
+    if not rows:
+        raise RuntimeError("no harness_event observations; refusing to cache an empty history")
+    return [row for row in rows if row["fields"].get("event_type") == "subprocess"]
 
 
 def fetch_shape_checks(requester=neotoma_io.request) -> list[dict[str, Any]]:
@@ -109,6 +103,29 @@ def cache_paths(cache_dir: Path) -> dict[str, Path]:
     return {name: cache_dir / f"{name}.jsonl" for name in STREAMS}
 
 
+def fetch_weekly_sources(cache_dir: Path, cutoff: datetime, *, requester=neotoma_io.request,
+                         repos: list[str] | None = None, fetch=None) -> None:
+    """Read complete source histories before replacing any cache.
+
+    Dispatch reads use at most 399 complete pages of 200 observations. Reaching
+    page 400 is a capacity failure, even if its reported total looks complete.
+    """
+    paths = cache_paths(cache_dir)
+    subprocess_rows = fetch_subprocess(requester=requester)
+    task_rows = neotoma_io.fetch_observation_stream("task", TASK_KEEP, requester=requester)
+    checkpoint_rows = neotoma_io.fetch_observation_stream(
+        "checkpoint_brief", CHECKPOINT_KEEP, requester=requester)  # vocab-ok: live entity type until checkpoint rename
+    decisions = neotoma_io.query_complete("decision_request", requester=requester)
+    decision_rows = [{"entity_id": e["entity_id"], "created_at": e.get("created_at"),
+                      "snapshot": neotoma_io.trim(e.get("snapshot") or {},
+                      ("answered_at", "closed_at", "created_at", "status"))} for e in decisions]
+    review_rows = fetch_reviews(repos or [], cutoff, [], fetch=fetch)
+    for name, rows in (("subprocess", subprocess_rows), ("checkpoints", checkpoint_rows),
+                       ("tasks", task_rows), ("decisions", decision_rows),
+                       ("shape_checks", []), ("reviews", review_rows)):
+        neotoma_io.write_cache(paths[name], rows)
+
+
 def fetch_all(cache_dir: Path, *, only: set[str] | None = None) -> None:
     paths = cache_paths(cache_dir)
     plan = {
@@ -116,6 +133,7 @@ def fetch_all(cache_dir: Path, *, only: set[str] | None = None) -> None:
         "tasks": lambda: neotoma_io.fetch_observation_stream("task", TASK_KEEP),
         "checkpoints": lambda: neotoma_io.fetch_observation_stream("checkpoint_brief", CHECKPOINT_KEEP),  # vocab-ok: live entity type until the checkpoint rename migrates
         "shape_checks": fetch_shape_checks,
+        "decisions": lambda: neotoma_io.query_all("decision_request"),
     }
     for name, fn in plan.items():
         if only and name not in only:
@@ -148,13 +166,13 @@ def stale_streams(fetched_at: dict[str, datetime], now: datetime, max_age_days: 
 
 def fetch_reviews(repos: list[str], cutoff: datetime, existing: list[dict[str, Any]],
                   fetch=None) -> list[dict[str, Any]]:
-    """Merged PRs since ``cutoff`` with the commit ids their formal reviews attach to.
+    """Merged PRs since ``cutoff`` with the heads named by lens verdict comments.
 
-    Incremental: PRs already in ``existing`` are not re-read. Public GitHub API.
+    Re-read comments each time so older caches cannot retain untrusted verdict markers.
     """
     getter = fetch or repo_baseline.http_get
-    have = {(r["repo"], r["number"]) for r in existing}
-    out = list(existing)
+    trusted = trusted_review_logins()
+    out: list[dict[str, Any]] = []
     for repo in repos:
         repo_baseline.validate_repo(repo)
         url = (f"{repo_baseline.GITHUB_API}/repos/{repo}/pulls?state=closed&sort=updated"
@@ -162,20 +180,37 @@ def fetch_reviews(repos: list[str], cutoff: datetime, existing: list[dict[str, A
         for pr in repo_baseline.paginate(url, fetch=getter):
             if weekly.parse_ts(pr["updated_at"]) < cutoff:
                 break
-            if not pr.get("merged_at") or (repo, pr["number"]) in have:
+            if not pr.get("merged_at"):
                 continue
-            reviews = list(repo_baseline.paginate(
-                f"{repo_baseline.GITHUB_API}/repos/{repo}/pulls/{pr['number']}/reviews?per_page=100",
+            comments = list(repo_baseline.paginate(
+                f"{repo_baseline.GITHUB_API}/repos/{repo}/issues/{pr['number']}/comments?per_page=100",
                 fetch=getter))
             out.append({"repo": repo, "number": pr["number"], "merged_at": pr["merged_at"],
-                        "review_commits": parse_review_commits(reviews)})
+                        "review_commits": parse_verdict_heads(comments, trusted)})
     return out
 
 
-def parse_review_commits(reviews: list[dict[str, Any]]) -> list[str]:
-    """Distinct head commits that received a formal review (PENDING drafts excluded)."""
-    return sorted({r["commit_id"] for r in reviews
-                   if r.get("commit_id") and (r.get("state") or "").upper() != "PENDING"})
+def trusted_review_logins() -> set[str]:
+    """Resolve bot identities from the configured App roster; refuse an unreadable roster."""
+    logins = {github_app_token.bot_login().casefold()}
+    for lens in github_app_token.reviewer_lenses_in_scope():
+        identity = github_app_token.reviewer_identity(lens)
+        if github_app_token.identity_configured(identity):
+            logins.add(github_app_token.identity_bot_login(identity).casefold())
+    if not logins or "" in logins:
+        raise RuntimeError("review App login unavailable")
+    return logins
+
+
+def parse_verdict_heads(comments: list[dict[str, Any]], trusted_logins: set[str]) -> list[str]:
+    """Distinct reviewed heads, using the approval tool's lens marker shape."""
+    import re
+    marker = re.compile(r"<!--\s*review:[a-z0-9_-]+\s+commit=([0-9a-f]{40})\s*-->", re.I)
+    verdict = re.compile(r"\*\*(?:APPROVE|REQUEST_CHANGES|COMMENT|BLOCKED|SIGNED_OFF)\*\*")
+    return sorted({match.group(1).lower() for comment in comments
+                   if isinstance(comment.get("body"), str) and verdict.search(comment["body"])
+                   and str((comment.get("user") or {}).get("login") or "").casefold() in trusted_logins
+                   for match in marker.finditer(comment["body"])})
 
 
 # --- derived reads (pure) ---------------------------------------------------------------
@@ -297,48 +332,44 @@ def weekly_task_rows(lifecycles: list[dict[str, Any]], windows) -> list[dict[str
     return out
 
 
-def resolved_checkpoints(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One entry per checkpoint, at the time its status first became a recorded decision.
-
-    Only ``CHECKPOINT_DECIDED_STATUSES`` count. Machine approvals and pending
-    states do not: they are not an operator intervening.
-    """
-    by_entity: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        by_entity[r["entity_id"]].append(r)
+def weekly_decision_rows(rows: list[dict[str, Any]], windows) -> list[dict[str, Any]]:
+    """Decision requests answered in each week; date untimed answers by close or creation."""
+    answered = []
+    missing = []
+    for row in rows:
+        fields = row.get("snapshot") or {}
+        at = fields.get("answered_at")
+        if at:
+            answered.append(weekly.parse_ts(at))
+        elif str(fields.get("status") or "").lower() in {"answered", "closed"}:
+            fallback = decision_fallback_time(row)
+            if fallback is not None:
+                missing.append(fallback)
     out = []
-    for obs in by_entity.values():
-        obs.sort(key=lambda r: r["observed_at"])
-        for o in obs:
-            status = str(o["fields"].get("status") or "").lower()
-            if status in CHECKPOINT_DECIDED_STATUSES:
-                out.append({"at": weekly.parse_ts(o["observed_at"]), "status": status})
-                break
+    for start, end in windows:
+        count = sum(start <= at < end for at in answered)
+        untimed = sum(start <= at < end for at in missing)
+        out.append({"start": start, "end": end, "answered": count,
+                    "missing_answered_at": untimed})
     return out
 
 
-def weekly_intervention_rows(decided: list[dict[str, Any]], checkpoint_rows: list[dict[str, Any]],
-                             shape_rows: list[dict[str, Any]], windows) -> list[dict[str, Any]]:
-    """S3p inputs per window, for windows where the checkpoint source has any record at all.
+def decision_fallback_time(row: dict[str, Any]) -> datetime | None:
+    fields = row.get("snapshot") or {}
+    for raw in (fields.get("closed_at"), fields.get("created_at"), row.get("created_at")):
+        if isinstance(raw, str) and raw:
+            try:
+                return weekly.parse_ts(raw)
+            except (TypeError, ValueError):
+                continue
+    return None
 
-    A window with decisions is counted; a window whose source shows activity but
-    no decision is a measured zero; a window with no checkpoint record (before the
-    source existed, or after the cache's last row) has no reading. Absence is not zero.
-    """
-    activity = [{"at": weekly.parse_ts(r["observed_at"])} for r in checkpoint_rows]
-    shape = [{"at": weekly.parse_ts(r["fields"].get("event_at") or r["observed_at"])} for r in shape_rows
-             if r["fields"].get("event_type", "decision_shape_check") == "decision_shape_check"]
-    first_shape = min((s["at"] for s in shape), default=None)
-    out = []
-    for (start, end), cps, act, sh in zip(windows, _bucket(decided, "at", windows),
-                                          _bucket(activity, "at", windows), _bucket(shape, "at", windows)):
-        if not act:
-            continue
-        out.append({"start": start, "end": end, "resolved_checkpoints": len(cps),
-                    "checkpoint_records": len(act),
-                    "decision_shape_checks": len(sh) if first_shape is not None and end > first_shape
-                    else "not recorded"})
-    return out
+
+def untimed_decision_quality_count(rows: list[dict[str, Any]]) -> int:
+    """All-history count of closed or answered requests with no usable request date."""
+    return sum(1 for row in rows if not (row.get("snapshot") or {}).get("answered_at") and
+               str((row.get("snapshot") or {}).get("status") or "").lower() in {"answered", "closed"} and
+               decision_fallback_time(row) is None)
 
 
 def weekly_review_rows(prs: list[dict[str, Any]], windows) -> list[dict[str, Any]]:
@@ -357,12 +388,15 @@ def weekly_review_rows(prs: list[dict[str, Any]], windows) -> list[dict[str, Any
 
 # --- readings ---------------------------------------------------------------------------------
 
-def first_observed(*row_sets: list[dict[str, Any]], review_prs: list[dict[str, Any]] | None = None) -> datetime | None:
+def first_observed(*row_sets: list[dict[str, Any]], review_prs: list[dict[str, Any]] | None = None,
+                   decision_rows: list[dict[str, Any]] | None = None) -> datetime | None:
     """Earliest timestamp across the source rows; the default start of the weekly series."""
     stamps = []
     for rows in row_sets:
         stamps += [weekly.parse_ts(r["observed_at"]) for r in rows if r.get("observed_at")]
     stamps += [weekly.parse_ts(p["merged_at"]) for p in review_prs or [] if p.get("merged_at")]
+    stamps += [weekly.parse_ts(r["snapshot"]["answered_at"]) for r in decision_rows or []
+               if (r.get("snapshot") or {}).get("answered_at")]
     return min(stamps) if stamps else None
 
 
@@ -379,6 +413,7 @@ def mark_stale(readings: list[dict[str, Any]], note: str) -> list[dict[str, Any]
 
 
 def build_readings(*, subprocess_rows, task_rows, checkpoint_rows, shape_rows, review_prs, now: datetime,
+                   decision_rows=None,
                    swarm_artifact: str, fetched_at: dict[str, datetime] | None = None,
                    first_week: datetime | None = None) -> list[dict[str, Any]]:
     """Weekly readings for the swarm metrics.
@@ -391,7 +426,7 @@ def build_readings(*, subprocess_rows, task_rows, checkpoint_rows, shape_rows, r
     fetched = {name: (fetched_at or {}).get(name, now) for name in STREAMS}
     as_of = min(fetched.values())
     first = first_week or first_observed(subprocess_rows, task_rows, checkpoint_rows, shape_rows,
-                                         review_prs=review_prs)
+                                         review_prs=review_prs, decision_rows=decision_rows)
     if first is None:
         return []
     windows = weekly.weeks_between(first, as_of)
@@ -436,18 +471,13 @@ def build_readings(*, subprocess_rows, task_rows, checkpoint_rows, shape_rows, r
             detail={"tasks_done": r["n"], "first_recorded_done_excluded": r["first_recorded_done"],
                     "p90_hours": round(r["p90_hours"], 2), "by_kind": r["by_kind"]}))
 
-    decided = resolved_checkpoints(checkpoint_rows)
-    for r in weekly_intervention_rows(decided, checkpoint_rows, shape_rows, windows):
+    for r in weekly_decision_rows(decision_rows, windows) if decision_rows is not None else []:
         readings.append(mk(
             metric_id="S3p_operator_intervention_proxy", artifact=swarm_artifact, start=r["start"], end=r["end"],
-            value=r["resolved_checkpoints"], unit="events", collector=COLLECTOR,
-            sourced_at=fetched["checkpoints"], probe_ok=len(decided) > 0,
-            detail={"checkpoint_records_in_week": r["checkpoint_records"],
-                    "decision_shape_checks": r["decision_shape_checks"],
-                    "counts_statuses": sorted(CHECKPOINT_DECIDED_STATUSES),
-                    "resolver_identity_recorded": False,
-                    "method": "decided_status_allowlist",
-                    "note": "proxy: checkpoints whose status records a decision; S3 proper needs principal attribution on writes"}))
+            value=r["answered"], unit="events", collector=COLLECTOR,
+            sourced_at=fetched["decisions"], probe_ok=True,
+            detail={"missing_answered_at": r["missing_answered_at"],
+                    "method": "decision_request_answered_at"}))
 
     for repo in sorted({p["repo"] for p in review_prs}):
         for r in weekly_review_rows([p for p in review_prs if p["repo"] == repo], windows):
@@ -462,19 +492,28 @@ def build_readings(*, subprocess_rows, task_rows, checkpoint_rows, shape_rows, r
                 probe_ok=True,
                 detail={"merged_prs": r["merged"], "reviewed_prs": r["reviewed"],
                         "unreviewed_prs": r["unreviewed"], "reviewed_heads_max": r["reviewed_heads_max"],
-                        "counts_formal_reviews_only": True}))
+                        "counts_verdict_comments": True}))
     return readings
 
 
 UNITS = {"S1_time_to_completion": "hours", "S2_dispatch_failure_rate": "ratio",
-         "S3p_operator_intervention_proxy": "decided checkpoints/wk", "S4_reviewed_heads_per_pr": "reviewed_heads",
+         "S3p_operator_intervention_proxy": "answered decisions/wk", "S4_reviewed_heads_per_pr": "reviewed_heads",
          "S5_cost_per_task": "min/dispatch"}
 
 
 def load_cache(cache_dir: Path) -> dict[str, list[dict[str, Any]]]:
     out = {}
     for name, path in cache_paths(cache_dir).items():
-        rows = neotoma_io.read_cache(path)
+        try:
+            rows = neotoma_io.read_cache(path)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if name == "decisions":
+                raise RuntimeError("decision feed unavailable: unreadable decisions cache; rerun the fetch step") from exc
+            raise
+        if rows is None and name == "decisions":
+            raise RuntimeError("decision feed unavailable: missing decisions cache; rerun the fetch step")
+        if rows is None and name == "reviews":
+            raise RuntimeError("review feed unavailable: missing reviews cache; rerun the fetch step")
         if rows is None and name != "reviews":
             raise SystemExit(f"missing cache {path}; run the fetch step first")
         out[name] = rows or []
@@ -493,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["fetch", "compute", "store"])
     parser.add_argument("--cache-dir", type=Path, default=neotoma_io.default_cache_dir())
-    parser.add_argument("--only", nargs="*", help="fetch: subset of subprocess tasks checkpoints shape_checks reviews")
+    parser.add_argument("--only", nargs="*", help="fetch: subset of subprocess tasks checkpoints shape_checks decisions reviews")
     parser.add_argument("--repo", action="append", help="S4: owner/name; repeatable (or METRICS_REPOS)")
     parser.add_argument("--weeks", type=int, default=26, help="S4 review lookback in weeks")
     parser.add_argument("--swarm-artifact", default=os.environ.get("METRICS_SWARM_ARTIFACT", ""),
@@ -509,7 +548,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="store: compute and print the target instance and record counts, write nothing")
     args = parser.parse_args(argv)
-    only = set(args.only) if args.only else None
+    allowed_only = set(STREAMS)
+    if args.only is not None and (not args.only or set(args.only) - allowed_only):
+        parser.error("--only requires known streams: " + ", ".join(sorted(allowed_only)))
+    if args.only is not None and args.command != "fetch":
+        parser.error("--only is valid only for fetch")
+    only = set(args.only) if args.only is not None else None
     now = utcnow()
     if args.command == "fetch":
         neotoma_part = (only - {"reviews"}) if only else None
@@ -541,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     readings = build_readings(subprocess_rows=cache["subprocess"], task_rows=cache["tasks"],
                               checkpoint_rows=cache["checkpoints"], shape_rows=cache["shape_checks"],
-                              review_prs=cache["reviews"], now=now, swarm_artifact=args.swarm_artifact,
+                              review_prs=cache["reviews"], decision_rows=cache["decisions"], now=now, swarm_artifact=args.swarm_artifact,
                               fetched_at=fetched, first_week=args.first_week)
     if stale:
         readings = mark_stale(readings, f"cache older than {args.max_cache_age_days:g} days: {', '.join(stale)}")
