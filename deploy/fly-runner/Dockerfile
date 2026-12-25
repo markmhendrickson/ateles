@@ -17,7 +17,7 @@ FROM python:3.12-slim-bookworm
 # Pinned to the versions the operator's dispatcher runs today. Bump together.
 ARG NODE_VERSION=22.20.0
 ARG GH_VERSION=2.98.0
-ARG CLAUDE_CODE_VERSION=2.1.285
+ARG CLAUDE_CODE_VERSION=2.1.358
 ARG CODEX_VERSION=0.157.1
 ARG CURSOR_AGENT_VERSION=2026.09.23-86fc751
 # Cursor publishes no checksum file for the agent CLI. Pass one observed from a
