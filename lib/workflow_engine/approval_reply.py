@@ -1,0 +1,167 @@
+"""Pure, fail-closed interpretation of a staff reply to one approval message."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import re
+import unicodedata
+from typing import Any, Mapping
+
+
+@dataclass(frozen=True)
+class ApprovalReplyResult:
+    kind: str
+    reason: str | None = None
+    text: str | None = None
+    resolved_by_name: str | None = None
+    by_name: str | None = None
+
+
+def _fold(value: str) -> str | None:
+    if any(unicodedata.decomposition(character).startswith("<") for character in value):
+        return None
+    return "".join(
+        character for character in unicodedata.normalize("NFD", value.casefold())
+        if not unicodedata.combining(character)
+    ).strip()
+
+
+def _unquoted_lines(text: str) -> list[str]:
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if (stripped.startswith(">") or stripped.lower().startswith("-----original")
+                or re.match(r"^On\s+.+\s+wrote:\s*$", stripped, re.IGNORECASE)):
+            break
+        if stripped:
+            lines.append(stripped)
+    return lines
+
+
+def _word_match(line: str, words: Any, *, allow_suffix: bool) -> str | None:
+    if not isinstance(words, (list, tuple, set)):
+        return None
+    folded = _fold(line)
+    if folded is None:
+        return None
+    for word in words:
+        if not isinstance(word, str) or not word.strip():
+            continue
+        token = _fold(word)
+        if token is None:
+            continue
+        if folded == token:
+            return ""
+        if allow_suffix and folded.startswith(token + " "):
+            return line[len(word.strip()):].strip()
+    return None
+
+
+def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -> bool:
+    if not isinstance(sender_address, str) or sender_address.count("@") != 1:
+        return False
+    sender_domain = sender_address.rsplit("@", 1)[1]
+    authenticated_domain = auth.get(method + "_domain")
+    return (auth.get(method) == "pass" and bool(sender_domain)
+            and isinstance(authenticated_domain, str) and bool(authenticated_domain)
+            and authenticated_domain.casefold() == sender_domain.casefold())
+
+
+def interpret_approval_reply(
+    reply: Mapping[str, Any],
+    approval: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    vocabulary: Mapping[str, Any],
+    staleness: Mapping[str, Any],
+    now: datetime,
+) -> ApprovalReplyResult:
+    """Decide one reply; the caller alone may resolve a checkpoint or create a draft."""
+    auth = reply.get("auth_results")
+    if not isinstance(auth, Mapping) or any(
+        not isinstance(auth.get(field), str)
+        or auth.get(field) not in {"pass", "fail", "none", "unreadable"}
+        for field in ("spf", "dkim", "dmarc")
+    ):
+        return ApprovalReplyResult("refused_unauthenticated")
+    if auth["dmarc"] in {"fail", "unreadable"}:
+        return ApprovalReplyResult("refused_unauthenticated")
+    if not (auth["dmarc"] == "pass"
+            or (_aligned_domain(auth, "spf", reply.get("sender_address"))
+                and _aligned_domain(auth, "dkim", reply.get("sender_address")))):
+        return ApprovalReplyResult("refused_unauthenticated")
+
+    addresses = binding.get("registered_addresses")
+    allowed = binding.get("resolve_allowed")
+    approver = addresses.get(reply.get("sender_address")) if isinstance(addresses, Mapping) else None
+    approver_id = approver.get("approver_id") if isinstance(approver, Mapping) else None
+    name = approver.get("display_name") if isinstance(approver, Mapping) else None
+    if (not isinstance(approver_id, str) or not approver_id
+            or not isinstance(name, str) or not name
+            or not isinstance(allowed, (set, frozenset, list, tuple))
+            or approver_id not in allowed):
+        return ApprovalReplyResult("refused_not_approver")
+
+    correlation = reply.get("correlates_to")
+    if (not isinstance(correlation, Mapping)
+            or not isinstance(correlation.get("approval_message_id"), str)
+            or not correlation["approval_message_id"]
+            or not isinstance(correlation.get("draft_id"), str)
+            or not correlation["draft_id"]
+            or type(correlation.get("draft_version")) is not int
+            or not isinstance(approval.get("draft_id"), str)
+            or not approval["draft_id"]
+            or type(approval.get("draft_version")) is not int
+            or correlation["approval_message_id"] != approval.get("approval_message_id")
+            or correlation["draft_id"] != approval["draft_id"]
+            or correlation["draft_version"] != approval.get("draft_version")):
+        return ApprovalReplyResult("observation_unknown", "missing_or_wrong_correlation")
+
+    status = approval.get("status")
+    if status == "resolved":
+        return ApprovalReplyResult("already_handled", by_name=approval.get("resolved_by"))
+    if status == "stale" or status == "timed_out":
+        return ApprovalReplyResult("refused_stale", "approval_" + status)
+    if status != "open":
+        return ApprovalReplyResult("observation_unknown", "unknown_status")
+
+    body = reply.get("text")
+    lines = _unquoted_lines(body) if isinstance(body, str) else []
+    if not lines:
+        return ApprovalReplyResult("observation_unknown", "unrecognized_reply")
+    first = lines[0]
+    if _word_match(first, vocabulary.get("approve"), allow_suffix=False) is not None:
+        action = "approve"
+        payload = None
+    else:
+        rejection = _word_match(first, vocabulary.get("reject"), allow_suffix=True)
+        correction = _word_match(first, vocabulary.get("correct"), allow_suffix=True)
+        if rejection is not None:
+            return ApprovalReplyResult("reject", reason=rejection or None, resolved_by_name=name)
+        if correction:
+            payload = "\n".join([correction, *lines[1:]])
+            return ApprovalReplyResult("correct", text=payload, resolved_by_name=name)
+        return ApprovalReplyResult("observation_unknown", "unrecognized_reply")
+
+    if approval.get("urgent") is not False:
+        return ApprovalReplyResult("refused_urgent_no_draft")
+    if not isinstance(staleness, Mapping):
+        return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
+    created = staleness.get("draft_created_at")
+    last_message = staleness.get("patient_last_message_at")
+    max_age = staleness.get("max_draft_age")
+    if staleness.get("draft_inputs_changed") is not False:
+        return ApprovalReplyResult("refused_stale", "draft_inputs_changed")
+    if (not isinstance(created, datetime) or not isinstance(now, datetime)
+            or not isinstance(max_age, timedelta) or max_age < timedelta(0)):
+        return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
+    try:
+        if created > now:
+            return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
+        if now - created > max_age:
+            return ApprovalReplyResult("refused_stale", "draft_too_old")
+        if not isinstance(last_message, datetime) or last_message > created:
+            return ApprovalReplyResult("refused_stale", "new_patient_message")
+    except (TypeError, ValueError):
+        return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
+    return ApprovalReplyResult(action, resolved_by_name=name)
