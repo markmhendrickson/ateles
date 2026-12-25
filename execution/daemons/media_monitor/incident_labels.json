@@ -1,0 +1,5 @@
+{
+  "graffiti": ["graffiti", "street art", "vandalism"],
+  "bollard_or_street_furniture": ["bollard", "traffic barrier", "damaged street furniture"],
+  "tree_problem": ["fallen tree", "damaged tree", "tree branch"]
+}
