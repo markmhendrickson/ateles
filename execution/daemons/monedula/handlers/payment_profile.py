@@ -483,13 +483,10 @@ def load_profiles_from_neotoma(
 
         raw_keywords = snap.get("calendar_keywords", [])
         if not recurring_id:
-            raw_entries = raw_keywords
-            if isinstance(raw_entries, str):
-                try:
-                    raw_entries = json.loads(raw_entries)
-                except ValueError:
-                    raw_entries = raw_entries.split(",")
-            position = invalid_unbound_keyword_position(raw_entries)
+            position = (
+                invalid_unbound_keyword_position(raw_keywords)
+                if isinstance(raw_keywords, list) else 1
+            )
             if position is not None:
                 raw_id = item.get("entity_id")
                 _strand(

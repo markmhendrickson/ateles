@@ -379,6 +379,25 @@ def test_unbound_invalid_config_reports_position_and_valid_config_is_quiet(monke
     assert len(notices) == 1
 
 
+@pytest.mark.parametrize("raw_keywords", ["yoga", "yoga,therapy", 7, None, '["yoga"]'])
+def test_unbound_non_list_keywords_fail_closed(monkeypatch, raw_keywords):
+    from handlers import load_handlers
+    from strandings import REASON_BAD_PLAIN_KEYWORD
+
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    profile = _profile(payment_type="btc", btc_address="synthetic-address")
+    profile["entity_id"] = "profile-invalid"
+    profile["snapshot"]["calendar_keywords"] = raw_keywords
+    _serve(monkeypatch, {"entities": [profile]})
+
+    strandings = []
+    assert load_handlers(strandings) == []
+    assert [(s.entity_id, s.reason) for s in strandings] == [
+        ("profile-invalid", REASON_BAD_PLAIN_KEYWORD)
+    ]
+
+
 @pytest.mark.parametrize("module,rail,keyword", [
     (btc_transfer, "btc", "yoga"),
     (wise_transfer, "wise", "therapy"),
