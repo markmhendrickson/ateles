@@ -10,6 +10,11 @@ def normalized(value):
     return unicodedata.normalize('NFKC', value).casefold()
 
 
+def normalized_deny(value):
+    folded = unicodedata.normalize('NFKD', normalized(value))
+    return ''.join(char for char in folded if not unicodedata.combining(char))
+
+
 def text(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('Expected nonempty text')
@@ -51,9 +56,9 @@ def public_url(value):
 def scan(strings, deny_names):
     if not isinstance(deny_names, list):
         raise ValueError('Deny list must be a JSON array')
-    names = [normalized(text(name)) for name in deny_names]
+    names = [normalized_deny(text(name)) for name in deny_names]
     for value in strings:
-        if any(name in normalized(value) for name in names):
+        if any(name in normalized_deny(value) for name in names):
             raise ValueError('Feed refused by deny list')
 
 

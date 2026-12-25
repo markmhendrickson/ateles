@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-from services.calendar_feed import bootstrap, generator, publish, server
+from services.calendar_feed import bootstrap, generator, publish, server, storage, tokens
+from services.calendar_feed.__main__ import main as admin_main
 
 TOKEN = 'a' * 64
 OTHER = 'b' * 64
@@ -191,6 +192,89 @@ def test_delete_removes_access(running_server):
     assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
 
 
+def test_publisher_revocation_takes_down_next_get(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    storage.initialize(local / publish.MANIFEST, [])
+    config = {'token_store_path': str(root / 'tokens.json'),
+              'history_path': str(root / 'history.json'),
+              'deny_list_path': str(root / 'deny.json')}
+    storage.initialize(config['token_store_path'], [])
+    storage.initialize(config['history_path'], {})
+    storage.write(root / 'config.json', config)
+    with patch.object(tokens.secrets, 'token_hex', side_effect=[TOKEN, '1' * 32]):
+        tokens.create(config['token_store_path'], 'synthetic label')
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        assert admin_main(['--config', str(root / 'config.json'), 'revoke-local', '1' * 32]) == 0
+    assert 'Local token record updated only' in output.getvalue()
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
+    (local / (TOKEN + '.ics')).unlink()
+    assert publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance)) == (0, 1)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+@pytest.mark.parametrize(('title', 'denied'), [
+    ('Café, Client', 'CAFE, CLIENT'), ('Café; Client', 'CAFE; CLIENT'),
+    ('Café\\Client', 'CAFE\\CLIENT'), ('Café\nClient', 'CAFE\nCLIENT'),
+])
+def test_escaped_deny_name_refused_on_put_and_get(running_server, title, denied):
+    instance, root = running_server
+    body = event_calendar(title)
+    (root / 'deny.json').write_text('[]')
+    assert put(instance, body=body)[0] == 204
+    (root / 'deny.json').write_text(json.dumps([denied]))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+    assert put(instance, token=OTHER, body=body)[0] == 404
+
+
+def test_escaped_deny_name_refused_by_publisher(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    title = 'Café, Client; Team\\Area\nName'
+    (local / 'deny.json').write_text(json.dumps([title.upper()]))
+    publish.initialize(local)
+    (local / (TOKEN + '.ics')).write_bytes(event_calendar(title))
+    with pytest.raises(ValueError):
+        publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 404
+
+
+def test_lost_manifest_refuses_reconciliation(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    publish.initialize(local)
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+    (local / (TOKEN + '.ics')).unlink()
+    (local / publish.MANIFEST).unlink()
+    with pytest.raises(ValueError, match='manifest'):
+        publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+    assert not (local / publish.MANIFEST).exists()
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
+
+
+def test_first_run_requires_explicit_init(running_server):
+    instance, root = running_server
+    local = root / 'generated'
+    local.mkdir()
+    (local / 'deny.json').write_text('[]')
+    (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
+    with pytest.raises(ValueError, match='manifest'):
+        publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance))
+    publish.initialize(local)
+    assert publish.publish(local, 'http://localhost:8080', SECRET, FakeOpener(instance)) == (1, 0)
+    assert request(instance, 'GET', '/f/' + TOKEN + '.ics')[0] == 200
+
+
 def test_read_fails_closed_when_deny_list_is_missing_or_changed(running_server):
     instance, root = running_server
     assert put(instance, body=event_calendar('A public lesson'))[0] == 204
@@ -229,6 +313,7 @@ def test_publisher_upload_and_stale_delete(running_server):
     local = root / 'generated'
     local.mkdir()
     (local / 'deny.json').write_text('[]')
+    publish.initialize(local)
     (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
     base = 'http://localhost:8080'
     assert publish.publish(local, base, SECRET, FakeOpener(instance)) == (1, 0)
@@ -256,6 +341,7 @@ def test_publisher_refuses_bad_local_file(running_server):
     local = root / 'generated'
     local.mkdir()
     (local / 'deny.json').write_text('[]')
+    publish.initialize(local)
     (local / (TOKEN + '.ics')).write_bytes(b'bad')
     base = 'http://localhost:8080'
     with pytest.raises(ValueError):
@@ -268,6 +354,7 @@ def test_publisher_failed_upload_keeps_recovery_manifest(running_server):
     local = root / 'generated'
     local.mkdir()
     (local / 'deny.json').write_text('[]')
+    publish.initialize(local)
     (local / (TOKEN + '.ics')).write_bytes(CALENDAR)
     class FailedOpener:
         def open(self, request_value, timeout):
@@ -281,6 +368,7 @@ def test_publisher_rejects_symlinked_feed(running_server):
     instance, root = running_server
     local = root / 'generated'
     local.mkdir()
+    publish.initialize(local)
     outside = root / 'outside.ics'
     outside.write_bytes(CALENDAR)
     (local / (TOKEN + '.ics')).symlink_to(outside)

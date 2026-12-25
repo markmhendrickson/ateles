@@ -10,6 +10,13 @@ from . import server, storage
 MANIFEST = '.published.json'
 
 
+def initialize(directory):
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise ValueError('Publisher directory is missing')
+    storage.initialize(directory / MANIFEST, [])
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise ValueError('Redirect refused')
@@ -30,7 +37,9 @@ def publish(directory, base_url, secret, opener=None):
     if any(path.is_symlink() or not path.is_file() for path in files.values()):
         raise ValueError('Invalid feed file')
     manifest = directory / MANIFEST
-    previous = storage.read(manifest) if manifest.exists() else []
+    if not manifest.exists():
+        raise ValueError('Publisher manifest missing; recover it before publishing or deleting. Initialize only a verified first run.')
+    previous = storage.read(manifest)
     if not isinstance(previous, list) or any(not isinstance(item, str) or not server.TOKEN.fullmatch(item) for item in previous):
         raise ValueError('Invalid publisher manifest')
     previous = set(previous)
@@ -62,15 +71,24 @@ def publish(directory, base_url, secret, opener=None):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('directory')
-    parser.add_argument('base_url')
+    parser.add_argument('base_url', nargs='?')
+    parser.add_argument('--init', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if args.init:
+            if args.base_url is not None:
+                raise ValueError('Init does not use a base URL')
+            initialize(args.directory)
+            print('Publisher manifest initialized for a verified first run')
+            return 0
+        if args.base_url is None:
+            raise ValueError('Base URL required')
         puts, deletes = publish(args.directory, args.base_url,
                                 os.environ.get('CALENDAR_FEED_PUBLISH_SECRET'))
     except Exception:
-        print('Publish failed; check local files and service.', file=__import__('sys').stderr)
+        print('Publish failed; remote state is unknown. Check the manifest, local files and service; recover a missing manifest before retrying.', file=__import__('sys').stderr)
         return 1
-    print(f'PUT {puts} DELETE {deletes}')
+    print(f'Remote PUT {puts} DELETE {deletes} completed')
     return 0
 
 

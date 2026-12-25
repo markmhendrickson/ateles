@@ -238,7 +238,7 @@ class CalendarTests(unittest.TestCase):
         Path(self.config['deny_list_path']).unlink()
         self.assertEqual(self.request(self.token)[0], 503)
 
-    def test_token_cli_create_revoke(self):
+    def test_token_cli_create_revoke_local(self):
         path = Path(self.directory.name) / 'config.json'
         storage.write(path, self.config)
         output = io.StringIO()
@@ -246,7 +246,10 @@ class CalendarTests(unittest.TestCase):
             with contextlib.redirect_stdout(output), patch.object(output, 'isatty', return_value=True):
                 self.assertEqual(main(['--config', str(path), 'create', 'second']), 0)
         self.assertEqual(output.getvalue(), 'c' * 64 + '\n')
-        self.assertEqual(main(['--config', str(path), 'revoke', '2' * 32]), 0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main(['--config', str(path), 'revoke-local', '2' * 32]), 0)
+        self.assertIn('Local token record updated only', output.getvalue())
         self.assertIsNone(tokens.resolve(self.config['token_store_path'], 'c' * 64))
 
     def test_init_preserves_existing_history(self):

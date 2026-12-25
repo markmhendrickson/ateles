@@ -12,7 +12,7 @@ def main(argv=None):
     commands.add_parser('init')
     create = commands.add_parser('create')
     create.add_argument('label')
-    revoke = commands.add_parser('revoke')
+    revoke = commands.add_parser('revoke-local', help='Update the local token record only; remote feed requires publisher DELETE')
     revoke.add_argument('id')
     commands.add_parser('list')
     export = commands.add_parser('export')
@@ -34,8 +34,9 @@ def main(argv=None):
             if not sys.stdout.isatty():
                 raise ValueError('Token creation requires a terminal')
             print(tokens.create(path, args.label))
-        elif args.command == 'revoke':
+        elif args.command == 'revoke-local':
             tokens.revoke(path, args.id)
+            print('Local token record updated only. Remove the feed file and run the publisher to revoke remotely.')
         elif args.command == 'list':
             import json
             print(json.dumps(tokens.listing(path)))

@@ -19,6 +19,22 @@ MAX_BODY = 512 * 1024
 MISSING = b'Not found\n'
 
 
+def decoded_text(value):
+    result = []
+    index = 0
+    escapes = {'n': '\n', 'N': '\n', ',': ',', ';': ';', '\\': '\\'}
+    while index < len(value):
+        if value[index] == '\\':
+            if index + 1 >= len(value) or value[index + 1] not in escapes:
+                raise ValueError('Invalid calendar text escape')
+            result.append(escapes[value[index + 1]])
+            index += 2
+        else:
+            result.append(value[index])
+            index += 1
+    return ''.join(result)
+
+
 def valid_calendar(body, deny_names):
     """Accept only the fields emitted by generator.render."""
     if not isinstance(body, bytes) or len(body) > MAX_BODY:
@@ -82,8 +98,8 @@ def valid_calendar(body, deny_names):
                 raise ValueError('Invalid date')
             datetime.strptime(fields['DTSTART;VALUE=DATE'], '%Y%m%d')
         index += 1
-    whitelist.scan(lines, deny_names)
-    whitelist.scan([text], deny_names)
+    whitelist.scan([decoded_text(value) for line in lines
+                    for _, separator, value in [line.partition(':')] if separator], deny_names)
 
 
 class FeedServer(ThreadingHTTPServer):
