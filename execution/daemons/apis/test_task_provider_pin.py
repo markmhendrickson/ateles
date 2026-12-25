@@ -379,6 +379,23 @@ def test_ignored_claude_reason_warns_once_with_category(
     assert category in warnings[0]
 
 
+def test_ignored_claude_pin_warning_repeats_after_cache_eviction(caplog):
+    original_id = "task-original"
+    retained_id = "task-retained"
+    with caplog.at_level("WARNING", logger="apis"):
+        apis._warn_ignored_claude_pin(original_id, "missing")
+        for index in range(apis._IGNORED_CLAUDE_PIN_WARNING_LIMIT - 1):
+            apis._warn_ignored_claude_pin(f"task-{index}", "missing")
+        apis._warn_ignored_claude_pin(retained_id, "missing")
+        apis._warn_ignored_claude_pin(original_id, "missing")
+        apis._warn_ignored_claude_pin(retained_id, "missing")
+
+    warned_ids = [record.args[1] for record in caplog.records
+                  if record.name == "apis" and "claude pin ignored" in record.message]
+    assert warned_ids.count(original_id) == 2
+    assert warned_ids.count(retained_id) == 1
+
+
 @pytest.mark.parametrize("reasons, expected, configured", [
     ([], None, "codex,cursor"),
     (["claude-reason:line\nbreak"], None, "codex,cursor"),
