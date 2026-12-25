@@ -40,9 +40,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -2437,6 +2439,7 @@ class FlyJob:
     # runner kept only the tail of an oversized stdout.
     machine_id: str = ""
     stdout_truncated: bool = False
+    output_files: list[dict] = field(default_factory=list)
     # "terminated" or "unconfirmed" once the executor tried to settle a
     # machine for this job; and whether the job's outcome is unknown (a
     # lost wait or a missing result record).
@@ -3242,6 +3245,9 @@ def build_job(
     # The check below runs whether or not the caller named the block: a rule
     # outside the list anywhere in the job refuses it.
     stdin, argv, system_prompt = _limit_job_rules(policy_prompt, stdin, argv, system_prompt)
+    if delivery is None:
+        stdin += (b"\n\nFiles are returned only when written to the declared "
+                  b"$HOME/output directory; put the full result in the final reply.\n")
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
     if web_reads:
@@ -5130,6 +5136,31 @@ class FlyExecutor:
         if record["run_id"] != job.run_id:
             raise FlyResultUnreadable("result record does not belong to this run")
         rc = record["exit_code"]
+        if job.delivery is None:
+            try:
+                report = json.loads(record["probe_report"])
+                output_files = report["output_files"]
+                if not isinstance(output_files, list):
+                    raise ValueError("output_files is not a list")
+                total = 0
+                for item in output_files:
+                    if not isinstance(item, dict) or set(item) != {
+                            "name", "size", "sha256", "content_base64"}:
+                        raise ValueError("output file has wrong fields")
+                    name, size, digest = item["name"], item["size"], item["sha256"]
+                    if (not isinstance(name, str) or not name.startswith("output/")
+                            or ".." in Path(name).parts or not isinstance(size, int)
+                            or isinstance(size, bool) or not 0 <= size <= 256 * 1024
+                            or not isinstance(digest, str)):
+                        raise ValueError("output file metadata invalid")
+                    data = base64.b64decode(item["content_base64"], validate=True)
+                    total += size
+                    if (len(data) != size or total > 512 * 1024
+                            or hashlib.sha256(data).hexdigest() != digest):
+                        raise ValueError("output file content invalid")
+                job.output_files = output_files
+            except (ValueError, TypeError, KeyError, AttributeError, binascii.Error) as exc:
+                raise FlyResultUnreadable(f"output files unreadable: {exc}") from None
         if job.delivery is not None:
             got = delivery_result_from_record(record)
             if got["delivery_status"] in {"opened", "updated"}:

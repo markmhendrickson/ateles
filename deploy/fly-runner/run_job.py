@@ -28,7 +28,9 @@ to it; nothing else from the repository is needed.
 
 from __future__ import annotations
 
+import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -69,6 +71,19 @@ DEFAULT_JOB_DIR = Path("/run/job")
 RESULT_ENTITY_TYPE = "fly_runner_result"
 STDOUT_CAP_BYTES = 256 * 1024
 STDERR_TAIL_BYTES = 4 * 1024
+OUTPUT_FILE_CAP_BYTES = 256 * 1024
+OUTPUT_TOTAL_CAP_BYTES = 512 * 1024
+OUTPUT_SCAN_FILE_LIMIT = 1024
+# Files in output/ of every size, including empty files, are returned within
+# the caps; any other job file is reported as output left on the machine.
+# Only top-level directories owned by the runner or its tools may be ignored.
+OUTPUT_RUNNER_STATE_DIRS = frozenset({
+    ".ateles", ".cache", ".claude", ".codex", ".config", ".cursor", ".git",
+    ".local", ".npm", "tmp", "__pycache__",
+})
+OUTPUT_SECRET_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".secret", ".sops.enc")
+OUTPUT_SECRET_NAMES = frozenset({"id_rsa", "id_ed25519", "credentials", "credentials.json",
+                                 "secrets.json", "keys.txt", "ateles-private"})
 # A secret shorter than this is not scrubbed by exact match: replacing a
 # 3-character string would shred ordinary output. Every real credential the
 # runner carries is far longer.
@@ -624,6 +639,8 @@ def prepare_child(job: Job, home: Path, base_env,
         "NEOTOMA_BASE_URL": job.neotoma_base_url,
     }
     (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+    if job.delivery is None:
+        (home / "output").mkdir(mode=0o700, exist_ok=True)
     _chown_tree(home, ident)
     if job.codex_home:
         overrides["CODEX_HOME"] = job.codex_home
@@ -1055,6 +1072,100 @@ def cap_stdout(data: bytes, secrets: dict[str, str] | None = None) -> tuple[str,
     return sanitize_and_cap(data, STDOUT_CAP_BYTES, secrets or {})
 
 
+def collect_output_files(home: Path, secrets: dict[str, str]) -> tuple[list[dict], str]:
+    """Collect bounded job files before HOME disappears. Never follow links."""
+    files: list[dict] = []
+    left: list[str] = []
+    total = 0
+    scanned = 0
+    secret_forms = {
+        variant.encode("utf-8")
+        for value in _scrub_values(secrets).values()
+        if value and len(value) >= MIN_SCRUB_LENGTH
+        for variant in _variants(value)
+    }
+
+    def protected_path(rel: str) -> bool:
+        parts = Path(rel).parts
+        return any(form in part.encode("utf-8") for part in parts for form in secret_forms) or any(
+            form in rel.encode("utf-8") for form in secret_forms)
+
+    protected_path_reason = (
+        "output left on the machine: a file or directory name contains a protected value; "
+        "rename or remove it before finishing"
+    )
+
+    def unreadable(exc: OSError) -> None:
+        left.append(f"{Path(exc.filename or home).name} (unreadable)")
+
+    for root, dirs, names in os.walk(home, followlinks=False, onerror=unreadable):
+        ignored = OUTPUT_RUNNER_STATE_DIRS if Path(root) == home else frozenset()
+        for directory in dirs:
+            if directory in ignored:
+                continue
+            if protected_path((Path(root) / directory).relative_to(home).as_posix()):
+                return [], protected_path_reason
+            if (Path(root) / directory).is_symlink():
+                left.append(f"{(Path(root) / directory).relative_to(home).as_posix()} (link)")
+        dirs[:] = sorted(d for d in dirs if d not in ignored
+                         and not (Path(root) / d).is_symlink())
+        for name in sorted(names):
+            path = Path(root) / name
+            rel = path.relative_to(home).as_posix()
+            if protected_path(rel):
+                return [], protected_path_reason
+            scanned += 1
+            if scanned > OUTPUT_SCAN_FILE_LIMIT:
+                left.append("too many files to scan")
+                break
+            try:
+                info = path.lstat()
+            except OSError:
+                left.append(f"{rel} (unreadable)")
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                left.append(f"{rel} ({info.st_size} bytes)")
+                continue
+            size = info.st_size
+            if (not rel.startswith("output/") or name.lower() in OUTPUT_SECRET_NAMES
+                    or name.lower().startswith(".env")
+                    or name.lower().endswith(OUTPUT_SECRET_SUFFIXES)):
+                left.append(f"{rel} ({size} bytes)")
+                continue
+            if size > OUTPUT_FILE_CAP_BYTES:
+                left.append(f"{rel} ({size} bytes; per-file cap exceeded)")
+                continue
+            if total + size > OUTPUT_TOTAL_CAP_BYTES:
+                left.append(f"{rel} ({size} bytes; total cap exceeded)")
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
+                        raise OSError("file changed")
+                    data = stream.read(size + 1)
+                    after = os.fstat(stream.fileno())
+                    if (len(data) != size or after.st_size != size
+                            or after.st_mtime_ns != opened.st_mtime_ns):
+                        raise OSError("file changed")
+            except OSError:
+                left.append(f"{rel} ({size} bytes)")
+                continue
+            if any(form in data for form in secret_forms):
+                left.append(f"{rel} ({size} bytes)")
+                continue
+            files.append({"name": rel, "size": size, "sha256": hashlib.sha256(data).hexdigest(),
+                          "content_base64": base64.b64encode(data).decode("ascii")})
+            total += size
+        if scanned > OUTPUT_SCAN_FILE_LIMIT:
+            break
+    if left:
+        left = [f"{item['name']} ({item['size']} bytes)" for item in files] + left
+        return [], f"output left on the machine: {len(left)} file(s): {', '.join(left[:8])}"
+    return files, ""
+
+
 def build_record(
     job: Job,
     *,
@@ -1066,6 +1177,7 @@ def build_record(
     timed_out: bool,
     refused: str = "",
     delivery: DeliveryRun | None = None,
+    output_files: list[dict] | None = None,
 ) -> dict:
     # Sanitize job output before recording it, and only then cap it.
     out_text, truncated = sanitize_and_cap(stdout, STDOUT_CAP_BYTES, job.secrets)
@@ -1088,6 +1200,13 @@ def build_record(
         "probe_report": json.dumps(probe, sort_keys=True),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if delivery is None:
+        if output_files is None:
+            raise ValueError("non-delivery result has no output inventory")
+        record["probe_report"] = json.dumps(
+            {**probe, "output_files": output_files},
+            sort_keys=True,
+        )
     if delivery is not None:
         # Only a delivering job's record carries these; every other record
         # keeps its existing shape.
@@ -1453,6 +1572,13 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                     ident,
                     deadline,
                 )
+        output_files = []
+        if delivery is None and not refused:
+            output_files, output_problem = collect_output_files(home, job.secrets)
+            if output_problem:
+                refused = output_problem
+                rc = EXIT_JOB_INVALID
+                err = (err + b"\n" + output_problem.encode())[-STDERR_TAIL_BYTES:]
         record = build_record(
             job,
             exit_code=rc,
@@ -1463,6 +1589,7 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             timed_out=timed_out,
             refused=refused,
             delivery=delivery,
+            output_files=output_files,
         )
         try:
             auth = auth_headers_for(job)

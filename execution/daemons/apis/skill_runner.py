@@ -49,7 +49,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -2098,6 +2098,7 @@ class SkillResult:
     # Fly runner keeps the last 256 KB). The stdout then starts with a marker
     # line saying so; a caller that needs the complete output must check this.
     output_truncated: bool = False
+    output_files: list[dict] = field(default_factory=list)
     # Fly executor (ateles#1456): the remote run id, the state its machine was
     # left in ("terminated" or "unconfirmed"; an unconfirmed machine keeps its
     # reservation for the reaper), and whether the run's outcome is unknown
@@ -5048,6 +5049,7 @@ async def _run_skill_once(
             ),
             usage=_usage,
             output_truncated=bool(_fly_job is not None and _fly_job.stdout_truncated),
+            output_files=_fly_job.output_files if _fly_job is not None else [],
             remote_outcome_unknown=bool(_fly_job is not None and _fly_job.outcome_unknown),
             remote_run_id=_fly_job.run_id if _fly_job is not None else "",
             remote_machine_state=_fly_job.remote_state if _fly_job is not None else "",

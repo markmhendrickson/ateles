@@ -227,12 +227,46 @@ def test_a_job_without_a_delivery_is_unchanged(world):
     assert seen["argv"] == ["codex", "exec", "-"]
 
 
+def test_nonbuild_file_is_returned_before_machine_cleanup(world):
+    import base64
+    import hashlib
+
+    data = b"the complete document survives the machine shutdown\n"
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        Path(env["HOME"], "output", "report.md").write_bytes(data)
+        return 0, b"summary\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == 0
+    item, = json.loads(record["probe_report"])["output_files"]
+    assert item == {"name": "output/report.md", "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "content_base64": base64.b64encode(data).decode()}
+
+
+def test_nonbuild_oversized_file_makes_run_unsuccessful(world):
+    size = run_job.OUTPUT_FILE_CAP_BYTES + 1
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        Path(env["HOME"], "output", "report.md").write_bytes(b"x" * size)
+        return 0, b"summary\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc != 0 and record["exit_code"] == rc
+    assert record["refused"] == ("output left on the machine: 1 file(s): "
+                                 f"output/report.md ({size} bytes; per-file cap exceeded)")
+
+
 # ── Delivered ────────────────────────────────────────────────────────────────
 
 
 def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     seen = {}
     rc, record = _run(_job(world["tmp"]), _agent(world, commits=2, seen=seen))
+    assert "output_files" not in json.loads(record["probe_report"])
     assert rc == 0
     assert record["delivery_status"] == "opened" and record["delivery_reason"] == ""
     assert record["delivery_branch"] == BRANCH and record["pr_number"] == 7

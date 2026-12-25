@@ -13,6 +13,7 @@ import base64
 import contextlib
 import copy
 import fcntl
+import hashlib
 import importlib.util
 import json
 import logging
@@ -51,7 +52,8 @@ def complete_record(run_id: str, **fields) -> dict:
     """A result record as run_job.build_record writes it: every field."""
     record = {"run_id": run_id, "exit_code": 0, "stdout": "", "stdout_truncated": False,
               "stderr_tail": "", "wall_ms": 1, "timed_out": False, "refused": "",
-              "probe_ok": True}  # fmt: skip
+              "probe_ok": True,
+              "probe_report": json.dumps({"ok": True, "output_files": []})}  # fmt: skip
     record.update(fields)
     return record
 
@@ -2450,7 +2452,13 @@ def test_key_only_note_reaches_result_without_operator_notification(
             tool_allowlist="Bash", aauth_sub=f"{role}@ateles-swarm",
         ),
     )
-    executor, _, _ = make_executor(FakeFly(), record={"exit_code": 0, "stdout": "task result\n"})
+    data = b"complete capability report\n"
+    item = {"name": "output/report.md", "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content_base64": base64.b64encode(data).decode()}
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": "task result\n",
+        "probe_report": json.dumps({"ok": True, "output_files": [item]})})
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
     notices = []
 
@@ -2468,6 +2476,7 @@ def test_key_only_note_reaches_result_without_operator_notification(
     assert f"[{note}]" in result.stdout
     assert note in caplog.text
     assert notices == []
+    assert result.output_files == [item]
 
 
 def test_seam_cap_refusal_returns_cooled_until(fly_env, seam, monkeypatch):
@@ -3445,6 +3454,86 @@ def test_complete_output_is_not_flagged(fly_env):
     job = _job()
     rc, out, err = asyncio.run(executor.run(job))
     assert out == b"all\n" and job.stdout_truncated is False
+
+
+def test_nonbuild_file_from_result_reaches_dispatch_job(fly_env):
+    data = b"complete research report retained by the result record\n"
+    item = {"name": "output/report.md", "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content_base64": base64.b64encode(data).decode()}
+    executor, _, _ = make_executor(FakeFly(), record={
+        "probe_report": json.dumps({"ok": True, "output_files": [item]})})
+    job = _job()
+    rc, _, _ = asyncio.run(executor.run(job))
+    assert rc == 0 and job.output_files == [item]
+
+
+@pytest.mark.parametrize("data", [b"", b"x", b"complete research report\n"])
+def test_nonbuild_file_from_result_reaches_skill_result(fly_env, seam, monkeypatch, data):
+    item = {"name": "output/report.md", "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content_base64": base64.b64encode(data).decode()}
+    executor, _, _ = make_executor(FakeFly(), record={
+        "probe_report": json.dumps({"ok": True, "output_files": [item]})})
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    _, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(runner="fly", repository="owner/repo", github_token="")
+    assert result.ok and result.output_files == [item]
+
+
+@pytest.mark.parametrize("probe_report", [None, "{}", '{"output_files": null}'])
+def test_nonbuild_result_requires_explicit_output_inventory(fly_env, probe_report):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    record = complete_record(job.run_id)
+    if probe_report is None:
+        del record["probe_report"]
+    else:
+        record["probe_report"] = probe_report
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output files unreadable"):
+        executor._result_from_record(job, record)
+
+
+def test_nonbuild_corrupt_file_result_is_unreadable(fly_env):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    record = complete_record(job.run_id, probe_report=json.dumps({"output_files": [{
+        "name": "output/report.md", "size": 40, "sha256": "0" * 64,
+        "content_base64": base64.b64encode(b"x" * 40).decode()}]}))
+    with pytest.raises(fly_runner.FlyResultUnreadable):
+        executor._result_from_record(job, record)
+
+
+def test_nonbuild_invalid_base64_result_is_unreadable(fly_env):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    record = complete_record(job.run_id, probe_report=json.dumps({"output_files": [{
+        "name": "output/report.md", "size": 40,
+        "sha256": hashlib.sha256(b"x" * 40).hexdigest(),
+        "content_base64": "not-base64!"}]}))
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output files unreadable"):
+        executor._result_from_record(job, record)
+
+
+@pytest.mark.parametrize("name,size,count", [
+    ("report.md", 1, 1),
+    ("output/../report.md", 1, 1),
+    ("output/report.md", True, 1),
+    ("output/report.md", -1, 1),
+    ("output/report.md", 256 * 1024 + 1, 1),
+    ("output/report.md", 200 * 1024, 3),
+])
+def test_nonbuild_invalid_output_inventory_is_unreadable(fly_env, name, size, count):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    data = b"x" * (size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 1)
+    item = {"name": name, "size": size, "sha256": hashlib.sha256(data).hexdigest(),
+            "content_base64": base64.b64encode(data).decode()}
+    record = complete_record(job.run_id, probe_report=json.dumps(
+        {"output_files": [item] * count}))
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output files unreadable"):
+        executor._result_from_record(job, record)
 
 
 def test_seam_surfaces_truncation_on_the_result_and_harness_event(fly_env, seam, monkeypatch):

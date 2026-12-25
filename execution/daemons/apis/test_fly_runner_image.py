@@ -8,6 +8,8 @@ CI lane collects it: a test under ``deploy/`` would run in no lane.
 from __future__ import annotations
 
 import fnmatch
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -41,6 +43,230 @@ def _load_run_job():
 
 
 run_job = _load_run_job()
+
+
+def test_nonbuild_output_returns_content_and_hash(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    data = b"complete research document, retained for the dispatcher\n"
+    (output / "report.md").write_bytes(data)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert reason == ""
+    assert files == [{"name": "output/report.md", "size": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                      "content_base64": base64.b64encode(data).decode()}]
+
+
+@pytest.mark.parametrize("data", [b"", b"x"])
+def test_nonbuild_tiny_output_is_returned(tmp_path, data):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "report.md").write_bytes(data)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert reason == ""
+    assert files == [{"name": "output/report.md", "size": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                      "content_base64": base64.b64encode(data).decode()}]
+
+
+def test_nonbuild_tiny_undeclared_file_is_refused(tmp_path):
+    (tmp_path / "report.md").write_bytes(b"x")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "report.md" in reason
+
+
+def test_nonbuild_tiny_secret_named_file_is_refused(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / ".env.local").write_bytes(b"x")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and ".env.local" in reason
+
+
+def test_nonbuild_tiny_link_is_refused(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "report.md").symlink_to(tmp_path / "missing")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "output/report.md" in reason
+
+
+def test_nonbuild_output_nested_runner_state_name_is_scanned(tmp_path):
+    nested = tmp_path / "output" / ".cache"
+    nested.mkdir(parents=True)
+    (nested / "report.md").write_bytes(b"x")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert reason == "" and [item["name"] for item in files] == ["output/.cache/report.md"]
+
+
+def test_nonbuild_git_state_is_ignored_only_at_home_root(tmp_path):
+    state = tmp_path / ".git"
+    state.mkdir()
+    (state / "index").write_bytes(b"runner state")
+    nested = tmp_path / "output" / ".git"
+    nested.mkdir(parents=True)
+    (nested / "report.md").write_bytes(b"job output")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert reason == ""
+    assert [item["name"] for item in files] == ["output/.git/report.md"]
+
+
+def test_nonbuild_output_total_cap_is_refused(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    for name in ("one", "two", "three"):
+        (output / name).write_bytes(b"x" * (run_job.OUTPUT_FILE_CAP_BYTES - 1))
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "output/three" in reason and "total cap exceeded" in reason
+
+
+def test_nonbuild_output_containing_secret_is_refused(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "report.md").write_bytes(b"prefix made-up-secret-123456 suffix")
+    files, reason = run_job.collect_output_files(tmp_path, {"token": "made-up-secret-123456"})
+    assert files == [] and "output/report.md" in reason
+
+
+@pytest.mark.parametrize("secret,encoded", [
+    ("made-up-secret-123456", base64.b64encode(b"made-up-secret-123456").decode()),
+    ("made/up secret-123456", "made%2Fup%20secret-123456"),
+])
+def test_nonbuild_output_containing_encoded_secret_is_refused(tmp_path, secret, encoded):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "report.md").write_text(f"prefix {encoded} suffix")
+    files, reason = run_job.collect_output_files(tmp_path, {"token": secret})
+    assert files == [] and "output/report.md" in reason
+
+
+@pytest.mark.parametrize("in_directory", [False, True])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_nonbuild_output_secret_in_path_is_refused_without_recording_it(
+        tmp_path, in_directory, encoded):
+    planted_value = "made-up-secret-123456"
+    planted = base64.b64encode(planted_value.encode()).decode() if encoded else planted_value
+    output = tmp_path / "output"
+    output.mkdir()
+    if in_directory:
+        target_dir = output / f"draft-{planted}"
+        target_dir.mkdir()
+        target = target_dir / "report.md"
+    else:
+        target = output / f"draft-{planted}.md"
+    target.write_bytes(b"safe content")
+    files, reason = run_job.collect_output_files(tmp_path, {"token": planted_value})
+    assert files == [] and "output left on the machine" in reason
+    assert planted not in reason
+    record = run_job.build_record(
+        _job_with_secret(planted_value), exit_code=1, stdout=b"", stderr=b"",
+        wall_ms=1, probe={"ok": False}, timed_out=False,
+        refused=reason, output_files=files,
+    )
+    assert planted not in json.dumps(record)
+
+
+def test_nonbuild_output_scan_limit_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_job, "OUTPUT_SCAN_FILE_LIMIT", 2)
+    output = tmp_path / "output"
+    output.mkdir()
+    for name in ("one", "two", "three"):
+        (output / name).write_bytes(b"x")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "too many files to scan" in reason
+
+
+def test_nonbuild_output_read_race_is_refused(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    output.mkdir()
+    target = output / "report.md"
+    target.write_bytes(b"complete file before the read race")
+    original_open = os.open
+
+    def raced_open(path, *args, **kwargs):
+        if Path(path) == target:
+            target.unlink()
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(run_job.os, "open", raced_open)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "output/report.md" in reason
+
+
+def test_nonbuild_output_requires_secrets_map(tmp_path):
+    with pytest.raises(TypeError):
+        run_job.collect_output_files(tmp_path)
+
+
+def test_nonbuild_record_requires_output_inventory():
+    job = _job_with_secret("fixture-planted-value-0123456789abcdef")
+    with pytest.raises(ValueError, match="no output inventory"):
+        run_job.build_record(
+            job, exit_code=0, stdout=b"", stderr=b"", wall_ms=1,
+            probe={"ok": True}, timed_out=False,
+        )
+
+
+def test_nonbuild_output_over_cap_is_refused(tmp_path):
+    (tmp_path / "output").mkdir()
+    (tmp_path / "output" / "report.md").write_bytes(b"x" * (run_job.OUTPUT_FILE_CAP_BYTES + 1))
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == []
+    assert reason == ("output left on the machine: 1 file(s): output/report.md "
+                      f"({run_job.OUTPUT_FILE_CAP_BYTES + 1} bytes; per-file cap exceeded)")
+
+
+def test_nonbuild_output_in_undeclared_location_is_refused(tmp_path):
+    (tmp_path / "report.md").write_bytes(b"full report in the wrong directory" * 2)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "report.md" in reason
+
+
+def test_nonbuild_output_ignores_runner_state(tmp_path):
+    for dirname in (".ateles", ".cache", ".codex", ".claude", "tmp"):
+        directory = tmp_path / dirname
+        directory.mkdir()
+        (directory / "state.json").write_bytes(b"x" * 100)
+    assert run_job.collect_output_files(tmp_path, {}) == ([], "")
+
+
+def test_nonbuild_job_written_auth_json_outside_runner_state_is_refused(tmp_path):
+    job_directory = tmp_path / "job-created"
+    job_directory.mkdir()
+    (job_directory / "auth.json").write_text("{}", encoding="utf-8")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "job-created/auth.json (2 bytes)" in reason
+
+
+def test_nonbuild_small_unknown_home_file_is_refused(tmp_path):
+    (tmp_path / "lock").write_bytes(b"x")
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "lock" in reason
+
+
+def test_nonbuild_output_refuses_link_outside_job(tmp_path):
+    outside = tmp_path.parent / "outside-report.md"
+    outside.write_bytes(b"private outside data" * 4)
+    (tmp_path / "output").mkdir()
+    (tmp_path / "output" / "report.md").symlink_to(outside)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and "output left on the machine" in reason
+    assert "report.md" in reason
+
+
+def test_nonbuild_output_refuses_secret_pattern_without_reading(tmp_path, monkeypatch):
+    (tmp_path / "output").mkdir()
+    secret = tmp_path / "output" / ".env.local"
+    secret.write_bytes(b"secret data" * 6)
+    original_open = os.open
+
+    def checked_open(path, *args, **kwargs):
+        assert Path(path) != secret
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(run_job.os, "open", checked_open)
+    files, reason = run_job.collect_output_files(tmp_path, {})
+    assert files == [] and ".env.local" in reason
 
 # Things that must never be part of the runner image or its build context.
 FORBIDDEN_CONTEXT_PATTERNS = (
@@ -1167,7 +1393,7 @@ def test_a_secret_straddling_the_cap_leaves_no_fragment(stream, cap):
     record = run_job.build_record(
         job, exit_code=0, stdout=data if stream == "stdout" else b"",
         stderr=data if stream == "stderr" else b"", wall_ms=1, probe={"ok": True},
-        timed_out=False,
+        timed_out=False, output_files=[],
     )  # fmt: skip
     kept = record["stdout" if stream == "stdout" else "stderr_tail"]
     assert not any(f in kept for f in _fragments(secret)), "a fragment of the secret survived"
@@ -1189,7 +1415,7 @@ def test_encoded_copies_of_a_secret_are_redacted():
     out = ("\n".join(encodings) + "\n" + secret).encode()
     record = run_job.build_record(
         job, exit_code=0, stdout=out, stderr=out, wall_ms=1, probe={"ok": True},
-        timed_out=False, refused=f"probe saw {secret}",
+        timed_out=False, refused=f"probe saw {secret}", output_files=[],
     )  # fmt: skip
     for field in ("stdout", "stderr_tail", "refused"):
         assert secret not in record[field]
