@@ -10,7 +10,7 @@ from lib.workflow_engine.approval_reply import interpret_approval_reply
 NOW = datetime(2026, 12, 25, tzinfo=timezone.utc)
 
 
-def decide(**changes):
+def decide(*, now=NOW, **changes):
     reply = {
         "sender_address": "staff-a@example.test",
         "text": "ENVIAR",
@@ -42,7 +42,7 @@ def decide(**changes):
         else:
             parts[key] = value
     return interpret_approval_reply(parts["reply"], parts["approval"], parts["binding"],
-                                    parts["vocabulary"], parts["staleness"], NOW)
+                                    parts["vocabulary"], parts["staleness"], now)
 
 
 @pytest.mark.parametrize("text,kind,reason,corrected", [
@@ -121,9 +121,28 @@ def test_unaligned_authenticated_domains_refuse():
 
 
 def test_aligned_authenticated_domain_approves():
-    auth = {"dmarc": "none", "spf": "pass", "dkim": "none",
-            "spf_domain": "example.test"}
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
     assert decide(reply={"auth_results": auth}).kind == "approve"
+
+
+@pytest.mark.parametrize("spf,dkim", [("pass", "none"), ("none", "pass")])
+def test_single_aligned_authentication_method_refuses_without_dmarc(spf, dkim):
+    auth = {"dmarc": "none", "spf": spf, "dkim": dkim,
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
+
+
+@pytest.mark.parametrize("text,vocabulary", [
+    ("ＥＮＶＩＡＲ", None),
+    ("OﬃCE", {"approve": ["OFFICE"], "reject": ["NO"], "correct": ["CORREGIR"]}),
+])
+def test_compatibility_glyph_approval_lookalikes_refuse(text, vocabulary):
+    changes = {"reply": {"text": text}}
+    if vocabulary is not None:
+        changes["vocabulary"] = vocabulary
+    result = decide(**changes)
+    assert (result.kind, result.reason) == ("observation_unknown", "unrecognized_reply")
 
 
 @pytest.mark.parametrize("version", [True, 1.0])
@@ -178,6 +197,15 @@ def test_stale_draft_blocks_approval_but_allows_other_answers(change, reason):
     assert (result.kind, result.reason) == ("refused_stale", reason)
     assert decide(staleness=change, reply={"text": "NO"}).kind == "reject"
     assert decide(staleness=change, reply={"text": "CORREGIR Nuevo"}).kind == "correct"
+
+
+@pytest.mark.parametrize("created,now", [
+    (NOW.replace(tzinfo=None), NOW),
+    (NOW, NOW.replace(tzinfo=None)),
+])
+def test_mixed_timezone_freshness_fails_closed(created, now):
+    result = decide(staleness={"draft_created_at": created}, now=now)
+    assert (result.kind, result.reason) == ("refused_stale", "invalid_staleness_data")
 
 
 def test_urgent_record_never_approves():

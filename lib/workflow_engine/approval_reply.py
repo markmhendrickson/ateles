@@ -18,9 +18,11 @@ class ApprovalReplyResult:
     by_name: str | None = None
 
 
-def _fold(value: str) -> str:
+def _fold(value: str) -> str | None:
+    if any(unicodedata.decomposition(character).startswith("<") for character in value):
+        return None
     return "".join(
-        character for character in unicodedata.normalize("NFKD", value.casefold())
+        character for character in unicodedata.normalize("NFD", value.casefold())
         if not unicodedata.combining(character)
     ).strip()
 
@@ -41,10 +43,14 @@ def _word_match(line: str, words: Any, *, allow_suffix: bool) -> str | None:
     if not isinstance(words, (list, tuple, set)):
         return None
     folded = _fold(line)
+    if folded is None:
+        return None
     for word in words:
         if not isinstance(word, str) or not word.strip():
             continue
         token = _fold(word)
+        if token is None:
+            continue
         if folded == token:
             return ""
         if allow_suffix and folded.startswith(token + " "):
@@ -81,8 +87,8 @@ def interpret_approval_reply(
     if auth["dmarc"] in {"fail", "unreadable"}:
         return ApprovalReplyResult("refused_unauthenticated")
     if not (auth["dmarc"] == "pass"
-            or _aligned_domain(auth, "spf", reply.get("sender_address"))
-            or _aligned_domain(auth, "dkim", reply.get("sender_address"))):
+            or (_aligned_domain(auth, "spf", reply.get("sender_address"))
+                and _aligned_domain(auth, "dkim", reply.get("sender_address")))):
         return ApprovalReplyResult("refused_unauthenticated")
 
     addresses = binding.get("registered_addresses")
