@@ -131,7 +131,7 @@ def fetch_recent(cache_dir: Path, since: datetime, *, requester=neotoma_io.reque
                                         "fields": neotoma_io.trim(e.get("snapshot") or {}, SUBPROCESS_KEEP)})
         day += timedelta(days=1)
         neotoma_io.time.sleep(neotoma_io.PAGE_PAUSE)
-    observations = neotoma_io.query_recent("checkpoint_brief", since=stamp, observations=True,
+    observations = neotoma_io.query_recent("checkpoint_brief", since=stamp, observations=True,  # vocab-ok: live entity type until the checkpoint rename migrates
                                            page=200, requester=requester)
     checkpoint_rows = [{"entity_id": o.get("entity_id"), "observed_at": o.get("observed_at"),
                         "fields": neotoma_io.trim(o.get("fields") or {}, CHECKPOINT_KEEP)} for o in observations]
