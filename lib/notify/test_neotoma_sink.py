@@ -150,7 +150,66 @@ def test_two_entity_ids_collapse_to_one_key():
     assert u1 == u2
 
 
-def test_title_is_the_readable_first_occurrence_and_stays_stable(on):
+def test_repeated_entity_alerts_have_one_normalized_title_and_latest_body(on, monkeypatch):
+    monkeypatch.setenv(sink.WINDOW_ENV, "0.05")
+    first = "Fresh approval required for changed task ent_8d175df8f700f20fa297e175 brief=ent_123456abcdef"
+    second = "Fresh approval required for changed task ent_f95bb082abcdef0123456789 brief=ent_987654abcdef"
+    sink.record(message=first, level="blocker", handler="apis")
+    sink.flush()
+    time.sleep(0.1)
+    sink.record(message=second, level="blocker", handler="apis")
+    sink.flush()
+    stores = on.stores()
+    assert len(stores) == 2
+    titles = {p["entities"][0]["title"] for p in stores}
+    assert len(titles) == 1
+    title = titles.pop()
+    assert "ent_#" in title
+    assert "ent_8d175df8f700f20fa297e175" not in title
+    assert "ent_f95bb082abcdef0123456789" not in title
+    assert sink.title_shape(f"blocker\0{sink.derive_key('apis', first)}") in title
+    assert stores[-1]["entities"][0]["body"].endswith(second)
+
+
+def test_legacy_state_title_keeps_existing_entity_identity(on, monkeypatch):
+    old_title = "[apis/blocker] Changed task ent_8d175df8f700f20fa297e175 · legacy"
+    message = "Changed task ent_f95bb082abcdef0123456789"
+    key = sink.derive_key("apis", message)
+    skey = f"blocker\0{key}"
+    with sink._state("on", "apis") as st:
+        st["entries"][skey] = {
+            "key": key, "level": "blocker", "derived": True,
+            "text": "Changed task ent_8d175df8f700f20fa297e175",
+            "gen": 1, "status": "open", "title": old_title,
+            "entity_id": "ent_existing", "last_write": 0, "last_seen": 0,
+        }
+    on.fixed_id = "ent_existing"  # the title identifies the same Neotoma entity
+    reads = []
+
+    def get_existing(url, token):
+        reads.append(url)
+        return {"snapshot": {"status": "open"}}
+    monkeypatch.setattr(sink, "_http_get", get_existing)
+    sink.record(message=message, level="blocker", handler="apis")
+    sink.flush()
+    assert len(on.stores()) == 1
+    assert on.stores()[0]["entities"][0]["title"] == old_title
+    assert on.stores()[0]["entities"][0]["body"].endswith(message)
+    assert len(reads) == 1 and reads[0].endswith("/entities/ent_existing")
+    assert [row["entity_id"] for row in _read("stored")] == ["ent_existing"]
+
+
+def test_normalized_title_keeps_shape_suffix_within_limit(on):
+    message = "Long alert " + "ent_abcdef0123456789 " * 40
+    sink.record(message=message, level="blocker", handler="apis")
+    sink.flush()
+    title = on.stores()[0]["entities"][0]["title"]
+    assert len(title) <= sink.TITLE_MAX
+    assert title.endswith(sink.title_shape(f"blocker\0{sink.derive_key('apis', message)}"))
+    assert "ent_abcdef0123456789" not in title
+
+
+def test_title_is_the_normalized_first_occurrence_and_stays_stable(on):
     sink.record(message="PR #1723 blocked: CI red\nsecond line", level="blocker", handler="apis")
     sink.record(message="PR #1724 blocked: CI red\nsecond line", level="blocker", handler="apis")
     sink.flush()
