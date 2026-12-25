@@ -795,6 +795,8 @@ NEO = "mcp__mcpsrv_neotoma__"
 WEB_READ = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities", NEO + "list_entity_types"]
 SWITCH = fly_runner.CLOUD_WEB_NEOTOMA_READS_ENV
 READ_NAMES = ("retrieve_entities", "list_entity_types")
+MEROPS_TOOLS = ["Read", "WebSearch", "WebFetch", NEO + "retrieve_entities",
+                NEO + "retrieve_entity_by_identifier", NEO + "list_entity_types"]
 
 
 @pytest.fixture
@@ -819,6 +821,179 @@ def _build_as(fly_env, role, tools, **kw):
 def test_the_switch_names_nobody_in_code():
     assert fly_runner.cloud_web_neotoma_reads_roles() == frozenset()
     assert fly_runner.cloud_web_neotoma_reads_enabled("lanius") is False
+    assert fly_runner.cloud_web_neotoma_reads_enabled("merops") is False
+
+
+def test_merops_is_default_off_and_refuses_to_launch(logins):
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops is off"):
+        _build_as(logins, "merops", MEROPS_TOOLS)
+
+
+@pytest.mark.parametrize("role", ["Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
+def test_merops_alias_cannot_build_a_less_confined_job(logins, monkeypatch, role):
+    monkeypatch.setenv(SWITCH, "merops")
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops role name"):
+        _build_as(logins, role, MEROPS_TOOLS)
+
+
+@pytest.mark.parametrize("role", ["Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
+def test_direct_merops_launch_rejects_an_alias_before_local_spawn(seam, role):
+    spawned, fake_exec = seam
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "merops", "research", role=role, provider="claude", runner="local"))
+    assert not result.ok
+    assert result.fly_nothing_launched
+    assert "merops role name must be exact" in result.error
+    assert spawned == []
+
+
+def test_direct_exact_merops_launch_forces_fly_before_local_spawn(
+        fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(
+            entity_id="e", name=role, prompt_markdown="You are merops.",
+            tool_allowlist=MEROPS_TOOLS, aauth_sub="merops@ateles-swarm"),
+    )
+    skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "merops"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# merops\n")
+    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES", raising=False)
+    monkeypatch.setattr(skill_runner, "_refresh_usage_snapshot", lambda *a, **k: None)
+
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "merops", "research", role="merops", provider="claude",
+            runner="local", repository="owner/repo"))
+    assert not result.ok
+    assert "fly runner refused: merops is off" in result.error
+    assert spawned == []
+
+
+@pytest.mark.parametrize("tools", [None, [], ["WebSearch"],
+                                   ["WebSearch", NEO + "store"],
+                                   [*MEROPS_TOOLS, "Bash"]])
+def test_merops_refuses_an_unconfined_tool_shape(logins, monkeypatch, tools):
+    monkeypatch.setenv(SWITCH, "merops")
+    with pytest.raises(fly_runner.FlyConfigInvalid, match="merops needs"):
+        _build_as(logins, "merops", tools)
+
+
+def test_merops_named_exactly_gets_web_and_only_neotoma_reads(logins, monkeypatch):
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", MEROPS_TOOLS)
+    assert job.neotoma_mcp == "proxy"
+    assert job.neotoma_tool_allowlist == (
+        "retrieve_entities", "retrieve_entity_by_identifier", "list_entity_types")
+    _assert_web_confined(job, ["Read", "WebSearch", "WebFetch"], MEROPS_TOOLS)
+    _assert_ships_no_write(job, ["Read", "WebSearch", "WebFetch"],
+                           job.neotoma_tool_allowlist)
+    assert set(job.secrets) == {fly_runner.AAUTH_JWK_JOB_NAME}
+
+
+@pytest.mark.parametrize("name", [
+    "store", "correct", "delete_entity", "create_relationship", "merge_entities",
+    "publish_rendered_page", "submit_issue", "update_schema_incremental"])
+def test_merops_cannot_ship_any_write_tool(logins, monkeypatch, name):
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", [*MEROPS_TOOLS, NEO + name])
+    assert name not in job.neotoma_tool_allowlist
+    assert NEO + name not in _value(job.argv, "--allowed-tools").split(",")
+
+
+def test_merops_proxy_refuses_a_write_before_signing(logins, monkeypatch):
+    from test_fly_neotoma_proxy import _in_memory_mcp_request
+
+    monkeypatch.setenv(SWITCH, "merops")
+    job = _build_as(logins, "merops", [*MEROPS_TOOLS, NEO + "store"])
+    body = (b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+            b'"params":{"name":"store","arguments":{}}}')
+    status, _, signatures, forwarded = _in_memory_mcp_request(
+        body, job.neotoma_tool_allowlist)
+    assert status == 403
+    assert signatures == [] and forwarded == []
+
+
+@pytest.mark.parametrize("failure", ["configuration", "launch"])
+@pytest.mark.parametrize("role", ["merops", "Merops", " merops", "merops ", "ｍｅｒｏｐｓ"])
+def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
+        fly_env, seam, monkeypatch, failure, role):  # fmt: skip
+    """The public dispatch path must not use the Mac after a Fly refusal."""
+    spawned, fake_exec = seam
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(
+            entity_id="e", name=role, prompt_markdown="You are merops.",
+            tool_allowlist=MEROPS_TOOLS, aauth_sub=f"{role}@ateles-swarm"),
+    )
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "claude")
+    monkeypatch.setenv("APIS_HARNESS_HEADROOM", '{"claude": 1.0}')
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES", raising=False)
+    monkeypatch.setattr(skill_runner, "_refresh_usage_snapshot", lambda *a, **k: None)
+
+    async def inline_to_thread(fn, *args, **kwargs):
+        # All thread targets in this offline seam are local stand-ins.
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+    key = _valid_role_jwk()
+    key["sub"] = f"{role}@ateles-swarm"
+    (fly_env / "keys" / f"{role}.jwk.json").write_text(json.dumps(key))
+    skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "merops"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# merops\n")
+    executor, _, _ = make_executor(FakeFly())
+    executor.config.local_fallback = True
+    attempted = []
+    mcp_paths = []
+    build_job = fly_runner.build_job
+
+    def recording_build_job(**kwargs):
+        mcp_paths.append(kwargs["mcp_config_path"])
+        return build_job(**kwargs)
+
+    monkeypatch.setattr(fly_runner, "build_job", recording_build_job)
+
+    async def failed_launch(job):
+        attempted.append(job)
+        raise fly_runner.FlyLaunchError("test launch failure")
+
+    monkeypatch.setattr(executor, "run", failed_launch)
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    if failure == "launch":
+        monkeypatch.setenv(SWITCH, "merops")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner.run_skill(
+            "merops", "research", role=role, provider="claude",
+            runner="local", repository="owner/repo",
+        ))
+    assert not result.ok
+    assert "fly runner refused" in result.error
+    assert len(attempted) == (1 if failure == "launch" and role == "merops" else 0)
+    assert spawned == []
+    if role == "merops":
+        assert mcp_paths
+    assert all(path and not Path(path).exists() for path in mcp_paths)
+
+
+def test_merops_proposal_defines_unreadable_task_and_no_sources_outcomes():
+    proposal = (_DAEMON_DIR.parent.parent.parent / "docs" / "proposals"
+                / "merops_open_web_research.md").read_text()
+    prompt = proposal.split("## Prompt\n", 1)[1].split("## Operator activation", 1)[0]
+    prompt = " ".join(prompt.split())
+    assert "If the requesting task is missing or unreadable, refuse before any search" in prompt
+    assert "one-line reason" in prompt
+    assert "no suitable sources found" in prompt
+    assert all(field in prompt for field in (
+        "`requesting_task_id`", "`queries_tried`", "`date_checked`",
+        "`findings: []`", "`sources: []`", "`uncertainty`"))
 
 
 @pytest.mark.parametrize("value", [
