@@ -456,6 +456,7 @@ def _write_cache_dir(tmp_path, fetched_at):
         neotoma_io.write_cache(tmp_path / f"{name}.jsonl", load_jsonl(fixture), fetched_at=fetched_at)
     neotoma_io.write_cache(tmp_path / "decisions.jsonl",
                            [cp("d1", "2026-10-07T10:00:00Z", "answered")], fetched_at=fetched_at)
+    neotoma_io.write_cache(tmp_path / "reviews.jsonl", [], fetched_at=fetched_at)
 
 
 def test_a_stale_cache_is_refused_and_with_allow_stale_every_reading_is_partial(tmp_path, monkeypatch, capsys):
@@ -473,7 +474,7 @@ def test_a_stale_cache_is_refused_and_with_allow_stale_every_reading_is_partial(
     assert count > 0
     assert "median" not in out  # partial readings never enter a baseline summary
     stamps = ops.stream_fetched_at(tmp_path)
-    assert ops.stale_streams(stamps, later, 7) == ["checkpoints", "decisions", "shape_checks", "subprocess", "tasks"]
+    assert ops.stale_streams(stamps, later, 7) == ["checkpoints", "decisions", "reviews", "shape_checks", "subprocess", "tasks"]
     stale = ops.mark_stale(_all_fixture_readings(), "cache older than 7 days")
     assert {r["status"] for r in stale} == {"partial"} and max(r["coverage_ratio"] for r in stale) == 0.5
     assert weekly.summarize_readings(stale) == {}  # stale readings never enter a baseline
