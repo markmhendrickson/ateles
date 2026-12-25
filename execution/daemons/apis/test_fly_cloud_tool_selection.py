@@ -860,6 +860,65 @@ def test_merops_cannot_ship_any_write_tool(logins, monkeypatch, name):
     assert NEO + name not in _value(job.argv, "--allowed-tools").split(",")
 
 
+@pytest.mark.parametrize("failure", ["configuration", "launch"])
+def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
+        fly_env, seam, monkeypatch, failure):  # fmt: skip
+    """The public dispatch path must not use the Mac after a Fly refusal."""
+    spawned, fake_exec = seam
+    monkeypatch.setattr(
+        skill_runner, "_load_agent_def",
+        lambda role: AgentDefinition(
+            entity_id="e", name=role, prompt_markdown="You are merops.",
+            tool_allowlist=MEROPS_TOOLS, aauth_sub=f"{role}@ateles-swarm"),
+    )
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "claude")
+    monkeypatch.setenv("APIS_HARNESS_HEADROOM", '{"claude": 1.0}')
+    monkeypatch.delenv("APIS_FLY_RUNNER_CLASSES", raising=False)
+    monkeypatch.setattr(skill_runner, "_refresh_usage_snapshot", lambda *a, **k: None)
+
+    async def inline_to_thread(fn, *args, **kwargs):
+        # All thread targets in this offline seam are local stand-ins.
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+    key = _valid_role_jwk()
+    key["sub"] = "merops@ateles-swarm"
+    (fly_env / "keys" / "merops.jwk.json").write_text(json.dumps(key))
+    skill_dir = skill_runner.ATELES_REPO / ".claude" / "skills" / "merops"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# merops\n")
+    executor, _, _ = make_executor(FakeFly())
+    executor.config.local_fallback = True
+    attempted = []
+    mcp_paths = []
+    build_job = fly_runner.build_job
+
+    def recording_build_job(**kwargs):
+        mcp_paths.append(kwargs["mcp_config_path"])
+        return build_job(**kwargs)
+
+    monkeypatch.setattr(fly_runner, "build_job", recording_build_job)
+
+    async def failed_launch(job):
+        attempted.append(job)
+        raise fly_runner.FlyLaunchError("test launch failure")
+
+    monkeypatch.setattr(executor, "run", failed_launch)
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    if failure == "launch":
+        monkeypatch.setenv(SWITCH, "merops")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner.run_skill(
+            "merops", "research", role="merops", provider="claude",
+            runner="local", repository="owner/repo",
+        ))
+    assert not result.ok
+    assert "fly runner refused" in result.error
+    assert len(attempted) == (1 if failure == "launch" else 0)
+    assert spawned == []
+    assert mcp_paths and all(path and not Path(path).exists() for path in mcp_paths)
+
+
 @pytest.mark.parametrize("value", [
     "", "1", "0", "true", "*", "all", "waxwing,all", "waxwing,*", "waxwing,", ",waxwing",
     "waxwing,,pavo", "waxwing, pavo", " waxwing", "waxwing ", "Waxwing", "waxwing;pavo",
