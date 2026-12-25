@@ -52,6 +52,13 @@ def valid_configured_series_id(value: Any) -> bool:
     return value is None or value == "" or valid_calendar_id(value)
 
 
+def normalize_title_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value)
+    value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
+    value = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in value if not unicodedata.combining(char))
+
+
 def event_matches_profile(profile: Any, event: dict) -> bool:
     """Match an event's title and, when configured, its exact series identity."""
     if not isinstance(event, dict):
@@ -90,6 +97,7 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
     if (
         not isinstance(summary, str) or not isinstance(keywords, (list, tuple))
         or not keywords or not valid_configured_series_id(series_id)
+        or any(not isinstance(keyword, str) or not keyword.strip() for keyword in keywords)
     ):
         return False
 
@@ -97,18 +105,12 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         lowered_summary = summary.lower()
         return any(
             keyword.lower() in lowered_summary
-            for keyword in keywords if isinstance(keyword, str) and keyword
+            for keyword in keywords
         )
-
-    def normalize(value: str) -> str:
-        value = unicodedata.normalize("NFKC", value)
-        value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
-        value = unicodedata.normalize("NFKD", value.casefold())
-        return "".join(char for char in value if not unicodedata.combining(char))
 
     if invalid_unbound_keyword_position(keywords) is not None:
         return False
-    normalized_keywords = {normalize(keyword) for keyword in keywords}
+    normalized_keywords = {normalize_title_text(keyword) for keyword in keywords}
 
     # Trim only the edges after compatibility normalization. Invisible controls
     # inside the remaining title could join words, so reject them below.
@@ -119,7 +121,7 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         for char in summary
     ):
         return False
-    title = normalize(summary)
+    title = normalize_title_text(summary)
     tokens = title.split()
     if not tokens or any(
         not token.isalpha() and token != "in-person" for token in tokens

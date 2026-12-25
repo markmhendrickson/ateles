@@ -132,6 +132,7 @@ def test_series_bound_keyword_keeps_lowercase_comparison(handler_type, rail):
     (None, ["movement"]), (7, ["movement"]), ("", ["movement"]),
     ("Movement", []), ("Movement", [""]),
     ("Movement", ["class", None]), ("Movement", [None]),
+    ("Movement", ["movement", None]),
     ("Movement", [7]), ("Movement", "movement"),
 ])
 def test_invalid_bound_title_or_keywords_never_match_or_raise(handler_type, rail, title, keywords):
@@ -272,7 +273,9 @@ def test_contextual_event_creates_no_approval_on_repeat_ticks(env, handler_type,
         assert payment_journal.session_state(world.journal, "test:context") is None
 
 
-@pytest.mark.parametrize("title", ["Movement after work", "Movement!"])
+@pytest.mark.parametrize("title", [
+    "Movement after work", "Movement!", "Ｍｏｖｅｍｅｎｔ after work", "Móvement after work",
+])
 def test_unbound_contextual_title_journals_one_notice_and_all_day_is_silent(env, monkeypatch, title):
     world, neo = env
     profile = _payment_profile("btc", "")

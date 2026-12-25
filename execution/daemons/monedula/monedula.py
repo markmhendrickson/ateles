@@ -373,7 +373,10 @@ def _notify_unmatched_titles(handler: Any, events: list[dict]) -> None:
     """Record and report timed keyword hits rejected by the plain-title rule."""
     import payment_journal
     from consent_email import journal_path
-    from handler_base import invalid_unbound_keyword_position, title_matches_profile, valid_calendar_id
+    from handler_base import (
+        invalid_unbound_keyword_position, normalize_title_text, title_matches_profile,
+        valid_calendar_id,
+    )
 
     profile = handler.profile
     keywords = profile.calendar_keywords
@@ -389,7 +392,8 @@ def _notify_unmatched_titles(handler: Any, events: list[dict]) -> None:
                 or not start["dateTime"] or not isinstance(summary, str)
                 or not valid_calendar_id(event_id)):
             continue
-        if not any(keyword.casefold() in summary.casefold() for keyword in keywords):
+        normalized_summary = normalize_title_text(summary)
+        if not any(normalize_title_text(keyword) in normalized_summary for keyword in keywords):
             continue
         if title_matches_profile(profile, event):
             continue
