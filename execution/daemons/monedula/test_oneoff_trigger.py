@@ -57,6 +57,10 @@ def _recurring(**kw) -> PaymentProfile:
     )
 
 
+def _timed_event(summary: str) -> dict:
+    return {"summary": summary, "start": {"dateTime": "2026-11-11T20:00:00+00:00"}}
+
+
 def _btc(due: date | str, *, keywords: list[str] | None = None) -> BtcTransferHandler:
     return BtcTransferHandler(PaymentProfile(
         prefix="SYNTHETIC", label="Synthetic invoice",
@@ -83,11 +87,11 @@ def test_btc_one_off_bad_or_absent_date_does_not_match() -> None:
 
 
 def test_btc_recurring_and_calendar_profiles_keep_calendar_trigger() -> None:
-    recurring = _btc(TODAY, keywords=["synthetic session"])
+    recurring = _btc(TODAY, keywords=["synthetic"])
     assert recurring.matches([]) == []
-    event = {"summary": "Synthetic session"}
+    event = _timed_event("Synthetic session")
     assert recurring.matches([event]) == [{"event": event, "summary": event["summary"]}]
-    calendar_only = _btc("", keywords=["synthetic session"])
+    calendar_only = _btc("", keywords=["synthetic"])
     assert calendar_only.matches([event]) == [{"event": event, "summary": event["summary"]}]
 
 
@@ -150,7 +154,7 @@ def test_oneoff_ignores_calendar_events() -> None:
 
 def test_recurring_still_matches_events() -> None:
     h = WiseTransferHandler(_recurring())
-    assert len(h.matches([{"summary": "Therapy session"}])) == 1
+    assert len(h.matches([_timed_event("Therapy session")])) == 1
 
 
 def test_recurring_does_not_match_without_events() -> None:
@@ -163,7 +167,7 @@ def test_recurring_unaffected_by_a_due_date() -> None:
     """A recurring profile is event-driven even if a due_date is present."""
     h = WiseTransferHandler(_recurring(due_date=TODAY.isoformat()))
     assert h.matches([]) == []
-    assert len(h.matches([{"summary": "terapia"}])) == 1
+    assert len(h.matches([_timed_event("Terapia")])) == 1
 
 
 # ── Payee resolution comes from the profile for one-offs ─────────────────────
