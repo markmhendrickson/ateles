@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 import re
 import statistics
 import sys
 import tempfile
 import urllib.parse
+import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -27,8 +30,10 @@ if str(ROOT) not in sys.path:
 from execution.scripts.metrics import definitions, neotoma_io, repo_baseline, swarm_ops_baseline, weekly  # noqa: E402
 from lib import github_app_token  # noqa: E402
 from lib.capabilities import neotoma_http  # noqa: E402
+from lib.daemon_runtime.neotoma_signed import DEFAULT_NEOTOMA_BASE_URL  # noqa: E402
 
 SUMMARY_PATH = Path.home() / ".local/state/ateles/kpi-weekly-summary.md"
+STATUS_PATH = SUMMARY_PATH.with_name("kpi-weekly-status.txt")
 METRICS = ("D1_npm_downloads_weekly", "D2_github_stars", "D4_external_issues_opened",
            "D5_external_contributors", "S1_time_to_completion", "S2_dispatch_failure_rate",
            "S3p_operator_intervention_proxy", "S4_reviewed_heads_per_pr", "S5_cost_per_task")
@@ -70,9 +75,20 @@ def assert_prod_target() -> None:
                 any(not part or not part.replace("-", "").isalnum() for part in host.split("."))):
             raise ValueError("non-production Neotoma target")
         return parsed.scheme, host, parsed.port or 443
-    if origin(target) != origin(approved) or target != approved:
+    if (origin(target) != origin(approved) or target != approved or
+            target != DEFAULT_NEOTOMA_BASE_URL):
         raise ValueError("non-production Neotoma target")
+    if production_health(target).get("environment") != "production":
+        raise ValueError("non-production Neotoma identity")
     neotoma_http.bearer_token()
+
+
+def production_health(target: str) -> dict:
+    """Check the target's unauthenticated identity before reading any bearer."""
+    req = urllib.request.Request(target + "/health", headers={"Accept": "application/json"})
+    with urllib.request.build_opener(neotoma_http._NoRedirect).open(req, timeout=10) as response:
+        result = json.load(response)
+    return result if isinstance(result, dict) else {}
 
 
 def app_fetch(repos: list[str]):
@@ -96,7 +112,8 @@ def summary(readings: list[dict[str, Any]], *, now: datetime, repos: list[str],
     by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in readings:
         by_key[(row["metric_ref"], row["artifact_ref"])].append(row)
-    lines = ["# Weekly KPI summary", "", f"Last complete week ends {latest} (UTC).", "",
+    lines = ["# Weekly KPI summary", "", f"last successful collection: {now.astimezone(timezone.utc):%Y-%m-%d} UTC", "",
+             f"Last complete week ends {latest} (UTC).", "",
              "| Metric | Artifact | Last week | Previous week | Four-week pool |",
              "| --- | --- | ---: | ---: | ---: |"]
     stale = []
@@ -164,8 +181,36 @@ def write_summary(path: Path, content: str) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def failure_guidance(exc: Exception) -> tuple[str, str]:
+    message = str(exc).lower()
+    if isinstance(exc, neotoma_io.ReadLimitError):
+        return "capacity/paging", "inspect the bounded Neotoma read and its page limit"
+    if "read-back" in message:
+        return "read-back", "inspect Neotoma read-back and retry after the store is healthy"
+    if "decision feed unavailable" in message:
+        return "source availability", "rerun the decision feed fetch after checking Neotoma availability"
+    if isinstance(exc, neotoma_http.NeotomaConfigError) and "token" in message:
+        return "credentials", "repair the host's materialized credentials and retry"
+    if isinstance(exc, (ValueError, neotoma_http.NeotomaConfigError)):
+        return "configuration", "check the KPI targets and production identity configuration"
+    return "source availability", "check the source service and rerun collection"
+
+
+def report_failure(exc: Exception, *, now: datetime, status_path: Path | None = None) -> None:
+    category, recovery = failure_guidance(exc)
+    print(f"KPI weekly run failed: {category}; {recovery}", file=sys.stderr)
+    try:
+        write_summary(status_path or STATUS_PATH,
+                      f"last run failed: {now.astimezone(timezone.utc):%Y-%m-%d} UTC, {category}\n")
+    except OSError:
+        print("KPI weekly status unavailable: inspect the private status directory before relying on "
+              "the previous summary", file=sys.stderr)
+
+
 def run(*, now: datetime, package: str, repos: list[str], swarm_artifact: str,
-        swarm_logins: set[str], cache_dir: Path, summary_path: Path = SUMMARY_PATH) -> None:
+        swarm_logins: set[str], cache_dir: Path, summary_path: Path = SUMMARY_PATH,
+        status_path: Path | None = None) -> None:
+    status_path = status_path or summary_path.with_name("kpi-weekly-status.txt")
     if not package or not repos or not swarm_artifact or not swarm_logins:
         raise ValueError("npm package, repos, swarm artifact and swarm logins are required")
     repo_baseline.validate_targets(package, repos)
@@ -206,6 +251,7 @@ def run(*, now: datetime, package: str, repos: list[str], swarm_artifact: str,
         raise RuntimeError(f"reading read-back failed ({len(problems)} problems)")
     write_summary(summary_path, summary(all_readings, now=now, repos=repos,
                                         package=package, swarm_artifact=swarm_artifact))
+    write_summary(status_path, f"last run succeeded: {now.astimezone(timezone.utc):%Y-%m-%d} UTC\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -238,19 +284,18 @@ def main(argv: list[str] | None = None) -> int:
               ("invalid " + ", ".join(invalid) + "; " if invalid else "") +
               "update the host's materialized daemon environment as described in "
               "execution/daemons/kpi-weekly/install.sh", file=sys.stderr)
+        report_failure(ValueError("configuration"), now=datetime.now(timezone.utc))
         return 1
     try:
         assert_prod_target()
-    except (ValueError, neotoma_http.NeotomaConfigError):
-        print("KPI weekly configuration failed: invalid NEOTOMA_BASE_URL or NEOTOMA_PROD_BASE_URL "
-              "(production origin); update the host's materialized daemon environment as described in "
-              "execution/daemons/kpi-weekly/install.sh", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - never include untrusted response text
+        report_failure(exc, now=datetime.now(timezone.utc))
         return 1
     try:
         run(now=datetime.now(timezone.utc), package=args.npm_package, repos=repos,
             swarm_artifact=args.swarm_artifact, swarm_logins=logins, cache_dir=args.cache_dir)
     except Exception as exc:  # noqa: BLE001 - report type only, never a response or credential
-        print(f"KPI weekly run failed: {type(exc).__name__}", file=sys.stderr)
+        report_failure(exc, now=datetime.now(timezone.utc))
         return 1
     return 0
 

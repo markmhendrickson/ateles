@@ -35,6 +35,7 @@ them, and a missing token field is "not metered", never zero.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections import defaultdict
@@ -109,14 +110,19 @@ def fetch_recent(cache_dir: Path, since: datetime, *, requester=neotoma_io.reque
     now = now or datetime.now(timezone.utc)
     stamp = weekly.iso(since)
     paths = cache_paths(cache_dir)
+    try:
+        dispatch_observations = neotoma_io.query_recent(
+            "harness_event", since=stamp, observations=True, page=200, requester=requester)
+    except neotoma_io.ReadLimitError as exc:
+        raise neotoma_io.ReadLimitError("harness_event observation capacity/paging: incomplete "
+                                        "five-week read (2000-row offset, 400-page cap)") from exc
     subprocess_rows = []
-    for e in neotoma_io.query_recent("harness_event", since=None, requester=requester):
-        history = neotoma_io.fetch_entity_observations(e["entity_id"], SUBPROCESS_KEEP,
-                                                       requester=requester, pause=0.1)
-        subprocess_rows.extend(r for r in history
-                               if r["fields"].get("event_type") == "subprocess" and
-                               (r["fields"].get("event_at") or r.get("observed_at")) and
-                               since <= weekly.parse_ts(r["fields"].get("event_at") or r["observed_at"]) <= now)
+    for ob in dispatch_observations:
+        fields = ob.get("fields") or {}
+        event_at = fields.get("event_at") or ob.get("observed_at")
+        if fields.get("event_type") == "subprocess" and event_at and since <= weekly.parse_ts(event_at) <= now:
+            subprocess_rows.append({"entity_id": ob.get("entity_id"), "observed_at": ob.get("observed_at"),
+                                    "fields": neotoma_io.trim(fields, SUBPROCESS_KEEP)})
     observations = neotoma_io.query_recent("checkpoint_brief", since=stamp, observations=True,  # vocab-ok: live entity type until the checkpoint rename migrates
                                            page=200, requester=requester)
     checkpoint_rows = [{"entity_id": o.get("entity_id"), "observed_at": o.get("observed_at"),
@@ -501,8 +507,15 @@ UNITS = {"S1_time_to_completion": "hours", "S2_dispatch_failure_rate": "ratio",
 def load_cache(cache_dir: Path) -> dict[str, list[dict[str, Any]]]:
     out = {}
     for name, path in cache_paths(cache_dir).items():
-        rows = neotoma_io.read_cache(path)
-        if rows is None and name not in ("reviews", "decisions"):
+        try:
+            rows = neotoma_io.read_cache(path)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if name == "decisions":
+                raise RuntimeError("decision feed unavailable: unreadable decisions cache; rerun the fetch step") from exc
+            raise
+        if rows is None and name == "decisions":
+            raise RuntimeError("decision feed unavailable: missing decisions cache; rerun the fetch step")
+        if rows is None and name != "reviews":
             raise SystemExit(f"missing cache {path}; run the fetch step first")
         out[name] = rows or []
     return out

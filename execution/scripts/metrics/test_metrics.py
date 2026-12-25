@@ -880,6 +880,9 @@ def test_recent_fetch_reads_finished_task_histories_only_and_writes_complete_cac
             return {"entities": [{"entity_id": "sub", "snapshot": {"event_type": "subprocess", "success": "true"}}],
                     "total": 1}
         if path == "/observations/query":
+            if body["entity_type"] == "harness_event":
+                return {"observations": [{"id": "sub", "entity_id": "sub", "observed_at": "2026-10-06T00:00:00Z",
+                                          "fields": {"event_type": "subprocess", "success": "true"}}], "total": 1}
             return {"observations": [{"entity_id": "c", "observed_at": "2026-10-06T00:00:00Z",
                                       "fields": {"status": "approved"}}], "total": 1}
         return {"observations": [{"observed_at": "2026-10-06T00:00:00Z",
@@ -896,16 +899,14 @@ def test_recent_fetch_reads_finished_task_histories_only_and_writes_complete_cac
 def test_recent_fetch_keeps_all_dispatch_observations_on_shared_entity(tmp_path, monkeypatch):
     def srv(method, path, body=None, **_):
         if path == "/entities/query":
-            if body["entity_type"] == "harness_event":
-                return {"entities": [{"entity_id": "shared", "observation_count": 2,
-                                      "snapshot": {"event_type": "subprocess"}}], "total": 1}
             return {"entities": [], "total": 0}
         if path == "/observations/query":
+            if body["entity_type"] == "harness_event":
+                return {"observations": [
+                    {"id": "a", "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "partial"}},
+                    {"id": "b", "entity_id": "shared", "observed_at": "2026-10-06T00:01:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:01:00Z", "success": "true"}}], "total": 2}
             return {"observations": [], "total": 0}
-        return {"observations": [
-            {"observed_at": "2026-10-06T00:00:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "partial"}},
-            {"observed_at": "2026-10-06T00:01:00Z", "fields": {"event_type": "subprocess", "event_at": "2026-10-06T00:01:00Z", "success": "true"}}],
-            "total": 2}
+        raise AssertionError(path)
     monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
     monkeypatch.setattr(neotoma_io.time, "sleep", lambda _: None)
     ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv,
@@ -916,23 +917,60 @@ def test_recent_fetch_keeps_all_dispatch_observations_on_shared_entity(tmp_path,
 def test_recent_fetch_discovers_dispatch_under_non_dispatch_latest_snapshot(tmp_path, monkeypatch):
     def srv(method, path, body=None, **_):
         if path == "/entities/query":
-            if body["entity_type"] == "harness_event":
-                assert "snapshot_filters" not in body
-                return {"entities": [{"entity_id": "shared", "snapshot": {
-                    "event_type": "decision_shape_check", "event_at": "2026-01-01T00:00:00Z"}}], "total": 1}
             return {"entities": [], "total": 0}
         if path == "/observations/query":
+            if body["entity_type"] == "harness_event":
+                return {"observations": [
+                    {"id": "old", "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z", "fields": {
+                        "event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "true"}},
+                    {"id": "latest", "entity_id": "shared", "observed_at": "2026-10-07T00:00:00Z", "fields": {
+                        "event_type": "decision_shape_check", "event_at": "2026-10-07T00:00:00Z"}}], "total": 2}
             return {"observations": [], "total": 0}
-        return {"observations": [
-            {"id": "old", "observed_at": "2026-10-06T00:00:00Z", "fields": {
-                "event_type": "subprocess", "event_at": "2026-10-06T00:00:00Z", "success": "true"}},
-            {"id": "latest", "observed_at": "2026-10-07T00:00:00Z", "fields": {
-                "event_type": "decision_shape_check", "event_at": "2026-10-07T00:00:00Z"}}], "total": 2}
+        raise AssertionError(path)
     monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
     ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv,
                      now=datetime(2026, 10, 8, tzinfo=UTC))
     rows = neotoma_io.read_cache(tmp_path / "subprocess.jsonl")
     assert len(rows) == 1 and rows[0]["fields"]["success"] == "true"
+
+
+def test_recent_fetch_skips_old_observation_pages(tmp_path, monkeypatch):
+    calls = []
+    old_pages = [{"id": f"old-{i}", "entity_id": "shared", "observed_at": "2026-01-01T00:00:00Z",
+                  "fields": {"event_type": "subprocess"}} for i in range(2500)]
+    recent = {"id": "recent", "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z",
+              "fields": {"event_type": "subprocess"}}
+    def srv(method, path, body=None, **_):
+        if path == "/observations/query":
+            if body["entity_type"] == "harness_event":
+                calls.append(body.copy())
+                rows = [recent] if body.get("created_since") == "2026-10-05T00:00:00Z" else [recent, *old_pages]
+                return {"observations": rows[body["offset"]:body["offset"] + body["limit"]],
+                        "total": len(rows)}
+            return {"observations": [], "total": 0}
+        if path == "/entities/query":
+            assert body["entity_type"] != "harness_event"
+            return {"entities": [], "total": 0}
+        raise AssertionError("old entity history was read")
+    monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
+    monkeypatch.setattr(neotoma_io.time, "sleep", lambda _: None)
+    ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv,
+                     now=datetime(2026, 10, 6, tzinfo=UTC))
+    assert len(calls) == 1
+    assert len(neotoma_io.read_cache(tmp_path / "subprocess.jsonl")) == 1
+
+
+def test_recent_dispatch_capacity_has_named_failure(tmp_path, monkeypatch):
+    def full(method, path, body=None, **_):
+        assert path == "/observations/query"
+        return {"observations": [{"id": str(i), "entity_id": "shared", "observed_at": "2026-10-06T00:00:00Z",
+                                  "fields": {"event_type": "subprocess"}}
+                                 for i in range(body["offset"], body["offset"] + body["limit"])],
+                "total": 5000}
+    monkeypatch.setattr(neotoma_io.time, "sleep", lambda _: None)
+    with pytest.raises(neotoma_io.ReadLimitError, match="harness_event observation capacity"):
+        ops.fetch_recent(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=full,
+                         now=datetime(2026, 10, 6, tzinfo=UTC))
 
 
 def test_fetch_subprocess_and_shape_checks_page_through_every_entity():

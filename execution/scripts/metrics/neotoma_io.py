@@ -167,7 +167,7 @@ def query_recent(entity_type: str, *, since: str | None, observations: bool = Fa
     for _ in range(max_pages):
         body: dict[str, Any] = {"entity_type": entity_type, "limit": page}
         if since:
-            body["updated_since"] = since
+            body["created_since" if observations else "updated_since"] = since
         if not observations:
             body["include_snapshots"] = True
         if snapshot_filters:

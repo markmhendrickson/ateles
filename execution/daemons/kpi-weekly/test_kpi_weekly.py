@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from lib.daemon_runtime.neotoma_signed import DEFAULT_NEOTOMA_BASE_URL
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location("kpi_weekly", Path(__file__).with_name("kpi_weekly.py"))
@@ -73,6 +74,75 @@ def test_run_stores_readings_before_publishing_summary(tmp_path, monkeypatch):
             swarm_logins={"agent"}, cache_dir=cache, summary_path=path)
     assert events == ["fetch", "kpi-weekly-definitions", "kpi-weekly-readings"]
     assert "| D1_npm_downloads_weekly | npm:product | 12 |" in path.read_text()
+    assert "last successful collection: 2026-12-28 UTC" in path.read_text()
+    assert (tmp_path / "kpi-weekly-status.txt").read_text() == "last run succeeded: 2026-12-28 UTC\n"
+
+
+def test_source_fetch_failure_does_not_store_or_publish_summary(tmp_path, monkeypatch):
+    calls = []
+    def failed_fetch(*args, **kwargs):
+        kpi.github_app_token.installation_token("org/repo")
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_recent", failed_fetch)
+    monkeypatch.setattr(kpi.github_app_token, "installation_token",
+                        lambda repo: (_ for _ in ()).throw(RuntimeError("source unavailable")))
+    monkeypatch.setattr(kpi.neotoma_io, "store_and_verify", lambda *a, **k: calls.append("store"))
+    path = tmp_path / "summary.md"
+    monkeypatch.setattr(kpi, "SUMMARY_PATH", path)
+    monkeypatch.setattr(kpi, "STATUS_PATH", tmp_path / "kpi-weekly-status.txt", raising=False)
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
+    for name, value in {"METRICS_NPM_PACKAGE": "product", "METRICS_REPOS": "org/repo",
+                        "METRICS_SWARM_ARTIFACT": "swarm:test", "METRICS_SWARM_LOGINS": "agent",
+                        "NEOTOMA_BASE_URL": "https://example.test",
+                        "NEOTOMA_PROD_BASE_URL": "https://example.test"}.items():
+        monkeypatch.setenv(name, value)
+    assert kpi.main(["--cache-dir", str(tmp_path / "cache")]) == 1
+    assert calls == []
+    assert not path.exists()
+    assert "last run failed:" in (tmp_path / "kpi-weekly-status.txt").read_text()
+
+
+def test_missing_decision_cache_does_not_store(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    for name in kpi.swarm_ops_baseline.STREAMS:
+        if name != "decisions":
+            kpi.neotoma_io.write_cache(cache / f"{name}.jsonl", [])
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_recent", lambda *a, **k: None)
+    monkeypatch.setattr(kpi.repo_baseline, "collect", lambda **kw: [
+        row("D1_npm_downloads_weekly", "npm:product", "2026-12-28T00:00:00Z", 12)])
+    monkeypatch.setattr(kpi.neotoma_io, "store_and_verify", lambda *a, **k: pytest.fail("store called"))
+    with pytest.raises(RuntimeError, match="decision feed unavailable"):
+        kpi.run(now=NOW, package="product", repos=["org/repo"], swarm_artifact="swarm:test",
+                swarm_logins={"agent"}, cache_dir=cache, summary_path=tmp_path / "summary.md")
+
+
+def test_unreadable_decision_cache_does_not_store(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    for name in kpi.swarm_ops_baseline.STREAMS:
+        kpi.neotoma_io.write_cache(cache / f"{name}.jsonl", [])
+    (cache / "decisions.jsonl").write_text("not json\n")
+    monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_recent", lambda *a, **k: None)
+    monkeypatch.setattr(kpi.neotoma_io, "store_and_verify", lambda *a, **k: pytest.fail("store called"))
+    with pytest.raises(RuntimeError, match="decision feed unavailable"):
+        kpi.run(now=NOW, package="product", repos=["org/repo"], swarm_artifact="swarm:test",
+                swarm_logins={"agent"}, cache_dir=cache, summary_path=tmp_path / "summary.md")
+
+
+def test_failure_marks_old_summary_stale_with_actionable_category(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / "summary.md"
+    summary.write_text("last successful collection: 2026-12-21 UTC\n")
+    monkeypatch.setattr(kpi, "STATUS_PATH", tmp_path / "kpi-weekly-status.txt", raising=False)
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
+    monkeypatch.setattr(kpi, "run", lambda **kw: (_ for _ in ()).throw(kpi.neotoma_io.ReadLimitError("capacity")))
+    for name, value in {"METRICS_NPM_PACKAGE": "product", "METRICS_REPOS": "org/repo",
+                        "METRICS_SWARM_ARTIFACT": "swarm:test", "METRICS_SWARM_LOGINS": "agent",
+                        "NEOTOMA_BASE_URL": "https://example.test",
+                        "NEOTOMA_PROD_BASE_URL": "https://example.test"}.items():
+        monkeypatch.setenv(name, value)
+    assert kpi.main([]) == 1
+    assert summary.read_text() == "last successful collection: 2026-12-21 UTC\n"
+    assert "last run failed:" in (tmp_path / "kpi-weekly-status.txt").read_text()
+    assert "capacity/paging" in (tmp_path / "kpi-weekly-status.txt").read_text()
+    assert "inspect the bounded Neotoma read" in capsys.readouterr().err
 
 
 def test_failed_read_back_never_publishes_summary(tmp_path, monkeypatch):
@@ -102,13 +172,32 @@ def test_request_guard_rejects_non_metric_write(monkeypatch):
 
 
 def test_non_production_target_is_refused(monkeypatch):
-    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", "https://neotoma.example.org")
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://dev.example.test")
     with pytest.raises(ValueError, match="non-production"):
         kpi.assert_prod_target()
-    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://neotoma.example.org")
+    monkeypatch.setenv("NEOTOMA_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setattr(kpi, "production_health", lambda target: {"environment": "production"}, raising=False)
     monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: "inert-test-value")
     kpi.assert_prod_target()
+
+
+def test_equal_nonprod_settings_refused_before_credential_or_request(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", "https://dev.example.test")
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://dev.example.test")
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: pytest.fail("credential obtained"))
+    monkeypatch.setattr(kpi, "production_health", lambda target: pytest.fail("request sent"), raising=False)
+    with pytest.raises(ValueError, match="non-production"):
+        kpi.assert_prod_target()
+
+
+def test_production_identity_mismatch_refused_before_credential(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setenv("NEOTOMA_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setattr(kpi, "production_health", lambda target: {"environment": "development"}, raising=False)
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: pytest.fail("credential obtained"))
+    with pytest.raises(ValueError, match="identity"):
+        kpi.assert_prod_target()
 
 
 @pytest.mark.parametrize("target", [
