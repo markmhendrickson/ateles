@@ -83,6 +83,20 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
+# Only a direct edit instruction targeting a workflow path is refused. A path
+# mentioned earlier in a sentence as context does not authorize an edit to it.
+_WORKFLOW_EDIT_RE = re.compile(
+    r"(?i)\b(?:edit|add|change|delete|update|remove|create|modify)\s+"
+    r"(?:(?:the|a|an)\s+)?(?:(?:workflow|file)\s+)?(?:at\s+)?"
+    r"[ `\"']*\.github/workflows/[A-Za-z0-9._/-]+"
+)
+
+
+def brief_changes_workflow_file(brief: str) -> bool:
+    """Whether the brief directly asks to change a GitHub Actions file."""
+    return bool(_WORKFLOW_EDIT_RE.search(brief))
+
+
 # ── Which issue does a task belong to? ───────────────────────────────────────
 #
 # The REPOSITORY is never decided here. The caller passes the one the dispatcher
@@ -1926,6 +1940,11 @@ def fly_delivery_summary(result, key: str = "") -> str:
                  f"but existing PR #{existing} could not be confirmed")
     if result.fly_delivery_reason and status not in ("opened", "updated"):
         text += f" ({result.fly_delivery_reason})"
+    if status == "push_failed" and "[workflow_file_refused]" in (result.fly_delivery_reason or ""):
+        commit = (result.fly_delivery_commit or "")[:12] or "unreported"
+        text += ("; the push was refused because the change edits a workflow file and "
+                 "the runner credential cannot change workflow files; "
+                 f"push the commit by hand (commit {commit}) or split the workflow change out")
     if status in ("opened", "updated"):
         return text + (
             f". Run {result.remote_run_id or 'not reported'}; "

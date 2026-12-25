@@ -534,6 +534,45 @@ def test_a_rejected_push_never_forces_and_opens_no_pull_request(world):
     assert _remote_ref(world) == theirs and world["api"]["calls"] == []
 
 
+@pytest.mark.parametrize("refusal", [
+    (b"remote: refusing to allow an App to update workflow "
+     b"`.github/workflows/check.yml` without `workflows` permission"),
+    (b"remote: refusing to allow a token to create workflow "
+     b"`.github/workflows/check.yml` without `workflow` scope"),
+])
+def test_workflow_push_refusal_is_classified_without_recording_git_output(world, monkeypatch, refusal):
+    original_run = rd._run
+    attempts = []
+
+    def reject_push(args, **kw):
+        if "push" in args:
+            attempts.append(args)
+            return subprocess.CompletedProcess(args, 128, b"", refusal)
+        return original_run(args, **kw)
+
+    monkeypatch.setattr(rd, "_run", reject_push)
+    _, record = _run(_job(world["tmp"]), _agent(world))
+    assert record["delivery_status"] == "push_failed"
+    assert "workflow_file_refused" in record["delivery_reason"]
+    assert "refusing to allow" not in json.dumps(record)
+    assert len(attempts) == 1
+    assert world["api"]["calls"] == []
+
+
+def test_other_push_error_keeps_exit_nonzero(world, monkeypatch):
+    original_run = rd._run
+
+    def reject_push(args, **kw):
+        if "push" in args:
+            return subprocess.CompletedProcess(args, 1, b"", b"remote: branch is stale")
+        return original_run(args, **kw)
+
+    monkeypatch.setattr(rd, "_run", reject_push)
+    _, record = _run(_job(world["tmp"]), _agent(world))
+    assert record["delivery_status"] == "push_failed"
+    assert record["delivery_reason"].endswith("[exit_nonzero]")
+
+
 def test_a_failed_pull_request_step_keeps_the_pushed_branch(world):
     world["api"]["fail"] = {"GET": 500}
     rc, record = _run(_job(world["tmp"]), _agent(world))

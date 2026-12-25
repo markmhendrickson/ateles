@@ -961,6 +961,14 @@ async def _spawn_harness_skill(
     # live action_policy does not map resolves to `top`, so a task with no
     # recognizable class never silently runs cheap.
     action_class = _dispatch_action_class(skill, snapshot)
+    if (build_delivery.is_delivery_dispatch(skill, action_class)
+            and build_delivery.brief_changes_workflow_file(f"{title}\n{body}")):
+        reason = ("build not started: the brief asks to edit a workflow file, but the "
+                  "runner credential cannot change workflow files; split the workflow "
+                  "change out for a manual push")
+        if snapshot.get("task_type") == "existing_pr_correction":
+            return _correction_not_started(skill, reason)
+        return SkillResult(skill, False, None, "", "", error=reason)
 
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch

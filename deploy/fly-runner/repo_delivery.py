@@ -456,6 +456,19 @@ def _status_class(done: subprocess.CompletedProcess | str) -> str:
     return "killed_by_signal" if done.returncode < 0 else "exit_nonzero"
 
 
+def _push_failure_class(done: subprocess.CompletedProcess | str) -> str:
+    """Classify a GitHub workflow refusal without retaining its raw output."""
+    if not isinstance(done, str):
+        output = b"\n".join(
+            part for part in (done.stderr, done.stdout) if isinstance(part, bytes)
+        ).lower()
+        if (b"refusing to allow" in output
+                and b".github/workflows/" in output
+                and re.search(rb"without[^\r\n]{0,100}`?workflows?`?\s+(?:permission|scope)", output)):
+            return "workflow_file_refused"
+    return _status_class(done)
+
+
 def _git(args: list[str], *, env: dict[str, str], category: str, reason: str,
          ident: tuple[int, int] | None = None, stdin: bytes | None = None) -> bytes:  # fmt: skip
     """Run git and return its raw output; on failure raise *category*/*reason*
@@ -1219,9 +1232,11 @@ def push_branch(work: Work, *, repository: str, branch: str, default_branch: str
             raise RepoWorkError(NO_TIME, NO_TIME_REASON)
         if not isinstance(done, str) and done.returncode == 0:
             return
+        if _push_failure_class(done) == "workflow_file_refused":
+            break
         if attempt or isinstance(done, str) or done.returncode != 128:
             break
-    raise RepoWorkError(PUSH_FAILED, "the push was not accepted", _status_class(done))
+    raise RepoWorkError(PUSH_FAILED, "the push was not accepted", _push_failure_class(done))
 
 
 # ── The pull request: found by its head branch, else opened ──────────────────

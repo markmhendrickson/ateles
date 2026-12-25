@@ -190,6 +190,42 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     assert fly_runner.wants_fly("fly", "open_or_merge_pr")
 
 
+@pytest.mark.parametrize("brief, refused", [
+    ("Edit .github/workflows/check.yml to change the job.", True),
+    ("Add .github/workflows/check.yml for the new job.", True),
+    ("Change .github/workflows/check.yml after review.", True),
+    ("Delete .github/workflows/check.yml after review.", True),
+    ("The failure was in .github/workflows/check.yml; edit the parser.", False),
+    ("Read .github/workflows/check.yml for context, then edit app.py.", False),
+])
+def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+
+    async def never(*args, **kwargs):
+        raise AssertionError("the build was launched")
+
+    monkeypatch.setattr(apis, "run_skill", never)
+    monkeypatch.setattr(delivery, "prepare_build_worktree", never)
+    snapshot = task_snapshot()
+    snapshot["description"] = brief
+    assert delivery.brief_changes_workflow_file(brief) is refused
+    if refused:
+        got = asyncio.run(apis._spawn_harness_skill(
+            "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
+            role="cicada"))
+        assert not got.ok
+        assert "workflow file" in got.error
+        assert "build not started" in got.error
+
+
+def test_workflow_push_reason_names_operator_action():
+    got = result("push_failed", fly_delivery_reason="push_failed: the push was not accepted [workflow_file_refused]")
+    summary = delivery.fly_delivery_summary(got)
+    assert "runner credential cannot change workflow files" in summary
+    assert f"commit {COMMIT[:12]}" in summary
+    assert "push the commit by hand" in summary
+
+
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
 def test_both_entries_pass_the_delivery_spec_without_local_grants(monkeypatch, entry):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
