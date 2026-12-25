@@ -38,6 +38,154 @@ import skill_runner  # noqa: E402
 import harness_router  # noqa: E402
 
 
+# ── Codex review network on Fly (--github-read jobs) ──────────────────────────
+
+
+def _pr_by(author, head="owner/repo", base="owner/repo", number=None):
+    return lambda repo, n: {
+        "number": n if number is None else number,
+        "user": {"login": author},
+        "head": {"repo": {"full_name": head}},
+        "base": {"repo": {"full_name": base}},
+    }
+
+
+def _review_net(**overrides):
+    kwargs = dict(job_read_class=True, repository="owner/repo", review_pr="owner/repo#17")
+    kwargs.update(overrides)
+    return skill_runner._codex_review_network(**kwargs)
+
+
+@pytest.fixture
+def review_env(monkeypatch):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login",
+                        lambda identity: "ateles-pr-opener[bot]")
+
+
+def _no_read(monkeypatch):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata",
+                        lambda *a: pytest.fail("the PR was read"))
+
+
+@pytest.mark.parametrize(
+    ("author", "head", "base", "expected"),
+    [
+        ("operator-test", "owner/repo", "owner/repo", True),
+        ("Operator-Test", "owner/repo", "owner/repo", True),
+        ("ateles-agent", "owner/repo", "owner/repo", True),
+        ("neotoma-agent", "owner/repo", "owner/repo", True),
+        ("ateles-pr-opener[bot]", "owner/repo", "owner/repo", True),
+        ("github-actions", "owner/repo", "owner/repo", False),
+        ("stranger", "owner/repo", "owner/repo", False),
+        ("operator-test", "fork/repo", "owner/repo", False),
+        ("operator-test", "other/repo", "other/repo", False),
+    ],
+)
+def test_codex_review_network_author_and_repository(review_env, monkeypatch, author,
+                                                    head, base, expected):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by(author, head, base))
+    assert _review_net()[0] is expected
+
+
+def test_codex_review_network_needs_the_read_class_token(review_env, monkeypatch):
+    _no_read(monkeypatch)
+    assert _review_net(job_read_class=False) == (
+        False, "the job's GitHub token is not the minted read class")
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [None, "", "ownerrepo", "owner/repo/extra", "/repo", "owner/", "owner/re po",
+     "owner/repo\n", "owner/" + "r" * 101, "../repo"],
+)
+def test_codex_review_network_unknown_repository_stays_off(review_env, monkeypatch,
+                                                          repository):
+    _no_read(monkeypatch)
+    assert _review_net(repository=repository, review_pr="17") == (
+        False, "repository is missing or malformed")
+
+
+@pytest.mark.parametrize(
+    "review_pr",
+    [None, "", 17, "owner/repo", "owner/repo#", "owner/repo#0", "owner/repo#017",
+     "owner/repo#1a", "other/repo#17", "owner/repo#17\n", "owner/repo#١",
+     "owner/repo#" + "9" * 19, "0", "-1"],
+)
+def test_codex_review_network_unknown_pr_stays_off(review_env, monkeypatch, review_pr):
+    _no_read(monkeypatch)
+    assert _review_net(review_pr=review_pr) == (False, "one pull request was not named")
+
+
+def test_codex_review_network_failed_read_stays_off(review_env, monkeypatch):
+    def failed(*args):
+        raise RuntimeError("GET -> HTTP 502")
+
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", failed)
+    assert _review_net() == (False, "pull request read failed")
+
+
+@pytest.mark.parametrize("read", [
+    lambda *a: {"number": 17},
+    lambda *a: [],
+    _pr_by("ateles-agent", number=18),
+    _pr_by("ateles-agent", head=None),
+    _pr_by("", ),
+])
+def test_codex_review_network_partial_read_stays_off(review_env, monkeypatch, read):
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", read)
+    assert _review_net() == (False, "pull request read was incomplete")
+
+
+def test_codex_review_network_unconfigured_operator_admits_only_agents(monkeypatch):
+    monkeypatch.delenv("APIS_OPERATOR_LOGIN", raising=False)
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login",
+                        lambda identity: "")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("operator-test"))
+    assert _review_net() == (False, "pull request author is not allowed")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("ateles-agent"))
+    assert _review_net()[0] is True
+
+
+def test_codex_review_network_unresolved_pr_opener_admits_nobody_extra(monkeypatch):
+    monkeypatch.setenv("APIS_OPERATOR_LOGIN", "operator-test")
+    monkeypatch.setattr(skill_runner, "_review_pr_metadata", _pr_by("ateles-pr-opener[bot]"))
+
+    def unavailable(identity):
+        raise skill_runner._github_app_token.AppTokenError("no App configured")
+
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", unavailable)
+    assert _review_net() == (False, "pull request author is not allowed")
+    # A blank resolved login admits nobody, never every author.
+    monkeypatch.setattr(skill_runner._github_app_token, "identity_bot_login", lambda i: " ")
+    assert _review_net() == (False, "pull request author is not allowed")
+
+
+def test_the_pr_read_uses_the_reviewer_app_not_the_dispatch_token(monkeypatch):
+    seen = []
+    monkeypatch.setattr(skill_runner._github_app_token, "installation_token",
+                        lambda repo: seen.append(repo) or "app-reader")
+    monkeypatch.setattr(skill_runner.fly_runner, "_github_request",
+                        lambda method, path, token: {"path": path, "token": token})
+    assert skill_runner._review_pr_metadata("owner/repo", 17) == {
+        "path": "/repos/owner/repo/pulls/17", "token": "app-reader"}
+    assert seen == ["owner/repo"]
+
+
+def test_codex_review_repository_parse_is_linear_on_adversarial_text():
+    assert not skill_runner._is_review_repository("a" * 32768)
+    assert not skill_runner._is_review_repository("a/" * 16384)
+    assert skill_runner._is_review_repository("owner/" + "r" * 100)
+
+
+def test_codex_review_network_agent_logins_are_swarm_bot_accounts():
+    """The admitted agent accounts are swarm_dispatch's own machine accounts."""
+    import swarm_dispatch
+
+    assert skill_runner.CODEX_REVIEW_NETWORK_AGENT_LOGINS < swarm_dispatch._BOT_EXACT_LOGINS
+    assert "github-actions" not in skill_runner.CODEX_REVIEW_NETWORK_AGENT_LOGINS
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 

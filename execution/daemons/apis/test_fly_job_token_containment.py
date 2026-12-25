@@ -273,6 +273,58 @@ def test_the_read_flag_asks_for_the_read_class_token_and_nothing_stronger(skills
     assert seen["runner"] == "fly" and seen["repository"] == REPO
     assert seen["github_token"] == ""  # "requested": a read-class token is minted at launch
     assert seen["include_github_contract"] is False
+    # No --pr: nothing names a pull request, so Codex network stays off.
+    assert seen["codex_review_pr"] is None
+
+
+def test_the_read_flag_names_its_pr_for_the_codex_review_network(skills, monkeypatch):
+    seen = {}
+
+    async def _capture(skill, prompt, **kwargs):
+        seen.update(kwargs)
+        return SkillResult(skill, True, 0, "out", "", provider="codex")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", _capture)
+    monkeypatch.setattr(dispatch_role, "_load_agent_def",
+                        lambda role: AgentDefinition(name=role))
+    rc = dispatch_role.main(["--role", "lanius", "--task", "t", "--runner", "fly",
+                             "--github-read", "--repository", REPO,
+                             "--pr", f"{REPO}#17"])  # fmt: skip
+    assert rc == 0 and seen["codex_review_pr"] == f"{REPO}#17"
+    # Nothing else about the read run changes.
+    assert seen["include_github_contract"] is False and "github_read_only" not in seen
+
+
+@pytest.mark.parametrize("argv", [
+    # A delivery run.
+    ["--github-delivery", "--github-token-env", "SOME_SCOPED_TOKEN"],
+    # A local run and an unflagged run.
+    ["--runner", "local"],
+    [],
+])
+def test_runs_without_the_read_flag_pass_the_same_arguments_as_main(skills, monkeypatch,
+                                                                     argv):
+    seen = {}
+
+    async def _capture(skill, prompt, **kwargs):
+        seen.update(kwargs)
+        return SkillResult(skill, True, 0, "out", "", provider="codex")
+
+    monkeypatch.setattr(dispatch_role, "run_skill", _capture)
+    monkeypatch.setattr(dispatch_role, "_load_agent_def",
+                        lambda role: AgentDefinition(name=role))
+    monkeypatch.setenv("SOME_SCOPED_TOKEN", "x")
+    rc = dispatch_role.main(["--role", "lanius", "--task", "t", "--repository", REPO,
+                             "--pr", f"{REPO}#17", *argv])  # fmt: skip
+    assert rc == 0
+    assert "codex_review_pr" not in seen
+    assert set(seen) == {
+        "role", "task_entity_id", "timeout", "cwd", "provider", "env_extra",
+        "seated_reviewer", "command_wrapper", "codex_outer_sandboxed", "local_review",
+        "work_class", "github_token", "include_github_contract", "action_class",
+        "escalation_signals", "model", "expected_role_fingerprint", "caller",
+        "caller_kind", "pr", "repository", *(["runner"] if "--runner" in argv else []),
+    }
 
 
 def test_the_read_flag_with_a_local_token_never_falls_back_to_an_empty_one(skills, monkeypatch):

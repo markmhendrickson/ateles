@@ -2475,6 +2475,29 @@ class FlyJob:
         return self.provider in LOGIN_PROVIDERS
 
 
+def job_takes_read_token(job: FlyJob) -> bool:
+    """True when ``FlyExecutor.run`` gives *job* the read-class token: minted
+    with ``READ_TOKEN_PERMISSIONS`` and checked against them, never a delivery
+    token and never a token the dispatch supplied."""
+    return bool(job.needs_github and job.delivery is None
+                and not job.github_delivery_contract)
+
+
+CODEX_NETWORK_OVERRIDE = ["-c", "sandbox_workspace_write.network_access=true"]
+
+
+def with_codex_network(argv: list[str]) -> list[str]:
+    """*argv* with the Codex workspace sandbox's network opened, inserted right
+    after ``--sandbox workspace-write``. Any other shape (or one already
+    carrying the override) is returned unchanged: network stays off."""
+    for i in range(len(argv) - 1):
+        if argv[i] == "--sandbox" and argv[i + 1] == "workspace-write":
+            if CODEX_NETWORK_OVERRIDE[1] in argv:
+                return list(argv)
+            return [*argv[: i + 2], *CODEX_NETWORK_OVERRIDE, *argv[i + 2:]]
+    return list(argv)
+
+
 def login_machine_setting(provider: str) -> str:
     """The setting that names *provider*'s login machine."""
     return f"APIS_FLY_{provider.upper()}_MACHINE_ID"
