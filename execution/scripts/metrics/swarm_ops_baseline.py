@@ -116,8 +116,9 @@ def fetch_weekly_sources(cache_dir: Path, cutoff: datetime, *, requester=neotoma
     checkpoint_rows = neotoma_io.fetch_observation_stream(
         "checkpoint_brief", CHECKPOINT_KEEP, requester=requester)  # vocab-ok: live entity type until checkpoint rename
     decisions = neotoma_io.query_complete("decision_request", requester=requester)
-    decision_rows = [{"entity_id": e["entity_id"], "snapshot": neotoma_io.trim(e.get("snapshot") or {},
-                     ("answered_at", "closed_at", "status"))} for e in decisions]
+    decision_rows = [{"entity_id": e["entity_id"], "created_at": e.get("created_at"),
+                      "snapshot": neotoma_io.trim(e.get("snapshot") or {},
+                      ("answered_at", "closed_at", "created_at", "status"))} for e in decisions]
     review_rows = fetch_reviews(repos or [], cutoff, [], fetch=fetch)
     for name, rows in (("subprocess", subprocess_rows), ("checkpoints", checkpoint_rows),
                        ("tasks", task_rows), ("decisions", decision_rows),
@@ -332,24 +333,43 @@ def weekly_task_rows(lifecycles: list[dict[str, Any]], windows) -> list[dict[str
 
 
 def weekly_decision_rows(rows: list[dict[str, Any]], windows) -> list[dict[str, Any]]:
-    """Decision requests answered in each week; expose untimed closed rows."""
+    """Decision requests answered in each week; date untimed answers by close or creation."""
     answered = []
-    missing = 0
+    missing = []
     for row in rows:
         fields = row.get("snapshot") or {}
         at = fields.get("answered_at")
         if at:
             answered.append(weekly.parse_ts(at))
         elif str(fields.get("status") or "").lower() in {"answered", "closed"}:
-            missing += 1
+            fallback = decision_fallback_time(row)
+            if fallback is not None:
+                missing.append(fallback)
     out = []
-    last_end = windows[-1][1] if windows else None
     for start, end in windows:
         count = sum(start <= at < end for at in answered)
-        untimed = missing if end == last_end else 0
+        untimed = sum(start <= at < end for at in missing)
         out.append({"start": start, "end": end, "answered": count,
                     "missing_answered_at": untimed})
     return out
+
+
+def decision_fallback_time(row: dict[str, Any]) -> datetime | None:
+    fields = row.get("snapshot") or {}
+    for raw in (fields.get("closed_at"), fields.get("created_at"), row.get("created_at")):
+        if isinstance(raw, str) and raw:
+            try:
+                return weekly.parse_ts(raw)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def untimed_decision_quality_count(rows: list[dict[str, Any]]) -> int:
+    """All-history count of closed or answered requests with no usable request date."""
+    return sum(1 for row in rows if not (row.get("snapshot") or {}).get("answered_at") and
+               str((row.get("snapshot") or {}).get("status") or "").lower() in {"answered", "closed"} and
+               decision_fallback_time(row) is None)
 
 
 def weekly_review_rows(prs: list[dict[str, Any]], windows) -> list[dict[str, Any]]:

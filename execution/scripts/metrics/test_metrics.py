@@ -396,7 +396,7 @@ def test_s3p_uses_answered_at_not_checkpoint_status():
 
 def test_s3p_missing_answered_at_is_reported():
     rows = [cp("c1", "2026-10-08T10:00:00Z", "answered"),
-            {"entity_id": "c2", "snapshot": {"status": "closed"}}]
+            {"entity_id": "c2", "created_at": "2026-10-07T10:00:00Z", "snapshot": {"status": "closed"}}]
     reading = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))[0]
     assert reading["value"] == 1 and reading["detail"]["missing_answered_at"] == 1
 
@@ -412,7 +412,24 @@ def test_s3p_complete_empty_feed_has_zero_readings():
 
 
 def test_s3p_untimed_only_is_not_silent_zero():
-    rows = [{"entity_id": "c1", "snapshot": {"status": "answered"}}]
+    rows = [{"entity_id": "c1", "created_at": "2026-10-07T00:00:00Z",
+             "snapshot": {"status": "answered"}}]
+    (reading,) = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))
+    assert reading["detail"]["missing_answered_at"] == 1
+
+
+def test_old_untimed_request_stays_out_of_latest_week_and_quality_count():
+    rows = [{"entity_id": "old", "created_at": "2026-01-01T00:00:00Z",
+             "snapshot": {"status": "closed"}},
+            {"entity_id": "unknown", "snapshot": {"status": "answered"}}]
+    readings = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))
+    assert readings[-1]["detail"]["missing_answered_at"] == 0
+    assert ops.untimed_decision_quality_count(rows) == 1
+
+
+def test_recent_untimed_request_uses_close_time_for_week():
+    rows = [{"entity_id": "recent", "created_at": "2026-01-01T00:00:00Z",
+             "snapshot": {"status": "closed", "closed_at": "2026-10-07T00:00:00Z"}}]
     (reading,) = s3p(rows, first_week=datetime(2026, 10, 5, tzinfo=UTC))
     assert reading["detail"]["missing_answered_at"] == 1
 
@@ -913,14 +930,38 @@ def test_weekly_source_fetch_reads_full_dispatch_history_and_complete_decisions(
                 return {"observations": all_rows[body["offset"]:body["offset"] + body["limit"]], "total": 3}
             return {"observations": [], "total": 0}
         if path == "/entities/query":
-            return {"entities": [{"entity_id": "d", "snapshot": {"answered_at": "2026-10-06T00:00:00Z"}}],
+            return {"entities": [{"entity_id": "d", "created_at": "2026-10-01T00:00:00Z",
+                                  "snapshot": {"answered_at": "2026-10-06T00:00:00Z"}}],
                     "total": 1}
         raise AssertionError(path)
     monkeypatch.setattr(ops, "fetch_reviews", lambda *a, **k: [])
     ops.fetch_weekly_sources(tmp_path, datetime(2026, 10, 5, tzinfo=UTC), requester=srv)
     assert len(neotoma_io.read_cache(tmp_path / "subprocess.jsonl")) == 2
     assert len(neotoma_io.read_cache(tmp_path / "decisions.jsonl")) == 1
+    assert neotoma_io.read_cache(tmp_path / "decisions.jsonl")[0]["created_at"] == "2026-10-01T00:00:00Z"
     assert all("created_since" not in body and "updated_since" not in body for body in seen)
+
+
+def test_weekly_source_fetch_preserves_prior_cache_on_later_read_failure(tmp_path, monkeypatch):
+    paths = ops.cache_paths(tmp_path)
+    prior = {}
+    for name, path in paths.items():
+        path.write_bytes(f"prior {name}\n".encode())
+        prior[name] = path.read_bytes()
+    meta = tmp_path / "meta.json"
+    meta.write_bytes(b'{"prior": true}\n')
+    prior["meta"] = meta.read_bytes()
+    monkeypatch.setattr(ops, "fetch_subprocess", lambda **kw: [{"event_type": "subprocess"}])
+    monkeypatch.setattr(neotoma_io, "fetch_observation_stream", lambda kind, *a, **kw: [{"kind": kind}])
+    monkeypatch.setattr(neotoma_io, "query_complete", lambda *a, **kw: [{"entity_id": "d"}])
+    def failed_reviews(*a, **kw):
+        raise RuntimeError("later source read failed")
+    monkeypatch.setattr(ops, "fetch_reviews", failed_reviews)
+    with pytest.raises(RuntimeError, match="later source read failed"):
+        ops.fetch_weekly_sources(tmp_path, datetime(2026, 10, 5, tzinfo=UTC))
+    assert {name: path.read_bytes() for name, path in paths.items()} == {
+        name: prior[name] for name in paths}
+    assert meta.read_bytes() == prior["meta"]
 
 
 def test_weekly_dispatch_capacity_stores_no_cache(tmp_path, monkeypatch):

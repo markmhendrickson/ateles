@@ -32,6 +32,18 @@ def test_summary_names_missing_feeds_and_stale_readings():
     assert "| D1_npm_downloads_weekly | npm:product | not measured yet | 8 | 8 (1/4 weeks) |" in doc
 
 
+def test_summary_separates_five_week_untimed_count_from_all_history_quality():
+    latest = row("S3p_operator_intervention_proxy", "swarm:test", "2026-12-28T00:00:00Z", 0)
+    latest["detail"] = {"missing_answered_at": 0}
+    decisions = [{"entity_id": "old", "created_at": "2026-01-01T00:00:00Z",
+                  "snapshot": {"status": "closed"}},
+                 {"entity_id": "unknown", "snapshot": {"status": "closed"}}]
+    doc = kpi.summary([latest], now=NOW, repos=[], package="product", swarm_artifact="swarm:test",
+                      decision_rows=decisions)
+    assert "without answered_at in five-week read: 0" in doc
+    assert "Requests without a recorded answer time: 1, all history (no usable request date)" in doc
+
+
 def test_pool_weights_rates_and_does_not_sum_them():
     rows = [row("S2_dispatch_failure_rate", "swarm:test", "2026-12-21T00:00:00Z", 0.1),
             row("S2_dispatch_failure_rate", "swarm:test", "2026-12-28T00:00:00Z", 0.5)]
@@ -51,6 +63,7 @@ def test_summary_is_atomic_and_owner_only(tmp_path):
 
 
 def test_run_stores_readings_before_publishing_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     cache = tmp_path / "cache"
     path = tmp_path / "summary.md"
     events = []
@@ -102,6 +115,7 @@ def test_source_fetch_failure_does_not_store_or_publish_summary(tmp_path, monkey
 
 
 def test_dispatch_capacity_stops_run_before_metric_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     calls = []
     def full(method, path, body=None, **_):
         calls.append((method, path))
@@ -122,6 +136,7 @@ def test_dispatch_capacity_stops_run_before_metric_store(tmp_path, monkeypatch):
 
 
 def test_missing_decision_cache_does_not_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     cache = tmp_path / "cache"
     for name in kpi.swarm_ops_baseline.STREAMS:
         if name != "decisions":
@@ -136,6 +151,7 @@ def test_missing_decision_cache_does_not_store(tmp_path, monkeypatch):
 
 
 def test_unreadable_decision_cache_does_not_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     cache = tmp_path / "cache"
     for name in kpi.swarm_ops_baseline.STREAMS:
         kpi.neotoma_io.write_cache(cache / f"{name}.jsonl", [])
@@ -166,6 +182,7 @@ def test_failure_marks_old_summary_stale_with_actionable_category(tmp_path, monk
 
 
 def test_failed_read_back_never_publishes_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(kpi, "assert_prod_target", lambda: None)
     monkeypatch.setattr(kpi.swarm_ops_baseline, "fetch_weekly_sources", lambda *a, **k: None)
     monkeypatch.setattr(kpi.swarm_ops_baseline, "load_cache", lambda _: {
         name: [] for name in kpi.swarm_ops_baseline.STREAMS})
@@ -200,6 +217,37 @@ def test_non_production_target_is_refused(monkeypatch):
     monkeypatch.setattr(kpi, "production_health", lambda target: {"environment": "production"}, raising=False)
     monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: "inert-test-value")
     kpi.assert_prod_target()
+
+
+def test_direct_metric_store_refuses_nonprod_before_credential_or_request(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://dev.example.test")
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: pytest.fail("credential obtained"))
+    monkeypatch.setattr(kpi, "production_health", lambda target: pytest.fail("request sent"))
+    monkeypatch.setattr(kpi.neotoma_io, "request", lambda *a, **k: pytest.fail("request sent"))
+    with pytest.raises(ValueError, match="non-production"):
+        kpi.metric_request("POST", "/store", {"entities": [{"entity_type": "metric_reading"}]})
+
+
+def test_run_refuses_nonprod_before_source_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://dev.example.test")
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: pytest.fail("credential obtained"))
+    monkeypatch.setattr(kpi, "app_fetch", lambda *a: pytest.fail("source read"))
+    with pytest.raises(ValueError, match="non-production"):
+        kpi.run(now=NOW, package="product", repos=["org/repo"], swarm_artifact="swarm:test",
+                swarm_logins={"agent"}, cache_dir=tmp_path)
+
+
+def test_direct_metric_store_accepts_production_target(monkeypatch):
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setenv("NEOTOMA_BASE_URL", DEFAULT_NEOTOMA_BASE_URL)
+    monkeypatch.setattr(kpi, "production_health", lambda target: {"environment": "production"})
+    monkeypatch.setattr(kpi.neotoma_http, "bearer_token", lambda: "fixture-value")
+    calls = []
+    monkeypatch.setattr(kpi.neotoma_io, "request", lambda *a, **k: calls.append(a) or {"ok": True})
+    kpi.metric_request("POST", "/store", {"entities": [{"entity_type": "metric_reading"}]})
+    assert len(calls) == 1
 
 
 def test_equal_nonprod_settings_refused_before_credential_or_request(monkeypatch):

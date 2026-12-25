@@ -247,13 +247,15 @@ SPECS: list[dict[str, Any]] = [
           collector=_OPS, pooling=POOLING_ENOUGH,
           probe={"expect": "completed dispatches in the last full week > 0"}),
     _spec("S3p", "operator_intervention_proxy",
-          "Decision requests answered in the week; untimed answered or closed requests are counted in detail.",
+          "Decision requests answered in the week; missing answer times with a request date are counted by week in detail.",
           "swarm_ops", "swarm",
           {"read": "decision_request snapshots", "derive": "answered_at in the week"},
           "events", "down_good", ["automation"],
           baseline_status="exists",
           baseline_note="Counts answered decision requests by answered_at. Answered or closed records without that "
-                        "timestamp are excluded from the value and counted in detail; S3 proper still needs principal attribution.",
+                        "timestamp are excluded from the value; those with a close or creation date are counted in that "
+                        "week's detail. Records without a usable date are an all-history summary quality count. "
+                        "S3 proper still needs principal attribution.",
           collector=_OPS, pooling=POOLING_ENOUGH,
           probe={"expect": "decision requests answered in the last 8 weeks > 0"}),
     _spec("S3", "operator_interventions_per_task",

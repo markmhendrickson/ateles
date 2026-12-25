@@ -49,6 +49,7 @@ def metric_request(method, path, body=None, **kwargs):
         raise PermissionError("KPI job refused a non-metric write")
     elif method != "GET" and method != "POST":
         raise PermissionError("KPI job refused a non-read method")
+    assert_prod_target()
     return neotoma_io.request(method, path, body, **kwargs)
 
 
@@ -101,7 +102,8 @@ def app_fetch(repos: list[str]):
 
 
 def summary(readings: list[dict[str, Any]], *, now: datetime, repos: list[str],
-            package: str, swarm_artifact: str) -> str:
+            package: str, swarm_artifact: str,
+            decision_rows: list[dict[str, Any]] | None = None) -> str:
     latest = weekly.iso(weekly.week_start(now))
     previous = weekly.iso(weekly.week_start(now) - timedelta(weeks=1))
     expected = [("D1_npm_downloads_weekly", f"npm:{package}")]
@@ -140,11 +142,15 @@ def summary(readings: list[dict[str, Any]], *, now: datetime, repos: list[str],
               "No feed yet: repository traffic, website, newsletter, product usage, billing.", "",
               "Four-week pool uses totals for counts, weighted averages for rates and duration, and the median for S1. "
               "D5 is already a trailing 28-day count. Missing weeks are not imputed.", ""]
-    decisions = next((r for r in by_key.get(("S3p_operator_intervention_proxy", swarm_artifact), [])
-                      if r["window_end"] == latest), None)
-    missing = (decisions.get("detail") or {}).get("missing_answered_at") if decisions else None
+    decisions = [r for r in by_key.get(("S3p_operator_intervention_proxy", swarm_artifact), [])
+                 if weekly.parse_ts(latest) - timedelta(weeks=5) < weekly.parse_ts(r["window_end"]) <= weekly.parse_ts(latest)]
+    missing = sum((r.get("detail") or {}).get("missing_answered_at", 0) for r in decisions)
     lines.append("Decision requests answered or closed without answered_at in five-week read: " +
-                 (str(missing) if missing is not None else "not measured yet"))
+                 (str(missing) if decision_rows is not None else "not measured yet"))
+    lines.append("Requests without a recorded answer time: " +
+                 (f"{swarm_ops_baseline.untimed_decision_quality_count(decision_rows)}, all history "
+                  "(no usable request date)"
+                  if decision_rows is not None else "not measured yet"))
     lines.append("")
     return "\n".join(lines)
 
@@ -213,6 +219,7 @@ def run(*, now: datetime, package: str, repos: list[str], swarm_artifact: str,
     status_path = status_path or summary_path.with_name("kpi-weekly-status.txt")
     if not package or not repos or not swarm_artifact or not swarm_logins:
         raise ValueError("npm package, repos, swarm artifact and swarm logins are required")
+    assert_prod_target()
     repo_baseline.validate_targets(package, repos)
     cutoff = weekly.week_start(now) - timedelta(weeks=5)
     fetch = app_fetch(repos)
@@ -250,7 +257,8 @@ def run(*, now: datetime, package: str, repos: list[str], swarm_artifact: str,
     if problems:
         raise RuntimeError(f"reading read-back failed ({len(problems)} problems)")
     write_summary(summary_path, summary(all_readings, now=now, repos=repos,
-                                        package=package, swarm_artifact=swarm_artifact))
+                                        package=package, swarm_artifact=swarm_artifact,
+                                        decision_rows=cache["decisions"]))
     write_summary(status_path, f"last run succeeded: {now.astimezone(timezone.utc):%Y-%m-%d} UTC\n")
 
 
