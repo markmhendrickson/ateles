@@ -53,6 +53,7 @@ on:
       - "execution/mcp/**"
       - "lib/daemon_runtime/**"
       - "lib/approval/**"
+      - "lib/workflow_engine/**"
       - "lib/capabilities/**"
       - "lib/transcript_clarity.py"
       - "lib/test_transcript_clarity.py"
@@ -190,6 +191,8 @@ jobs:
         run: uv run --extra dev python -m pytest execution/daemons/phoenicurus-release/ -q
       - name: Run monedula daemon tests
         run: uv run --extra dev python -m pytest execution/daemons/monedula/ -q
+      - name: Run workflow engine tests
+        run: uv run --extra dev python -m pytest lib/workflow_engine/ -q
       # ateles#515 (pr_review): the checkout guard and lossless cutover effects
       # live in top-level execution/daemons/test_*.py, while cyphorhinus has a
       # directory-local suite. None was collected by a required lane. Keep them
