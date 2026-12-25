@@ -1337,6 +1337,15 @@ def test_an_unreadable_ledger_fails_closed(fly_env, tmp_path):
         fly_runner.FlyLedger(path).reserve(config, run_id="a", owner="t", max_run_seconds=60)
 
 
+def test_saving_legacy_ledger_keeps_queue_waiters_absent(tmp_path):
+    path = tmp_path / "l.json"
+    ledger = fly_runner.FlyLedger(path, owner=fly_runner.this_process_owner("current"))
+    data = ledger._load()
+    assert "queue_waiters" not in data
+    ledger._save(data)
+    assert "queue_waiters" not in json.loads(path.read_text())
+
+
 def test_spend_accrues_from_machine_seconds(fly_env, tmp_path):
     config = fly_runner.FlyConfig.from_env()
     ledger = fly_runner.FlyLedger(tmp_path / "l.json", clock=lambda: 1000.0)

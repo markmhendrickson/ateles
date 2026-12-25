@@ -1222,7 +1222,8 @@ class FlyLedger:
             # A queued waiter still needs its owner record after a restart.
             holding = {e["owner"] for e in data["in_flight"].values()
                        if isinstance(e, dict) and isinstance(e.get("owner"), str)}
-            holding.update(row["owner"] for row in data.get("queue_waiters", {}).values())
+            if "queue_waiters" in data:
+                holding.update(row["owner"] for row in data["queue_waiters"].values())
             for oid in [o for o in owners if o not in holding and o != self.owner["id"]]:
                 del owners[oid]
         try:

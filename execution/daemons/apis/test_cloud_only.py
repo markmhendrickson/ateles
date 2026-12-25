@@ -952,7 +952,7 @@ CATCH_UPS = {
 LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
 
 
-def _run_main(monkeypatch, tmp_path):
+def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
     """Run apis.main() with every edge faked; return what it called."""
     called: set[str] = set()
 
@@ -979,6 +979,27 @@ def _run_main(monkeypatch, tmp_path):
         return {}, 0
 
     notifier = _StubNotifier()
+    ledger_path = tmp_path / "fly-ledger.json"
+    ledger_path.touch()
+
+    class Ledger:
+        path = ledger_path
+
+        def __init__(self, _):
+            pass
+
+        def snapshot(self):
+            if unreadable_ledger:
+                raise fly_runner.FlyLedgerError("unreadable ledger")
+            return {"owners": {}, "queue_waiters": {}}
+
+    async def empty_machines(_):
+        return {"complete": True, "machines": []}
+
+    monkeypatch.setattr(apis.fly_queue_report.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(apis.fly_queue_report.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=ledger_path))
+    monkeypatch.setattr(apis.fly_queue_report.fly_machine_status, "collect", empty_machines)
     monkeypatch.setattr(apis, "_require_checkpoint_denial_store", lambda: "test")
     monkeypatch.setattr(apis.model_tiering, "set_process_caller", lambda *a: None)
     monkeypatch.setattr(apis.audit_queue, "enable", lambda: None)
@@ -1021,6 +1042,15 @@ def test_start_up_runs_every_catch_up_with_the_mode_off(monkeypatch, tmp_path, c
     assert notifier.sent == ["apis started (task dispatch, dry_run=False)"] or (
         len(notifier.sent) == 1 and MARK not in notifier.sent[0]
     )
+
+
+def test_unreadable_fly_ledger_at_start_up_sends_one_blocker(monkeypatch, tmp_path):
+    _, notifier = _run_main(monkeypatch, tmp_path, unreadable_ledger=True)
+    assert len(notifier.sent) == 2
+    blockers = [message for message in notifier.sent
+                if message.startswith("Fly queued build report blocked:")]
+    assert len(blockers) == 1
+    assert "ledger or machine state is unknown" in blockers[0]
 
 
 def test_start_up_runs_no_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):
