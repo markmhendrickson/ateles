@@ -26,7 +26,6 @@ from collections.abc import Iterable
 # which would otherwise swallow copy, GTM, content, compliance and release work.
 DOMAIN_ROUTES: dict[str, str] = {
     # ── Specialist domains (each has a dedicated T4 owner) ───────────────────
-    "open_web_research": "merops",  # explicit read-only public-web research
     "finance": "monedula",  # payment EXECUTION (concrete amount + payee) → Monedula
     "finance_analysis": "fringilla",  # review/reconcile/report → Fringilla
     "tax": "picus",  # tax preparation / filings → Picus
@@ -56,10 +55,13 @@ DOMAIN_ROUTES: dict[str, str] = {
 # agent name (as written in agent_definition.name / task.assigned_to) to the
 # skill Apis dispatches. Keep in sync with the active swarm roster.
 #
-# Derived from DOMAIN_ROUTES so an agent that owns a domain is, by construction,
-# also addressable by name — the two tables cannot drift apart (guarded by
-# test_routing.test_every_domain_owner_is_addressable_by_name).
-ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in DOMAIN_ROUTES.values()}
+# Domain owners are addressable by name (guarded by
+# test_routing.test_every_domain_owner_is_addressable_by_name). Merops is
+# explicit-assignment only: neither inferred nor stored domain tags select it.
+ASSIGNED_TO_ROUTES: dict[str, str] = {
+    **{skill: skill for skill in DOMAIN_ROUTES.values()},
+    "merops": "merops",
+}
 
 # ── Negative-context guards ───────────────────────────────────────────────────
 #
@@ -132,15 +134,6 @@ DOMAIN_ANTIPATTERNS: list[
 # has a negative test in test_routing.py asserting what it must NOT claim.
 DOMAIN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # ── Specialist domains ───────────────────────────────────────────────────
-    (
-        re.compile(
-            r"\b(read[- ]only (?:open[- ]web|public[- ]web|web) research|"
-            r"(?:open[- ]web|public[- ]web) research (?:brief|task)|"
-            r"research (?:brief|task) (?:using|on|from) (?:the )?public web)\b",
-            re.I,
-        ),
-        "open_web_research",
-    ),
     (
         re.compile(
             r"\b(tax returns?|tax filings?|tax prep|tax preparation|"

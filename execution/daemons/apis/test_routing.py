@@ -46,11 +46,17 @@ def test_text_inference_picks_finance() -> None:
     "Read-only public-web research on prospective CRM vendors",
     "Open-web research brief: compare contact management tools",
     "Research brief using the public web for contact enrichment options",
+    "Do not do read-only public-web research; update CRM contacts",
 ])
-def test_explicit_public_web_research_precedes_crm_keywords(title: str) -> None:
+def test_public_web_research_text_never_selects_merops(title: str) -> None:
     tags = infer_tags_from_text(title)
-    assert tags[0] == "open_web_research"
-    assert resolve_skill(tags) == "merops"
+    assert "open_web_research" not in tags
+    assert resolve_skill(tags) != "merops"
+    assert resolve_role(tags) != "merops"
+
+
+def test_stored_research_tag_without_assignee_cannot_select_merops() -> None:
+    assert resolve_skill(["open_web_research"]) is None
 
 
 @pytest.mark.parametrize("title", [
@@ -63,7 +69,8 @@ def test_weak_research_words_do_not_claim_crm_work(title: str) -> None:
 
 
 def test_public_web_research_is_routable_by_name() -> None:
-    assert resolve_skill(["crm"], assigned_to="merops") == "merops"
+    tags = infer_tags_from_text("Do not do read-only public-web research; update CRM contacts")
+    assert resolve_skill(tags, assigned_to="merops") == "merops"
 
 
 # ── PR-path → domain inference (new — Loxia per-domain routing) ───────────────
