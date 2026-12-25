@@ -355,6 +355,15 @@ GitHub webhook on each pipeline repo) and `APIS_APPROVE_EMAIL_SECRET`
 (internal-only: `apis` checks it, `turdus` presents it) — both checked by
 `apis`'s `execution/daemons/apis/github_gateway.py`.
 
+It also has an `apus_webhook_secret` target for staging
+`APUS_WEBHOOK_SECRET_NEXT` in the Apus receiver. The target discovers the
+private manifest block and 1Password reference at run time. Its local probe
+POSTs to `http://localhost:8741/webhook`, checking that a new-value signature
+gets 200 and a random wrong signature gets 401. After staging and verifying,
+it raises an issuer checkpoint: the Neotoma owning team must arrange the
+issuer update separately. The script does not promote or retire the old Apus
+value before that checkpoint is resolved.
+
 ### Where these two secrets live
 
 They are ordinary members of this pipeline, in their **own manifest block,

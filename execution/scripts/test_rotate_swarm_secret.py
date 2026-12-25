@@ -24,6 +24,8 @@ test_promote_retires_old_and_clears_next assert the exact opposite of what a
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import sys
 from pathlib import Path
 
@@ -128,6 +130,63 @@ def test_generate_new_value_is_high_entropy_and_unique():
     b = r.generate_new_value()
     assert a != b
     assert len(a) >= 32  # token_urlsafe(32) -> 43 chars
+
+
+def test_apus_dry_run_lists_restart_and_local_check():
+    report = r.run_rotation(r.TARGETS["apus_webhook_secret"], dry_run=True)
+    plan = "\n".join(report.steps)
+    assert "com.ateles.apus" in plan
+    assert "http://localhost:8741/webhook" in plan
+    assert "issuer checkpoint" in plan
+
+
+def test_apus_live_probe_accepts_new_and_refuses_wrong():
+    calls = []
+    body = b'{"profile":"rotation-verify"}'
+    expected = "sha256=" + hmac.new(b"new-fixture", body, hashlib.sha256).hexdigest()
+
+    def post(url, headers, posted_body):
+        calls.append((url, headers, posted_body))
+        return (200 if headers["X-Neotoma-Signature"] == expected else 401), ""
+
+    result = r.verify_apus_webhook_secret("new-fixture", http_post=post)
+    assert result.ok
+    assert len(calls) == 2
+    assert all(url == "http://localhost:8741/webhook" and sent == body
+               for url, _, sent in calls)
+    assert calls[0][1]["X-Neotoma-Signature"] != calls[1][1]["X-Neotoma-Signature"]
+
+
+def test_apus_live_probe_fails_when_wrong_signature_is_accepted():
+    result = r.verify_apus_webhook_secret(
+        "new-fixture", http_post=lambda url, headers, body: (200, ""))
+    assert not result.ok
+    assert "wrong signature not refused" in result.detail
+
+
+def test_apus_manifest_is_resolved_and_issuer_checkpoint_stops_promotion(monkeypatch):
+    target = r.TARGETS["apus_webhook_secret"]
+    manifest = {"files": {"private-block": {"default": {
+        target.env_var: "op://fixture/block/value"}}}}
+    monkeypatch.setattr(sl, "load_manifest", lambda: manifest)
+    seen = []
+
+    def preflight(resolved, **kwargs):
+        seen.append(("preflight", resolved.manifest_file))
+        return r.Preflight(True, ref="op://fixture/block/value", old_value="old-fixture")
+
+    monkeypatch.setattr(r, "preflight", preflight)
+    monkeypatch.setattr(r, "generate_new_value", lambda: "new-fixture")
+    monkeypatch.setattr(r, "_stage_check_and_store",
+                        lambda report, resolved, new, ref, url: seen.append(("stage", url)))
+    monkeypatch.setattr(r, "_restore_canonical", lambda ref, old: (True, "restored"))
+    monkeypatch.setattr(r, "promote_and_retire",
+                        lambda *args, **kwargs: pytest.fail("must stop before promotion"))
+    report = r.run_rotation(target, dry_run=False)
+    assert report.checkpoint_raised
+    assert report.manifest_file == "private-block"
+    assert seen == [("preflight", "private-block"), ("stage", "http://localhost:8741")]
+    assert "Neotoma owning team" in "\n".join(report.steps)
 
 
 # ---------------------------------------------------------------------------
