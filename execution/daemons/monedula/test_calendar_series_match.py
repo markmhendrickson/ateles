@@ -82,6 +82,67 @@ def test_plain_session_title_matches_on_both_rails(handler_type, rail, keyword, 
     assert len(handler_type(profile).matches([event])) == 1
 
 
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("title", [
+    " Movement ", "\u2003Movement\u00a0", "Movement phone ",
+    "Movement in-person", "Movement teléfono", "Movement présencial",
+])
+def test_unbound_session_titles_allow_edge_space_and_neutral_words(handler_type, rail, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["movement"]
+    event = _session("session", recurring=None, title=title)
+    assert title_matches_profile(profile, event)
+    assert len(handler_type(profile).matches([event])) == 1
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_series_bound_emoji_title_keeps_keyword_substring_and_exact_identity(handler_type, rail):
+    profile = _payment_profile(rail)
+    profile.calendar_keywords = ["movement"]
+    title = "🧘\u200d♀️ Movement"
+    own = _session("own", title=title)
+    other = _session("other", recurring="synthetic-other-series", title=title)
+    assert [m["event"]["id"] for m in handler_type(profile).matches([own, other])] == ["own"]
+    profile.calendar_recurring_event_id = ""
+    assert handler_type(profile).matches([own]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+def test_unbound_all_day_and_errands_do_not_match(handler_type, rail):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["movement"]
+    all_day = [
+        _session("session-reminder", recurring=None, title="Movement session"),
+        _session("payment-reminder", recurring=None, title="Movement session payment"),
+    ]
+    for event in all_day:
+        event["start"] = {"date": "2026-11-11"}
+    errands = [
+        _session(str(index), recurring=None, title=title)
+        for index, title in enumerate(("Go to movement", "Walk to movement", "Walk movement"))
+    ]
+    assert handler_type(profile).matches([*all_day, *errands]) == []
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("neutral", [
+    "phone", "telefono", "telefon", "present", "presencial", "persona", "in-person",
+])
+def test_unbound_neutral_session_words_match(handler_type, rail, neutral):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["movement"]
+    event = _session("session", recurring=None, title=f"Movement {neutral}")
+    assert len(handler_type(profile).matches([event])) == 1
+
+
+@pytest.mark.parametrize("handler_type,rail", RAILS)
+@pytest.mark.parametrize("title", ["Movement phone-call", "Movement in-personal", "Movement -in-person"])
+def test_unbound_hyphen_only_allowed_in_exact_neutral_token(handler_type, rail, title):
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["movement"]
+    assert handler_type(profile).matches([_session("other", recurring=None, title=title)]) == []
+
+
 CONTEXT_MARKERS = [
     "before", "after", "then", "during", "antes", "después", "tras", "abans",
     "després", "durant",
@@ -217,6 +278,31 @@ def test_next_due_skips_contextual_title(module, rail, keyword, monkeypatch):
         session_day + timedelta(days=1)
     ).isoformat()
     assert fake.entities["synthetic-task"]["status"] == "awaiting_approval"
+
+
+@pytest.mark.parametrize("module,rail", [(btc_transfer, "btc"), (wise_transfer, "wise")])
+def test_next_due_uses_next_real_unbound_session(module, rail, monkeypatch):
+    from datetime import date, timedelta
+
+    monkeypatch.setattr("shutil.which", lambda _name: "/synthetic/gws")
+    errand_day = date.today() + timedelta(days=2)
+    session_day = date.today() + timedelta(days=5)
+    events = [
+        _session("errand", recurring=None, title="Walk movement"),
+        _session("session", recurring=None, title=" Movement phone "),
+    ]
+    for event, day in zip(events, (errand_day, session_day)):
+        event["start"] = {"dateTime": f"{day.isoformat()}T18:00:00+01:00"}
+
+    def fake_gws(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, json.dumps({"items": events}), "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_gws)
+    profile = _payment_profile(rail, "")
+    profile.calendar_keywords = ["movement"]
+    assert module._find_next_event_due_date(profile) == (
+        session_day + timedelta(days=1)
+    ).isoformat()
 
 
 @pytest.mark.parametrize("handler_type,rail", RAILS)

@@ -32,7 +32,10 @@ STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
 
 
 MAX_CALENDAR_ID_LENGTH = 1024
-NEUTRAL_SESSION_WORDS = frozenset({"session", "sesion", "sessio", "class", "clase", "classe"})
+NEUTRAL_SESSION_WORDS = frozenset({
+    "session", "sesion", "sessio", "class", "clase", "classe",
+    "phone", "telefono", "telefon", "present", "presencial", "persona", "in-person",
+})
 
 
 def valid_calendar_id(value: Any) -> bool:
@@ -51,13 +54,20 @@ def valid_configured_series_id(value: Any) -> bool:
 
 def event_matches_profile(profile: Any, event: dict) -> bool:
     """Match an event's title and, when configured, its exact series identity."""
-    if not title_matches_profile(profile, event):
+    if not isinstance(event, dict):
         return False
     series_id = getattr(profile, "calendar_recurring_event_id", "")
     if not valid_configured_series_id(series_id):
         return False
+    if not title_matches_profile(profile, event):
+        return False
     if not series_id:
-        return True
+        start = event.get("start")
+        return (
+            isinstance(start, dict)
+            and isinstance(start.get("dateTime"), str)
+            and bool(start["dateTime"])
+        )
     event_id = event.get("id")
     if not valid_calendar_id(event_id):
         return False
@@ -71,12 +81,16 @@ def event_matches_profile(profile: Any, event: dict) -> bool:
 
 
 def title_matches_profile(profile: Any, event: dict) -> bool:
-    """Match only a plain session title made of profile and neutral words."""
+    """Use keyword substring for a bound series, plain titles otherwise."""
     if not isinstance(event, dict):
         return False
     summary = event.get("summary")
     keywords = getattr(profile, "calendar_keywords", None)
-    if not isinstance(summary, str) or not isinstance(keywords, (list, tuple)) or not keywords:
+    series_id = getattr(profile, "calendar_recurring_event_id", "")
+    if (
+        not isinstance(summary, str) or not isinstance(keywords, (list, tuple))
+        or not keywords or not valid_configured_series_id(series_id)
+    ):
         return False
 
     def normalize(value: str) -> str:
@@ -84,19 +98,6 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
         value = unicodedata.normalize("NFKD", value.casefold())
         return "".join(char for char in value if not unicodedata.combining(char))
-
-    # Removing invisible controls could join two words into an allowed token.
-    # Such titles and keywords are ambiguous, so refuse them before normalization.
-    if any(
-        not (char.isalpha() or char.isspace() or unicodedata.category(char).startswith("M"))
-        or unicodedata.category(char) in {"Cf", "Cc"}
-        for char in summary
-    ):
-        return False
-    title = normalize(summary)
-    tokens = title.split()
-    if not tokens or any(not token.isalpha() for token in tokens):
-        return False
 
     normalized_keywords = set()
     for keyword in keywords:
@@ -109,6 +110,26 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
         if not word or not word.isalpha():
             return False
         normalized_keywords.add(word)
+
+    if series_id:
+        folded_summary = summary.casefold()
+        return any(keyword.casefold() in folded_summary for keyword in keywords)
+
+    # Trim only the edges after compatibility normalization. Invisible controls
+    # inside the remaining title could join words, so reject them below.
+    summary = unicodedata.normalize("NFKC", summary).strip()
+    if any(
+        not (char.isalpha() or char.isspace() or char == "-" or unicodedata.category(char).startswith("M"))
+        or unicodedata.category(char) in {"Cf", "Cc"}
+        for char in summary
+    ):
+        return False
+    title = normalize(summary)
+    tokens = title.split()
+    if not tokens or any(
+        not token.isalpha() and token != "in-person" for token in tokens
+    ):
+        return False
 
     return bool(normalized_keywords.intersection(tokens)) and all(
         token in normalized_keywords or token in NEUTRAL_SESSION_WORDS for token in tokens

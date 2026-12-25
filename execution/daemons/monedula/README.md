@@ -136,7 +136,10 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   A `recurringEventId` that is present on an event but null, blank or invalid
   never matches, even when the event's own `id` equals the series id.
   Comparison is exact, without case folding or Unicode normalization. A
-  profile without the field keeps keyword-only matching. Payment and session
+  profile without the field matches only timed events with plain session
+  titles: after Unicode edge whitespace is trimmed, a title must contain a
+  configured keyword and only configured keywords or fixed neutral session
+  words. Other words and punctuation do not match. Payment and session
   keys remain event-id based; a rejected key stays rejected on later ticks.
   A series session shown on two calendars raises one approval per copy, as
   before this change. Deduplicating copies needs a separate design for moved
