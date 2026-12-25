@@ -3,14 +3,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from threading import Barrier
 
 import pytest
 
-from lib.workflow_engine.lease import claim, read_state, renew, return_lease
+from lib.workflow_engine.lease import LeaseStatus, claim, read_state, renew, return_lease
 from lib.workflow_engine.record import (
     UNKNOWN,
     FakeRecordClient,
+    LeaseEdge,
     NonProductionCheckpointWriter,
     ProductionWriteRefused,
 )
@@ -32,7 +32,7 @@ def writer(client):
 
 def competing_claims(client):
     with ThreadPoolExecutor(max_workers=20) as pool:
-        results = list(pool.map(lambda i: claim(client, writer(client), "task-1", f"runner-{i}", NOW, TTL), range(20)))
+        results = list(pool.map(lambda i: bool(claim(client, writer(client), "task-1", f"runner-{i}", NOW, TTL)), range(20)))
     return results
 
 
@@ -46,22 +46,19 @@ def test_twenty_runners_one_persisted_holder_wm5():
     assert state.edge.runner_id == f"runner-{results.index(True)}"
 
 
-def test_last_writer_wins_mutant_makes_wm5_red_wm6():
+def test_wrapper_contains_last_writer_wins_mutant_wm5_wm6():
     class LastWriterWins(FakeRecordClient):
         def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False):
-            self.barrier.wait()
             with self._lease_lock:
                 self._leases[task_id] = edge
                 self.lease_write_count += 1
             return True
 
     client = LastWriterWins()
-    client.barrier = Barrier(20)
     client.seed_rows("task", [{"entity_id": "task-1"}])
-    with pytest.raises(AssertionError):
-        results = competing_claims(client)
-        assert sum(results) == 1
-        assert client.lease_write_count == 1
+    results = competing_claims(client)
+    assert sum(results) == 1
+    assert client.lease_write_count == 1
 
 
 def test_success_report_with_different_persisted_holder_stops_loser():
@@ -72,8 +69,8 @@ def test_success_report_with_different_persisted_holder_stops_loser():
 
     client = WrongHolder()
     client.seed_rows("task", [{"entity_id": "task-1"}])
-    assert not claim(client, writer(client), "task-1", "mine", NOW, TTL)
-    assert read_state(client, "task-1", NOW).edge.runner_id == "other"
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.FAILED_READBACK
+    assert read_state(client, "task-1", NOW) is None
 
 
 def test_expiry_renewal_return_and_no_lapse_write_wm7_wm8_wm9():
@@ -145,11 +142,85 @@ def test_failed_write_and_unreadable_read_do_not_authorize_work():
 
     client = FailedWrite()
     client.seed_rows("task", [{"entity_id": "task-1"}])
-    assert not claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.CONFLICT
     assert read_state(client, "task-1", NOW) is None
     client = record()
     client.unreadable_read_types.add("task")
-    assert not claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.UNREADABLE_TASK
     client.read_lease = lambda task_id: UNKNOWN
     with pytest.raises(RuntimeError):
         read_state(client, "task-1", NOW)
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+def test_direct_sink_rejects_ineligible_task(surface):
+    client = record(assigned_to="other")
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", "mine", NOW, NOW + TTL)
+    assert not sink.compare_and_write_lease("task-1", None, edge, new_claim=True)
+    assert client.lease_write_count == 0
+    assert client.read_lease("task-1") is None
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+def test_direct_sink_rejects_wrong_expected_holder(surface):
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    before = client.read_lease("task-1")
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", "other", before.claimed_at, before.expires_at)
+    assert not sink.compare_and_write_lease("task-1", before, edge)
+    assert client.read_lease("task-1") == before
+    assert client.lease_write_count == 1
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+@pytest.mark.parametrize("failure", ["unknown", "error"])
+def test_direct_sink_failed_readback_rolls_back(surface, failure):
+    class FailedReadback(FakeRecordClient):
+        def read_lease(self, task_id):
+            if self.lease_write_count:
+                if failure == "error":
+                    raise OSError("read failed")
+                return UNKNOWN
+            return super().read_lease(task_id)
+
+    client = FailedReadback()
+    client.seed_rows("task", [{"entity_id": "task-1"}])
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", "mine", NOW, NOW + TTL)
+    result = sink.compare_and_write_lease("task-1", None, edge, new_claim=True)
+    assert not result
+    assert client._leases == {}
+    assert client.lease_edges == []
+    assert client.lease_write_count == 0
+
+
+def test_typed_recovery_outcomes():
+    client = record(assigned_to="other")
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.INELIGIBLE_TASK
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.ACCEPTED
+    assert claim(client, writer(client), "task-1", "other", NOW, TTL).status is LeaseStatus.OTHER_HOLDER
+    assert renew(client, writer(client), "task-1", "other", NOW, TTL).status is LeaseStatus.OTHER_HOLDER
+    assert return_lease(client, writer(client), "task-1", "other", NOW).status is LeaseStatus.OTHER_HOLDER
+    assert renew(client, writer(client), "missing", "mine", NOW, TTL).status is LeaseStatus.ABSENT_LEASE
+    assert claim(client, writer(client), "missing", "mine", NOW, TTL).status is LeaseStatus.ABSENT_TASK
+    client.read_lease = lambda task_id: UNKNOWN
+    assert renew(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.UNREADABLE_LEASE
+
+
+def test_failed_sink_readback_has_distinct_recovery_status():
+    class FailedReadback(FakeRecordClient):
+        def read_lease(self, task_id):
+            if self.lease_write_count:
+                return UNKNOWN
+            return super().read_lease(task_id)
+
+    client = FailedReadback()
+    client.seed_rows("task", [{"entity_id": "task-1"}])
+    result = claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    assert result.status is LeaseStatus.FAILED_READBACK
+    assert not result.accepted
+    assert result.recovery_action
+    assert client.lease_write_count == 0

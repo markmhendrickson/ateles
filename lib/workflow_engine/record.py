@@ -39,7 +39,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from threading import Lock
+from enum import Enum
+from threading import RLock
 from typing import Protocol
 
 
@@ -132,6 +133,15 @@ class LeaseEdge:
     claimed_at: datetime
     expires_at: datetime
     returned_at: datetime | None = None
+
+
+class LeaseWriteStatus(str, Enum):
+    COMMITTED = "committed"
+    CONFLICT = "conflict"
+    FAILED_READBACK = "failed_readback"
+
+    def __bool__(self) -> bool:
+        return self is LeaseWriteStatus.COMMITTED
 
 
 class RecordReader(Protocol):
@@ -279,11 +289,28 @@ class NonProductionCheckpointWriter:
 
     def compare_and_write_lease(
         self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
-    ) -> bool:
+    ) -> LeaseWriteStatus:
         self._check_label(self._current_label())
         if not isinstance(self.writer, FakeRecordClient):
             raise ProductionWriteRefused("lease writes require the in-memory record double")
-        return self.writer.compare_and_write_lease(task_id, expected, edge, new_claim=new_claim)
+        with self.writer._lease_lock:
+            if not self.writer._lease_write_is_eligible(task_id, expected, edge, new_claim):
+                return LeaseWriteStatus.CONFLICT
+            previous_leases = self.writer._leases.copy()
+            previous_edges = self.writer.lease_edges.copy()
+            previous_count = self.writer.lease_write_count
+            try:
+                result = self.writer.compare_and_write_lease(task_id, expected, edge, new_claim=new_claim)
+                persisted = self.writer.read_lease(task_id)
+            except Exception:
+                result = LeaseWriteStatus.FAILED_READBACK
+                persisted = UNKNOWN
+            if not result or persisted != edge:
+                self.writer._leases = previous_leases
+                self.writer.lease_edges = previous_edges
+                self.writer.lease_write_count = previous_count
+                return result if not result else LeaseWriteStatus.FAILED_READBACK
+            return LeaseWriteStatus.COMMITTED
 
 
 def guess_instance_label(base_url: str | None) -> str:
@@ -340,29 +367,82 @@ class FakeRecordClient:
     write_call_count: int = 0
     _leases: dict[str, LeaseEdge] = field(default_factory=dict)
     lease_edges: list[LeaseEdge] = field(default_factory=list)
-    _lease_lock: Lock = field(default_factory=Lock)
+    _lease_lock: RLock = field(default_factory=RLock)
     lease_write_count: int = 0
 
     def read_lease(self, task_id: str) -> LeaseEdge | None:
         with self._lease_lock:
             return self._leases.get(task_id)
 
+    def _lease_write_is_eligible(
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, new_claim: bool
+    ) -> bool:
+        try:
+            tasks = self.read_rows("task", scope=task_id)
+            if not isinstance(tasks, list):
+                return False
+            task = next((row for row in tasks if row.get("entity_id") == task_id), None)
+        except Exception:
+            return False
+        if task is None or task.get("assigned_to") not in (None, edge.runner_id):
+            return False
+        if edge.task_id != task_id or edge.expires_at <= edge.claimed_at or self._leases.get(task_id) is not expected:
+            return False
+        if new_claim:
+            return edge.returned_at is None and (
+                expected is None or expected.returned_at is not None or expected.expires_at <= edge.claimed_at
+            )
+        return (
+            expected is not None
+            and expected.runner_id == edge.runner_id
+            and expected.task_id == task_id
+            and expected.returned_at is None
+            and edge.claimed_at == expected.claimed_at
+            and edge.expires_at >= expected.expires_at
+            and (edge.returned_at is None or edge.returned_at >= edge.claimed_at)
+        )
+
     def compare_and_write_lease(
         self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
-    ) -> bool:
-        """Atomically replace exactly the edge read by the caller."""
+    ) -> LeaseWriteStatus:
+        """Validate and atomically replace an eligible task's lease edge."""
         with self._lease_lock:
-            if self._leases.get(task_id) is not expected:
-                return False
+            if not self._lease_write_is_eligible(task_id, expected, edge, new_claim):
+                return LeaseWriteStatus.CONFLICT
+            try:
+                readable = self.read_lease(task_id)
+            except Exception:
+                return LeaseWriteStatus.FAILED_READBACK
+            if readable is UNKNOWN:
+                return LeaseWriteStatus.FAILED_READBACK
+            index = None
             if not new_claim:
-                index = next(i for i, previous in enumerate(self.lease_edges) if previous is expected)
+                try:
+                    index = next(i for i, previous in enumerate(self.lease_edges) if previous is expected)
+                except StopIteration:
+                    return LeaseWriteStatus.CONFLICT
             self._leases[task_id] = edge
             if new_claim:
                 self.lease_edges.append(edge)
             else:
                 self.lease_edges[index] = edge
             self.lease_write_count += 1
-            return True
+            try:
+                persisted = self.read_lease(task_id)
+            except Exception:
+                persisted = UNKNOWN
+            if persisted != edge:
+                if expected is None:
+                    del self._leases[task_id]
+                else:
+                    self._leases[task_id] = expected
+                if new_claim:
+                    self.lease_edges.pop()
+                else:
+                    self.lease_edges[index] = expected
+                self.lease_write_count -= 1
+                return LeaseWriteStatus.FAILED_READBACK
+            return LeaseWriteStatus.COMMITTED
 
     def register_declaration(self, decl: WorkflowDeclaration) -> None:
         self.declarations[(decl.declaration_scope, decl.workflow_type)] = decl
