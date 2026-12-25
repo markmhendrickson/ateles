@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
+from lib.notify import Notifier  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 _REAL_STATUS_REREAD = apis._task_status_still
@@ -1360,6 +1362,69 @@ def test_unrecognised_status_warns_once_per_task_and_day(monkeypatch):
     assert "Private task data" not in n.sent[0]
     assert n.details[0][0] == apis.Priority.WARN
     assert "unrecognised-status:ent_unknown_status:" in n.details[0][1]
+    _ledger_untouched()
+
+
+def test_unrecognised_status_report_handles_none():
+    n = _Notifier()
+    apis._report_unrecognised_status("ent_null_status", None, n)
+    assert len(n.sent) == 1
+    assert n.details[0][0] == apis.Priority.WARN
+    assert "None" in n.sent[0]
+    assert "reconcile its status" in n.sent[0]
+
+
+def test_unrecognised_status_dedupe_survives_notifier_restart(monkeypatch, tmp_path):
+    writes = _refusal_harness(monkeypatch)
+    monkeypatch.setenv("ATELES_DEDUPE_JOURNAL_PATH", str(tmp_path / "dedupe.json"))
+    monkeypatch.setenv("ATELES_DIGEST_QUEUE_PATH", str(tmp_path / "digest.json"))
+    monkeypatch.setenv("ATELES_NOTIFY_SINK_DIR", str(tmp_path / "sink"))
+    monkeypatch.setenv("ATELES_NOTIFY_NEOTOMA_SINK", "off")
+
+    class _Clock(datetime):
+        current_day = 25
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, cls.current_day, tzinfo=timezone.utc)
+
+    class _Transport:
+        def __init__(self):
+            self.sent = []
+
+        def __len__(self):
+            return 1
+
+        def notify(self, body=""):
+            self.sent.append(body)
+            return True
+
+    monkeypatch.setattr(apis, "datetime", _Clock)
+    transport = _Transport()
+
+    def restarted_notifier():
+        notifier = Notifier(rubric={"silence_start": "", "silence_end": "",
+                                    "timezone": "Europe/Madrid"})
+        notifier._email_primary = False
+        notifier._apprise = transport
+        notifier._baseline_state = lambda: "off"
+        return notifier
+
+    task = {"status": "legacy_waiting", "tags": []}
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 1
+    assert "reconcile its status" in transport.sent[0]
+    assert (tmp_path / "dedupe.json").exists()
+
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 1
+
+    _Clock.current_day = 26
+    _dispatch("ent_unknown_status", task, restarted_notifier())
+    assert len(transport.sent) == 2
+    _dispatch("ent_other_status", task, restarted_notifier())
+    assert len(transport.sent) == 3
+    assert writes == []
     _ledger_untouched()
 
 

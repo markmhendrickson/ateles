@@ -3978,11 +3978,12 @@ def _report_unreadable_noowner_reread(
     )
 
 
-def _report_unrecognised_status(entity_id: str, status: str, notifier) -> None:
+def _report_unrecognised_status(entity_id: str, status: object, notifier) -> None:
     """Report an unknown lifecycle value once per task per UTC day."""
     day = datetime.now(timezone.utc).date().isoformat()
+    status_text = str(status)[:80]
     notifier.send(
-        f"{entity_id}: ownership unknown — task status is unrecognised: {status[:80]!r}. "
+        f"{entity_id}: ownership unknown — task status is unrecognised: {status_text!r}. "
         "Task was left as filed; reconcile its status.",
         priority=Priority.WARN, handler=DAEMON_NAME,
         dedupe_key=f"{DAEMON_NAME}:unrecognised-status:{entity_id}:{day}",
