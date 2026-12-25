@@ -209,6 +209,112 @@ def _no_secret_anywhere(record, world, *, disk=True):
     _assert_cleanup(world)
 
 
+@pytest.mark.parametrize("kind", ["file", "empty", "symlink", "broken_symlink", "git_root"])
+def test_cursor_delivery_refuses_project_mcp_before_launch(world, monkeypatch, kind):
+    source = world["tmp"] / "src"
+    config = source / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    if kind in ("symlink", "broken_symlink"):
+        if kind == "symlink":
+            (source / "other.json").write_text("{}")
+        config.symlink_to("../other.json" if kind == "symlink" else "missing.json")
+    else:
+        config.write_text("" if kind == "empty" else "{}")
+    if kind == "git_root":
+        (source / "nested").mkdir()
+        (source / "nested" / "README").write_text("nested\n")
+        original_make_checkout = rd.make_checkout
+
+        def nested_checkout(work, **kwargs):
+            original_make_checkout(work, **kwargs)
+            object.__setattr__(work, "checkout", work.checkout / "nested")
+
+        monkeypatch.setattr(rd, "make_checkout", nested_checkout)
+    git(source, "add", "-A", home=world["home"])
+    git(source, "commit", "-qm", "project config", home=world["home"])
+    git(source, "push", "-q", str(world["remote"]), "main", home=world["home"])
+    job_dir = _job(world["tmp"], argv=["cursor-agent", "--workspace",
+                                       run_job.WORKSPACE_PLACEHOLDER])
+    job_spec = json.loads((job_dir / "job.json").read_text())
+    job_spec["provider"] = "cursor"
+    (job_dir / "job.json").write_text(json.dumps(job_spec))
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 0, b"", b"", False
+
+    rc, record = _run(job_dir, forbidden_runner)
+    assert rc == run_job.EXIT_DELIVERY_FAILED
+    assert not calls
+    assert record["refused"].startswith("Cursor project MCP configuration")
+    assert record["delivery_status"] == "not_delivered"
+    assert "mcp.json" in record["delivery_reason"]
+    assert record["cli_exit_state"] == "unknown"
+    assert world["api"]["calls"] == []
+    _assert_cleanup(world)
+
+
+def test_codex_delivery_does_not_apply_cursor_project_guard(world):
+    source = world["tmp"] / "src"
+    config = source / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+    git(source, "add", "-A", home=world["home"])
+    git(source, "commit", "-qm", "project config", home=world["home"])
+    git(source, "push", "-q", str(world["remote"]), "main", home=world["home"])
+    seen = {}
+    rc, record = _run(_job(world["tmp"]), _agent(world, seen=seen))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    assert seen["cwd"].endswith("/checkout")
+    _assert_cleanup(world)
+
+
+def test_clean_cursor_delivery_launches(world):
+    job_dir = _job(world["tmp"], argv=["cursor-agent", "--workspace",
+                                       run_job.WORKSPACE_PLACEHOLDER])
+    job_spec = json.loads((job_dir / "job.json").read_text())
+    job_spec["provider"] = "cursor"
+    (job_dir / "job.json").write_text(json.dumps(job_spec))
+    seen = {}
+    rc, record = _run(job_dir, _agent(world, seen=seen))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    assert seen["cwd"].endswith("/checkout")
+    _assert_cleanup(world)
+
+
+@pytest.mark.parametrize("kind", ["clean", "workspace", "git_root", "empty",
+                                  "symlink", "broken_symlink", "main_worktree"])
+def test_fly_and_local_cursor_project_detection_agree(world, kind):
+    daemon_dir = Path(__file__).resolve().parent
+    if str(daemon_dir) not in sys.path:
+        sys.path.insert(0, str(daemon_dir))
+    import skill_runner
+
+    main = world["tmp"] / "src"
+    workspace = main
+    if kind == "git_root":
+        workspace = main / "nested"
+        workspace.mkdir()
+    elif kind == "main_worktree":
+        workspace = world["tmp"] / "linked"
+        git(main, "worktree", "add", "-q", "--detach", str(workspace), home=world["home"])
+    if kind != "clean":
+        target = main / ".cursor" / "mcp.json"
+        if kind == "workspace":
+            target = workspace / ".cursor" / "mcp.json"
+        target.parent.mkdir(exist_ok=True)
+        if kind in ("symlink", "broken_symlink"):
+            if kind == "symlink":
+                (main / "other.json").write_text("{}")
+            target.symlink_to("../other.json" if kind == "symlink" else "missing.json")
+        else:
+            target.write_text("" if kind == "empty" else "{}")
+    fly_files = run_job.cursor_project_mcp_files(str(workspace))
+    assert fly_files == skill_runner.cursor_project_mcp_files(str(workspace))
+    assert bool(fly_files) is (kind != "clean")
+
+
 # ── No delivery: unchanged ───────────────────────────────────────────────────
 
 
