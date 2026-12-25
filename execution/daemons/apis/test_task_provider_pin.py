@@ -323,7 +323,7 @@ def test_claude_without_reason_runs_unpinned_and_warns_once(spawned, caplog):
                 if "claude pin ignored" in record.message]
     assert len(warnings) == 1
     assert TASK in warnings[0]
-    assert "claude pin ignored: no claude-reason tag" in warnings[0]
+    assert "claude pin ignored (missing): no claude-reason tag" in warnings[0]
     assert "private task text" not in warnings[0]
 
 
@@ -344,6 +344,81 @@ def test_malformed_reason_dispatches_unpinned(spawned, reasons):
     calls, _ = spawned
     assert _spawn(task("harness-provider:claude", *reasons)).ok
     assert len(calls) == 1 and "required_provider" not in calls[0]
+
+
+@pytest.mark.parametrize("reasons, category, message", [
+    ([], "missing", "no claude-reason tag"),
+    (["claude-reason:   "], "empty", "empty claude-reason tag"),
+    (["claude-reason:one", "claude-reason:two"], "duplicate",
+     "duplicate claude-reason tags"),
+    (["claude-reason:" + "x" * 201], "overlong",
+     "claude-reason tag exceeds 200 characters"),
+    (["claude-reason:line\nbreak"], "invalid_characters",
+     "claude-reason tag contains invalid characters"),
+    (["claude-reason:control\x00"], "invalid_characters",
+     "claude-reason tag contains invalid characters"),
+])
+def test_ignored_claude_reason_warns_once_with_category(
+        spawned, caplog, reasons, category, message):
+    calls, _ = spawned
+    snapshot = task("harness-provider:claude", *reasons,
+                    description="private task text")
+    with caplog.at_level("WARNING", logger="apis"):
+        assert _spawn(snapshot).ok
+        assert _spawn(snapshot, trigger="reconcile").ok
+    assert len(calls) == 2
+    assert all("required_provider" not in call for call in calls)
+    warnings = [record.message for record in caplog.records
+                if "claude pin ignored" in record.message]
+    assert len(warnings) == 1
+    assert TASK in warnings[0] and message in warnings[0]
+    assert "private task text" not in warnings[0]
+    assert category in warnings[0]
+
+
+@pytest.mark.parametrize("reasons, expected", [
+    ([], None),
+    (["claude-reason:line\nbreak"], None),
+    (["claude-reason:Needed"], "claude"),
+], ids=["missing", "malformed", "valid"])
+def test_claude_reason_selects_configured_provider_on_fly_and_local_fallback(
+        spawned, monkeypatch, caplog, reasons, expected):
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS",
+                       "claude,codex,cursor" if expected else "codex,cursor")
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+    calls = []
+
+    async def run(skill, prompt, **kw):
+        candidates = harness_router.provider_candidates(
+            {name: f"/usr/bin/{name}-test" for name in ALL})
+        provider = kw.get("required_provider") or candidates[0]
+        calls.append((kw, provider))
+        if kw.get("runner") == "fly":
+            return SkillResult(skill, False, None, "", "",
+                               error="fly runner refused: not eligible",
+                               provider=provider, fly_ineligible_before_launch=True)
+        return SkillResult(skill, True, 0, "", "", provider=provider)
+
+    monkeypatch.setattr(apis, "run_skill", run)
+    with caplog.at_level("WARNING", logger="apis"):
+        assert _spawn(task("harness-provider:claude", *reasons,
+                           repository=REPO, description="private task text")).ok
+    assert len(calls) == 2
+    assert calls[0][0]["runner"] == "fly" and calls[0][0]["fly_delivery"]
+    assert "fly_delivery" not in calls[1][0]
+    for call, provider in calls:
+        requirement = call.get("required_provider")
+        assert requirement == expected
+        assert "provider" not in call
+        assert provider in ({expected} if expected else {"codex", "cursor"})
+    warnings = [record.message for record in caplog.records
+                if "claude pin ignored" in record.message]
+    if expected:
+        assert not warnings
+    else:
+        assert len(warnings) == 1 and TASK in warnings[0]
+        assert "private task text" not in warnings[0]
+        assert ("missing" if not reasons else "invalid_characters") in warnings[0]
 
 
 @pytest.mark.parametrize("reasons", [

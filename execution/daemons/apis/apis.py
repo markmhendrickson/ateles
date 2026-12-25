@@ -914,14 +914,24 @@ _ignored_claude_pin_warned: dict[str, None] = {}
 _IGNORED_CLAUDE_PIN_WARNING_LIMIT = 1024
 
 
-def _warn_ignored_claude_pin(task_id: str) -> None:
+_IGNORED_CLAUDE_PIN_MESSAGES = {
+    "missing": "no claude-reason tag",
+    "empty": "empty claude-reason tag",
+    "duplicate": "duplicate claude-reason tags",
+    "overlong": "claude-reason tag exceeds 200 characters",
+    "invalid_characters": "claude-reason tag contains invalid characters",
+}
+
+
+def _warn_ignored_claude_pin(task_id: str, category: str) -> None:
     if task_id in _ignored_claude_pin_warned:
         return
     if len(_ignored_claude_pin_warned) >= _IGNORED_CLAUDE_PIN_WARNING_LIMIT:
         _ignored_claude_pin_warned.pop(next(iter(_ignored_claude_pin_warned)))
     _ignored_claude_pin_warned[task_id] = None
-    log.warning("[%s] task %s: claude pin ignored: no claude-reason tag",
-                DAEMON_NAME, task_id)
+    log.warning("[%s] task %s: claude pin ignored (%s): %s",
+                DAEMON_NAME, task_id, category,
+                _IGNORED_CLAUDE_PIN_MESSAGES[category])
 
 
 async def _spawn_harness_skill(
@@ -981,11 +991,11 @@ async def _spawn_harness_skill(
     # goes through. Other pins that cannot be honoured refuse before any effect.
     # A Claude pin without one valid reason is treated as unpinned only after
     # the task is confirmed eligible for provider pins.
-    ignored_claude_pin = False
+    ignored_claude_pin: str | None = None
 
-    def mark_ignored_claude_pin() -> None:
+    def mark_ignored_claude_pin(category: str) -> None:
         nonlocal ignored_claude_pin
-        ignored_claude_pin = True
+        ignored_claude_pin = category
 
     try:
         pin = task_provider_pin(
@@ -1003,7 +1013,7 @@ async def _spawn_harness_skill(
             return _correction_not_started(skill, reason)
         return SkillResult(skill, False, None, "", "", error=reason)
     if ignored_claude_pin:
-        _warn_ignored_claude_pin(entity_id)
+        _warn_ignored_claude_pin(entity_id, ignored_claude_pin)
     # Passed to every run_skill call below, only when the task pins a provider.
     pinned: dict[str, str] = {"required_provider": pin} if pin else {}
 

@@ -134,14 +134,15 @@ class ProviderPinRefused(ValueError):
 
 
 def task_provider_pin(
-    tags: object, *, on_ignored_claude: Callable[[], None] | None = None
+    tags: object, *, on_ignored_claude: Callable[[str], None] | None = None
 ) -> str | None:
     """The provider a task's ``tags`` require, or None when they pin none.
 
     Accepted only as the exact tag ``harness-provider:claude``, ``:codex`` or
     ``:cursor`` (repeating one is harmless). Claude additionally requires
     exactly one valid ``claude-reason:`` tag; otherwise it runs unpinned and
-    calls ``on_ignored_claude`` once when supplied. Fails closed with
+    calls ``on_ignored_claude`` once with a safe reason category when supplied.
+    Fails closed with
     ``ProviderPinRefused`` on any other attempt at a pin, on two different
     pins, and on a tags value that is not a list yet mentions a pin. ``tags``
     may be the list itself or its JSON text.
@@ -185,14 +186,22 @@ def task_provider_pin(
     if pin == "claude":
         reasons = [tag[len(CLAUDE_REASON_PREFIX):] for tag in tags
                    if isinstance(tag, str) and tag.startswith(CLAUDE_REASON_PREFIX)]
-        valid = (len(reasons) == 1 and 0 < len(reasons[0]) <= 200
-                 and bool(reasons[0].strip())
-                 and all(unicodedata.category(char)[0] != "C"
-                         and unicodedata.category(char) not in {"Zl", "Zp"}
-                         for char in reasons[0]))
-        if not valid:
+        category = None
+        if not reasons:
+            category = "missing"
+        elif len(reasons) > 1:
+            category = "duplicate"
+        elif not reasons[0].strip():
+            category = "empty"
+        elif len(reasons[0]) > 200:
+            category = "overlong"
+        elif any(unicodedata.category(char)[0] == "C"
+                 or unicodedata.category(char) in {"Zl", "Zp"}
+                 for char in reasons[0]):
+            category = "invalid_characters"
+        if category is not None:
             if on_ignored_claude is not None:
-                on_ignored_claude()
+                on_ignored_claude(category)
             return None
     return pin
 
