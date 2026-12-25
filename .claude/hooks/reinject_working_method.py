@@ -106,6 +106,37 @@ _MAX_ROLE_CHARS = 600
 _RECORD_RE = re.compile(r"ent_[0-9a-f]{24}")
 
 
+def assigned_role(session_id: str) -> dict | None:
+    """Read the assigned role for this exact hook session, if one exists.
+
+    Malformed records raise so each caller can choose its own fail-open output.
+    """
+    import _session_integrity as si  # lazy: preserve the generic reminder
+
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    path = si.state_path(session_id + "-role")
+    if not path.exists():
+        return None
+    if path.stat().st_size > _MAX_RECORD_BYTES:
+        raise ValueError("oversized role record")
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rec, dict):
+        raise ValueError("invalid role record")
+    if rec.get("session_id") != session_id:
+        return None
+    role, record = rec.get("role"), rec.get("record")
+    if (
+        not isinstance(role, str)
+        or not role.strip()
+        or len(role) > _MAX_ROLE_CHARS
+        or not isinstance(record, str)
+        or not _RECORD_RE.fullmatch(record)
+    ):
+        raise ValueError("invalid role record")
+    return rec
+
+
 def _role_restatement() -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import _session_integrity as si  # lazy: an import failure must not lose REMINDER
@@ -123,29 +154,16 @@ def _role_restatement() -> None:
         "operator to restate the role or repair the file."
     )
     try:
-        if path.stat().st_size > _MAX_RECORD_BYTES:
-            raise ValueError("oversized")
-        rec = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(rec, dict):
-            raise ValueError("not an object")
+        rec = assigned_role(session_id)
     except Exception as exc:  # noqa: BLE001
         si.log(f"role record unreadable: {type(exc).__name__}")
         print(unreadable)
         return
 
-    if rec.get("session_id") != session_id:
+    if rec is None:
         si.log("role record session_id differs from hook session_id; ignored")
         return
-    role, record = rec.get("role"), rec.get("record")
-    if (
-        not isinstance(role, str)
-        or not role.strip()
-        or len(role) > _MAX_ROLE_CHARS
-        or not isinstance(record, str)
-        or not _RECORD_RE.fullmatch(record)
-    ):
-        print(unreadable)
-        return
+    role, record = rec["role"], rec["record"]
     role = " ".join(role.split())
     print(
         "[session-role] This session holds an assigned role, matched by its exact "
