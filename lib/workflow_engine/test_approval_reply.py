@@ -15,7 +15,7 @@ def decide(**changes):
         "sender_address": "staff-a@example.test",
         "text": "ENVIAR",
         "auth_results": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
-        "correlates_to": {"approval_message_id": "msg-1", "draft_version": 2},
+        "correlates_to": {"approval_message_id": "msg-1", "draft_id": "draft-1", "draft_version": 2},
     }
     approval = {
         "approval_message_id": "msg-1", "checkpoint_id": "check-1",
@@ -24,8 +24,8 @@ def decide(**changes):
         "recipient_summary": "customer@example.test", "urgent": False,
     }
     binding = {
-        "registered_addresses": {"staff-a@example.test": "Staff A"},
-        "resolve_allowed": {"Staff A"},
+        "registered_addresses": {"staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"}},
+        "resolve_allowed": {"staff-a"},
     }
     vocabulary = {"approve": ["ENVIAR"], "reject": ["NO"],
                   "correct": ["CORREGIR", "CORREGEIX"]}
@@ -37,8 +37,12 @@ def decide(**changes):
     parts = {"reply": reply, "approval": approval, "binding": binding,
              "vocabulary": vocabulary, "staleness": staleness}
     for key, value in changes.items():
-        parts[key].update(value)
-    return interpret_approval_reply(reply, approval, binding, vocabulary, staleness, NOW)
+        if isinstance(value, dict):
+            parts[key].update(value)
+        else:
+            parts[key] = value
+    return interpret_approval_reply(parts["reply"], parts["approval"], parts["binding"],
+                                    parts["vocabulary"], parts["staleness"], NOW)
 
 
 @pytest.mark.parametrize("text,kind,reason,corrected", [
@@ -75,9 +79,65 @@ def test_unauthenticated_never_approves(auth):
     assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
 
 
-def test_dmarc_or_both_spf_and_dkim_can_authenticate():
+def test_dmarc_or_aligned_spf_and_dkim_can_authenticate():
     assert decide(reply={"auth_results": {"dmarc": "pass", "spf": "fail", "dkim": "fail"}}).kind == "approve"
-    assert decide(reply={"auth_results": {"dmarc": "none", "spf": "pass", "dkim": "pass"}}).kind == "approve"
+    assert decide(reply={"auth_results": {"dmarc": "none", "spf": "pass", "dkim": "pass",
+                                          "spf_domain": "example.test", "dkim_domain": "example.test"}}).kind == "approve"
+
+
+def test_same_display_name_does_not_authorize_another_approver():
+    result = decide(
+        reply={"sender_address": "staff-b@example.test"},
+        binding={"registered_addresses": {
+            "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+            "staff-b@example.test": {"approver_id": "staff-b", "display_name": "Staff A"},
+        }},
+    )
+    assert result.kind == "refused_not_approver"
+
+
+def test_non_mapping_staleness_fails_closed():
+    result = decide(staleness=None)
+    assert (result.kind, result.reason) == ("refused_stale", "invalid_staleness_data")
+
+
+@pytest.mark.parametrize("dmarc", ["fail", "unreadable"])
+def test_bad_dmarc_refuses_even_when_spf_and_dkim_pass(dmarc):
+    auth = {"dmarc": dmarc, "spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
+
+
+def test_missing_dmarc_refuses_even_when_spf_and_dkim_pass():
+    auth = {"spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
+
+
+def test_unaligned_authenticated_domains_refuse():
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "other.test", "dkim_domain": "other.test"}
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
+
+
+def test_aligned_authenticated_domain_approves():
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "none",
+            "spf_domain": "example.test"}
+    assert decide(reply={"auth_results": auth}).kind == "approve"
+
+
+@pytest.mark.parametrize("version", [True, 1.0])
+def test_malformed_correlation_version_refuses(version):
+    result = decide(approval={"draft_version": 1},
+                    reply={"correlates_to": {"approval_message_id": "msg-1",
+                                             "draft_id": "draft-1", "draft_version": version}})
+    assert (result.kind, result.reason) == ("observation_unknown", "missing_or_wrong_correlation")
+
+
+def test_malformed_correlation_draft_id_refuses():
+    result = decide(reply={"correlates_to": {"approval_message_id": "msg-1",
+                                             "draft_id": ["draft-1"], "draft_version": 2}})
+    assert (result.kind, result.reason) == ("observation_unknown", "missing_or_wrong_correlation")
 
 
 def test_registered_but_not_allowed_and_unknown_sender():
@@ -85,8 +145,12 @@ def test_registered_but_not_allowed_and_unknown_sender():
     assert decide(reply={"sender_address": "stranger@example.test"}).kind == "refused_not_approver"
 
 
-@pytest.mark.parametrize("correlation", [{}, {"approval_message_id": "msg-2", "draft_version": 2},
-                                          {"approval_message_id": "msg-1", "draft_version": 1}])
+@pytest.mark.parametrize("correlation", [
+    {},
+    {"approval_message_id": "msg-2", "draft_id": "draft-1", "draft_version": 2},
+    {"approval_message_id": "msg-1", "draft_id": "draft-2", "draft_version": 2},
+    {"approval_message_id": "msg-1", "draft_id": "draft-1", "draft_version": 1},
+])
 def test_requires_exact_message_and_version(correlation):
     assert decide(reply={"correlates_to": correlation}).kind == "observation_unknown"
 

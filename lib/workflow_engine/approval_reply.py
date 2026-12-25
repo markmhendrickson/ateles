@@ -52,6 +52,16 @@ def _word_match(line: str, words: Any, *, allow_suffix: bool) -> str | None:
     return None
 
 
+def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -> bool:
+    if not isinstance(sender_address, str) or sender_address.count("@") != 1:
+        return False
+    sender_domain = sender_address.rsplit("@", 1)[1]
+    authenticated_domain = auth.get(method + "_domain")
+    return (auth.get(method) == "pass" and bool(sender_domain)
+            and isinstance(authenticated_domain, str) and bool(authenticated_domain)
+            and authenticated_domain.casefold() == sender_domain.casefold())
+
+
 def interpret_approval_reply(
     reply: Mapping[str, Any],
     approval: Mapping[str, Any],
@@ -68,22 +78,36 @@ def interpret_approval_reply(
         for field in ("spf", "dkim", "dmarc")
     ):
         return ApprovalReplyResult("refused_unauthenticated")
-    if not (auth["dmarc"] == "pass" or auth["spf"] == auth["dkim"] == "pass"):
+    if auth["dmarc"] in {"fail", "unreadable"}:
+        return ApprovalReplyResult("refused_unauthenticated")
+    if not (auth["dmarc"] == "pass"
+            or _aligned_domain(auth, "spf", reply.get("sender_address"))
+            or _aligned_domain(auth, "dkim", reply.get("sender_address"))):
         return ApprovalReplyResult("refused_unauthenticated")
 
     addresses = binding.get("registered_addresses")
     allowed = binding.get("resolve_allowed")
-    name = addresses.get(reply.get("sender_address")) if isinstance(addresses, Mapping) else None
-    if (not isinstance(name, str) or not name
+    approver = addresses.get(reply.get("sender_address")) if isinstance(addresses, Mapping) else None
+    approver_id = approver.get("approver_id") if isinstance(approver, Mapping) else None
+    name = approver.get("display_name") if isinstance(approver, Mapping) else None
+    if (not isinstance(approver_id, str) or not approver_id
+            or not isinstance(name, str) or not name
             or not isinstance(allowed, (set, frozenset, list, tuple))
-            or name not in allowed):
+            or approver_id not in allowed):
         return ApprovalReplyResult("refused_not_approver")
 
     correlation = reply.get("correlates_to")
     if (not isinstance(correlation, Mapping)
-            or not correlation.get("approval_message_id")
-            or not correlation.get("draft_version")
+            or not isinstance(correlation.get("approval_message_id"), str)
+            or not correlation["approval_message_id"]
+            or not isinstance(correlation.get("draft_id"), str)
+            or not correlation["draft_id"]
+            or type(correlation.get("draft_version")) is not int
+            or not isinstance(approval.get("draft_id"), str)
+            or not approval["draft_id"]
+            or type(approval.get("draft_version")) is not int
             or correlation["approval_message_id"] != approval.get("approval_message_id")
+            or correlation["draft_id"] != approval["draft_id"]
             or correlation["draft_version"] != approval.get("draft_version")):
         return ApprovalReplyResult("observation_unknown", "missing_or_wrong_correlation")
 
@@ -115,6 +139,8 @@ def interpret_approval_reply(
 
     if approval.get("urgent") is not False:
         return ApprovalReplyResult("refused_urgent_no_draft")
+    if not isinstance(staleness, Mapping):
+        return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
     created = staleness.get("draft_created_at")
     last_message = staleness.get("patient_last_message_at")
     max_age = staleness.get("max_draft_age")
