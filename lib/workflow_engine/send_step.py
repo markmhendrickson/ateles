@@ -46,8 +46,17 @@ def _valid_time(value: object) -> bool:
     return True
 
 
-def _valid_record(record: object, key: tuple) -> bool:
+def _valid_record(record: object, key: tuple, draft_id: object,
+                  version: object, approved_hash: str) -> bool:
     if not isinstance(record, dict) or record.get("key") != key:
+        return False
+    if (type(record.get("draft_id")) is not type(draft_id) or
+            record.get("draft_id") != draft_id or
+            type(record.get("draft_version")) is not type(version) or
+            record.get("draft_version") != version or
+            not isinstance(record.get("content_hash"), str) or
+            not record["content_hash"].isascii() or
+            not compare_digest(record["content_hash"], approved_hash)):
         return False
     result = record.get("result")
     reason = record.get("reason_category")
@@ -112,12 +121,13 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
     # A failed claim prevents any adapter call. An interrupted or failed final
     # write leaves the claimed unknown record in place.
     record = {"draft_id": draft_id, "draft_version": version, "key": key,
+              "content_hash": approved_hash,
               "provider_id": None, "result": "unknown", "time": None,
               "reason_category": "send_unknown"}
     claim = record.copy()
     prior = ledger.setdefault(key, claim)
     if prior is not claim:
-        if not _valid_record(prior, key):
+        if not _valid_record(prior, key, draft_id, version, approved_hash):
             return _response({"result": "unknown", "reason_category": "ledger_unknown",
                               "time": None}, policy)
         return _response(prior, policy)

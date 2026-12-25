@@ -147,7 +147,9 @@ def test_read_back_confirms_send_and_ledger_precedes_confirmation():
     assert adapter.sends == [DRAFT["message"]]
     assert adapter.reads == ["provider-a"]
     assert ledger[("draft-a", 3)] == {"draft_id": "draft-a", "draft_version": 3,
-                                      "key": ("draft-a", 3), "provider_id": "provider-a",
+                                      "key": ("draft-a", 3),
+                                      "content_hash": APPROVAL["content_hash"],
+                                      "provider_id": "provider-a",
                                       "result": "sent", "time": NOW.isoformat(),
                                       "reason_category": None}
 
@@ -159,6 +161,23 @@ def test_two_calls_one_send_returns_stored_result():
     assert second == first
     assert len(adapter.sends) == 1
     assert len(adapter.reads) == 1
+
+
+def test_same_identifiers_with_new_approved_content_fail_closed():
+    adapter, ledger = FakeMailAdapter(), {}
+    first = run(adapter=adapter, ledger=ledger)
+    changed = {**DRAFT, "message": {**DRAFT["message"], "body": "New approved reply."}}
+    approval = {**APPROVAL, "content_hash": sha256(json.dumps(
+        changed["message"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode("utf-8")).hexdigest()}
+
+    second = run(adapter=adapter, ledger=ledger, draft=changed, approval=approval)
+
+    assert first["result"] == "sent"
+    assert second["result"] == "unknown"
+    assert second["do_not_resend"] is True
+    assert adapter.sends == [DRAFT["message"]]
+    assert adapter.reads == ["provider-a"]
 
 
 def test_confirmation_is_built_after_final_ledger_write(monkeypatch):
@@ -176,6 +195,7 @@ def test_confirmation_is_built_after_final_ledger_write(monkeypatch):
 
 
 VALID_RECORD = {"draft_id": "draft-a", "draft_version": 3, "key": ("draft-a", 3),
+                "content_hash": APPROVAL["content_hash"],
                 "provider_id": "provider-a", "result": "sent", "time": NOW.isoformat(),
                 "reason_category": None}
 
@@ -191,6 +211,14 @@ VALID_RECORD = {"draft_id": "draft-a", "draft_version": 3, "key": ("draft-a", 3)
     {**VALID_RECORD, "result": "unknown", "reason_category": "provider_refused",
      "time": None},
     {**VALID_RECORD, "result": "unknown", "reason_category": "send_unknown"},
+    {**VALID_RECORD, "draft_id": "other"},
+    {key: value for key, value in VALID_RECORD.items() if key != "draft_id"},
+    {**VALID_RECORD, "draft_version": 4},
+    {**VALID_RECORD, "draft_version": 3.0},
+    {key: value for key, value in VALID_RECORD.items() if key != "draft_version"},
+    {**VALID_RECORD, "content_hash": "different"},
+    {**VALID_RECORD, "content_hash": "é"},
+    {key: value for key, value in VALID_RECORD.items() if key != "content_hash"},
 ])
 def test_malformed_ledger_record_fails_closed(stored):
     adapter = FakeMailAdapter()
