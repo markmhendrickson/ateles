@@ -105,11 +105,16 @@ def arg(cmd, flag):
 # ── Default-path guarantee ──
 #
 # The values below were built by origin/main's tyto.py (before this opt-in
-# existed) from this same fixture: the prompt with the recording path replaced
-# by <REC>, hashed, and the exact job_launch keyword arguments with the
-# fixture folders replaced by placeholders. With no marker, today's build must
-# match them exactly.
+# existed) from this same fixture. Restore only the reviewed calendar block
+# before hashing, so every other byte stays pinned to main.
 MAIN_DEFAULT_PROMPT_SHA256 = 'cd55dcb6035a3737132d2e61154a4a9d18887e0d6a3982549b4dcbfb155ca85f'
+MAIN_CALENDAR_BLOCK = '''For each matched calendar event:
+- Extract title, attendees (name + email), start/end time.
+- Cross-reference attendees with speaker labels in the transcript to resolve real names
+  for diarized [Speaker_0], [Speaker_1], etc. labels.
+- Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
+- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
+'''
 MAIN_DEFAULT_LAUNCH = {
     'allowed': (
         'Read(/<REC_DIR>/**)', 'Read(/<REPO>/**)', 'Read(/<NEOTOMA>/**)',
@@ -143,9 +148,11 @@ def default_build(rig, module):
         return rule
 
     launch = {**kwargs, 'allowed': tuple(norm(rule) for rule in kwargs['allowed'])}
-    digest = hashlib.sha256(
-        prompt.replace(str(rig.recording), '<REC>').encode('utf-8')
-    ).hexdigest()
+    normalized = prompt.replace(str(rig.recording), '<REC>')
+    start = normalized.index('For each matched calendar event:\n')
+    end = normalized.index('If no calendar event matches', start)
+    baseline = normalized[:start] + MAIN_CALENDAR_BLOCK + '\n' + normalized[end:]
+    digest = hashlib.sha256(baseline.encode('utf-8')).hexdigest()
     return digest, launch
 
 
@@ -155,6 +162,32 @@ def test_no_marker_builds_exactly_what_main_builds(rig):
     assert launch == MAIN_DEFAULT_LAUNCH
     assert digest == MAIN_DEFAULT_PROMPT_SHA256
     assert not rig.work_root.exists()
+
+
+def test_default_prompt_defers_person_data_to_skill_checks(rig):
+    prompt = run(rig)
+    instructions = prompt.split('## Tyto pre-analysis instructions', 1)[1].split(
+        '## Invocation', 1
+    )[0]
+    assert 'Person-data checks' in instructions
+    assert 'CONTACT-LINK CHECK' in instructions
+    assert 'Never read, copy, or store the calendar event title' in instructions
+    assert 'If a check cannot be' in instructions
+    for conflicting_instruction in (
+        'Extract title, attendees',
+        'Cross-reference attendees with speaker labels',
+        'Store a `calendar_event` entity and link it',
+        'Use attendee emails to stage Gmail recap drafts',
+    ):
+        assert conflicting_instruction not in instructions
+
+
+def test_supplementary_skill_guards_contact_and_quote_outputs():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text()
+    assert 'CONTACT-LINK CHECK' in skill
+    assert 'create no contact, no' in skill
+    assert 'verbatim quotes are allowed only for LINKED participants' in skill
+    assert 'Attach the raw source' in skill and 'minimized, role-labeled paraphrase' in skill
 
 
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
