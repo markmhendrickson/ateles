@@ -4,6 +4,8 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import fly_queue_report as report
 import fly_runner
 
@@ -16,8 +18,10 @@ class Notices:
     def __init__(self):
         self.messages = []
         self.keys = set()
+        self.send_kwargs = []
 
-    def send(self, message, *, dedupe_key, **_):
+    def send(self, message, *, dedupe_key, **kwargs):
+        self.send_kwargs.append({"dedupe_key": dedupe_key, **kwargs})
         if dedupe_key not in self.keys:
             self.messages.append(message)
             self.keys.add(dedupe_key)
@@ -197,6 +201,38 @@ def test_failed_versioned_note_write_emits_note_alert(monkeypatch):
     asyncio.run(report.report_dead_waiters(notices))
 
     assert attempts == [(TASK, "notes", "v1")]
+    assert notes["writes"] == 0
+    _assert_note_failure(notices)
+
+
+@pytest.mark.parametrize("alert_path", ["dead_waiter", "unknown_state", "note_write_failure"])
+def test_report_alerts_are_retryable(monkeypatch, alert_path):
+    _setup(monkeypatch, complete=alert_path != "unknown_state")
+    if alert_path == "note_write_failure":
+        monkeypatch.setattr(report, "set_task_field_if_version",
+                            lambda *args, **kwargs: SimpleNamespace(ok=False))
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert len(notices.send_kwargs) == 1
+    assert notices.send_kwargs[0]["dedupe_key"] == {
+        "dead_waiter": f"fly-queue-report:{RUN}",
+        "unknown_state": "fly-queue-report:unknown",
+        "note_write_failure": f"fly-queue-report:note:{RUN}",
+    }[alert_path]
+    assert notices.send_kwargs[0]["retryable"] is True
+
+
+@pytest.mark.parametrize("malformed_notes", [0, False, [], {}])
+def test_malformed_existing_notes_block_without_write(monkeypatch, malformed_notes):
+    notes = _setup(monkeypatch)
+    notes["value"] = malformed_notes
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices))
+
+    assert notes["value"] == malformed_notes
     assert notes["writes"] == 0
     _assert_note_failure(notices)
 

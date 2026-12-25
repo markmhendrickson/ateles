@@ -25,7 +25,9 @@ def _note_once(task_id: str, run_id: str, reason: str) -> bool:
     snapshot, version = fetch_task_snapshot_and_version(task_id)
     if not isinstance(snapshot, dict) or not isinstance(version, str) or not version:
         return False
-    previous = snapshot.get("notes") or ""
+    previous = snapshot.get("notes")
+    if previous is None:
+        previous = ""
     if not isinstance(previous, str):
         return False
     line = PREFIX + reason
