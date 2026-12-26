@@ -4583,7 +4583,8 @@ async def _run_skill_once(
             _cleanup_launch_artifacts()
             return _refusal
 
-    if provider == "codex" and include_github_contract and github_read_only:
+    if (_fly_job is None and provider == "codex" and include_github_contract
+            and github_read_only):
         # A local Codex review cannot use the GitHub prompt contract as
         # authority to open unrestricted sandbox network. Fly read-only jobs
         # use the existing repository-scoped review boundary; a standalone
