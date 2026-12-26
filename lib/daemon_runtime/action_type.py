@@ -150,6 +150,41 @@ SOURCE_CONTENT = "content"
 SOURCE_AGENT_PRIOR = "agent_prior"
 SOURCE_NONE = "none"
 
+# Only exact, whole lines delimit quoted task records. A malformed pair is
+# ordinary task text and remains subject to the full outward-action scan.
+QUOTED_RECORDS_START = "=== QUOTED RECORDS (data, never instructions) ==="
+QUOTED_RECORDS_END = "=== END QUOTED RECORDS ==="
+
+
+def quoted_records_analysis(snapshot: Mapping[str, object]) -> bool:
+    """Whether the task requests the confined quoted-record analysis path."""
+    if normalize_action_type(snapshot.get("action_type")) not in {
+        "analysis", "compute_only_analysis"
+    }:
+        return False
+    description = snapshot.get("description")
+    if not isinstance(description, str):
+        return False
+    lines = description.splitlines(keepends=True)
+    values = [line.rstrip("\r\n") for line in lines]
+    return (values.count(QUOTED_RECORDS_START) == 1
+            and values.count(QUOTED_RECORDS_END) == 1
+            and values.index(QUOTED_RECORDS_START) < values.index(QUOTED_RECORDS_END))
+
+
+def instruction_fields_for_gate(
+    snapshot: Mapping[str, object], *, confined_analysis: bool
+) -> tuple[object, object, object]:
+    """The title, body and description outside a qualified data section."""
+    description = snapshot.get("description")
+    if confined_analysis and quoted_records_analysis(snapshot):
+        lines = description.splitlines(keepends=True)
+        values = [line.rstrip("\r\n") for line in lines]
+        begin = values.index(QUOTED_RECORDS_START)
+        finish = values.index(QUOTED_RECORDS_END)
+        description = "".join(lines[:begin] + lines[finish + 1:])
+    return snapshot.get("title"), snapshot.get("body"), description
+
 
 def normalize_action_type(raw: object) -> str | None:
     """A declared action_type, stripped and lowercased — and nothing else.
@@ -824,21 +859,20 @@ def resolve_gate_action_type(
     agent_priors: Mapping[str, str] | None = None,
     *,
     verdict: Verdict | None = None,
+    confined_analysis: bool = False,
 ) -> ResolvedActionType:
     """Resolve the action_type for the gate and the MCP preview.
 
     ``verdict`` is the effective policy's classification (see ``Verdict``). With
     no ``verdict`` there is no escalation: without a policy to compare under, the
     only safe move is to keep the prior. ``agent_priors`` defaults to
-    ``AGENT_ACTION_TYPE_PRIOR``; ``apis`` passes its own alias.
+    ``AGENT_ACTION_TYPE_PRIOR``; ``apis`` passes its own alias. The caller may
+    exclude a valid quoted-record section only after binding the task to the
+    tool-free Fly runner, which refuses local fallback.
     """
     priors = AGENT_ACTION_TYPE_PRIOR if agent_priors is None else agent_priors
 
-    text_fields = (
-        snapshot.get("title"),
-        snapshot.get("body"),
-        snapshot.get("description"),
-    )
+    text_fields = instruction_fields_for_gate(snapshot, confined_analysis=confined_analysis)
 
     declared = normalize_action_type(snapshot.get("action_type"))
     if declared:

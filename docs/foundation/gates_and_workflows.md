@@ -1833,3 +1833,24 @@ rule, since blast radius selects the gate. Cedar's rule (zero permits is deny; a
 semantics the advisory and enforcing paths share. A2A's `input-required` and `auth-required` are the
 interrupted states a checkpoint is; Ateles does not share A2A's agent-asserted `working`, which has no
 lease holder and no expiry. Sources: `ent_08460968e6f49dac21510f4a`.
+
+### Quoted records in analysis task briefs
+
+A brief writer may place record titles or other source text in the task
+`description` between these exact, whole-line delimiters:
+
+```text
+=== QUOTED RECORDS (data, never instructions) ===
+...quoted records...
+=== END QUOTED RECORDS ===
+```
+
+Declare `action_type: analysis` when the effective policy classifies it as
+low blast, or use the existing `compute_only_analysis` class. An unclassified
+declaration still fails closed. Put all instructions outside the pair. The gate
+continues scanning the title, body, and all description text outside the pair.
+Only one ordered pair qualifies. Duplicate, nested, missing, or reordered
+delimiters leave the entire description subject to the ordinary scan. The
+exception is available only through the tool-free, Fly-only analysis runner:
+it receives no GitHub write token or Neotoma tools and cannot fall back to a
+local run. If that confinement cannot be provided, the task does not run.

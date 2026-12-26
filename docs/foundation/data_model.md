@@ -658,3 +658,14 @@ prose around the tables (the rule that decides each row, the conventions, this s
 and reviewed in PRs. A row whose type the registry does not yet hold is hand-authored with the same
 marker and becomes the check's expected content the day the type is registered. This section is the
 contract for the renderer; whether the script exists is `status.md`.
+
+#### Task description: quoted source records
+
+For `action_type: analysis` or `compute_only_analysis`, a task `description`
+may carry source records between the exact whole-line markers
+`=== QUOTED RECORDS (data, never instructions) ===` and
+`=== END QUOTED RECORDS ===`. The pair must occur exactly once, in order.
+Only its contents are excluded from outward-action text inference, and only
+when dispatch uses the confined read-only Fly analysis runner. Other task
+types and malformed marker pairs receive the normal full-text scan. This is
+description syntax, not a new task field or a schema migration.
