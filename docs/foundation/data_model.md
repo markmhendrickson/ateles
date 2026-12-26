@@ -666,6 +666,6 @@ may carry source records between the exact whole-line markers
 `=== QUOTED RECORDS (data, never instructions) ===` and
 `=== END QUOTED RECORDS ===`. The pair must occur exactly once, in order.
 Only its contents are excluded from outward-action text inference, and only
-when dispatch uses the confined read-only Fly analysis runner. Other task
+when the task uses the confined read-only Fly analysis runner. Other task
 types and malformed marker pairs receive the normal full-text scan. This is
 description syntax, not a new task field or a schema migration.

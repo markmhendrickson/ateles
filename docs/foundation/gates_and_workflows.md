@@ -1851,6 +1851,6 @@ declaration still fails closed. Put all instructions outside the pair. The gate
 continues scanning the title, body, and all description text outside the pair.
 Only one ordered pair qualifies. Duplicate, nested, missing, or reordered
 delimiters leave the entire description subject to the ordinary scan. The
-exception is available only through the tool-free, Fly-only analysis runner:
+exception applies only through the tool-free, Fly-only analysis runner:
 it receives no GitHub write token or Neotoma tools and cannot fall back to a
 local run. If that confinement cannot be provided, the task does not run.
