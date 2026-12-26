@@ -860,6 +860,26 @@ def test_successful_run_envelope_has_no_spurious_reason(
     assert env["ok"] is True
     assert "reason" not in env
     assert env["stdout"] == "branch-name"
+    assert env["output_files"] == []
+
+
+def test_fly_output_files_reach_dispatch_envelope(fake_repo, monkeypatch, capsys) -> None:
+    import hashlib
+
+    item = {"name": "report.md", "size": 1,
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "content_base64": "eA=="}
+
+    async def _ok(skill, prompt, **kwargs):
+        return SkillResult(skill, True, 0, "summary", "", provider="codex",
+                           output_files=[item])
+
+    monkeypatch.setattr(dispatch_role, "run_skill", _ok)
+    monkeypatch.setattr(dispatch_role, "_load_agent_def", lambda r: _stub_def())
+    assert dispatch_role.main(
+        ["--role", "cicada", "--task", "x", "--provider", "codex", "--json"]
+    ) == 0
+    assert _envelope(capsys)["output_files"] == [item]
 
 
 def test_refused_role_writes_a_failure_envelope(fake_repo, monkeypatch, capsys) -> None:

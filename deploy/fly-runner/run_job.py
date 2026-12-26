@@ -28,7 +28,9 @@ to it; nothing else from the repository is needed.
 
 from __future__ import annotations
 
+import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -69,6 +71,13 @@ DEFAULT_JOB_DIR = Path("/run/job")
 RESULT_ENTITY_TYPE = "fly_runner_result"
 STDOUT_CAP_BYTES = 256 * 1024
 STDERR_TAIL_BYTES = 4 * 1024
+OUTPUT_TOTAL_CAP_BYTES = 256 * 1024
+OUTPUT_FILE_LIMIT = 32
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+OUTPUT_PRIVATE_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
+OUTPUT_BLOCKED_NAMES = frozenset({"auth.json", "credentials", "credentials.json",
+                                  "secrets.json", "keys.txt", "id_rsa", "id_ed25519"})
+MACHINE_OUTPUT_PATH = re.compile(r"(?<![\w/])(?:/dev/shm|/tmp|/app|/run/job)/[^\s)\]>\"'`]+")
 # A secret shorter than this is not scrubbed by exact match: replacing a
 # 3-character string would shred ordinary output. Every real credential the
 # runner carries is far longer.
@@ -624,6 +633,8 @@ def prepare_child(job: Job, home: Path, base_env,
         "NEOTOMA_BASE_URL": job.neotoma_base_url,
     }
     (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+    if job.delivery is None:
+        (home / "output").mkdir(mode=0o700, exist_ok=True)
     _chown_tree(home, ident)
     if job.codex_home:
         overrides["CODEX_HOME"] = job.codex_home
@@ -1055,6 +1066,58 @@ def cap_stdout(data: bytes, secrets: dict[str, str] | None = None) -> tuple[str,
     return sanitize_and_cap(data, STDOUT_CAP_BYTES, secrets or {})
 
 
+def collect_output_files(home: Path, secrets: dict[str, str]) -> tuple[list[dict], str]:
+    """Return bounded direct children of output/ through anchored descriptors."""
+    files: list[dict] = []
+    total = 0
+    forms = [variant.encode("utf-8") for value in _scrub_values(secrets).values()
+             if value and len(value) >= MIN_SCRUB_LENGTH for variant in _variants(value)]
+    try:
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            output_fd = os.open("output", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=home_fd)
+        finally:
+            os.close(home_fd)
+        try:
+            with os.scandir(output_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            if len(names) > OUTPUT_FILE_LIMIT:
+                return [], "output has too many files to return"
+            for name in names:
+                if (not OUTPUT_NAME.fullmatch(name) or name.lower() in OUTPUT_BLOCKED_NAMES
+                        or name.lower().endswith(OUTPUT_PRIVATE_SUFFIXES)
+                        or any(form in name.encode("utf-8") for form in forms)):
+                    return [], "output contains an unsafe file name"
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=output_fd)
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode):
+                        return [], f"output/{name} is not a regular file"
+                    if before.st_size > OUTPUT_TOTAL_CAP_BYTES - total:
+                        return [], f"output/{name} exceeds the output size limit"
+                    with os.fdopen(fd, "rb", closefd=False) as stream:
+                        data = stream.read(before.st_size + 1)
+                    after = os.fstat(fd)
+                    if (len(data) != before.st_size or after.st_size != before.st_size
+                            or after.st_mtime_ns != before.st_mtime_ns):
+                        return [], f"output/{name} changed while being read"
+                finally:
+                    os.close(fd)
+                if any(form in data for form in forms):
+                    return [], "output contains a protected value"
+                files.append({"name": name, "size": len(data),
+                              "sha256": hashlib.sha256(data).hexdigest(),
+                              "content_base64": base64.b64encode(data).decode("ascii")})
+                total += len(data)
+        finally:
+            os.close(output_fd)
+    except OSError:
+        return [], "output directory or file could not be read safely"
+    return files, ""
+
+
 def build_record(
     job: Job,
     *,
@@ -1066,6 +1129,7 @@ def build_record(
     timed_out: bool,
     refused: str = "",
     delivery: DeliveryRun | None = None,
+    output_files: list[dict] | None = None,
 ) -> dict:
     # Sanitize job output before recording it, and only then cap it.
     out_text, truncated = sanitize_and_cap(stdout, STDOUT_CAP_BYTES, job.secrets)
@@ -1085,7 +1149,9 @@ def build_record(
         "timed_out": timed_out,
         "refused": scrub(refused, job.secrets),
         "probe_ok": bool(probe.get("ok")),
-        "probe_report": json.dumps(probe, sort_keys=True),
+        "probe_report": json.dumps(
+            {**probe, "output_files": output_files if output_files is not None else []}
+            if delivery is None else probe, sort_keys=True),
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if delivery is not None:
@@ -1453,6 +1519,26 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                     ident,
                     deadline,
                 )
+        output_files: list[dict] = []
+        if delivery is None and rc == 0 and not refused:
+            # Freeze the CLI's process group before inspecting its output.
+            _kill_job_group()
+            output_files, output_problem = collect_output_files(home, job.secrets)
+            reply = out.decode("utf-8", errors="replace")
+            if not output_problem and len(scrub(reply, job.secrets).encode()) > STDOUT_CAP_BYTES:
+                output_problem = "stdout was truncated; the complete result is unavailable"
+            if not output_problem and not output_files and not out.strip():
+                output_problem = "the successful job returned no output"
+            if not output_problem and len(out) < 2048:
+                returned = {str(home / "output" / item["name"]) for item in output_files}
+                if any(match.group(0) not in returned
+                       for match in MACHINE_OUTPUT_PATH.finditer(reply)):
+                    output_problem = "the reply names a machine-local file that was not returned"
+            if output_problem:
+                rc = EXIT_JOB_INVALID
+                refused = output_problem
+                err = (err + b"\n" + output_problem.encode())[-STDERR_TAIL_BYTES:]
+                output_files = []
         record = build_record(
             job,
             exit_code=rc,
@@ -1463,6 +1549,7 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             timed_out=timed_out,
             refused=refused,
             delivery=delivery,
+            output_files=output_files,
         )
         try:
             auth = auth_headers_for(job)

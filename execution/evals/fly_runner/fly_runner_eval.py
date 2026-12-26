@@ -541,7 +541,8 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
             return None
         # Every field, as run_job.build_record writes it.
         full = {"exit_code": 0, "stdout": "", "stdout_truncated": False, "stderr_tail": "",
-                "wall_ms": 1, "timed_out": False, "refused": "", "probe_ok": True, **record}
+                "wall_ms": 1, "timed_out": False, "refused": "", "probe_ok": True,
+                "probe_report": json.dumps({"ok": True, "output_files": []}), **record}
         return {"run_id": run_id, **full,
                 "stdout": str(full["stdout"]).replace("{run_id}", run_id)}  # fmt: skip
 

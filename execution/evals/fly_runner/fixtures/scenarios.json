@@ -388,7 +388,7 @@
     },
     {
       "id": "oversized_output_is_flagged",
-      "description": "The runner kept only the tail of an oversized stdout: the dispatch still succeeds (the verdict is the last line), but the envelope says output_truncated and the stdout opens with a marker naming the run.",
+      "description": "The runner kept only the tail of an oversized stdout: the dispatch fails, and the envelope says output_truncated while stdout opens with a marker naming the run.",
       "settings": {},
       "identity": "key",
       "github_app": "configured",
@@ -408,8 +408,8 @@
         "owner/repo"
       ],
       "expect": {
-        "exit": 0,
-        "ok": true,
+        "exit": 1,
+        "ok": false,
         "stdout_contains": "GATE_INHERITANCE: clear",
         "output_truncated": true,
         "local_cli_ran": false,

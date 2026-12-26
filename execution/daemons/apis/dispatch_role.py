@@ -1213,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
             **({"configuration_repair": result.configuration_repair}
                if getattr(result, "configuration_repair", "") else {}),
             **({"output_truncated": True} if getattr(result, "output_truncated", False) else {}),
+            "output_files": getattr(result, "output_files", []),
             **({"fly_run_id": fly_run_id}
                if isinstance(fly_run_id, str) and fly_run_id else {}),
             # Every Fly run reports its identity and machine state, whether

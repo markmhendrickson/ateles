@@ -51,7 +51,7 @@ def complete_record(run_id: str, **fields) -> dict:
     """A result record as run_job.build_record writes it: every field."""
     record = {"run_id": run_id, "exit_code": 0, "stdout": "", "stdout_truncated": False,
               "stderr_tail": "", "wall_ms": 1, "timed_out": False, "refused": "",
-              "probe_ok": True}  # fmt: skip
+              "probe_ok": True, "probe_report": json.dumps({"ok": True, "output_files": []})}  # fmt: skip
     record.update(fields)
     return record
 
@@ -583,7 +583,10 @@ def _runner_image_module():
 
 
 def test_the_launcher_and_the_runner_agree_on_the_job_contract():
-    assert fly_runner.LAUNCH_CONTRACT == _runner_image_module().MIN_LAUNCH_CONTRACT
+    runner = _runner_image_module()
+    assert fly_runner.LAUNCH_CONTRACT == runner.MIN_LAUNCH_CONTRACT
+    assert fly_runner.RUNNER_OUTPUT_TOTAL_CAP_BYTES == runner.OUTPUT_TOTAL_CAP_BYTES
+    assert fly_runner.RUNNER_OUTPUT_FILE_LIMIT == runner.OUTPUT_FILE_LIMIT
 
 
 def test_a_job_this_launcher_sends_is_accepted_by_the_runner_and_not_without_the_field(
@@ -2470,6 +2473,8 @@ def test_key_only_neotoma_tool_loss_is_disclosed_in_result_and_log(
 
 def test_key_only_note_reaches_result_without_operator_notification(
         fly_env, seam, monkeypatch, caplog):
+    import hashlib
+
     _, fake_exec = seam
     _no_network_role(monkeypatch)
     monkeypatch.setattr(
@@ -2479,7 +2484,14 @@ def test_key_only_note_reaches_result_without_operator_notification(
             tool_allowlist="Bash", aauth_sub=f"{role}@ateles-swarm",
         ),
     )
-    executor, _, _ = make_executor(FakeFly(), record={"exit_code": 0, "stdout": "task result\n"})
+    content = b"complete report\n"
+    item = {"name": "report.md", "size": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "content_base64": base64.b64encode(content).decode("ascii")}
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": "task result\n",
+        "probe_report": json.dumps({"ok": True, "output_files": [item]}),
+    })
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
     notices = []
 
@@ -2497,6 +2509,57 @@ def test_key_only_note_reaches_result_without_operator_notification(
     assert f"[{note}]" in result.stdout
     assert note in caplog.text
     assert notices == []
+    assert result.output_files == [item]
+
+
+@pytest.mark.parametrize("item", [
+    {"name": "../report.md", "size": 0, "sha256": "0" * 64, "content_base64": ""},
+    {"name": "report.md", "size": True, "sha256": "0" * 64, "content_base64": ""},
+    {"name": "report.md", "size": 1, "sha256": "0" * 64, "content_base64": "%%%"},
+])
+def test_non_delivery_rejects_malformed_output_inventory(fly_env, item):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output inventory"):
+        executor._result_from_record(job, complete_record(job.run_id, probe_report=json.dumps(
+            {"ok": True, "output_files": [item]})))
+
+
+def test_non_delivery_complete_file_reaches_job(fly_env):
+    import hashlib
+
+    content = b"complete report\n"
+    item = {"name": "report.md", "size": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "content_base64": base64.b64encode(content).decode("ascii")}
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    rc, out, _ = executor._result_from_record(job, complete_record(
+        job.run_id, stdout="summary", probe_report=json.dumps(
+            {"ok": True, "output_files": [item]})))
+    assert rc == 0 and out == b"summary"
+    assert job.output_files == [item]
+
+
+def test_non_delivery_rejects_duplicate_output_name(fly_env):
+    import hashlib
+
+    item = {"name": "report.md", "size": 0,
+            "sha256": hashlib.sha256(b"").hexdigest(), "content_base64": ""}
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output inventory"):
+        executor._result_from_record(job, complete_record(job.run_id,
+            probe_report=json.dumps({"ok": True, "output_files": [item, item]})))
+
+
+def test_non_delivery_missing_output_inventory_is_unknown(fly_env):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    record = complete_record(job.run_id, stdout="looks complete")
+    del record["probe_report"]
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output inventory"):
+        executor._result_from_record(job, record)
 
 
 def test_seam_cap_refusal_returns_cooled_until(fly_env, seam, monkeypatch):
@@ -3688,7 +3751,7 @@ def test_truncated_output_is_flagged_and_marked(fly_env, caplog):
     job = _job()
     with caplog.at_level(logging.WARNING):
         rc, out, err = asyncio.run(executor.run(job))
-    assert rc == 0
+    assert rc != 0
     assert job.stdout_truncated is True
     first_line = out.decode().splitlines()[0]
     assert "output truncated" in first_line and job.run_id in first_line
@@ -3716,9 +3779,9 @@ def test_seam_surfaces_truncation_on_the_result_and_harness_event(fly_env, seam,
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = _once(runner="fly", repository="owner/repo", github_token="")
-    assert result.ok and result.output_truncated is True
+    assert not result.ok and result.output_truncated is True
     assert result.stdout.startswith("[fly runner: output truncated")
-    final = [e for e in events if e.get("success") == "true"]
+    final = [e for e in events if e.get("success") == "false"]
     assert final and "stdout_truncated=true" in final[-1]["output_summary"]
 
 
@@ -4970,7 +5033,7 @@ job = fly_runner.FlyJob(run_id=run_id, role="lanius", provider="codex", reposito
 async def read(rid):
     return {"run_id": rid, "exit_code": 0, "stdout": rid, "stdout_truncated": False,
             "stderr_tail": "", "wall_ms": 1, "timed_out": False, "refused": "",
-            "probe_ok": True}
+            "probe_ok": True, "probe_report": json.dumps({"ok": True, "output_files": []})}
 executor = fly_runner.FlyExecutor(config, read_result=read, mint=lambda r, p: "t",
                                   revoke=lambda t: None)
 executor._last_reap = float("inf")
