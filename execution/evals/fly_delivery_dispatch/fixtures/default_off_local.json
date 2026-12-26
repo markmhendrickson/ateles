@@ -14,6 +14,7 @@
   "kwargs": {
    "action_class": "open_or_merge_pr",
    "agent_session_id": "",
+   "confined_analysis": false,
    "cwd": "<worktree>",
    "github_token": "placeholder-token",
    "include_github_contract": true,
