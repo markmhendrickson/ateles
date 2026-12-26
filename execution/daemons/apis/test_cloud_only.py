@@ -947,7 +947,7 @@ def test_a_fix_round_is_recorded_before_the_run_with_the_mode_off(
 CATCH_UPS = {
     "watchdog", "reconciler", "deferred_recovery", "unlaunched_fly",
     "resume_pipelines", "labelled_panels", "repeating_panels", "closed_markers",
-    "review_sweep", "held_checkpoints",
+    "review_sweep", "held_checkpoints", "pending_checkpoint_catch_up",
 }
 LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
 
@@ -1015,6 +1015,9 @@ def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
     monkeypatch.setattr(apis, "SSEClient", lambda **kw: SimpleNamespace(stream=rec("sse")))
     monkeypatch.setattr(apis.TaskWatchdog, "sweep", rec("watchdog"))
     monkeypatch.setattr(apis.TaskReconciler, "sweep", rec("reconciler"))
+    monkeypatch.setattr(apis.PendingCatchUp, "sweep", rec(
+        "pending_checkpoint_catch_up", {"raised_ids": [], "past_cutoff_ids": [], "query_errors": 0}
+    ))
     monkeypatch.setattr(sys.modules[apis.TaskReconciler.__module__], "ENABLED", True)
     monkeypatch.setattr(apis, "start_deferred_recovery", rec("deferred_recovery"))
     monkeypatch.setattr(apis, "recover_unlaunched_fly_tasks", rec("unlaunched_fly"))
@@ -1053,10 +1056,10 @@ def test_unreadable_fly_ledger_at_start_up_sends_one_blocker(monkeypatch, tmp_pa
     assert "ledger or machine state is unknown" in blockers[0]
 
 
-def test_start_up_runs_no_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):
+def test_start_up_runs_only_record_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):
     with caplog.at_level(logging.WARNING):
         called, notifier = _run_main(monkeypatch, tmp_path)
-    assert called == LIVE
+    assert called == LIVE | {"pending_checkpoint_catch_up"}
     assert "CLOUD-ONLY MODE IS ON" in caplog.text
     for line in (*cloud_only.LAUNCHES_REFUSED, *cloud_only.CATCH_UP_SWITCHED_OFF):
         assert line in caplog.text

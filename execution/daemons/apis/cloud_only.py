@@ -6,7 +6,8 @@ With ``APIS_CLOUD_ONLY`` on, this dispatcher
   refuses before it spawns, and a Fly run that would have fallen back to the
   host is refused too. Fly launches are otherwise unchanged, with their own
   gates;
-* runs none of its start-up or periodic catch-up and clean-up. Live events are
+* runs no catch-up that launches work. The bounded old-pending-task pass may
+  create approval records, but cannot start a model or agent. Live events are
   still handled.
 
 Off means the variable is unset or exactly ``""``, ``"0"`` or ``"false"``. Any

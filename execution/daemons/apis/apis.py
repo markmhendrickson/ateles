@@ -87,6 +87,9 @@ Task reconciliation sweep (ateles#586 — see task_reconciler.py):
   APIS_RECONCILE_GRACE_SECONDS     Min task age before eligible (default: 900)
   APIS_RECONCILE_QUERY_LIMIT       Rows fetched per page (default: 500)
   APIS_RECONCILE_PAGES_PER_SWEEP   Pages walked per pass (default: 5)
+  Old pending catch-up: a daily bounded checkpoint-only pass for swarm-owned
+  tasks untouched for 1-30 days. It also runs in cloud-only mode and lists
+  tasks past 30 days for park-or-close without dispatching them.
 
 GitHub trigger layer (ateles#80 — see github_gateway.py / swarm_dispatch.py):
   APIS_GITHUB_WEBHOOK_SECRET       HMAC secret for the GitHub webhook
@@ -106,9 +109,10 @@ GitHub trigger layer (ateles#80 — see github_gateway.py / swarm_dispatch.py):
   APIS_CLOUD_ONLY             Cloud-only mode (cloud_only.py). Unset, "", "0"
                               or "false" is off; any other value is on. On: no
                               model, agent or release process starts on this
-                              host (Fly launches are unchanged), and no start-up
-                              or periodic catch-up or clean-up runs. Live events
-                              are still handled. See docs/cloud_hosting.md
+                              host (Fly launches are unchanged). Only the
+                              record-only old pending catch-up runs; other
+                              catch-up and clean-up are off. Live events still
+                              run. See docs/cloud_hosting.md
   GITHUB_TOKEN                Token for changed-files / issue-comment reads
 """
 
@@ -708,7 +712,7 @@ from skill_runner import (  # noqa: E402
     write_dispatch_failure_log,
 )
 from swarm_dispatch import SwarmDispatcher, _token_for_agent_on_repo  # noqa: E402
-from task_reconciler import TaskReconciler  # noqa: E402
+from task_reconciler import PendingCatchUp, TaskReconciler  # noqa: E402
 from unroutable_ledger import shared_ledger  # noqa: E402
 
 # Dedup + aggregation for no-owner escalations. Disk-backed so a restart does
@@ -8116,6 +8120,115 @@ async def _deferred_review_sweep_steps(dispatcher: SwarmDispatcher) -> None:
         )
 
 
+async def hold_old_pending_task(task_id: str, listed: dict) -> str:
+    """Use the normal gate writer solely to file a checkpoint for a missed task.
+
+    Every uncertain read refuses a new hold. No dispatcher or scorer is called.
+    """
+    record = fetch_task_record(task_id)
+    snapshot = _record_snapshot(record)
+    if (not isinstance(snapshot, dict)
+            or not isinstance(snapshot.get("status"), str)
+            or normalize_status(snapshot["status"]) != TaskStatus.PENDING.value):
+        return "not_pending_or_unreadable"
+    fresh_created = snapshot.get("created_at") or record.get("created_at")
+    if (snapshot.get("assigned_to") != listed.get("assigned_to")
+            or (fresh_created and fresh_created != listed.get("created_at"))):
+        return "ownership_changed"
+    assignee = _canonical_assignee(snapshot.get("assigned_to"))
+    if not assignee or _noowner_tags(snapshot) is None:
+        return "owner_unknown"
+    skill = _resolve_skill(_routing_tags(snapshot), assigned_to=assignee, owner=snapshot.get("owner"))
+    if skill in (None, _HUMAN_OWNED, _SESSION_OWNED):
+        return "not_swarm_owned"
+    if task_id in _tasks_in_dispatch or task_id in _detached_runs_in_progress:
+        return "run_in_flight"
+    if (build_delivery.tracking_run_id(snapshot)
+            or any(snapshot.get(field) for field in ("run_session", "run_id", "execution_run_id", "result"))):
+        return "run_present"
+    if _fly_run_refusal_reason(snapshot, task_id):
+        return "run_unknown_or_in_flight"
+    checkpoints = checkpoints_for_task(task_id, strict=True)
+    if checkpoints is None:
+        return "checkpoint_read_unknown"
+    if checkpoints:
+        return "already_held"
+    sessions = query_all_entities(
+        "agent_session", snapshot_filters={
+            "native_session_id": {"op": "contains", "value": task_id}
+        }, strict=True,
+    )
+    if sessions is None:
+        return "run_read_unknown"
+    for row in sessions:
+        session = _record_snapshot(row)
+        native_id = session.get("native_session_id") if isinstance(session, dict) else None
+        if not isinstance(native_id, str):
+            return "run_read_unknown"
+        if native_id.startswith(f"{task_id}:"):
+            return "run_present"
+    _, action_type, policy, decision = _task_gate_context(snapshot)
+    if decision.action == GateAction.AUTO_EXECUTE:
+        decision = dataclasses.replace(decision, action=GateAction.CHECKPOINT)
+    if snapshot.get("blocked_reason") not in (None, "", decision.reason):
+        return "existing_reason"
+    if not await _task_status_still(task_id, TaskStatus.PENDING.value, "pending catch-up hold",
+                                    expected_ownership=snapshot):
+        return "task_changed"
+    version = record.get("entity_version")
+    if not isinstance(version, str) or not version:
+        return "version_unknown"
+    with _gate_hold_proving(task_id):
+        if snapshot.get("blocked_reason") != decision.reason:
+            reason_write = set_task_field_if_version(
+                task_id, "blocked_reason", decision.reason,
+                expected_version=version, handler=DAEMON_NAME,
+                key_suffix=f"pending-catch-up-{version}",
+            )
+            if not reason_write.ok or not reason_write.version:
+                return "reason_write_unknown"
+            version = reason_write.version
+        status_write = set_task_field_if_version(
+            task_id, "status", TaskStatus.AWAITING_APPROVAL.value,
+            expected_version=version, handler=DAEMON_NAME,
+            key_suffix=f"pending-catch-up-{version}",
+        )
+        if not status_write.ok:
+            return "status_write_unknown"
+        held = await _prove_gate_hold(task_id, decision.reason)
+        held_snapshot = _record_snapshot(held)
+        if (held_snapshot is None
+                or normalize_status(held_snapshot.get("status")) != TaskStatus.AWAITING_APPROVAL.value
+                or held_snapshot.get("blocked_reason") != decision.reason):
+            return "hold_unproven"
+        tenant_id = str(fetch_entity_user_id(task_id) or "").strip()
+        if not tenant_id:
+            return "tenant_unknown"
+        observation_id = (held.get("provenance") or {}).get("blocked_reason")
+        context = (f"hold-{observation_id}" if isinstance(observation_id, str) and observation_id
+                   else f"hold-revision-{entity_record_digest(held)}")
+        title, summary, alternatives = _gate_hold_write_details(
+            held_snapshot, skill, action_type, decision
+        )
+        brief_id = write_checkpoint_brief(
+            task_entity_id=task_id, decision=decision, title=title,
+            plan_summary=f"Old pending task missed by the event path. {summary}",
+            handler=DAEMON_NAME, user_id=tenant_id,
+            action_type=action_type, idempotency_context=context,
+            task_record=held, policy=policy, alternatives=alternatives,
+        )
+        if not brief_id:
+            return "checkpoint_write_unknown"
+        readback = fetch_checkpoint_record(brief_id)
+        current = fetch_task_record(task_id)
+        if (readback is None
+                or (_record_snapshot(readback) or {}).get("task_entity_id") != task_id
+                or current is None
+                or _checkpoint_authority_state(brief_id, current) != "current"):
+            return "checkpoint_readback_unknown"
+    return "raised"
+
+
 async def main() -> None:
     denial_store = _require_checkpoint_denial_store()
     log.info(f"[{DAEMON_NAME}] Starting up...")
@@ -8238,6 +8351,41 @@ async def main() -> None:
     #     for an operator checkpoint. Bounded per pass and default-OFF; see
     #     task_reconciler.py for the three-layer double-dispatch argument.
     reconciler = TaskReconciler()
+
+    # A separate, record-only daily pass for old missed tasks. It is safe in
+    # cloud-only mode: the callback always forces a checkpoint and never scores
+    # or starts a model process. The general reconciler remains opt-in.
+    pending_catch_up = PendingCatchUp()
+
+    async def pending_catch_up_sweep() -> None:
+        while True:
+            try:
+                report = await pending_catch_up.sweep(hold_old_pending_task)
+            except Exception as exc:  # noqa: BLE001 — no daily failure kills Apis
+                log.warning("[%s] pending catch-up pass failed: %s", DAEMON_NAME, type(exc).__name__)
+                await asyncio.sleep(24 * 3600)
+                continue
+            uncertain = [task_id for task_id, outcome in report.get("outcomes", {}).items()
+                         if outcome.endswith("_unknown") or outcome in (
+                             "hold_error", "hold_unproven", "existing_reason",
+                             "run_unknown_or_in_flight",
+                         )]
+            if report["raised_ids"] or report["past_cutoff_ids"] or report["query_errors"] or uncertain:
+                try:
+                    notifier.send(
+                        "Old pending task catch-up: "
+                        f"{report['raised']} checkpoint(s) raised "
+                        f"({', '.join(report['raised_ids']) or 'none'}); "
+                        f"{len(report['past_cutoff_ids'])} past cutoff for park-or-close "
+                        f"({', '.join(report['past_cutoff_ids']) or 'none'}); "
+                        f"query errors={report['query_errors']}; "
+                        f"unproven holds={len(uncertain)} ({', '.join(uncertain) or 'none'})",
+                        priority=Priority.WARN,
+                        handler=DAEMON_NAME,
+                    )
+                except Exception as exc:  # noqa: BLE001 — reporting cannot stop the scan
+                    log.warning("[%s] pending catch-up report failed: %s", DAEMON_NAME, type(exc).__name__)
+            await asyncio.sleep(24 * 3600)
 
     async def reconcile_dispatch(task_id: str, snapshot: dict, trigger: str) -> None:
         await dispatch_task(task_id, snapshot, trigger, notifier=notifier)
@@ -8482,6 +8630,7 @@ async def main() -> None:
         github_gateway.serve(gateway_app, GITHUB_WEBHOOK_PORT),
         watchdog.run(notifier, watchdog_dispatch),
         reconciler.run(reconcile_dispatch),
+        pending_catch_up_sweep(),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
         fly_queue_report_sweep(),

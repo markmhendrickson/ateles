@@ -491,8 +491,12 @@ no provider and is not retried while the mode is on:
 - a release preparation or publish is reported and not started;
 - each refused runner call writes a failed `harness_event`.
 
-**No catch-up or clean-up.** At start-up and while running, the dispatcher does
-not run the task watchdog, the task reconciliation sweep, deferred-build
+**Record-only old-task catch-up.** Once daily, a bounded pass files approval
+checkpoints for swarm-owned pending tasks untouched for 1 to 30 days, if they
+have no checkpoint or run. It lists tasks past 30 days for park-or-close and
+never dispatches them. This pass starts no model or agent process. Other
+catch-up and clean-up remain off: the dispatcher does not run the task watchdog,
+the task reconciliation sweep, deferred-build
 recovery, the report of Fly deliveries cut off before launch, the issue-pipeline
 resume, the closed-issue marker clean-up, the labelled-PR panel restore and its
 repeating sweep, the review sweep (which also settles marked Fly reservations)
@@ -506,9 +510,9 @@ The mode limits what this dispatcher starts; it does not stop its writes to
 Neotoma or GitHub, or its notifications.
 
 **Starting older work.** Changing a task's status does not dispatch it: the
-stream dispatches a newly created task, and the sweeps that would pick up an
-older one are off. Resolving a held task's checkpoint is still acted on.
-Otherwise dispatch the task again by hand.
+stream dispatches a newly created task. The bounded pass only files approval
+checkpoints for eligible old pending tasks; resolving a held task's checkpoint
+is still acted on. Other older work needs a manual dispatch.
 
 **Turning the mode off.** A start with the mode off runs every catch-up over
 whatever has accumulated, from before and during the mode, and some of it is
