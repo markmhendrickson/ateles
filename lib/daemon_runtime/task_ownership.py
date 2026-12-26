@@ -14,6 +14,57 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from enum import Enum
+
+
+class ExecutionEligibility(Enum):
+    EXECUTABLE = "executable"
+    PASSIVE = "passive"
+    CLASSIFY = "classify"
+
+
+def execution_eligibility(snapshot: dict) -> ExecutionEligibility:
+    """Require a named owner before automation schedules or dispatches work.
+
+    Tags and prose describe a record; neither appoints an executor. An
+    ownerless imperative or declared action needs classification, while a note
+    or watch remains intentionally unscheduled.
+    """
+    if not isinstance(snapshot, dict):
+        return ExecutionEligibility.CLASSIFY
+    assignee = snapshot.get("assigned_to")
+    if assignee is not None and not isinstance(assignee, str):
+        return ExecutionEligibility.CLASSIFY
+    kind = snapshot.get("task_type")
+    if kind is not None and not isinstance(kind, str):
+        return ExecutionEligibility.CLASSIFY
+    if kind in ("note", "operator_note", "watch", "passive_watch"):
+        return ExecutionEligibility.PASSIVE
+    if deciding_assignee(assignee):
+        return ExecutionEligibility.EXECUTABLE
+    owner = snapshot.get("owner")
+    if owner is not None and not isinstance(owner, str):
+        return ExecutionEligibility.CLASSIFY
+    if session_owned(assignee, owner):
+        return ExecutionEligibility.PASSIVE
+    action = snapshot.get("action_type")
+    title = snapshot.get("title")
+    body = snapshot.get("body")
+    description = snapshot.get("description")
+    if action is not None and not isinstance(action, str):
+        return ExecutionEligibility.CLASSIFY
+    if title is not None and not isinstance(title, str):
+        return ExecutionEligibility.CLASSIFY
+    if body is not None and not isinstance(body, str):
+        return ExecutionEligibility.CLASSIFY
+    if description is not None and not isinstance(description, str):
+        return ExecutionEligibility.CLASSIFY
+    if (isinstance(action, str) and action.strip()) or (
+        re.search(r"\b(pay|transfer|send|publish|release)\b",
+                  f"{title or ''} {body or ''} {description or ''}", re.I)
+    ):
+        return ExecutionEligibility.CLASSIFY
+    return ExecutionEligibility.PASSIVE
 
 
 def _required_profile_fields(value: object, expected: dict) -> bool:

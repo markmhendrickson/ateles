@@ -60,7 +60,7 @@ def hygiene(monkeypatch):
 def _handle(monkeypatch, event, *, hydrate_ok: bool):
     async def _hydrate(ev):
         if hydrate_ok:
-            ev.snapshot = {"title": "t", "due_date": "2026-12-01"}
+            ev.snapshot = {"title": "t", "due_date": "2026-12-01", "assigned_to": "cicada"}
             ev.hydrated = True
         else:
             ev.snapshot = {}

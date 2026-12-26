@@ -266,5 +266,5 @@ def test_neotoma_agent_task_hygiene_is_not_gated(monkeypatch, launched):
 
     monkeypatch.setattr(neotoma_agent, "apply_due_date_hygiene", hygiene)
     monkeypatch.setattr(neotoma_agent, "DUE_DATE_HYGIENE_ENABLED", True)
-    _run(neotoma_agent, "task", [], {})
+    _run(neotoma_agent, "task", [], {"assigned_to": "cicada"})
     assert seen == ["ent_task_1"] and launched == []

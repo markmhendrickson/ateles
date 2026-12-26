@@ -144,11 +144,11 @@ def test_done_task_without_owner_after_restart_raises_nothing(monkeypatch, tmp_p
 
 
 def test_a_routable_task_is_never_escalated(monkeypatch):
-    """Sanity: routing itself works. Regression guard on the tables."""
+    """An explicitly assigned task routes without no-owner escalation."""
     monkeypatch.setattr(apis, "_activity", _FakeActivity())
     n = _Notifier()
-    # Routes to cicada via the ops/engineering patterns.
-    snapshot = {"title": "Fix the flaky CI pipeline", "tags": ["ops"]}
+    snapshot = {"title": "Fix the flaky CI pipeline", "tags": ["ops"],
+                "assigned_to": "cicada"}
     with pytest.raises(_Stop):
         _dispatch("ent_ok", snapshot, n)
     assert not any("unroutable" in m for m in n.sent)
@@ -422,17 +422,13 @@ def test_a_readable_announce_is_final(monkeypatch):
 
 
 def test_unmapped_tags_do_not_block_a_routable_task(monkeypatch):
-    """The plan's own step-1 task: five bookkeeping tags, none of them a route.
-
-    action_type=fix, confidence=0.9, a real title — and it blocked, because
-    ['apis','swarm','gates','observability','ateles-682'] is not empty. Having
-    tags was strictly worse than having none.
-    """
+    """Bookkeeping tags do not block a task with an explicit executor."""
     monkeypatch.setattr(apis, "_activity", _FakeActivity())
     n = _Notifier()
     snapshot = {
         "title": "Make swarm dispatch gates observable",
         "tags": ["apis", "swarm", "gates", "observability", "ateles-682"],
+        "assigned_to": "cicada",
         "action_type": "fix",
         "confidence": 0.9,
     }
@@ -442,11 +438,7 @@ def test_unmapped_tags_do_not_block_a_routable_task(monkeypatch):
 
 
 def test_a_routable_stored_tag_still_wins_over_inference(monkeypatch):
-    """Inference AUGMENTS; it must not displace an explicit routable tag.
-
-    A task tagged `health` whose text is full of payment words must still reach
-    gorilla — otherwise the fix would trade one misroute for another.
-    """
+    """Payment words do not displace a named health executor."""
     routed: list[str] = []
 
     class _Capture:
@@ -455,7 +447,8 @@ def test_a_routable_stored_tag_still_wins_over_inference(monkeypatch):
             raise _Stop()
 
     monkeypatch.setattr(apis, "_activity", _Capture())
-    snapshot = {"title": "Pay the invoice for the gym", "tags": ["health"]}
+    snapshot = {"title": "Pay the invoice for the gym", "tags": ["health"],
+                "assigned_to": "gorilla"}
     with pytest.raises(_Stop):
         _dispatch("ent_mix", snapshot, _Notifier())
     assert "gorilla" in routed[0], routed
@@ -1656,5 +1649,5 @@ def test_finite_scores_still_route(monkeypatch, value):
     with pytest.raises(_Stop):
         _dispatch("ent_good_score",
                   {"title": "Fix the flaky CI pipeline", "tags": ["ops"],
-                   "confidence": value}, n)
+                   "assigned_to": "cicada", "confidence": value}, n)
     assert not [m for m in n.sent if "ownership unknown" in m], n.sent

@@ -25,7 +25,15 @@ def _task(status="awaiting_approval", reason="gate reason"):
     }
 
 
+def _read_inline(monkeypatch):
+    async def immediate_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(apis.asyncio, "to_thread", immediate_to_thread)
+
+
 def test_late_landing_hold_is_proven_before_checkpoint(monkeypatch):
+    _read_inline(monkeypatch)
     reads = iter([_task("routed", ""), _task()])
     monkeypatch.setattr(apis, "fetch_task_record", lambda _id: next(reads))
     clock = [0]
@@ -41,6 +49,7 @@ def test_late_landing_hold_is_proven_before_checkpoint(monkeypatch):
 
 
 def test_unproven_hold_is_bounded_and_never_authorizes(monkeypatch):
+    _read_inline(monkeypatch)
     reads = []
 
     def fetch(_id):
@@ -63,7 +72,8 @@ def test_unproven_hold_is_bounded_and_never_authorizes(monkeypatch):
 @pytest.mark.parametrize("lands", [True, False])
 @pytest.mark.parametrize("title", ["Generic task", "A" * 80])
 def test_dispatch_creates_checkpoint_only_after_late_hold_lands(monkeypatch, lands, title):
-    snapshot = {"title": title, "tags": ["ops"], "status": "pending", "confidence": 0.2}
+    snapshot = {"title": title, "tags": ["ops"], "assigned_to": "cicada",
+                "status": "pending", "confidence": 0.2}
     policy = ExecutionPolicy(entity_id="policy", loaded=True)
     decision = GateDecision(
         action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,
@@ -98,6 +108,8 @@ def test_dispatch_creates_checkpoint_only_after_late_hold_lands(monkeypatch, lan
         return next(reads) if lands else _task("routed", "")
 
     monkeypatch.setattr(apis, "fetch_task_record", fetch)
+    _read_inline(monkeypatch)
+    monkeypatch.setattr(apis, "GATE_HOLD_PROOF_SECONDS", 1)
     monkeypatch.setattr(apis, "GATE_HOLD_PROOF_INTERVAL_SECONDS", 0)
 
     asyncio.run(apis.dispatch_task(
@@ -123,6 +135,7 @@ def test_dispatch_creates_checkpoint_only_after_late_hold_lands(monkeypatch, lan
 
 
 def test_gate_and_sweep_share_one_signed_checkpoint_identity(monkeypatch):
+    _read_inline(monkeypatch)
     server = _FakeNeotoma(monkeypatch, _http_signer())
     held = _task()
     held["snapshot"].update({
@@ -215,7 +228,8 @@ def test_reissue_checkpoint_title_names_the_task(monkeypatch):
 
 @pytest.mark.parametrize("failure", [RuntimeError("read failed"), asyncio.CancelledError()])
 def test_gate_proof_failure_clears_in_flight_entry(monkeypatch, failure):
-    snapshot = {"title": "Generic task", "tags": ["ops"], "status": "pending", "confidence": 0.2}
+    snapshot = {"title": "Generic task", "tags": ["ops"], "assigned_to": "cicada",
+                "status": "pending", "confidence": 0.2}
     policy = ExecutionPolicy(entity_id="policy", loaded=True)
     decision = GateDecision(
         action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,

@@ -215,3 +215,14 @@ def test_codex_leading_names_are_sessions():
 ])
 def test_marker_or_role_word_alone_names_no_session(value):
     assert not names_a_session(value)
+
+
+def test_execution_eligibility_requires_an_explicit_executor():
+    from lib.daemon_runtime.task_ownership import ExecutionEligibility, execution_eligibility
+
+    assert execution_eligibility({"title": "Payment note", "tags": ["finance"]}) is ExecutionEligibility.PASSIVE
+    assert execution_eligibility({"title": "Watch payment balance", "task_type": "watch"}) is ExecutionEligibility.PASSIVE
+    assert execution_eligibility({"title": "Pay vendor invoice"}) is ExecutionEligibility.CLASSIFY
+    assert execution_eligibility({"title": "Pay vendor invoice", "assigned_to": "monedula"}) is ExecutionEligibility.EXECUTABLE
+    assert execution_eligibility({"title": "Pay vendor invoice", "assigned_to": "apis"}) is ExecutionEligibility.CLASSIFY
+    assert execution_eligibility({"title": "Pay vendor invoice", "owner": "Codex session"}) is ExecutionEligibility.PASSIVE
