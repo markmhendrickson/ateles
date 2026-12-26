@@ -639,7 +639,14 @@ class TestDecisionPosedAsProse:
             "[decisions-unposed] The questions tool is unavailable here.\n\n"
             + PLANTED_RED
         )
-        assert dsg.findings(text, asked_via_tool=False) == []
+        assert dsg.findings(text, asked_via_tool=False, desk_owned_fallback=True) == []
+
+    def test_sent_to_decisions_marker_cannot_bypass_desk_routing(self):
+        text = PLANTED_RED + "\n\n[decisions-unposed] sent to decisions"
+        assert dsg.findings(text, asked_via_tool=False, desk_owned_fallback=False) != []
+        found = dsg.findings(PLANTED_RED, asked_via_tool=False)
+        assert len(found) == 1
+        assert "decision_request and message" in found[0]
 
     def test_single_decision_with_decision_cue_and_default_fires(self):
         text = (
@@ -804,6 +811,13 @@ class TestProseDecisionEndToEnd:
         assert "posed as prose" in json.loads(out)["reason"]
 
     def test_same_prose_after_the_tool_is_allowed(self, tmp_path, monkeypatch, capsys):
+        state = tmp_path / ".claude" / ".session_state"
+        state.mkdir(parents=True)
+        (state / "s9-role.json").write_text(json.dumps({
+            "session_id": "s9", "role": "Decisions desk",
+            "record": "ent_0123456789abcdef01234567",
+        }))
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
         code, out = self._run(
             tmp_path,
             monkeypatch,
@@ -812,6 +826,37 @@ class TestProseDecisionEndToEnd:
         )
         assert code == 0
         assert out == ""
+
+    def test_denied_role_cannot_bypass_with_marker_or_denied_tool_attempt(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        state = tmp_path / ".claude" / ".session_state"
+        state.mkdir(parents=True)
+        (state / "s9-role.json").write_text(json.dumps({
+            "session_id": "s9", "role": "Lead",
+            "record": "ent_0123456789abcdef01234567",
+        }))
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+        code, out = self._run(
+            tmp_path, monkeypatch, capsys,
+            [_user("status?"), _ask_tool_use(), _tool_result(),
+             _assistant_text(PLANTED_RED + "\n\n[decisions-unposed] sent to decisions")],
+        )
+        assert code == 2
+        assert "posed as prose" in json.loads(out)["reason"]
+
+    def test_unreadable_role_cannot_authorize_marker(self, tmp_path, monkeypatch, capsys):
+        state = tmp_path / ".claude" / ".session_state"
+        state.mkdir(parents=True)
+        (state / "s9-role.json").write_text("{")
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+        code, out = self._run(
+            tmp_path, monkeypatch, capsys,
+            [_user("status?"),
+             _assistant_text(PLANTED_RED + "\n\n[decisions-unposed] sent to decisions")],
+        )
+        assert code == 2
+        assert "posed as prose" in json.loads(out)["reason"]
 
 
 class TestCheck4ScopedToInteractiveSessions:

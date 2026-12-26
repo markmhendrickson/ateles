@@ -35,7 +35,7 @@ file lacks is reported; a purely local EXTRA hook is not. Main is authoritative
 for what must be present, and flagging local additions would train the operator
 to ignore the banner.
 
-Stdlib only. No network. Every entry point is fail-open at the call site.
+Stdlib only. No network. Hook authorization policy is enforced at each entry point.
 """
 
 from __future__ import annotations

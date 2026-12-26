@@ -28,10 +28,9 @@ WHAT IT CHECKS, all string-detectable in the assistant's own final message:
 4. A DECISION POSED AS PROSE. The closing section presents the operator a
    choice between options (two or more option markers, or a decision heading,
    together with a recommendation or a stated default if unanswered), while
-   the turn made no AskUserQuestion call and carries no `[decisions-unposed]`
-   marker. agent_policy ent_985436c69e2170aeba3287de: every open decision goes
-   through the harness questions tool; a prose list is allowed only through
-   the explicit `[decisions-unposed]` fallback when the tool is unavailable.
+   the Decisions desk made no AskUserQuestion call and uses no
+   `[decisions-unposed]` fallback. Only a session with an exact desk role
+   record may use the fallback; a non-desk marker cannot prove handoff.
    On 2026-09-28/29 a session presented decisions as a numbered prose list for
    about ten consecutive turns with the tool available, and checks 1-3 said
    nothing, because each item was well-formed prose. Operator-only ACTIONS
@@ -464,7 +463,9 @@ def launched_in_print_mode(max_depth: int = 6, row=_process_row) -> bool:
     return False
 
 
-def findings(text: str, asked_via_tool: bool = True) -> list[str]:
+def findings(
+    text: str, asked_via_tool: bool = True, desk_owned_fallback: bool = False,
+) -> list[str]:
     """Standing-rule findings on the turn's closing section.
 
     `asked_via_tool` is whether this turn called AskUserQuestion. It defaults
@@ -537,19 +538,24 @@ def findings(text: str, asked_via_tool: bool = True) -> list[str]:
             "what to run — give the exact command and what to verify after."
         )
 
-    # Check 4. The marker is looked for in the RAW text, since it is often
-    # written inside backticks, which `closing_section` strips.
+    # Check 4. Only the assigned desk can use the fallback marker. Text from
+    # another role cannot prove a decision_request was stored or delivered.
+    # Look in raw text because closing_section strips inline code.
     if (
         not asked_via_tool
-        and UNPOSED_MARKER not in text
+        and not (desk_owned_fallback and UNPOSED_MARKER in text)
         and poses_decision_in_prose(tail)
     ):
         out.append(
             "an operator decision is posed as prose, with no AskUserQuestion call "
-            "this turn. agent_policy ent_985436c69e2170aeba3287de: pose every open "
-            "decision through the questions tool (options, what each implies, "
-            "what is settled, a recommendation). Only if the tool is unavailable, "
-            "print [decisions-unposed] and each question's full text. Operator-only "
+            "this turn. Route every open decision to the Decisions desk with "
+            "options, implications, what is settled, and a recommendation. "
+            "Only the desk poses it through the questions tool. Other roles "
+            "must send a decision_request and message to the Decisions desk "
+            "without presenting the choice in prose. If the questions "
+            "tool is unavailable to the desk, the desk may print "
+            "[decisions-unposed] and "
+            "each question's full text. Operator-only "
             "actions stay prose plus a runnable command block. If the lettered "
             "items are sequential steps rather than alternatives, nothing needs "
             "asking: carry them out and say so."
@@ -592,8 +598,17 @@ def main() -> int:
         transcript = ev.get("transcript_path")
         text = last_assistant_text(transcript)
         # Check 4 is session conduct; headless dispatched runs are out of its scope.
-        asked = True if launched_in_print_mode() else turn_used_question_tool(transcript)
-        found = findings(text, asked_via_tool=asked)
+        desk = False
+        try:
+            from reinject_working_method import assigned_role_record
+            from refuse_questions_tool import is_decisions_desk_role
+
+            record, _ = assigned_role_record(ev.get("session_id"))
+            desk = record is not None and is_decisions_desk_role(record.get("role"))
+        except Exception:
+            pass  # An unreadable role cannot authorize a prose fallback.
+        asked = True if launched_in_print_mode() else desk and turn_used_question_tool(transcript)
+        found = findings(text, asked_via_tool=asked, desk_owned_fallback=desk)
     except Exception:
         return 0
 
