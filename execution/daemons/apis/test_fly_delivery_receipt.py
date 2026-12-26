@@ -59,6 +59,18 @@ def test_dry_run_prints_the_receipt_and_changes_nothing(ledger):
     assert not cli.audit_path(ledger).exists()
 
 
+def test_diagnostics_survive_ledger_lock_and_appear_in_receipt(ledger):
+    before = ledger.delivery_receipts()[KEY]
+    updated = {**before, "final_message": "Already complete.",
+               "last_tools": [{"class": "shell", "summary": "git"}]}
+    assert ledger.replace_delivery(KEY, before, updated)
+    assert ledger.delivery_receipts()[KEY] == updated
+    rc, out, err = run("list", ledger=ledger)
+    assert rc == 0 and not err
+    assert "agent final: Already complete." in out
+    assert "last tool: shell git" in out
+
+
 def test_confirm_removes_exactly_one_receipt_and_audits_it(ledger):
     rc, out, _ = run("clear", KEY, "--confirm", KEY)
     assert rc == 0 and "Removed" in out

@@ -1805,6 +1805,8 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
             "reason": result.fly_delivery_reason, "pr_number": result.fly_pr_number,
             "pr_url": result.fly_pr_url, "readback": result.fly_delivery_readback,
             "readback_reason": result.fly_delivery_readback_reason,
+            "final_message": result.fly_final_message,
+            "last_tools": result.fly_last_tools,
             **({"pr_description": result.fly_pr_description}
                if isinstance(result.fly_pr_description, str) and result.fly_pr_description else {})})  # fmt: skip
     except (OSError, ValueError):
@@ -1940,4 +1942,9 @@ def fly_delivery_summary(result, key: str = "") -> str:
     out += (f"\nStop: elapsed_ms={result.fly_stop_elapsed_ms}; "
             f"cli={result.fly_cli_exit_state}; commits={result.fly_stop_commit_count}; "
             f"last_tool={result.fly_last_tool_class}.")
+    if result.fly_final_message:
+        out += "\nAgent final message: " + " ".join(result.fly_final_message.split())[:600]
+    if result.fly_last_tools:
+        out += "\nLast tools: " + "; ".join(
+            f"{item['class']} {item['summary']}" for item in result.fly_last_tools)
     return out + "\n" + fly_delivery_recovery(key, existing_pr=bool(existing)) if key else out

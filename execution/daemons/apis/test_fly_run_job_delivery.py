@@ -440,6 +440,8 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     rc, record = _run(_job(world["tmp"]), _agent(world, commits=2, seen=seen))
     assert rc == 0
     assert record["delivery_status"] == "opened" and record["delivery_reason"] == ""
+    assert record["final_message"] == "done" and record["last_tools"] == []
+    assert record["stdout"] == "done\n"
     assert record["delivery_branch"] == BRANCH and record["pr_number"] == 7
     assert record["pr_url"] == f"https://github.com/{REPO}/pull/7"
     assert _remote_ref(world) == record["delivery_commit"]
@@ -450,7 +452,9 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     post = world["api"]["calls"][1][3]
     assert post == {"title": "Fix the gate", "head": BRANCH, "base": "main", "body": "What changed."}
     # The CLI ran in its checkout, was told it, and never held the token.
-    assert seen["cwd"].endswith("/checkout") and seen["argv"][3] == seen["cwd"]
+    assert seen["cwd"].endswith("/checkout")
+    assert "--json" in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--cd") + 1] == seen["cwd"]
     assert b"@@ATELES_JOB_PR_FILE@@" not in seen["stdin"]
     assert TOKEN not in json.dumps(seen["env"]) and HEADER not in json.dumps(seen["env"])
     _no_secret_anywhere(record, world)
@@ -611,10 +615,66 @@ def test_a_deadline_spent_before_the_clone_never_starts_the_cli(world, monkeypat
 
 
 def test_no_commits_means_no_push_and_no_pull_request(world):
-    rc, record = _run(_job(world["tmp"]), _agent(world, commits=0))
+    events = (json.dumps({"type": "item.started", "item": {"type": "command_execution",
+              "command": "git status --short"}}) + "\n" +
+              json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+              "text": "No changes needed."}}) + "\n").encode()
+    rc, record = _run(_job(world["tmp"]), _agent(world, commits=0, out=events))
     assert record["delivery_status"] == "no_changes"
+    assert record["final_message"] == "No changes needed."
+    assert record["stdout"] == "No changes needed."
+    assert record["last_tools"] == [{"class": "shell", "summary": "git"}]
     assert _remote_ref(world) is None and world["api"]["calls"] == []
     _no_secret_anywhere(record, world)
+
+
+def test_delivery_diagnostics_are_redacted_and_bounded(world):
+    events = (json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+              "text": TOKEN + " " + "x" * 5000}}) + "\n").encode()
+    _, record = _run(_job(world["tmp"]), _agent(world, commits=0, out=events))
+    assert TOKEN not in json.dumps(record)
+    assert "[redacted:" in record["final_message"]
+    assert len(record["final_message"].encode()) <= 4096
+    assert record["final_message"].endswith("[truncated]")
+
+
+def test_streamed_assistant_tools_keep_names_and_paths_only():
+    events = [{"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": "git status --short"}},
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "docs/cloud_hosting.md"}},
+        {"type": "text", "text": "Done. Bearer abcdefghijklmnopqrstuvwxyz"}]}},
+        {"type": "result", "result": "Done. Bearer abcdefghijklmnopqrstuvwxyz"}]
+    final, tools, structured = run_job.delivery_diagnostics(
+        ("\n".join(json.dumps(event) for event in events) + "\n").encode(), {})
+    assert structured
+    assert final == "Done. Bearer [redacted]"
+    assert tools == [{"class": "shell", "summary": "Bash git"},
+                     {"class": "read", "summary": "Read docs/cloud_hosting.md"}]
+
+
+def test_streamed_assistant_missing_content_and_null_file_path():
+    events = [
+        {"type": "assistant", "message": {"content": None}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {
+                "file_path": None, "path": "docs/cloud_hosting.md"}},
+            {"type": "tool_use", "name": "Read", "input": {
+                "file_path": "", "path": "ignored.md"}}]}},
+    ]
+    final, tools, structured = run_job.delivery_diagnostics(
+        ("\n".join(json.dumps(event) for event in events) + "\n").encode(), {})
+    assert structured
+    assert final == ""
+    assert tools == [{"class": "read", "summary": "Read docs/cloud_hosting.md"},
+                     {"class": "read", "summary": "Read "}]
+
+
+def test_last_tools_are_capped_at_ten():
+    events = [json.dumps({"type": "item.started", "item": {"type": "command_execution",
+              "command": "git status"}}) for _ in range(12)]
+    _, tools, structured = run_job.delivery_diagnostics(("\n".join(events) + "\n").encode(), {})
+    assert structured
+    assert len(tools) == 10
 
 
 def test_a_failed_cli_delivers_nothing(world):

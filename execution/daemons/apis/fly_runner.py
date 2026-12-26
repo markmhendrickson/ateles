@@ -414,7 +414,7 @@ OPTIONAL_FIELDS: dict[str, dict[str, type | tuple | str]] = {
     # Every other kind declares that it has no optional fields.
     "machine": {}, "list_entry": {}, "lease_view": {}, "lease_grant": {},
     "ledger": {"queue_waiters": dict, "run_durations": dict},
-    "owner_record": {}, "result_record": {},
+    "owner_record": {}, "result_record": {"final_message": str, "last_tools": list},
 }  # fmt: skip
 
 
@@ -687,7 +687,8 @@ PR_DIR_PLACEHOLDER = "@@ATELES_JOB_PR_DIR@@"
 DELIVERY_SPEC_KEYS = ("branch", "base_branch", "author_name", "author_email")
 # The fly_runner_result fields a delivering job's record carries.
 DELIVERY_RESULT_FIELDS = ("delivery_status", "delivery_reason", "delivery_branch",
-                          "delivery_commit", "pr_number", "pr_url")  # fmt: skip
+                          "delivery_commit", "pr_number", "pr_url", "final_message",
+                          "last_tools")  # fmt: skip
 
 # Chosen by Apis from the admitted repository, never from task or prompt text.
 DEFAULT_ORIGIN_CAP_BYTES = 300 * 1024 * 1024
@@ -2272,11 +2273,14 @@ def delivery_result_from_record(record: dict) -> dict:
         value = record.get(name)
         out[name] = value if isinstance(value, str) else ""
     stop = {}
+    diagnostics = {}
     if isinstance(record.get("probe_report"), str):
         try:
             parsed = json.loads(record["probe_report"])
             candidate = parsed.get("delivery_stop") if isinstance(parsed, dict) else None
             stop = candidate if isinstance(candidate, dict) else {}
+            candidate = parsed.get("delivery_diagnostics") if isinstance(parsed, dict) else None
+            diagnostics = candidate if isinstance(candidate, dict) else {}
         except (ValueError, TypeError):
             pass
     elapsed = record["stop_elapsed_ms"] if "stop_elapsed_ms" in record else stop.get("stop_elapsed_ms")
@@ -2288,6 +2292,21 @@ def delivery_result_from_record(record: dict) -> dict:
     out["stop_commit_count"] = count if type(count) is int and 0 <= count <= 10000 else "unknown"
     tool = record["last_tool_class"] if "last_tool_class" in record else stop.get("last_tool_class")
     out["last_tool_class"] = tool if isinstance(tool, str) and tool in {"read", "edit", "shell", "network", "unknown"} else "unknown"
+    message = record.get("final_message")
+    if message is None:
+        message = diagnostics.get("final_message")
+    out["final_message"] = message if isinstance(message, str) and len(message.encode("utf-8")) <= 4096 else ""
+    recent = record.get("last_tools")
+    if recent is None:
+        recent = diagnostics.get("last_tools")
+    out["last_tools"] = (recent if isinstance(recent, list) and len(recent) <= 10
+                         and all(isinstance(item, dict) and set(item) == {"class", "summary"}
+                                 and item["class"] in {"read", "edit", "shell", "network", "unknown"}
+                                 and isinstance(item["summary"], str)
+                                 and len(item["summary"].encode("utf-8")) <= 160 for item in recent)
+                         else [])
+    if out["last_tools"]:
+        out["last_tool_class"] = out["last_tools"][-1]["class"]
     number = record.get("pr_number")
     out["pr_number"] = number if isinstance(number, int) and not isinstance(number, bool) \
         and number > 0 else None  # fmt: skip

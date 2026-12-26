@@ -49,7 +49,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -2144,6 +2144,8 @@ class SkillResult:
     fly_cli_exit_state: str = "unknown"
     fly_stop_commit_count: int | str = "unknown"
     fly_last_tool_class: str = "unknown"
+    fly_final_message: str = ""
+    fly_last_tools: list[dict] = field(default_factory=list)
     fly_delivery_branch: str = ""
     fly_delivery_commit: str = ""
     fly_pr_number: int | None = None
@@ -2282,6 +2284,8 @@ def _fly_delivery_fields(job, *, unknown: bool) -> dict:
         "fly_cli_exit_state": got.get("cli_exit_state", "unknown"),
         "fly_stop_commit_count": got.get("stop_commit_count", "unknown"),
         "fly_last_tool_class": got.get("last_tool_class", "unknown"),
+        "fly_final_message": got.get("final_message", ""),
+        "fly_last_tools": got.get("last_tools", []),
         "fly_delivery_branch": got.get("delivery_branch") or branch,
         "fly_delivery_commit": got.get("delivery_commit") or "",
         "fly_pr_number": got.get("pr_number"),

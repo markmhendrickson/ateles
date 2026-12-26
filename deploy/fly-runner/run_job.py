@@ -32,6 +32,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -73,6 +74,10 @@ STDERR_TAIL_BYTES = 4 * 1024
 # 3-character string would shred ordinary output. Every real credential the
 # runner carries is far longer.
 MIN_SCRUB_LENGTH = 8
+FINAL_MESSAGE_CAP_BYTES = 4096
+LAST_TOOLS_LIMIT = 10
+TOOL_SUMMARY_CAP_BYTES = 160
+DIAGNOSTIC_TRUNCATION = "[truncated]"
 # The placeholder Apis puts in argv where the Claude ``--mcp-config`` path
 # goes. The real file is written here, on RAM-backed storage, after the job
 # directory is read and before it is deleted.
@@ -1032,7 +1037,115 @@ def scrub(text: str, secrets: dict[str, str]) -> str:
     ]
     for name, variant in sorted(pairs, key=lambda kv: -len(kv[1])):
         text = text.replace(variant, f"[redacted:{name}]")
-    return text
+    # Also cover credential-looking values the agent may have obtained itself.
+    text = re.sub(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{16,})\b",
+                  "[redacted]", text)
+    return re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}",
+                  "Bearer [redacted]", text)
+
+
+def _bounded_text(value: str, cap: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= cap:
+        return value
+    kept = encoded[:cap - len(DIAGNOSTIC_TRUNCATION)].decode("utf-8", errors="ignore")
+    return kept + DIAGNOSTIC_TRUNCATION
+
+
+def delivery_diagnostics(stdout: bytes, secrets: dict[str, str]) -> tuple[str, list[dict], bool]:
+    """Extract bounded diagnostic facts from Codex JSONL or plain CLI text."""
+    plain = stdout.decode("utf-8", errors="replace")
+    final = ""
+    tools = []
+    structured = False
+    for line in plain.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result" and isinstance(event.get("result"), str):
+            structured = True
+            final = event["result"]
+            continue
+        if event.get("type") == "assistant" and isinstance(event.get("message"), dict):
+            structured = True
+            content = event["message"].get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    final = block["text"]
+                elif block.get("type") == "tool_use":
+                    name = block.get("name")
+                    if isinstance(name, str):
+                        category = ("shell" if name in {"Bash", "exec_command"} else
+                                    "edit" if name in {"Edit", "Write", "apply_patch"} else
+                                    "read" if name in {"Read", "Glob", "Grep"} else "network")
+                        detail = name
+                        args = block.get("input")
+                        if isinstance(args, dict):
+                            if category == "shell" and isinstance(args.get("command"), str):
+                                try:
+                                    words = shlex.split(args["command"])
+                                except ValueError:
+                                    words = []
+                                if words:
+                                    command = Path(words[0]).name
+                                    if re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", command):
+                                        detail += " " + command
+                            elif category in {"read", "edit"}:
+                                path = args.get("file_path")
+                                if path is None:
+                                    path = args.get("path")
+                                if isinstance(path, str):
+                                    detail += " " + " ".join(path.split())
+                        tools.append({"class": category,
+                                      "summary": _bounded_text(scrub(detail, secrets), TOOL_SUMMARY_CAP_BYTES)})
+                        tools = tools[-LAST_TOOLS_LIMIT:]
+            continue
+        if event.get("type") not in {"item.completed", "item.started"}:
+            continue
+        structured = True
+        item = event.get("item")
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "agent_message" and event["type"] == "item.completed" and isinstance(item.get("text"), str):
+            final = item["text"]
+        elif kind in {"command_execution", "file_change", "mcp_tool_call", "web_search"} and event["type"] == "item.started":
+            category = {"command_execution": "shell", "file_change": "edit",
+                        "mcp_tool_call": "network", "web_search": "network"}[kind]
+            summary = kind
+            if kind == "command_execution" and isinstance(item.get("command"), str):
+                try:
+                    words = shlex.split(item["command"])
+                except ValueError:
+                    words = []
+                if words:
+                    name = Path(words[0]).name
+                    summary = name if re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", name) else kind
+                    if name in {"cat", "ls", "head", "tail", "stat"}:
+                        paths = [word for word in words[1:] if not word.startswith("-")
+                                 and not any(mark in word for mark in ("=", "://", "\n", ";", "|"))
+                                 and ("/" in word or re.search(r"\.[A-Za-z0-9]{1,8}$", word))]
+                        if paths:
+                            summary += " " + " ".join(paths[:2])
+            elif kind == "mcp_tool_call" and isinstance(item.get("tool"), str):
+                summary = item["tool"].split("__")[-1]
+            elif kind == "file_change" and isinstance(item.get("changes"), list):
+                paths = [change.get("path") for change in item["changes"]
+                         if isinstance(change, dict) and isinstance(change.get("path"), str)]
+                summary = ", ".join(" ".join(path.split()) for path in paths[:2]) or kind
+            tools.append({"class": category,
+                          "summary": _bounded_text(scrub(summary, secrets), TOOL_SUMMARY_CAP_BYTES)})
+            tools = tools[-LAST_TOOLS_LIMIT:]
+    if not structured:
+        final = plain.strip()
+    return _bounded_text(scrub(final, secrets), FINAL_MESSAGE_CAP_BYTES), tools, structured
 
 
 def sanitize_and_cap(data: bytes, cap: int, secrets: dict[str, str]) -> tuple[str, bool]:
@@ -1098,6 +1211,16 @@ def build_record(
             "delivery_commit": delivery.commit,
             "pr_url": delivery.pr_url,
         })  # fmt: skip
+        record["final_message"], record["last_tools"], structured = delivery_diagnostics(stdout, job.secrets)
+        if structured and record["final_message"]:
+            # Structured output is an internal transport choice. Keep the
+            # caller-visible stdout as the assistant's final text.
+            record["stdout"] = record["final_message"]
+            record["stdout_truncated"] = record["final_message"].endswith(DIAGNOSTIC_TRUNCATION)
+        # probe_report is already in the persisted schema; keep a copy for
+        # stores that discard newly introduced top-level result fields.
+        record["probe_report"] = json.dumps({**probe, "delivery_diagnostics": {
+            "final_message": record["final_message"], "last_tools": record["last_tools"]}}, sort_keys=True)
         if delivery.pr_number is not None:
             record["pr_number"] = delivery.pr_number
         if delivery.pr_description:
@@ -1121,7 +1244,8 @@ def build_record(
             record.update(stop)
             # probe_report is an existing declared record field, so the stop
             # facts survive stores that discard undeclared top-level fields.
-            record["probe_report"] = json.dumps({**probe, "delivery_stop": stop}, sort_keys=True)
+            record["probe_report"] = json.dumps({**json.loads(record["probe_report"]),
+                                                  "delivery_stop": stop}, sort_keys=True)
     return record
 
 
@@ -1594,6 +1718,12 @@ def _run_delivering_job(job: Job, delivery: DeliveryRun, runner, argv: list[str]
               GIT_DIR_PLACEHOLDER: str(delivery.work.checkout / ".git"),
               PR_DIR_PLACEHOLDER: str(delivery.work.export)}  # fmt: skip
     run_argv = [filled[a] if a in filled else a for a in argv]
+    if job.provider == "codex" and "--json" not in run_argv:
+        run_argv.insert(2, "--json")
+    elif job.provider == "claude" and "--output-format" not in run_argv:
+        run_argv.extend(["--output-format", "stream-json", "--verbose"])
+    elif job.provider == "cursor" and "--output-format" in run_argv:
+        run_argv[run_argv.index("--output-format") + 1] = "stream-json"
     run_stdin = job.stdin.replace(PR_FILE_PLACEHOLDER, pr_file) if job.stdin is not None else None
     budget = min(cli_budget, deadline - time.time() - RECORD_RESERVE_SECONDS
                  - DELIVERY_RESERVE_SECONDS)  # fmt: skip
