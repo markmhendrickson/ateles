@@ -34,7 +34,7 @@ def declaration():
 
 
 def task(*signed):
-    return {"project": "ateles", "gate_status": {name: "signed_off" for name in signed}}
+    return {"project": "ateles", "gate_status": {name: "signed_off" for name in signed}}  # vocab-ok: live record field/type the daemons still read until the migration retires it
 
 
 def test_each_feature_step_opens_for_its_declared_owner():
@@ -87,10 +87,10 @@ def test_unmet_peer_does_not_open_but_ready_peer_does():
     ]
 
 
-@pytest.mark.parametrize("gate_status", [None, [], {"pm": 1}, {"pm": "unknown"}])
+@pytest.mark.parametrize("gate_status", [None, [], {"pm": 1}, {"pm": "unknown"}])  # vocab-ok: live record field/type the daemons still read until the migration retires it
 def test_unreadable_task_gate_status_refuses_all_steps(gate_status):
     current_task = task()
-    current_task["gate_status"] = gate_status
+    current_task["gate_status"] = gate_status  # vocab-ok: live record field/type the daemons still read until the migration retires it
     result = open_claimable_work(declaration(), current_task)
     assert result.steps == ()
     assert result.held_steps == ()
@@ -139,7 +139,7 @@ def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
 
     original = copy.deepcopy(workflow)
     result = read_claimable_work(query, "ateles", "feature", task("pm", "ux", "arch"))
-    assert calls == [("workflow_definition", "ateles")]
+    assert calls == [("workflow_definition", "ateles")]  # vocab-ok: live record field/type the daemons still read until the migration retires it
     assert [(s.name, s.owner) for s in result.steps] == [("impl", "cicada")]
     assert workflow == original
 

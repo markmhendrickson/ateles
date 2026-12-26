@@ -83,7 +83,7 @@ def open_claimable_work(
         ):
             return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
         names.add(name)
-    statuses = task.get("gate_status")
+    statuses = task.get("gate_status")  # vocab-ok: live record field/type the daemons still read until the migration retires it
     if not isinstance(statuses, Mapping):
         return ClaimableWork(reason="unreadable task state: gate_status is missing or malformed")
     for name, status in statuses.items():
@@ -136,7 +136,7 @@ def read_claimable_work(
     if not project or not workflow_type:
         return ClaimableWork(reason="undeclared workflow: missing lookup key")
     try:
-        page = query("workflow_definition", project)
+        page = query("workflow_definition", project)  # vocab-ok: live record field/type the daemons still read until the migration retires it
     except Exception:
         return ClaimableWork(reason="unreadable workflow definition")
     if not isinstance(page, Mapping):
