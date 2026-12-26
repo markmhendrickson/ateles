@@ -92,6 +92,7 @@ try:
     from lib.daemon_runtime import AgentDefinition  # noqa: E402
     from test_fly_runner import (  # noqa: E402,F401 -- fixtures
         FakeFly,
+        claude_login,
         _claude_runs_per_job_unless_its_login_machine_is_tested,
         _no_network_role,
         _once,
@@ -219,6 +220,19 @@ def _build(provider="claude", *, cmd=None, role="lanius", **kw):
         provider=provider, role=role, cmd=cmd, stdin=b"the task", timeout=60,
         repository="owner/repo", github_requested=True,
         mcp_config_path=MCP_PATH if provider == "claude" else None, **kw)  # fmt: skip
+
+
+def test_quoted_analysis_job_drops_role_write_grants(fly_env, claude_login):
+    job = fly_runner.build_job(
+        provider="claude", role="lanius", cmd=_claude_cmd(), stdin=b"quoted records",
+        timeout=60, repository="owner/repo", github_requested=False,
+        mcp_config_path=MCP_PATH, confined_analysis=True,
+        neotoma_tools_granted=True, role_tools=["Read", "Write", "mcp__mcpsrv_neotoma__correct"],
+    )
+    assert job.needs_github is False
+    assert job.neotoma_mcp == ""
+    assert "--mcp-config" not in job.argv
+    assert job.argv[job.argv.index("--tools") + 1] == ""
 
 
 def _files(job) -> dict[str, str]:

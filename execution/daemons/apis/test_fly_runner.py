@@ -2295,6 +2295,16 @@ def test_seam_forced_fly_refuses_an_ineligible_role(fly_env, seam, monkeypatch):
     assert spawned == []
 
 
+def test_quoted_analysis_refuses_without_fly_confinement(fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(confined_analysis=True, repository="owner/repo")
+    assert not result.ok
+    assert result.error.startswith("fly runner refused:")
+    assert spawned == []
+
+
 def test_seam_opted_in_class_falls_back_locally_when_ineligible(fly_env, seam, monkeypatch):
     spawned, fake_exec = seam
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
@@ -7713,3 +7723,12 @@ def test_read_github_delivery_errors_are_unproven(fly_env, monkeypatch, case):
     job = _reader_job()
     assert asyncio.run(executor._settle_from_github(job)) is None
     assert job.delivery_result is None
+def test_quoted_analysis_argv_removes_all_tools_and_configuration():
+    argv = fly_runner.confined_analysis_argv(["claude", "--print", "--mcp-config",
+                                               fly_runner.MCP_CONFIG_PLACEHOLDER])
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--mcp-config" not in argv
+    assert "--strict-mcp-config" in argv
+    denied = argv[argv.index("--disallowed-tools") + 1].split(",")
+    for tool in ("Bash", "Edit", "Write", "WebFetch", "Task"):
+        assert tool in denied

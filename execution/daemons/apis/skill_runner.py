@@ -3401,6 +3401,7 @@ async def _run_skill_once(
     queue_task_snapshot: dict | None = None,
     agent_git_env: dict[str, str] | None = None,
     fly_only: bool = False,
+    confined_analysis: bool = False,
 ) -> SkillResult:
     """
     Run one T4 agent to completion and return its output.
@@ -4406,6 +4407,8 @@ async def _run_skill_once(
         # A delivery runs on Fly or not at all here: the builder, not this
         # function, falls back to its local worktree path.
         runner = "fly"
+    if confined_analysis:
+        runner = "fly"
     _fly_forced = runner == "fly"
     _fly_reason = ""
     # Fly is configured but a cost, capacity or time limit is invalid: a
@@ -4473,6 +4476,7 @@ async def _run_skill_once(
                 github_delivery_contract=include_github_contract and not github_read_only,
                 # Lets a seated read-only run go to Fly with no Neotoma tools.
                 github_read_only=github_read_only,
+                confined_analysis=confined_analysis,
                 # The full rule block is swapped for the short cloud list.
                 policy_prompt=policy_prompt,
             )
@@ -5373,6 +5377,7 @@ async def run_skill(
     agent_git_identity: bool = False,
     exclude_providers: tuple[str, ...] = (),
     required_provider: str | None = None,
+    confined_analysis: bool = False,
 ) -> SkillResult:
     """Route one skill run across subscription-backed harness providers.
 
@@ -5654,6 +5659,7 @@ async def run_skill(
             repository=repository,
             fly_delivery=fly_delivery,
             queue_task_snapshot=queue_task_snapshot,
+            confined_analysis=confined_analysis,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
                 # A task's required provider gets no pinned exemption: running
