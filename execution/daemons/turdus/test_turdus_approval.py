@@ -218,7 +218,7 @@ def test_approval_notice_hourly_cap_across_keys(monkeypatch, caplog):
     assert "op@example.com" not in caplog.text
 
 
-def test_matching_approval_sends_no_notice(monkeypatch):
+def test_matching_approval_sends_no_extra_rejection_notice(monkeypatch):
     posted = []
     _wire(monkeypatch, body="Approve\nswarm-approve: o/r#7", posted=posted)
     notifier = _StubNotifier()
@@ -230,7 +230,27 @@ def test_matching_approval_sends_no_notice(monkeypatch):
         _op_msg(subject="Re: [Ateles] PR o/r#7 is READY TO MERGE"),
         notifier)) is True
     assert posted == [("o/r", 7, "op@example.com")]
-    assert len(notifier.sent) == 1
+    assert len([note for note in notifier.sent if "could not be accepted" in note]) == 1
+    assert len([note for note in notifier.sent if "routed to Apis merge gate" in note]) == 1
+
+
+def test_failed_notice_delivery_releases_reservation_and_hourly_slot(monkeypatch):
+    _wire(monkeypatch, body="Approve")
+
+    class RejectingNotifier(_StubNotifier):
+        def send(self, message, priority=None, handler=None, email_eligible=True):
+            return False
+
+    rejected = RejectingNotifier()
+    for number in range(turdus._APPROVAL_NOTICE_HOURLY_CAP):
+        assert _run(turdus._maybe_handle_swarm_approval(
+            _unverified_reply(f"o/r#{number + 1}", number), rejected)) is True
+    assert rejected.sent == []
+
+    accepted = _StubNotifier()
+    assert _run(turdus._maybe_handle_swarm_approval(
+        _unverified_reply("o/r#1", 10), accepted)) is True
+    assert len(accepted.sent) == 1
 
 
 def test_notice_store_survives_process_state_reset(monkeypatch):

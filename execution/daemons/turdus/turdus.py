@@ -204,6 +204,47 @@ def _reserve_approval_notice(target: str, sender_state: str, reason: str) -> boo
         return False
 
 
+def _release_approval_notice(target: str, sender_state: str, reason: str) -> bool:
+    """Undo a reservation only when delivery explicitly returned False."""
+    key = json.dumps([target, sender_state, reason], separators=(",", ":"))
+    path = _approval_notice_file()
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"),
+                           object_pairs_hook=_unique_state_keys)
+        if (not isinstance(state, dict) or state.keys() != {"notices", "hourly"} or
+                not isinstance(state["notices"], dict) or
+                not isinstance(state["hourly"], list)):
+            raise ValueError("invalid notice store structure")
+        stamps = list(state["notices"].values()) + state["hourly"]
+        if (any(type(item) not in (int, float) or not math.isfinite(item) or
+                item < 0 for item in stamps) or
+                any(not isinstance(item, str) or not item for item in state["notices"])):
+            raise ValueError("invalid notice store entry")
+        stamp = state["notices"].get(key)
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp) or
+                stamp < 0 or stamp not in state["hourly"]):
+            raise ValueError("missing notice reservation")
+        del state["notices"][key]
+        state["hourly"].remove(stamp)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=path.parent, delete=False) as temp:
+                temp_path = Path(temp.name)
+                json.dump(state, temp)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError, TypeError, StateUnreadableError) as exc:
+        log.warning("[%s] approval notice rollback unavailable key=%s: %s",
+                    DAEMON_NAME, key, type(exc).__name__)
+        return False
+
+
 def _state_marker_file() -> Path:
     return _STATE_FILE.with_name(_STATE_FILE.name + ".initialized")
 
@@ -957,6 +998,8 @@ def _approval_target_matches(msg: dict, notifier: Notifier, subject_target: str,
         )
         if delivered:
             msg["correction_notified"] = True
+        else:
+            _release_approval_notice(subject_target, "verified", "target_mismatch")
     return False
 
 
@@ -1111,6 +1154,10 @@ async def _maybe_handle_swarm_approval(msg: dict, notifier: Notifier) -> bool:
             )
             if delivered:
                 msg["correction_notified"] = True
+            else:
+                _release_approval_notice(
+                    target if token else "unknown target", "unverified",
+                    "sender_unverified")
         return True
     match = re.search(r"\bPR\s+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)", subject)
     subject_token = (match.group(1), int(match.group(2))) if match else _parse_approve_token(subject)
