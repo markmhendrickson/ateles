@@ -21,7 +21,7 @@ materialization entrypoint.
 | Dispatcher routing for builder delivery | Merged in [#1475](https://github.com/markmhendrickson/ateles/pull/1475) (2026-10-20, `8656c9a2`). It adds the explicit `open_or_merge_pr` opt-in; merging it does not enable it, and this guide does not enable it. A delivery counts as verified only after the pull request is read back from GitHub and matches the runner's reported repository, base, branch and commit. |
 
 The design starts at [#1456](https://github.com/markmhendrickson/ateles/issues/1456).
-Later accepted rulings use a single login machine per provider, stopped between
+Later accepted rulings use a separate login per machine, stopped between
 jobs, including Claude. Earlier per-job Claude and API-key recommendations
 must not be treated as the current activation instructions.
 
@@ -50,7 +50,7 @@ unknown; this generic guide cannot supply them.
 
 | File | Responsibility |
 |---|---|
-| [`deploy/fly-runner/Dockerfile`](../deploy/fly-runner/Dockerfile) | Pinned CLI/runtime image with a narrow build context; no SOPS, age key, private secrets repository or daemon snapshot entrypoint. |
+| [`deploy/fly-runner/Dockerfile`](../deploy/fly-runner/Dockerfile) | Pinned CLI/runtime image with a narrow build context, plus the repository's locked test environment (from `pyproject.toml` and `uv.lock` only) at `/opt/ateles-venv`, first on the job's `PATH`, so a builder with no network can run `python -m pytest`; no SOPS, age key, private secrets repository or daemon snapshot entrypoint. |
 | [`deploy/fly-runner/fly.toml`](../deploy/fly-runner/fly.toml) | Generic image-build configuration with placeholder app and region, no public services or app-level secrets. |
 | [`deploy/fly-runner/run_job.py`](../deploy/fly-runner/run_job.py) | Validates one job, prepares its constrained child, records the outcome and clears job material. |
 | [`execution/daemons/apis/fly_runner.py`](../execution/daemons/apis/fly_runner.py) | Eligibility, Fly API lifecycle, login queues, budget ledger and result collection. |
@@ -131,8 +131,11 @@ login does not reactivate Claude for automatic swarm work.
 
 A PR-delivery task that Apis dispatches may carry the tag
 `harness-provider:claude`, `harness-provider:codex` or
-`harness-provider:cursor` (the existing `tags` field). Every attempt then uses
-that provider only: first dispatch, watchdog retry, deferred or reconciled
+`harness-provider:cursor` (the existing `tags` field). A Claude pin also needs
+exactly one `claude-reason:<text>` tag: non-empty text of at most 200 characters
+without line breaks or control characters. Without it, or with malformed or
+multiple reasons, Apis warns with the task id and runs unpinned. A valid pin
+uses that provider only: first dispatch, watchdog retry, deferred or reconciled
 dispatch, release of an approved checkpoint, the Fly job and the local run when
 Fly declines it. The pin only narrows the router's choice. The provider must be
 enabled and pass the same binary, cooling, usage, headroom and Fly checks;
@@ -143,11 +146,59 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
+An unjustified Claude pin is ignored; the task is selected by the configured
+provider rotation (which may still include Claude).
+
+## Planning another login machine
+
+From a dispatcher checkout with its existing `APIS_FLY_*` settings loaded, run:
+
+```bash
+python execution/scripts/fly_add_login_machine.py plan --provider claude
+python execution/scripts/fly_add_login_machine.py plan --provider codex
+python execution/scripts/fly_add_login_machine.py plan --provider cursor
+```
+
+The helper reads the configured machine IDs, all current Fly machines and
+volumes, and each machine's detail. It refuses an incomplete or unexpected
+answer, or a source login volume whose attachment owner is not the source
+machine or which is mounted by another machine. It makes only
+Fly GET requests and prints no token. It creates no resource, changes no
+machine or ledger, and does not check or reserve budget capacity.
+
+Review the printed app, source image, region, machine and volume commands.
+Check the monthly cap and daily machine cap against all current resources,
+including an unconfigured new volume. `monthly_storage_usd()` counts only the
+configured login machines, so a new machine is not counted by admission or the
+monthly cap until its ID is added to `APIS_FLY_CLAUDE_MACHINE_IDS`.
+The operator then runs the printed commands in order, enters each new ID at
+the prompt, signs in on the new machine using the hidden token prompt, checks
+`claude auth status`, stops the machine and confirms its stopped state. If a
+command fails or the resulting state is uncertain, inspect Fly privately and
+do not continue to the next step. Do not copy the existing login volume.
+
+Keep the new machine out of use until it is signed in, then add its ID to the
+plural setting before using it and confirm admission includes its storage.
+Setting the single and plural settings together is an error, so move an
+existing single `APIS_FLY_CLAUDE_MACHINE_ID` into the plural list and unset it.
+The operator owns the creation and sign-in steps; this helper does not
+perform them.
+
+For Codex and Cursor, the printed plan uses the existing provider machine's
+image, region, CPU and memory, and the size and encryption setting of its
+volume. It refuses to plan without an existing provider machine. The operator
+signs in on the new machine, checks only login file names and their count,
+stops it, adds the printed plural setting line to the dispatcher settings file,
+and restarts the dispatcher. The helper does none of these actions.
+
 ## Provider login and job credentials
 
-Each provider uses its own single login machine and persistent login volume;
-jobs queue for that provider and the machine stops between jobs. Do not copy
-one login across concurrent machines. Codex retains its own ChatGPT login,
+Each provider can use one to eight login machines, each with its own persistent
+login volume and its own sign-in. Set `APIS_FLY_<PROVIDER>_MACHINE_IDS` to a
+comma-separated list, or keep the existing single `MACHINE_ID` setting; setting
+both is an error. The owner signs in on each machine separately. Jobs take the
+first free machine and wait when all are busy; the machine stops between jobs.
+Do not copy one login across concurrent machines. Codex retains its own ChatGPT login,
 Cursor its own plan login, and Claude its supplied OAuth token. Claude's token
 belongs only on its Fly login volume as a mode-0600 file at
 `/data/claude/oauth_token`; it must not be copied into the dispatcher's env file.
@@ -240,19 +291,37 @@ grant must be verified before enabling dispatcher delivery routing.
 
 The [existing executor](../execution/daemons/apis/fly_runner.py) enforces numeric
 configuration bounds and a local dollar ledger. Admission counts completed
-spend, login-volume and stopped-rootfs storage, outstanding reservations and the
+spend, login-volume and stopped-rootfs storage for the singular configured
+login-machine bindings, outstanding reservations and the
 incoming job's maximum-duration cost against `APIS_FLY_MONTHLY_BUDGET_USD`
 (default 20). Daily launch and concurrent-run limits also apply. Invalid or
 unreadable ledger state refuses admission. The ledger is an estimate for this
 dispatcher, not a provider invoice or proof that a billing alert exists.
 A provider billing alert is a separate backstop, not the admission mechanism.
 
+Jobs take the first unlocked machine for their provider. Each machine has a
+lock file beside the ledger, `fly-login-<provider>-<machine>.lock`. The legacy
+machine (the single `MACHINE_ID`, or the first machine listed in
+`MACHINE_IDS`) also takes the provider-wide `fly-login-<provider>.lock` that
+releases from before several machines per provider lock, first, then its own
+file; it releases them in reverse order. Cutover contract: an older and a newer
+dispatcher exclude each other on the legacy machine without being restarted
+together, so when a provider moves from one machine to a list, put its old
+machine first. The other listed machines are known only to newer dispatchers;
+an older one never uses them. A waiting lens review
+precedes a waiting build, and queued jobs keep arrival order within one process.
 Delivering builds may wait for a login machine for up to the larger of
 `APIS_FLY_BUILD_QUEUE_MAX_WAIT_SECONDS` (default 21600 seconds, range 1–86400)
 and `APIS_FLY_QUEUE_MAX_WAIT_SECONDS` (default 1800 seconds). Lens reviews
 and other jobs retain the ordinary queue limit. Invalid values disable Fly
 admission before a delivery token is minted. The task watchdog covers the
 longer queue wait before treating an in-flight build as stalled.
+Task-routed builds append a queue position and estimated wait from the last
+five completed runs to the task at
+entry and no more often than every ten minutes. After the wait, a fresh task
+read skips a build whose status or run identity changed. A queue timeout says
+how long it waited, its entry position, and that nothing ran; it remains a
+retryable refusal.
 
 Fly jobs may have their own execution timeout, `APIS_FLY_DISPATCH_TIMEOUT`
 (seconds), without widening `APIS_DISPATCH_TIMEOUT`, which every local run
@@ -463,7 +532,8 @@ ATELES_SKIP_DOTENV=1 .venv/bin/python execution/daemons/apis/fly_machine_status.
 ```
 
 Run it from the dispatcher's dedicated checkout with that process's existing
-`APIS_FLY_APP`, `APIS_FLY_API_TOKEN` and `APIS_FLY_<PROVIDER>_MACHINE_ID`
+`APIS_FLY_APP`, `APIS_FLY_API_TOKEN` and either `APIS_FLY_<PROVIDER>_MACHINE_ID`
+or `APIS_FLY_<PROVIDER>_MACHINE_IDS`
 bindings. It loads no env or key file. `--provider` takes `all`, `claude`,
 `codex` or `cursor`, and defaults to `all` when omitted; `--help` is static.
 There are no other options. The token may be a plain token or a Fly macaroon
@@ -473,32 +543,50 @@ stray spaces are refused.
 It checks every requested binding before any request: if one is missing,
 malformed or shared with another provider, it reads no machine at all and
 reports the faulty bindings. Otherwise it makes one `GET` per requested login
-machine through the existing Machines client. The whole run, including
+machine through the existing Machines client. With several machines the output
+contains one row per machine, ordered as configured within each provider. The whole run, including
 cancelling unfinished reads and closing the client, ends within one 10-second
 deadline; a read still unfinished then reports `timed_out`. It takes no lease,
-starts, stops, updates or destroys nothing, and touches no ledger, executor or
-Neotoma record. It only calls the official Machines API base, so a configured
+starts, stops, updates or destroys nothing, and reads the local ledger without
+writing it. It touches no executor or Neotoma record. It only calls the official Machines API base, so a configured
 override is refused. The HTTP client's own loggers, including their child
 loggers, are silenced while it runs.
 
-The output is always one JSON object of at most 4 KiB:
+The output is always one JSON object of at most 32 KiB (schema version 3):
 
-- `machines`: per provider, `machine_state` (a Fly machine state, `absent` for
-  an explicit 404, or `unknown`) and whether a run marker or any job config is
-  present (`true`/`false`, or `null` when it could not be read).
+- `machines`: one row per configured machine, ordered as configured within each
+  provider, with `machine_state` (a Fly machine state, `absent` for an explicit
+  404, or `unknown`) and whether a run marker or any job config is present
+  (`true`/`false`, or `null` when it could not be read), the current `run_id`
+  when it has the runner's fixed shape, and `queued_count` plus up to 32 waiters
+  with task ids and ages in seconds. The queue is per provider, so it is given
+  on the provider's first row; its other rows carry `null` queue fields. Every
+  row has the same closed keys, whichever binding form configured it:
+  `machine_id` (the configured id for a plural `_MACHINE_IDS` binding, `null`
+  for a singular `_MACHINE_ID` binding, whose id is not printed), `job_run_id`
+  (the validated run id when the machine carries one), `machine_index` (its
+  0-based position in the provider's configured list) and `machine_count` (that
+  list's length). A singular binding is position 0 of 1. A row standing in for
+  a binding that was never read (configuration refused, or the whole run timed
+  out) has `machine_id` `null`, `machine_index` 0 and `machine_count` `null`.
+  Rows are ordered by provider, then by configured order. Version 2, whose row
+  had only the first seven keys plus two optional plural keys, is no longer
+  produced; a version-2 reader must refuse a version-3 object rather than read
+  it, and the command's own validator refuses version 2.
 - `errors`: per provider (or `null` for the whole command), a fixed `code` and,
   for an HTTP failure, its numeric status. The codes are `missing_configuration`,
   `invalid_configuration`, `missing_binding`, `invalid_binding`,
   `duplicate_binding`, `request_failed`, `malformed_response`,
   `unrecognized_state`, `timed_out`, `invalid_arguments`, `interrupted` and
-  `unexpected_error`. A well-formed machine whose state the command does not
+  `unexpected_error` and `queue_unavailable`. A well-formed machine whose state the command does not
   recognize reads `unknown` with `unrecognized_state`, not
   `malformed_response`: the response was fine, the state is new to the command.
-- `complete`: every requested machine was read. Exit 0 only when complete;
+- `complete`: every requested machine and the queue ledger were read. Exit 0 only when complete;
   otherwise exit 2.
 
-It never prints machine or app names, machine or run IDs, versions, files, env,
-metadata, error text, URLs or argument values. A complete status is an
+Apart from the configured machine ID for plural bindings and a validated run ID,
+it never prints machine or app names, versions, files, env, metadata, error
+text, URLs or argument values. A complete status is an
 observation, not a release: `stopped` with no job config does not mean the
 machine is free or may be reused, `absent` does not mean capacity is available,
 and nothing in the output authorizes a release or clears a receipt. `absent` is

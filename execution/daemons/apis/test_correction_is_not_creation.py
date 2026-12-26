@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apis  # noqa: E402
 from lib.daemon_runtime.sse_client import NeotomaEvent  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import FieldWrite  # noqa: E402
 from unroutable_ledger import UnroutableLedger  # noqa: E402
 
 
@@ -97,6 +98,17 @@ def _run_dispatch(monkeypatch, snapshot, fresh, *, status_calls):
     monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: fresh)
     monkeypatch.setattr(
         apis, "set_task_status", lambda *a, **k: status_calls.append(a) or True)
+    # The no-owner block re-reads with a version and writes conditionally;
+    # its status write is recorded with the other status writes.
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _id: (fresh, "v1" if fresh is not None else None))
+
+    def _conditional(eid, field, value, *, expected_version, handler, key_suffix=""):
+        if field == "status":
+            status_calls.append((eid, apis.TaskStatus(value)))
+        return FieldWrite(True, version="v2")
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", _conditional)
     n = _Notifier()
     asyncio.run(apis.dispatch_task(
         "ent_t", snapshot, trigger="created", notifier=n, snapshot_hydrated=True))
@@ -131,10 +143,145 @@ def test_changed_status_on_reread_is_not_overwritten(monkeypatch, snap):
 
 @pytest.mark.parametrize("snap", [UNROUTABLE, ROUTABLE])
 def test_unreadable_task_fails_closed(monkeypatch, snap):
+    """No write on an unread state. A refused no-owner block reports its outcome
+    unknown, since nothing else re-examines the task; a routable task stays quiet."""
     calls: list = []
     n = _run_dispatch(monkeypatch, snap, None, status_calls=calls)
     assert calls == []
-    assert n.sent == []
+    if snap is UNROUTABLE:
+        assert len(n.sent) == 1 and "ownership unknown" in n.sent[0], n.sent
+        assert "no-owner block not written (the re-read failed)" in n.sent[0]
+    else:
+        assert n.sent == []
+
+
+UNROUTABLE_TAGGED = {
+    "title": "Water the plants on the terrace", "tags": ["misc", "someday"],
+    "status": "pending",
+}
+
+
+def test_tagged_unroutable_task_unchanged_on_reread_still_blocks(monkeypatch):
+    """Sanity for the cases below: identical tags on re-read let the write land."""
+    calls: list = []
+    _run_dispatch(monkeypatch, UNROUTABLE_TAGGED, dict(UNROUTABLE_TAGGED), status_calls=calls)
+    assert [c[1].value for c in calls] == ["blocked"]
+
+
+@pytest.mark.parametrize("fresh,unknown", [
+    # The decision rested on these tags; a re-read without the key cannot
+    # show them unchanged.
+    ({k: v for k, v in UNROUTABLE_TAGGED.items() if k != "tags"}, False),
+    # A malformed list element is unreadable, so the refusal reports unknown.
+    ({**UNROUTABLE_TAGGED, "tags": ["misc", None]}, True),
+    ({**UNROUTABLE_TAGGED, "tags": [{"misc": True}]}, True),
+    # A present non-list re-read is unknown, even when routing would see no tags.
+    ({**UNROUTABLE_TAGGED, "tags": "not json"}, True),
+    ({**UNROUTABLE_TAGGED, "tags": {"misc": True}}, True),
+    # Changed tags.
+    ({**UNROUTABLE_TAGGED, "tags": ["misc"]}, False),
+])
+def test_missing_unreadable_or_changed_tags_on_reread_refuse_the_write(
+    monkeypatch, fresh, unknown,
+):
+    calls: list = []
+    n = _run_dispatch(monkeypatch, UNROUTABLE_TAGGED, fresh, status_calls=calls)
+    assert calls == [], "a no-owner block landed on unconfirmed tags"
+    if unknown:
+        assert len(n.sent) == 1 and "re-read's tags are unreadable" in n.sent[0], n.sent
+    else:
+        assert n.sent == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("assigned_to", "pavo"), ("owner", "someone"),
+])
+def test_missing_assignee_or_owner_on_reread_refuses_the_write(monkeypatch, field, value):
+    """Owner fields get the same missing-key check as tags."""
+    snap = {**UNROUTABLE, field: value}
+    fresh = {k: v for k, v in snap.items() if k != field}
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: fresh)
+    assert asyncio.run(apis._task_status_still(
+        "ent_t", "pending", "no-owner block", expected_ownership=snap)) is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("assigned_to", "operator"), ("owner", "Codex billing session"),
+])
+def test_owner_added_on_reread_refuses_the_write(monkeypatch, field, value):
+    calls: list = []
+    n = _run_dispatch(monkeypatch, UNROUTABLE, {**UNROUTABLE, field: value},
+                      status_calls=calls)
+    assert calls == [] and n.sent == []
+
+
+def test_reason_added_on_reread_refuses_the_write(monkeypatch):
+    calls: list = []
+    n = _run_dispatch(monkeypatch, UNROUTABLE,
+                      {**UNROUTABLE, "blocked_reason": "added during dispatch"},
+                      status_calls=calls)
+    assert calls == [] and n.sent == []
+
+
+def test_unreadable_decision_tags_refuse_the_write(monkeypatch):
+    snap = {**UNROUTABLE, "tags": [None]}
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: dict(snap))
+    assert asyncio.run(apis._task_status_still(
+        "ent_t", "pending", "no-owner block", expected_ownership=snap)) is False
+
+
+@pytest.mark.parametrize("tags", [
+    "not json", "7", '"a"', {"x": 1}, 7, True, ["a", 1], '{"x": 1}',
+])
+@pytest.mark.parametrize("omit_on_reread", [False, True])
+def test_unreadable_decision_tags_alert_without_no_owner_write(
+    monkeypatch, tags, omit_on_reread,
+):
+    snap = {**UNROUTABLE, "tags": tags}
+    fresh = {**UNROUTABLE, "tags": tags}
+    if omit_on_reread:
+        fresh.pop("tags")
+    calls: list = []
+    n = _run_dispatch(monkeypatch, snap, fresh, status_calls=calls)
+    assert calls == []
+    assert len(n.sent) == 1 and "ownership unknown" in n.sent[0]
+    assert "the task's tags are unreadable" in n.sent[0]
+    assert apis._unroutable._seen == {} and apis._unroutable._pending == {}
+
+
+@pytest.mark.parametrize("tags", [None, "", [], '["a"]', ["a"], [""], ["   "]])
+def test_readable_decision_tags_keep_no_owner_write(monkeypatch, tags):
+    snap = {**UNROUTABLE, "tags": tags}
+    calls: list = []
+    n = _run_dispatch(monkeypatch, snap, dict(snap), status_calls=calls)
+    assert [c[1].value for c in calls] == ["blocked"]
+    assert not any("ownership unknown" in message for message in n.sent)
+
+
+def test_unreadable_expected_tags_cannot_be_omitted_on_reread():
+    expected = {**UNROUTABLE, "tags": "not json"}
+    fresh = {k: v for k, v in expected.items() if k != "tags"}
+    assert apis._has_value(expected, "tags")
+    assert apis._ownership_reread_problem(fresh, expected) == "re-read is missing tags"
+
+
+def test_absent_in_both_reads_is_the_no_owner_state_and_still_blocks(monkeypatch):
+    """No ownership field in either read is the recorded no-owner state.
+
+    Refusing here would leave every ownerless task unblocked and unreported.
+    """
+    bare = {"title": "Something with no domain words", "status": "pending"}
+    calls: list = []
+    _run_dispatch(monkeypatch, bare, dict(bare), status_calls=calls)
+    assert [c[1].value for c in calls] == ["blocked"]
+
+
+@pytest.mark.parametrize("status", [{"value": "pending"}, ["pending"], 3])
+def test_unreadable_status_on_reread_refuses_the_no_owner_write(monkeypatch, status):
+    calls: list = []
+    _run_dispatch(monkeypatch, UNROUTABLE, {**UNROUTABLE, "status": status},
+                  status_calls=calls)
+    assert calls == []
 
 
 def test_gate_hold_rereads_after_routing(monkeypatch):

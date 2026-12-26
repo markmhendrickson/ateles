@@ -5,7 +5,7 @@
 
 Which rules a lens reviewing for one kind of failure should select, by the conformance class the matrix assigns each row (`conformance_suite.md#how-the-suite-judges-and-what-a-row-is`). This is an index of row ids and the file each is projected into — the statements themselves are in those files and are not repeated here, so there is one copy of every rule in this directory.
 
-## Class M — 393 rules
+## Class M — 394 rules
 
 - [`adapters.md`](adapters.md) — AD-1, AD-2, AD-3, AD-4, AD-5, AD-6, AD-7, AD-8, AD-8a, AD-9, AD-10, AD-11, AD-12, AD-13, AD-14, AD-15, AD-16, AD-17, AD-18, AD-19, AD-20, AD-21, AD-22, AD-23, AD-24, AD-25, AD-26, AD-27, AD-28, AD-29, AD-30, AD-31, AD-32, AD-33, AD-34, AD-36, AD-37, AD-38, AD-39, AD-40, AD-41, AD-42
 
@@ -31,7 +31,7 @@ Which rules a lens reviewing for one kind of failure should select, by the confo
 
 - [`planning_model.md`](planning_model.md) — PM-1, PM-2, PM-3, PM-4, PM-5, PM-6, PM-7, PM-8, PM-9, PM-10, PM-11, PM-13, PM-14, PM-15, PM-16, PM-17
 
-- [`principles.md`](principles.md) — PR-1, PR-2, PR-3, PR-4, PR-5, PR-6, PR-7, PR-8, PR-9, PR-10, PR-11
+- [`principles.md`](principles.md) — PR-1, PR-2, PR-3, PR-4, PR-5, PR-6, PR-7, PR-8, PR-9, PR-9a, PR-10, PR-11
 
 - [`telegram.md`](telegram.md) — TG-1, TG-2, TG-3, TG-4, TG-5, TG-6, TG-7, TG-8, TG-9, TG-10, TG-11, TG-12, TG-12a, TG-13, TG-14, TG-15, TG-16
 

@@ -116,6 +116,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -311,6 +312,7 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     supersede_checkpoint,
 )
 from lib.daemon_runtime.task_lifecycle import (  # noqa: E402
+    CompletionOutcome,
     TaskStatus,
     complete_task_with_result,
     is_terminal,
@@ -548,7 +550,7 @@ def _confidence_is_explicit(snapshot: dict) -> bool:
         return False
     try:
         float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return True
 
@@ -570,7 +572,7 @@ def _read_confidence(snapshot: dict) -> float:
     raw = snapshot.get("confidence", snapshot.get("confidence_score"))
     try:
         return max(0.0, min(1.0, float(raw)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -693,6 +695,7 @@ import github_gateway  # noqa: E402
 import audit_queue  # noqa: E402
 
 import build_delivery  # noqa: E402
+import fly_queue_report  # noqa: E402
 import cloud_only  # noqa: E402
 import model_tiering  # noqa: E402
 import producer_confidence  # noqa: E402
@@ -908,6 +911,30 @@ def _correction_not_started(skill: str, reason: str):
     return SkillResult(skill, False, None, "", "", error=reason,
                        fly_delivery_not_launched=True, fly_delivery_cleanup="not_reserved")
 
+_ignored_claude_pin_warned: dict[str, None] = {}
+_IGNORED_CLAUDE_PIN_WARNING_LIMIT = 1024
+
+
+_IGNORED_CLAUDE_PIN_MESSAGES = {
+    "missing": "no claude-reason tag",
+    "empty": "empty claude-reason tag",
+    "duplicate": "duplicate claude-reason tags",
+    "overlong": "claude-reason tag exceeds 200 characters",
+    "invalid_characters": "claude-reason tag contains invalid characters",
+}
+
+
+def _warn_ignored_claude_pin(task_id: str, category: str) -> None:
+    if task_id in _ignored_claude_pin_warned:
+        return
+    if len(_ignored_claude_pin_warned) >= _IGNORED_CLAUDE_PIN_WARNING_LIMIT:
+        _ignored_claude_pin_warned.pop(next(iter(_ignored_claude_pin_warned)))
+    _ignored_claude_pin_warned[task_id] = None
+    log.warning("[%s] task %s: claude pin ignored (%s): %s",
+                DAEMON_NAME, task_id, category,
+                _IGNORED_CLAUDE_PIN_MESSAGES[category])
+
+
 async def _spawn_harness_skill(
     skill: str,
     entity_id: str,
@@ -962,11 +989,23 @@ async def _spawn_harness_skill(
 
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch
-    # goes through. A pin that cannot be honoured as written refuses before any
-    # effect, never runs unpinned.
+    # goes through. Other pins that cannot be honoured refuse before any effect.
+    # A Claude pin without one valid reason is treated as unpinned only after
+    # the task is confirmed eligible for provider pins. Configured rotation
+    # may still select Claude.
+    ignored_claude_pin: str | None = None
+
+    def mark_ignored_claude_pin(category: str) -> None:
+        nonlocal ignored_claude_pin
+        ignored_claude_pin = category
+
     try:
-        pin = task_provider_pin(snapshot.get("tags"))
-        if pin and not build_delivery.is_delivery_dispatch(skill, action_class):
+        pin = task_provider_pin(
+            snapshot.get("tags"),
+            on_ignored_claude=mark_ignored_claude_pin,
+        )
+        if (pin or ignored_claude_pin) and not build_delivery.is_delivery_dispatch(
+                skill, action_class):
             raise ProviderPinRefused(
                 "a harness provider pin is supported only on a PR-delivery task")
     except ProviderPinRefused as exc:
@@ -975,6 +1014,8 @@ async def _spawn_harness_skill(
         if snapshot.get("task_type") == "existing_pr_correction":
             return _correction_not_started(skill, reason)
         return SkillResult(skill, False, None, "", "", error=reason)
+    if ignored_claude_pin:
+        _warn_ignored_claude_pin(entity_id, ignored_claude_pin)
     # Passed to every run_skill call below, only when the task pins a provider.
     pinned: dict[str, str] = {"required_provider": pin} if pin else {}
 
@@ -1125,7 +1166,19 @@ def _fly_run_state(snapshot: dict, entity_id: str) -> tuple[bool | None, str]:
     """``(in_flight, unowned_key)``: ``in_flight`` as ``_fly_run_in_flight``
     returns it, and, when it is None because of a live receipt that records no
     task id, that receipt's stored key (else ``""``). The key is only for the
-    refusal's wording; the receipt's contents are never logged."""
+    refusal's wording; the receipt's contents are never logged. Any failure to
+    derive the key or read the ledger and its receipts is unknown (None), never
+    raised: every caller refuses on unknown."""
+    try:
+        return _read_fly_run_state(snapshot, entity_id)
+    except Exception as exc:  # noqa: BLE001 — unreadable is unknown, and callers refuse
+        log.warning(f"[{DAEMON_NAME}] Fly ledger state for {entity_id} could not be read "
+                    f"({type(exc).__name__}) — treating a run in flight as unknown")
+        return None, ""
+
+
+def _read_fly_run_state(snapshot: dict, entity_id: str) -> tuple[bool | None, str]:
+    """``_fly_run_state`` without its guard: may raise on a malformed ledger."""
     import fly_runner
 
     key = _fly_receipt_key(snapshot, entity_id)
@@ -1210,37 +1263,253 @@ def _fly_run_refuses_dispatch(snapshot: dict, entity_id: str, trigger: str) -> b
     """True when a task must not be dispatched because a Fly run is in flight
     for it, or that is unknown (the ledger could not be read, or a live receipt
     records no task id). Logs why, naming such a receipt by its key only."""
-    in_flight, unowned_key = _fly_run_state(snapshot, entity_id)
-    if in_flight is False:
+    why = _fly_run_refusal_reason(snapshot, entity_id)
+    if not why:
         return False
-    if in_flight is None and unowned_key:
-        why = (f"a live Fly receipt with no task id ({unowned_key!r}) could be this task's "
-               "run, so whether a run is in flight for it is unknown")
-    elif in_flight is None:
-        why = "the Fly ledger could not be read, so whether a run is in flight is unknown"
-    elif _fly_receipt_names_other_task(snapshot, entity_id) and _fly_run_held_by_other_task(
-            snapshot, entity_id) is None:
-        why = ("a Fly run is in flight on this task's delivery key, but its receipt names "
-               "another task and that task's build claim is unavailable, so whose run it "
-               "is is uncertain")
-    else:
-        why = "a Fly run is in flight for this task"
     log.warning(f"[{DAEMON_NAME}] {trigger} for {entity_id}: {why} — not routing")
     return True
+
+
+def _fly_run_refusal_reason(snapshot: dict, entity_id: str) -> str:
+    """Why ``_fly_run_refuses_dispatch`` refuses this task, or "" when it does not.
+    Never raises: a failure while deciding is a refusal on an unknown state."""
+    in_flight, unowned_key = _fly_run_state(snapshot, entity_id)
+    if in_flight is False:
+        return ""
+    uncertain = ("a Fly run is in flight on this task's delivery key, but its receipt names "
+                 "another task and that task's build claim is unavailable, so whose run it "
+                 "is is uncertain")
+    if in_flight is None and unowned_key:
+        return (f"a live Fly receipt with no task id ({unowned_key!r}) could be this task's "
+                "run, so whether a run is in flight for it is unknown")
+    if in_flight is None:
+        return "the Fly ledger could not be read, so whether a run is in flight is unknown"
+    try:
+        other_owner = (_fly_receipt_names_other_task(snapshot, entity_id)
+                       and _fly_run_held_by_other_task(snapshot, entity_id) is None)
+    except Exception as exc:  # noqa: BLE001 — wording only; the refusal stands
+        log.warning(f"[{DAEMON_NAME}] owner of the Fly run in flight for {entity_id} could "
+                    f"not be read ({type(exc).__name__})")
+        return uncertain
+    return uncertain if other_owner else "a Fly run is in flight for this task"
+
+
+def _fly_live_receipt_names_task(entity_id: str) -> bool | None:
+    """Whether a live Fly receipt records this task as its own (``task_id`` or a
+    ``#task:<id>`` key). None (unknown) when the ledger cannot be read, when it
+    or any receipt in it is malformed (a receipt that is not a mapping, or a
+    ``status``, ``run_id`` or ``task_id`` that is present and not a string), or
+    when reading it fails in any other way. Never raises."""
+    try:
+        return _read_live_receipt_names_task(entity_id)
+    except Exception as exc:  # noqa: BLE001 — unreadable is unknown, never raised
+        log.warning(f"[{DAEMON_NAME}] Fly ledger receipts for {entity_id} could not be read "
+                    f"({type(exc).__name__}) — whether it has a live run is unknown")
+        return None
+
+
+def _read_live_receipt_names_task(entity_id: str) -> bool | None:
+    """``_fly_live_receipt_names_task`` without its guard: may raise."""
+    import fly_runner
+
+    try:
+        doc = build_delivery._delivery_ledger().snapshot()
+    except (OSError, fly_runner.FlyLedgerError):
+        return None
+    receipts = doc.get("deliveries", {}) if isinstance(doc, dict) else None
+    in_flight = doc.get("in_flight", {}) if isinstance(doc, dict) else None
+    if not isinstance(receipts, dict) or not isinstance(in_flight, dict):
+        log.warning(f"[{DAEMON_NAME}] Fly ledger for {entity_id} is malformed — whether it "
+                    "has a live run is unknown")
+        return None
+    task_id = str(entity_id).strip()
+    for stored, entry in receipts.items():
+        if not isinstance(stored, str) or not isinstance(entry, dict) or any(
+                entry.get(field) is not None and not isinstance(entry.get(field), str)
+                for field in ("status", "run_id", "task_id")):
+            log.warning(f"[{DAEMON_NAME}] a Fly receipt is malformed — whether {entity_id} "
+                        "has a live run is unknown")
+            return None
+        run_id = entry.get("run_id")
+        live = entry.get("status") == "launching" or bool(run_id and run_id in in_flight)
+        if live and task_id and ((entry.get("task_id") or "").strip() == task_id
+                                 or stored.strip().endswith(f"#task:{task_id}")):
+            return True
+    return False
+
+
+# Conflicts tolerated while the task still reads awaiting_approval (an unrelated
+# field edit landed between the read and the write); each attempt re-reads first.
+_HOLD_WRITE_ATTEMPTS = 3
+
+
+def _hold_refused_release(entity_id: str, why: str, trigger: str, notifier,
+                          release_key: str | None = None) -> None:
+    """``_write_refused_release_hold``, guarded: it runs after the checkpoint is
+    consumed, so nothing it raises may escape. A failure is logged and noticed
+    with the refusal, since the task may still read awaiting_approval."""
+    try:
+        _write_refused_release_hold(entity_id, why, trigger, notifier, release_key)
+    except Exception as exc:  # noqa: BLE001 — the release is held or noticed, never dropped
+        log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: writing the hold "
+                    f"failed ({type(exc).__name__})")
+        try:
+            notifier.send(
+                f"{entity_id}: approved release not started: {why}. Writing the BLOCKED hold "
+                f"failed ({type(exc).__name__}); the task may still read awaiting_approval "
+                "behind a consumed checkpoint. Reconcile the record.",
+                priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+            )
+        except Exception as send_exc:  # noqa: BLE001 — the log above is the remaining record
+            log.error(f"[{DAEMON_NAME}] refused release of {entity_id}: the notice could not "
+                      f"be sent ({type(send_exc).__name__})")
+
+
+def _write_refused_release_hold(entity_id: str, why: str, trigger: str, notifier,
+                                release_key: str | None = None) -> None:
+    """An approved release that the Fly in-flight check refused must not leave
+    the task at ``awaiting_approval`` behind a checkpoint that is already
+    approved and consumed: nothing would ever release it again, and nothing on
+    the task says why (16 Dec 2026). Write it BLOCKED with the reason and how
+    to retry. Nothing is launched and no delivery receipt is reserved here.
+
+    ``why`` is the reason the caller refused on, from that ONE evaluation: it is
+    not recomputed here, so a run that settles after the refusal cannot leave
+    the refused release written nowhere (the task stranded at awaiting_approval).
+
+    The task is re-read with its version immediately before the write, and the
+    write is CONDITIONAL on that version: only a task still at
+    ``awaiting_approval`` is written, and one that moved on (done, executing,
+    anything) in between is refused by Neotoma and left as it is. Never written
+    either: a task whose own run a live receipt names (that run is this task's,
+    and its outcome writes the task). The reason is then written conditionally
+    too, retried up to ``_HOLD_WRITE_ATTEMPTS`` times: a status write that
+    returned no version, or a reason write that failed or conflicted, re-reads
+    the task and writes only while it is still BLOCKED with the reason it had
+    before (never over a newer state). Both writes are read back; a failed
+    read-back, an unreadable task or a write that did not land is logged and
+    reported with the state that actually persisted."""
+    own = _fly_live_receipt_names_task(entity_id)
+    if own is True:
+        return
+    # With an unreadable ledger whether this task has a run cannot be told, so
+    # the reason does not claim that nothing ran.
+    known = ("Nothing was launched for this task by this release and no Fly delivery "
+             "was reserved for it." if own is False else
+             "This release launched nothing; whether any earlier Fly run of this task "
+             "exists is unknown until the ledger reads, and a retry is refused until then.")
+    reason = (
+        f"approved release not started: {why}. {known} To retry once that run has settled (or "
+        f"its receipt is cleared with {build_delivery.FLY_RECEIPT_COMMAND}): set this "
+        "task back to awaiting_approval, file a fresh checkpoint with "
+        f"python3 execution/daemons/apis/reissue_held_checkpoints.py --task {entity_id} "
+        "--apply, and approve it. A delivery already recorded for this task still "
+        "refuses the retry."
+    )
+    # Per release, as the dispatcher's own writes: a refusal of a later
+    # approval must not be dropped as a replay of this one.
+    suffix = f"{trigger}-{release_key}-fly-refused" if release_key else f"{trigger}-fly-refused"
+    unwritten = (f"{entity_id}: {reason} The BLOCKED write did not land ({{}}); the task "
+                 "may still read awaiting_approval behind a consumed checkpoint. Reconcile "
+                 "the record.")
+    write = None
+    for attempt in range(_HOLD_WRITE_ATTEMPTS):
+        try:
+            fresh, version = fetch_task_snapshot_and_version(entity_id)
+        except Exception:  # noqa: BLE001 — cannot tell what the task is: write nothing
+            fresh, version = None, None
+        if not isinstance(fresh, dict) or not version:
+            notifier.send(unwritten.format("the task could not be read with its version"),
+                          priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+            return
+        status = normalize_status(fresh.get("status"))
+        if status != TaskStatus.AWAITING_APPROVAL.value:
+            log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task now reads "
+                        f"{status or 'no status'!r}, not awaiting_approval — not writing BLOCKED over it")
+            return
+        write = set_task_field_if_version(
+            entity_id, "status", TaskStatus.BLOCKED.value, expected_version=version,
+            handler=DAEMON_NAME, key_suffix=suffix + (f"-retry{attempt}" if attempt else ""),
+        )
+        if not write.conflict:
+            break
+        log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task changed under "
+                    "the BLOCKED write — re-reading")
+    if write is None or not write.ok:
+        notifier.send(unwritten.format("the task kept changing under it" if write is not None
+                                       and write.conflict else "the status write failed"),
+                      priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+        return
+    # The reason is conditioned on the version the status write left, so it
+    # never lands on a task someone else moved after that write. When no
+    # version came back, or the reason write failed or conflicted, the task is
+    # re-read and the reason is written against that fresh version only while
+    # the task is still in the state this code set: BLOCKED, with the reason it
+    # read before the status write (or this reason already). Anything newer is
+    # left as it is.
+    prior_reason = fresh.get("blocked_reason") or ""
+    version = write.version
+    for attempt in range(_HOLD_WRITE_ATTEMPTS):
+        if not version:
+            try:
+                now, version = fetch_task_snapshot_and_version(entity_id)
+            except Exception:  # noqa: BLE001 — unreadable: the read-back below reports
+                now, version = None, None
+            if not isinstance(now, dict) or not version:
+                break
+            current = now.get("blocked_reason") or ""
+            if current == reason and normalize_status(now.get("status")) == TaskStatus.BLOCKED.value:
+                break
+            if (normalize_status(now.get("status")) != TaskStatus.BLOCKED.value
+                    or current != prior_reason):
+                log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the task changed "
+                            "after the BLOCKED write — not writing its reason over a newer state")
+                break
+        reason_write = set_task_field_if_version(
+            entity_id, "blocked_reason", reason, expected_version=version,
+            handler=DAEMON_NAME, key_suffix=suffix + (f"-retry{attempt}" if attempt else ""),
+        )
+        if reason_write.ok:
+            break
+        version = None  # conflict or failure: re-read before any further write
+    saved = None
+    try:
+        saved = fetch_task_snapshot(entity_id)
+        held = (isinstance(saved, dict)
+                and normalize_status(saved.get("status")) == TaskStatus.BLOCKED.value
+                and saved.get("blocked_reason") == reason)
+    except Exception:  # noqa: BLE001 — an unread write is reported, never assumed
+        held = False
+    if held:
+        notifier.send(f"{entity_id}: {reason}",
+                      priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME)
+        return
+    if isinstance(saved, dict):
+        persisted = (f"the task reads status {normalize_status(saved.get('status')) or 'none'!r} "
+                     f"with blocked_reason {(saved.get('blocked_reason') or 'unset')!r}")
+    else:
+        persisted = "the task could not be read back, so what persisted is unknown"
+    log.warning(f"[{DAEMON_NAME}] refused release of {entity_id}: the hold with its reason "
+                f"did not read back; {persisted}")
+    notifier.send(
+        f"{entity_id}: {reason} The BLOCKED hold with this reason could not be read back; "
+        f"{persisted}. Reconcile the record.",
+        priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
+    )
 
 
 def _fly_receipt_names_other_task(snapshot: dict, entity_id: str) -> bool:
     """Whether the receipt on this task's delivery key records a different
     task's id. Only chooses warning wording; False when it cannot tell."""
-    key = _fly_receipt_key(snapshot, entity_id)
-    if not key:
-        return False
     try:
+        key = _fly_receipt_key(snapshot, entity_id)
+        if not key:
+            return False
         receipts = build_delivery._delivery_ledger().snapshot().get("deliveries", {})
         entry = build_delivery._receipt_for(build_delivery.canonical_key(key), receipts)
+        owner = str((entry or {}).get("task_id") or "").strip()
     except Exception:  # noqa: BLE001 — wording only; never changes the refusal
         return False
-    owner = str((entry or {}).get("task_id") or "").strip()
     return bool(owner) and owner != str(entity_id).strip()
 
 
@@ -1424,7 +1693,7 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                 skill, fly_prompt, role=role or skill, task_entity_id=entity_id,
                 agent_session_id=run_agent_session_id or "", notifier=notifier,
                 action_class=action_class, repository=repository, runner="fly",
-                fly_delivery=plan.spec(), **extra,
+                fly_delivery=plan.spec(), queue_task_snapshot=task_snapshot, **extra,
             )  # fmt: skip
 
         refusals: list[str] = []
@@ -2397,6 +2666,483 @@ async def _redispatch_deferred(
 # the dispatch already running (an event can arrive while the sweep runs).
 _tasks_in_dispatch: dict[str, int] = {}
 
+# Executing-task recovery after a restart or network loss. A task left
+# EXECUTING whose Fly run for exactly this task has settled in the ledger has
+# exactly two outcomes: it is marked done only on a receipt that proves its
+# delivery (a read-back pull request, or a pushed branch whose ref GitHub reads
+# back with the recorded commit), and otherwise it is blocked as needing
+# reconciliation, with the evidence that was read written into its reason.
+# Recovery never routes a task for another run: a retry would need a ledger
+# transition that keeps the settled receipt as evidence and reserves a new
+# attempt, which this code does not have; automatic retry and that transition
+# are deferred to markmhendrickson/ateles#1967. A task with no settled, owned receipt
+# is left alone and reported. Every status write is conditioned on the version
+# read with the expected status, so a task another worker moved meanwhile is
+# never overwritten, and a terminal task is never written at all.
+_RECOVERY_INTERVAL_S = 300
+# [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
+_RECOVERY_RECONCILE_NOTE = (
+    "Fly run {run_id} settled without proof that the branch was delivered "
+    "(receipt: {status}; commit recorded: {commit}; {evidence}; branch read-back: "
+    "{readback}). Check the remote branch and the delivery receipt, then reconcile "
+    "the task or file it again.")
+
+# Every task field the evidence decision in ``_recover_one`` reads: routing
+# (repository, assignee, owner, action type, tags and the text tags are
+# inferred from), correction placement (task type, pull request, head, the
+# context carrying its branch) and issue identifiers. A recovery write is
+# refused when any of them reads differently at write time than when the
+# receipt was judged, so an old receipt never settles a changed task.
+_RECOVERY_EVIDENCE_FIELDS = (
+    "repo", "dispatch_repo", "github_repo", "repository", "assigned_to", "owner",
+    "action_type", "tags", "task_type", "pr_number", "head_sha", "context",
+    "issue_number", "title", "description", "body")
+
+
+class _RecoveryEvidenceChanged(Exception):
+    """A field the evidence decision used changed before the recovery write."""
+
+
+def _recovery_evidence(snapshot: dict) -> dict:
+    """The evidence-bearing fields of ``snapshot``, as read (absence is ``None``)."""
+    return {field: copy.deepcopy(snapshot.get(field)) for field in _RECOVERY_EVIDENCE_FIELDS}
+
+# The outcome identity of the last recovery notice this process delivered:
+# the sorted (task id, outcome kind) pairs behind it, never its text, so two
+# different tasks with equal counts each get a notice while an unchanged
+# outcome set is not re-sent every pass. Recorded only after Notifier.send
+# returned a truthy result; a failed or raising send leaves it as it was, so
+# the next pass retries.
+_last_recovery_notice: list[tuple] = [()]
+
+
+def _conditional_recovery_write(task_id: str, expected_status: str,
+                                writes: list[tuple[str, str]], key_suffix: str,
+                                *, evidence: dict) -> CompletionOutcome:
+    """Write ``writes`` only while the task still reads ``expected_status``
+    and every field in ``evidence`` (``_recovery_evidence`` of the snapshot the
+    decision was made on) still holds the value it had then.
+
+    A changed evidence field raises ``_RecoveryEvidenceChanged`` before any
+    write, so the caller can name the task as changed.
+
+    ``writes`` ends with exactly one ``status`` write; every field before it
+    is a companion (``result``, ``blocked_reason``). The order is the one
+    ``complete_task_with_result`` keeps for ``done`` (companions read back
+    BEFORE the status is written), with every write also version-conditioned:
+
+    1. each companion is written, conditioned on the version the previous
+       write returned (the first on the version read with the expected status);
+    2. the task is read back: it must still read ``expected_status``, its
+       version must be the one the last companion write returned, the evidence
+       must be unchanged, and every companion must hold the value written;
+    3. only then is the status written, conditioned on the version read in 2;
+    4. the task is read back again and the status and every companion checked.
+
+    A write reported successful is not proof that it persisted, so a failure
+    at 2 writes no status: the task keeps its status and the outcome is
+    unknown. A committed write that returns no version stops the sequence. A
+    terminal or unreadable task is never written. The outcome is truthy only
+    when 4 shows every written value; ``stage`` names the first step that did
+    not hold, and a ``status_readback`` failure carries the observed values.
+    """
+    if is_terminal(expected_status):
+        return CompletionOutcome(False, "refused", "expected status is terminal")
+    if not writes or writes[-1][0] != "status" or any(
+            field == "status" for field, _ in writes[:-1]):
+        return CompletionOutcome(False, "refused", "status must be the single last write")
+    companions, status_value = writes[:-1], writes[-1][1]
+    try:
+        snap, version = fetch_task_snapshot_and_version(task_id)
+    except Exception:  # noqa: BLE001 — unreadable: write nothing
+        return CompletionOutcome(False, "refused", "task unreadable")
+    if (not isinstance(snap, dict) or not version
+            or normalize_status(snap.get("status")) != expected_status):
+        return CompletionOutcome(False, "refused", "task no longer reads as expected")
+    if not isinstance(evidence, dict) or not evidence:
+        # No recorded evidence: nothing to bind the write to.
+        return CompletionOutcome(False, "refused", "no evidence recorded")
+    changed = sorted(field for field, value in evidence.items() if snap.get(field) != value)
+    if changed:
+        log.warning("[%s] recovery write on %s refused: %s changed since the receipt "
+                    "was judged", DAEMON_NAME, task_id, ", ".join(changed))
+        raise _RecoveryEvidenceChanged(task_id)
+
+    def write(field: str, value: str, expected: str) -> str | None:
+        """The version the committed write returned, or None (stop)."""
+        outcome = set_task_field_if_version(
+            task_id, field, value, expected_version=expected, handler=DAEMON_NAME,
+            key_suffix=f"{key_suffix}-{field}")
+        if not outcome.ok:
+            log.warning("[%s] recovery write of %s to %s refused or failed (conflict=%s)",
+                        DAEMON_NAME, field, task_id, outcome.conflict)
+            return None
+        if not outcome.version:
+            log.warning("[%s] recovery write on %s stopped: a committed write "
+                        "returned no version", DAEMON_NAME, task_id)
+            return None
+        return outcome.version
+
+    def unwritten(held: dict) -> list[str]:
+        return [field for field, value in companions if (held.get(field) or "") != value]
+
+    # 1. Companions, each conditioned on the version the previous one returned.
+    for field, value in companions:
+        version = write(field, value, version)
+        if version is None:
+            return CompletionOutcome(False, "companion_write", f"{field} write not accepted")
+    # 2. Companions read back before any status write.
+    try:
+        fresh, read_version = fetch_task_snapshot_and_version(task_id)
+    except Exception:  # noqa: BLE001
+        fresh, read_version = None, None
+    if not isinstance(fresh, dict):
+        return CompletionOutcome(False, "companion_readback", "task unreadable")
+    problems = unwritten(fresh)
+    if normalize_status(fresh.get("status")) != expected_status:
+        problems.append("status")
+    if read_version != version:
+        problems.append("version")
+    problems += sorted(field for field, value in evidence.items()
+                       if fresh.get(field) != value)
+    if problems:
+        log.warning("[%s] recovery on %s: no status written; %s did not read back "
+                    "as expected", DAEMON_NAME, task_id, ", ".join(problems))
+        return CompletionOutcome(False, "companion_readback",
+                                 "did not read back: " + ", ".join(problems))
+    # 3. Status, conditioned on the version the read-back returned.
+    if write("status", status_value, read_version) is None:
+        return CompletionOutcome(False, "status_write", "status write not accepted")
+    # 4. Status and every companion read back.
+    try:
+        final = fetch_task_snapshot(task_id)
+    except Exception:  # noqa: BLE001
+        final = None
+    if not isinstance(final, dict):
+        return CompletionOutcome(False, "status_readback", "observed: task unreadable")
+    observed = normalize_status(final.get("status"))
+    missing = unwritten(final)
+    if observed != status_value or missing:
+        detail = f"observed: status={observed!r}" + "".join(
+            f", {field}={_clip_observed(final.get(field))}" for field in missing)
+        log.warning("[%s] recovery on %s: the %s status did not read back (%s)",
+                    DAEMON_NAME, task_id, status_value, detail)
+        return CompletionOutcome(False, "status_readback", detail)
+    return CompletionOutcome(True, "done")
+
+
+def _clip_observed(value: object, limit: int = 80) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _full_sha(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 40
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _commit_recorded(receipt: dict) -> str:
+    """``yes``, ``no`` or ``unknown``, as ``_recorded_commit_evidence`` judges it."""
+    evidence = _recorded_commit_evidence(receipt)
+    return ("unknown" if evidence.startswith("commit unknown")
+            else "no" if evidence == "no commit recorded" else "yes")
+
+
+def _recorded_commit_evidence(receipt: dict) -> str:
+    """What the receipt proves about a commit. Only a present ``commit`` field
+    holding the empty value the ledger writes (None or "") is a recorded "no
+    commit"; an absent field or any other value is not proof of either."""
+    if "commit" not in receipt:
+        return "commit unknown (the receipt has no commit field)"
+    commit = receipt["commit"]
+    if commit in (None, ""):
+        return "no commit recorded"
+    if _full_sha(commit):
+        return f"commit {commit} recorded"
+    return "commit unknown (the receipt's commit field is malformed)"
+
+
+async def _block_for_reconciliation(task_id: str, run_id: str, status: str,
+                                    receipt: dict, branch_readback: str,
+                                    evidence: dict) -> CompletionOutcome:
+    """Block an executing task whose settled run did not prove its delivery,
+    recording the evidence that was read. Conditional on ``executing`` and on
+    ``evidence`` being unchanged."""
+    reason = _RECOVERY_RECONCILE_NOTE.format(
+        run_id=run_id, status=status, commit=_commit_recorded(receipt),
+        evidence=_recorded_commit_evidence(receipt), readback=branch_readback)
+    return await asyncio.to_thread(
+        _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
+        [("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
+        f"recovery-reconcile-{run_id}", evidence=evidence)
+
+
+def _task_receipts(doc: dict, task_id: str) -> list[tuple[str, dict]]:
+    """All delivery receipts whose key or ``task_id`` names this task.
+
+    Either identifier is enough to be FOUND; only ``_receipt_owned`` makes
+    one PROOF.
+    """
+    return [(key, entry) for key, entry in doc["deliveries"].items()
+            if (isinstance(entry, dict) and entry.get("task_id") == task_id)
+            or str(key).endswith(f"{build_delivery._TASK_KEY_MARK}{task_id}")]
+
+
+def _receipt_owned(key: str, entry: dict, task_id: str, snapshot: dict) -> bool:
+    """A receipt is this task's only when every identifier it records agrees.
+
+    Its ``task_id`` must be exactly the task, and its key must be exactly the
+    key the spawn derives for this task (which carries the task's repository
+    and, for a correction, its pull request). A missing, malformed or
+    disagreeing identifier is not proof of anything. A task that declares
+    correction placement which does not validate is never matched: the
+    spawn-side key derivation falls back to an issue key there, which is not
+    this task's placement.
+    """
+    if not isinstance(entry, dict) or entry.get("task_id") != task_id:
+        return False
+    if _declared_placement_invalid(snapshot):
+        log.warning("[%s] %s declares correction placement that does not validate; "
+                    "its receipt is not proof", DAEMON_NAME, task_id)
+        return False
+    try:
+        expected = _fly_receipt_key(snapshot, task_id)
+        return bool(expected) and (build_delivery.canonical_key(str(key))
+                                   == build_delivery.canonical_key(expected))
+    except Exception:  # noqa: BLE001 — underivable key: not proof
+        return False
+
+
+def _declared_placement_invalid(snapshot: dict) -> bool:
+    """True when the task declares existing-PR correction placement (its task
+    type, or a present ``pr_number`` or ``head_sha``) and that placement does
+    not validate, or validity cannot be judged."""
+    if not (snapshot.get("task_type") == "existing_pr_correction"
+            or any(snapshot.get(k) is not None for k in ("pr_number", "head_sha"))):
+        return False
+    try:
+        return build_delivery.existing_pr_target(
+            snapshot, _dispatch_repo_from_snapshot(snapshot)) is None
+    except Exception:  # noqa: BLE001 — malformed or unjudgeable placement
+        return True
+
+
+async def _recover_one(task_id: str, doc: dict) -> str:
+    """Judge one listed executing task: ``done`` (delivery proven), ``blocked``
+    (settled without proof; needs reconciliation), ``skipped`` (not recovery's),
+    ``changed`` (an evidence field changed before the write; left alone),
+    ``failed`` (a status was written but did not read back with its result or
+    reason) or ``unknown`` (no status written)."""
+    try:
+        return await _judge_recovery(task_id, doc)
+    except _RecoveryEvidenceChanged:
+        return "changed"
+
+
+async def _judge_recovery(task_id: str, doc: dict) -> str:
+    """``_recover_one`` without the changed-evidence translation."""
+    import fly_runner
+
+    try:
+        fresh = await asyncio.to_thread(fetch_task_snapshot, task_id)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if (not isinstance(fresh, dict)
+            or normalize_status(fresh.get("status")) != TaskStatus.EXECUTING.value):
+        return "unknown"
+    try:
+        skill = _resolve_skill(_routing_tags(fresh),
+                               assigned_to=_canonical_assignee(fresh.get("assigned_to")),
+                               owner=fresh.get("owner"))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if skill not in set(_DOMAIN_ROUTES.values()):
+        return "skipped"
+    evidence = _recovery_evidence(fresh)
+    receipts = _task_receipts(doc, task_id)
+    # No receipt is not evidence that a run never started, and two receipts
+    # cannot be told apart: both are unknown.
+    if len(receipts) != 1:
+        return "unknown"
+    key, receipt = receipts[0]
+    if not _receipt_owned(key, receipt, task_id, fresh):
+        log.warning("[%s] receipt for %s has disagreeing identifiers; left as unknown",
+                    DAEMON_NAME, task_id)
+        return "unknown"
+    run_id = receipt.get("run_id")
+    if not _exact_text(run_id):
+        return "unknown"
+    if run_id in doc["in_flight"]:
+        # A reservation still in flight is a run whose settlement the reaper
+        # has not confirmed. A dead dispatcher owner proves the process ended,
+        # not that its Fly machine stopped, so the task stays executing.
+        try:
+            entry = doc["in_flight"][run_id]
+            owner = doc["owners"].get(entry.get("owner"))
+            dead = fly_runner.owner_provably_dead(owner)
+        except Exception:  # noqa: BLE001
+            return "unknown"
+        return "unknown" if dead else "skipped"
+    # Only a settled status is judged; a missing, unsettled or unrecognized
+    # one may belong to a run whose effects are still landing.
+    status = receipt.get("status")
+    if not (isinstance(status, str) and status in build_delivery._SETTLED_RECEIPT_STATUSES):
+        return "unknown"
+    repo = _dispatch_repo_from_snapshot(fresh)
+    pr_number = receipt.get("pr_number")
+    expected_url = (f"https://github.com/{repo}/pull/{pr_number}"
+                    if _well_formed_repository(repo) and type(pr_number) is int
+                    and pr_number > 0 else "")
+    if (status in {"opened", "updated"} and expected_url
+            and receipt.get("pr_url") == expected_url and receipt.get("readback") == "passed"):
+        done = await asyncio.to_thread(
+            _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
+            [("result", expected_url), ("blocked_reason", ""),
+             ("status", TaskStatus.DONE.value)], f"recovery-delivered-{run_id}",
+            evidence=evidence)
+        return _recovery_kind(done, "done")
+    branch_readback = "not performed (the receipt does not report a pushed branch)"
+    branch, commit = receipt.get("branch"), receipt.get("commit")
+    if status == "pr_failed":
+        if not (_exact_text(branch) and _full_sha(commit)):
+            branch_readback = "not performed (branch or commit absent or malformed)"
+        else:
+            from lib import github_app_token
+            from lib.daemon_runtime.artifact_resolver import read_back_delivered_branch
+            verified = await asyncio.to_thread(
+                read_back_delivered_branch, repo=repo, branch=branch, commit=commit,
+                token_provider=lambda target: github_app_token.identity_token("pr_opener", target))
+            if verified is True:
+                done = await asyncio.to_thread(
+                    _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
+                    [("result", f"https://github.com/{repo}/commit/{commit}"),
+                     ("blocked_reason", ""), ("status", TaskStatus.DONE.value)],
+                    f"recovery-branch-{run_id}", evidence=evidence)
+                return _recovery_kind(done, "done")
+            branch_readback = f"not proven (refs/heads/{branch} at {commit} was not read back)"
+    return _recovery_kind(await _block_for_reconciliation(
+        task_id, run_id, status, receipt, branch_readback, evidence), "blocked")
+
+
+def _recovery_kind(outcome: CompletionOutcome, success: str) -> str:
+    """``success`` when the write read back; ``failed`` when the status was
+    written but did not read back with its companions; otherwise ``unknown``
+    (no status was written, or a write was refused)."""
+    if outcome:
+        return success
+    return "failed" if outcome.stage == "status_readback" else "unknown"
+
+
+def _recovery_notice(notifier: Notifier, outcome: tuple, message: str) -> None:
+    """Send ``message`` once per changed ``outcome`` (sorted task/kind pairs).
+
+    The outcome is recorded as sent only when ``Notifier.send`` returned a
+    truthy result. A False return or an exception leaves the record unchanged
+    so the next pass retries; neither stops the recovery pass.
+    """
+    if outcome == _last_recovery_notice[0]:
+        return
+    try:
+        delivered = notifier.send(message, priority=Priority.WARN, handler=DAEMON_NAME)
+    except Exception as exc:  # noqa: BLE001 — a notice must never stop the pass
+        log.error("[%s] executing-task recovery notice failed (%s)", DAEMON_NAME,
+                  type(exc).__name__)
+        return
+    if delivered:
+        _last_recovery_notice[0] = outcome
+
+
+async def recover_stranded_tasks(notifier: Notifier) -> dict:
+    """Read all executing tasks and the Fly ledger; recover only proven runs.
+
+    Never launches a child or writes to Fly. An unreadable inventory or ledger,
+    or a ledger section present with the wrong type, is unknown, not an empty
+    set of runs: nothing is written and one notice says so. A section the
+    ledger's own snapshot omits is empty: ``FlyLedger.document`` writes
+    ``deliveries`` only when it holds a receipt.
+    """
+    counts = {"scanned": 0, "done": 0, "blocked": 0, "changed": 0, "failed": 0,
+              "unknown": 0}
+    try:
+        rows = await asyncio.to_thread(
+            query_all_entities, "task",
+            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.EXECUTING.value}},
+            strict=True)
+        doc = await asyncio.to_thread(build_delivery._delivery_ledger().snapshot)
+        if not isinstance(rows, list) or not isinstance(doc, dict):
+            raise ValueError("incomplete inventory or ledger")
+        doc = dict(doc)
+        for section in ("deliveries", "in_flight", "owners"):
+            doc.setdefault(section, {})
+            if not isinstance(doc[section], dict):
+                raise ValueError(f"ledger section {section} is not a map")
+    except Exception as exc:  # noqa: BLE001
+        log.error("[%s] executing-task recovery: inventory unknown (%s)",
+                  DAEMON_NAME, type(exc).__name__)
+        counts["unknown"] += 1
+        _recovery_notice(notifier, (("(inventory)", "unknown"),),
+                         "Executing-task recovery could not read the full task "
+                         "inventory and Fly ledger; nothing was changed and outcomes "
+                         "remain unknown.")
+        return counts
+    unknown_ids: list[str] = []
+    blocked_ids: list[str] = []
+    changed_ids: list[str] = []
+    failed_ids: list[str] = []
+    outcomes: list[tuple[str, str]] = []
+    for row in rows:
+        counts["scanned"] += 1
+        task_id = row.get("entity_id") if isinstance(row, dict) else None
+        if not _exact_text(task_id):
+            counts["unknown"] += 1
+            unknown_ids.append("(unreadable row)")
+            outcomes.append(("(unreadable row)", "unknown"))
+            continue
+        if task_id in _tasks_in_dispatch or task_id in _detached_runs_in_progress:
+            continue
+        try:
+            outcome = await _recover_one(task_id, doc)
+        except Exception:  # noqa: BLE001 — one task must never stop the pass
+            log.exception("[%s] recovery of %s crashed", DAEMON_NAME, task_id)
+            outcome = "unknown"
+        if outcome in counts:
+            counts[outcome] += 1
+        if outcome in ("done", "blocked", "changed", "failed", "unknown"):
+            outcomes.append((task_id, outcome))
+        if outcome == "unknown":
+            unknown_ids.append(task_id)
+        elif outcome == "blocked":
+            blocked_ids.append(task_id)
+        elif outcome == "changed":
+            changed_ids.append(task_id)
+        elif outcome == "failed":
+            failed_ids.append(task_id)
+    if counts["done"] or blocked_ids or changed_ids or failed_ids or unknown_ids:
+        _recovery_notice(
+            notifier, tuple(sorted(outcomes)),
+            f"Executing-task recovery: {counts['done']} confirmed delivered; "
+            f"{len(blocked_ids)} blocked for reconciliation (each task's reason "
+            f"says what to check){_named(blocked_ids)}; "
+            f"{len(changed_ids)} left unchanged because the task changed after its "
+            f"receipt was read{_named(changed_ids)}; "
+            f"{len(failed_ids)} failed because the status written did not read back "
+            f"with its result or reason{_named(failed_ids)}; "
+            f"{counts['unknown']} left unchanged because their run's outcome is not "
+            f"proven{_named(unknown_ids)}. No run was started by this pass.")
+    else:
+        # Nothing to report is itself an outcome: a later recurrence of an
+        # earlier outcome set is a change and is notified again.
+        _last_recovery_notice[0] = ()
+    return counts
+
+
+def _named(ids: list[str]) -> str:
+    """``": a, b"`` for up to ten ids, ``" and N more"`` past that, else ``""``."""
+    if not ids:
+        return ""
+    more = len(ids) - 10
+    return ": " + ", ".join(ids[:10]) + (f" and {more} more" if more > 0 else "")
+
 
 _REPO_ROUTING_FIELDS = ("repo", "dispatch_repo", "github_repo", "repository")
 # Routing fields a task may omit, but that the routing reads when present.
@@ -2451,10 +3197,13 @@ def _fly_routed_delivery(snapshot: object) -> tuple[bool | None, str]:
     for key in _OPTIONAL_ROUTING_FIELDS:
         if key in snapshot and not _exact_text(snapshot.get(key)):
             return None, f"its {key} field is empty or malformed"
+    # DECISION: an unreadable stored tag makes Fly classification unknown.
+    if _noowner_tags(snapshot) is None:
+        return None, "its stored tags are unreadable; ownership unknown"
     try:
         import fly_runner
 
-        tags = _routing_tags(snapshot)
+        tags = _routing_tags(snapshot)  # DECISION: strict stored tags.
         assigned = _canonical_assignee(assignee)
         # dispatch_task ignores ``owner`` for some lifecycles (a correction, a
         # released build), so the class is judged both ways and the task is a
@@ -2703,8 +3452,39 @@ def _never_started(status) -> bool:
     return normalize_status(status) in _NOT_STARTED_STATUSES
 
 
+def _no_existing_block_reason(snapshot: dict) -> bool:
+    """Only absence or an empty string permits a first no-owner reason."""
+    value = snapshot.get("blocked_reason")
+    return value is None or value == ""
+
+
+# The text fields the no-owner path decides on. Each is read the same way on
+# the decision snapshot, the pre-write re-read and the read-back.
+_NOOWNER_TEXT_FIELDS = ("blocked_reason", "owner", "assigned_to")
+
+
+def _text_field_state(value) -> str:
+    """'absent', 'present' or 'unreadable' for a text field of a task record.
+
+    Only None or an empty string is absent and only a string with visible text
+    is present. Anything else (0, False, a list, an object, whitespace alone) is
+    unreadable: it is neither a reason or owner nor their absence.
+    """
+    if value is None or value == "":
+        return "absent"
+    if isinstance(value, str) and value.strip():
+        return "present"
+    return "unreadable"
+
+
+def _unreadable_noowner_fields(snapshot: dict) -> list[str]:
+    """The no-owner text fields whose value is neither present nor absent."""
+    return [f for f in _NOOWNER_TEXT_FIELDS
+            if _text_field_state(snapshot.get(f)) == "unreadable"]
+
+
 def _stored_tags(snapshot: dict) -> list:
-    """The tags the task itself carries (set by neotoma-agent hygiene)."""
+    """Permissive tags for display/noise only; never use for a decision."""
     tags = snapshot.get("tags", []) or []
     if isinstance(tags, str):
         import json as _json
@@ -2714,6 +3494,23 @@ def _stored_tags(snapshot: dict) -> list:
         except (ValueError, TypeError):
             return []
     return tags if isinstance(tags, list) else []
+
+
+def _noowner_tags(snapshot: dict) -> list[str] | None:
+    """Strict stored tags for every decision; None means unreadable."""
+    tags = snapshot.get("tags")
+    if tags is None or tags == "":
+        return []
+    if isinstance(tags, str):
+        import json as _json
+
+        try:
+            tags = _json.loads(tags)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    return tags
 
 
 def _routing_tags(snapshot: dict) -> list:
@@ -2736,7 +3533,10 @@ def _routing_tags(snapshot: dict) -> list:
     the inferred ones so an explicit routable tag always keeps precedence, and
     so the escalation reason still reports what the task actually carried.
     """
-    tags = _stored_tags(snapshot)
+    # DECISION: malformed stored tags cannot be replaced by inferred tags.
+    tags = _noowner_tags(snapshot)
+    if tags is None:
+        raise ValueError("stored tags are unreadable")
     if any(tag in _DOMAIN_ROUTES for tag in tags):
         return tags
     title = snapshot.get("title", "(untitled)")
@@ -2811,10 +3611,12 @@ def _ownership_signal(snapshot: dict) -> bool:
 
     Assignee is read in its canonical form, so the "unassigned" placeholder
     family counts as absence, exactly as the router reads it."""
+    # DECISION: a malformed stored tag is never evidence of ownership; the
+    # settled snapshot is validated by dispatch before it can route.
     return bool(
         _canonical_assignee(snapshot.get("assigned_to"))
         or snapshot.get("owner")
-        or _stored_tags(snapshot)
+        or _noowner_tags(snapshot)
     )
 
 
@@ -2871,7 +3673,172 @@ async def _recheck_ownership(
     )
 
 
-async def _task_status_still(entity_id: str, expected_status, step: str) -> bool:
+_OWNERSHIP_FIELDS = ("assigned_to", "owner", "tags")
+
+
+def _tags_readable(snapshot: dict) -> bool:
+    """Whether the strict stored-tag decision reader can read every tag."""
+    # DECISION: use the same reader as routing, re-read and read-back.
+    return _noowner_tags(snapshot) is not None
+
+
+def _unreadable_field_phrase(fields: list[str]) -> str:
+    """Describe one or more unreadable no-owner fields with correct agreement."""
+    verb = "are" if len(fields) > 1 or fields == ["tags"] else "is"
+    return f"{', '.join(fields)} {verb} unreadable"
+
+
+def _unreadable_noowner_decision_fields(snapshot: dict) -> list[str]:
+    """Validate fields before lifecycle normalization or routing reads them."""
+    unreadable = []
+    status = snapshot.get("status")
+    if status is not None and not isinstance(status, str):
+        unreadable.append("status")
+    unreadable.extend(_unreadable_noowner_fields(snapshot))
+    if not _tags_readable(snapshot):
+        unreadable.append("tags")
+    return unreadable
+
+
+# The status values a routing decision may rest on, derived (never copied) from
+# the lifecycle vocabulary: every `TaskStatus` value, matched after
+# `normalize_status`, which strips, lowercases and folds the terminal synonyms
+# the lifecycle module already maps ("completed" -> done, "cancelled" ->
+# declined, ...). Legacy policy: the only other accepted spelling is the
+# not-started legacy value `_NOT_STARTED_STATUSES` already maps ("open"), which
+# is read through that mapping exactly as before. An absent status (None) is a
+# newly filed task. Anything else -- an empty or whitespace-only string, or a
+# value nobody maps -- is UNKNOWN: the transition helper treats an unknown
+# origin as permissive, so it must never reach a routing write or the gate.
+_RECOGNISED_DECISION_STATUSES = frozenset(
+    {s.value for s in TaskStatus} | (_NOT_STARTED_STATUSES - {""})
+)
+
+
+def _status_recognised(status) -> bool:
+    """Whether a stored status names a lifecycle state the decision knows."""
+    if status is None:
+        return True
+    return isinstance(status, str) and normalize_status(status) in _RECOGNISED_DECISION_STATUSES
+
+
+# Free-text and open-vocabulary fields the routing decision reads. Each must be
+# absent (None or "") or a string with visible text; its value is then judged
+# downstream (an unknown assignee or task_type has no route; an unknown
+# action_type is unrecognised by the gate, which fails closed).
+_DECISION_OPEN_TEXT_FIELDS = (
+    "task_type", "disposition", "action_type", "plan_id",
+    *_REPO_ROUTING_FIELDS,
+)
+# Free text the gate's action inference reads: absent or any string.
+_DECISION_FREE_TEXT_FIELDS = ("title", "body", "description")
+# Counters the decision reads: absent or a non-negative integer (never a bool).
+_DECISION_COUNT_FIELDS = (
+    "relationship_count", "attempt", "attempt_count", "successful_recurrences",
+)
+# Confidence scores: absent or a finite real number. The gate clamps a value
+# outside 0..1 to the range, as before; that clamp is the recognised mapping.
+_DECISION_SCORE_FIELDS = ("confidence", "confidence_score")
+
+
+def _finite_number(value) -> bool:
+    """Whether a stored score converts to a finite float without raising.
+
+    `math.isfinite` raises OverflowError on an int too large for a float
+    (10**1000), so the value is converted first and every conversion failure
+    is a refusal, never an exception.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def _decision_field_problem(snapshot: dict) -> str | None:
+    """Why the routing decision cannot rest on this snapshot, or None.
+
+    The ONE place every task field the routing decision reads is checked for
+    presence, type and a recognised (or, for an open vocabulary, well-formed)
+    value. Called before any owner resolution, routing write or execution
+    gate; a problem makes the decision UNKNOWN and takes the ownership-unknown
+    alert path. Values are never echoed, only field names.
+
+    No stored value may make this raise: an exception inside any validator is
+    itself an unreadable snapshot (refusal and one alert), and only its type
+    is logged, never the value.
+    """
+    try:
+        return _decision_field_problem_checked(snapshot)
+    except Exception as exc:  # noqa: BLE001 - any failure is "unreadable"
+        log.warning("[%s] decision-field validation raised %s; treating the "
+                    "task's fields as unreadable", DAEMON_NAME, type(exc).__name__)
+        return "the task's decision fields are unreadable"
+
+
+def _decision_field_problem_checked(snapshot: dict) -> str | None:
+    """`_decision_field_problem` without the exception guard."""
+    unreadable = _unreadable_noowner_decision_fields(snapshot)
+    for field in _DECISION_OPEN_TEXT_FIELDS:
+        if field in snapshot and _text_field_state(snapshot.get(field)) == "unreadable":
+            unreadable.append(field)
+    for field in _DECISION_FREE_TEXT_FIELDS:
+        value = snapshot.get(field)
+        if value is not None and not isinstance(value, str):
+            unreadable.append(field)
+    for field in _DECISION_COUNT_FIELDS:
+        value = snapshot.get(field)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            unreadable.append(field)
+    for field in _DECISION_SCORE_FIELDS:
+        value = snapshot.get(field)
+        if value is not None and not _finite_number(value):
+            unreadable.append(field)
+    if unreadable:
+        return f"the task's {_unreadable_field_phrase(unreadable)}"
+    if not _status_recognised(snapshot.get("status")):
+        return "the task's status is unrecognised"
+    return None
+
+
+def _has_value(snapshot: dict, field: str) -> bool:
+    if field == "tags":
+        tags = _noowner_tags(snapshot)
+        return "tags" in snapshot and (tags is None or bool(tags))
+    return snapshot.get(field) not in (None, "", [])
+
+
+def _ownership_reread_problem(fresh: dict, expected: dict) -> str | None:
+    """Why the re-read cannot confirm the ownership the decision rested on.
+
+    A field carrying a value in the decision snapshot is needed: a fresh read
+    without that key cannot show it unchanged, so it refuses rather than
+    reading absence as "same". A field absent or empty in both reads is the
+    recorded no-owner state itself and is compared as such. Unreadable tags
+    cannot confirm either state.
+    """
+    missing = [f for f in _OWNERSHIP_FIELDS if _has_value(expected, f) and f not in fresh]
+    if missing:
+        return f"re-read is missing {', '.join(missing)}"
+    # DECISION: a re-read cannot confirm ownership with unreadable tags.
+    fresh_tags = _noowner_tags(fresh)
+    expected_tags = _noowner_tags(expected)
+    if fresh_tags is None or expected_tags is None:
+        return "tags are unreadable"
+    if any(fresh.get(f) != expected.get(f) for f in ("assigned_to", "owner")) or (
+        fresh_tags != expected_tags
+    ):
+        return "ownership changed"
+    return None
+
+
+async def _task_status_still(
+    entity_id: str, expected_status, step: str, *, require_new_unblocked: bool = False,
+    expected_ownership: dict | None = None, snapshot: dict | None = None,
+) -> bool:
     """Re-read the task and say whether a gate write may still land.
 
     A create/dispatch decision is drawn from a snapshot read before it writes;
@@ -2880,9 +3847,15 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
     blocked / awaiting_approval from a stale snapshot). True only when the
     re-read succeeds, the task is not terminal, and its status is still the one
     the decision was based on. An unreadable task is False (fail closed): no
-    overwrite on an unread state. Skips are logged, never silent.
+    overwrite on an unread state. With ``require_new_unblocked``, a status past
+    pending or a blocked reason already present is False. With
+    ``expected_ownership``, a changed, missing or unreadable ownership field is
+    False too (see `_ownership_reread_problem`), as is a status that is not a
+    string. Skips are logged, never silent. A ``snapshot`` the caller already
+    re-read (for its version token) is judged instead of reading again.
     """
-    fresh = await asyncio.to_thread(fetch_task_snapshot, entity_id)
+    fresh = (snapshot if snapshot is not None
+             else await asyncio.to_thread(fetch_task_snapshot, entity_id))
     if not isinstance(fresh, dict):
         log.warning(
             f"[{DAEMON_NAME}] task {entity_id!r}: could not re-read before {step} "
@@ -2890,6 +3863,32 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
         )
         return False
     now = fresh.get("status")
+    if (require_new_unblocked or expected_ownership is not None) and (
+        now is not None and not isinstance(now, str)
+    ):
+        log.warning(
+            f"[{DAEMON_NAME}] task {entity_id!r}: unreadable status {now!r} on "
+            f"re-read before {step} — not writing on a state that could not be confirmed"
+        )
+        return False
+    if require_new_unblocked and (
+        not _never_started(now) or not _no_existing_block_reason(fresh)
+    ):
+        log.info(
+            "[%s] task %s is no longer new and unblocked before %s — leaving as filed",
+            DAEMON_NAME, entity_id, step,
+        )
+        return False
+    problem = (
+        _ownership_reread_problem(fresh, expected_ownership)
+        if expected_ownership is not None else None
+    )
+    if problem:
+        log.info(
+            "[%s] task %s: %s before %s — leaving as filed",
+            DAEMON_NAME, entity_id, problem, step,
+        )
+        return False
     if is_terminal(now):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} became terminal "
@@ -2905,6 +3904,129 @@ async def _task_status_still(entity_id: str, expected_status, step: str) -> bool
         )
         return False
     return True
+
+
+def _describe_noowner_readback(fresh, intended_reason: str) -> str:
+    """What the read-back after an unconfirmed no-owner write shows, as alert detail.
+
+    Says only what the read shows. A read that failed, returned no dict, or
+    returned a status that is present but not a string, a blocked_reason, owner
+    or assigned_to that is unreadable (see `_text_field_state`), or a malformed
+    tag value, shows nothing reliable: no status or reason is named then.
+    """
+    # The raw values' types are checked before an absent value is read as
+    # empty: a falsy non-string (0, False, [], {}) is malformed, not absent.
+    raw_status = fresh.get("status") if isinstance(fresh, dict) else None
+    raw_reason = fresh.get("blocked_reason") if isinstance(fresh, dict) else None
+    if (
+        not isinstance(fresh, dict)
+        or not (raw_status is None or isinstance(raw_status, str))
+        or _unreadable_noowner_fields(fresh)
+        or _noowner_tags(fresh) is None  # DECISION: read-back must be reliable.
+    ):
+        return ("the task could not be read back reliably, so neither its status "
+                "nor its blocked_reason is known")
+    status = (raw_status or "").strip().lower()
+    reason = (raw_reason or "").strip()
+    if not reason:
+        reason_state = "no blocked_reason recorded"
+    elif reason == intended_reason:
+        reason_state = "blocked_reason is the no-owner reason"
+    else:
+        reason_state = f"blocked_reason was set by another writer ({reason!r})"
+    if status == TaskStatus.BLOCKED.value:
+        status_state = "status is blocked"
+    else:
+        status_state = f"status is {status or '(empty)'!r}, not blocked"
+    return f"read-back shows {status_state}; {reason_state}"
+
+
+async def _report_unknown_noowner_outcome(
+    entity_id: str, what: str, intended_reason: str, notifier,
+) -> None:
+    """Alert that a no-owner write did not confirm: the task's ownership is unknown.
+
+    The write may still have committed (an ambiguous response) or another writer
+    may have changed the task, so the next dispatch could skip this path and
+    nothing else would report it. The task is read back for the alert's detail
+    only; the unroutable ledger is never touched, because an unconfirmed outcome
+    is not a verified unroutable task. Nothing in the read can stop the alert.
+    """
+    try:
+        fresh, _version = await asyncio.to_thread(fetch_task_snapshot_and_version, entity_id)
+    except Exception:  # noqa: BLE001 — an unreadable task is reported as unknown
+        fresh = None
+    try:
+        shown = _describe_noowner_readback(fresh, intended_reason)
+    except Exception:  # noqa: BLE001 — a malformed read must not lose the alert
+        shown = "the read-back could not be interpreted"
+    log.warning("[%s] task %s: no-owner %s — ownership unknown; %s",
+                DAEMON_NAME, entity_id, what, shown)
+    notifier.send(
+        f"{entity_id}: ownership unknown — no-owner block not confirmed ({what}); {shown}. "
+        f"Intended reason: {intended_reason}. Not listed as unroutable; reconcile the record.",
+        priority=Priority.BLOCKER, handler=DAEMON_NAME,
+    )
+
+
+def _noowner_reread_unreadable(fresh, version, expected: dict) -> str | None:
+    """Why the versioned re-read before a no-owner block shows nothing reliable.
+
+    None when the re-read is usable. A failed read, a missing version, a status
+    present but not a string, a blocked_reason, owner or assigned_to that is
+    unreadable (see `_text_field_state`), or unreadable tags leave the task's
+    state unknown, which is a different outcome from a task that is readably
+    changed (`_task_status_still` leaves that one as filed).
+    """
+    if not isinstance(fresh, dict):
+        return "the re-read failed"
+    if not version:
+        return "the re-read carried no version"
+    status = fresh.get("status")
+    if status is not None and not isinstance(status, str):
+        return "the re-read's status is unreadable"
+    unreadable = _unreadable_noowner_fields(fresh)
+    if unreadable:
+        return f"the re-read's {_unreadable_field_phrase(unreadable)}"
+    if _noowner_tags(fresh) is None or _noowner_tags(expected) is None:
+        return "the re-read's tags are unreadable"
+    # The re-read is held to the same field rules as the decision snapshot.
+    problem = _decision_field_problem(fresh)
+    if problem:
+        return problem.replace("the task's", "the re-read's", 1)
+    return None
+
+
+def _report_unreadable_noowner_reread(
+    entity_id: str, why: str, intended_reason: str, notifier,
+) -> None:
+    """Alert that a no-owner block was refused on a snapshot or re-read that could not be read.
+
+    Nothing was written, so the task stays as filed; `task.created` is delivered
+    once and the reconciler sweep is default-off, so without this alert nothing
+    would re-examine it. The outcome is unknown, not unroutable: the unroutable
+    ledger is not touched.
+    """
+    log.warning("[%s] task %s: %s before the no-owner block — not writing; "
+                "ownership unknown", DAEMON_NAME, entity_id, why)
+    notifier.send(
+        f"{entity_id}: ownership unknown — no-owner block not written ({why}); "
+        "the task stays as filed and nothing else will re-examine it. "
+        f"Intended reason: {intended_reason}. Not listed as unroutable; reconcile the record.",
+        priority=Priority.BLOCKER, handler=DAEMON_NAME,
+    )
+
+
+def _report_unrecognised_status(entity_id: str, status: object, notifier) -> None:
+    """Report an unknown lifecycle value once per task per UTC day."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    status_text = str(status)[:80]
+    notifier.send(
+        f"{entity_id}: task status is unrecognised: {status_text!r}. "
+        "Dispatch is held for this task; reconcile its status.",
+        priority=Priority.WARN, handler=DAEMON_NAME,
+        dedupe_key=f"{DAEMON_NAME}:unrecognised-status:{entity_id}:{day}",
+    )
 
 
 async def dispatch_task(entity_id: str, *args, **kwargs) -> bool | None:
@@ -2965,6 +4087,9 @@ async def _dispatch_task(
     """
     title = snapshot.get("title", "(untitled)")
     current_status = snapshot.get("status")
+    # Keep the existing guards ahead of decision-field validation. A malformed
+    # status cannot be normalized, and is reported after those guards run.
+    guard_status = current_status if isinstance(current_status, str) else None
     correction_lifecycle = None
     lifecycle_key = f"{trigger}-{release_key}" if release_key else trigger
     if gate_override and snapshot.get("task_type") == "existing_pr_correction":
@@ -3007,7 +4132,8 @@ async def _dispatch_task(
     # absent/empty (an unset status is a new task, not a finished one). Reading
     # either as terminal would stop the dispatcher dispatching live work, which
     # is a larger outage than the queue noise this closes.
-    if is_terminal(current_status):
+    #
+    if is_terminal(guard_status):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already terminal "
             f"(status={normalize_status(current_status)!r}, trigger={trigger}) "
@@ -3019,10 +4145,19 @@ async def _dispatch_task(
     # run's terminal provenance remains unresolved. Re-entering normal dispatch
     # here would repeat the completed effect; the watchdog owns reconciliation
     # of this state and never calls the executor for it.
-    if normalize_status(current_status) == TaskStatus.VERIFIED.value:
+    if normalize_status(guard_status) == TaskStatus.VERIFIED.value:
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} has a completed effect with "
             f"pending provenance (trigger={trigger}) — not dispatching"
+        )
+        return
+
+    # A release with an unreadable status cannot establish that the task is
+    # still held. Report the unknown state before the Fly refusal path can
+    # attempt a BLOCKED write based on its separate ledger reading.
+    if current_status is not None and not isinstance(current_status, str):
+        _report_unreadable_noowner_reread(
+            entity_id, "the task's status is unreadable", "no route/owner", notifier,
         )
         return
 
@@ -3040,8 +4175,15 @@ async def _dispatch_task(
     # deferral and returns without spawning. `fly_defer_holder` makes sure it
     # never gets further than that path.
     fly_defer_holder = None if gate_override else _fly_defer_holder(snapshot, entity_id)
-    if fly_defer_holder is None and _fly_run_refuses_dispatch(
-            snapshot, entity_id, f"dispatch (trigger={trigger})"):
+    # The reason is computed ONCE and the hold below is written from it: were it
+    # recomputed there, a run settling in between would leave an approved release
+    # refused here and written nowhere, stranded behind its consumed checkpoint.
+    fly_refusal = "" if fly_defer_holder is not None else _fly_run_refusal_reason(snapshot, entity_id)
+    if fly_refusal:
+        log.warning(f"[{DAEMON_NAME}] dispatch (trigger={trigger}) for {entity_id}: "
+                    f"{fly_refusal} — not routing")
+        if gate_override:
+            _hold_refused_release(entity_id, fly_refusal, trigger, notifier, release_key)
         return
 
     # A task the deferral mechanism marked is owned by its recovery sweep: nothing
@@ -3052,7 +4194,7 @@ async def _dispatch_task(
         trigger != "build_released"
         and not gate_override
         and snapshot.get("disposition") == build_delivery.DEFERRED_DISPOSITION
-        and normalize_status(current_status) == TaskStatus.PENDING.value
+        and normalize_status(guard_status) == TaskStatus.PENDING.value
     ):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is deferred behind a build and "
@@ -3076,7 +4218,7 @@ async def _dispatch_task(
     # which does not enter dispatch_task.
     if (
         not gate_override
-        and normalize_status(current_status) == TaskStatus.AWAITING_APPROVAL.value
+        and normalize_status(guard_status) == TaskStatus.AWAITING_APPROVAL.value
     ):
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} is already held for operator "
@@ -3091,6 +4233,18 @@ async def _dispatch_task(
         )
         return
 
+    # The decision point: every field the routing decision reads is checked
+    # here, before owner resolution, any routing write or the execution gate.
+    field_problem = _decision_field_problem(snapshot)
+    if field_problem:
+        if field_problem == "the task's status is unrecognised":
+            _report_unrecognised_status(entity_id, current_status, notifier)
+        else:
+            _report_unreadable_noowner_reread(
+                entity_id, field_problem, "no route/owner", notifier,
+            )
+        return
+
     # The snapshot read fine, so any prior unreadable streak for this task is
     # over; forget it so a later blip starts counting from zero rather than
     # inheriting an old streak and reporting prematurely.
@@ -3098,8 +4252,9 @@ async def _dispatch_task(
         _unroutable.clear_unreadable(entity_id)
 
     # What the task itself carried, before inference adds guesses (guard B below).
-    stored_routable_tag = any(tag in _DOMAIN_ROUTES for tag in _stored_tags(snapshot))
-    existing_tags = _routing_tags(snapshot)
+    # DECISION: the readability guard above has already checked these tags.
+    stored_routable_tag = any(tag in _DOMAIN_ROUTES for tag in _noowner_tags(snapshot))
+    existing_tags = _routing_tags(snapshot)  # DECISION: strict routing tags.
 
     # An explicit assigned_to (set by Sylvia/Turdus) wins over tag inference.
     # Canonicalize first: a stored value may carry capitalization, whitespace,
@@ -3277,6 +4432,35 @@ async def _dispatch_task(
                     notifier.send(report, priority=Priority.WARN, handler=DAEMON_NAME)
             return
 
+        # ── Guard: a no-owner finding only changes a newly filed task ────────
+        # A waiting, executing or already blocked task owns its lifecycle and
+        # its reason; writing "no route/owner" over it erases that state. The
+        # unroutable ledger is left as it is, so a task already reported keeps
+        # its place in the standing-backlog re-report.
+        no_owner_reason = f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})"
+        # A reason, owner or assignee of the wrong type on a newly filed task is
+        # neither a hold nor an absence: the task's state is unknown, and
+        # nothing else re-examines it, so it is alerted rather than left.
+        unreadable_fields = (
+            _unreadable_noowner_fields(snapshot) if _never_started(current_status) else []
+        )
+        # DECISION: keep the no-owner re-read on the shared strict reader.
+        if _never_started(current_status) and _noowner_tags(snapshot) is None:
+            unreadable_fields.append("tags")
+        if unreadable_fields:
+            _report_unreadable_noowner_reread(
+                entity_id, f"the task's {_unreadable_field_phrase(unreadable_fields)}",
+                no_owner_reason, notifier,
+            )
+            return
+        if not _never_started(current_status) or not _no_existing_block_reason(snapshot):
+            log.info(
+                f"[{DAEMON_NAME}] task {entity_id!r} has no route but is not newly "
+                f"filed (status={normalize_status(current_status)!r}, blocked_reason "
+                f"present={not _no_existing_block_reason(snapshot)}) — leaving as filed"
+            )
+            return
+
         # ── Guard: a snapshot with no ownership signal may be a read that raced
         # the task's own write. Re-check once, in the background, instead of
         # blocking now; the handler returns at once.
@@ -3321,17 +4505,67 @@ async def _dispatch_task(
             f"(trigger={trigger}, tags={existing_tags}, assigned_to={assigned_to}) "
             "— unroutable (no owner)"
         )
-        if not await _task_status_still(entity_id, current_status, "no-owner block"):
+        # The re-read confirms the task is still new and unblocked and that its
+        # status, assignee, owner and tags are the ones this decision rested on.
+        # It carries the version token both writes are conditioned on, so a
+        # change landing between the re-read and a write refuses that write.
+        try:
+            fresh, version = await asyncio.to_thread(
+                fetch_task_snapshot_and_version, entity_id
+            )
+        except Exception:  # noqa: BLE001 — cannot tell what the task is: write nothing
+            fresh, version = None, None
+        # An unreadable re-read writes nothing and reports the outcome unknown;
+        # a readable re-read showing the task changed is left as filed below.
+        unreadable = _noowner_reread_unreadable(fresh, version, snapshot)
+        if unreadable:
+            if unreadable == "the re-read's status is unrecognised":
+                _report_unrecognised_status(entity_id, fresh["status"], notifier)
+            else:
+                _report_unreadable_noowner_reread(
+                    entity_id, unreadable, no_owner_reason, notifier,
+                )
             return
-        set_task_status(
-            entity_id,
-            TaskStatus.BLOCKED,
-            handler=DAEMON_NAME,
-            from_status=current_status,
-            reason=f"no route/owner (tags={existing_tags}, assigned_to={assigned_to})",
-            key_suffix=trigger,
+        if not await _task_status_still(
+            entity_id, current_status, "no-owner block", require_new_unblocked=True,
+            expected_ownership=snapshot, snapshot=fresh,
+        ):
+            return
+        status_write = set_task_field_if_version(
+            entity_id, "status", TaskStatus.BLOCKED.value, expected_version=version,
+            handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
         )
-        # Stage it; the aggregated report goes out on the window boundary.
+        # A write that did not confirm leaves the task's ownership unknown: it is
+        # alerted (see `_report_unknown_noowner_outcome`) and never staged in the
+        # unroutable ledger, which lists only blocks both writes confirmed.
+        if not status_write.ok:
+            outcome = "conflicted" if status_write.conflict else "failed"
+            log.warning(
+                "[%s] no-owner status write %s for task %s — reading it back",
+                DAEMON_NAME, outcome, entity_id,
+            )
+            await _report_unknown_noowner_outcome(
+                entity_id, f"status write {outcome}", no_owner_reason, notifier,
+            )
+            return
+        else:
+            reason_write = set_task_field_if_version(
+                entity_id, "blocked_reason", no_owner_reason,
+                expected_version=status_write.version,
+                handler=DAEMON_NAME, key_suffix=f"{trigger}-no-owner",
+            )
+            if not reason_write.ok:
+                outcome = "conflicted" if reason_write.conflict else "failed"
+                log.warning(
+                    "[%s] task %s: no-owner reason write %s after the status write "
+                    "— reading it back", DAEMON_NAME, entity_id, outcome,
+                )
+                await _report_unknown_noowner_outcome(
+                    entity_id, f"reason write {outcome}", no_owner_reason, notifier,
+                )
+                return
+        # Both writes confirmed against the re-read that showed the task still
+        # unowned. Stage it; the aggregated report goes out on the window boundary.
         if _unroutable.note(entity_id, title, existing_tags, assigned_to):
             report = _unroutable.drain()
             if report:
@@ -3911,6 +5145,16 @@ async def _dispatch_task(
                 f"task {entity_id} → {skill} dispatch failed: {type(exc).__name__}"
             )
             raise
+
+        if getattr(result, "fly_queue_skipped", False):
+            # The fresh task read after the login wait found a different or
+            # terminal task. The queue path already recorded the dated note;
+            # this stale dispatch must not replace its current lifecycle state.
+            _run_stage("assistant", result.error, stage="queue-skipped")
+            if run_session:
+                update_run_session_status(run_session, status="failed")
+            job.finished(f"task {entity_id} queued Fly run skipped")
+            return
 
         # ── Deliverable gate (ateles#1155) ───────────────────────────────────
         # A harness exiting 0 is process success, not deliverable success.
@@ -4972,8 +6216,11 @@ def _gate_skill(task_snapshot: dict) -> str | None:
     checkpoint. A task assigned to the dispatcher names no owner, so its tags and
     words decide here as they do there.
     """
+    # DECISION: even an explicit assignee cannot mask unreadable stored tags.
+    if _noowner_tags(task_snapshot) is None:
+        raise ValueError("stored tags are unreadable; ownership unknown")
     assignee = _deciding_assignee(task_snapshot.get("assigned_to"))
-    return assignee or _resolve_skill(_routing_tags(task_snapshot))
+    return assignee or _resolve_skill(_routing_tags(task_snapshot))  # DECISION.
 
 
 def _task_gate_context(task_snapshot: dict, *, bound_confidence: float | None = None):
@@ -5090,6 +6337,12 @@ def _require_fresh_release_authority(
     reason: str,
 ) -> str | None:
     """Create replacement authority before retiring the stale approval."""
+    # DECISION: a replacement must not be based on guessed routing tags.
+    if _noowner_tags(task_snapshot) is None:
+        _report_unreadable_noowner_reread(
+            task_id, "the task's tags are unreadable", "checkpoint replacement", notifier,
+        )
+        return None
     if not _checkpoint_may_take_ordinary_effects(
         checkpoint_id,
         effect="ordinary replacement and retirement",
@@ -5248,8 +6501,12 @@ def _checkpoint_authority_state(checkpoint_id: str, task_record: dict) -> str:
         return "stale"
     # The task is as it was.  Whether the brief is still current now depends on
     # the policy and action context release would judge it against.
+    task_snapshot = _record_snapshot(task_record) or {}
+    # DECISION: an unreadable task cannot prove a pending approval current.
+    if _noowner_tags(task_snapshot) is None:
+        return "unreadable"
     _skill, action_type, policy, decision = _task_gate_context(
-        _record_snapshot(task_record) or {},
+        task_snapshot,
         bound_confidence=_bound_hold_confidence(authority),
     )
     if not policy.loaded:
@@ -5532,6 +6789,9 @@ def reissue_held_task_checkpoint(
     status = normalize_status(snapshot.get("status"))
     if status != TaskStatus.AWAITING_APPROVAL.value:
         return ReissueResult(task_id, "skipped", f"not held (status={status or 'unset'})")
+    # DECISION: do not retire or replace a brief when stored tags are unknown.
+    if _noowner_tags(snapshot) is None:
+        return ReissueResult(task_id, "failed", "task ownership unknown: tags unreadable")
 
     # A blanket run decides "retired or lost" from these rows, so it reads them
     # strictly: a malformed row fails the whole read instead of vanishing.
@@ -5900,6 +7160,9 @@ def _reconcile_missing_checkpoint(
     observation_id = (first.get("provenance") or {}).get("blocked_reason")
     if not isinstance(reason, str) or not reason or not isinstance(observation_id, str) or not observation_id:
         return unknown("hold_observation_missing")
+    # DECISION: an unreadable held task cannot reconstruct its gate context.
+    if _noowner_tags(snapshot) is None:
+        return unknown("task_tags_unreadable")
     skill, action_type, policy, decision = _task_gate_context(snapshot)
     action_resolution = _resolve_gate_action_type(skill or "", snapshot, policy)
     if action_resolution.note and decision.action != GateAction.AUTO_EXECUTE:
@@ -6296,6 +7559,13 @@ async def handle_checkpoint_brief(
             GateAction.CHECKPOINT.value,
             GateAction.CHECKPOINT_WITH_ALTERNATIVES.value,
         }
+        # DECISION: no gate skill or release action can be resolved from
+        # unreadable stored tags, even when assigned_to names a valid agent.
+        if _noowner_tags(task_snapshot) is None:
+            _report_unreadable_noowner_reread(
+                task_id, "the task's tags are unreadable", "checkpoint release", notifier,
+            )
+            return False
         # Judge the task under the skill and policy `dispatch_task` held it under.
         safety_skill = _gate_skill(task_snapshot)
         current_policy = resolve_policy_for_agent(safety_skill)
@@ -6994,7 +8264,10 @@ async def main() -> None:
     # 6d. Fly deliveries cut off before launch: a task dispatched to Fly is
     #     EXECUTING before its ledger receipt exists, so a restart in that
     #     window strands it with nothing to resume it (2026-11-06). Report
-    #     those once, at startup; see recover_unlaunched_fly_tasks.
+    #     those once, at startup; see recover_unlaunched_fly_tasks. Then, every
+    #     _RECOVERY_INTERVAL_S, recover executing tasks whose Fly run the
+    #     ledger proves settled (recover_stranded_tasks): done on proven
+    #     delivery, otherwise blocked for reconciliation. Nothing is relaunched.
     async def unlaunched_fly_recovery_sweep() -> None:
         if cloud_only.skip_catch_up(
             "report of Fly deliveries cut off before launch", log
@@ -7007,6 +8280,23 @@ async def main() -> None:
                 f"[{DAEMON_NAME}] unlaunched Fly task recovery failed: {exc}",
                 exc_info=True,
             )
+        while True:
+            try:
+                await recover_stranded_tasks(notifier)
+            except Exception as exc:  # noqa: BLE001 — never stop the loop
+                log.error("[%s] recover_stranded_tasks failed (%s)", DAEMON_NAME,
+                          type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
+
+    async def fly_queue_report_sweep() -> None:
+        # Reporting stays active in cloud-only mode; this never dispatches work.
+        while True:
+            try:
+                await fly_queue_report.report_dead_waiters(notifier)
+            except Exception as exc:  # noqa: BLE001 — preserve the dispatcher loop
+                log.error("[%s] Fly queue report failed (%s)", DAEMON_NAME,
+                          type(exc).__name__)
+            await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`
     #    work left mid-flight by a restart, but the GitHub issue pipeline
@@ -7194,6 +8484,7 @@ async def main() -> None:
         reconciler.run(reconcile_dispatch),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
+        fly_queue_report_sweep(),
         resume_sweep(),
         labelled_panel_sweep(),
         clear_closed_issue_markers_sweep(),

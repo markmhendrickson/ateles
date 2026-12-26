@@ -40,9 +40,17 @@ ALLOWLIST: dict[str, str] = {
         'legacy receipt owns its primary key without aliases; present malformed associations refuse before superseding',
     "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('deliveries', {})":
         'an older pre-delivery ledger has no bindings; present malformed bindings fail closed',
+    "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('queue_waiters', {})":
+        'an older pre-queue ledger has no waiters; present malformed waiters fail closed',
+    "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('run_durations', {})":
+        'an older pre-queue ledger has no run history; present malformed history fails closed',
+    'execution/daemons/apis/fly_runner.py:_CrossProcessLoginLock.held_elsewhere:return True':
+        "only BlockingIOError: the kernel's positive answer that another process holds it",
 
     'execution/daemons/apis/fly_runner.py:FlyExecutor._lease_for_cleanup:return None':
         'None is "no usable lease": the machine is left alone and the reservation kept',
+    'execution/daemons/apis/fly_runner.py:FlyExecutor._queued_task_note:return':
+        'the task note is advisory: no writer, a failed write or an unsaved note only skips the note, and the run generation is not advanced, so the pre-launch check still reads the task as changed',
     'execution/daemons/apis/fly_runner.py:FlyExecutor._settle_from_github:return None':
         'None is "not proven from GitHub": its caller marks the outcome unknown and the receipt is kept',
     "deploy/fly-runner/run_job.py:run_cli:exc.stderr or b''":

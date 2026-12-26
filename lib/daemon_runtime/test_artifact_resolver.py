@@ -53,6 +53,52 @@ def test_matching_pull_request_passes(github):
     assert read() is None
 
 
+def test_branch_recovery_requires_matching_head_and_scoped_token(monkeypatch):
+    seen = []
+    def branch(repo, name, token):
+        seen.append((repo, name, token))
+        return 0, json.dumps({"ref": f"refs/heads/{BRANCH}",
+                              "object": {"type": "commit", "sha": COMMIT}})
+    monkeypatch.setattr(resolver, "_gh_branch_view", branch)
+    verify = lambda token: resolver.read_back_delivered_branch(
+        repo=REPO, branch=BRANCH, commit=COMMIT, token_provider=lambda _: token)
+    assert verify("scoped")
+    assert seen == [(REPO, BRANCH, "scoped")]
+    assert not verify("") and len(seen) == 1
+    monkeypatch.setattr(resolver, "_gh_branch_view",
+                        lambda *a: (0, json.dumps({"ref": f"refs/heads/{BRANCH}",
+                                                   "object": {"type": "commit",
+                                                              "sha": "b" * 40}})))
+    assert not verify("scoped")
+    # A malformed repository or commit is refused before any token or read.
+    for repo, commit in (("owner", COMMIT), ("owner/../x", COMMIT), (REPO, "abc")):
+        assert not resolver.read_back_delivered_branch(
+            repo=repo, branch=BRANCH, commit=commit,
+            token_provider=lambda _: pytest.fail("token requested"))
+
+
+_GOOD_REF = {"ref": f"refs/heads/{BRANCH}", "object": {"type": "commit", "sha": COMMIT}}
+
+
+@pytest.mark.parametrize("answer", [
+    {**_GOOD_REF, "ref": "refs/heads/another-branch"},              # ref-name mismatch
+    {**_GOOD_REF, "ref": f"refs/heads/{BRANCH}-longer"},           # prefix-longer ref
+    {k: v for k, v in _GOOD_REF.items() if k != "ref"},              # missing ref
+    {**_GOOD_REF, "object": {"sha": COMMIT}},                        # missing type
+    {**_GOOD_REF, "object": {"type": "tag", "sha": COMMIT}},         # type tag
+    {**_GOOD_REF, "object": {"type": "commit"}},                     # missing sha
+    [_GOOD_REF],                                                      # array response
+], ids=["ref-mismatch", "prefix-longer-ref", "missing-ref", "missing-type", "type-tag",
+        "missing-sha", "array"])
+def test_branch_recovery_requires_ref_type_and_sha_from_one_read(monkeypatch, answer):
+    monkeypatch.setattr(resolver, "_gh_branch_view", lambda *a: (0, json.dumps(answer)))
+    assert not resolver.read_back_delivered_branch(
+        repo=REPO, branch=BRANCH, commit=COMMIT, token_provider=lambda _: "scoped")
+    monkeypatch.setattr(resolver, "_gh_branch_view", lambda *a: (0, json.dumps(_GOOD_REF)))
+    assert resolver.read_back_delivered_branch(
+        repo=REPO, branch=BRANCH, commit=COMMIT, token_provider=lambda _: "scoped")
+
+
 def test_same_number_but_a_different_head_commit_fails(github):
     github["answer"] = (0, json.dumps(pr(headRefOid="b" * 40)), "")
     reason = read()

@@ -56,6 +56,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -131,6 +132,7 @@ from skill_runner import (
 from lib.daemon_runtime.checkpoint_posture import PostureOutcome, evaluate_with_posture
 from lib.daemon_runtime import label_gate as _label_gate
 from lib.daemon_runtime import neotoma_transient as _neotoma_transient
+from lib.daemon_runtime import private_review as _private_review
 from lib.daemon_runtime.gating import load_policy
 from lib.notify import Notifier, Priority
 from lib import github_app_token as _github_app_token
@@ -3506,6 +3508,37 @@ def vanellus_comment_missing(comment_bodies: list[str], head_sha: str = "") -> b
     ]
     return latest_aggregation_comment(comments, head_sha=head_sha) is None
 
+
+
+def reviewer_text_answer(repository: str, number: object) -> "_private_review.Answer":
+    """The private-review answer for ``repository``#``number``; never raises.
+
+    Every dispatcher write of captured or generated reviewer text asks this
+    immediately before that write (`SwarmDispatcher._publish_reviewer_text`,
+    and the formal review's payload builder), never reusing an earlier
+    answer. Only PUBLIC allows reviewer text. PRIVATE, UNKNOWN, and an exception or a
+    non-Answer from the lookup all withhold it: a PR flagged private-review gets
+    its stub only from post_lens_verdict.py, which stores the full text first.
+    """
+    try:
+        answer = _private_review.private_review_status(repository, number)
+    except Exception as exc:  # noqa: BLE001 — an unreadable answer is UNKNOWN
+        return _private_review.Answer(
+            _private_review.UNKNOWN, f"flag lookup raised {type(exc).__name__}"
+        )
+    if not isinstance(answer, _private_review.Answer):
+        return _private_review.Answer(_private_review.UNKNOWN, "flag lookup gave no answer")
+    return answer
+
+
+def neutral_review_body(verdict: str | None) -> str:
+    """A formal-review body naming only the parsed verdict token: no reviewer
+    text, no finding titles, no file paths."""
+    token = verdict if verdict in ("approve", "request_changes", "comment", "blocked") else "unparseable"
+    return (
+        f"Aggregated swarm panel verdict: {token}. "
+        f"{_private_review.PRIVATE_DETAILS_SENTENCE}"
+    )
 
 def compose_vanellus_fallback_comment(
     text: str, commit_sha: str = "", block_kind: str | None = None
@@ -10449,13 +10482,7 @@ class SwarmDispatcher:
         # finding must reach reviewDecision as REQUEST_CHANGES.
         event = verdict_to_review_event(verdict, body=body)
         ref = f"{t.repository}#{t.number}"
-
         url = f"https://api.github.com/repos/{t.repository}/pulls/{t.number}/reviews"
-        # GitHub rejects a bodyless REQUEST_CHANGES/COMMENT (only APPROVE may be
-        # bodyless), so always carry text.
-        text = (body or "").strip() or (
-            f"Aggregated swarm panel verdict: {verdict or 'unparseable'}."
-        )
         # Prefer the head the panel actually judged (#993 reviewed_head), then
         # the trigger SHA, then a live PR lookup. Always require a normalised
         # commit_id (#764) — never post an unpinned formal review.
@@ -10470,7 +10497,21 @@ class SwarmDispatcher:
                 f"skipped for {ref} rather than posting an unpinned verdict"
             )
             return None
-        payload = {"event": event, "body": text[:65000], "commit_id": head_sha}
+
+        async def review_payload() -> dict:
+            # The event is read from the full body above. The body is chosen
+            # here, at the POST: the private-review decision is re-read after
+            # every credential and PR read, so a flag added during them still
+            # withholds the text. On a PR that is not PUBLIC the review
+            # carries only the verdict token.
+            answer = await self._reviewer_text_answer(t, "formal review body")
+            chosen = body if answer.may_post_reviewer_text else neutral_review_body(verdict)
+            # GitHub rejects a bodyless REQUEST_CHANGES/COMMENT (only APPROVE
+            # may be bodyless), so always carry text.
+            text = (chosen or "").strip() or (
+                f"Aggregated swarm panel verdict: {verdict or 'unparseable'}."
+            )
+            return {"event": event, "body": text[:65000], "commit_id": head_sha}
 
         binding_event = event in {
             _REVIEW_EVENT_APPROVE,
@@ -10487,7 +10528,9 @@ class SwarmDispatcher:
             }
             try:
                 async with httpx.AsyncClient(timeout=30) as client:
-                    resp = await client.post(url, json=payload, headers=headers)
+                    resp = await client.post(
+                        url, json=await review_payload(), headers=headers
+                    )
                     if resp.status_code >= 400:
                         detail = (resp.text or "")[:240]
                         raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
@@ -10662,7 +10705,9 @@ class SwarmDispatcher:
                     )
                     return None
 
-                resp = await client.post(url, json=payload, headers=headers)
+                resp = await client.post(
+                    url, json=await review_payload(), headers=headers
+                )
                 if resp.status_code == 422:
                     body_text = resp.text or ""
                     lower = body_text.casefold()
@@ -16910,6 +16955,45 @@ class SwarmDispatcher:
             )
             return CombinedPassResults(held)
 
+    async def _reviewer_text_answer(
+        self, t: SwarmTrigger, what: str
+    ) -> "_private_review.Answer":
+        """Read the private-review answer for *t*'s PR, off the loop, and log
+        when it withholds reviewer text from *what*. Each call is a fresh
+        read; a caller gating a write calls it at that write."""
+        answer = await asyncio.to_thread(reviewer_text_answer, t.repository, t.number)
+        if not answer.may_post_reviewer_text:
+            log.warning(
+                f"[{DAEMON_NAME}] {what} on {t.repository}#{t.number}: "
+                f"private review {answer.status} ({answer.reason}) — no "
+                "reviewer text published"
+            )
+        return answer
+
+    async def _publish_reviewer_text(
+        self,
+        t: SwarmTrigger,
+        what: str,
+        build_body: Callable[[], str | None],
+        send: Callable[[str], Awaitable[Any]],
+    ) -> bool:
+        """One write of reviewer text, decided at the moment of the write.
+
+        Re-reads the private-review decision immediately before *send*, then
+        builds the body only after a PUBLIC answer, so no body carrying
+        reviewer text is prepared on a stale answer. Anything but PUBLIC
+        (PRIVATE, UNKNOWN, a lookup that raised) sends nothing and returns
+        False. A body of None sends nothing. Exceptions from *send* propagate
+        to the caller, as a direct POST's would."""
+        answer = await self._reviewer_text_answer(t, what)
+        if not answer.may_post_reviewer_text:
+            return False
+        body = build_body()
+        if body is None:
+            return False
+        await send(body)
+        return True
+
     async def _post_combined_comments(
         self,
         trigger: SwarmTrigger,
@@ -16930,6 +17014,9 @@ class SwarmDispatcher:
         combined_by = next(iter(accepted.values())).skill if accepted else ""
         if not accepted or not review_head:
             return posted
+        answer = await self._reviewer_text_answer(trigger, "combined-pass comments")
+        if not answer.may_post_reviewer_text:
+            return posted
         url = (
             f"https://api.github.com/repos/{trigger.repository}/issues/"
             f"{trigger.number}/comments"
@@ -16941,6 +17028,13 @@ class SwarmDispatcher:
             return posted
         try:
             async with httpx.AsyncClient(timeout=30) as client:
+                async def send(body: str) -> None:
+                    resp = await client.post(
+                        url, json={"body": body},
+                        headers=self._github_headers(trigger.repository),
+                    )
+                    resp.raise_for_status()
+
                 for lens, res in accepted.items():
                     if lens in remote:
                         if _github_app_token.lens_has_own_app(lens):
@@ -16950,35 +17044,38 @@ class SwarmDispatcher:
                             ):
                                 posted.add(lens)
                             continue
-                        remote_body = verified_remote_comment(
-                            lens, remote[lens], res.stdout, review_head
-                        )
-                        if remote_body is None:
-                            log.error(
-                                f"[{DAEMON_NAME}] review:{lens} final comment would "
-                                f"be read differently on {trigger.repository}"
-                                f"#{trigger.number}: not posted"
+
+                        def remote_body(lens=lens, res=res) -> str | None:
+                            built = verified_remote_comment(
+                                lens, remote[lens], res.stdout, review_head
                             )
-                            continue
-                        resp = await client.post(
-                            url, json={"body": remote_body},
-                            headers=self._github_headers(trigger.repository),
-                        )
-                        resp.raise_for_status()
-                        posted.add(lens)
+                            if built is None:
+                                log.error(
+                                    f"[{DAEMON_NAME}] review:{lens} final comment would "
+                                    f"be read differently on {trigger.repository}"
+                                    f"#{trigger.number}: not posted"
+                                )
+                            return built
+
+                        if await self._publish_reviewer_text(
+                            trigger, f"review:{lens} comment", remote_body, send
+                        ):
+                            posted.add(lens)
                         continue
-                    body = review_carry.compose_combined_comment(
-                        res.stdout,
-                        compose_lens_review_marker(lens, review_head),
-                        provenance=review_carry.combined_provenance(
-                            lens, [k for k in accepted], combined_by
-                        ),
-                    )
-                    resp = await client.post(
-                        url, json={"body": body}, headers=self._github_headers(trigger.repository)
-                    )
-                    resp.raise_for_status()
-                    posted.add(lens)
+
+                    def combined_body(lens=lens, res=res) -> str:
+                        return review_carry.compose_combined_comment(
+                            res.stdout,
+                            compose_lens_review_marker(lens, review_head),
+                            provenance=review_carry.combined_provenance(
+                                lens, [k for k in accepted], combined_by
+                            ),
+                        )
+
+                    if await self._publish_reviewer_text(
+                        trigger, f"review:{lens} comment", combined_body, send
+                    ):
+                        posted.add(lens)
         except Exception as exc:
             log.warning(f"[{DAEMON_NAME}] combined-pass comment post failed: {exc}")
         return posted
@@ -18067,6 +18164,9 @@ class SwarmDispatcher:
             t.repository, "post missing panel comments", detail=f"{t.repository}#{t.number}"
         ):
             return
+        answer = await self._reviewer_text_answer(t, "fallback review comments")
+        if not answer.may_post_reviewer_text:
+            return
         url = (
             f"https://api.github.com/repos/{t.repository}/issues/"
             f"{t.number}/comments"
@@ -18128,25 +18228,32 @@ class SwarmDispatcher:
                             f"#{t.number}; the lens stays pending until its App posts"
                         )
                         continue
-                    if lens in remote_lenses:
-                        body = verified_remote_comment(
-                            lens, agents.get(lens, ""), captured[lens], head_sha
-                        )
-                        if body is None:
-                            log.error(
-                                f"[{DAEMON_NAME}] review:{lens} final comment would be "
-                                f"read differently on {t.repository}#{t.number}: not posted"
+                    def fallback_body(lens=lens) -> str | None:
+                        if lens in remote_lenses:
+                            built = verified_remote_comment(
+                                lens, agents.get(lens, ""), captured[lens], head_sha
                             )
-                            continue
-                    else:
-                        body = compose_fallback_comment(
+                            if built is None:
+                                log.error(
+                                    f"[{DAEMON_NAME}] review:{lens} final comment would be "
+                                    f"read differently on {t.repository}#{t.number}: not posted"
+                                )
+                            return built
+                        return compose_fallback_comment(
                             lens, agents.get(lens, "unknown panelist"),
                             captured[lens], head_sha,
                         )
-                    post = await client.post(
-                        url, json={"body": body}, headers=self._github_headers(t.repository)
-                    )
-                    post.raise_for_status()
+
+                    async def send(body: str) -> None:
+                        post = await client.post(
+                            url, json={"body": body}, headers=self._github_headers(t.repository)
+                        )
+                        post.raise_for_status()
+
+                    if not await self._publish_reviewer_text(
+                        t, f"fallback review:{lens} comment", fallback_body, send
+                    ):
+                        continue
                     log.info(
                         f"[{DAEMON_NAME}] posted fallback review:{lens} "
                         f"comment on {t.repository}#{t.number}"
@@ -18180,7 +18287,11 @@ class SwarmDispatcher:
     ) -> bool:
         """Post a return-only lens's review as that lens's own App. Fails
         closed: no declared App, no token, or a failed post leaves the lens
-        pending. Never uses the shared identity and never logs the token."""
+        pending. Never uses the shared identity and never logs the token.
+
+        The private-review decision is read at the POST, after the token
+        fetch (`_publish_reviewer_text`); anything but PUBLIC posts
+        nothing."""
         token = await self._lens_app_token(lens, agent, t.repository)
         if not token:
             log.error(
@@ -18188,20 +18299,27 @@ class SwarmDispatcher:
                 f"{t.repository}#{t.number}: the lens stays pending"
             )
             return False
-        body = verified_remote_comment(lens, agent, text, head_sha)
-        if body is None:
-            log.error(
-                f"[{DAEMON_NAME}] review:{lens} final comment would be read "
-                f"differently on {t.repository}#{t.number}: not posted"
+
+        def remote_body() -> str | None:
+            body = verified_remote_comment(lens, agent, text, head_sha)
+            if body is None:
+                log.error(
+                    f"[{DAEMON_NAME}] review:{lens} final comment would be read "
+                    f"differently on {t.repository}#{t.number}: not posted"
+                )
+            return body
+
+        async def send(body: str) -> None:
+            resp = await client.post(
+                url,
+                json={"body": body},
+                headers={"Accept": "application/vnd.github+json",
+                         "Authorization": f"Bearer {token}"},
             )
+            resp.raise_for_status()
+
+        if not await self._publish_reviewer_text(t, f"review:{lens}", remote_body, send):
             return False
-        resp = await client.post(
-            url,
-            json={"body": body},
-            headers={"Accept": "application/vnd.github+json",
-                     "Authorization": f"Bearer {token}"},
-        )
-        resp.raise_for_status()
         log.info(
             f"[{DAEMON_NAME}] posted review:{lens} for {t.repository}#{t.number} "
             "as the lens's own App"
@@ -18257,13 +18375,23 @@ class SwarmDispatcher:
                     ]
                     if not own:
                         continue
-                    patch = await client.patch(
-                        f"https://api.github.com/repos/{t.repository}/issues/comments/"
-                        f"{own[-1]['id']}",
-                        json={"body": text.strip()},
-                        headers=write_headers,
+
+                    async def send(body: str, comment_id=own[-1]["id"],
+                                   write_headers=write_headers) -> None:
+                        patch = await client.patch(
+                            f"https://api.github.com/repos/{t.repository}/issues/comments/"
+                            f"{comment_id}",
+                            json={"body": body},
+                            headers=write_headers,
+                        )
+                        patch.raise_for_status()
+
+                    # The checklist text is the lens's own output about this
+                    # PR, so it is withheld exactly as its review is.
+                    await self._publish_reviewer_text(
+                        t, f"{lens} expectation update",
+                        lambda text=text: text.strip(), send,
                     )
-                    patch.raise_for_status()
             except Exception as exc:  # noqa: BLE001 — best effort
                 log.warning(
                     f"[{DAEMON_NAME}] {lens} expectation update on "
@@ -19316,6 +19444,9 @@ class SwarmDispatcher:
             t.repository, "post missing vanellus comment", detail=f"{t.repository}#{t.number}"
         ):
             return
+        answer = await self._reviewer_text_answer(t, "Vanellus fallback comment")
+        if not answer.may_post_reviewer_text:
+            return
 
         url = (
             f"https://api.github.com/repos/{t.repository}/issues/"
@@ -19355,15 +19486,23 @@ class SwarmDispatcher:
                     block_kind = "content"
                 elif fallback_verdict == "blocked":
                     block_kind = "process"
-                body = compose_vanellus_fallback_comment(
-                    result.stdout, head_sha, block_kind
-                )
-                post = await client.post(
-                    url,
-                    json={"body": body},
-                    headers=self._github_headers(t.repository),
-                )
-                post.raise_for_status()
+
+                async def send(body: str) -> None:
+                    post = await client.post(
+                        url,
+                        json={"body": body},
+                        headers=self._github_headers(t.repository),
+                    )
+                    post.raise_for_status()
+
+                if not await self._publish_reviewer_text(
+                    t, "Vanellus fallback comment",
+                    lambda: compose_vanellus_fallback_comment(
+                        result.stdout, head_sha, block_kind
+                    ),
+                    send,
+                ):
+                    return
                 log.info(
                     f"[{DAEMON_NAME}] posted fallback Vanellus aggregation "
                     f"comment on {t.repository}#{t.number}"

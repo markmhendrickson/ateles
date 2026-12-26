@@ -3,26 +3,41 @@
     ATELES_SKIP_DOTENV=1 .venv/bin/python execution/daemons/apis/fly_machine_status.py \
         --provider all
 
-Prints exactly one closed JSON envelope (at most 4 KiB) and nothing else:
+Prints exactly one closed JSON envelope (at most 32 KiB) and nothing else:
 
-    {"schema_version": 1, "complete": bool,
+    {"schema_version": 3, "complete": bool,
      "machines": [{"provider", "machine_state", "run_marker_present",
-                   "job_config_present"}],
+                   "job_config_present", "run_id", "queued_count", "waiters",
+                   "machine_id", "job_run_id", "machine_index", "machine_count"}],
      "errors": [{"provider", "code", "http_status"}]}
 
+Version 3 has one closed machine row for both binding forms. A singular
+``_MACHINE_ID`` binding gives one row with ``machine_id`` null (its id is not
+printed), ``machine_index`` 0 and ``machine_count`` 1; a plural
+``_MACHINE_IDS`` binding gives one row per machine with its configured id,
+its 0-based position and the list length. A row standing in for a binding that
+was never read (configuration refused, or the whole run timed out) has
+``machine_id`` null, ``machine_index`` 0 and ``machine_count`` null. Rows are
+ordered by provider, then by configured order. Version 2 had a different row
+shape and is not accepted by this command's validator; a version-2 reader
+must refuse version 3 rather than read it.
+
 It reads ``APIS_FLY_APP``, ``APIS_FLY_API_TOKEN`` and the per-provider
-``APIS_FLY_<PROVIDER>_MACHINE_ID`` bindings from the process environment
+``APIS_FLY_<PROVIDER>_MACHINE_ID`` or ``MACHINE_IDS`` bindings from the environment
 through ``FlyConfig.from_env`` and loads no env or key file. Every requested
 binding is checked before any request: if one is missing, malformed or shared
 with another provider, no machine is read. Otherwise it makes at most one
-``GET /machines/<id>`` per requested provider through the existing
+``GET /machines/<id>`` per configured machine through the existing
 ``FlyMachinesClient``. The whole run, including cancelling unfinished reads and
 closing the client, finishes inside one 10-second deadline: no retries, no
-lease, no start/stop/update/destroy, no executor, ledger or Neotoma.
+lease, no start/stop/update/destroy, no executor or Neotoma. The local ledger
+is read without writing; its queue entries supply task ids and waiter ages.
 
 Nothing read from the API, the environment or the command line is echoed:
-not job files, env, metadata, names, machine or run ids, versions, error
-text, URLs or argument values. ``complete`` means every requested machine was
+not job files, env, metadata, names, versions, error text, URLs or argument
+values. Only a configured machine ID (plural bindings only) and a validated
+run marker are included. Run and task ids use a bounded safe alphabet.
+``complete`` means every requested machine and the queue ledger were
 read (an explicit 404 reads as ``absent``); it does not mean a machine is
 free, clean or released, and nothing here authorizes a release. Exit 0 only
 when complete; otherwise exit 2.
@@ -42,13 +57,18 @@ from typing import Any
 import fly_runner
 import httpx
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 DEADLINE_SECONDS = 10.0
 # Held back from the reads, inside the deadline, for cancelling unfinished
 # reads and letting their clients close (capped at a quarter of the deadline).
 CLEANUP_SECONDS = 0.5
-MAX_OUTPUT_BYTES = 4096
+MAX_OUTPUT_BYTES = 32768
 PROVIDERS: tuple[str, ...] = ("claude", "codex", "cursor")
+# Up to eight login machines per provider.
+MAX_MACHINES = len(PROVIDERS) * 8
+# One error per machine plus the queue ledger's own: a failed ledger read
+# must never be cut off by the machine errors it arrives with.
+MAX_ERRORS = MAX_MACHINES + 1
 EXIT_COMPLETE = 0
 EXIT_INCOMPLETE = 2
 
@@ -65,19 +85,23 @@ TIMED_OUT = "timed_out"
 INVALID_ARGUMENTS = "invalid_arguments"
 INTERRUPTED = "interrupted"
 UNEXPECTED_ERROR = "unexpected_error"
+QUEUE_UNAVAILABLE = "queue_unavailable"
 ERROR_CODES: frozenset[str] = frozenset({
     MISSING_CONFIGURATION, INVALID_CONFIGURATION, MISSING_BINDING, INVALID_BINDING,
     DUPLICATE_BINDING, REQUEST_FAILED, MALFORMED_RESPONSE, UNRECOGNIZED_STATE, TIMED_OUT,
-    INVALID_ARGUMENTS, INTERRUPTED, UNEXPECTED_ERROR,
+    INVALID_ARGUMENTS, INTERRUPTED, UNEXPECTED_ERROR, QUEUE_UNAVAILABLE,
 })  # fmt: skip
 
 USAGE = "usage: fly_machine_status.py [--provider {all,claude,codex,cursor}]\n"
 HELP = USAGE + (
     "\nBounded read-only status of the configured Fly login machines.\n"
-    "Prints one fixed JSON envelope: per provider the machine state and whether\n"
-    "a run marker or job config is present; no ids, names, files or values.\n"
+    "Prints one fixed JSON envelope: per machine state, holding run,\n"
+    "and queued task ids and ages per provider.\n"
+    "Schema version 3: every row has the same keys; plural bindings include\n"
+    "configured machine IDs, and each row its position in its provider's list.\n"
     "With no option, --provider defaults to all.\n"
     "Reads APIS_FLY_APP, APIS_FLY_API_TOKEN and APIS_FLY_<PROVIDER>_MACHINE_ID\n"
+    "or APIS_FLY_<PROVIDER>_MACHINE_IDS\n"
     "from the environment; see docs/cloud_hosting.md.\n"
     "Exit 0 only when every requested machine was read; otherwise 2.\n"
     "A complete status does not mean a machine is free or may be released.\n"
@@ -87,7 +111,7 @@ INVALID_ARGUMENTS_TEXT = "fly_machine_status: invalid arguments\n" + USAGE
 # Fly app names and machine ids as the Machines API issues them. Anything
 # else would change the request path, so it is refused before any call.
 _APP_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
-_MACHINE_ID_RE = re.compile(r"[A-Za-z0-9]{1,64}", re.ASCII)
+_MACHINE_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
 # A deploy token is either one printable no-space token (``fo1_...``,
 # ``fm2_...``) or a Fly macaroon, which is one scheme word, a single space and
 # a no-space token (``FlyV1 fm2_a,fm2_b``; commas are inside the token).
@@ -151,8 +175,44 @@ def _error(provider: str | None, code: str, http_status: int | None = None) -> d
     return {"provider": literal, "code": code, "http_status": status}
 
 
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_.:/#-]{1,128}", re.ASCII)
+_RUN_ID_RE = re.compile(r"fly-[0-9a-f]{16}", re.ASCII)
+
+
+def _run_id_view(value: object) -> str | None:
+    """A machine's run marker as printed (``run_id`` and ``job_run_id``): the
+    id when it has the runner's fixed ``fly-`` + 16 hex shape, else None. The
+    marker comes from machine metadata or environment, so no other value is
+    ever printed."""
+    return value if isinstance(value, str) and _RUN_ID_RE.fullmatch(value) else None
+
+
+def _run_id_shown(value: object) -> bool:
+    return value is None or (isinstance(value, str) and _RUN_ID_RE.fullmatch(value) is not None)
+
+
+def _safe_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value) else None
+
+
+def _with_queue(row: dict, run_id: str | None = None,
+                waiters: list[dict] | None = None) -> dict:
+    return {**row, "run_id": _run_id_view(run_id),
+            "queued_count": len(waiters) if waiters is not None else None,
+            "waiters": waiters[:32] if waiters is not None else None}
+
+
+def _placed(row: dict, machine_id: str | None, run_id: str | None,
+            index: int, count: int | None) -> dict:
+    """*row* with the version-3 position fields, in the closed key order."""
+    return {**row, "machine_id": machine_id, "job_run_id": _run_id_view(run_id),
+            "machine_index": index, "machine_count": count}
+
+
 def _unknown(provider: str) -> dict:
-    return fly_runner.status_row(provider, "unknown", None, None)
+    """A row for a provider whose binding was never read: no id, no count."""
+    return _placed(_with_queue(fly_runner.status_row(provider, "unknown", None, None)),
+                   None, None, 0, None)
 
 
 def _envelope(machines: list[dict], errors: list[dict]) -> dict:
@@ -162,10 +222,12 @@ def _envelope(machines: list[dict], errors: list[dict]) -> dict:
         and all(m["machine_state"] != "unknown" for m in machines)
     )
     return {"schema_version": SCHEMA_VERSION, "complete": complete,
-            "machines": machines[:len(PROVIDERS)], "errors": errors[:len(PROVIDERS)]}  # fmt: skip
+            "machines": machines[:MAX_MACHINES], "errors": errors[:MAX_ERRORS]}  # fmt: skip
 
 
-_ROW_KEYS = ("provider", "machine_state", "run_marker_present", "job_config_present")
+_ROW_KEYS = ("provider", "machine_state", "run_marker_present", "job_config_present",
+             "run_id", "queued_count", "waiters", "machine_id", "job_run_id",
+             "machine_index", "machine_count")
 _ERROR_KEYS = ("provider", "code", "http_status")
 _STATES = fly_runner.MACHINE_STATES | {"absent", "unknown"}
 
@@ -183,9 +245,9 @@ def _check_envelope(envelope: Any) -> None:
         and envelope["schema_version"] == SCHEMA_VERSION
         and isinstance(envelope["complete"], bool)
         and type(envelope["machines"]) is list
-        and len(envelope["machines"]) <= len(PROVIDERS)
+        and len(envelope["machines"]) <= MAX_MACHINES
         and type(envelope["errors"]) is list
-        and len(envelope["errors"]) <= len(PROVIDERS)
+        and len(envelope["errors"]) <= MAX_ERRORS
     )
     if ok:
         for row in envelope["machines"]:
@@ -196,7 +258,29 @@ def _check_envelope(envelope: Any) -> None:
                 and row["machine_state"] in _STATES
                 and flag(row["run_marker_present"])
                 and flag(row["job_config_present"])
+                and _run_id_shown(row["run_id"])
+                and ((row["queued_count"] is None and row["waiters"] is None)
+                     or (type(row["queued_count"]) is int and row["queued_count"] >= 0
+                         and type(row["waiters"]) is list
+                         and len(row["waiters"]) <= 32
+                         and len(row["waiters"]) <= row["queued_count"]))
             )
+            if ok and row["waiters"] is not None:
+                ok = all(type(waiter) is dict and tuple(waiter) == ("task_id", "age_seconds")
+                         and (waiter["task_id"] is None or
+                              _safe_id(waiter["task_id"]) is not None)
+                         and type(waiter["age_seconds"]) is int
+                         and waiter["age_seconds"] >= 0 for waiter in row["waiters"])
+            if ok:
+                index, count = row["machine_index"], row["machine_count"]
+                ok = ((row["machine_id"] is None
+                       or (isinstance(row["machine_id"], str)
+                           and bool(_MACHINE_ID_RE.fullmatch(row["machine_id"]))))
+                      and _run_id_shown(row["job_run_id"])
+                      and type(index) is int
+                      and ((count is None and index == 0 and row["machine_id"] is None)
+                           or (type(count) is int and 1 <= count <= 8
+                               and 0 <= index < count)))
         for err in envelope["errors"]:
             status = err.get("http_status") if type(err) is dict else None
             ok = ok and (
@@ -237,17 +321,22 @@ def _load_config() -> fly_runner.FlyConfig:
 
 
 def _binding_problem(config: fly_runner.FlyConfig, provider: str) -> str:
-    machine_id = config.login_machines.get(provider)
-    if not machine_id:
+    value = config.login_machines.get(provider)
+    if not value:
         return MISSING_BINDING
-    if not _MACHINE_ID_RE.fullmatch(machine_id):
+    ids = fly_runner.login_machine_ids(value)
+    if not 1 <= len(ids) <= 8 or any(not _MACHINE_ID_RE.fullmatch(mid) for mid in ids):
         return INVALID_BINDING
-    others = [
-        p
-        for p, mid in config.login_machines.items()
-        if p != provider and mid == machine_id
-    ]
-    return DUPLICATE_BINDING if others else ""
+    # A machine listed twice in this binding, or also bound to another
+    # provider, is a duplicate for this provider only.
+    other_ids = {
+        mid
+        for p, other in config.login_machines.items()
+        if p != provider
+        for mid in fly_runner.login_machine_ids(other)
+    }
+    shared = len(set(ids)) != len(ids) or any(mid in other_ids for mid in ids)
+    return DUPLICATE_BINDING if shared else ""
 
 
 def _failure_code(exc: BaseException) -> tuple[str, int | None]:
@@ -262,12 +351,43 @@ def _failure_code(exc: BaseException) -> tuple[str, int | None]:
     return UNEXPECTED_ERROR, None
 
 
+def _row(provider: str, machine_id: str, machine: dict | None,
+         *, plural: bool, index: int = 0, count: int = 1,
+         absent: bool = False) -> dict:
+    if machine is None and not absent:
+        row = _with_queue(fly_runner.status_row(provider, "unknown", None, None))
+        run_id = None
+    else:
+        row = fly_runner.project_machine_status(provider, machine, absent=absent)
+        run_id = (fly_runner._config_run_id(machine["config"])
+                  if machine is not None and row["machine_state"] != "unknown" else None)
+        row = _with_queue(row, run_id)
+    # A singular binding's id is never printed; its row is position 0 of 1.
+    return _placed(row, machine_id if plural else None, run_id, index, count)
+
+
 async def _read(client: fly_runner.FlyMachinesClient, provider: str,
-                machine_id: str) -> dict:  # fmt: skip
+                machine_id: str, *, plural: bool = False,
+                index: int = 0, count: int = 1) -> dict:  # fmt: skip
     machine = await client.get(machine_id)
     if machine is None:
-        return fly_runner.project_machine_status(provider, None, absent=True)
-    return fly_runner.project_machine_status(provider, machine)
+        return _row(provider, machine_id, None, plural=plural, index=index,
+                    count=count, absent=True)
+    return _row(provider, machine_id, machine, plural=plural, index=index, count=count)
+
+
+def _queue_views(config: fly_runner.FlyConfig, providers: tuple[str, ...]) -> dict:
+    """One validated, read-only view of the atomic ledger file."""
+    ledger = fly_runner.FlyLedger(config.ledger_path)
+    doc = ledger._snapshot(time.time()).document()
+    now = time.time()
+    views = {provider: [] for provider in providers}
+    for row in doc.get("queue_waiters", {}).values():
+        provider = row["provider"]
+        if provider in views and now - row["updated_at"] <= 1200:
+            views[provider].append({"task_id": _safe_id(row["task_id"]),
+                                    "age_seconds": max(0, int(now - row["entered_at"]))})
+    return views
 
 
 def _remaining(deadline: float) -> float:
@@ -290,6 +410,9 @@ async def collect(providers: tuple[str, ...], *,
         config = _load_config()
     except _Rejected as rejected:
         return _envelope([], [_error(None, rejected.code)])
+    if any("_MACHINE_ID" in problem for problem in config.setting_problems):
+        return _envelope([_unknown(p) for p in providers],
+                         [_error(None, INVALID_CONFIGURATION)])
     # One bad binding stops the whole command before any client call, so a
     # partial read never stands in for a full one.
     binding_errors = [
@@ -299,14 +422,31 @@ async def collect(providers: tuple[str, ...], *,
     ]
     if binding_errors:
         return _envelope([_unknown(p) for p in providers], binding_errors)
-    rows: dict[str, dict] = {}
+    try:
+        queue_views = _queue_views(config, providers)
+    except (OSError, ValueError, fly_runner.FlyLedgerError):
+        queue_views = {provider: [] for provider in providers}
+        queue_error = True
+    else:
+        queue_error = False
+    ids = {provider: fly_runner.login_machine_ids(config.login_machines[provider])
+           for provider in providers}
+    bindings = [(provider, mid) for provider in providers for mid in ids[provider]]
+    # Position within the provider's configured list, and that list's length.
+    places = {(provider, mid): (index, len(ids[provider]))
+              for provider in providers for index, mid in enumerate(ids[provider])}
+    plural_bindings = {
+        provider: isinstance(config.login_machines[provider], tuple)
+        for provider in providers
+    }
+    rows: dict[tuple[str, str], dict] = {}
     errors: list[dict] = []
     client = fly_runner.FlyMachinesClient(config, transport=transport)
-    reads: dict[str, asyncio.Task] = {
-        provider: asyncio.ensure_future(
-            _read(client, provider, config.login_machines[provider])
-        )
-        for provider in providers
+    reads: dict[tuple[str, str], asyncio.Task] = {
+        (provider, mid): asyncio.ensure_future(_read(
+            client, provider, mid, plural=plural_bindings[provider],
+            index=places[(provider, mid)][0], count=places[(provider, mid)][1]))
+        for provider, mid in bindings
     }
     read_budget = max(0.0, deadline - _cleanup_seconds() - time.monotonic())
     _done, pending = await asyncio.wait(reads.values(), timeout=read_budget)
@@ -316,26 +456,45 @@ async def collect(providers: tuple[str, ...], *,
         # Bounded: a read that ignores cancellation or hangs while closing its
         # client is abandoned at the deadline, not waited on.
         await asyncio.wait(pending, timeout=_remaining(deadline))
-    for provider, task in reads.items():
+    for (provider, mid), task in reads.items():
         if task in pending:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved so it is never logged; not printed
-            rows[provider] = _unknown(provider)
+            rows[(provider, mid)] = _row(provider, mid, None,
+                                         plural=plural_bindings[provider],
+                                         index=places[(provider, mid)][0],
+                                         count=places[(provider, mid)][1])
             errors.append(_error(provider, TIMED_OUT))
             continue
         exc = task.exception() if not task.cancelled() else TimeoutError()
         if exc is None:
-            rows[provider] = task.result()
-            if rows[provider]["machine_state"] == "unknown":
+            rows[(provider, mid)] = task.result()
+            if rows[(provider, mid)]["machine_state"] == "unknown":
                 # ``client.get`` already validated the machine, so the only
                 # way the projector answers unknown here is a state outside
                 # its vocabulary.
                 errors.append(_error(provider, UNRECOGNIZED_STATE))
             continue
-        rows[provider] = _unknown(provider)
+        rows[(provider, mid)] = _row(provider, mid, None,
+                                     plural=plural_bindings[provider],
+                                     index=places[(provider, mid)][0],
+                                     count=places[(provider, mid)][1])
         code, status = _failure_code(exc)
         errors.append(_error(provider, code, status))
-    machines = [rows[p] for p in providers]
+    machines = [rows[binding] for binding in bindings]
+    if not queue_error:
+        # The queue is per provider: it is reported once, on the provider's
+        # first configured machine; its other rows carry null queue fields.
+        queued: set[str] = set()
+        for row in machines:
+            if row["provider"] in queued:
+                continue
+            queued.add(row["provider"])
+            waiting = queue_views[row["provider"]]
+            row["queued_count"] = len(waiting)
+            row["waiters"] = waiting[:32]
+    if queue_error:
+        errors.append(_error(None, QUEUE_UNAVAILABLE))
     return _envelope(machines, errors)
 
 

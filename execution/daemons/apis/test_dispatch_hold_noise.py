@@ -205,11 +205,24 @@ def test_guard_fails_closed_on_resolver_exception(monkeypatch):
     assert apis._guessed_owner_is_low_stakes("fringilla", {}) is False
 
 
-@pytest.mark.parametrize("status", ["bogus_status", "approved", "ready", "blocked"])
-def test_unknown_or_other_status_is_not_left_as_filed(world, status):
-    # Allow-list of not-started statuses: anything else keeps its normal path.
+@pytest.mark.parametrize("status", ["blocked", "failed", "routed"])
+def test_other_recognised_status_is_not_left_as_filed(world, status):
+    # Allow-list of not-started statuses: any other recognised lifecycle state
+    # keeps its normal path.
     _run(_guessed(status=status))
     assert world["statuses"], "must reach routing/gating, not be left as filed"
+
+
+@pytest.mark.parametrize("status", ["bogus_status", "approved", "ready"])
+def test_unrecognised_status_holds_dispatch(world, status):
+    # A status no lifecycle mapping recognises must not reach a routing write
+    # or the gate: the transition helper treats an unknown origin as
+    # permissive. Dispatch is held and the status is reported instead.
+    notifier = _run(_guessed(status=status))
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert len(notifier.sent) == 1
+    assert "status is unrecognised" in notifier.sent[0]
+    assert "Dispatch is held for this task; reconcile its status." in notifier.sent[0]
 
 
 def test_guessed_owner_with_effect_action_inferred_from_text_still_holds(world):
@@ -469,9 +482,13 @@ def test_gate_context_names_the_skill_dispatch_runs(world, task, skill):
 
 
 @pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])
-def test_tags_that_are_not_a_list_read_as_no_tags(world, tags):
-    # They used to raise when the words were added, losing the dispatch event.
+def test_nonlist_tags_are_permissive_only_for_display(world, tags):
+    # The display reader stays permissive; a routing decision must alert and
+    # leave the task untouched instead of inferring an owner from its words.
     snapshot = _guessed(tags=tags)
-    assert apis._task_gate_context(snapshot)[0] == "fringilla"
+    assert apis._stored_tags(snapshot) == []
+    with pytest.raises(ValueError, match="stored tags are unreadable"):
+        apis._task_gate_context(snapshot)
     notifier = _run(snapshot)
-    _nothing_happened(world, notifier)
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert len(notifier.sent) == 1 and "ownership unknown" in notifier.sent[0]

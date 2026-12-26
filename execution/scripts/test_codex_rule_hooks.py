@@ -79,9 +79,15 @@ def _hook_commands(event: str) -> list[str]:
     ]
 
 
+# A local port nothing listens on, refused at once. A hook run that names no
+# fake server must still never fall back to the production Neotoma URL.
+_UNREACHABLE_NEOTOMA = "http://127.0.0.1:1"
+
+
 def _run(command: str, event: dict, *, env: dict[str, str] | None = None):
     run_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"), "ATELES_POLICY_CACHE_TTL_S": "0",
+        "NEOTOMA_BASE_URL": _UNREACHABLE_NEOTOMA,
     }
     if env:
         run_env.update(env)
@@ -807,9 +813,13 @@ class TestCodexGuardEffect(unittest.TestCase):
         # Codex honours a refusal only when stderr carries a reason: exit 2 with an empty stderr is a FAILED hook
         # and the tool call still runs. The inspection-budget refusal must therefore also write its reason.
         script = REPO_ROOT / ".claude" / "hooks" / "credential_read_guard.py"
+        guard = runpy.run_path(os.fspath(script))
+        # One operand with more list members than the guard's step budget trips the same refusal as a
+        # megabyte-long operand, in a fraction of the time: the 1.4 MB operand this test once used took
+        # tens of seconds to tokenise, so it timed out at random on a loaded runner.
+        oversized = "cat " + "a," * (guard["_MAX_OPERAND_STEPS"] + 100)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            oversized = "cat " + "a/" * 700000
             for tool in ("Bash", "exec_command", "local_shell"):
                 with self.subTest(tool=tool):
                     result = _run(f"python3 {shlex.quote(os.fspath(script))}", {
@@ -818,6 +828,7 @@ class TestCodexGuardEffect(unittest.TestCase):
                     }, env={"HOME": os.fspath(home)})
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertTrue(result.stderr.strip(), "a refusal without a stderr reason is not honoured by Codex")
+                    self.assertIn(guard["_COMPLEX_OPERAND_REASON"], result.stderr)
                     self.assertEqual(
                         json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 

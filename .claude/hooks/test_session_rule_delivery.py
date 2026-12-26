@@ -112,8 +112,9 @@ def _run(hook: str, cwd: Path, project_dir: Path, session_id: str,
         "PATH": "/usr/bin:/bin:/usr/local/bin", "ATELES_POLICY_CACHE_TTL_S": "0",
         "CLAUDE_PROJECT_DIR": str(project_dir),
     }
-    if base_url:
-        env["NEOTOMA_BASE_URL"] = base_url
+    # Never the production URL the hook falls back to: a local port nothing
+    # listens on refuses at once instead of spending the timeout on retries.
+    env["NEOTOMA_BASE_URL"] = base_url or "http://127.0.0.1:1"
     if extra_env:
         env.update(extra_env)
     payload = json.dumps({"session_id": session_id})

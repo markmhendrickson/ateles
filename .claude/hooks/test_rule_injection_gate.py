@@ -193,10 +193,19 @@ def edge_aware_fake_neotoma():
         thread.join(timeout=5)
 
 
+# A local port nothing listens on: a connection to it is refused at once, so
+# a run that names no fake server still never leaves this host. Without it the
+# hook falls back to the production Neotoma URL, and a slow or unreachable
+# network spends the whole subprocess timeout on its read retries.
+_UNREACHABLE_NEOTOMA = "http://127.0.0.1:1"
+
+
 def _run(event: dict, base_url: str | None = None):
-    env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "ATELES_POLICY_CACHE_TTL_S": "0"}
-    if base_url:
-        env["NEOTOMA_BASE_URL"] = base_url
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "ATELES_POLICY_CACHE_TTL_S": "0",
+        "NEOTOMA_BASE_URL": base_url or _UNREACHABLE_NEOTOMA,
+    }
     return subprocess.run(
         [sys.executable, HOOK],
         input=json.dumps(event),
@@ -984,7 +993,7 @@ class TestFailOpenOnUnreachableNeotoma:
                 "tool_name": "mcp__mcpsrv_neotoma__correct",
                 "tool_input": {"entity_id": "ent_x", "entity_type": "agent_policy", "field": "rule"},
             },
-            base_url="http://127.0.0.1:1",  # nothing listens here
+            base_url=_UNREACHABLE_NEOTOMA,  # nothing listens here
         )
         assert result.returncode == 0
         assert result.stdout.strip() == ""
@@ -998,7 +1007,7 @@ class TestFailOpenOnUnreachableNeotoma:
                 "tool_name": "mcp__mcpsrv_neotoma__correct",
                 "tool_input": {"entity_id": "ent_x", "entity_type": "agent_grant", "field": "entity_types"},
             },
-            base_url="http://127.0.0.1:1",
+            base_url=_UNREACHABLE_NEOTOMA,
         )
         assert result.returncode == 0
         payload = json.loads(result.stdout)
@@ -1024,7 +1033,11 @@ class TestMalformedInputFailsOpen:
             capture_output=True,
             text=True,
             cwd=str(REPO_ROOT),
-            env={"PATH": "/usr/bin:/bin:/usr/local/bin", "ATELES_POLICY_CACHE_TTL_S": "0"},
+            env={
+                "PATH": "/usr/bin:/bin:/usr/local/bin",
+                "ATELES_POLICY_CACHE_TTL_S": "0",
+                "NEOTOMA_BASE_URL": _UNREACHABLE_NEOTOMA,
+            },
             timeout=15,
         )
         assert result.returncode == 0

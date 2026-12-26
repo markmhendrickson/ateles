@@ -32,6 +32,7 @@ try:
         PaymentHandler,
         STATUS_FUNDING_PENDING,
         STATUS_SUBMISSION_UNKNOWN,
+        due_date_matches,
         event_matches_profile,
         matching_events,
     )
@@ -40,6 +41,7 @@ except ImportError:
         PaymentHandler,
         STATUS_FUNDING_PENDING,
         STATUS_SUBMISSION_UNKNOWN,
+        due_date_matches,
         event_matches_profile,
         matching_events,
     )
@@ -49,6 +51,19 @@ from .payment_profile import PaymentProfile
 log = logging.getLogger(__name__)
 
 WISE_BASE_URL = "https://api.transferwise.com"
+
+# A recipient list of this many entries or more may be one page of a longer
+# list, so "no match" in it cannot permit creating a recipient.
+_RECIPIENT_PAGE_LIMIT = 20
+
+# The one recipient type compared by IBAN, exactly as Wise spells it.
+_IBAN_RECIPIENT_TYPE = "iban"
+
+# Allow-list of recipient types that are NOT IBAN accounts, exactly as Wise
+# spells them. Only a row of one of these types is skipped without an IBAN.
+# Any type not listed here, or not spelled exactly so, cannot be ruled out as
+# the match and makes the lookup refuse.
+_NON_IBAN_RECIPIENT_TYPES = frozenset({"balance", "sort_code", "aba"})
 
 
 class WiseRecipientError(RuntimeError):
@@ -145,7 +160,7 @@ class WiseTransferHandler(PaymentHandler):
         # with NO keywords is a one-off that may fire on a date alone — this is
         # what stops a stray due_date from bypassing the attendance gate.
         if not self.profile.calendar_keywords and self.profile.due_date:
-            return _due_date_matches(self.profile, self.name)
+            return due_date_matches(self.profile, self.name)
 
         matched = []
         for event in matching_events(self.profile, events):
@@ -354,47 +369,6 @@ class WiseTransferHandler(PaymentHandler):
 
 
 # ---------------------------------------------------------------------------
-# One-off due-date trigger
-# ---------------------------------------------------------------------------
-
-
-def _due_date_matches(profile: PaymentProfile, name: str) -> list[dict]:
-    """Match a one-off profile whose due_date is today or already past.
-
-    Returns at most one match. A malformed due_date does NOT fire the payment —
-    it logs and returns nothing, so a typo can never cause an unintended
-    transfer.
-    """
-    raw = (profile.due_date or "").strip()
-    try:
-        due = date.fromisoformat(raw)
-    except ValueError:
-        log.warning(
-            f"[{name}] invalid due_date {raw!r} (expected ISO YYYY-MM-DD) — not matching"
-        )
-        return []
-
-    today = date.today()
-    if due > today:
-        log.info(f"[{name}] due {due.isoformat()}, not yet due — skipping.")
-        return []
-
-    overdue_days = (today - due).days
-    log.info(
-        f"[{name}] one-off payment due {due.isoformat()}"
-        + (f" ({overdue_days}d overdue)" if overdue_days else " (today)")
-    )
-    return [
-        {
-            "trigger": "due_date",
-            "due_date": due.isoformat(),
-            "overdue_days": overdue_days,
-            "summary": profile.label,
-        }
-    ]
-
-
-# ---------------------------------------------------------------------------
 # Contact loading (from contacts.parquet, generic)
 # ---------------------------------------------------------------------------
 
@@ -562,6 +536,41 @@ def _normalize_iban(iban: str) -> str:
     return "".join((iban or "").split()).upper()
 
 
+def _valid_account_id(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _classify_recipient_row(index: int, acct: Any) -> str | None:
+    """Return the row's IBAN when it is a readable IBAN recipient, or None
+    when it is an allow-listed non-IBAN recipient. Every other row raises
+    :class:`WiseRecipientError`: an unreadable row might be the match, so it
+    never reads as "no match"."""
+
+    def refuse(reason: str) -> WiseRecipientError:
+        return WiseRecipientError(
+            f"Wise recipient list entry {index} {reason}. Not creating a recipient."
+        )
+
+    if not isinstance(acct, dict):
+        raise refuse(f"is not an object ({type(acct).__name__})")
+    acct_type = acct.get("type")
+    details = acct.get("details")
+    if acct_type == _IBAN_RECIPIENT_TYPE and type(acct_type) is str:
+        if not isinstance(details, dict):
+            raise refuse("is an IBAN recipient without readable details")
+        entry_iban = details.get("iban")
+        if not isinstance(entry_iban, str) or not _normalize_iban(entry_iban):
+            raise refuse("is an IBAN recipient without a readable IBAN")
+        return entry_iban
+    if type(acct_type) is str and acct_type in _NON_IBAN_RECIPIENT_TYPES:
+        if not isinstance(details, dict):
+            raise refuse("is a non-IBAN recipient without readable details")
+        if not _valid_account_id(acct.get("id")):
+            raise refuse("is a non-IBAN recipient without a valid id")
+        return None
+    raise refuse("has a recipient type that is missing or not recognised")
+
+
 def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | None:
     """Return the ACTIVE recipient account id for this IBAN, or None.
 
@@ -569,12 +578,15 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     account-holder name is a label that varies in spacing, accents and
     abbreviation between what a payee tells you and what their bank stores.
 
-    None means a lookup that SUCCEEDED and found no active match: the only
-    case in which the caller may create a recipient. A failed lookup (HTTP
-    error, unexpected shape) raises :class:`WiseRecipientError` — it used to
-    read as "not found" and fall through to creating a recipient, which is how
-    a 401 turned into new recipients. Inactive accounts are ignored; more than
-    one active match is ambiguous and raises.
+    None means a lookup that SUCCEEDED, read a plain list shorter than
+    ``_RECIPIENT_PAGE_LIMIT`` in which every row was classified, and found no
+    active match: the only case in which the caller may create a recipient.
+    Every row is either a readable IBAN recipient (compared) or of a type on
+    the ``_NON_IBAN_RECIPIENT_TYPES`` allow-list (skipped); any other row
+    raises :class:`WiseRecipientError`. So do a failed request, a reply that
+    is not a plain list, a full-page list with no active match, an IBAN match
+    without a valid id, and more than one active match. One active match is
+    reused, also on a full page. Inactive accounts are ignored.
     """
     try:
         accounts = _wise_get(token, f"/v1/accounts?profile={profile_id}&currency=EUR")
@@ -584,8 +596,8 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
             "Not creating a recipient."
         ) from exc
 
-    if isinstance(accounts, dict):
-        accounts = accounts.get("content") or accounts.get("accounts") or []
+    # Only a plain list is understood. A wrapper object could carry paging
+    # state this code does not follow, so it is never read as empty.
     if not isinstance(accounts, list):
         raise WiseRecipientError(
             f"Wise /v1/accounts returned an unexpected shape ({type(accounts).__name__}). "
@@ -594,17 +606,25 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
 
     want = _normalize_iban(iban)
     active: list[int] = []
-    for acct in accounts:
-        if not isinstance(acct, dict):
+    for index, acct in enumerate(accounts):
+        entry_iban = _classify_recipient_row(index, acct)
+        if entry_iban is None or _normalize_iban(entry_iban) != want:
             continue
-        details = acct.get("details") or {}
-        if _normalize_iban(str(details.get("iban") or "")) != want:
-            continue
-        if acct.get("active") is False:
-            continue  # an inactive account is never a payable recipient
         account_id = acct.get("id")
-        if account_id:
-            active.append(int(account_id))
+        if not _valid_account_id(account_id):
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} matches this IBAN but has no "
+                "valid id. Not creating or reusing a recipient."
+            )
+        active_flag = acct.get("active")
+        if active_flag is False:
+            continue  # an inactive account is never a payable recipient
+        if active_flag is not None and active_flag is not True:
+            raise WiseRecipientError(
+                f"Wise recipient list entry {index} matches this IBAN but its "
+                "active flag cannot be read. Not creating or reusing a recipient."
+            )
+        active.append(account_id)
     if len(active) > 1:
         raise WiseRecipientError(
             f"{len(active)} active Wise recipients match this IBAN — ambiguous, "
@@ -613,6 +633,14 @@ def _find_existing_recipient(token: str, profile_id: int, iban: str) -> int | No
     if active:
         log.info(f"Reusing existing Wise recipient {active[0]} for this IBAN")
         return active[0]
+    if len(accounts) >= _RECIPIENT_PAGE_LIMIT:
+        raise WiseRecipientError(
+            "No active match for this IBAN, but the Wise recipient list has "
+            f"{_RECIPIENT_PAGE_LIMIT} or more entries and may be incomplete. "
+            "Not creating a recipient. Make sure the recipient exists in Wise, "
+            "then set wise_recipient_id on the payment profile (pinned "
+            "recipients skip the lookup)."
+        )
     return None
 
 
@@ -949,7 +977,7 @@ def _update_task_impl(profile: PaymentProfile, result: dict) -> bool:
 
         # A one-off invoice has no "next" occurrence: close the task and archive
         # the profile so the next daily run cannot pay the same invoice twice.
-        if profile.one_off:
+        if profile.one_off and not profile.calendar_keywords:
             if result.get("status") != "sent":
                 log.info(
                     f"[{profile.name}] one-off payment not sent - leaving task and "

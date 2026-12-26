@@ -376,3 +376,25 @@ def _usage_alert_backoff_starts_empty():
     usage_alerts._retry_after.clear()
     yield
     usage_alerts._retry_after.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_private_review_flag(monkeypatch):
+    """Dispatcher tests never read the live private-review flag.
+
+    Same fake as ``execution/scripts/conftest.py``: the lookup reads an empty,
+    complete result (PUBLIC), so a posting path under test behaves as for an
+    unflagged PR even when a test replaces ``neotoma_http.request_json``. Tests
+    of the private path replace this fake after the fixture runs.
+    """
+    from lib.daemon_runtime import private_review
+
+    def _inert(method, path, body=None, **_kwargs):
+        if method == "POST" and path == "/entities/query":
+            return {"entities": [{"entity_id": "ent_index", "entity_type": "private_review_flag",
+                                  "snapshot": {"flag_key": "private_review_flag_index",
+                                               "index_marker": True, "record_version": "1.0"}}],
+                    "total": 1}
+        raise RuntimeError("no Neotoma private-review store in dispatcher tests")
+
+    monkeypatch.setattr(private_review, "_default_request", _inert)

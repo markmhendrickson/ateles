@@ -1589,6 +1589,11 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
             if not rd.export_agent_work(work, branch=spec.branch, base=delivery.base, ident=ident, **existing):
                 delivery.status, delivery.reason = "no_changes", "the branch adds no commits"
                 return
+            if spec.pr_number:
+                # A correction may carry one merge of the PR's base branch; the
+                # importer confirms that branch on GitHub itself.
+                existing.update(repository=job.repository, pr_base_branch=spec.base_branch,
+                                token=token, max_origin_bytes=job.origin_cap_bytes)
             imported = rd.import_agent_work(work, branch=spec.branch, base=delivery.base, **existing)
             delivery.commit = imported.head
             step = "push_failed"

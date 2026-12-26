@@ -104,6 +104,27 @@ _GIT_MUTATION_RE = re.compile(
 # `git log --grep=res.et`) no longer trips the guard. Verified by the
 # readonly cases in tests/hooks/. Removed per the #245 review panel.
 
+# `git merge-base` is a read-only query, but the mutation matcher sees the
+# word `merge` in it and would treat it as `git merge`. A segment that is
+# EXACTLY one plain merge-base invocation is therefore skipped, and nothing
+# else is: a bare `git` word starting the segment, optionally `-C <path>`, the
+# `merge-base` subcommand, then only the options below and words made of plain
+# revision/path characters. Any other option, any redirection, any shell
+# metacharacter, any other subcommand or any further command in the same
+# segment fails the match, and the segment is judged exactly as before.
+_MERGE_BASE_WORD = r"[A-Za-z0-9._/~@^:+,][A-Za-z0-9._/~@^:+,=-]*"
+_PLAIN_MERGE_BASE_RE = re.compile(
+    rf"git(?:[ \t]+-C[ \t]+{_MERGE_BASE_WORD})?[ \t]+merge-base"
+    rf"(?:[ \t]+(?:--is-ancestor|--all|--independent|--octopus|--fork-point"
+    rf"|{_MERGE_BASE_WORD}))*"
+)
+
+
+def _is_plain_merge_base(segment: str) -> bool:
+    """True only for a segment that is one plain read-only `git merge-base`."""
+    return _PLAIN_MERGE_BASE_RE.fullmatch(segment.strip()) is not None
+
+
 # The remedy, and its counterpart: an actual `git ... worktree add` or
 # `git ... worktree remove` INVOCATION, not a bare substring match. A bare
 # "worktree add" anywhere in command TEXT (e.g. a commit message
@@ -378,6 +399,8 @@ def check_bash(command: str, ateles: Path):
         if m_cd:
             cd_state = _resolve_cand(m_cd.group(1))
         if _is_permitted_worktree_call(segment):
+            continue
+        if _is_plain_merge_base(segment):
             continue
         if not _GIT_MUTATION_RE.search(_scrub_arg_payloads(segment)):
             continue

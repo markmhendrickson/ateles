@@ -99,6 +99,19 @@ Environment variables:
   TYTO_ANALYZE_ENABLED      Set to 0 to disable post-transcription meeting analysis (default: 1)
   TYTO_ANALYZE_MEETING_SKILL  Path to analyze-meeting/SKILL.md (auto-detected from repo root)
   TYTO_ANALYZE_NEOTOMA_SKILL  Path to analyze-neotoma-feedback/SKILL.md (auto-detected)
+
+Per-recording opt-in to process-meeting: analyze-meeting runs after every
+recording by default. An empty regular file named
+`<recording file name>.use-process-meeting` beside a recording, the full name
+including its extension (for `20261220 1000 remote.m4a`,
+`20261220 1000 remote.m4a.use-process-meeting`), runs process-meeting for that
+recording only; two recordings sharing a stem never share a marker, and a
+stem-only marker opts nothing in. Tyto launches that run with file creation
+mask 077 and TMPDIR, TEMP and TMP set to an owner-only folder it prepared. The marker is inspected with lstat, never through a link.
+Only a marker that is absent (or whose folder is absent) means the default; any
+other state (a link, a directory or device, a non-empty file, an error while
+checking it) is unknown: analysis stops for that recording, nothing is
+launched, and a blocker is reported. There is no setting that selects a skill.
 """
 
 from __future__ import annotations
@@ -110,6 +123,7 @@ import json
 import logging
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -300,6 +314,33 @@ ANALYZE_NEOTOMA_SKILL_PATH = Path(
     os.environ.get("TYTO_ANALYZE_NEOTOMA_SKILL", _default_analyze_neotoma_skill)
 )
 
+# process-meeting is opt-in per recording only, through a marker beside it.
+# The skill file is the fixed repository path; no setting overrides it.
+ANALYZE_MEETING = "analyze-meeting"
+PROCESS_MEETING = "process-meeting"
+PROCESS_MEETING_SKILL_PATH = (
+    _REPO_ROOT / ".claude" / "skills" / "process-meeting" / "SKILL.md"
+)
+PROCESS_MEETING_MARKER_SUFFIX = ".use-process-meeting"
+# File creation mask the opted-in child process starts with. Set by the
+# launcher (subprocess umask=), never by asking the model to run `umask`.
+PROCESS_MEETING_UMASK = 0o077
+# Owner-only root for opted-in runs. Each run gets a neutral, randomly named
+# WORKDIR inside it, so no recording name reaches a path.
+PROCESS_MEETING_WORK_ROOT = (
+    Path.home() / ".local" / "state" / "ateles" / "tyto-process-meeting"
+)
+# The one claim Tyto makes about the opt-in. A fixed string, so no recording
+# or transcript text can reach it; process-meeting/SKILL.md quotes it verbatim
+# as the only daemon claim it accepts (test_tyto_meeting_skill.py pins both).
+PROCESS_MEETING_OPT_IN_CLAIM = (
+    "Started by the Tyto meeting daemon because the operator opted in for this "
+    "recording through its per-recording marker."
+)
+# The fixed temporary-root probes process-meeting's daemon route runs.
+_TEMPDIR_PROBE = "python3 -c 'import tempfile; print(tempfile.gettempdir())'"
+_UNCONFIGURED_TEMPDIR_PROBE = f"env -u TMPDIR -u TEMP -u TMP {_TEMPDIR_PROBE}"
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -349,6 +390,42 @@ def _parse_recording_timestamp(remote_path: Path) -> datetime | None:
         return None
 
 
+class MeetingSkillUnknown(Exception):
+    """The opt-in state for a recording could not be established.
+
+    The message names only the cause, never recording or transcript text."""
+
+
+def meeting_skill_for(recording_path: Path) -> str:
+    """Return the meeting skill to run for `recording_path`.
+
+    analyze-meeting is the default. An empty regular file named
+    `<recording file name>.use-process-meeting` beside the recording, built
+    from the exact file name including its extension, opts it in to
+    process-meeting. Raises MeetingSkillUnknown for every other marker state.
+    """
+    marker = recording_path.with_name(recording_path.name + PROCESS_MEETING_MARKER_SUFFIX)
+    # lstat inspects the marker itself: a link is never followed. Only
+    # FileNotFoundError (the marker or its folder is absent) means "no marker";
+    # every other error, including a path component that is not a directory,
+    # leaves the opt-in state unknown.
+    try:
+        marker_st = os.lstat(marker)
+    except FileNotFoundError:
+        return ANALYZE_MEETING
+    except OSError as exc:
+        raise MeetingSkillUnknown(
+            f"opt-in marker could not be checked ({type(exc).__name__})"
+        ) from exc
+    if stat.S_ISLNK(marker_st.st_mode):
+        raise MeetingSkillUnknown("opt-in marker is a symbolic link")
+    if not stat.S_ISREG(marker_st.st_mode):
+        raise MeetingSkillUnknown("opt-in marker is not a regular file")
+    if marker_st.st_size != 0:
+        raise MeetingSkillUnknown("opt-in marker is not empty")
+    return PROCESS_MEETING
+
+
 # Built-ins the meeting analysis loads. Search tools follow the Read rules.
 ANALYSIS_BUILTINS = ("Read", "Grep", "Glob", "Write", "Bash")
 
@@ -383,6 +460,217 @@ def _analysis_tools(recording_dir: Path) -> tuple[str, ...]:
     )
 
 
+def _process_meeting_tools(recording_dir: Path, workdir: Path) -> tuple[str, ...]:
+    """The opted-in process-meeting launch: its own list, not `_analysis_tools`.
+
+    The daemon route processes the stored transcription only, so no audio
+    engine, copy, conversion or delete command is granted; Tyto has already
+    created WORKDIR and WORKDIR/tmp, set the temporary-root variables and
+    starts the process with mask 077, so no `umask` command is granted. No
+    calendar or Gmail command: v1 stores no person data and sends nothing."""
+    return (
+        # Read the original recording (source preservation), the run's
+        # WORKDIR, and this checkout (the skill and its references).
+        *(f"Read(/{path.resolve()}/**)" for path in (recording_dir, workdir, _REPO_ROOT)),
+        # Write the private report and working files inside WORKDIR only.
+        f"Edit(/{workdir.resolve()}/**)",
+        # Verify the WORKDIR and WORKDIR/tmp modes are exactly 700.
+        "Bash(stat:*)",
+        # Confirm the child temporary root is WORKDIR/tmp.
+        f"Bash({_TEMPDIR_PROBE})",
+        # Find the default temporary root for the leak check.
+        f"Bash({_UNCONFIGURED_TEMPDIR_PROBE})",
+        # Read schemas and records; write sanitized records and their links.
+        *claude_launch.neotoma_tools(
+            "retrieve_entities",
+            "retrieve_entity_by_identifier",
+            "retrieve_entity_snapshot",
+            "retrieve_related_entities",
+            "list_entity_types",
+            "store",
+            "correct",
+            "create_relationship",
+        ),
+    )
+
+
+def _read_regular_file(path: Path) -> str:
+    """Read `path` as UTF-8 only if it is itself a regular file.
+
+    The last path component is never followed as a link (O_NOFOLLOW), and a
+    FIFO or device is refused without blocking. Raises OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path.name}")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            return f.read()
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _verify_owner_only_dir(path: Path) -> None:
+    """Raise OSError unless `path` is itself a directory (not a link to one),
+    owned by this user, with mode exactly 700."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"working folder is not a directory: {path.name}")
+    if st.st_uid != os.getuid():
+        raise OSError(f"working folder is not owned by this user: {path.name}")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise OSError(f"working folder mode is not 700: {path.name}")
+
+
+def _prepare_process_workdir(root: Path | None = None) -> Path:
+    """Create an owner-only WORKDIR and WORKDIR/tmp under the work root and
+    verify all three are real directories owned by this user, mode 700. The
+    root is checked before it is changed, so a link in its place is refused
+    rather than followed. Raises OSError when any step fails."""
+    root = PROCESS_MEETING_WORK_ROOT if root is None else root
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(f"working folder is not an owned directory: {root.name}")
+    os.chmod(root, 0o700)
+    workdir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+    tmp = workdir / "tmp"
+    tmp.mkdir(mode=0o700)
+    for path in (root, workdir, tmp):
+        _verify_owner_only_dir(path)
+    return workdir
+
+
+def _process_meeting_prompt(
+    skill_content: str,
+    transcription_entity_id: str,
+    recording_ts_str: str,
+    workdir: Path,
+) -> str:
+    """Build the opt-in /process-meeting prompt.
+
+    Tyto adds only the fixed opt-in claim the skill quotes, the recording
+    timestamp, and the WORKDIR it prepared. The source is always the stored
+    transcription entity, never a path, so no recording name is added."""
+    tyto_instructions = f"""
+## Tyto pre-processing instructions
+
+{PROCESS_MEETING_OPT_IN_CLAIM}
+
+### 1. Recording timestamp
+
+The recording file was created at: **{recording_ts_str}** (UTC).
+
+### 2. Prepared child environment (REQUIRED before any file-producing command)
+
+WORKDIR is `{workdir}`. Tyto created it and `WORKDIR/tmp` owner-only and set
+`TMPDIR`, `TEMP` and `TMP` to `{workdir / "tmp"}` and started this process
+with file creation mask `077`, so every child command inherits all of them.
+Follow the skill's opt-in daemon route: verify both modes are `700` with
+`stat`, confirm
+`tempfile.gettempdir()` equals that path, and run the default-temporary-location
+leak check before and after. Stop and report if any check fails. Never write
+beside the original recording.
+"""
+    return (
+        f"{skill_content}"
+        f"\n\n---\n\n"
+        f"{tyto_instructions}"
+        f"\n\n---\n\n"
+        f"## Invocation\n\n"
+        f"/process-meeting {transcription_entity_id}\n\n"
+        f"Recording timestamp: {recording_ts_str} UTC\n"
+        f"Transcription entity: {transcription_entity_id}\n"
+    )
+
+
+def _refuse_analysis(remote_path: Path, notifier: Notifier, reason: str) -> None:
+    """Stop analysis for one recording with a blocker naming its file name."""
+    log.error(f"[{DAEMON_NAME}] Meeting analysis stopped for {remote_path.name}: {reason}")
+    notifier.send(
+        f"Meeting analysis not started for {remote_path.name}: {reason}",
+        priority=Priority.BLOCKER,
+        handler=DAEMON_NAME,
+    )
+
+
+def _run_process_meeting(
+    claude_bin: str,
+    remote_path: Path,
+    transcription_entity_id: str | None,
+    notifier: Notifier,
+) -> None:
+    """Run the opted-in /process-meeting for one recording.
+
+    Every input it cannot verify (skill file, stored transcription, working
+    folder, launch) stops the run with a blocker; nothing falls back to
+    /analyze-meeting, whose data-handling rules differ."""
+    try:
+        skill_content = _read_regular_file(PROCESS_MEETING_SKILL_PATH)
+    except (OSError, UnicodeDecodeError) as exc:
+        _refuse_analysis(
+            remote_path, notifier, f"{PROCESS_MEETING} skill unreadable ({type(exc).__name__})"
+        )
+        return
+    if not transcription_entity_id:
+        _refuse_analysis(
+            remote_path, notifier, f"{PROCESS_MEETING} needs a stored transcription entity"
+        )
+        return
+    try:
+        workdir = _prepare_process_workdir()
+    except OSError as exc:
+        _refuse_analysis(
+            remote_path, notifier,
+            f"{PROCESS_MEETING} working folder not verified ({type(exc).__name__})",
+        )
+        return
+
+    recording_dt = _parse_recording_timestamp(remote_path)
+    recording_ts_str = (
+        recording_dt.strftime("%Y-%m-%dT%H:%M") if recording_dt
+        else datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M")
+    )
+    prompt = _process_meeting_prompt(
+        skill_content, transcription_entity_id, recording_ts_str, workdir
+    )
+    tmp = str(workdir / "tmp")
+    try:
+        cmd, child_env = claude_launch.job_launch(
+            claude_bin,
+            allowed=_process_meeting_tools(remote_path.parent, workdir),
+            builtins=ANALYSIS_BUILTINS,
+            env_overrides={"TMPDIR": tmp, "TEMP": tmp, "TMP": tmp},
+        )
+    except claude_launch.LaunchRefused as exc:
+        _refuse_analysis(remote_path, notifier, f"{PROCESS_MEETING} launch refused ({exc})")
+        return
+
+    log.info(f"[{DAEMON_NAME}] Running meeting analysis (/{PROCESS_MEETING}) for {remote_path.name}")
+    result = subprocess.run(
+        cmd, input=prompt, capture_output=True, text=True, timeout=600, env=child_env,
+        umask=PROCESS_MEETING_UMASK,
+    )
+    if result.returncode != 0:
+        log.error(
+            f"[{DAEMON_NAME}] Meeting analysis (/{PROCESS_MEETING}) failed "
+            f"(rc={result.returncode}): {result.stderr.strip()[:500]}"
+        )
+        notifier.send(
+            f"Meeting analysis failed for {remote_path.name}: rc={result.returncode}",
+            priority=Priority.BLOCKER,
+            handler=DAEMON_NAME,
+        )
+        return
+    log.info(f"[{DAEMON_NAME}] Meeting analysis (/{PROCESS_MEETING}) complete for {remote_path.name}.")
+    notifier.send(
+        f"Meeting analysis (/{PROCESS_MEETING}) done for {remote_path.name}",
+        priority=Priority.INFO,
+        handler=DAEMON_NAME,
+    )
+
+
 def _run_analysis(
     remote_path: Path,
     transcription_entity_id: str | None,
@@ -397,6 +685,11 @@ def _run_analysis(
     - Back-to-back meeting detection instruction.
     - Inline /analyze-neotoma-feedback skill when meeting is Neotoma-oriented.
 
+    A recording opted in by its `<file name>.use-process-meeting` marker runs
+    /process-meeting instead (`_run_process_meeting`); a marker in an unknown
+    state stops analysis for the recording. Without a marker nothing below
+    changes.
+
     Runs in a subprocess so Tyto's poll loop is not blocked.
     """
     claude_bin = _find_claude_bin()
@@ -405,6 +698,15 @@ def _run_analysis(
             f"[{DAEMON_NAME}] claude CLI not found on PATH — skipping meeting analysis. "
             "Install claude (npm i -g @anthropic-ai/claude-code) to enable."
         )
+        return
+
+    try:
+        skill = meeting_skill_for(remote_path)
+    except MeetingSkillUnknown as exc:
+        _refuse_analysis(remote_path, notifier, f"opt-in state unknown ({exc})")
+        return
+    if skill == PROCESS_MEETING:
+        _run_process_meeting(claude_bin, remote_path, transcription_entity_id, notifier)
         return
 
     if not ANALYZE_MEETING_SKILL_PATH.exists():

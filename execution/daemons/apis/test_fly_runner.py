@@ -1337,6 +1337,15 @@ def test_an_unreadable_ledger_fails_closed(fly_env, tmp_path):
         fly_runner.FlyLedger(path).reserve(config, run_id="a", owner="t", max_run_seconds=60)
 
 
+def test_saving_legacy_ledger_keeps_queue_waiters_absent(tmp_path):
+    path = tmp_path / "l.json"
+    ledger = fly_runner.FlyLedger(path, owner=fly_runner.this_process_owner("current"))
+    data = ledger._load()
+    assert "queue_waiters" not in data
+    ledger._save(data)
+    assert "queue_waiters" not in json.loads(path.read_text())
+
+
 def test_spend_accrues_from_machine_seconds(fly_env, tmp_path):
     config = fly_runner.FlyConfig.from_env()
     ledger = fly_runner.FlyLedger(tmp_path / "l.json", clock=lambda: 1000.0)
@@ -1375,6 +1384,216 @@ def test_reaper_destroys_strays_but_not_login_or_in_flight(fly_env):
     assert set(fake.machines) == {"m-login", "m-live", "m-unbound"}
 
 
+def _labelled(mid: str, value) -> dict:
+    """A stopped login machine just created, its id not yet configured."""
+    return {"id": mid, "state": "stopped", "created_at": "2027-01-15T07:00:00Z",
+            "config": {"metadata": {fly_runner.LOGIN_PROVIDER_LABEL: value}}}  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["claude", "codex", "cursor", "no-such-provider", 7, None])
+def test_reaper_leaves_a_labelled_unconfigured_login_machine_alone(fly_env, value, caplog):
+    """A login machine between creation and configuration: neither settled,
+    destroyed, nor recorded, whatever its label's value (an unknown or
+    non-string one fails closed); an unlabelled stray is still settled."""
+    fake = FakeFly()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock, login_machines={"codex": "m-login"})
+    fake.machines["m-new"] = _labelled("m-new", value)
+    fake.machines["m-login"] = {"id": "m-login", "state": "stopped", "login": True,
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "stopped",
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    clock.now = fly_runner._parse_ts("2027-01-15T08:00:00Z")
+    with caplog.at_level(logging.INFO, logger=fly_runner.log.name):
+        reaped = asyncio.run(executor.reap())
+    assert reaped == ["untracked-m-stray"]
+    assert "m-new" in fake.machines and "m-login" in fake.machines
+    assert "m-stray" not in fake.machines
+    touched = {r.url.path for r in fake.requests if r.method != "GET"}
+    assert not any("m-new" in path for path in touched)
+    snap = executor.ledger.snapshot(clock.now)
+    assert snap["in_flight"] == {}
+    assert "untracked-m-new" not in executor.ledger.path.read_text()
+    shown = value if value in fly_runner.LOGIN_PROVIDERS else "unrecognized"
+    lines = [r.getMessage() for r in caplog.records if "m-new" in r.getMessage()]
+    assert lines == [f"[fly] login machine not configured yet; left alone: m-new ({shown})"]
+    assert all(r.levelno == logging.INFO for r in caplog.records if "m-new" in r.getMessage())
+
+
+def test_labelled_unconfigured_machine_is_not_charged(fly_env):
+    """No spend accrues for it across passes, so it never counts toward a cap."""
+    fake = FakeFly()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock, max_concurrent=1)
+    fake.machines["m-new"] = _labelled("m-new", "claude")
+    clock.now = fly_runner._parse_ts("2027-01-15T08:00:00Z")
+    assert asyncio.run(executor.reap()) == []
+    assert asyncio.run(executor.reap()) == []
+    snap = executor.ledger.snapshot(clock.now)
+    assert snap["spend_usd"] == 0 and snap["in_flight"] == {}
+    executor.ledger.reserve(executor.config, run_id="next", owner="t", max_run_seconds=60,
+                            now=clock.now)  # fmt: skip
+
+
+def test_a_labelled_unconfigured_machine_never_receives_a_launch(fly_env, claude_login):
+    fake = _claude_fake()
+    fake.machines["m-new"] = _labelled("m-new", "claude")
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "CLAUDE OK"})
+    rc, out, _ = asyncio.run(executor.run(_job()))
+    assert rc == 0 and b"CLAUDE OK" in out
+    assert not any("m-new" in r.url.path for r in fake.requests if r.method != "GET")
+    assert fake.machines["m-new"]["config"] == _labelled("m-new", "claude")["config"]
+    assert len(fake.calls("POST", "/machines/m-claude/start")) == 1
+
+
+def _untracked_entry(executor, clock, mid: str) -> str:
+    """A reservation the reaper recorded for *mid* on an earlier pass."""
+    cap = executor.config.longest_default_run_seconds() + fly_runner.APIS_DEADLINE_GRACE_SECONDS
+    return executor.ledger.record_untracked(
+        machine_id=mid, run_id="", owner=executor.instance_id, config=executor.config,
+        started_at=clock.now - cap, max_run_seconds=cap)  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["claude", "no-such-provider"])
+def test_an_existing_untracked_entry_never_destroys_a_labelled_machine(fly_env, value):
+    """The label is re-read at the shared destroy point, whatever the ledger
+    says: the entry is kept unconfirmed and the machine is not touched."""
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    fake.machines["m-new"] = _labelled("m-new", value)
+    key = _untracked_entry(executor, clock, "m-new")
+    clock.now += 10
+    assert key not in asyncio.run(executor.reap())
+    assert "m-new" in fake.machines
+    assert not any("m-new" in r.url.path for r in fake.requests if r.method != "GET")
+    assert key in executor.ledger.snapshot(clock.now)["in_flight"]
+
+
+def test_an_existing_untracked_entry_still_reaps_an_unlabelled_machine(fly_env):
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "started",
+                                "created_at": "2027-01-15T07:00:00Z"}  # fmt: skip
+    key = _untracked_entry(executor, clock, "m-stray")
+    clock.now += 10
+    assert key in asyncio.run(executor.reap())
+    assert "m-stray" not in fake.machines
+
+
+def test_terminate_refuses_when_the_label_read_fails(fly_env):
+    """No current read, no destroy (fail closed)."""
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    fake.machines["m-stray"] = {"id": "m-stray", "state": "started"}
+
+    async def unreadable(machine_id):
+        raise fly_runner.FlyApiError(500, "read failed")
+
+    executor.client.get = unreadable
+    assert asyncio.run(executor._terminate("m-stray", login=False)) is False
+    assert "m-stray" in fake.machines
+    assert not fake.calls("DELETE") and not fake.calls("POST")
+
+
+@pytest.mark.parametrize("path", ["terminate", "terminate_launched", "settle_steps",
+                                  "terminate_by_run_id"])
+def test_every_destroy_path_refuses_a_labelled_machine(fly_env, path):
+    """Each caller of the shared destroy point: a machine whose CURRENT
+    metadata carries the login label is never stopped or deleted."""
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    machine = _labelled("m-x", "codex")
+    machine["state"] = "started"
+    machine["config"]["metadata"]["ateles_run_id"] = "r1"
+    fake.machines["m-x"] = machine
+    if path == "terminate":
+        asyncio.run(executor._terminate("m-x", login=False))
+    elif path == "terminate_launched":
+        executor._launched["r1"] = {"machine_id": "m-x", "login": False, "nonce": ""}
+        asyncio.run(executor._terminate_launched("r1"))
+    else:
+        executor.ledger.reserve(executor.config, run_id="r1", owner=executor.instance_id,
+                                max_run_seconds=600, now=clock.now)  # fmt: skip
+        if path == "settle_steps":
+            executor.ledger.set_machine("r1", "m-x")
+        asyncio.run(executor._settle_steps("r1"))  # no machine id: found by run id
+    assert "m-x" in fake.machines and fake.machines["m-x"]["state"] == "started"
+    assert not fake.calls("DELETE")
+    assert not any("m-x" in r.url.path for r in fake.requests if r.method == "POST")
+    if path in ("terminate_launched", "settle_steps"):
+        assert "r1" in executor._launched or executor.ledger.entry("r1") is not None
+    if path in ("settle_steps", "terminate_by_run_id"):
+        # Skipping a protected machine is not termination: the reservation stays.
+        entry = executor.ledger.entry("r1")
+        assert entry is not None and entry["unconfirmed"] is True
+
+
+def _run_machine(mid: str, *, labelled: bool) -> dict:
+    """A started machine carrying run r1, with or without the login label."""
+    machine = _labelled(mid, "codex") if labelled else {
+        "id": mid, "created_at": "2027-01-15T07:00:00Z", "config": {"metadata": {}}}
+    machine["state"] = "started"
+    machine["config"]["metadata"]["ateles_run_id"] = "r1"
+    return machine
+
+
+@pytest.mark.parametrize("case", ["labelled", "configured", "unlabelled", "mixed",
+                                  "list_fails", "relist_fails", "none"])
+def test_settle_by_run_id_settles_only_when_every_machine_is_gone(fly_env, monkeypatch,
+                                                                    case, caplog):
+    """A reservation with no machine id is settled only when a fresh valid
+    listing shows no machine of its run. A protected (labelled or configured
+    login) machine still carrying the run keeps it unconfirmed, as does an
+    unreadable listing; skipping a protected machine is never 'gone'."""
+    if case == "configured":
+        monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-login")
+    fake = FakeFly()
+    clock = Clock(fly_runner._parse_ts("2027-01-15T08:00:00Z"))
+    executor, _, _ = make_executor(fake, clock=clock)
+    if case in ("labelled", "mixed"):
+        fake.machines["m-x"] = _run_machine("m-x", labelled=True)
+    if case == "configured":
+        login = _run_machine("m-login", labelled=False)
+        fake.machines["m-login"] = login
+    if case in ("unlabelled", "mixed", "list_fails", "relist_fails"):
+        fake.machines["m-y"] = _run_machine("m-y", labelled=False)
+    executor.ledger.reserve(executor.config, run_id="r1", owner=executor.instance_id,
+                            max_run_seconds=600, now=clock.now)  # fmt: skip
+    real_list, calls = executor.client.list, []
+
+    async def listing():
+        calls.append(1)
+        if case == "list_fails" or (case == "relist_fails" and len(calls) > 1):
+            raise fly_runner.FlyApiError(500, "list failed")
+        return await real_list()
+
+    executor.client.list = listing
+    with caplog.at_level(logging.ERROR):
+        confirmed = asyncio.run(executor._settle_steps("r1"))
+    entry = executor.ledger.entry("r1")
+    if case in ("unlabelled", "none"):
+        assert confirmed is True and entry is None
+        assert "m-y" not in fake.machines
+        return
+    assert confirmed is False
+    assert entry is not None and entry["unconfirmed"] is True
+    if case in ("labelled", "mixed"):
+        assert fake.machines["m-x"]["state"] == "started"
+        assert "m-x" in caplog.text and "protected" in caplog.text
+    if case == "configured":
+        assert fake.machines["m-login"]["state"] == "started"
+        assert "m-login" in caplog.text and "protected" in caplog.text
+    if case == "mixed":
+        assert "m-y" not in fake.machines  # the unprotected one is still destroyed
+    if case == "list_fails":
+        assert "m-y" in fake.machines and not fake.calls("DELETE")
+    assert not any(r.method == "DELETE" and r.url.path.endswith(("m-x", "m-login"))
+                   for r in fake.requests)  # fmt: skip
+
+
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 
@@ -1397,7 +1616,8 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
     held = []
 
     async def read_and_check(run_id):
-        held.append(fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked())
+        held.append(fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).locked())
         return complete_record(run_id, stdout="done")
 
     executor._read_result = read_and_check
@@ -1420,7 +1640,8 @@ def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatc
     assert fake.lease_log == [("acquire", "m-codex"), ("release", "m-codex")]
     assert fake.leases == {}
     assert revoked == [MINTED]
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).locked()
 
 
 @pytest.fixture
@@ -1440,12 +1661,467 @@ def test_login_queue_wait_limit_returns_cooled_until(fly_env, monkeypatch):
     )  # fmt: skip
 
     async def go():
-        await fly_runner._login_lock("cursor", executor.config.ledger_path.parent).acquire()
+        await fly_runner._login_lock("cursor", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["cursor"])[0], legacy=True).acquire()
         await executor.run(job)
 
     with pytest.raises(fly_runner.FlyRefusal) as exc:
         asyncio.run(go())
     assert exc.value.cooled_until
+
+
+def test_queued_superseded_task_skips_and_releases_login_lock(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_superseded"
+    notes = []
+    job.queue_note = lambda line, version: notes.append(line) or "v2"
+    states = iter(("executing", "superseded"))
+    job.queue_read = lambda: ({"status": next(states), "title": "old build"}, "v1")
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="superseded"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    lock = fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True)
+    assert not lock.locked()
+    assert fake.requests == []
+    assert sum("queued run skipped: task is superseded" in note for note in notes) == 1
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
+def test_queued_task_reassigned_before_entry_does_not_launch(
+    fly_env, claude_login, monkeypatch,
+):
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    job.task_id = "ent_reassigned"
+    job.queue_expected = {"title": "original build", "head_sha": "old-head"}
+    job.queue_read = lambda: ({"status": "executing", "title": "new build",
+                               "head_sha": "new-head"}, "v1")
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+
+
+@pytest.mark.parametrize("entry,after", [("running", "approved"),
+                                         ("executing", "running"),
+                                         ("approved", "executing")])
+def test_queued_task_moved_between_accepted_states_does_not_launch(
+    fly_env, claude_login, monkeypatch, entry, after,
+):
+    # Both reads are states a launch accepts and no identity field changed,
+    # but the task moved while queued: the stale run must not launch.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_moved"
+    notes = []
+    job.queue_note = lambda line, version: notes.append(line) or "v2"
+    states = iter((entry, after))
+    job.queue_read = lambda: ({"status": next(states), "title": "same build"}, "v1")
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="no longer in the state"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+    assert sum("queued run skipped" in note for note in notes) == 1
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
+def test_queued_running_task_continues_after_read(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ran"})
+    job = _job()
+    job.task_id = "ent_running"
+    reads = []
+
+    def read():
+        reads.append(1)
+        return {"status": "executing", "title": "same build"}, "v1"
+
+    job.queue_read = read
+    rc, out, _ = asyncio.run(executor.run(job))
+    assert rc == 0 and b"ran" in out
+    assert len(fake.calls("POST", "/start")) == 1
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("failing_read", [1, 2])
+@pytest.mark.parametrize("failure", ["raises", "not_a_record"])
+def test_queued_task_read_failure_runs_nothing(fly_env, claude_login, monkeypatch,
+                                                failing_read, failure):
+    # An unreadable task record means whether the task moved on is unknown:
+    # nothing is launched and the login lock is not left held.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    job = _job()
+    job.task_id = "ent_unreadable"
+    reads = []
+
+    def read():
+        reads.append(1)
+        if len(reads) == failing_read:
+            if failure == "raises":
+                raise OSError("synthetic read failure")
+            return None, None
+        return {"status": "executing", "title": "same build"}, "v1"
+
+    job.queue_read = read
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyRefusal, match="nothing was run"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert len(reads) == failing_read
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
+class _VersionedTask:
+    """A task record with Neotoma's ``entity_version``: every committed write
+    (by this run's queue note or by anyone else) moves the version on."""
+
+    def __init__(self, **fields):
+        self.fields = {"status": "executing", "title": "same build", **fields}
+        self.version = 1
+        self.notes = []
+        self.during_wait = None  # called once, at the first queue note
+
+    def read(self):
+        return dict(self.fields), f"v{self.version}"
+
+    def write(self, **fields):
+        self.fields.update(fields)
+        self.version += 1
+
+    def note(self, line, expected):
+        if self.during_wait is not None:
+            hook, self.during_wait = self.during_wait, None
+            hook(self)
+        if expected != f"v{self.version}":
+            return None  # conflict: the task changed since the run's generation
+        self.notes.append(line)
+        self.version += 1
+        return f"v{self.version}"
+
+
+def _no_reap(executor, monkeypatch):
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+
+
+def _queued_launch(executor, job):
+    return asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                        fly_runner._LaunchState()))
+
+
+def test_queued_task_left_and_returned_to_its_state_does_not_launch(
+    fly_env, claude_login, monkeypatch,
+):
+    # The task leaves executing and comes back while queued; every identity
+    # field and the status read the same, but the lifecycle generation moved.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    task = _VersionedTask(attempt_count=1)
+    task.during_wait = lambda t: (t.write(status="pending"), t.write(status="executing"))
+    job = _job()
+    job.task_id = "ent_reentered"
+    job.queue_read, job.queue_note = task.read, task.note
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="changed while queued"):
+        _queued_launch(executor, job)
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+    # The skip note is written against the fresh read's version, so it is kept.
+    assert any("queued run skipped" in note for note in task.notes)
+
+
+def test_queued_run_launches_after_its_own_queue_notes(fly_env, claude_login):
+    # This run's own committed queue notes advance its generation: they alone
+    # never make the task read as changed.
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "ran"})
+    task = _VersionedTask()
+    job = _job()
+    job.task_id = "ent_noted"
+    job.queue_read, job.queue_note = task.read, task.note
+    rc, out, _ = asyncio.run(executor.run(job))
+    assert rc == 0 and b"ran" in out
+    assert len(task.notes) == 1 and task.version == 2
+    assert len(fake.calls("POST", "/start")) == 1
+
+
+def test_queued_task_note_refused_by_another_write_does_not_launch(
+    fly_env, claude_login, monkeypatch,
+):
+    # Another writer touched the task (a field outside the identity list):
+    # the queue note conflicts and the fresh version differs, so no launch.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    task = _VersionedTask()
+    task.during_wait = lambda t: t.write(blocked_reason="operator hold")
+    job = _job()
+    job.task_id = "ent_touched"
+    job.queue_read, job.queue_note = task.read, task.note
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="changed while queued"):
+        _queued_launch(executor, job)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("field,value", [("run_id", "fly-other"), ("attempt_count", 2),
+                                         ("head_sha", "new-head"), ("assigned_to", "x")])
+def test_queued_task_run_identity_changed_while_queued_does_not_launch(
+    fly_env, claude_login, monkeypatch, field, value,
+):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    task = _VersionedTask(run_id="fly-mine", attempt_count=1, head_sha="old-head",
+                          assigned_to="cicada")
+    task.during_wait = lambda t: t.write(**{field: value})
+    job = _job()
+    job.task_id = "ent_rebound"
+    job.queue_read, job.queue_note = task.read, task.note
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
+        _queued_launch(executor, job)
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+
+
+@pytest.mark.parametrize("expected", [["not", "a", "dict"], {"title": "other build"}])
+def test_queued_task_unexpected_dispatch_snapshot_does_not_launch(
+    fly_env, claude_login, monkeypatch, expected,
+):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    task = _VersionedTask()
+    job = _job()
+    job.task_id = "ent_odd"
+    job.queue_read, job.queue_note = task.read, task.note
+    job.queue_expected = expected
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
+        _queued_launch(executor, job)
+    assert fake.requests == []
+
+
+def test_queued_task_read_of_another_entity_does_not_launch(fly_env, claude_login,
+                                                            monkeypatch):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    task = _VersionedTask(entity_id="ent_other")
+    job = _job()
+    job.task_id = "ent_mine"
+    job.queue_read, job.queue_note = task.read, task.note
+    with pytest.raises(fly_runner.FlyQueuedSkip, match="different run"):
+        _queued_launch(executor, job)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("failing_read", [1, 2])
+@pytest.mark.parametrize("result", [
+    ({"status": "executing"}, None), ({"status": "executing"}, ""),
+    ({"status": "executing"}, 7), {"status": "executing"}, ("only-one",),
+], ids=["no-version", "empty-version", "int-version", "bare-dict", "short-tuple"])
+def test_queued_task_read_without_generation_runs_nothing(
+    fly_env, claude_login, monkeypatch, failing_read, result,
+):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _no_reap(executor, monkeypatch)
+    reads = []
+
+    def read():
+        reads.append(1)
+        if len(reads) == failing_read:
+            return result
+        return {"status": "executing", "title": "same build"}, "v1"
+
+    job = _job()
+    job.task_id = "ent_unversioned"
+    job.queue_read = read
+    with pytest.raises(fly_runner.FlyRefusal, match="nothing was run") as exc:
+        _queued_launch(executor, job)
+    assert not isinstance(exc.value, fly_runner.FlyQueuedSkip)
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+    assert executor.ledger.queue_snapshot(job.provider, executor._clock())[0] == []
+
+
+def _ledger_with(executor, mutate) -> None:
+    """Seed one valid waiter, then corrupt the ledger file with *mutate*."""
+    now = executor._clock()
+    executor.ledger.queue_enter("fly-good0000000000", "claude", "ent_good", "owner-a", now)
+    path = executor.config.ledger_path
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    mutate(doc, now)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _drop_owner(doc, now):
+    doc["queue_waiters"]["fly-bad00000000000"] = {
+        "provider": "claude", "task_id": "ent_bad", "entered_at": now, "updated_at": now}
+
+
+def _non_finite_entry(doc, now):
+    doc["queue_waiters"]["fly-bad00000000000"] = {
+        "provider": "claude", "task_id": "ent_bad", "owner": "owner-b",
+        "entered_at": float("nan"), "updated_at": now}
+
+
+def _six_durations(doc, now):
+    doc["run_durations"] = {"claude": [10, 20, 30, 40, 50, 60]}
+
+
+_BAD_LEDGER_ROWS = [_drop_owner, _non_finite_entry, _six_durations]
+
+
+@pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
+def test_malformed_queue_ledger_row_refuses_launch(fly_env, claude_login, monkeypatch, mutate):
+    # A bad waiter or duration row makes the ledger unreadable: the launch
+    # path refuses for operator repair, sends nothing and holds no lock.
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    _ledger_with(executor, mutate)
+    job = _job()
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    with pytest.raises(fly_runner.FlyRefusal, match="needs operator repair") as exc:
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert not isinstance(exc.value, fly_runner.FlyQueuedSkip)
+    assert fake.requests == []
+    assert not fly_runner._login_lock(job.provider, executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0], legacy=True).locked()
+
+
+@pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
+def test_one_malformed_queue_row_makes_the_whole_ledger_unreadable(fly_env, claude_login, mutate):
+    # The valid waiter beside the bad row is not returned on its own: the
+    # whole set is unknown rather than filtered down to its readable rows.
+    executor, _, _ = make_executor(FakeFly())
+    _ledger_with(executor, mutate)
+    with pytest.raises(fly_runner.FlyLedgerError, match="unreadable"):
+        executor.ledger.snapshot()
+    with pytest.raises(fly_runner.FlyLedgerError, match="unreadable"):
+        executor.ledger.queue_snapshot("claude", executor._clock())
+
+
+def test_legacy_waiter_without_review_is_read_as_a_build(fly_env, claude_login):
+    executor, _, _ = make_executor(FakeFly())
+    now = executor._clock()
+    executor.ledger.queue_enter("fly-legacy00000000", "claude", "ent_legacy", "owner-a", now)
+    path = executor.config.ledger_path
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    del doc["queue_waiters"]["fly-legacy00000000"]["review"]
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+    rows, _ = executor.ledger.queue_snapshot("claude", now)
+    assert len(rows) == 1
+    assert rows[0]["run_id"] == "fly-legacy00000000"
+    assert "review" not in rows[0]
+
+
+def test_queue_status_at_entry_and_only_each_ten_minutes(fly_env, claude_login):
+    clock = Clock()
+    executor, _, _ = make_executor(FakeFly(), clock=clock)
+    job = _job()
+    job.task_id = "ent_waiting"
+    notes = []
+    job.queue_note = lambda line, version: notes.append(line) or "v2"
+    for index, duration in enumerate((10, 20, 30, 40, 50, 60)):
+        run_id = f"completed-{index}"
+        executor.ledger.reserve(executor.config, run_id=run_id,
+                                owner=executor.instance_id, max_run_seconds=60,
+                                login=True, provider=job.provider, now=clock.now)
+        clock.now += duration
+        executor.ledger.settle(run_id, config=executor.config, now=clock.now)
+        clock.now += 1
+    assert executor.ledger.snapshot()["run_durations"][job.provider] == [20, 30, 40, 50, 60]
+    entered = clock.now
+    executor.ledger.queue_enter(job.run_id, job.provider, job.task_id,
+                                executor.instance_id, entered)
+
+    class HeldElsewhere:
+        @staticmethod
+        def held_elsewhere():
+            return True
+
+    async def report():
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+        clock.now = entered + 599
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+        clock.now = entered + 600
+        await executor._queue_status(job, HeldElsewhere(), entered, 21600)
+
+    asyncio.run(report())
+    assert len(notes) == 2
+    assert all("claude" in note and "position 1" in note
+               and "plus other processes" in note and "estimated wait about 40s" in note
+               and "wait limit ends" in note
+               for note in notes)
+
+
+def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_login,
+                                                              monkeypatch):
+    executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
+    job = _job()
+    job.task_id = "ent_timeout"
+
+    class TimedOut:
+        def review_waiting(self):
+            return False
+
+        async def try_acquire(self, *, review=False):
+            return False
+
+    async def no_reap():
+        return None
+
+    monkeypatch.setattr(executor, "maybe_reap", no_reap)
+    monkeypatch.setattr(fly_runner, "_login_lock", lambda *args, **kwargs: TimedOut())
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert "position 1 at entry" in str(exc.value)
+    assert "waited " in str(exc.value)
+    assert "the provider login machine was busy; nothing was run" in str(exc.value)
 
 
 @pytest.mark.parametrize("delivering,ordinary,build,expected", [
@@ -1465,15 +2141,17 @@ def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, m
     class QueuePassed(Exception):
         pass
 
-    class WaitingLock:
-        async def acquire(self, *, timeout, review):
-            assert review is (not delivering)
-            assert timeout == expected
-            if timeout < 3:  # machine becomes free after the ordinary limit
-                raise asyncio.TimeoutError
-            raise QueuePassed
+    async def wait_for_login(provider, machine_ids, lock_dir, timeout, *, review,
+                             ledger=None, run_id="", clock=fly_runner.time.time,
+                             wait_report=None):
+        assert review is (not delivering)
+        assert callable(wait_report)
+        assert timeout == expected
+        if timeout < 3:  # machine becomes free after the ordinary limit
+            raise asyncio.TimeoutError
+        raise QueuePassed
 
-    monkeypatch.setattr(fly_runner, "_login_lock", lambda *args: WaitingLock())
+    monkeypatch.setattr(fly_runner, "_first_free_login", wait_for_login)
     if expected >= 3:
         with pytest.raises(QueuePassed):
             asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda token: None),
@@ -1489,8 +2167,8 @@ def test_login_lock_queues_across_processes(tmp_path):
     conflicts between separate open file descriptions, even in one process):
     the second waits for the first instead of reaching the ledger's busy
     check, and gets the lock once the first releases it."""
-    a = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks")
-    b = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks")
+    a = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks", "m-codex")
+    b = fly_runner._CrossProcessLoginLock("codex", tmp_path / "locks", "m-codex")
 
     async def go():
         await a.acquire(timeout=1)
@@ -1507,15 +2185,15 @@ def test_login_lock_queues_across_processes(tmp_path):
 
 
 def test_login_lock_file_is_left_unlocked_after_release(tmp_path):
-    first = fly_runner._CrossProcessLoginLock("cursor", tmp_path)
+    first = fly_runner._CrossProcessLoginLock("cursor", tmp_path, "m-cursor")
 
     async def cycle():
         await first.acquire(timeout=1)
         first.release()
 
     asyncio.run(cycle())
-    assert (tmp_path / "fly-login-cursor.lock").exists()
-    fresh = fly_runner._CrossProcessLoginLock("cursor", tmp_path)
+    assert (tmp_path / "fly-login-cursor-m-cursor.lock").exists()
+    fresh = fly_runner._CrossProcessLoginLock("cursor", tmp_path, "m-cursor")
 
     async def immediate():
         loop = asyncio.get_running_loop()
@@ -1533,7 +2211,8 @@ def test_login_launch_waits_for_another_process_then_runs(fly_env, monkeypatch):
     monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.05)
     fake = _codex_fake(monkeypatch)
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
-    other = fly_runner._CrossProcessLoginLock("codex", executor.config.ledger_path.parent)
+    other = fly_runner._CrossProcessLoginLock("codex", executor.config.ledger_path.parent,
+                                             executor.config.login_machines["codex"])
 
     async def go():
         await other.acquire(timeout=1)
@@ -2020,6 +2699,508 @@ def _codex_fake(monkeypatch) -> FakeFly:
     return fake
 
 
+def test_multiple_login_machines_run_two_jobs_and_queue_third(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "login": True, "instance_id": "v1",
+                              "config": {"mounts": [{"volume": "vol-" + mid,
+                                                      "path": "/data"}]}}  # fmt: skip
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    active = asyncio.Event()
+    release = asyncio.Event()
+    seen = []
+
+    async def read_result(run_id):
+        seen.append((run_id, executor.ledger.entry(run_id)["machine_id"]))
+        if len(seen) == 2:
+            active.set()
+        if len(seen) <= 2:
+            await release.wait()
+        return complete_record(run_id, stdout="done")
+
+    executor._read_result = read_result
+
+    async def go():
+        first = asyncio.create_task(executor.run(_codex_job()))
+        second = asyncio.create_task(executor.run(_codex_job()))
+        await asyncio.wait_for(active.wait(), 3)
+        assert {mid for _, mid in seen} == {"m-one", "m-two"}
+        third = asyncio.create_task(executor.run(_codex_job()))
+        await asyncio.sleep(0.05)
+        assert len(seen) == 2
+        release.set()
+        await asyncio.gather(first, second, third)
+        assert len(seen) == 3
+        assert seen[2][1] in ("m-one", "m-two")
+
+    asyncio.run(go())
+    assert executor.ledger.snapshot()["in_flight"] == {}
+
+
+def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": {"mounts": [{"volume": "shared", "path": "/data"}]}}
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
+    fake = FakeFly()
+    for mid, vols in volumes.items():
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": {"mounts": [{"volume": v, "path": "/data"}
+                                                    for v in vols]}}  # fmt: skip
+    return fake
+
+
+def test_shared_volume_between_two_peers_refuses_the_distinct_selected_machine(
+        fly_env, monkeypatch):  # fmt: skip
+    # The selected (first free) machine has its own volume; the OTHER two
+    # share one. Every pair is checked, so nothing is admitted.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["shared"], "m-three": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume.*m-three"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+    assert not fake.calls("POST", "/lease")
+
+
+def test_shared_volume_across_providers_refuses_a_single_binding(fly_env, monkeypatch):
+    # codex has ONE machine (single binding); cursor's machine mounts the
+    # same volume. The configured set spans every provider.
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
+    fake = _volume_fake({"m-codex": ["shared"], "m-cursor": ["shared"]})
+    executor, _, _ = make_executor(fake)
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_distinct_volumes_across_three_machines_admit(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two,m-three")
+    fake = _volume_fake({"m-one": ["v1"], "m-two": ["v2"], "m-three": []})
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    asyncio.run(executor.run(_codex_job()))
+    assert fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("absent", "m-two is absent"),
+    ("error", "m-two could not be read"),
+    ("no_config", "m-two has no readable configuration"),
+    ("bad_mounts", "m-two volume mounts are unreadable"),
+    ("no_volume", "m-two volume mounts are unreadable"),
+    ("other_id", "m-two answered with an unexpected record"),
+    ("no_id", "m-two answered with a record with no machine id"),
+])
+def test_unreadable_peer_record_is_treated_as_shared(fly_env, monkeypatch, case, reason):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer = {"id": "m-two", "state": "stopped", "instance_id": "v1"}
+    answers = {
+        "absent": None,
+        "no_config": peer,
+        "bad_mounts": {**peer, "config": {"mounts": "vol-two"}},
+        "no_volume": {**peer, "config": {"mounts": [{"path": "/data"}]}},
+        "other_id": {**peer, "id": "m-one", "config": {"mounts": []}},
+        # No id is a malformed record, never read as the machine asked for.
+        "no_id": {"state": "stopped", "instance_id": "v1", "config": {"mounts": []}},
+    }
+
+    async def get(machine_id):
+        if machine_id != "m-two":
+            return await real_get(machine_id)
+        if case == "error":
+            raise fly_runner.FlyApiError(500, "boom")
+        return answers[case]
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match=reason):
+        asyncio.run(executor.run(_codex_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_login_machine_record_without_an_id_is_refused():
+    record = {"state": "stopped", "config": {"mounts": [{"volume": "vol-one"}]}}
+    with pytest.raises(fly_runner.FlyRefusal, match="m-one answered with a record with no machine id"):
+        fly_runner._login_machine_volumes("m-one", record)
+
+
+def test_volume_shared_after_the_precheck_is_refused_at_the_claim(fly_env, monkeypatch):
+    # The pre-check sees distinct volumes; by the claim's re-read under the
+    # lease the peer mounts the same volume. No config is written.
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["vol-one"], "m-two": ["vol-two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    peer_reads = []
+
+    async def get(machine_id):
+        answer = await real_get(machine_id)
+        if machine_id == "m-two":
+            peer_reads.append(machine_id)
+            if len(peer_reads) > 1:
+                answer["config"]["mounts"] = [{"volume": "vol-one", "path": "/data"}]
+        return answer
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal, match="share a volume"):
+        asyncio.run(executor.run(_codex_job()))
+    assert len(peer_reads) == 2
+    assert not fake.stored
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_selected_record_mounts_refuse_a_single_binding():
+    with pytest.raises(fly_runner.FlyRefusal, match="m-x volume mounts are unreadable"):
+        fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {"mounts": [{}]}})
+    assert fly_runner._login_machine_volumes("m-x", {"id": "m-x", "config": {}}) == set()
+
+
+def test_multiple_login_machine_queue_serves_waiting_review_first(fly_env, tmp_path):
+    async def go():
+        provider, mids = "codex", ("m-one", "m-two")
+        locks = [fly_runner._login_lock(provider, tmp_path, mid, legacy=mid == mids[0]) for mid in mids]
+        for lock in locks:
+            await lock.acquire()
+        order = []
+
+        async def waiter(label, review):
+            mid, lock = await fly_runner._first_free_login(
+                provider, mids, tmp_path, 3, review=review)
+            order.append((label, mid))
+            lock.release()
+
+        build = asyncio.create_task(waiter("build", False))
+        await asyncio.sleep(0.02)
+        review = asyncio.create_task(waiter("review", True))
+        await asyncio.sleep(0.02)
+        locks[0].release()
+        await asyncio.wait_for(review, 2)
+        await asyncio.wait_for(build, 2)
+        locks[1].release()
+        assert [label for label, _ in order] == ["review", "build"]
+
+    asyncio.run(go())
+
+
+class _FairQueueLedger:
+    def __init__(self, rows, *, fail=False):
+        self.rows = rows
+        self.fail = fail
+
+    def queue_snapshot(self, provider, now):
+        if self.fail:
+            raise fly_runner.FlyLedgerError("queue unavailable")
+        return ([row for row in self.rows if row["provider"] == provider
+                 and now - row["updated_at"] <= 1200], None)
+
+
+def _fair_row(run_id, entered, *, review=False, updated=1000):
+    return {"run_id": run_id, "provider": "codex", "entered_at": entered,
+            "updated_at": updated, "review": review}
+
+
+def _fair_queue_setup(monkeypatch):
+    held = {"run_id": None}
+    attempts = []
+
+    class FakeLock:
+        _reviews_waiting = 0
+
+        def __init__(self, run_id):
+            self.run_id = run_id
+
+        def review_waiting(self):
+            return False
+
+        async def _mark_review_waiting(self, loop, deadline):
+            return os.open(os.devnull, os.O_RDONLY)
+
+        async def try_acquire(self, *, review=False):
+            attempts.append(self.run_id)
+            if held["run_id"] is not None:
+                return False
+            held["run_id"] = self.run_id
+            return True
+
+        def release(self):
+            assert held["run_id"] == self.run_id
+            held["run_id"] = None
+
+    locks = {}
+
+    def lock_for(provider, lock_dir, machine_id, *, legacy=True):
+        return locks.setdefault(held["caller"], FakeLock(held["caller"]))
+
+    monkeypatch.setattr(fly_runner, "_login_lock", lock_for)
+    monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.01)
+    return held, attempts
+
+
+def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000)
+    ledger.queue_enter("build", "codex", "ent_build", "owner-a", 900)
+    ledger.queue_enter("review", "codex", "ent_review", "owner-b", 950, review=True)
+
+    rows, _ = ledger.queue_snapshot("codex", 1000)
+    assert [row["run_id"] for row in rows] == ["build", "review"]
+    assert rows[0]["review"] is False
+    assert rows[1]["review"] is True
+
+    async def inline_read(func, *args):
+        return func(*args)
+
+    monkeypatch.setattr(fly_runner.asyncio, "to_thread", inline_read)
+
+    async def go():
+        held["caller"] = "build"
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / "build", 0.05, review=False,
+                ledger=ledger, run_id="build", clock=lambda: 1000)
+        assert attempts == []
+
+        held["caller"] = "review"
+        machine, review_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "review", 1, review=True,
+            ledger=ledger, run_id="review", clock=lambda: 1000)
+        assert machine == "machine"
+        assert attempts == ["review"]
+
+        review_lock.release()
+        ledger.queue_leave("review")
+        held["caller"] = "build"
+        _, build_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "build", 1, review=False,
+            ledger=ledger, run_id="build", clock=lambda: 1000)
+        build_lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["review", "build"]
+
+
+def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = _FairQueueLedger([_fair_row("early", 900), _fair_row("late", 950)])
+
+    async def go():
+        held["caller"] = "late"
+        late = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "late", 1, review=False,
+            ledger=ledger, run_id="late", clock=lambda: 1000))
+        await asyncio.sleep(0.03)
+        # A distinct lock directory models the other process's local queue.
+        held["caller"] = "early"
+        machine, early_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "early", 1, review=False,
+            ledger=ledger, run_id="early", clock=lambda: 1000)
+        assert machine == "machine"
+        assert attempts == ["early"]
+        ledger.rows = [row for row in ledger.rows if row["run_id"] != "early"]
+        early_lock.release()
+        _, late_lock = await asyncio.wait_for(late, 1)
+        late_lock.release()
+
+    asyncio.run(go())
+
+
+def test_cross_process_equal_arrival_uses_run_id_when_later_polls_first(monkeypatch, tmp_path):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    ledger = _FairQueueLedger([_fair_row("a-early", 900), _fair_row("z-late", 900)])
+
+    async def go():
+        held["caller"] = "z-late"
+        late = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "late", 1, review=False,
+            ledger=ledger, run_id="z-late", clock=lambda: 1000))
+        await asyncio.sleep(0.03)
+        assert attempts == []
+        held["caller"] = "a-early"
+        _, early_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "early", 1, review=False,
+            ledger=ledger, run_id="a-early", clock=lambda: 1000)
+        assert attempts == ["a-early"]
+        ledger.rows = [row for row in ledger.rows if row["run_id"] != "a-early"]
+        early_lock.release()
+        _, late_lock = await asyncio.wait_for(late, 1)
+        late_lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["a-early", "z-late"]
+
+
+@pytest.mark.parametrize("case", ["read_error", "missing_caller"])
+def test_cross_process_unknown_queue_state_waits_and_reports(monkeypatch, tmp_path, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    ledger = _FairQueueLedger([] if case == "missing_caller" else
+                              [_fair_row("current", 950)], fail=case == "read_error")
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        pending = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / case, 1, review=False,
+            ledger=ledger, run_id="current", clock=lambda: 1000,
+            wait_report=report))
+        await asyncio.sleep(0.03)
+        assert attempts == []
+        assert len(reports) == 1
+        assert "queue state unknown" in reports[0]
+        assert ("ledger read failed" if case == "read_error" else
+                "caller waiter row is absent") in reports[0]
+        ledger.fail = False
+        ledger.rows = [_fair_row("current", 950)]
+        _, lock = await asyncio.wait_for(pending, 1)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["current"]
+
+
+@pytest.mark.parametrize("case", ["read_error", "missing_caller"])
+def test_cross_process_unknown_queue_state_expires_without_lock(monkeypatch, tmp_path, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    ledger = _FairQueueLedger([] if case == "missing_caller" else
+                              [_fair_row("current", 950)], fail=case == "read_error")
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / case, 0.03, review=False,
+                ledger=ledger, run_id="current", clock=lambda: 1000,
+                wait_report=report)
+
+    asyncio.run(go())
+    assert attempts == []
+    assert len(reports) == 1
+    assert "queue state unknown" in reports[0]
+    assert ("ledger read failed" if case == "read_error" else
+            "caller waiter row is absent") in reports[0]
+
+
+@pytest.mark.parametrize("case", ["stale", "review", "legacy_row", "single"])
+def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    earlier = _fair_row("earlier", 900, updated=0 if case == "stale" else 1000)
+    if case == "legacy_row":
+        del earlier["review"]
+    if case in ("review", "legacy_row"):
+        current = _fair_row("current", 950, review=True)
+    else:
+        current = _fair_row("current", 950)
+    ledger = _FairQueueLedger([earlier, current] if case != "single" else [current])
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / case, 0.2,
+            review=case in ("review", "legacy_row"), ledger=ledger, run_id="current",
+            clock=lambda: 2001 if case == "stale" else 1000)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["current"]
+    assert "queue state unknown" not in caplog.text
+
+
+def test_single_and_plural_bindings_share_one_lock_per_machine(fly_env, monkeypatch, tmp_path):
+    """A process still bound to one machine and a process bound to a list
+    naming it queue on the same file: the busy machine is skipped for the
+    free one, and neither binding can take a machine the other holds."""
+    provider, plural = "codex", ("m-one", "m-two")
+
+    async def as_other_process(call):
+        # Another process: its own lock objects, so only the file excludes.
+        with monkeypatch.context() as m:
+            m.setattr(fly_runner, "_LOGIN_LOCKS", {})
+            m.setattr(fly_runner, "_LOGIN_QUEUES", {})
+            m.setattr(fly_runner, "_LOGIN_WAITERS", {})
+            return await call()
+
+    async def go():
+        _, single = await as_other_process(lambda: fly_runner._first_free_login(
+            provider, ("m-one",), tmp_path, 1, review=False))
+        mid, lock = await fly_runner._first_free_login(provider, plural, tmp_path, 1, review=False)
+        assert mid == "m-two"  # m-one is busy under the single binding
+        lock.release()
+        single.release()
+        mid, lock = await fly_runner._first_free_login(provider, plural, tmp_path, 1, review=False)
+        assert mid == "m-one"
+        with pytest.raises(asyncio.TimeoutError):
+            await as_other_process(lambda: fly_runner._first_free_login(
+                provider, ("m-one",), tmp_path, 0.2, review=False))
+        lock.release()
+
+    asyncio.run(go())
+    assert fly_runner.login_lock_names("codex", "m-one", legacy=True) == (
+        "fly-login-codex.lock", "fly-login-codex-m-one.lock")
+    assert fly_runner.login_lock_names("codex", "m-two", legacy=False) == (
+        "fly-login-codex-m-two.lock",)
+    with pytest.raises(ValueError):
+        fly_runner.login_lock_names("codex", "", legacy=False)
+
+
+@pytest.mark.parametrize("value,other,expected", [
+    ("m-one,m-one", "", "APIS_FLY_CODEX_MACHINE_IDS"),
+    ("m-one,m-two", "m-old", "APIS_FLY_CODEX_MACHINE_ID"),
+])
+def test_multiple_login_machine_settings_refuse_invalid(fly_env, monkeypatch,
+                                                        value, other, expected):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", value)
+    if other:
+        monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", other)
+    else:
+        monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    config = fly_runner.FlyConfig.from_env()
+    with pytest.raises(fly_runner.FlyConfigInvalid, match=expected):
+        config.require_valid_limits()
+
+
+@pytest.mark.parametrize("cap,expected", [
+    ("max_concurrent", "APIS_FLY_MAX_CONCURRENT"),
+    ("max_per_day", "APIS_FLY_MAX_MACHINES_PER_DAY"),
+])
+def test_multiple_login_machines_still_obey_global_caps(fly_env, tmp_path, cap, expected):
+    config = fly_runner.FlyConfig.from_env()
+    config.login_machines = {"codex": ("m-one", "m-two")}
+    assert config.monthly_storage_usd() == 2 * (
+        config.login_volume_gb + config.rootfs_gb) * config.storage_gb_month_usd
+    setattr(config, cap, 1)
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.reserve(config, run_id="first", owner="worker", max_run_seconds=60,
+                   login=True, machine_id="m-one")
+    with pytest.raises(fly_runner.FlyRefusal, match=expected):
+        ledger.reserve(config, run_id="second", owner="worker", max_run_seconds=60,
+                       login=True, machine_id="m-two")
+
+
 class RealWait:
     """Restore the client's real wait after a test replaced it."""
 
@@ -2101,7 +3282,8 @@ def test_login_machine_disconnect_stops_and_unconfirmed_blocks_reuse(fly_env, mo
     assert fake.calls("POST", "/stop")
     entry = executor.ledger.entry(first.run_id)
     assert entry is not None and entry["unconfirmed"] is True
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).locked()
 
     # The next job may not start on it while the stop is unconfirmed; nothing
     # was sent for it, so that is a plain (definite) launch failure.
@@ -2130,7 +3312,8 @@ def test_login_start_response_lost_is_uncertain_and_owned(fly_env, monkeypatch, 
         asyncio.run(executor.run(job))
     assert fake.calls("POST", "/stop")
     assert revoked == [MINTED]
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).locked()
     entry = executor.ledger.entry(job.run_id)
     if stop_effective:
         assert job.remote_state == "terminated"
@@ -2223,7 +3406,8 @@ def test_cancellation_during_login_start_settles_the_machine(fly_env, monkeypatc
     asyncio.run(go())
     assert fake.machines["m-codex"]["state"] == "stopped"
     assert executor.ledger.snapshot()["in_flight"] == {}
-    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent).locked()
+    assert not fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).locked()
     assert revoked == [MINTED]
 
 
@@ -2942,8 +4126,8 @@ def test_old_cleanup_cannot_erase_the_next_dispatchers_login_job(fly_env, monkey
     # dispatcher a lock on its own file, so only the ledger can keep B out.
     lock_dirs = iter(fly_env / f"lockdir-{i}" for i in range(1000))
     monkeypatch.setattr(fly_runner, "_login_lock",
-                        lambda provider, lock_dir: fly_runner._CrossProcessLoginLock(
-                            provider, next(lock_dirs)))  # fmt: skip
+                        lambda provider, lock_dir, machine_id, legacy=True: fly_runner._CrossProcessLoginLock(
+                            provider, next(lock_dirs), machine_id, legacy=legacy))  # fmt: skip
     a, _, _ = make_executor(fake, clock=_time.time,
                             record={"exit_code": 0, "stdout": "A done"})  # fmt: skip
     b = _second_executor(fake, a)
@@ -3290,6 +4474,49 @@ def _seed_marked_login(executor, clock, *, run_id="ended-run", state="stopped", 
 def _job_config(run_id):
     return {"mounts": [], "files": [{"guest_path": "/run/job/job.json", "raw_value": "eA=="}],
             "env": {"ATELES_RUN_ID": run_id}, "metadata": {"ateles_run_id": run_id}}
+
+
+def test_plural_login_orphan_cleanup_is_per_machine(fly_env):
+    fake = FakeFly()
+    fake.machines["m-one"] = {"id": "m-one", "state": "stopped", "instance_id": "v1",
+                               "config": _job_config("orphan")}
+    fake.machines["m-two"] = {"id": "m-two", "state": "stopped", "instance_id": "v1",
+                               "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake,
+                                    login_machines={"codex": ("m-one", "m-two")})
+    asyncio.run(executor.settle_marked())
+    assert not fly_runner._has_job_config(fake.machines["m-one"]["config"])
+    assert fake.machines["m-two"]["config"] == {"mounts": []}
+    assert fake.lease_log == [("acquire", "m-one"), ("release", "m-one")]
+
+
+def test_plural_login_reaper_skips_only_the_locked_machine(fly_env):
+    fake = FakeFly()
+    for mid in ("m-one", "m-two"):
+        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+                              "config": _job_config("run-" + mid)}
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock,
+                                    login_machines={"codex": ("m-one", "m-two")})
+    for mid in ("m-one", "m-two"):
+        run_id = "run-" + mid
+        executor.ledger.reserve(executor.config, run_id=run_id,
+                                owner=executor.instance_id, max_run_seconds=600,
+                                login=True, machine_id=mid, now=clock.now)
+        executor.ledger.mark_unconfirmed(run_id, reason="termination not confirmed")
+
+    async def go():
+        lock = fly_runner._login_lock("codex", executor.config.ledger_path.parent, "m-one",
+                                     legacy=True)
+        await lock.acquire()
+        try:
+            assert await executor.settle_marked() == ["run-m-two"]
+        finally:
+            lock.release()
+
+    asyncio.run(go())
+    assert executor.ledger.entry("run-m-one") is not None
+    assert executor.ledger.entry("run-m-two") is None
 
 
 def test_periodic_step_settles_a_marked_reservation(fly_env, monkeypatch):
@@ -5322,6 +6549,17 @@ def test_claude_is_a_login_provider_with_its_own_machine_setting(fly_env, claude
     from lib.environment_allowlist import is_allowed_environment_name
 
     assert is_allowed_environment_name("APIS_FLY_CLAUDE_MACHINE_ID")
+
+
+@pytest.mark.parametrize("provider", sorted(fly_runner.LOGIN_PROVIDERS))
+def test_every_login_machine_setting_passes_the_environment_allowlist(provider):
+    """The plist renderer and the test-environment scrub drop any name the
+    allowlist lacks, so both binding settings must be on it for every login
+    provider, or a list of machines cannot be configured at all."""
+    from lib.environment_allowlist import is_allowed_environment_name
+
+    assert is_allowed_environment_name(fly_runner.login_machine_setting(provider))
+    assert is_allowed_environment_name(fly_runner.login_machines_setting(provider))
 
 
 def test_a_claude_job_names_the_volume_token_file_and_ships_no_token(fly_env, claude_login):

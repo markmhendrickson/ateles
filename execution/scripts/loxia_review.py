@@ -59,6 +59,11 @@ NEOTOMA_BASE_URL = os.environ.get(
 
 GITHUB_API_URL = "https://api.github.com"
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from lib.daemon_runtime import private_review  # noqa: E402
+
 MAX_DIFF_CHARS = 40_000  # truncate large diffs to stay within context
 
 
@@ -486,6 +491,23 @@ def build_prompt(reviewer: Reviewer, diff: str, changed_files: list[str]) -> str
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 
+def reviewer_text_answer() -> "private_review.Answer":
+    """The private-review answer for this run's PR; never raises.
+
+    PRIVATE, UNKNOWN, an exception, or a PR number that is not an integer all
+    withhold reviewer text."""
+    try:
+        number = int(PR_NUMBER)
+        answer = private_review.private_review_status(REPO, number)
+    except Exception as exc:  # noqa: BLE001 — an unreadable answer is UNKNOWN
+        return private_review.Answer(
+            private_review.UNKNOWN, f"flag lookup raised {type(exc).__name__}"
+        )
+    if not isinstance(answer, private_review.Answer):
+        return private_review.Answer(private_review.UNKNOWN, "flag lookup gave no answer")
+    return answer
+
+
 def run_reviewer(
     reviewer: Reviewer, diff: str, changed_files: list[str]
 ) -> ReviewOutcome:
@@ -546,6 +568,26 @@ def run_reviewer(
             post_github_comment(failure_body, marker=review_comment_marker(reviewer))
         return ReviewOutcome.FAILED
 
+    # Read once per publication attempt, before the review text reaches the
+    # PR or this job's (public) log. Only PUBLIC publishes it.
+    answer = reviewer_text_answer()
+    if not answer.may_post_reviewer_text:
+        print(
+            f"[{reviewer.skill}] private review {answer.status} "
+            f"({answer.reason}): review text not posted or printed"
+        )
+        if answer.is_private:
+            if not DRY_RUN and "REQUEST_CHANGES" in review:
+                file_neotoma_issue(
+                    title=f"{reviewer.display}: PR #{PR_NUMBER} requests changes",
+                    body=f"Head SHA: {HEAD_SHA}\n\nReview:\n\n{review}",
+                    agent=reviewer.skill,
+                )
+            return ReviewOutcome.REVIEWED
+        # UNKNOWN: nothing published, and the check stays red so the missing
+        # review is visible rather than read as an approval.
+        return ReviewOutcome.FAILED
+
     print("\n" + "=" * 60)
     print(review)
     print("=" * 60 + "\n")
@@ -554,6 +596,15 @@ def run_reviewer(
         print(f"[{reviewer.skill}] DRY RUN — not posting comment or filing issue")
         return ReviewOutcome.REVIEWED
 
+    # The read at the sink: the answer above gated the log print; the comment
+    # write asks again so a flag added since then withholds the text.
+    again = reviewer_text_answer()
+    if not again.may_post_reviewer_text:
+        print(
+            f"[{reviewer.skill}] private review {again.status} "
+            f"({again.reason}) at the post: review text not posted"
+        )
+        return ReviewOutcome.REVIEWED if again.is_private else ReviewOutcome.FAILED
     post_github_comment(review, marker=review_comment_marker(reviewer))
 
     if "REQUEST_CHANGES" in review:

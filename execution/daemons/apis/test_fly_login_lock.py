@@ -494,7 +494,8 @@ def _guard(case, fake, clock, executor, held):
     elif case == "live_here":
         executor._active.add("fly-orphan")
     elif case == "login_lock_held_by_another_process":
-        path = fly_runner._login_lock("codex", executor.config.ledger_path.parent).path
+        path = fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True).path
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -531,7 +532,8 @@ def test_a_run_in_this_process_holding_the_login_lock_is_never_cleared(fly_env, 
     fake, _, executor = _orphaned(monkeypatch)
 
     async def go():
-        lock = fly_runner._login_lock("codex", executor.config.ledger_path.parent)
+        lock = fly_runner._login_lock("codex", executor.config.ledger_path.parent,
+        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0], legacy=True)
         await lock.acquire()
         try:
             await executor.settle_marked()

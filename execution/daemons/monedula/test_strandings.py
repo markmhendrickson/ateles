@@ -24,7 +24,7 @@ import urllib.error
 
 import pytest
 
-from handlers.payment_profile import load_profiles_from_neotoma
+from handlers.payment_profile import load_profiles, load_profiles_from_neotoma
 from strandings import (
     REASON_BAD_AMOUNT,
     REASON_BAD_PAYMENT_TYPE,
@@ -109,6 +109,80 @@ def test_non_positive_amount_is_recorded_as_stranded(monkeypatch):
     strandings: list = []
     load_profiles_from_neotoma(strandings)
     assert [s.reason for s in strandings] == [REASON_BAD_AMOUNT]
+    assert "must be positive" in strandings[0].detail
+    assert "not a whole number" not in strandings[0].detail
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("80", 80), ("80.00", 80), (80, 80), (80.0, 80),
+])
+def test_whole_euro_neotoma_amounts_load(monkeypatch, raw, expected):
+    _serve(monkeypatch, {"entities": [_profile(amount_eur=raw)]})
+    strandings: list = []
+    profiles = load_profiles_from_neotoma(strandings)
+    assert [profile.amount_eur for profile in profiles] == [expected]
+    assert strandings == []
+
+
+def test_json_decimal_recipient_id_remains_accepted(monkeypatch):
+    _serve(monkeypatch, {"entities": [_profile(wise_recipient_id=42.0)]})
+    strandings: list = []
+    profiles = load_profiles_from_neotoma(strandings)
+    assert [profile.wise_recipient_id for profile in profiles] == [42]
+    assert strandings == []
+
+
+def test_neotoma_amount_uses_original_json_literal(monkeypatch):
+    # This literal rounds to 80.0 if decoded through a binary float first.
+    # Build the response from literal text: Python's float cannot retain it.
+    payload = json.dumps({"entities": [_profile(amount_eur=80)]})
+    payload = payload.replace('"amount_eur": 80', '"amount_eur": 79.99999999999999999')
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _Resp(payload.encode()))
+    strandings: list = []
+    assert load_profiles_from_neotoma(strandings) == []
+    assert [s.reason for s in strandings] == [REASON_BAD_AMOUNT]
+    assert "decimal places" in strandings[0].detail
+
+
+@pytest.mark.parametrize("raw,detail", [
+    (-3, "must be positive"), ("text", "plain decimal number"),
+    ("1.001", "decimal places"), (100.04, "whole number"),
+    (True, "plain decimal number"), (None, "plain decimal number"),
+    (float("nan"), "plain decimal number"), ("NaN", "plain decimal number"),
+])
+def test_bad_neotoma_amount_has_accurate_stranding(monkeypatch, raw, detail):
+    _serve(monkeypatch, {"entities": [_profile(amount_eur=raw)]})
+    strandings: list = []
+    assert load_profiles_from_neotoma(strandings) == []
+    assert [s.reason for s in strandings] == [REASON_BAD_AMOUNT]
+    assert detail in strandings[0].detail
+
+
+@pytest.mark.parametrize("raw,detail", [
+    ("0", "must be positive"), ("-3", "must be positive"),
+    ("text", "plain decimal number"), ("1.001", "decimal places"),
+    ("100.04", "whole number"),
+])
+def test_bad_env_amount_has_operator_visible_stranding(monkeypatch, raw, detail):
+    monkeypatch.setenv("MONEDULA_PROFILES", "TEST")
+    monkeypatch.setenv("TEST_CALENDAR_KEYWORDS", "test")
+    monkeypatch.setenv("TEST_AMOUNT_EUR", raw)
+    strandings: list = []
+    assert load_profiles(strandings) == []
+    assert [s.reason for s in strandings] == [REASON_BAD_AMOUNT]
+    assert detail in strandings[0].detail
+
+
+def test_env_and_neotoma_cent_holds_give_same_recovery(monkeypatch):
+    _serve(monkeypatch, {"entities": [_profile(amount_eur="100.04")]})
+    neotoma_strandings: list = []
+    assert load_profiles_from_neotoma(neotoma_strandings) == []
+    monkeypatch.setenv("MONEDULA_PROFILES", "TEST")
+    monkeypatch.setenv("TEST_CALENDAR_KEYWORDS", "test")
+    monkeypatch.setenv("TEST_AMOUNT_EUR", "100.04")
+    env_strandings: list = []
+    assert load_profiles(env_strandings) == []
+    assert env_strandings[0].detail == neotoma_strandings[0].detail
 
 
 @pytest.mark.parametrize("raw", ["abc", 1.5, True, -3, 0, "1e3"])

@@ -19,8 +19,13 @@ The result dict returned by execute() must include at least:
 from __future__ import annotations
 
 import abc
+import logging
+import re
 import unicodedata
+from datetime import date
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 STATUS_FUNDING_PENDING = "funding_pending"
 STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
@@ -77,6 +82,47 @@ def title_matches_profile(profile: Any, event: dict) -> bool:
 def matching_events(profile: Any, events: list[dict]) -> list[dict]:
     """Return every matching event in calendar input order."""
     return [event for event in events if event_matches_profile(profile, event)]
+
+
+def valid_due_date(raw: Any) -> bool:
+    """Accept only a real calendar date in the exact YYYY-MM-DD form."""
+    if not isinstance(raw, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw) is None:
+        return False
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def due_date_matches(profile: Any, name: str) -> list[dict]:
+    """Match a one-off due today or earlier; malformed dates never fire."""
+    raw = profile.due_date
+    if not valid_due_date(raw):
+        log.warning(
+            f"[{name}] invalid due_date {raw!r} (expected YYYY-MM-DD) — not matching"
+        )
+        return []
+    due = date.fromisoformat(raw)
+
+    today = date.today()
+    if due > today:
+        log.info(f"[{name}] due {due.isoformat()}, not yet due — skipping.")
+        return []
+
+    overdue_days = (today - due).days
+    log.info(
+        f"[{name}] one-off payment due {due.isoformat()}"
+        + (f" ({overdue_days}d overdue)" if overdue_days else " (today)")
+    )
+    return [
+        {
+            "trigger": "due_date",
+            "due_date": due.isoformat(),
+            "overdue_days": overdue_days,
+            "summary": profile.label,
+        }
+    ]
 
 
 class PaymentHandler(abc.ABC):

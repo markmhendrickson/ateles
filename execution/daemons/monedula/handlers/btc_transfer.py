@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from ..handler_base import PaymentHandler, event_matches_profile, matching_events
+    from ..handler_base import PaymentHandler, due_date_matches, event_matches_profile, matching_events
 except ImportError:
-    from handler_base import PaymentHandler, event_matches_profile, matching_events  # type: ignore[no-redef]
+    from handler_base import PaymentHandler, due_date_matches, event_matches_profile, matching_events  # type: ignore[no-redef]
 from . import task_writes
 from .payment_profile import PaymentProfile
 
@@ -70,6 +70,9 @@ class BtcTransferHandler(PaymentHandler):
         return self.profile.name
 
     def matches(self, events: list[dict]) -> list[dict]:
+        if not self.profile.calendar_keywords and self.profile.due_date:
+            return due_date_matches(self.profile, self.name)
+
         matched = []
         for event in matching_events(self.profile, events):
             summary = event.get("summary", "") or ""

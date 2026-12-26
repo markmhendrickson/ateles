@@ -55,10 +55,13 @@ DOMAIN_ROUTES: dict[str, str] = {
 # agent name (as written in agent_definition.name / task.assigned_to) to the
 # skill Apis dispatches. Keep in sync with the active swarm roster.
 #
-# Derived from DOMAIN_ROUTES so an agent that owns a domain is, by construction,
-# also addressable by name — the two tables cannot drift apart (guarded by
-# test_routing.test_every_domain_owner_is_addressable_by_name).
-ASSIGNED_TO_ROUTES: dict[str, str] = {skill: skill for skill in DOMAIN_ROUTES.values()}
+# Domain owners are addressable by name (guarded by
+# test_routing.test_every_domain_owner_is_addressable_by_name). Merops is
+# explicit-assignment only: neither inferred nor stored domain tags select it.
+ASSIGNED_TO_ROUTES: dict[str, str] = {
+    **{skill: skill for skill in DOMAIN_ROUTES.values()},
+    "merops": "merops",
+}
 
 # ── Negative-context guards ───────────────────────────────────────────────────
 #

@@ -142,6 +142,8 @@ assert equality in a test. Sources: gate-state `four_divergent_copies_of_the_gat
 throughput `positive_design_rules_strengthen_existing_ones_not_new_ones`; the no-transition-log and
 no-assignment-log decisions are the same rule applied to history.
 
+A value that varies by operator, role, policy or deployment, including the public side of an identity, lives as a record in the store the design owns, and code reads it at run time. Code keeps only what cannot depend on that record: secrets and whatever is needed to reach or authenticate to the store, bootstrap, and the restrictive fallback of a safety classifier; any fallback copy is held equal to the record by a test.
+
 **Enforced by:** a hardcoded-config linter in the lint path; a parity test wherever a copy is unavoidable;
 the direction-of-truth table in `conformance.md`.
 

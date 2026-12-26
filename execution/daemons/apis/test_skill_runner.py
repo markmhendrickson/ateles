@@ -7044,3 +7044,53 @@ def test_redact_secrets_covers_every_per_agent_pat_variable(monkeypatch):
     # Short values are left alone (not a credential, and would corrupt output).
     monkeypatch.setenv("SHORTROLE_AGENT_PAT", "abc")
     assert sr._redact_secrets("abc stays") == "abc stays"
+
+
+# ── A queued Fly run skipped because its task moved on ────────────────────────
+
+import fly_runner  # noqa: E402
+import test_fly_runner  # noqa: E402
+
+fly_env, seam, claude_login = (test_fly_runner.fly_env, test_fly_runner.seam,
+                               test_fly_runner.claude_login)
+
+
+def test_queued_skip_ends_the_dispatch_without_cooldown_or_retry(monkeypatch):
+    # The skip is not a provider failure: one attempt, nothing cooled, no
+    # second provider tried.
+    cooled: list = []
+    seen: list = []
+    monkeypatch.setattr(skill_runner, "cool_down", lambda *a, **kw: cooled.append(a))
+
+    async def attempt(selected, **kw):
+        seen.append(selected)
+        return skill_runner.SkillResult(
+            "lanius", False, None, "", "", provider=selected,
+            error="fly runner refused: queued run skipped: task is superseded",
+            fly_nothing_launched=True, fly_queue_skipped=True)
+
+    result = asyncio.run(skill_runner._run_provider_attempts(
+        "lanius", attempt, binaries={"claude": "/x/claude", "codex": "/x/codex"},
+        retry_safe=True))
+    assert result.fly_queue_skipped is True
+    assert seen == ["claude"] and cooled == []
+
+
+def test_queued_skip_from_the_executor_is_reported_and_never_runs_locally(
+    fly_env, seam, claude_login, monkeypatch,
+):
+    spawned, fake_exec = seam
+    runs: list = []
+
+    class SkippingExecutor:
+        async def run(self, job):
+            runs.append(job.run_id)
+            raise fly_runner.FlyQueuedSkip("queued run skipped: task is superseded", "")
+
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: SkippingExecutor())
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = test_fly_runner._once(runner="fly", repository="owner/repo", github_token="")
+    assert len(runs) == 1
+    assert result.fly_queue_skipped is True and not result.ok
+    assert result.cooled_until == "" and not result.fly_claim_failover
+    assert spawned == []  # no local fallback

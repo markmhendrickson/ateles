@@ -26,7 +26,12 @@ import pytest
 TOKEN = "synthetic-deploy-token-canary-7731"
 APP = "synthetic-runner-app"
 IDS = {"claude": "aaaa1111", "codex": "bbbb2222", "cursor": "cccc3333"}
-ROW_KEYS = ["provider", "machine_state", "run_marker_present", "job_config_present"]
+# Schema version 3: one closed row shape for singular and plural bindings.
+ROW_KEYS = ["provider", "machine_state", "run_marker_present", "job_config_present",
+            "run_id", "queued_count", "waiters", "machine_id", "job_run_id",
+            "machine_index", "machine_count"]
+SINGULAR = {"machine_id": None, "job_run_id": None, "machine_index": 0, "machine_count": 1}
+UNREAD = {"machine_id": None, "job_run_id": None, "machine_index": 0, "machine_count": None}
 ERROR_KEYS = ["provider", "code", "http_status"]
 
 SENTINEL = "ZQX-sentinel-9f3e1c-plaintext"
@@ -57,6 +62,7 @@ def env(monkeypatch, tmp_path):
             monkeypatch.delenv(name)
     monkeypatch.setenv("APIS_FLY_APP", APP)
     monkeypatch.setenv("APIS_FLY_API_TOKEN", TOKEN)
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(tmp_path / "ledger.json"))
     for provider, mid in IDS.items():
         monkeypatch.setenv(fly_runner.login_machine_setting(provider), mid)
     # A fresh working directory of its own: shared autouse fixtures write
@@ -70,6 +76,113 @@ def env(monkeypatch, tmp_path):
 def _machine(mid: str, state: str = "stopped", config: object = None, **extra) -> dict:
     return {"id": mid, "state": state, "instance_id": "01SYNTHETICINSTANCE",
             "config": {} if config is None else config, **extra}  # fmt: skip
+
+
+RUN_ID = "fly-" + "0123456789abcdef"  # the runner's fixed run id shape
+
+
+def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,m-two")
+    fake = Fake({"m-one": _machine("m-one", "stopped"),
+                 "m-two": _machine("m-two", "started", {"env": {"ATELES_RUN_ID": RUN_ID}})})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    assert code == 0 and err == ""
+    doc = envelope(out)
+    assert [row["machine_state"] for row in doc["machines"]] == ["stopped", "started"]
+    assert [row["machine_id"] for row in doc["machines"]] == ["m-one", "m-two"]
+    assert doc["machines"][1]["job_run_id"] == RUN_ID
+    # The queue is per provider: given once, on the first configured machine.
+    assert [(row["queued_count"], row["waiters"]) for row in doc["machines"]] == [
+        (0, []), (None, None)]
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize("answer,state,run_id,exit_code,error_code", [
+    (_machine("m-one", "started", {"env": {"ATELES_RUN_ID": RUN_ID}}),
+     "started", RUN_ID, 0, None),
+    (httpx.Response(404, json={"error": SENTINEL}), "absent", None, 0, None),
+    (httpx.Response(503, json={"error": SENTINEL}),
+     "unknown", None, 2, "request_failed"),
+])
+def test_one_id_plural_binding_keeps_plural_row(
+    env, monkeypatch, capsys, caplog, answer, state, run_id, exit_code, error_code
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one")
+    fake = Fake({"m-one": answer})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    doc = envelope(out)
+    assert code == exit_code and err == ""
+    assert doc["machines"] == [{
+        "provider": "codex", "machine_state": state,
+        "run_marker_present": True if state == "started" else None,
+        "job_config_present": True if state == "started" else None,
+        "run_id": run_id, "queued_count": 0, "waiters": [],
+        "machine_id": "m-one", "job_run_id": run_id,
+        "machine_index": 0, "machine_count": 1,
+    }]
+    assert doc["errors"] == ([] if error_code is None else [
+        {"provider": "codex", "code": error_code, "http_status": 503}
+    ])
+    assert len(fake.requests) == 1
+    assert_no_leak(err, logs)
+
+
+@pytest.mark.parametrize("where", ["env", "metadata"])
+@pytest.mark.parametrize("marker", [
+    "job", "run-1", "fly-0123456789ABCDEF", "fly-0123456789abcdef0", "x" * 128,
+    "fly-" + "0123456789abcde:",
+])
+def test_a_run_marker_outside_the_runner_id_shape_is_never_printed(
+    env, monkeypatch, capsys, caplog, where, marker
+):
+    """Both printed run fields (``run_id`` and a plural row's ``job_run_id``)
+    pass only the runner's fixed id shape; a marker that fits a broader
+    identifier pattern but not that shape prints as None."""
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,m-two")
+    config = ({"env": {"ATELES_RUN_ID": marker}} if where == "env"
+              else {"metadata": {"ateles_run_id": marker}})
+    fake = Fake({"m-one": _machine("m-one", "started", config),
+                 "m-two": _machine("m-two", "stopped")})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "codex"], fake)
+    doc = envelope(out)
+    assert code == 0 and err == ""
+    assert doc["machines"][0]["machine_state"] == "started"
+    assert doc["machines"][0]["run_id"] is None
+    assert doc["machines"][0]["job_run_id"] is None
+    assert json.dumps(marker) not in out  # never printed as a value
+
+
+def test_one_id_plural_binding_timeout_keeps_plural_row(
+    env, monkeypatch, capsys, caplog
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one")
+    monkeypatch.setattr(fly_machine_status, "DEADLINE_SECONDS", 0.2)
+
+    class Slow(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await asyncio.sleep(30)
+            raise AssertionError("unreachable")
+
+    caplog.set_level(logging.DEBUG)
+    code = fly_machine_status.main(["--provider", "codex"], transport=Slow())
+    out, err = capsys.readouterr()
+    doc = envelope(out)
+    assert code == 2 and err == ""
+    assert doc["machines"] == [{
+        "provider": "codex", "machine_state": "unknown",
+        "run_marker_present": None, "job_config_present": None,
+        "run_id": None, "queued_count": 0, "waiters": [],
+        "machine_id": "m-one", "job_run_id": None,
+        "machine_index": 0, "machine_count": 1,
+    }]
+    assert doc["errors"] == [
+        {"provider": "codex", "code": "timed_out", "http_status": None}
+    ]
+    assert_no_leak(err, caplog.text)
 
 
 def _hostile(mid: str, state: str = "started") -> dict:
@@ -127,14 +240,18 @@ def envelope(out: str) -> dict:
     assert len(out.encode()) <= fly_machine_status.MAX_OUTPUT_BYTES
     doc = json.loads(out)
     assert list(doc) == ["schema_version", "complete", "machines", "errors"]
-    assert doc["schema_version"] == 1 and isinstance(doc["complete"], bool)
-    assert len(doc["machines"]) <= 3 and len(doc["errors"]) <= 3
+    assert doc["schema_version"] == 3 and isinstance(doc["complete"], bool)
+    assert len(doc["machines"]) <= fly_machine_status.MAX_MACHINES
+    assert len(doc["errors"]) <= fly_machine_status.MAX_ERRORS
     for row in doc["machines"]:
         assert list(row) == ROW_KEYS
         assert row["provider"] in IDS
         assert row["machine_state"] in fly_runner.MACHINE_STATES | {"absent", "unknown"}
         assert row["run_marker_present"] in (True, False, None)
         assert row["job_config_present"] in (True, False, None)
+        assert row["run_id"] is None or row["run_id"].startswith("fly-")
+        assert row["queued_count"] is None or row["queued_count"] >= 0
+        assert row["waiters"] is None or isinstance(row["waiters"], list)
     for error in doc["errors"]:
         assert list(error) == ERROR_KEYS
         assert error["provider"] in (None, *IDS)
@@ -163,14 +280,17 @@ def test_stopped_empty_and_started_with_job_project_exact_rows(env, capsys, capl
     doc = envelope(out)
     assert code == 0 and err == ""
     assert doc == {
-        "schema_version": 1, "complete": True, "errors": [],
+        "schema_version": 3, "complete": True, "errors": [],
         "machines": [
             {"provider": "claude", "machine_state": "stopped",
-             "run_marker_present": False, "job_config_present": False},
+             "run_marker_present": False, "job_config_present": False,
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
             {"provider": "codex", "machine_state": "started",
-             "run_marker_present": True, "job_config_present": True},
+             "run_marker_present": True, "job_config_present": True,
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
             {"provider": "cursor", "machine_state": "stopped",
-             "run_marker_present": False, "job_config_present": True},
+             "run_marker_present": False, "job_config_present": True,
+             "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR},
         ],
     }  # fmt: skip
     for word in ("available", "clean", "released", "free"):
@@ -186,6 +306,48 @@ def test_single_provider_reads_only_that_machine(env, capsys, caplog):
     assert [r.url.path for r in fake.requests] == [
         f"/v1/apps/{APP}/machines/{IDS['cursor']}"
     ]
+
+
+def test_status_names_holding_run_and_waiting_tasks(env, capsys, caplog):
+    ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
+    now = time.time()
+    ledger.queue_enter("fly-aaaaaaaaaaaaaaaa", "claude", "ent_task_a", "owner-a", now - 80)
+    ledger.queue_enter("fly-bbbbbbbbbbbbbbbb", "claude", "ent_task_b", "owner-b", now - 20)
+    holder = "fly-cccccccccccccccc"
+    fake = Fake({IDS["claude"]: _machine(
+        IDS["claude"], "started", {"env": {"ATELES_RUN_ID": holder}})})
+    code, out, _, _ = run(capsys, caplog, ["--provider", "claude"], fake)
+    assert code == 0
+    row = envelope(out)["machines"][0]
+    assert row["run_id"] == holder
+    assert row["queued_count"] == 2
+    assert {w["task_id"] for w in row["waiters"]} == {"ent_task_a", "ent_task_b"}
+    assert all(w["age_seconds"] >= 0 for w in row["waiters"])
+
+
+def test_unreadable_queue_is_unknown_in_status(env, capsys, caplog):
+    fly_runner.FlyConfig.from_env().ledger_path.write_text("{broken", encoding="utf-8")
+    fake = Fake({IDS["claude"]: _machine(IDS["claude"])})
+    code, out, _, _ = run(capsys, caplog, ["--provider", "claude"], fake)
+    row = envelope(out)["machines"][0]
+    assert code == 2
+    assert row["queued_count"] is None and row["waiters"] is None
+    assert envelope(out)["errors"][0]["code"] == "queue_unavailable"
+
+
+def test_unreadable_queue_keeps_its_cause_beside_three_machine_errors(env, capsys, caplog):
+    # Every machine read fails AND the ledger is unreadable: the queue's
+    # unknown state must still carry its cause, not be cut off after three.
+    fly_runner.FlyConfig.from_env().ledger_path.write_text("{broken", encoding="utf-8")
+    fake = Fake({mid: httpx.Response(500, json={"error": SENTINEL}) for mid in IDS.values()})
+    code, out, err, logs = run(capsys, caplog, ["--provider", "all"], fake)
+    doc = envelope(out)
+    assert code == 2 and doc["complete"] is False
+    assert all(r["queued_count"] is None and r["waiters"] is None for r in doc["machines"])
+    assert [(e["provider"], e["code"]) for e in doc["errors"]][-1] == (None, "queue_unavailable")
+    assert len(doc["errors"]) == 4
+    assert [e["provider"] for e in doc["errors"][:3]] == list(IDS)
+    assert_no_leak(out, err, logs)
 
 
 # 2. Sentinels everywhere reach nothing.
@@ -205,6 +367,7 @@ def test_hostile_payloads_and_error_bodies_never_reach_any_output(env, capsys, c
         "machine_state": "unknown",
         "run_marker_present": None,
         "job_config_present": None,
+        "run_id": None, "queued_count": 0, "waiters": [], **SINGULAR,
     }
     assert doc["errors"] == [
         {"provider": "codex", "code": "unrecognized_state", "http_status": None},
@@ -217,7 +380,8 @@ def test_hostile_payloads_and_error_bodies_never_reach_any_output(env, capsys, c
 def test_megabyte_fields_give_a_tiny_bounded_output(env, capsys, caplog):
     fake = Fake({mid: _hostile(mid) for mid in IDS.values()})
     code, out, _, _ = run(capsys, caplog, [], fake)
-    assert code == 0 and len(out.encode()) < 600
+    # Three fixed version-3 rows stay under 900 bytes whatever the fields held.
+    assert code == 0 and len(out.encode()) < 900
 
 
 # 3. Distinct failure meanings; unknown is never empty or false-clean.
@@ -327,13 +491,29 @@ def test_any_bad_binding_stops_a_multi_provider_run_before_any_request(
     assert fake.requests == []
     assert doc["machines"] == [
         {"provider": p, "machine_state": "unknown",
-         "run_marker_present": None, "job_config_present": None}
+         "run_marker_present": None, "job_config_present": None,
+         "run_id": None, "queued_count": None, "waiters": None, **UNREAD}
         for p in IDS
     ]  # fmt: skip
     assert doc["errors"] == [
         {"provider": p, "code": code, "http_status": None} for p, code in faults.items()
     ]
     assert_no_leak(out, err, logs)
+
+
+def test_plural_binding_sharing_a_machine_flags_only_the_sharing_providers(
+    env, capsys, caplog, monkeypatch
+):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-one,aaaa1111")
+    fake = Fake({mid: _machine(mid) for mid in (*IDS.values(), "m-one")})
+    exit_code, out, err, logs = run(capsys, caplog, [], fake)
+    doc = envelope(out)
+    assert exit_code == 2 and fake.requests == []
+    assert doc["errors"] == [
+        {"provider": p, "code": "duplicate_binding", "http_status": None}
+        for p in ("claude", "codex")
+    ]
 
 
 def _fake_macaroon():
@@ -377,7 +557,7 @@ def test_configuration_refusals_make_no_call(
     exit_code, out, err, logs = run(capsys, caplog, [], fake)
     doc = envelope(out)
     assert exit_code == 2 and fake.requests == []
-    assert doc == {"schema_version": 1, "complete": False, "machines": [],
+    assert doc == {"schema_version": 3, "complete": False, "machines": [],
                    "errors": [{"provider": None, "code": code, "http_status": None}]}  # fmt: skip
     assert_no_leak(out, err, logs)
 
@@ -620,7 +800,11 @@ def test_only_gets_of_known_machine_paths_and_no_other_effect(
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(fly_runner, "get_executor", forbidden)
-    monkeypatch.setattr(fly_runner.FlyLedger, "__init__", forbidden)
+    # The queue view reads the ledger file (``_snapshot``) and nothing more:
+    # every ledger write and the lock go through these, so each is forbidden.
+    for name in ("_locked", "_save", "heartbeat", "snapshot", "queue_enter",
+                 "queue_touch", "queue_leave", "reserve"):
+        monkeypatch.setattr(fly_runner.FlyLedger, name, forbidden)
     for name in (
         "create",
         "update",
@@ -645,6 +829,8 @@ def test_only_gets_of_known_machine_paths_and_no_other_effect(
     }
     assert all(r.content == b"" for r in fake.requests)
     assert list(env.iterdir()) == []
+    ledger = Path(os.environ["APIS_FLY_LEDGER_FILE"])
+    assert list(ledger.parent.glob(ledger.name + "*")) == []
 
 
 # 6. Lifecycle consumers keep the rich objects.
@@ -717,3 +903,124 @@ def test_script_entrypoint_as_a_file(tmp_path):
         {"provider": None, "code": "missing_configuration", "http_status": None}
     ]
     assert list(workdir.iterdir()) == []
+
+
+# 9. Schema version 3: one closed row shape for both binding forms.
+
+V2_ROW_KEYS = ROW_KEYS[:7]
+
+
+def _documented_v3(doc: dict) -> bool:
+    """A consumer's validator, written from the documented version-3 row
+    definition (module docstring and docs/cloud_hosting.md), not from the
+    command's own ``_check_envelope``."""
+    if list(doc) != ["schema_version", "complete", "machines", "errors"]:
+        return False
+    if doc["schema_version"] != 3:
+        return False
+    seen = []
+    for row in doc["machines"]:
+        if list(row) != ROW_KEYS:
+            return False
+        index, count, mid = row["machine_index"], row["machine_count"], row["machine_id"]
+        if count is None:
+            if index != 0 or mid is not None:
+                return False
+        elif not (type(count) is int and 1 <= count <= 8 and 0 <= index < count):
+            return False
+        if mid is not None and not isinstance(mid, str):
+            return False
+        seen.append((row["provider"], index))
+    order = [fly_machine_status.PROVIDERS.index(p) for p, _ in seen]
+    return order == sorted(order) and len(set(seen)) == len(seen)
+
+
+def _documented_v2(doc: dict) -> bool:
+    """The version-2 reader: schema 2 and its closed seven-key row."""
+    return doc.get("schema_version") == 2 and all(
+        list(row) == V2_ROW_KEYS for row in doc["machines"])
+
+
+@pytest.mark.parametrize("form,codex_ids", [
+    ("singular", None),
+    ("plural-one", "m-one"),
+    ("plural-many", "m-c,m-a,m-b"),
+])
+def test_every_binding_form_emits_the_same_closed_v3_row(
+    env, monkeypatch, capsys, caplog, form, codex_ids
+):
+    if codex_ids is not None:
+        monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+        monkeypatch.setenv(fly_runner.login_machines_setting("codex"), codex_ids)
+    answers = {mid: _machine(mid) for mid in [*IDS.values(), "m-one", "m-a", "m-b", "m-c"]}
+    code, out, err, _ = run(capsys, caplog, [], Fake(answers))
+    doc = envelope(out)
+    assert code == 0 and err == ""
+    assert doc["schema_version"] == 3
+    assert {tuple(row) for row in doc["machines"]} == {tuple(ROW_KEYS)}
+    assert _documented_v3(doc)
+    assert not _documented_v2(doc)  # a version-2 reader refuses it
+    codex = [row for row in doc["machines"] if row["provider"] == "codex"]
+    if form == "singular":
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [(None, 0, 1)]
+    elif form == "plural-one":
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [("m-one", 0, 1)]
+    else:
+        assert [(r["machine_id"], r["machine_index"], r["machine_count"]) for r in codex] \
+            == [("m-c", 0, 3), ("m-a", 1, 3), ("m-b", 2, 3)]
+    # Ordered by provider, then by configured order.
+    assert [r["provider"] for r in doc["machines"]] == (
+        ["claude"] + ["codex"] * len(codex) + ["cursor"])
+    for row in doc["machines"]:
+        if row["provider"] != "codex":
+            assert (row["machine_id"], row["machine_index"], row["machine_count"]) \
+                == (None, 0, 1)
+
+
+def test_unread_placeholder_rows_are_v3_rows(env, monkeypatch, capsys, caplog):
+    monkeypatch.setenv(fly_runner.login_machine_setting("codex"), IDS["claude"])
+    code, out, _, _ = run(capsys, caplog, [], Fake({}))
+    doc = envelope(out)
+    assert code == 2 and _documented_v3(doc)
+    assert all({k: row[k] for k in UNREAD} == UNREAD for row in doc["machines"])
+
+
+def _v3_row(**changes) -> dict:
+    row = {"provider": "codex", "machine_state": "stopped", "run_marker_present": False,
+           "job_config_present": False, "run_id": None, "queued_count": 0,
+           "waiters": [], **SINGULAR}
+    return {**row, **changes}
+
+
+@pytest.mark.parametrize("version,rows", [
+    (2, [{k: _v3_row()[k] for k in V2_ROW_KEYS}]),      # a genuine version-2 envelope
+    (2, [_v3_row()]),                                    # v3 rows labelled version 2
+    (3, [{k: _v3_row()[k] for k in V2_ROW_KEYS}]),      # v2 rows labelled version 3
+    (3, [{**{k: _v3_row()[k] for k in V2_ROW_KEYS},
+          "machine_id": "m-one", "job_run_id": None}]),  # the old plural row
+    (3, [_v3_row(machine_index=1, machine_count=1)]),
+    (3, [_v3_row(machine_count=9)]),
+    (3, [_v3_row(machine_count=None)]),                  # count null needs id null, 0
+    (3, [_v3_row(machine_id="m-one", machine_count=None)]),
+    (3, [_v3_row(machine_index=True)]),
+    (3, [_v3_row(machine_id="bad id")]),
+])
+def test_the_v3_validator_refuses_anything_else(version, rows):
+    doc = {"schema_version": version, "complete": True, "machines": rows, "errors": []}
+    if rows == [_v3_row(machine_count=None)]:
+        # index 0, id null, count null is the documented unread placeholder.
+        fly_machine_status._check_envelope(doc)
+        doc["machines"][0]["machine_index"] = 1
+    with pytest.raises(ValueError):
+        fly_machine_status._check_envelope(doc)
+
+
+def test_the_v3_validator_accepts_its_own_shape():
+    doc = {"schema_version": 3, "complete": True,
+           "machines": [_v3_row(), _v3_row(provider="cursor", machine_id="m-a",
+                                            machine_index=1, machine_count=2)],
+           "errors": []}
+    fly_machine_status._check_envelope(doc)
+    assert fly_machine_status.SCHEMA_VERSION == 3
