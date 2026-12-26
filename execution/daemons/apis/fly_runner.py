@@ -5215,6 +5215,8 @@ class FlyExecutor:
                 items = report["output_files"]
                 if not isinstance(items, list) or len(items) > RUNNER_OUTPUT_FILE_LIMIT:
                     raise ValueError("output inventory is invalid")
+                if rc != 0 and items:
+                    raise ValueError("failed run returned output files")
                 total = 0
                 names: set[str] = set()
                 for item in items:

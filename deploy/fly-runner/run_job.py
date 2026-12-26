@@ -78,6 +78,7 @@ OUTPUT_PRIVATE_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
 OUTPUT_BLOCKED_NAMES = frozenset({"auth.json", "credentials", "credentials.json",
                                   "secrets.json", "keys.txt", "id_rsa", "id_ed25519"})
 MACHINE_OUTPUT_PATH = re.compile(r"(?<![\w/])(?:/dev/shm|/tmp|/app|/run/job)/[^\s)\]>\"'`]+")
+RELATIVE_OUTPUT_LINK = re.compile(r"\]\((?![a-z][a-z0-9+.-]*:|/)(?:\./)?([^)?#]+)\)")
 # A secret shorter than this is not scrubbed by exact match: replacing a
 # 3-character string would shred ordinary output. Every real credential the
 # runner carries is far longer.
@@ -1534,6 +1535,10 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                 if any(match.group(0) not in returned
                        for match in MACHINE_OUTPUT_PATH.finditer(reply)):
                     output_problem = "the reply names a machine-local file that was not returned"
+                names = {item["name"] for item in output_files}
+                if any(match.group(1).removeprefix("output/") not in names
+                       for match in RELATIVE_OUTPUT_LINK.finditer(reply)):
+                    output_problem = "the reply links to a local file that was not returned"
             if output_problem:
                 rc = EXIT_JOB_INVALID
                 refused = output_problem

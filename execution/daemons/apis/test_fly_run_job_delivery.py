@@ -235,7 +235,7 @@ def test_non_delivery_returns_complete_named_output(world):
 
     def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
         (Path(env["HOME"]) / "output" / "report.md").write_bytes(content)
-        return 0, b"summary\n", b"", False
+        return 0, b"[Report](output/report.md)\n", b"", False
 
     rc, record = _run(_job(world["tmp"], delivery=None,
                             secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
@@ -248,7 +248,7 @@ def test_non_delivery_returns_complete_named_output(world):
 
 
 @pytest.mark.parametrize("kind", ["oversized", "unreadable", "truncated", "local_path",
-                                   "protected", "parent_link", "too_many"])
+                                   "relative_path", "protected", "parent_link", "too_many"])
 def test_non_delivery_refuses_missing_complete_output(world, kind):
     def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
         path = Path(env["HOME"]) / "output" / "report.md"
@@ -267,7 +267,8 @@ def test_non_delivery_refuses_missing_complete_output(world, kind):
         elif kind == "truncated":
             path.write_bytes(b"complete result\n")
         out = (b"x" * (run_job.STDOUT_CAP_BYTES + 1) if kind == "truncated" else
-               b"[Report](/tmp/report.md)\n" if kind == "local_path" else b"summary\n")
+               b"[Report](/tmp/report.md)\n" if kind == "local_path" else
+               b"[Report](report.md)\n" if kind == "relative_path" else b"summary\n")
         return 0, out, b"", False
 
     rc, record = _run(_job(world["tmp"], delivery=None,

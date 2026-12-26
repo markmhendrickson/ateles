@@ -2562,6 +2562,18 @@ def test_non_delivery_missing_output_inventory_is_unknown(fly_env):
         executor._result_from_record(job, record)
 
 
+def test_non_delivery_failed_record_cannot_return_files(fly_env):
+    import hashlib
+
+    item = {"name": "report.md", "size": 0,
+            "sha256": hashlib.sha256(b"").hexdigest(), "content_base64": ""}
+    executor, _, _ = make_executor(FakeFly())
+    job = _job()
+    with pytest.raises(fly_runner.FlyResultUnreadable, match="output inventory"):
+        executor._result_from_record(job, complete_record(job.run_id, exit_code=1,
+            probe_report=json.dumps({"ok": True, "output_files": [item]})))
+
+
 def test_seam_cap_refusal_returns_cooled_until(fly_env, seam, monkeypatch):
     spawned, fake_exec = seam
     executor, _, _ = make_executor(FakeFly(), **EXHAUSTING)
