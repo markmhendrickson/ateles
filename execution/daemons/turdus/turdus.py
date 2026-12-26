@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -138,6 +139,69 @@ GWS_CREDENTIALS_PATH = Path(
 # State file to track last processed message ID across restarts
 _STATE_FILE = Path(__file__).parent / ".turdus_state.json"
 _state_hold_notified = False
+
+_APPROVAL_NOTICE_WINDOW_SECONDS = 6 * 60 * 60
+_APPROVAL_NOTICE_HOUR_SECONDS = 60 * 60
+_APPROVAL_NOTICE_HOURLY_CAP = 4
+
+
+def _approval_notice_file() -> Path:
+    return _STATE_FILE.with_name(".turdus_approval_notices.json")
+
+
+def _approval_notice_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _reserve_approval_notice(target: str, sender_state: str, reason: str) -> bool:
+    """Reserve one notice on disk before sending; uncertain state suppresses it."""
+    key = json.dumps([target, sender_state, reason], separators=(",", ":"))
+    path = _approval_notice_file()
+    try:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"),
+                               object_pairs_hook=_unique_state_keys)
+        except FileNotFoundError:
+            state = {"notices": {}, "hourly": []}
+        if (not isinstance(state, dict) or state.keys() != {"notices", "hourly"} or
+                not isinstance(state["notices"], dict) or
+                not isinstance(state["hourly"], list)):
+            raise ValueError("invalid notice store structure")
+        stamps = list(state["notices"].values()) + state["hourly"]
+        if (any(type(stamp) not in (int, float) or not math.isfinite(stamp) or
+                stamp < 0 for stamp in stamps) or
+                any(not isinstance(item, str) or not item for item in state["notices"])):
+            raise ValueError("invalid notice store entry")
+        now = _approval_notice_now().timestamp()
+        notices = {item: stamp for item, stamp in state["notices"].items()
+                   if now - stamp < _APPROVAL_NOTICE_WINDOW_SECONDS}
+        hourly = [stamp for stamp in state["hourly"]
+                  if now - stamp < _APPROVAL_NOTICE_HOUR_SECONDS]
+        if key in notices:
+            log.info("[%s] approval notice deduplicated key=%s", DAEMON_NAME, key)
+            return False
+        if len(hourly) >= _APPROVAL_NOTICE_HOURLY_CAP:
+            log.info("[%s] approval notice hourly cap key=%s", DAEMON_NAME, key)
+            return False
+        notices[key] = now
+        hourly.append(now)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=path.parent, delete=False) as temp:
+                temp_path = Path(temp.name)
+                json.dump({"notices": notices, "hourly": hourly}, temp)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError, TypeError, StateUnreadableError) as exc:
+        log.warning("[%s] approval notice store unavailable key=%s: %s",
+                    DAEMON_NAME, key, type(exc).__name__)
+        return False
 
 
 def _state_marker_file() -> Path:
@@ -880,7 +944,8 @@ def _approval_target_matches(msg: dict, notifier: Notifier, subject_target: str,
         token_target = f"{token[0]}#{token[1]}" if token else None
     if token_target == subject_target:
         return True
-    if not msg.get("correction_notified"):
+    if not msg.get("correction_notified") and _reserve_approval_notice(
+            subject_target, "verified", "target_mismatch"):
         token_label = token_target or "missing correlation token"
         delivered = notifier.send(
             f"{DAEMON_NAME}: no approval was recorded for {subject_target}. "
@@ -1035,15 +1100,18 @@ async def _maybe_handle_swarm_approval(msg: dict, notifier: Notifier) -> bool:
             match = re.search(r"\bPR\s+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)", subject)
             token = (match.group(1), int(match.group(2))) if match else None
         target = f"{token[0]}#{token[1]}" if token else "this PR"
-        delivered = notifier.send(
-            f"{DAEMON_NAME}: email approval for {target} could not be accepted "
-            "because the reply's sender could not be verified. To approve in "
-            "Telegram, send exactly `approve`.",
-            priority=Priority.BLOCKER, handler=DAEMON_NAME, email_eligible=False,
-        )
-        if delivered:
-            msg["correction_notified"] = True
-        return delivered
+        if _reserve_approval_notice(
+                target if token else "unknown target", "unverified", "sender_unverified"):
+            delivered = notifier.send(
+                f"{DAEMON_NAME}: email approval for {target} could not be accepted "
+                "because the reply's sender could not be verified. To approve in "
+                "Telegram, send exactly `approve`.",
+                priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                email_eligible=False,
+            )
+            if delivered:
+                msg["correction_notified"] = True
+        return True
     match = re.search(r"\bPR\s+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)", subject)
     subject_token = (match.group(1), int(match.group(2))) if match else _parse_approve_token(subject)
     if not subject_token:
