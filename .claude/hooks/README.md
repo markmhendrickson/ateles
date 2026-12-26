@@ -95,6 +95,18 @@ $ cd ~/repos/neotoma-wt-issue-246
 $ git checkout -b my-fix        # now on a dedicated worktree — allowed
 ```
 
+## `gh_identity_guard.py` (PreToolUse)
+
+On Bash calls, refuses a review-writing `gh pr review`, review REST write, or
+GraphQL review mutation unless the same command segment explicitly selects
+`GH_TOKEN="$(gh auth token --user ateles-agent)"`. Plain review reads stay
+available. A denial names the matched path and the agent route, and appends a
+path label without command or token contents to the gitignored
+`.claude/.session_state/gh_review_refusals.log`. The earlier empty-token guard
+for mutating `gh` calls remains. This is a command-text tripwire; other tokens,
+other machines, direct HTTP outside Bash, and harnesses without this hook are
+outside it. Internal errors fail open.
+
 ## `git_stash_guard.py` (PreToolUse)
 
 Blocks every `git stash` operation that **mutates the stash stack**. The stack

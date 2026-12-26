@@ -10,6 +10,7 @@ execution/scripts/verify_gh_identity.py is the authoritative live check for
 everywhere else (daemons, scripts) that a shell-command pattern can't see.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -97,6 +98,89 @@ def test_missing_tool_input_fail_open():
         text=True,
     )
     assert p.returncode == 0
+
+
+REVIEW_BLOCK = [
+    ("pr approval", "gh pr review 4 --approve", "gh pr review"),
+    ("pr request changes", "gh pr review 4 --request-changes", "gh pr review"),
+    ("pr comment", "gh pr review 4 --comment", "gh pr review"),
+    ("pr review repo flag", "gh -R owner/repo pr review 4 --approve", "gh pr review"),
+    ("pr review absolute binary", "/usr/bin/gh pr review 4 --approve", "gh pr review"),
+    ("pr review env wrapper", "env FOO=bar gh pr review 4 --approve", "gh pr review"),
+    ("pr review shell wrapper", "bash -c 'gh pr review 4 --approve'", "gh pr review"),
+    ("pr review argv wrapper", "python3 -c \"subprocess.run(['gh','pr','review','4'])\"", "gh pr review"),
+    ("pr review substitution", "$(gh pr review 4 --approve)", "gh pr review"),
+    ("pr review inside echo substitution", "echo $(gh pr review 4 --approve)", "gh pr review"),
+    ("pr review backticks", "`gh pr review 4 --approve`", "gh pr review"),
+    ("pr review split quotes", "g'h' p'r' re'view' 4 --approve", "gh pr review"),
+    ("pr review escaped letters", r"g\h pr re\view 4 --approve", "gh pr review"),
+    ("pr review continuation", "gh pr \\\n review 4 --approve", "gh pr review"),
+    ("pr review after and", "echo ok && gh pr review 4 --approve", "gh pr review"),
+    ("pr review after semicolon", "echo ok ; gh pr review 4 --approve", "gh pr review"),
+    ("pr review after pipe", "echo ok | gh pr review 4 --approve", "gh pr review"),
+    ("pr review after newline", "echo ok\ngh pr review 4 --approve", "gh pr review"),
+    ("agent selection after invocation", 'gh pr review 4 --approve GH_TOKEN="$(gh auth token --user ateles-agent)"', "gh pr review"),
+    ("api create review", "gh api repos/o/r/pulls/4/reviews -f event=APPROVE", "review REST"),
+    ("api argv wrapper", "python3 -c \"subprocess.run(['gh','api','repos/o/r/pulls/4/reviews','-f','event=APPROVE'])\"", "review REST"),
+    ("api submit review", "gh api -X POST repos/o/r/pulls/4/reviews/8/events", "review REST"),
+    ("api dismiss review", "gh api repos/o/r/pulls/4/reviews/8/dismissals --method PUT", "review REST"),
+    ("api edit pending review", "gh api repos/o/r/pulls/4/reviews/8 -X PATCH", "review REST"),
+    ("api pending endpoint", "gh api repos/o/r/pulls/4/pending_reviews -F body=@note", "review REST"),
+    ("graphql add review", "gh api graphql -f query='mutation { addPullRequestReview(input: {}) { clientMutationId }}'", "GraphQL"),
+    ("graphql add thread", "gh api graphql -f query='mutation { addPullRequestReviewThread(input: {}) { clientMutationId }}'", "GraphQL"),
+    ("graphql submit", "gh api graphql -f query='mutation { submitPullRequestReview(input: {}) { clientMutationId }}'", "GraphQL"),
+    ("graphql update", "gh api graphql -f query='mutation { updatePullRequestReview(input: {}) { clientMutationId }}'", "GraphQL"),
+    ("graphql dismiss", "gh api graphql -f query='mutation { dismissPullRequestReview(input: {}) { clientMutationId }}'", "GraphQL"),
+    ("graphql stdin pipe", "printf 'mutation { submitPullRequestReview }' | gh api graphql --input -", "GraphQL"),
+]
+
+
+@pytest.mark.parametrize("label,cmd,path", REVIEW_BLOCK, ids=[row[0] for row in REVIEW_BLOCK])
+def test_review_write_refused_and_logged(label, cmd, path, tmp_path):
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+    child_env = dict(os.environ, CLAUDE_PROJECT_DIR=str(tmp_path))
+    result = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True, env=child_env)
+    assert result.returncode == 2, label
+    reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert path in reason
+    assert "ateles-agent" in reason
+    log_path = tmp_path / ".claude" / ".session_state" / "gh_review_refusals.log"
+    lines = log_path.read_text().splitlines()
+    assert len(lines) == 1
+    assert path in lines[0]
+    assert "GH_TOKEN" not in lines[0]
+
+
+@pytest.mark.parametrize("cmd", [
+    "gh pr view 4 --json reviews",
+    "gh api repos/o/r/pulls/4/reviews",
+    "gh api -X GET repos/o/r/pulls/4/reviews/8",
+    'GH_TOKEN="$(gh auth token --user ateles-agent)" gh pr review 4 --approve',
+    "python3 execution/scripts/approve_pr_as_app.py --repo o/r --pr 4 --apply",
+    "GH_TOKEN= gh api repos/o/r/pulls/4/reviews",
+])
+def test_review_read_or_selected_agent_route_allowed(cmd):
+    assert run(cmd) == 0
+
+
+def test_review_graphql_file_and_stdin(tmp_path):
+    source = tmp_path / "review.graphql"
+    source.write_text("mutation { dismissPullRequestReview(input: {}) { clientMutationId }}")
+    cases = (
+        f"gh api graphql -f query=@{source}",
+        f"gh api graphql -F query=@{source}",
+        f"gh api graphql --input {source}",
+        f"gh api graphql < {source}",
+        "gh api graphql --input -",
+    )
+    child_env = dict(os.environ, CLAUDE_PROJECT_DIR=str(tmp_path))
+    for cmd in cases:
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+        result = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True, env=child_env)
+        assert result.returncode == 2, cmd
+        assert "GraphQL" in result.stdout
+    log_path = tmp_path / ".claude" / ".session_state" / "gh_review_refusals.log"
+    assert len(log_path.read_text().splitlines()) == len(cases)
 
 
 if __name__ == "__main__":
