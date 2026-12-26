@@ -2152,6 +2152,69 @@ def test_queue_returning_after_limit_refuses_before_launch(fly_env, claude_login
     assert not fake.calls("POST", "/start")
 
 
+def test_review_yield_does_not_extend_build_queue_limit(fly_env, claude_login,
+                                                        monkeypatch):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake)
+    lock_dir = executor.config.ledger_path.parent
+    lock = fly_runner._login_lock("claude", lock_dir, claude_login, legacy=True)
+    marker = lock._open(lock.review_path)
+    fcntl.flock(marker, fcntl.LOCK_SH)
+    now = executor._clock()
+    executor.ledger.queue_enter("build", "claude", "ent_build",
+                                "this-owner", now)
+    executor.ledger.queue_enter("waiting-review", "claude", "ent_review",
+                                "other-owner", now, review=True)
+    original_sleep = asyncio.sleep
+    yielded = False
+
+    async def finish_review_after_yield(delay):
+        nonlocal yielded
+        if (delay <= 0.02
+                and sys._getframe(1).f_code.co_name == "_first_free_login"):
+            assert not yielded, "build kept queueing after its review yield exhausted the limit"
+            yielded = True
+            await original_sleep(0.08)
+            fcntl.flock(marker, fcntl.LOCK_UN)
+            executor.ledger.queue_leave("waiting-review")
+        else:
+            await original_sleep(delay)
+
+    class YieldingAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        sleep = staticmethod(finish_review_after_yield)
+
+    monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(fly_runner, "asyncio", YieldingAsyncio())
+    try:
+        async def wait_for_login():
+            pending = asyncio.create_task(fly_runner._first_free_login(
+                "claude", (claude_login,), lock_dir, 0.05, review=False,
+                ledger=executor.ledger, run_id="build", clock=executor._clock))
+            try:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(pending), 0.3)
+                assert pending.done(), "build kept queueing beyond its deadline"
+                assert isinstance(pending.exception(), asyncio.TimeoutError)
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pending
+
+        asyncio.run(wait_for_login())
+        assert yielded
+        assert not lock.locked()
+        assert executor.ledger.entry("build") is None
+        assert not fake.calls("POST", "/start")
+    finally:
+        os.close(marker)
+        executor.ledger.queue_leave("waiting-review")
+        executor.ledger.queue_leave("build")
+
+
 def test_queue_wait_longer_than_run_timeout_keeps_full_run_window(
         fly_env, claude_login, monkeypatch):
     queued_clock = Clock()
