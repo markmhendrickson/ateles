@@ -963,9 +963,9 @@ async def _spawn_harness_skill(
     action_class = _dispatch_action_class(skill, snapshot)
     if (build_delivery.is_delivery_dispatch(skill, action_class)
             and build_delivery.brief_changes_workflow_file(f"{title}\n{body}")):
-        reason = ("build not started: the brief asks to edit a workflow file, but the "
-                  "runner credential cannot change workflow files; split the workflow "
-                  "change out for a manual push")
+        reason = ("Cloud builds cannot push changes to workflow files. "
+                  "Remove the workflow path from the brief and file the workflow "
+                  "change as a hand-push step, or the build will be refused later.")
         if snapshot.get("task_type") == "existing_pr_correction":
             return _correction_not_started(skill, reason)
         return SkillResult(skill, False, None, "", "", error=reason)

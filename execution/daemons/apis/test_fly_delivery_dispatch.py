@@ -202,12 +202,20 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ("Add a lint step to .github/workflows/check.yml", True),
     ("Change the build job in .github/workflows/check.yml", True),
     ("Change CI in .github/workflows/ci.yml", True),
-    ("In .github/workflows/check.yml, edit nothing", False),
-    ("Do not, in .github/workflows/check.yml, edit the job.", False),
-    ("Read .github/workflows/ci.yml for context", False),
-    ("The failure was in .github/workflows/check.yml; edit the parser.", False),
-    ("Read .github/workflows/check.yml for context, then edit app.py.", False),
-    ("Do not edit `.github/workflows/check.yml`.", False),
+    ("In .github/workflows/check.yml, edit nothing", True),
+    ("Do not, in .github/workflows/check.yml, edit the job.", True),
+    ("Read .github/workflows/ci.yml for context", True),
+    ("The failure was in .github/workflows/check.yml; edit the parser.", True),
+    ("Read .github/workflows/check.yml for context, then edit app.py.", True),
+    ("Do not edit `.github/workflows/check.yml`.", True),
+    ("Do not edit app.py, but edit `.github/workflows/ci.yml`", True),
+    ("Read this context:\n.github/workflows/ci.yml\nThen edit app.py", True),
+    ("Edit .GITHUB/WORKFLOWS/ci.yml", True),
+    ("Edit ./.github/workflows/ci.yml", True),
+    (r"Edit .github\workflows\ci.yml", True),
+    ("Edit app.py", False),
+    ("Read .github/other/ci.yml and edit app.py", False),
+    ("Read docs/workflows/ci.yml and edit app.py", False),
 ])
 def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
     calls = []
@@ -229,8 +237,9 @@ def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
         role="cicada"))
     if refused:
         assert not got.ok
-        assert "workflow file" in got.error
-        assert "build not started" in got.error
+        assert got.error == ("Cloud builds cannot push changes to workflow files. "
+                             "Remove the workflow path from the brief and file the "
+                             "workflow change as a hand-push step, or the build will be refused later.")
         assert not calls
     else:
         assert got.ok
@@ -239,7 +248,7 @@ def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
 
 @pytest.mark.parametrize("brief, refused", [
     ("Change CI in .github/workflows/ci.yml", True),
-    ("Read .github/workflows/ci.yml for context", False),
+    ("Read .github/workflows/ci.yml for context", True),
 ])
 def test_workflow_file_title_refused_before_build(monkeypatch, brief, refused):
     calls = []
@@ -273,7 +282,9 @@ def test_workflow_file_correction_refused_before_build(monkeypatch):
         "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
         role="cicada"))
     assert not got.ok
-    assert "build not started" in got.error
+    assert got.error == ("Cloud builds cannot push changes to workflow files. "
+                         "Remove the workflow path from the brief and file the "
+                         "workflow change as a hand-push step, or the build will be refused later.")
     assert got.fly_delivery_not_launched is True
     assert got.fly_delivery_cleanup == "not_reserved"
 

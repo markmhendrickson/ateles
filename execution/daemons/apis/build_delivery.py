@@ -83,33 +83,17 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
-# A direct request can name a job or step between the verb and the file. Check
-# both anywhere in the same instruction, while keeping context-only clauses and
-# explicitly negative instructions out of the refusal path.
-_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/[A-Za-z0-9._/-]+", re.IGNORECASE)
-_WORKFLOW_EDIT_VERB_RE = re.compile(
-    r"\b(?:add|change|edit|modify|update|create|delete|remove|rename|replace|"
-    r"write|fix|patch|extend|adjust|insert|append|rewrite)\b",
+# Refuse any named workflow file, including context and prohibitions. The
+# boundary keeps references under other directories from matching a suffix.
+_WORKFLOW_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._/\\-])(?:\.[/\\])?\.github[/\\]workflows[/\\][A-Za-z0-9._-]+",
     re.IGNORECASE,
-)
-_WORKFLOW_NEGATION_RE = re.compile(
-    r"\b(?:not|don't|can't|cannot|do\s+not|never|no|nothing|without|avoid|leave|"
-    r"only\s+read)\b",
-    re.IGNORECASE,
-)
-_WORKFLOW_INSTRUCTION_BOUNDARY_RE = re.compile(
-    r"[.!?;](?=\s|$)\s*|\n+|,\s*then\s+", re.IGNORECASE
 )
 
 
 def brief_changes_workflow_file(brief: str) -> bool:
-    """Whether the brief directly asks to change a GitHub Actions file."""
-    return any(
-        _WORKFLOW_PATH_RE.search(instruction)
-        and _WORKFLOW_EDIT_VERB_RE.search(instruction)
-        and not _WORKFLOW_NEGATION_RE.search(instruction)
-        for instruction in _WORKFLOW_INSTRUCTION_BOUNDARY_RE.split(brief)
-    )
+    """Whether the brief names a GitHub Actions workflow file."""
+    return _WORKFLOW_PATH_RE.search(brief) is not None
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────
