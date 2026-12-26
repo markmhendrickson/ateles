@@ -247,3 +247,46 @@ def test_gate_proof_failure_clears_in_flight_entry(monkeypatch, failure):
             "ent_task", snapshot, trigger="created", notifier=Notifier(), snapshot_hydrated=True,
         ))
     assert not apis._gate_hold_is_in_flight("ent_task")
+
+
+def test_matching_preparation_ruling_does_not_create_second_hold(monkeypatch):
+    snapshot = {
+        "title": "Generic task", "tags": ["ops"], "status": "pending",
+        "confidence": 0.2, "action_type": "open_or_merge_pr",
+    }
+    policy = ExecutionPolicy(entity_id="policy", loaded=True)
+    decision = GateDecision(
+        action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,
+        confidence=0.2, threshold=0.85, policy_id="policy", reason="gate reason",
+    )
+    decisions = iter([decision, GateDecision(
+        action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,
+        confidence=0.2, threshold=0.85, policy_id="policy", reason="gate reason",
+        planning_hold_satisfied=True, ruling_outcome="matched",
+        ruling_reason="authenticated preparation ruling matches",
+    )])
+    writes = []
+
+    class Notifier:
+        def send(self, *_args, **_kwargs):
+            pass
+
+        def clear_dedupe(self, _key):
+            pass
+
+    async def status_still(*_args):
+        return True
+
+    monkeypatch.setattr(apis, "_task_status_still", status_still)
+    monkeypatch.setattr(apis, "READINESS_GATE", False)
+    monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "resolve_policy_for_agent", lambda _skill: policy)
+    monkeypatch.setattr(apis, "evaluate_gate", lambda **_kw: next(decisions))
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: _task("routed", ""))
+    monkeypatch.setattr(apis, "operator_rulings_for_task", lambda _id: [])
+    monkeypatch.setattr(apis, "write_checkpoint_brief", lambda **_kw: pytest.fail("duplicate hold"))
+
+    asyncio.run(apis.dispatch_task(
+        "ent_task", snapshot, trigger="created", notifier=Notifier(), snapshot_hydrated=True,
+    ))
+    assert writes == []

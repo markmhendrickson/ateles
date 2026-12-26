@@ -286,6 +286,7 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     close_checkpoint_without_release,
     entity_record_digest,
     execution_policy_revision,
+    operator_rulings_for_task,
     fetch_checkpoint_record,
     fetch_entity_observations_strict,
     fetch_entity_user_id,
@@ -4854,6 +4855,30 @@ async def _dispatch_task(
             decision = dataclasses.replace(
                 decision, reason=f"{decision.reason}; {resolved_action.note}"
             )
+        if decision.action != GateAction.AUTO_EXECUTE:
+            # A matching authenticated preparation ruling suppresses only a
+            # second planning hold. The task is still not dispatched: an
+            # external effect needs its own release authority at the take.
+            ruling_task = fetch_task_record(entity_id)
+            ruling_check = evaluate_gate(
+                confidence=confidence,
+                action_type=action_type,
+                policy=policy,
+                successful_recurrences=_successful_recurrences(snapshot),
+                confidence_unscored=confidence_unscored,
+                task=ruling_task if ruling_task is not None else {},
+                task_revision=(entity_record_digest(ruling_task)
+                               if ruling_task is not None else ""),
+                operator_rulings=operator_rulings_for_task(entity_id),
+            )
+            decision.planning_hold_satisfied = ruling_check.planning_hold_satisfied
+            decision.ruling_outcome = ruling_check.ruling_outcome
+            decision.ruling_reason = ruling_check.ruling_reason
+            if ruling_check.ruling_outcome == "refused":
+                decision = dataclasses.replace(
+                    decision,
+                    reason=f"{decision.reason}; {ruling_check.ruling_reason}",
+                )
         log.info(
             f"[{DAEMON_NAME}] gate: task={entity_id} → {skill} "
             f"action={action_type} ({resolved_action.source}) "
@@ -4863,6 +4888,14 @@ async def _dispatch_task(
             f"→ {decision.action.value} ({decision.reason})"
         )
         if decision.action != GateAction.AUTO_EXECUTE:
+            if decision.planning_hold_satisfied:
+                log.info(
+                    "[%s] task %s has an applicable preparation ruling; "
+                    "no duplicate planning hold or external effect",
+                    DAEMON_NAME, entity_id,
+                )
+                job.finished(f"task {entity_id} planning hold already ruled on")
+                return
             # Freeze the task before creating the authority the operator will
             # approve.  The authenticated checkpoint binds the complete
             # read-back record after this hold lands; creating it first would
