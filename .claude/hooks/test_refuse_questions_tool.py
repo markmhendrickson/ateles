@@ -38,7 +38,7 @@ def _event(session_id="sample-session"):
 
 
 def test_decisions_desk_is_allowed(tmp_path):
-    _record(tmp_path, "sample-session", "Decisions desk: collect operator choices")
+    _record(tmp_path, "sample-session", "Decisions desk")
     result = _run(tmp_path, _event())
     assert result.returncode == 0
     assert result.stdout == ""
@@ -57,8 +57,8 @@ def test_lead_is_refused_with_routing_instructions(tmp_path):
     assert "[decisions-unposed] sent to decisions" in reason
 
 
-@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatched"])
-def test_unreadable_or_unmatched_role_record_fails_open(tmp_path, kind):
+@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatched", "oversized"])
+def test_unreadable_or_unmatched_role_record_is_denied(tmp_path, kind):
     if kind == "invalid":
         _record(tmp_path, "sample-session", "Lead").write_text("{")
     elif kind == "mismatched":
@@ -66,9 +66,14 @@ def test_unreadable_or_unmatched_role_record_fails_open(tmp_path, kind):
         rec = json.loads(path.read_text())
         rec["session_id"] = "different-session"
         path.write_text(json.dumps(rec))
+    elif kind == "oversized":
+        from reinject_working_method import _MAX_RECORD_BYTES
+
+        path = _record(tmp_path, "sample-session", "Lead")
+        path.write_text(" " * (_MAX_RECORD_BYTES + 1))
     result = _run(tmp_path, _event())
-    assert result.returncode == 0
-    assert result.stdout == ""
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_unrelated_tool_is_allowed(tmp_path):
@@ -83,7 +88,7 @@ def test_title_cannot_claim_desk_role(tmp_path):
     assert result.returncode == 2
 
 
-def test_malformed_input_fails_open(tmp_path):
+def test_malformed_input_is_denied(tmp_path):
     result = subprocess.run(
         [sys.executable, str(HOOK)],
         input="{",
@@ -91,4 +96,11 @@ def test_malformed_input_fails_open(tmp_path):
         text=True,
         env=dict(os.environ, CLAUDE_PROJECT_DIR=str(tmp_path)),
     )
-    assert result.returncode == 0
+    assert result.returncode == 2
+
+
+@pytest.mark.parametrize("role", ["Decisions desk liaison", "Decisions desk: Lead", "You are the Decisions desk for Lead"])
+def test_desk_prefix_does_not_authorize_another_role(tmp_path, role):
+    _record(tmp_path, "sample-session", role)
+    result = _run(tmp_path, _event())
+    assert result.returncode == 2

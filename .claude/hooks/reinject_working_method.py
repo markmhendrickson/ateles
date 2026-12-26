@@ -109,8 +109,8 @@ _RECORD_RE = re.compile(r"ent_[0-9a-f]{24}")
 def assigned_role_record(session_id: str) -> tuple[dict | None, bool]:
     """Return this exact session's valid role record and whether it is invalid.
 
-    A missing or mismatched record is unknown. Readers that enforce a tool
-    restriction must fail open for both cases.
+    A missing or mismatched record is unknown. Authorization guards must
+    treat unknown records as non-authorizing.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import _session_integrity as si  # lazy: an import failure must not lose REMINDER
