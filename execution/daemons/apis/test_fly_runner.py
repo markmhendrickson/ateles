@@ -2326,6 +2326,46 @@ def test_seam_read_only_gate_check_runs_on_fly_with_the_read_token(fly_env, seam
     assert minted == ["owner/repo"]
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_codex_read_only_review_never_launches_locally_with_github_network(
+        fly_env, seam, monkeypatch, fallback):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    if fallback:
+        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+        monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "review a private PR", provider="codex", role="lanius",
+            action_class="carry_forward_check" if fallback else None,
+            model="m", repository="owner/repo", github_token="t-local",
+            include_github_contract=True, github_read_only=True,
+            runner=None if fallback else "local",
+        ))
+    assert not result.ok
+    assert "local Codex review" in result.error
+    assert spawned == []
+
+
+def test_standalone_codex_review_keeps_its_offline_checkout_path(fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    codex_home = fly_env / "codex-login"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text("{}")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("LANIUS_NEOTOMA_TOKEN", "lanius-own-token-canary-0010")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "review supplied checkout", provider="codex", role="lanius",
+            model="m", repository="owner/repo", runner="local",
+            include_github_contract=False,
+        ))
+    assert result.ok
+    assert len(spawned) == 1
+    assert "sandbox_workspace_write.network_access=true" not in spawned[0]
+
+
 def test_seam_github_contract_without_read_only_still_falls_back_locally(fly_env, seam, monkeypatch):
     # Pins #1535: a delivery contract with no delivery plan is not Fly work.
     spawned, fake_exec = seam
@@ -6746,7 +6786,7 @@ def test_build_job_accepts_a_seated_read_only_panel_lens(fly_env, seam, claude_l
     launched = []
 
     async def run(job):  # the launch itself is tested elsewhere
-        launched.append(job.provider)
+        launched.append(job)
         return 0, b"VERDICT\n", b""
 
     monkeypatch.setattr(executor, "run", run)
@@ -6759,7 +6799,10 @@ def test_build_job_accepts_a_seated_read_only_panel_lens(fly_env, seam, claude_l
     assert not (kwargs["cwd"] or kwargs["local_review"] or kwargs["inference_only"]
                 or kwargs["command_wrapper"] or kwargs["codex_outer_sandboxed"])
     assert raised is None
-    assert launched == [provider] and result.ok
+    assert len(launched) == 1 and launched[0].provider == provider and result.ok
+    assert launched[0].needs_github
+    if provider == "codex":
+        assert "sandbox_workspace_write.network_access=true" in launched[0].argv
 
 
 def test_a_seated_lens_whose_role_has_no_neotoma_identity_stays_off_fly(

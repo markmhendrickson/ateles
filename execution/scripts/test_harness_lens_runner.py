@@ -4199,6 +4199,8 @@ def test_run_one_passes_sandbox_env_extra_to_dispatch(
     assert seen["seated_reviewer"] is False
     assert seen["local_review"] is True
     assert seen["provider"] == "codex"
+    assert seen.get("github_delivery") is not True
+    assert seen["cwd"]  # the private PR checkout is supplied before dispatch
 
 
 def test_run_one_passes_task_entity_id_to_dispatch_for_neotoma_monitoring(
