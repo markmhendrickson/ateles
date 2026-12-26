@@ -647,6 +647,7 @@ def cursor_project_mcp_files(workspace: str) -> list[str]:
     holding a ``.git`` entry. Presence alone counts (a link or any content)."""
     root = Path(workspace).resolve()
     candidates = {root}
+    main_worktree_known = False
     for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "--git-common-dir"]):
         try:
             out = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
@@ -656,14 +657,24 @@ def cursor_project_mcp_files(workspace: str) -> list[str]:
         value = out.stdout.strip()
         if out.returncode == 0 and value:
             path = Path(value) if os.path.isabs(value) else root / value
-            candidates.add(path.resolve().parent if args[1] == "--git-common-dir"
-                           else path.resolve())  # fmt: skip
+            if args[1] == "--git-common-dir":
+                if path.is_dir():
+                    candidates.add(path.resolve().parent)
+                    main_worktree_known = True
+            else:
+                candidates.add(path.resolve())
+    nearest_git = None
     for parent in (root, *root.parents):
         if os.path.lexists(parent / ".git"):
             candidates.add(parent)
+            nearest_git = parent / ".git"
             break
-    return sorted(str(c / ".cursor" / "mcp.json") for c in candidates
-                  if os.path.lexists(c / ".cursor" / "mcp.json"))  # fmt: skip
+    found = sorted(str(c / ".cursor" / "mcp.json") for c in candidates
+                   if os.path.lexists(c / ".cursor" / "mcp.json"))  # fmt: skip
+    if not found and nearest_git is not None and not nearest_git.is_dir() \
+            and not main_worktree_known:
+        raise RuntimeError("Cursor main worktree could not be checked for project MCP configuration")
+    return found
 
 
 def resolve_dispatch_workspace(path: str) -> str:

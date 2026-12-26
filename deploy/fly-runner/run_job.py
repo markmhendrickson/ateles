@@ -1508,6 +1508,7 @@ def cursor_project_mcp_files(workspace: str) -> list[str]:
     """
     root = Path(workspace).resolve()
     candidates = {root}
+    main_worktree_known = False
     for args in (["rev-parse", "--show-toplevel"], ["rev-parse", "--git-common-dir"]):
         try:
             out = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
@@ -1517,14 +1518,24 @@ def cursor_project_mcp_files(workspace: str) -> list[str]:
         value = out.stdout.strip()
         if out.returncode == 0 and value:
             path = Path(value) if os.path.isabs(value) else root / value
-            candidates.add(path.resolve().parent if args[1] == "--git-common-dir"
-                           else path.resolve())  # fmt: skip
+            if args[1] == "--git-common-dir":
+                if path.is_dir():
+                    candidates.add(path.resolve().parent)
+                    main_worktree_known = True
+            else:
+                candidates.add(path.resolve())
+    nearest_git = None
     for parent in (root, *root.parents):
         if os.path.lexists(parent / ".git"):
             candidates.add(parent)
+            nearest_git = parent / ".git"
             break
-    return sorted(str(c / ".cursor" / "mcp.json") for c in candidates
-                  if os.path.lexists(c / ".cursor" / "mcp.json"))  # fmt: skip
+    found = sorted(str(c / ".cursor" / "mcp.json") for c in candidates
+                   if os.path.lexists(c / ".cursor" / "mcp.json"))  # fmt: skip
+    if not found and nearest_git is not None and not nearest_git.is_dir() \
+            and not main_worktree_known:
+        raise RuntimeError("Cursor main worktree could not be checked for project MCP configuration")
+    return found
 
 
 def _run_delivering_job(job: Job, delivery: DeliveryRun, runner, argv: list[str],
@@ -1564,7 +1575,15 @@ def _run_delivering_job(job: Job, delivery: DeliveryRun, runner, argv: list[str]
         refused = "the delivery could not be prepared: " + failure
         return EXIT_DELIVERY_FAILED, b"", refused.encode(), False, refused
     checkout = str(delivery.work.checkout)
-    if job.provider == "cursor" and cursor_project_mcp_files(checkout):
+    try:
+        cursor_configured = job.provider == "cursor" and bool(cursor_project_mcp_files(checkout))
+    except (OSError, RuntimeError):
+        # A failed main-worktree query can hide a declaration outside a linked
+        # checkout. The CLI must not run when that root remains unknown.
+        refused = "Cursor main worktree could not be checked for project MCP configuration"
+        delivery.status, delivery.reason = "not_delivered", refused
+        return EXIT_DELIVERY_FAILED, b"", refused.encode(), False, refused
+    if cursor_configured:
         # A project declaration can add servers even when the login volume
         # carries none. Reuse the runner's existing pre-launch refusal exit.
         refused = "Cursor project MCP configuration at .cursor/mcp.json; launch refused"
