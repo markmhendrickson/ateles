@@ -40,9 +40,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -88,6 +90,8 @@ RECORD_REFUSED_MESSAGE = (
 )
 # run_job.py keeps the LAST this-many bytes of stdout (STDOUT_CAP_BYTES there).
 RUNNER_STDOUT_CAP_BYTES = 256 * 1024
+RUNNER_OUTPUT_TOTAL_CAP_BYTES = 256 * 1024
+RUNNER_OUTPUT_FILE_LIMIT = 32
 MCP_CONFIG_PLACEHOLDER = "@@ATELES_JOB_MCP_CONFIG@@"
 KEY_ONLY_NEOTOMA_TOOLS_NOTE = (
     "Ran on Fly with the role's AAuth key only: this run had no Neotoma MCP tools."
@@ -2442,6 +2446,7 @@ class FlyJob:
     # runner kept only the tail of an oversized stdout.
     machine_id: str = ""
     stdout_truncated: bool = False
+    output_files: list[dict] = field(default_factory=list)
     # "terminated" or "unconfirmed" once the executor tried to settle a
     # machine for this job; and whether the job's outcome is unknown (a
     # lost wait or a missing result record).
@@ -3264,6 +3269,11 @@ def build_job(
     # The check below runs whether or not the caller named the block: a rule
     # outside the list anywhere in the job refuses it.
     stdin, argv, system_prompt = _limit_job_rules(policy_prompt, stdin, argv, system_prompt)
+    if delivery is None:
+        stdin += (b"\n\nReturn the full final answer in your reply. Files to preserve must be "
+                  b"directly inside $HOME/output. The runner returns each bounded file with "
+                  b"the result; unreadable or oversized files fail the run. Files elsewhere on "
+                  b"this machine are not returned.\n")
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
     if web_reads:
@@ -5199,6 +5209,42 @@ class FlyExecutor:
         if record["run_id"] != job.run_id:
             raise FlyResultUnreadable("result record does not belong to this run")
         rc = record["exit_code"]
+        if job.delivery is None:
+            try:
+                report = json.loads(record["probe_report"])
+                items = report["output_files"]
+                if not isinstance(items, list) or len(items) > RUNNER_OUTPUT_FILE_LIMIT:
+                    raise ValueError("output inventory is invalid")
+                if rc != 0 and items:
+                    raise ValueError("failed run returned output files")
+                total = 0
+                names: set[str] = set()
+                for item in items:
+                    if not isinstance(item, dict) or set(item) != {
+                            "name", "size", "sha256", "content_base64"}:
+                        raise ValueError("output entry is invalid")
+                    name, size, digest, encoded = (item[key] for key in (
+                        "name", "size", "sha256", "content_base64"))
+                    if (not isinstance(name, str)
+                            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) is None
+                            or name.lower() in {"auth.json", "credentials", "credentials.json",
+                                                "secrets.json", "keys.txt", "id_rsa", "id_ed25519"}
+                            or name.lower().endswith((".env", ".pem", ".key", ".p12", ".pfx"))
+                            or type(size) is not int or size < 0 or size > RUNNER_OUTPUT_TOTAL_CAP_BYTES
+                            or not isinstance(digest, str) or not isinstance(encoded, str)):
+                        raise ValueError("output metadata is invalid")
+                    if name in names:
+                        raise ValueError("duplicate output name")
+                    names.add(name)
+                    data = base64.b64decode(encoded, validate=True)
+                    total += size
+                    if (len(data) != size or total > RUNNER_OUTPUT_TOTAL_CAP_BYTES
+                            or hashlib.sha256(data).hexdigest() != digest):
+                        raise ValueError("output content is invalid")
+                if not record["stdout_truncated"]:
+                    job.output_files = items
+            except (KeyError, TypeError, ValueError, binascii.Error, AttributeError) as exc:
+                raise FlyResultUnreadable("output inventory is missing or invalid") from None
         if job.delivery is not None:
             got = delivery_result_from_record(record)
             if got["delivery_status"] in {"opened", "updated"}:
@@ -5222,6 +5268,8 @@ class FlyExecutor:
             log.warning(f"[fly] run={job.run_id}: {marker}")
             stdout = f"{marker}\n{stdout}"
             stderr = f"{stderr}\n{marker}" if stderr else marker
+            if job.delivery is None and rc == 0:
+                rc = 1
         return rc, stdout.encode(), stderr.encode()
 
     # ── Settlement: the one release path ─────────────────────────────────────

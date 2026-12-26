@@ -432,6 +432,141 @@ def test_a_job_without_a_delivery_is_unchanged(world):
     assert seen["argv"] == ["codex", "exec", "-"]
 
 
+def test_non_delivery_returns_complete_named_output(world):
+    import base64
+    import hashlib
+
+    content = b"complete research result\n"
+
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        (Path(env["HOME"]) / "output" / "report.md").write_bytes(content)
+        return 0, b"[Report](output/report.md)\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == 0
+    assert json.loads(record["probe_report"])["output_files"] == [{
+        "name": "report.md", "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "content_base64": base64.b64encode(content).decode("ascii"),
+    }]
+
+
+def test_non_delivery_refuses_file_without_final_reply(world):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        (Path(env["HOME"]) / "output" / "report.md").write_text("complete report\n")
+        return 0, b"", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
+@pytest.mark.parametrize("reply", [
+    "Use /usr/bin/python3 to run the example.\n",
+    "Read [Docs](/guide/setup) for setup instructions.\n",
+    "Read [Docs](HTTPS://example.org/guide/setup) for setup instructions.\n",
+    "Artifact: [Docs](HTTPS://example.org/guide/setup)\n",
+])
+def test_non_delivery_accepts_prose_and_web_links(world, reply):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        return 0, reply.encode(), b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == 0
+    assert record["refused"] == ""
+    assert record["stdout"] == reply
+
+
+def test_non_delivery_refuses_unreturned_explicit_artifact(world):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        return 0, b"Artifact: [Report](output/missing.md)\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert "not returned" in record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
+@pytest.mark.parametrize("link", ["home", "file_uri", "encoded_absolute"])
+def test_non_delivery_refuses_unreturned_local_link(world, link):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        missing = Path("/home/agent/missing.md")
+        destination = {"home": str(missing),
+                       "file_uri": missing.as_uri(),
+                       "encoded_absolute": "%2F" + str(missing).lstrip("/")}[link]
+        return 0, f"Artifact: [Report]({destination})\n".encode(), b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert "not returned" in record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
+@pytest.mark.parametrize("kind", ["oversized", "unreadable", "truncated", "local_path",
+                                   "relative_path", "protected", "parent_link", "too_many"])
+def test_non_delivery_refuses_missing_complete_output(world, kind):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        path = Path(env["HOME"]) / "output" / "report.md"
+        if kind == "oversized":
+            path.write_bytes(b"x" * (run_job.OUTPUT_TOTAL_CAP_BYTES + 1))
+        elif kind == "unreadable":
+            path.symlink_to(Path(env["HOME"]) / "tmp" / "missing.md")
+        elif kind == "protected":
+            path.write_bytes(ROLE_TOKEN.encode())
+        elif kind == "parent_link":
+            path.parent.rmdir()
+            path.parent.symlink_to(Path(env["HOME"]) / "tmp")
+        elif kind == "too_many":
+            for index in range(run_job.OUTPUT_FILE_LIMIT + 1):
+                (path.parent / f"item-{index}.txt").write_bytes(b"x")
+        elif kind == "truncated":
+            path.write_bytes(b"complete result\n")
+        out = (b"x" * (run_job.STDOUT_CAP_BYTES + 1) if kind == "truncated" else
+               b"Artifact: [Report](/tmp/report.md)\n" if kind == "local_path" else
+               b"Artifact: [Report](report.md)\n" if kind == "relative_path" else b"summary\n")
+        return 0, out, b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc != 0 and record["exit_code"] != 0
+    assert "output_files" in json.loads(record["probe_report"])
+    assert json.loads(record["probe_report"])["output_files"] == []
+    assert record["refused"]
+
+
+def test_non_delivery_output_parent_swap_cannot_read_outside_file(tmp_path, monkeypatch):
+    import base64
+
+    home = tmp_path / "home"
+    output = home / "output"
+    output.mkdir(parents=True)
+    (output / "report.md").write_bytes(b"inside\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.md").write_bytes(b"outside\n")
+    original_open = run_job.os.open
+    swapped = False
+
+    def swap_then_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == "report.md" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            output.rename(home / "moved")
+            output.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(run_job.os, "open", swap_then_open)
+    items, reason = run_job.collect_output_files(home, {})
+    assert reason == "" and swapped
+    assert base64.b64decode(items[0]["content_base64"]) == b"inside\n"
+
+
 # ── Delivered ────────────────────────────────────────────────────────────────
 
 

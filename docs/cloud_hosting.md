@@ -353,6 +353,16 @@ Machine exit zero alone is insufficient. After repository delivery, also
 resolve the recorded remote branch, commit and PR; a missing or undeclared
 delivery field is not a successful publication.
 
+For a job without repository delivery, the complete final reply is returned as
+stdout. A job that needs to return files places direct regular files in
+`$HOME/output`; the runner returns each file's name, size, SHA-256 and base64
+content in the same `fly_runner_result.probe_report.output_files` inventory.
+The caller receives the validated inventory on `SkillResult.output_files` and
+the dispatch JSON envelope. The combined files may contain at most 256 KiB
+and at most 32 names. A missing or malformed inventory, unreadable file,
+unsafe name, size over the cap, empty reply with no files, or truncated stdout
+cannot be a successful result. Files elsewhere on the machine are not returned.
+
 Read back the actual machine state, image and volume attachment, and verify
 that only the declared provider login persists. Preserve any live review,
 credential, schema, grant or activation gate. These checks establish an
