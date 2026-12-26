@@ -2541,6 +2541,24 @@ def test_non_delivery_complete_file_reaches_job(fly_env):
     assert job.output_files == [item]
 
 
+def test_truncated_result_does_not_expose_files(fly_env):
+    import hashlib
+
+    content = b"complete report\n"
+    item = {"name": "report.md", "size": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "content_base64": base64.b64encode(content).decode("ascii")}
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": "tail of reply\n", "stdout_truncated": True,
+        "probe_report": json.dumps({"ok": True, "output_files": [item]}),
+    })
+    job = _job()
+    rc, _, _ = asyncio.run(executor.run(job))
+    assert rc != 0
+    assert job.stdout_truncated is True
+    assert job.output_files == []
+
+
 def test_non_delivery_rejects_duplicate_output_name(fly_env):
     import hashlib
 

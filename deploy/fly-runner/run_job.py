@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -77,7 +78,7 @@ OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 OUTPUT_PRIVATE_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
 OUTPUT_BLOCKED_NAMES = frozenset({"auth.json", "credentials", "credentials.json",
                                   "secrets.json", "keys.txt", "id_rsa", "id_ed25519"})
-MACHINE_OUTPUT_PATH = re.compile(r"(?<![\w/])(?:/dev/shm|/tmp|/app|/run/job)/[^\s)\]>\"'`]+")
+MACHINE_OUTPUT_PATH = re.compile(r"(?<![\w/:])/(?!/)[^\s)\]>\"'`]+")
 RELATIVE_OUTPUT_LINK = re.compile(r"\]\((?![a-z][a-z0-9+.-]*:|/)(?:\./)?([^)?#]+)\)")
 # A secret shorter than this is not scrubbed by exact match: replacing a
 # 3-character string would shred ordinary output. Every real credential the
@@ -1528,12 +1529,17 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
             reply = out.decode("utf-8", errors="replace")
             if not output_problem and len(scrub(reply, job.secrets).encode()) > STDOUT_CAP_BYTES:
                 output_problem = "stdout was truncated; the complete result is unavailable"
-            if not output_problem and not output_files and not out.strip():
+            if not output_problem and not out.strip():
                 output_problem = "the successful job returned no output"
             if not output_problem and len(out) < 2048:
                 returned = {str(home / "output" / item["name"]) for item in output_files}
+                # Normalize URI and percent-encoded links before comparing
+                # paths with the inventory. URL paths retain their scheme and
+                # therefore do not match MACHINE_OUTPUT_PATH.
+                local_reply = re.sub(r"(?i)\bfile:(?://)?(?=/)", "",
+                                     urllib.parse.unquote(reply))
                 if any(match.group(0) not in returned
-                       for match in MACHINE_OUTPUT_PATH.finditer(reply)):
+                       for match in MACHINE_OUTPUT_PATH.finditer(local_reply)):
                     output_problem = "the reply names a machine-local file that was not returned"
                 names = {item["name"] for item in output_files}
                 if any(match.group(1).removeprefix("output/") not in names

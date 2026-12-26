@@ -247,6 +247,34 @@ def test_non_delivery_returns_complete_named_output(world):
     }]
 
 
+def test_non_delivery_refuses_file_without_final_reply(world):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        (Path(env["HOME"]) / "output" / "report.md").write_text("complete report\n")
+        return 0, b"", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
+@pytest.mark.parametrize("link", ["home", "file_uri", "encoded_absolute"])
+def test_non_delivery_refuses_unreturned_local_link(world, link):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        missing = Path("/home/agent/missing.md")
+        destination = {"home": str(missing),
+                       "file_uri": missing.as_uri(),
+                       "encoded_absolute": "%2F" + str(missing).lstrip("/")}[link]
+        return 0, f"[Report]({destination})\n".encode(), b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert "not returned" in record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
 @pytest.mark.parametrize("kind", ["oversized", "unreadable", "truncated", "local_path",
                                    "relative_path", "protected", "parent_link", "too_many"])
 def test_non_delivery_refuses_missing_complete_output(world, kind):

@@ -5241,7 +5241,8 @@ class FlyExecutor:
                     if (len(data) != size or total > RUNNER_OUTPUT_TOTAL_CAP_BYTES
                             or hashlib.sha256(data).hexdigest() != digest):
                         raise ValueError("output content is invalid")
-                job.output_files = items
+                if not record["stdout_truncated"]:
+                    job.output_files = items
             except (KeyError, TypeError, ValueError, binascii.Error, AttributeError) as exc:
                 raise FlyResultUnreadable("output inventory is missing or invalid") from None
         if job.delivery is not None:
