@@ -39,6 +39,40 @@ def test_unreadable_cursor_fails_closed_without_rebaselining(tmp_path):
     assert cursor.read_text() == "broken"
 
 
+def test_unreadable_cursor_open_failure_fails_closed_without_rebaselining(tmp_path, monkeypatch):
+    cursor = tmp_path / "tasks.json"
+    baseline = [{"id": "task-1", "status": "pending", "blocked_reason": ""}]
+    poll_task_changes(baseline, cursor)
+    before = cursor.read_bytes()
+    original_open = task_change_watch.os.open
+
+    def fail_cursor_open(path, *args, **kwargs):
+        if path == cursor:
+            raise OSError("open failed")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_change_watch.os, "open", fail_cursor_open)
+        with pytest.raises(ValueError, match="unreadable task change cursor"):
+            poll_task_changes([{"id": "task-1", "status": "done", "blocked_reason": ""}], cursor)
+
+    assert cursor.read_bytes() == before
+
+
+def test_new_task_after_baseline_is_persisted_without_transition(tmp_path):
+    cursor = tmp_path / "tasks.json"
+    task_1 = {"id": "task-1", "status": "pending", "blocked_reason": ""}
+    task_2 = {"id": "task-2", "status": "blocked", "blocked_reason": "needs input"}
+    assert poll_task_changes([task_1], cursor) == []
+
+    snapshot = [task_1, task_2]
+    assert poll_task_changes(snapshot, cursor) == []
+    assert json.loads(cursor.read_text())["tasks"]["task-2"] == {
+        "status": "blocked", "blocked_reason": "needs input",
+    }
+    assert poll_task_changes(snapshot, cursor) == []
+
+
 def test_new_blocked_reason_without_status_change_is_emitted_once(tmp_path):
     cursor = tmp_path / "tasks.json"
     poll_task_changes([{"id": "task-1", "status": "blocked", "blocked_reason": ""}], cursor)
