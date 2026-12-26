@@ -2326,6 +2326,41 @@ def test_seam_read_only_gate_check_runs_on_fly_with_the_read_token(fly_env, seam
     assert minted == ["owner/repo"]
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_codex_read_only_review_never_launches_locally_with_github_network(
+        fly_env, seam, monkeypatch, fallback):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    if fallback:
+        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+        monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "review a private PR", provider="codex", role="lanius",
+            action_class="carry_forward_check" if fallback else None,
+            model="m", repository="owner/repo", github_token="t-local",
+            include_github_contract=True, github_read_only=True,
+            runner=None if fallback else "local",
+        ))
+    assert not result.ok
+    assert "local Codex review" in result.error
+    assert spawned == []
+
+
+def test_standalone_codex_review_keeps_its_offline_checkout_path(fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "review supplied checkout", provider="codex", role="lanius",
+            model="m", repository="owner/repo", runner="local",
+            include_github_contract=False,
+        ))
+    assert result.ok
+    assert len(spawned) == 1
+    assert "sandbox_workspace_write.network_access=true" not in spawned[0]
+
+
 def test_seam_github_contract_without_read_only_still_falls_back_locally(fly_env, seam, monkeypatch):
     # Pins #1535: a delivery contract with no delivery plan is not Fly work.
     spawned, fake_exec = seam

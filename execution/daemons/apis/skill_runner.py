@@ -4583,6 +4583,26 @@ async def _run_skill_once(
             _cleanup_launch_artifacts()
             return _refusal
 
+    if provider == "codex" and include_github_contract and github_read_only:
+        # A local Codex review cannot use the GitHub prompt contract as
+        # authority to open unrestricted sandbox network. Fly read-only jobs
+        # use the existing repository-scoped review boundary; a standalone
+        # review can instead use its supplied checkout without this contract.
+        # Check after Fly admission so a declined Fly job cannot regain the
+        # broader capability through local fallback.
+        msg = (
+            "local Codex review refused: the GitHub contract does not grant "
+            "sandbox network for a read-only review. Use the repository-scoped "
+            "remote review route or supply an offline checkout with the "
+            "GitHub contract disabled."
+        )
+        log.error(f"[apis] {skill} dispatch refused — {msg}")
+        _cleanup_launch_artifacts()
+        return SkillResult(
+            skill, False, None, "", "", error=msg, provider=provider,
+            local_launch_refused=True,
+        )
+
     proc = None
 
     async def _run_local() -> tuple[int | None, bytes, bytes]:
