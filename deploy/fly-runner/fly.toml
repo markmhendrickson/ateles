@@ -18,4 +18,4 @@ primary_region = "REPLACE-WITH-NEOTOMA-APP-REGION"
 
 [[vm]]
   size = "shared-cpu-2x"
-  memory = "2048mb"
+  memory = "4096mb"

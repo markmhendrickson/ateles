@@ -626,7 +626,8 @@ def test_per_job_machine_config_and_credential_set(fly_env, caplog):
     cfg = body["config"]
     assert cfg["auto_destroy"] is True
     assert cfg["restart"] == {"policy": "no"}
-    assert cfg["guest"] == {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}
+    assert cfg["guest"] == {"cpu_kind": "shared", "cpus": 2,
+                            "memory_mb": fly_runner.RUNNER_MEMORY_MB}  # fmt: skip
     assert cfg["image"] == "registry.fly.io/runner-app:abc123"
     assert body["region"] == "ams"
     # PID 1 env: non-secret settings only.
@@ -666,6 +667,14 @@ def test_per_job_machine_config_and_credential_set(fly_env, caplog):
     assert revoked == [MINTED]
     assert executor.ledger.snapshot()["in_flight"] == {}
     assert executor.ledger.snapshot()["spend_usd"] >= 0
+
+
+def test_per_job_machine_has_four_gb_of_memory(fly_env):
+    executor, _, _ = make_executor(FakeFly())
+    body = fly_runner.per_job_machine_body(_job(), executor.config, 4_000_000_000)
+
+    assert fly_runner.RUNNER_MEMORY_MB >= 4096
+    assert body["config"]["guest"]["memory_mb"] == fly_runner.RUNNER_MEMORY_MB
 
 
 def test_key_only_claude_role_with_neotoma_tools_uses_the_signing_proxy(fly_env):
@@ -2737,6 +2746,26 @@ def _codex_fake(monkeypatch) -> FakeFly:
     fake.machines["m-codex"] = {"id": "m-codex", "state": "stopped", "login": True,
                                 "instance_id": "v1", "config": {"mounts": []}}  # fmt: skip
     return fake
+
+
+def test_login_claim_preserves_stored_four_gb_guest(fly_env, monkeypatch):
+    fake = _codex_fake(monkeypatch)
+    stored_guest = {"cpu_kind": "shared", "cpus": 2, "memory_mb": 4096}
+    fake.machines["m-codex"]["config"]["guest"] = copy.deepcopy(stored_guest)
+    executor, _, _ = make_executor(fake)
+    job = _codex_job()
+    executor.ledger.reserve(executor.config, run_id=job.run_id,
+                            owner=executor.instance_id, max_run_seconds=60,
+                            login=True, machine_id="m-codex", now=executor._clock(),
+                            provider=job.provider, task_id=job.task_id)  # fmt: skip
+
+    assert fly_runner.RUNNER_MEMORY_MB >= 4096
+    result = asyncio.run(executor._try_write_login_config(
+        "m-codex", job, executor._clock() + 60, fly_runner._LaunchState(), ""))
+    (claim,) = fake.calls("POST", "/machines/m-codex")
+    assert result is None
+    assert json.loads(claim.content)["config"]["guest"] == stored_guest
+    assert fake.machines["m-codex"]["config"]["guest"] == stored_guest
 
 
 def test_multiple_login_machines_run_two_jobs_and_queue_third(fly_env, monkeypatch):

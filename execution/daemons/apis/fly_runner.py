@@ -117,6 +117,7 @@ LOGIN_PROVIDERS: frozenset[str] = frozenset({"claude", "codex", "cursor"})
 # before its id is configured: creating and signing in a login machine takes
 # several manual steps, and the reaper runs in between.
 LOGIN_PROVIDER_LABEL = "ateles_login_provider"
+RUNNER_MEMORY_MB = 4096
 # Claude's OAuth token lives ONLY on its login machine's volume, in this file.
 # The job names the path (non-secret); run_job.py reads it on the machine.
 CLAUDE_TOKEN_FILE = "/data/claude/oauth_token"
@@ -3430,7 +3431,7 @@ def per_job_machine_body(job: FlyJob, config: FlyConfig, deadline: float) -> dic
             "image": config.image,
             "auto_destroy": True,
             "restart": {"policy": "no"},
-            "guest": {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048},
+            "guest": {"cpu_kind": "shared", "cpus": 2, "memory_mb": RUNNER_MEMORY_MB},
             "env": machine_env(job, deadline),
             "files": job_files(job, config),
             "metadata": {"ateles_run_id": job.run_id, "ateles_role": job.role},
