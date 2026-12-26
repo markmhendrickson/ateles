@@ -91,11 +91,12 @@ def open_claimable_work(
             "pending", "signed_off", "skipped"
         ):
             return ClaimableWork(reason="unreadable task state: undeclared gate or status")
-    completed = {name for name, status in statuses.items() if status in ("signed_off", "skipped")}
     for phase in sorted({gate["phase"] for gate in gates}):
         pending = [
             gate for gate in gates
-            if gate["phase"] == phase and gate["gate_name"] not in completed
+            if gate["phase"] == phase
+            and statuses.get(gate["gate_name"]) != "signed_off"
+            and not (statuses.get(gate["gate_name"]) == "skipped" and gate.get("required") is False)
         ]
         if not pending:
             continue
@@ -103,19 +104,25 @@ def open_claimable_work(
         held = []
         for gate in pending:
             name = gate["gate_name"]
-            if gate.get("precondition") is None or (preconditions or {}).get(name) is True:
+            if statuses.get(name) == "skipped":
+                held.append(HeldStep(name, f"required gate skipped: {name}"))
+            elif gate.get("precondition") is None or (preconditions or {}).get(name) is True:
                 ready.append(gate)
             else:
                 outcome = "not met" if preconditions is not None and name in preconditions else "missing"
                 held.append(HeldStep(name, f"precondition {outcome}: {name}"))
         if not ready:
+            if any(step.reason.startswith("required gate skipped:") for step in held):
+                return ClaimableWork(
+                    reason="; ".join(step.reason for step in held), held_steps=tuple(held)
+                )
             names = ", ".join(gate["gate_name"] for gate in pending)
             return ClaimableWork(reason=f"unmet precondition for {names}", held_steps=tuple(held))
         return ClaimableWork(
             steps=tuple(ClaimableStep(gate["gate_name"], gate["owner_agent"]) for gate in ready),
             held_steps=tuple(held),
         )
-    return ClaimableWork()
+    return ClaimableWork(reason="workflow complete")
 
 
 def read_claimable_work(

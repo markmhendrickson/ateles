@@ -105,6 +105,39 @@ def test_missing_task_gate_status_refuses_all_steps():
     assert "unreadable task state" in result.reason
 
 
+def test_required_gate_skipped_holds_later_phase():
+    current_task = task()
+    current_task["gate_status"]["pm"] = "skipped"  # vocab-ok: live record field/type the daemons still read until the migration retires it
+    result = open_claimable_work(declaration(), current_task)
+    assert result.steps == ()
+    assert result.reason == "required gate skipped: pm"
+    assert [(step.name, step.reason) for step in result.held_steps] == [
+        ("pm", "required gate skipped: pm")
+    ]
+
+
+def test_optional_gate_skipped_opens_later_phase():
+    workflow = declaration()
+    workflow["gates"][0]["required"] = False
+    current_task = task()
+    current_task["gate_status"]["pm"] = "skipped"  # vocab-ok: live record field/type the daemons still read until the migration retires it
+    result = open_claimable_work(workflow, current_task)
+    assert [(step.name, step.owner) for step in result.steps] == [
+        ("ux", "accipiter"), ("arch", "waxwing")
+    ]
+    assert result.reason is None
+
+
+def test_completed_workflow_has_terminal_reason_distinct_from_unreadable_state():
+    finished = open_claimable_work(declaration(), task(*(name for _, name, _ in FEATURE_GATES)))
+    assert finished.steps == ()
+    assert finished.held_steps == ()
+    assert finished.reason == "workflow complete"
+    unreadable = open_claimable_work(declaration(), {"project": "ateles"})
+    assert unreadable.steps == ()
+    assert unreadable.reason == "unreadable task state: gate_status is missing or malformed"  # vocab-ok: live record field/type the daemons still read until the migration retires it
+
+
 def test_new_declared_step_opens_without_a_code_sequence_change():
     workflow = declaration()
     workflow["gates"].insert(3, {"phase": 3, "gate_name": "new_review", "owner_agent": "new_role"})
@@ -194,3 +227,19 @@ def test_reader_does_not_take_a_workflow_from_another_scope():
     result = read_claimable_work(lambda *_: page, "ateles", "feature", task())
     assert result.steps == ()
     assert "undeclared" in result.reason
+
+
+def test_reader_rejects_same_project_wrong_workflow_type():
+    other = declaration()
+    other["workflow_type"] = "bug"
+    page = {"entities": [{"entity_id": "ent_other", "snapshot": other}], "total": 1, "offset": 0}
+    result = read_claimable_work(lambda *_: page, "ateles", "feature", task())
+    assert result.steps == ()
+    assert "undeclared" in result.reason
+
+
+def test_reader_refuses_missing_query_envelope():
+    result = read_claimable_work(lambda *_: {}, "ateles", "feature", task())
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert result.reason == "unreadable workflow definition"
