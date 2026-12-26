@@ -136,7 +136,10 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   A `recurringEventId` that is present on an event but null, blank or invalid
   never matches, even when the event's own `id` equals the series id.
   Comparison is exact, without case folding or Unicode normalization. A
-  profile without the field keeps keyword-only matching. Payment and session
+  profile without the field matches only timed events with plain session
+  titles: after Unicode edge whitespace is trimmed, a title must contain a
+  configured keyword and only configured keywords or fixed neutral session
+  words. Other words and punctuation do not match. Payment and session
   keys remain event-id based; a rejected key stays rejected on later ticks.
   A series session shown on two calendars raises one approval per copy, as
   before this change. Deduplicating copies needs a separate design for moved
@@ -147,6 +150,18 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   the count and date without event titles or identifiers. No payment approval
   is raised for those events. If one should be paid, check the profile's
   configured series id before the next tick.
+- **Unbound title keywords:** profiles without a calendar series id must use one
+  single-word alphabetic keyword per `calendar_keywords` entry. Their timed
+  events match only plain titles containing a keyword and optional neutral
+  session words. Series-bound profiles retain their previous substring keyword
+  behavior, including multiword keywords. An invalid unbound entry holds that
+  profile and produces a notice naming its profile id and the invalid entry's
+  position, without showing the keyword. Correct that entry to a single word
+  in the profile configuration. A timed event containing a keyword whose title
+  is not in the plain form required for automatic matching (for example, extra
+  words, punctuation, or characters that cannot be seen) is journaled once by
+  event id and gets a notice with the event id and manual-approval recovery.
+  All-day reminders remain silent.
 - **Cutover:** a session already paid under the pre-window obligation key is
   recognised by that legacy key and marked settled, never raised again.
 

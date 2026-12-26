@@ -148,6 +148,7 @@ REASON_BAD_RECIPIENT_ID = "invalid_wise_recipient_id"
 REASON_BAD_CALENDAR_SERIES_ID = "invalid_calendar_series_id"
 REASON_BAD_DUE_DATE = "invalid_due_date"
 REASON_MALFORMED_PROFILE = "malformed_profile"
+REASON_BAD_PLAIN_KEYWORD = "invalid_plain_keyword"
 # Not a per-profile defect: the whole profile fetch failed, so *every* profile
 # is stranded and the daemon cannot even enumerate them. Logged 1,753 times as
 # a bare WARNING and 102 times as an ERROR, and never escalated once.

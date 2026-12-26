@@ -16,6 +16,11 @@ try:
 except ImportError:
     from handler_base import PaymentHandler  # type: ignore[no-redef]
 
+try:
+    from ..handler_base import invalid_unbound_keyword_position
+except ImportError:
+    from handler_base import invalid_unbound_keyword_position  # type: ignore[no-redef]
+
 
 def load_handlers(strandings: list | None = None) -> list[PaymentHandler]:
     """
@@ -33,6 +38,19 @@ def load_handlers(strandings: list | None = None) -> list[PaymentHandler]:
     profiles = load_profiles_with_neotoma_fallback(strandings)
     handlers: list[PaymentHandler] = []
     for profile in profiles:
+        if not profile.calendar_recurring_event_id:
+            position = invalid_unbound_keyword_position(profile.calendar_keywords)
+            if position is not None:
+                if strandings is not None:
+                    from strandings import REASON_BAD_PLAIN_KEYWORD, Stranding
+
+                    strandings.append(Stranding(
+                        entity_id=profile.entity_id or profile.prefix,
+                        label="(invalid calendar keyword)",
+                        reason=REASON_BAD_PLAIN_KEYWORD,
+                        detail=f"Keyword position {position} must be a single word.",
+                    ))
+                continue
         if profile.payment_type == "wise":
             handlers.append(WiseTransferHandler(profile))
         elif profile.payment_type == "btc":

@@ -32,6 +32,10 @@ STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
 
 
 MAX_CALENDAR_ID_LENGTH = 1024
+NEUTRAL_SESSION_WORDS = frozenset({
+    "session", "sesion", "sessio", "class", "clase", "classe",
+    "phone", "telefono", "telefon", "present", "presencial", "persona", "in-person",
+})
 
 
 def valid_calendar_id(value: Any) -> bool:
@@ -48,15 +52,29 @@ def valid_configured_series_id(value: Any) -> bool:
     return value is None or value == "" or valid_calendar_id(value)
 
 
+def normalize_title_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value)
+    value = "".join(char for char in value if unicodedata.category(char) not in {"Cf", "Cc"})
+    value = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in value if not unicodedata.combining(char))
+
+
 def event_matches_profile(profile: Any, event: dict) -> bool:
     """Match an event's title and, when configured, its exact series identity."""
-    if not title_matches_profile(profile, event):
+    if not isinstance(event, dict):
         return False
     series_id = getattr(profile, "calendar_recurring_event_id", "")
     if not valid_configured_series_id(series_id):
         return False
+    if not title_matches_profile(profile, event):
+        return False
     if not series_id:
-        return True
+        start = event.get("start")
+        return (
+            isinstance(start, dict)
+            and isinstance(start.get("dateTime"), str)
+            and bool(start["dateTime"])
+        )
     event_id = event.get("id")
     if not valid_calendar_id(event_id):
         return False
@@ -70,13 +88,65 @@ def event_matches_profile(profile: Any, event: dict) -> bool:
 
 
 def title_matches_profile(profile: Any, event: dict) -> bool:
-    """Keyword check shared by matching and mismatch notice counting."""
+    """Use keyword substring for a bound series, plain titles otherwise."""
     if not isinstance(event, dict):
         return False
-    summary = event.get("summary") or ""
-    return isinstance(summary, str) and any(
-        keyword in summary.lower() for keyword in profile.calendar_keywords
+    summary = event.get("summary")
+    keywords = getattr(profile, "calendar_keywords", None)
+    series_id = getattr(profile, "calendar_recurring_event_id", "")
+    if (
+        not isinstance(summary, str) or not isinstance(keywords, (list, tuple))
+        or not keywords or not valid_configured_series_id(series_id)
+        or any(not isinstance(keyword, str) or not keyword.strip() for keyword in keywords)
+    ):
+        return False
+
+    if series_id:
+        lowered_summary = summary.lower()
+        return any(
+            keyword in lowered_summary
+            for keyword in keywords
+        )
+
+    if invalid_unbound_keyword_position(keywords) is not None:
+        return False
+    normalized_keywords = {normalize_title_text(keyword) for keyword in keywords}
+
+    # Trim only the edges after compatibility normalization. Invisible controls
+    # inside the remaining title could join words, so reject them below.
+    summary = unicodedata.normalize("NFKC", summary).strip()
+    if any(
+        not (char.isalpha() or char.isspace() or char == "-" or unicodedata.category(char).startswith("M"))
+        or unicodedata.category(char) in {"Cf", "Cc"}
+        for char in summary
+    ):
+        return False
+    title = normalize_title_text(summary)
+    tokens = title.split()
+    if not tokens or any(
+        not token.isalpha() and token != "in-person" for token in tokens
+    ):
+        return False
+
+    return bool(normalized_keywords.intersection(tokens)) and all(
+        token in normalized_keywords or token in NEUTRAL_SESSION_WORDS for token in tokens
     )
+
+
+def invalid_unbound_keyword_position(keywords: Any) -> int | None:
+    """Return the one-based position of the first invalid plain-title keyword."""
+    if not isinstance(keywords, (list, tuple)):
+        return 1
+    for position, keyword in enumerate(keywords, 1):
+        if not isinstance(keyword, str) or not keyword or any(
+            not (char.isalpha() or unicodedata.category(char).startswith("M"))
+            for char in keyword
+        ):
+            return position
+        folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", keyword).casefold())
+        if not "".join(char for char in folded if not unicodedata.combining(char)).isalpha():
+            return position
+    return None
 
 
 def matching_events(profile: Any, events: list[dict]) -> list[dict]:
