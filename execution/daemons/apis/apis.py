@@ -8359,26 +8359,32 @@ async def main() -> None:
 
     async def pending_catch_up_sweep() -> None:
         while True:
-            report = await pending_catch_up.sweep(
-                hold_old_pending_task
-            )
+            try:
+                report = await pending_catch_up.sweep(hold_old_pending_task)
+            except Exception as exc:  # noqa: BLE001 — no daily failure kills Apis
+                log.warning("[%s] pending catch-up pass failed: %s", DAEMON_NAME, type(exc).__name__)
+                await asyncio.sleep(24 * 3600)
+                continue
             uncertain = [task_id for task_id, outcome in report.get("outcomes", {}).items()
                          if outcome.endswith("_unknown") or outcome in (
                              "hold_error", "hold_unproven", "existing_reason",
                              "run_unknown_or_in_flight",
                          )]
             if report["raised_ids"] or report["past_cutoff_ids"] or report["query_errors"] or uncertain:
-                notifier.send(
-                    "Old pending task catch-up: "
-                    f"{report['raised']} checkpoint(s) raised "
-                    f"({', '.join(report['raised_ids']) or 'none'}); "
-                    f"{len(report['past_cutoff_ids'])} past cutoff for park-or-close "
-                    f"({', '.join(report['past_cutoff_ids']) or 'none'}); "
-                    f"query errors={report['query_errors']}; "
-                    f"unproven holds={len(uncertain)} ({', '.join(uncertain) or 'none'})",
-                    priority=Priority.WARN,
-                    handler=DAEMON_NAME,
-                )
+                try:
+                    notifier.send(
+                        "Old pending task catch-up: "
+                        f"{report['raised']} checkpoint(s) raised "
+                        f"({', '.join(report['raised_ids']) or 'none'}); "
+                        f"{len(report['past_cutoff_ids'])} past cutoff for park-or-close "
+                        f"({', '.join(report['past_cutoff_ids']) or 'none'}); "
+                        f"query errors={report['query_errors']}; "
+                        f"unproven holds={len(uncertain)} ({', '.join(uncertain) or 'none'})",
+                        priority=Priority.WARN,
+                        handler=DAEMON_NAME,
+                    )
+                except Exception as exc:  # noqa: BLE001 — reporting cannot stop the scan
+                    log.warning("[%s] pending catch-up report failed: %s", DAEMON_NAME, type(exc).__name__)
             await asyncio.sleep(24 * 3600)
 
     async def reconcile_dispatch(task_id: str, snapshot: dict, trigger: str) -> None:

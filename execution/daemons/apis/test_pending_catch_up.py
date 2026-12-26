@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import task_reconciler
-import apis
+import task_reconciler  # noqa: E402
+import apis  # noqa: E402
 
 
 def test_old_pending_task_is_held_once_and_cutoff_is_report_only(monkeypatch):

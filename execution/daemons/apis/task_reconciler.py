@@ -242,6 +242,8 @@ class PendingCatchUp:
                 except Exception as exc:  # noqa: BLE001 — one bad record cannot stop the scan
                     outcome = "hold_error"
                     log.warning("[pending-catch-up] hold failed for %s: %s", task_id, type(exc).__name__)
+                if not isinstance(outcome, str):
+                    outcome = "hold_error"
                 report["outcomes"][task_id] = outcome
                 if outcome == "raised":
                     report["raised"] += 1
