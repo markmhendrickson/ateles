@@ -2124,6 +2124,71 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     assert "the provider login machine was busy; nothing was run" in str(exc.value)
 
 
+def test_queue_returning_after_limit_refuses_before_launch(fly_env, claude_login,
+                                                            monkeypatch):
+    queued_clock = Clock()
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, clock=queued_clock, queue_max_wait_seconds=1)
+    job = _job(timeout=60)
+    job.delivery = object()  # only the build queue boundary is reached
+    assert executor.config.build_queue_max_wait_seconds == 21600
+
+    async def late_login(provider, machine_ids, lock_dir, timeout, *, review,
+                         ledger, run_id, clock, wait_report):
+        queued_clock.now += 21601
+        lock = fly_runner._config_login_lock(executor.config, provider, machine_ids[0])
+        await lock.acquire()
+        return machine_ids[0], lock
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", late_login)
+    with pytest.raises(fly_runner.FlyRefusal, match="busy for longer than 21600s"):
+        asyncio.run(executor.run(job))
+    assert executor.ledger.entry(job.run_id) is None
+    assert not fake.calls("POST", "/start")
+
+
+def test_queue_wait_longer_than_run_timeout_keeps_full_run_window(
+        fly_env, claude_login, monkeypatch):
+    queued_clock = Clock()
+    fake = _claude_fake()
+    executor, _, _ = make_executor(
+        fake, clock=queued_clock, record={"exit_code": 0, "stdout": "completed"},
+        queue_max_wait_seconds=3600)
+    job = _job(timeout=60)
+    entered = queued_clock.now
+
+    async def delayed_login(provider, machine_ids, lock_dir, timeout, *, review,
+                            ledger, run_id, clock, wait_report):
+        queued_clock.now += 1801
+        lock = fly_runner._config_login_lock(executor.config, provider, machine_ids[0])
+        await lock.acquire()
+        return machine_ids[0], lock
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", delayed_login)
+    rc, out, _ = asyncio.run(executor.run(job))
+    assert rc == 0 and out == b"completed"
+    update = next(r for r in fake.requests if r.method == "POST"
+                  and r.url.path.endswith("/machines/m-claude"))
+    deadline = datetime.fromisoformat(json.loads(update.content)["config"]["env"][
+        "ATELES_RUN_DEADLINE"]).timestamp()
+    assert deadline == entered + 1801 + 60 + fly_runner.APIS_DEADLINE_GRACE_SECONDS
+
+
+def test_run_timeout_still_ends_job_after_launch(fly_env, claude_login, monkeypatch):
+    clock = Clock()
+    executor, _, _ = make_executor(_claude_fake(), clock=clock)
+    job = _job(timeout=60)
+    original_wait = executor._wait_until_done
+
+    async def too_slow(handle):
+        clock.now = handle.deadline + 1
+        return await original_wait(handle)
+
+    monkeypatch.setattr(executor, "_wait_until_done", too_slow)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(executor.run(job))
+
+
 @pytest.mark.parametrize("delivering,ordinary,build,expected", [
     (True, 1, 5, 5), (True, 5, 1, 5), (False, 1, 5, 1),
     (True, 1, 2, 2),
