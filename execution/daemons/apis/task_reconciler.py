@@ -124,6 +124,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from datetime import datetime, timezone
 
 import httpx
 
@@ -180,6 +181,85 @@ PAGES_PER_SWEEP = max(1, int(os.environ.get("APIS_RECONCILE_PAGES_PER_SWEEP", "5
 # Double-dispatch layer 1: the only statuses this sweep will act on. An absent
 # or empty status counts as pending — legacy rows predate the lifecycle field.
 _SWEEPABLE = frozenset({TaskStatus.PENDING.value, ""})
+
+
+@dataclass
+class PendingCatchUp:
+    """Bounded, record-only catch-up for pending tasks missed by SSE.
+
+    The callback proves ownership, absence of a checkpoint and run, and writes
+    the normal gate hold. This class never calls the dispatch path itself.
+    """
+
+    grace_seconds: int = 24 * 3600
+    cutoff_seconds: int = 30 * 24 * 3600
+    max_per_sweep: int = 5
+    pages_per_sweep: int = 5
+    _cursor: str | None = None
+    _row_offset: int = 0
+
+    async def sweep(self, hold_fn, *, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        report = {"scanned": 0, "attempted": 0, "raised": 0, "raised_ids": [],
+                  "past_cutoff_ids": [], "outcomes": {}, "scan_complete": False,
+                  "query_errors": 0}
+        cursor = self._cursor
+        for _ in range(self.pages_per_sweep):
+            try:
+                rows, next_cursor = _query_tasks(QUERY_LIMIT, cursor)
+            except Exception as exc:  # noqa: BLE001 — no partial page is trusted
+                report["query_errors"] += 1
+                log.warning("[pending-catch-up] task query failed at %r: %s", cursor, type(exc).__name__)
+                break
+            deferred = False
+            for index, (task_id, snapshot) in enumerate(rows[self._row_offset:], self._row_offset):
+                report["scanned"] += 1
+                if not isinstance(snapshot.get("status"), str) or normalize(snapshot["status"]) != TaskStatus.PENDING.value:
+                    continue
+                created = snapshot.get("created_at")
+                try:
+                    stamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    created_at = stamp.timestamp()
+                except (AttributeError, ValueError, TypeError):
+                    report["outcomes"][task_id] = "unknown_created_at"
+                    continue
+                age = now - created_at
+                if age >= self.cutoff_seconds:
+                    report["past_cutoff_ids"].append(task_id)
+                    continue
+                touched_age = _age_seconds(snapshot, now)
+                if age < self.grace_seconds or touched_age is None or touched_age < self.grace_seconds:
+                    continue
+                if report["attempted"] >= self.max_per_sweep:
+                    deferred = True
+                    self._row_offset = index
+                    break
+                report["attempted"] += 1
+                try:
+                    outcome = await hold_fn(task_id, snapshot)
+                except Exception as exc:  # noqa: BLE001 — one bad record cannot stop the scan
+                    outcome = "hold_error"
+                    log.warning("[pending-catch-up] hold failed for %s: %s", task_id, type(exc).__name__)
+                report["outcomes"][task_id] = outcome
+                if outcome == "raised":
+                    report["raised"] += 1
+                    report["raised_ids"].append(task_id)
+            if deferred:
+                self._cursor = cursor
+                break
+            self._row_offset = 0
+            if next_cursor == cursor and next_cursor is not None:
+                report["query_errors"] += 1
+                break
+            cursor = next_cursor
+            self._cursor = cursor
+            if cursor is None:
+                report["scan_complete"] = True
+                break
+        log.info("[pending-catch-up] sweep: %s", report)
+        return report
 
 
 class SkipReason(str, Enum):
@@ -482,7 +562,7 @@ def _query_tasks(
 # fail-safe had no expiry because nothing would ever give that row an age, and
 # on the measured backlog that was 463 of 474 pending tasks (ateles#598 pm
 # lens, confirmed at contract level by the steward).
-_ROW_LEVEL_STAMPS = ("last_observation_at", "computed_at")
+_ROW_LEVEL_STAMPS = ("last_observation_at", "computed_at", "created_at")
 
 
 def _unwrap_snapshot(row: dict) -> dict:
