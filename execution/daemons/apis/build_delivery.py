@@ -83,18 +83,35 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
-# Only a direct edit instruction targeting a workflow path is refused. A path
-# mentioned earlier in a sentence as context does not authorize an edit to it.
+# Match a direct edit target in either order. The words between a verb and a
+# path are limited to file descriptors, so "edit the parser" after a contextual
+# mention of the path does not become a workflow edit.
+_WORKFLOW_PATH = r"\.github/workflows/[A-Za-z0-9._/-]+"
+_WORKFLOW_EDIT_VERB = r"(?:edit|add|change|delete|update|remove|create|modify)"
 _WORKFLOW_EDIT_RE = re.compile(
-    r"(?i)\b(?:edit|add|change|delete|update|remove|create|modify)\s+"
-    r"(?:(?:the|a|an)\s+)?(?:(?:workflow|file)\s+)?(?:at\s+)?"
-    r"[ `\"']*\.github/workflows/[A-Za-z0-9._/-]+"
+    rf"\b{_WORKFLOW_EDIT_VERB}\s+"
+    rf"(?:(?:the|a|an|contents|of|workflow|file|at|github|actions|in)\s+){{0,8}}"
+    rf"[ `\"']*{_WORKFLOW_PATH}",
+    re.IGNORECASE,
+)
+_WORKFLOW_PATH_FIRST_RE = re.compile(
+    rf"(?:\b(?:in|within)\s+|(?:^|[\n;])\s*)"
+    rf"[`\"']*{_WORKFLOW_PATH}[`\"']*\s*[:,]\s*"
+    rf"{_WORKFLOW_EDIT_VERB}\b",
+    re.IGNORECASE,
+)
+_NEGATED_EDIT_RE = re.compile(
+    r"(?:\b(?:do|should|must|can)\s+not|\b(?:don't|can't|never|avoid|without))\s+$",
+    re.IGNORECASE,
 )
 
 
 def brief_changes_workflow_file(brief: str) -> bool:
     """Whether the brief directly asks to change a GitHub Actions file."""
-    return bool(_WORKFLOW_EDIT_RE.search(brief))
+    for match in _WORKFLOW_EDIT_RE.finditer(brief):
+        if not _NEGATED_EDIT_RE.search(brief[max(0, match.start() - 24):match.start()]):
+            return True
+    return bool(_WORKFLOW_PATH_FIRST_RE.search(brief))
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────

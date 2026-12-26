@@ -195,27 +195,58 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ("Add .github/workflows/check.yml for the new job.", True),
     ("Change .github/workflows/check.yml after review.", True),
     ("Delete .github/workflows/check.yml after review.", True),
+    ("Edit the contents of `.github/workflows/check.yml`.", True),
+    ("Update the workflow file at `.github/workflows/check.yml`.", True),
+    ("Update GitHub Actions workflow .github/workflows/ci.yml.", True),
+    ("In `.github/workflows/check.yml`, edit the job.", True),
     ("The failure was in .github/workflows/check.yml; edit the parser.", False),
     ("Read .github/workflows/check.yml for context, then edit app.py.", False),
+    ("Do not edit `.github/workflows/check.yml`.", False),
 ])
 def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
-    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+    calls = []
 
+    async def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result()
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", run)
+    async def never(*args, **kwargs):
+        raise AssertionError("local build preparation was launched")
+    monkeypatch.setattr(apis, "run_skill", never)
+    monkeypatch.setattr(delivery, "prepare_build_worktree", never)
+    snapshot = task_snapshot()
+    snapshot["description"] = brief
+    assert delivery.brief_changes_workflow_file(brief) is refused
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
+        role="cicada"))
+    if refused:
+        assert not got.ok
+        assert "workflow file" in got.error
+        assert "build not started" in got.error
+        assert not calls
+    else:
+        assert got.ok
+        assert len(calls) == 1
+
+
+def test_workflow_file_correction_refused_before_build(monkeypatch):
     async def never(*args, **kwargs):
         raise AssertionError("the build was launched")
 
     monkeypatch.setattr(apis, "run_skill", never)
     monkeypatch.setattr(delivery, "prepare_build_worktree", never)
     snapshot = task_snapshot()
-    snapshot["description"] = brief
-    assert delivery.brief_changes_workflow_file(brief) is refused
-    if refused:
-        got = asyncio.run(apis._spawn_harness_skill(
-            "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
-            role="cicada"))
-        assert not got.ok
-        assert "workflow file" in got.error
-        assert "build not started" in got.error
+    snapshot.update(task_type="existing_pr_correction", pr_number=2042,
+                    head_sha=COMMIT, description="Edit the workflow file at `.github/workflows/check.yml`.")
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
+        role="cicada"))
+    assert not got.ok
+    assert "build not started" in got.error
+    assert got.fly_delivery_not_launched is True
+    assert got.fly_delivery_cleanup == "not_reserved"
 
 
 def test_workflow_push_reason_names_operator_action():
