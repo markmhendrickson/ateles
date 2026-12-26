@@ -259,6 +259,34 @@ def test_non_delivery_refuses_file_without_final_reply(world):
     assert json.loads(record["probe_report"])["output_files"] == []
 
 
+@pytest.mark.parametrize("reply", [
+    "Use /usr/bin/python3 to run the example.\n",
+    "Read [Docs](/guide/setup) for setup instructions.\n",
+    "Read [Docs](HTTPS://example.org/guide/setup) for setup instructions.\n",
+    "Artifact: [Docs](HTTPS://example.org/guide/setup)\n",
+])
+def test_non_delivery_accepts_prose_and_web_links(world, reply):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        return 0, reply.encode(), b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == 0
+    assert record["refused"] == ""
+    assert record["stdout"] == reply
+
+
+def test_non_delivery_refuses_unreturned_explicit_artifact(world):
+    def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
+        return 0, b"Artifact: [Report](output/missing.md)\n", b"", False
+
+    rc, record = _run(_job(world["tmp"], delivery=None,
+                            secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
+    assert rc == run_job.EXIT_JOB_INVALID
+    assert "not returned" in record["refused"]
+    assert json.loads(record["probe_report"])["output_files"] == []
+
+
 @pytest.mark.parametrize("link", ["home", "file_uri", "encoded_absolute"])
 def test_non_delivery_refuses_unreturned_local_link(world, link):
     def runner(argv, env, stdin, timeout, cwd, ident=None, collect_by=None):
@@ -266,7 +294,7 @@ def test_non_delivery_refuses_unreturned_local_link(world, link):
         destination = {"home": str(missing),
                        "file_uri": missing.as_uri(),
                        "encoded_absolute": "%2F" + str(missing).lstrip("/")}[link]
-        return 0, f"[Report]({destination})\n".encode(), b"", False
+        return 0, f"Artifact: [Report]({destination})\n".encode(), b"", False
 
     rc, record = _run(_job(world["tmp"], delivery=None,
                             secrets={"LANIUS_NEOTOMA_TOKEN": ROLE_TOKEN}), runner)
@@ -295,8 +323,8 @@ def test_non_delivery_refuses_missing_complete_output(world, kind):
         elif kind == "truncated":
             path.write_bytes(b"complete result\n")
         out = (b"x" * (run_job.STDOUT_CAP_BYTES + 1) if kind == "truncated" else
-               b"[Report](/tmp/report.md)\n" if kind == "local_path" else
-               b"[Report](report.md)\n" if kind == "relative_path" else b"summary\n")
+               b"Artifact: [Report](/tmp/report.md)\n" if kind == "local_path" else
+               b"Artifact: [Report](report.md)\n" if kind == "relative_path" else b"summary\n")
         return 0, out, b"", False
 
     rc, record = _run(_job(world["tmp"], delivery=None,

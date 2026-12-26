@@ -79,7 +79,9 @@ OUTPUT_PRIVATE_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
 OUTPUT_BLOCKED_NAMES = frozenset({"auth.json", "credentials", "credentials.json",
                                   "secrets.json", "keys.txt", "id_rsa", "id_ed25519"})
 MACHINE_OUTPUT_PATH = re.compile(r"(?<![\w/:])/(?!/)[^\s)\]>\"'`]+")
-RELATIVE_OUTPUT_LINK = re.compile(r"\]\((?![a-z][a-z0-9+.-]*:|/)(?:\./)?([^)?#]+)\)")
+RELATIVE_OUTPUT_LINK = re.compile(r"\]\((?![a-z][a-z0-9+.-]*:|/)(?:\./)?([^)?#]+)\)",
+                                  re.IGNORECASE)
+ARTIFACT_LINE = re.compile(r"(?im)^[ \t]*Artifact:[ \t]*(.+)$")
 # A secret shorter than this is not scrubbed by exact match: replacing a
 # 3-character string would shred ordinary output. Every real credential the
 # runner carries is far longer.
@@ -1533,17 +1535,20 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                 output_problem = "the successful job returned no output"
             if not output_problem and len(out) < 2048:
                 returned = {str(home / "output" / item["name"]) for item in output_files}
-                # Normalize URI and percent-encoded links before comparing
-                # paths with the inventory. URL paths retain their scheme and
-                # therefore do not match MACHINE_OUTPUT_PATH.
-                local_reply = re.sub(r"(?i)\bfile:(?://)?(?=/)", "",
-                                     urllib.parse.unquote(reply))
+                # Only explicit artifact lines claim that a file should be
+                # returned. Other paths and links may be ordinary prose.
+                artifacts = [match.group(1) for match in ARTIFACT_LINE.finditer(reply)]
+                local_artifacts = [re.sub(r"(?i)\bfile:(?://)?(?=/)", "",
+                                          urllib.parse.unquote(artifact))
+                                   for artifact in artifacts]
                 if any(match.group(0) not in returned
-                       for match in MACHINE_OUTPUT_PATH.finditer(local_reply)):
+                       for artifact in local_artifacts
+                       for match in MACHINE_OUTPUT_PATH.finditer(artifact)):
                     output_problem = "the reply names a machine-local file that was not returned"
                 names = {item["name"] for item in output_files}
                 if any(match.group(1).removeprefix("output/") not in names
-                       for match in RELATIVE_OUTPUT_LINK.finditer(reply)):
+                       for artifact in artifacts
+                       for match in RELATIVE_OUTPUT_LINK.finditer(artifact)):
                     output_problem = "the reply links to a local file that was not returned"
             if output_problem:
                 rc = EXIT_JOB_INVALID
