@@ -3840,18 +3840,18 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
             locks[0]._reviews_waiting += 1
         while True:
             if (ledger is not None and len(locks) == 1 and not review
+                    and loop.time() < deadline
                     and credited < LOGIN_REVIEW_YIELD_MAX_SECONDS
                     and locks[0].review_waiting() and not locks[0].locked()
                     and not locks[0].held_elsewhere()):
-                # The single-machine path previously credited a build for
-                # standing aside while the machine was free for a review.
+                # Priority yielding stays inside the dispatch's queue limit.
                 started = loop.time()
                 await asyncio.sleep(min(LOGIN_LOCK_POLL_SECONDS,
-                                        LOGIN_REVIEW_YIELD_MAX_SECONDS - credited))
+                                        LOGIN_REVIEW_YIELD_MAX_SECONDS - credited,
+                                        deadline - started))
                 credit = min(loop.time() - started,
                              LOGIN_REVIEW_YIELD_MAX_SECONDS - credited)
                 credited += credit
-                deadline += credit
                 continue
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -4398,6 +4398,11 @@ class FlyExecutor:
                     review=review, ledger=self.ledger, run_id=job.run_id,
                     clock=self._clock,
                     wait_report=lambda line: self._queued_task_note(job, line))
+                # The inner queue may credit a build for yielding to a review.
+                # That priority credit cannot extend the outer queue limit.
+                if self._clock() - entered >= queue_wait:
+                    lock.release()
+                    raise asyncio.TimeoutError
                 job.machine_id = login_id
             except asyncio.TimeoutError:
                 raise FlyRefusal(
