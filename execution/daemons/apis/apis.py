@@ -4368,7 +4368,12 @@ async def _dispatch_task(
     # A tag or a word in the title may describe a note, but cannot appoint an
     # executor. The same intake decision guards due-date hygiene. A record with
     # no route and no declared action keeps the existing no-owner escalation.
-    if snapshot_hydrated is not False:
+    # Eligibility classifies newly filed work. An approved checkpoint already
+    # bound the task and route to an operator decision; recovery of a correction
+    # or deferred build likewise resumes an existing dispatch lifecycle.
+    if (snapshot_hydrated is not False and not gate_override
+            and trigger != "build_released"
+            and snapshot.get("task_type") != "existing_pr_correction"):
         eligibility = execution_eligibility(snapshot)
         if (eligibility is not ExecutionEligibility.EXECUTABLE
                 and (skill is not None or eligibility is ExecutionEligibility.CLASSIFY
