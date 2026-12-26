@@ -209,6 +209,211 @@ def _no_secret_anywhere(record, world, *, disk=True):
     _assert_cleanup(world)
 
 
+@pytest.mark.parametrize("kind", ["file", "empty", "symlink", "broken_symlink", "git_root"])
+def test_cursor_delivery_refuses_project_mcp_before_launch(world, monkeypatch, kind):
+    source = world["tmp"] / "src"
+    config = source / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    if kind in ("symlink", "broken_symlink"):
+        if kind == "symlink":
+            (source / "other.json").write_text("{}")
+        config.symlink_to("../other.json" if kind == "symlink" else "missing.json")
+    else:
+        config.write_text("" if kind == "empty" else "{}")
+    if kind == "git_root":
+        (source / "nested").mkdir()
+        (source / "nested" / "README").write_text("nested\n")
+        original_make_checkout = rd.make_checkout
+
+        def nested_checkout(work, **kwargs):
+            original_make_checkout(work, **kwargs)
+            object.__setattr__(work, "checkout", work.checkout / "nested")
+
+        monkeypatch.setattr(rd, "make_checkout", nested_checkout)
+    git(source, "add", "-A", home=world["home"])
+    git(source, "commit", "-qm", "project config", home=world["home"])
+    git(source, "push", "-q", str(world["remote"]), "main", home=world["home"])
+    job_dir = _job(world["tmp"], argv=["cursor-agent", "--workspace",
+                                       run_job.WORKSPACE_PLACEHOLDER])
+    job_spec = json.loads((job_dir / "job.json").read_text())
+    job_spec["provider"] = "cursor"
+    (job_dir / "job.json").write_text(json.dumps(job_spec))
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 0, b"", b"", False
+
+    rc, record = _run(job_dir, forbidden_runner)
+    assert rc == run_job.EXIT_DELIVERY_FAILED
+    assert not calls
+    assert record["refused"].startswith("Cursor project MCP configuration")
+    assert record["delivery_status"] == "not_delivered"
+    assert "mcp.json" in record["delivery_reason"]
+    assert record["cli_exit_state"] == "unknown"
+    assert world["api"]["calls"] == []
+    _assert_cleanup(world)
+
+
+def test_codex_delivery_does_not_apply_cursor_project_guard(world):
+    source = world["tmp"] / "src"
+    config = source / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+    git(source, "add", "-A", home=world["home"])
+    git(source, "commit", "-qm", "project config", home=world["home"])
+    git(source, "push", "-q", str(world["remote"]), "main", home=world["home"])
+    seen = {}
+    rc, record = _run(_job(world["tmp"]), _agent(world, seen=seen))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    assert seen["cwd"].endswith("/checkout")
+    _assert_cleanup(world)
+
+
+def test_clean_cursor_delivery_launches(world):
+    job_dir = _job(world["tmp"], argv=["cursor-agent", "--workspace",
+                                       run_job.WORKSPACE_PLACEHOLDER])
+    job_spec = json.loads((job_dir / "job.json").read_text())
+    job_spec["provider"] = "cursor"
+    (job_dir / "job.json").write_text(json.dumps(job_spec))
+    seen = {}
+    rc, record = _run(job_dir, _agent(world, seen=seen))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    assert seen["cwd"].endswith("/checkout")
+    _assert_cleanup(world)
+
+
+@pytest.mark.parametrize("kind", ["clean", "workspace", "git_root", "empty",
+                                  "symlink", "broken_symlink", "main_worktree"])
+def test_fly_and_local_cursor_project_detection_agree(world, kind):
+    daemon_dir = Path(__file__).resolve().parent
+    if str(daemon_dir) not in sys.path:
+        sys.path.insert(0, str(daemon_dir))
+    import skill_runner
+
+    main = world["tmp"] / "src"
+    workspace = main
+    if kind == "git_root":
+        workspace = main / "nested"
+        workspace.mkdir()
+    elif kind == "main_worktree":
+        workspace = world["tmp"] / "linked"
+        git(main, "worktree", "add", "-q", "--detach", str(workspace), home=world["home"])
+    if kind != "clean":
+        target = main / ".cursor" / "mcp.json"
+        if kind == "workspace":
+            target = workspace / ".cursor" / "mcp.json"
+        target.parent.mkdir(exist_ok=True)
+        if kind in ("symlink", "broken_symlink"):
+            if kind == "symlink":
+                (main / "other.json").write_text("{}")
+            target.symlink_to("../other.json" if kind == "symlink" else "missing.json")
+        else:
+            target.write_text("" if kind == "empty" else "{}")
+    fly_files = run_job.cursor_project_mcp_files(str(workspace))
+    assert fly_files == skill_runner.cursor_project_mcp_files(str(workspace))
+    assert bool(fly_files) is (kind != "clean")
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_fly_cursor_project_detection_uses_nearest_git_when_queries_fail(world, monkeypatch,
+                                                                          linked):
+    daemon_dir = Path(__file__).resolve().parent
+    if str(daemon_dir) not in sys.path:
+        sys.path.insert(0, str(daemon_dir))
+    import skill_runner
+
+    project = world["tmp"] / "src"
+    if linked:
+        project = world["tmp"] / "linked"
+        git(world["tmp"] / "src", "worktree", "add", "-q", "--detach", str(project),
+            home=world["home"])
+    workspace = project / "nested"
+    workspace.mkdir()
+    config = project / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+
+    def failed_git(*args, **kwargs):
+        raise OSError("git unavailable")
+
+    monkeypatch.setattr(run_job.subprocess, "run", failed_git)
+    assert run_job.cursor_project_mcp_files(str(workspace)) == [str(config)]
+    assert skill_runner.cursor_project_mcp_files(str(workspace)) == [str(config)]
+
+
+@pytest.mark.parametrize("failure", ["oserror", "timeout", "nonzero", "empty", "missing_dir"])
+def test_fly_cursor_project_detection_refuses_unknown_main_worktree(world, monkeypatch,
+                                                                     failure):
+    daemon_dir = Path(__file__).resolve().parent
+    if str(daemon_dir) not in sys.path:
+        sys.path.insert(0, str(daemon_dir))
+    import skill_runner
+
+    main = world["tmp"] / "src"
+    linked = world["tmp"] / "linked"
+    git(main, "worktree", "add", "-q", "--detach", str(linked), home=world["home"])
+    config = main / ".cursor" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+    real_run = subprocess.run
+
+    def failed_common_dir(args, **kwargs):
+        if args[-2:] == ["rev-parse", "--git-common-dir"]:
+            if failure == "oserror":
+                raise OSError("git unavailable")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(args, 10)
+            value = str(world["tmp"] / "missing.git") if failure == "missing_dir" else ""
+            return subprocess.CompletedProcess(args, 1 if failure == "nonzero" else 0,
+                                               stdout=value, stderr="")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(run_job.subprocess, "run", failed_common_dir)
+    with pytest.raises(RuntimeError, match="main worktree"):
+        run_job.cursor_project_mcp_files(str(linked))
+    with pytest.raises(RuntimeError, match="main worktree"):
+        skill_runner.cursor_project_mcp_files(str(linked))
+
+
+def test_cursor_delivery_refuses_when_main_worktree_is_unknown(world, monkeypatch):
+    job_dir = _job(world["tmp"], argv=["cursor-agent", "--workspace",
+                                       run_job.WORKSPACE_PLACEHOLDER])
+    job_spec = json.loads((job_dir / "job.json").read_text())
+    job_spec["provider"] = "cursor"
+    (job_dir / "job.json").write_text(json.dumps(job_spec))
+    original_make_checkout = rd.make_checkout
+
+    def linked_checkout(work, **kwargs):
+        original_make_checkout(work, **kwargs)
+        linked = work.checkout.parent / "linked"
+        git(work.checkout, "worktree", "add", "-q", "--detach", str(linked),
+            home=world["home"])
+        object.__setattr__(work, "checkout", linked)
+
+    monkeypatch.setattr(rd, "make_checkout", linked_checkout)
+    real_run = subprocess.run
+
+    def failed_common_dir(args, **kwargs):
+        if args[-2:] == ["rev-parse", "--git-common-dir"]:
+            raise OSError("git unavailable")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(run_job.subprocess, "run", failed_common_dir)
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 0, b"", b"", False
+
+    rc, record = _run(job_dir, forbidden_runner)
+    assert rc == run_job.EXIT_DELIVERY_FAILED
+    assert not calls
+    assert record["delivery_status"] == "not_delivered"
+    assert "main worktree" in record["delivery_reason"]
+    _assert_cleanup(world)
+
+
 # ── No delivery: unchanged ───────────────────────────────────────────────────
 
 
