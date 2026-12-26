@@ -210,8 +210,8 @@ def test_guard_fails_closed_on_resolver_exception(monkeypatch):
 @pytest.mark.parametrize("status", ["blocked", "failed", "routed"])
 def test_other_recognised_status_is_not_left_as_filed(world, status):
     # Allow-list of not-started statuses: any other recognised lifecycle state
-    # keeps its normal path.
-    _run(_guessed(status=status))
+    # keeps its normal path when the task has an explicit executor.
+    _run(_guessed(status=status, assigned_to="fringilla"))
     assert world["statuses"], "must reach routing/gating, not be left as filed"
 
 
@@ -410,15 +410,16 @@ def test_dispatcher_assigned_guessed_owner_with_high_action_does_not_reach_gate(
 
 
 def test_dispatcher_assigned_with_a_stored_routable_tag_is_not_routed(world):
-    # A stored tag is a real route, so the assignee being the dispatcher does
-    # not make it a guess.
+    # A stored tag may identify a candidate, but it does not appoint an
+    # executor when the assignee is the dispatcher.
     _run(_guessed(assigned_to="apis", tags=["finance_analysis"]))
     assert world["statuses"] == [] and world["briefs"] == []
 
 
 # ── The readings after a hold name the skill dispatch_task runs ──────────────
-# An approved release goes back through `dispatch_task`, so the gate context
-# that judges it must resolve the same skill, however the task got its route.
+# An approved release goes back through `dispatch_task`. Gate context may
+# identify a candidate from tags or words, but dispatch still needs an
+# explicit executor on the task.
 
 
 @pytest.mark.parametrize(
@@ -484,9 +485,24 @@ def test_gate_context_names_the_skill_dispatch_runs(world, task, skill):
     snapshot = {"status": "awaiting_approval", "confidence": 0.95, **task}
     assert apis._task_gate_context(snapshot)[0] == skill
 
+    snapshot["assigned_to"] = skill
     _run(snapshot, trigger="approved", override=True)
 
     assert world["spawns"] == [(skill, "ent_t1")]
+
+
+@pytest.mark.parametrize("tags", [[], ["engineering"], '["engineering"]'])
+def test_approval_does_not_dispatch_without_explicit_executor(world, tags):
+    snapshot = {
+        "title": "Pay the rent invoice",
+        "body": "wire the payment",
+        "tags": tags,
+        "status": "awaiting_approval",
+        "confidence": 0.95,
+    }
+    _run(snapshot, trigger="approved", override=True)
+    assert world["statuses"] == []
+    assert world["spawns"] == []
 
 
 @pytest.mark.parametrize("tags", ['"finance"', '{"finance": 1}', "not json", 7])

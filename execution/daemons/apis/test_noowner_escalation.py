@@ -144,11 +144,11 @@ def test_done_task_without_owner_after_restart_raises_nothing(monkeypatch, tmp_p
 
 
 def test_a_routable_task_is_never_escalated(monkeypatch):
-    """Sanity: routing itself works. Regression guard on the tables."""
+    """An explicitly assigned task routes without no-owner escalation."""
     monkeypatch.setattr(apis, "_activity", _FakeActivity())
     n = _Notifier()
-    # Routes to cicada via the ops/engineering patterns.
-    snapshot = {"title": "Fix the flaky CI pipeline", "tags": ["ops"]}
+    snapshot = {"title": "Fix the flaky CI pipeline", "tags": ["ops"],
+                "assigned_to": "cicada"}
     with pytest.raises(_Stop):
         _dispatch("ent_ok", snapshot, n)
     assert not any("unroutable" in m for m in n.sent)
