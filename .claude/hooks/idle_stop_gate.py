@@ -21,19 +21,15 @@ neotoma_credentials = si.neotoma_credentials
 
 _LIMIT = 25
 _MAX_ROWS = 100
-_ROLE = re.compile(r"^([A-Za-z][A-Za-z ]{0,55} (?:lead|desk))(?=$|\s*[-—:;,])", re.I)
+_EXEMPT_ROLES = {"decisions desk", "swarm coordinator"}
 _HELD = {"awaiting_approval", "approved", "queued", "executing"}
 _OPEN = {"pending", "in_progress"}
 _ENTITY_ID = re.compile(r"^ent_[A-Za-z0-9_]+$")
-_WATCHER = re.compile(r"(?:^|\n)\s*watcher_id:\s*(ent_[A-Za-z0-9_]+)\s*(?:\n|$)")
 
 
 def _owner(role: str) -> str | None:
-    match = _ROLE.match(" ".join(role.split()))
-    if not match:
-        return None
-    name = match.group(1).strip()
-    if name.casefold() == "decisions desk" or "coordinator" in name.casefold():
+    name = role.strip()
+    if name.casefold() in _EXEMPT_ROLES:
         return None
     return name + " session"
 
@@ -130,18 +126,14 @@ def _movable(row: dict, owner: str, base: str, bearer: str) -> bool:
     if isinstance(snap.get("blocked_reason"), str) and snap["blocked_reason"].strip():
         return False
     card = snap.get("decision_request")
-    notes = snap.get("notes")
-    watcher = snap.get("watcher_id")
-    if watcher is None and isinstance(notes, str):
-        match = _WATCHER.search(notes)
-        watcher = match.group(1) if match else None
-    for identifier in (card, watcher):
-        if isinstance(identifier, str) and _ENTITY_ID.fullmatch(identifier):
-            reference = read_reference(identifier, base, bearer)
-            if (isinstance(reference, dict)
-                    and reference.get("entity_id") == identifier
-                    and isinstance(reference.get("snapshot"), dict)):
-                return False
+    if isinstance(card, str) and _ENTITY_ID.fullmatch(card):
+        reference = read_reference(card, base, bearer)
+        if (isinstance(reference, dict)
+                and reference.get("entity_id") == card
+                and reference.get("entity_type") == "decision_request"
+                and isinstance(reference.get("snapshot"), dict)
+                and reference["snapshot"].get("status") == "open"):
+            return False
     return True
 
 

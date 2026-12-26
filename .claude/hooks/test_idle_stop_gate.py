@@ -82,16 +82,26 @@ class IdleStopGateTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(self.run_gate([task(**changes)])[0], 2)
 
-    def test_verified_card_and_watcher_exempt_task(self):
-        for changes, reference in (
-            ({"decision_request": "ent_card1"}, "ent_card1"),
-            ({"notes": "watcher_id: ent_watch1"}, "ent_watch1"),
-        ):
-            with self.subTest(changes=changes):
-                self.assertEqual(self.run_gate([task(**changes)], references={
-                    reference: {"entity_id": reference, "entity_type": "checkpoint_brief",
-                                "snapshot": {"status": "awaiting_operator"}},
-                })[0], 0)
+    def test_open_decision_card_exempts_task(self):
+        self.assertEqual(self.run_gate([task(decision_request="ent_card1")], references={
+            "ent_card1": {"entity_id": "ent_card1", "entity_type": "decision_request",
+                          "snapshot": {"status": "open"}},
+        })[0], 0)
+
+    def test_watcher_does_not_exempt_task(self):
+        self.assertEqual(self.run_gate([task(notes="watcher_id: ent_watch1")], references={
+            "ent_watch1": {"entity_id": "ent_watch1", "entity_type": "watcher",
+                           "snapshot": {"status": "open"}},
+        })[0], 2)
+
+    def test_other_entity_and_closed_decision_do_not_exempt_task(self):
+        for entity_type, status in (("checkpoint_brief", "open"),
+                                    ("decision_request", "closed")):
+            with self.subTest(entity_type=entity_type, status=status):
+                self.assertEqual(self.run_gate([task(decision_request="ent_card1")], references={
+                    "ent_card1": {"entity_id": "ent_card1", "entity_type": entity_type,
+                                  "snapshot": {"status": status}},
+                })[0], 2)
 
     def test_reference_read_failure_refuses_stop(self):
         code, _, out = self.run_gate([task(decision_request="ent_card1")],
@@ -147,11 +157,19 @@ class IdleStopGateTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("unknown", json.loads(out)["reason"].lower())
 
-    def test_desk_coordinator_and_nonlead_pass(self):
-        for role in ("Decisions desk", "Swarm coordinator", "Payments worker"):
+    def test_explicit_exempt_roles_pass(self):
+        for role in ("Decisions desk", "Swarm coordinator"):
             with self.subTest(role=role):
                 self.role_record(role=role)
                 self.assertEqual(self.run_gate([task()])[:2], (0, []))
+
+    def test_other_assigned_roles_are_gated(self):
+        for role in ("Payments worker", "Paieménts & billing lead", "Risks—desk"):
+            with self.subTest(role=role):
+                self.role_record(role=role)
+                code, seen, _ = self.run_gate([task(assigned_to=role + " session")])
+                self.assertEqual(code, 2)
+                self.assertEqual(seen, [role + " session"])
 
     def test_wrong_session_id_passes(self):
         self.role_record(session_id="another-session")
