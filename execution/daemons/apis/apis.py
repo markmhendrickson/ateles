@@ -279,6 +279,7 @@ from lib.daemon_runtime.action_type import (  # noqa: E402
 from lib.daemon_runtime.gating import (  # noqa: E402
     _snapshot_with_tenant,
     ExecutionPolicy,
+    RulingMatch,
     checkpoint_already_dispatched,
     checkpoint_effect_scope_with_reason,
     checkpoint_scope_permits_ordinary_effects,
@@ -4859,20 +4860,32 @@ async def _dispatch_task(
             # A matching authenticated preparation ruling suppresses only a
             # second planning hold. The task is still not dispatched: an
             # external effect needs its own release authority at the take.
-            ruling_task = fetch_task_record(entity_id)
-            ruling_check = match_operator_ruling(
-                ruling_task.get("entity_id") if isinstance(ruling_task, dict) else None,
-                action_type,
-                entity_record_digest(ruling_task) if isinstance(ruling_task, dict) else "",
-                operator_rulings_for_task(entity_id),
-            )
+            # Recovery must not inspect this task during the evidence reads:
+            # otherwise its own task read can be re-entered by the gate read.
+            with _gate_hold_proving(entity_id):
+                rulings = operator_rulings_for_task(entity_id)
+                if isinstance(rulings, list) and not rulings:
+                    # No candidate requires a revision comparison.
+                    ruling_check = RulingMatch(
+                        "not_matched", "no applicable unexpired preparation ruling"
+                    )
+                elif rulings is None:
+                    ruling_check = RulingMatch("refused", "operator ruling list unreadable")
+                else:
+                    ruling_task = fetch_task_record(entity_id)
+                    ruling_check = match_operator_ruling(
+                        ruling_task.get("entity_id") if isinstance(ruling_task, dict) else None,
+                        action_type,
+                        entity_record_digest(ruling_task) if isinstance(ruling_task, dict) else "",
+                        rulings,
+                    )
             decision.planning_hold_satisfied = ruling_check.outcome == "matched"
             decision.ruling_outcome = ruling_check.outcome
             decision.ruling_reason = ruling_check.reason
             if ruling_check.outcome == "refused":
-                decision = dataclasses.replace(
-                    decision,
-                    reason=f"{decision.reason}; {ruling_check.reason}",
+                log.warning(
+                    "[%s] task %s: preparation ruling unknown: %s",
+                    DAEMON_NAME, entity_id, ruling_check.reason,
                 )
         log.info(
             f"[{DAEMON_NAME}] gate: task={entity_id} → {skill} "
