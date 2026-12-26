@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from lib.daemon_runtime.task_change_watch import poll_task_changes
+from lib import task_change_watch
+from lib.task_change_watch import poll_task_changes
 
 
 def test_unchanged_poll_emits_nothing_and_does_not_rewrite_cursor(tmp_path):
@@ -46,3 +47,84 @@ def test_new_blocked_reason_without_status_change_is_emitted_once(tmp_path):
         {"id": "task-1", "field": "blocked_reason", "before": "", "after": "needs input"},
     ]
     assert poll_task_changes(changed, cursor) == []
+
+
+def test_missing_blocked_reason_fails_closed_without_writing_cursor(tmp_path):
+    cursor = tmp_path / "tasks.json"
+    missing_reason = [{"id": "task-1", "status": "blocked"}]
+    with pytest.raises(ValueError, match="blocked_reason"):
+        poll_task_changes(missing_reason, cursor)
+    assert not cursor.exists()
+
+    poll_task_changes(
+        [{"id": "task-1", "status": "blocked", "blocked_reason": "needs input"}], cursor,
+    )
+    before = cursor.read_bytes()
+    with pytest.raises(ValueError, match="blocked_reason"):
+        poll_task_changes(missing_reason, cursor)
+    assert cursor.read_bytes() == before
+
+
+@pytest.mark.parametrize("rows", [
+    [{"id": "task-1", "status": "done", "blocked_reason": ""},
+     {"id": "task-1", "status": "blocked", "blocked_reason": "needs input"}],
+    [{"status": "done", "blocked_reason": ""}],
+    [{"id": "task-1", "blocked_reason": ""}],
+    [{"id": "task-1", "status": "done", "blocked_reason": None}],
+    [{"id": "task-1", "status": 1, "blocked_reason": ""}],
+    [None],
+])
+def test_malformed_or_duplicate_snapshot_preserves_cursor(tmp_path, rows):
+    cursor = tmp_path / "tasks.json"
+    poll_task_changes([{"id": "task-1", "status": "pending", "blocked_reason": ""}], cursor)
+    before = cursor.read_bytes()
+    with pytest.raises(ValueError):
+        poll_task_changes(rows, cursor)
+    assert cursor.read_bytes() == before
+
+
+@pytest.mark.parametrize("payload", [
+    '{"version": true, "tasks": {}}',
+    '{"version": 1.0, "tasks": {}}',
+    '{"version": 1, "version": 1, "tasks": {}}',
+    ('{"version": 1, "tasks": {"task-1": {"status": "pending", '
+     '"blocked_reason": "", "status": "done"}}}'),
+    '{"version": 1, "tasks": {"task-1": {"status": "done"}}}',
+])
+def test_malformed_cursor_refused_without_replacement(tmp_path, payload):
+    cursor = tmp_path / "tasks.json"
+    cursor.write_text(payload)
+    before = cursor.read_bytes()
+    with pytest.raises(ValueError, match="cursor"):
+        poll_task_changes([{"id": "task-1", "status": "done", "blocked_reason": ""}], cursor)
+    assert cursor.read_bytes() == before
+
+
+def test_cursor_replace_failure_raises_without_returning_transitions(tmp_path, monkeypatch):
+    cursor = tmp_path / "tasks.json"
+    poll_task_changes([{"id": "task-1", "status": "pending", "blocked_reason": ""}], cursor)
+    before = cursor.read_bytes()
+
+    def fail_replace(_source, _destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(task_change_watch.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        poll_task_changes([{"id": "task-1", "status": "done", "blocked_reason": ""}], cursor)
+    assert cursor.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [cursor]
+
+
+def test_cursor_write_failure_raises_without_returning_transitions(tmp_path, monkeypatch):
+    cursor = tmp_path / "tasks.json"
+    poll_task_changes([{"id": "task-1", "status": "pending", "blocked_reason": ""}], cursor)
+    before = cursor.read_bytes()
+
+    def fail_sync(_fd):
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(task_change_watch.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="sync failed"):
+        poll_task_changes([{"id": "task-1", "status": "done", "blocked_reason": ""}], cursor)
+    assert cursor.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [cursor]

@@ -13,7 +13,7 @@ Amendment history: `revisions.md#adaptersmd`.
 
 ## Task change-watch slice
 
-`lib/daemon_runtime/task_change_watch.py` accepts a complete task-list snapshot
+`lib/task_change_watch.py` accepts a complete task-list snapshot
 (`id`, `status`, `blocked_reason`) and a cursor file path. Its first poll records
 the boundary; later polls return status transitions and newly set blocked
 reasons. The cursor is written atomically on disk, and unchanged observations

@@ -18,9 +18,11 @@ from typing import Iterable, Mapping
 def _snapshot(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, str]]:
     tasks: dict[str, dict[str, str]] = {}
     for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("task snapshot row must be a mapping")
         task_id = row.get("id")
         status = row.get("status")
-        reason = row.get("blocked_reason", "")
+        reason = row.get("blocked_reason")
         if (not isinstance(task_id, str) or not task_id
                 or not isinstance(status, str) or not status
                 or not isinstance(reason, str)):
@@ -29,6 +31,15 @@ def _snapshot(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, str]]
             raise ValueError(f"duplicate task id in snapshot: {task_id}")
         tasks[task_id] = {"status": status, "blocked_reason": reason}
     return tasks
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key in task change cursor: {key}")
+        result[key] = value
+    return result
 
 
 def _read_cursor(path: Path) -> dict[str, dict[str, str]] | None:
@@ -41,13 +52,18 @@ def _read_cursor(path: Path) -> dict[str, dict[str, str]] | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, encoding="utf-8") as handle:
-            data = json.load(handle)
-        if not isinstance(data, dict) or data.get("version") != 1:
+            data = json.load(handle, object_pairs_hook=_unique_object)
+        if (not isinstance(data, dict)
+                or type(data.get("version")) is not int
+                or data["version"] != 1):
             raise ValueError("unsupported task change cursor")
         tasks = data.get("tasks")
         if not isinstance(tasks, dict):
             raise ValueError("invalid task change cursor")
-        return _snapshot(dict(id=task_id, **state) for task_id, state in tasks.items())
+        try:
+            return _snapshot(dict(id=task_id, **state) for task_id, state in tasks.items())
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid task change cursor") from exc
     except (OSError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("unreadable task change cursor") from exc
 
