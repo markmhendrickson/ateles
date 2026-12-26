@@ -423,6 +423,28 @@ def test_a_failed_cli_delivers_nothing(world):
     assert json.loads(record["probe_report"])["delivery_stop"]["stop_commit_count"] == 1
 
 
+def test_timed_out_cli_saves_only_commits_as_unfinished_branch(world):
+    def timed_out_agent(*args, **kwargs):
+        rc, out, err, _ = _agent(world)(*args, **kwargs)
+        Path(args[4], "uncommitted.txt").write_text("unfinished\n")
+        return run_job.EXIT_TIMEOUT, out, err, True
+
+    rc, record = _run(_job(world["tmp"]), timed_out_agent)
+    assert rc == run_job.EXIT_TIMEOUT
+    assert record["timed_out"] is True
+    assert record["delivery_status"] == "saved_unfinished"
+    assert _remote_ref(world) == record["delivery_commit"]
+    assert git(world["remote"], "show", f"{record['delivery_commit']}:change-0.txt",
+               home=world["home"]) == "work"
+    missing = subprocess.run(["git", "-C", str(world["remote"]), "cat-file", "-e",
+                              f"{record['delivery_commit']}:uncommitted.txt"],
+                             env=_genv(world["home"]), capture_output=True)
+    assert missing.returncode != 0
+    assert record["pr_url"] == "" and "pr_number" not in record
+    assert world["api"]["calls"] == []
+    _no_secret_anywhere(record, world)
+
+
 def test_the_commit_count_runs_as_the_agent_with_the_exports_home(world, monkeypatch):
     # A root-run git refuses a repository owned by another user ("dubious ownership"),
     # which would make the count always read unknown in production; a non-root test run

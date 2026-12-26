@@ -2259,7 +2259,8 @@ async def read_result_record(run_id: str, *, transport: httpx.AsyncBaseTransport
 
 
 DELIVERY_STATUSES = frozenset({"opened", "updated", "no_changes", "clone_failed",
-                               "not_delivered", "push_failed", "pr_failed", "no_time"})
+                               "not_delivered", "push_failed", "pr_failed", "no_time",
+                               "saved_unfinished"})
 
 
 def delivery_result_from_record(record: dict) -> dict:

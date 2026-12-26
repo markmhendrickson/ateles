@@ -1565,11 +1565,12 @@ def _run_delivering_job(job: Job, delivery: DeliveryRun, runner, argv: list[str]
 
 def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
              ident: tuple[int, int] | None, deadline: float) -> None:  # fmt: skip
-    """After the CLI: export, import, push, then find or open the pull
-    request. Each failure is a status and a fixed, value-free reason."""
+    """After the CLI: export, import and push committed work. A timed-out
+    CLI stops there; a successful CLI also finds or opens the pull request.
+    Each failure is a status and a fixed, value-free reason."""
     rd = _repo_delivery()
     spec, work = delivery.spec, delivery.work
-    if rc != 0 or timed_out:
+    if rc != 0 and not timed_out:
         delivery.status, delivery.reason = "not_delivered", "the CLI did not finish successfully"
         return
     work_by = deadline - RECORD_RESERVE_SECONDS
@@ -1587,7 +1588,9 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
         try:
             existing = {"existing": True} if spec.pr_number else {}
             if not rd.export_agent_work(work, branch=spec.branch, base=delivery.base, ident=ident, **existing):
-                delivery.status, delivery.reason = "no_changes", "the branch adds no commits"
+                delivery.status = "not_delivered" if timed_out else "no_changes"
+                delivery.reason = ("the timed-out CLI made no commits" if timed_out
+                                   else "the branch adds no commits")
                 return
             if spec.pr_number:
                 # A correction may carry one merge of the PR's base branch; the
@@ -1606,6 +1609,10 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
                            default_branch=spec.base_branch, head=imported.head, token=token,
                            **({"expected_head": spec.head_sha} if spec.pr_number else {}))
             pushed = True
+            if timed_out:
+                delivery.status = "saved_unfinished"
+                delivery.reason = "[push=confirmed] timed-out CLI; committed work saved on the branch as unfinished"
+                return
             step = "pr_failed"
             if spec.pr_number:
                 pr = rd.require_existing_pr(repository=job.repository, number=spec.pr_number,
