@@ -2124,25 +2124,30 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     assert "the provider login machine was busy; nothing was run" in str(exc.value)
 
 
+@pytest.mark.parametrize("elapsed", [21600, 21601])
 def test_queue_returning_after_limit_refuses_before_launch(fly_env, claude_login,
-                                                            monkeypatch):
+                                                            monkeypatch, elapsed):
     queued_clock = Clock()
     fake = _claude_fake()
     executor, _, _ = make_executor(fake, clock=queued_clock, queue_max_wait_seconds=1)
     job = _job(timeout=60)
     job.delivery = object()  # only the build queue boundary is reached
     assert executor.config.build_queue_max_wait_seconds == 21600
+    returned_locks = []
 
     async def late_login(provider, machine_ids, lock_dir, timeout, *, review,
                          ledger, run_id, clock, wait_report):
-        queued_clock.now += 21601
+        queued_clock.now += elapsed
         lock = fly_runner._config_login_lock(executor.config, provider, machine_ids[0])
         await lock.acquire()
+        returned_locks.append(lock)
         return machine_ids[0], lock
 
     monkeypatch.setattr(fly_runner, "_first_free_login", late_login)
     with pytest.raises(fly_runner.FlyRefusal, match="busy for longer than 21600s"):
         asyncio.run(executor.run(job))
+    assert len(returned_locks) == 1
+    assert not returned_locks[0].locked()
     assert executor.ledger.entry(job.run_id) is None
     assert not fake.calls("POST", "/start")
 
