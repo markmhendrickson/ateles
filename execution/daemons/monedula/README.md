@@ -158,9 +158,10 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   profile and produces a notice naming its profile id and the invalid entry's
   position, without showing the keyword. Correct that entry to a single word
   in the profile configuration. A timed event containing a keyword whose title
-  has extra words or punctuation is journaled once by event id and gets a
-  notice with the event id and manual-approval recovery. All-day reminders
-  remain silent.
+  is not in the plain form required for automatic matching (for example, extra
+  words, punctuation, or characters that cannot be seen) is journaled once by
+  event id and gets a notice with the event id and manual-approval recovery.
+  All-day reminders remain silent.
 - **Cutover:** a session already paid under the pre-window obligation key is
   recognised by that legacy key and marked settled, never raised again.
 

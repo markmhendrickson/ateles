@@ -290,7 +290,11 @@ def test_contextual_event_creates_no_approval_on_repeat_ticks(env, handler_type,
 
 
 @pytest.mark.parametrize("title", [
-    "Movement after work", "Movement!", "Ｍｏｖｅｍｅｎｔ after work", "Móvement after work",
+    pytest.param("Movement after work", id="extra-words"),
+    pytest.param("Movement!", id="punctuation"),
+    pytest.param("Movement\u200b session", id="invisible-character"),
+    pytest.param("Ｍｏｖｅｍｅｎｔ after work", id="compatibility-letters"),
+    pytest.param("Móvement after work", id="accented-letters"),
 ])
 def test_unbound_contextual_title_journals_one_notice_and_all_day_is_silent(env, monkeypatch, title):
     world, neo = env
@@ -306,8 +310,12 @@ def test_unbound_contextual_title_journals_one_notice_and_all_day_is_silent(env,
 
     world.tick()
     world.tick(minutes=15)
-    assert len([message for message in notices if "was not matched" in message]) == 1
-    assert "contextual" in notices[0]
+    assert notices == [
+        "monedula: event contextual was not matched: the title is not in the plain "
+        "form required for automatic matching (for example, extra words, punctuation, "
+        "or characters that cannot be seen). Edit the event title to the plain form, "
+        "or approve this payment manually."
+    ]
     assert "reminder" not in notices[0]
     assert "edit the event title to the plain form" in notices[0].lower()
     assert "approve this payment manually" in notices[0].lower()

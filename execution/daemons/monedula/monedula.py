@@ -399,9 +399,10 @@ def _notify_unmatched_titles(handler: Any, events: list[dict]) -> None:
             continue
         if payment_journal.note_unmatched_title(journal_path(), event_id):
             delivered = _notify(
-                f"monedula: event {event_id} was not matched: the title has extra words "
-                "around the keyword. Edit the event title to the plain form, or approve "
-                "this payment manually.",
+                f"monedula: event {event_id} was not matched: the title is not in the plain "
+                "form required for automatic matching (for example, extra words, punctuation, "
+                "or characters that cannot be seen). Edit the event title to the plain form, "
+                "or approve this payment manually.",
                 priority="warn",
                 dedupe_key=f"monedula:unmatched_title:{event_id}",
             )
