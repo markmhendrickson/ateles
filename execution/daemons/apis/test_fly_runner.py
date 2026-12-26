@@ -2307,6 +2307,40 @@ def test_seam_opted_in_class_falls_back_locally_when_ineligible(fly_env, seam, m
     assert fly_runner.get_executor().ledger.snapshot()["local_fallbacks"] == 1
 
 
+def test_codex_read_network_follows_fly_route_and_local_fallback(
+        fly_env, seam, monkeypatch, tmp_path):
+    spawned, fake_exec = seam
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", "/usr/bin/codex-test")
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+    local_home = tmp_path / "isolated-codex"
+    local_home.mkdir()
+    monkeypatch.setattr(
+        skill_runner, "prepare_isolated_harness_home", lambda *a, **kw:
+        skill_runner.IsolatedHarnessHome(local_home, local_home / "config.toml", (), {}))
+    captured = []
+
+    def refuse_job(**kwargs):
+        captured.append(kwargs["cmd"])
+        raise fly_runner.FlyIneligible("test refusal")
+
+    monkeypatch.setattr(fly_runner, "build_job", refuse_job)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        forced = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "research", provider="codex", role="lanius",
+            runner="fly", repository="owner/repo", github_token="t-local",
+            github_read_only=True))
+        opted = asyncio.run(skill_runner._run_skill_once(
+            "lanius", "research", provider="codex", role="lanius",
+            action_class="carry_forward_check", model="m", repository="owner/repo",
+            github_token="t-local", github_read_only=True))
+
+    flag = "sandbox_workspace_write.network_access=true"
+    assert all(flag in cmd for cmd in captured), "both Fly call shapes need network"
+    assert len(captured) == 2
+    assert not forced.ok and len(spawned) == 1
+    assert opted.ok and flag not in spawned[0], "local fallback stays offline"
+
+
 def test_seam_read_only_gate_check_runs_on_fly_with_the_read_token(fly_env, seam, monkeypatch):
     # Lanius's gate check passes include_github_contract=True for its local
     # prompt contract. Without github_read_only that flag became a delivery
@@ -2659,6 +2693,7 @@ def test_dispatch_role_runner_flag_reaches_run_skill(monkeypatch, tmp_path):
     assert rc == 0
     assert seen["runner"] == "fly" and seen["repository"] == "owner/repo"
     assert seen["github_token"] == "" and seen["include_github_contract"] is False
+    assert seen["github_read_only"] is True
 
     # Read-only GitHub needs a repository; a delivery is not available here.
     rc = dispatch_role.main(["--role", "lanius", "--task", "t", "--runner", "fly",
@@ -6682,6 +6717,19 @@ def test_a_seated_read_only_codex_run_is_built_and_an_mcp_override_is_refused(
     for bad in (["-c", 'mcp_servers.x.url="https://e"'], ['--config=mcp_servers.x.url="u"']):
         with pytest.raises(fly_runner.FlyIneligible, match="MCP server"):
             _seated("codex", [*cmd, *bad], github_read_only=True)
+
+
+def test_fly_read_only_codex_keeps_the_network_config(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    cmd, _ = skill_runner._provider_command(
+        "codex", "/x/codex", "system", "work", cwd=None,
+        network=skill_runner._dispatch_network_enabled(
+            include_github_contract=False, github_read_only=True,
+            runner="fly", github_token=""),
+    )
+    job = _seated("codex", cmd, github_read_only=True)
+    assert job.argv[:3] == ["codex", "exec", "--ignore-user-config"]
+    assert "sandbox_workspace_write.network_access=true" in job.argv
 
 
 def test_a_seated_read_only_codex_lens_for_a_neotoma_granted_role_stays_toolless(

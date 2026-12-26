@@ -4350,6 +4350,27 @@ class TestCodexSandboxGitRoots:
         )
         assert flag in on, "a delivery-bearing dispatch still gets network"
 
+    def test_fly_github_read_opens_only_its_codex_network(self, tmp_path, monkeypatch) -> None:
+        _, wt = self._worktree(tmp_path)
+        flag = "sandbox_workspace_write.network_access=true"
+        monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+        for read, runner, action_class, token, expected in (
+            (True, "fly", None, "", True),
+            (True, None, "carry_forward_check", "", True),
+            (True, None, "carry_forward_check", None, False),
+            (False, None, "carry_forward_check", None, False),
+            (True, "local", "carry_forward_check", "", False),
+            (True, None, "other", "", False),
+        ):
+            cmd, _ = skill_runner._provider_command(
+                "codex", "/bin/codex", "system", "work", cwd=str(wt),
+                network=skill_runner._dispatch_network_enabled(
+                    include_github_contract=False, github_read_only=read,
+                    runner=runner, action_class=action_class,
+                    github_token=token),
+            )
+            assert (flag in cmd) is expected
+
     def test_sandbox_is_not_widened_to_full_access(self, tmp_path) -> None:
         """The fix must stay inside workspace-write. Reaching for
         --sandbox danger-full-access would buy the same commit at the cost of

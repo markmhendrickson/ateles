@@ -3023,6 +3023,18 @@ def _delivery_failure_reason(*texts: str) -> str | None:
 INFERENCE_ONLY_PROVIDER = "claude"
 
 
+def _dispatch_network_enabled(
+    *, include_github_contract: bool, github_read_only: bool,
+    runner: str | None, action_class: str | None = None,
+    github_token: str | None = None,
+) -> bool:
+    """Grant Codex network to GitHub delivery or a Fly-bound read job."""
+    return include_github_contract or (
+        fly_runner.wants_fly(runner, action_class)
+        and github_read_only and github_token is not None
+    )
+
+
 def _provider_command(
     provider: str,
     binary: str,
@@ -3038,8 +3050,8 @@ def _provider_command(
 
     ``network`` opens the codex sandbox's network access for THIS dispatch only.
     #590 asks for it "without granting blanket network access to every
-    dispatch", so it is off by default and the caller turns it on for the
-    dispatches whose task actually involves GitHub delivery.
+    dispatch", so it is off by default and the caller turns it on for
+    explicit GitHub delivery and Fly read dispatches.
 
     ``codex_outer_sandboxed`` is reserved for a caller that has already bound
     a separately probed OS sandbox around the Codex process. In that one case
@@ -3084,7 +3096,7 @@ def _provider_command(
             log.info(
                 "[apis] codex sandbox: granting git roots %s", ", ".join(git_roots)
             )
-        # Delivery needs github.com — but only a delivery-bearing dispatch does.
+        # GitHub delivery and Fly read jobs need network access.
         # Scoped to the workspace-write policy rather than dropping the sandbox,
         # and to the dispatches that need it rather than to all of them (#590:
         # "without granting blanket network access to every dispatch").
@@ -3719,8 +3731,8 @@ async def _run_skill_once(
     # `github_token=None` (the default for every call site) left
     # GITHUB_TOKEN/GH_TOKEN exactly as `_subscription_only_env` copied them
     # from `os.environ`. That was harmless while `include_github_contract`
-    # (which also opens Codex network — see `network=include_github_contract`
-    # below) was reachable ONLY from GitHub-triggered call sites in
+    # (which opens Codex network through `_dispatch_network_enabled` below)
+    # was reachable ONLY from GitHub-triggered call sites in
     # swarm_dispatch.py, and every one of those already resolves and passes a
     # `github_token` string (possibly "") via `_token_for_agent_on_repo`. But
     # `dispatch_role.py`'s manual/programmatic entrypoint (#590) can request
@@ -3955,7 +3967,13 @@ async def _run_skill_once(
             system_prompt,
             prompt,
             cwd=cwd,
-            network=include_github_contract,
+            network=_dispatch_network_enabled(
+                include_github_contract=include_github_contract,
+                github_read_only=github_read_only,
+                runner="fly" if fly_delivery is not None else runner,
+                action_class=action_class,
+                github_token=github_token,
+            ),
             codex_outer_sandboxed=codex_outer_sandboxed,
             model=resolved_model,
         )
@@ -4574,6 +4592,13 @@ async def _run_skill_once(
             f"[apis] {skill} running locally instead of on Fly ({reason}); "
             f"local fallback #{count} this ledger"
         )
+        if provider == "codex" and github_read_only and not include_github_contract:
+            # A Fly read grant must not follow the command onto the local path.
+            network_flag = ["-c", "sandbox_workspace_write.network_access=true"]
+            for index in range(len(cmd) - 1):
+                if cmd[index:index + 2] == network_flag:
+                    del cmd[index:index + 2]
+                    break
         return None
 
     if _fly_reason:
@@ -5394,7 +5419,8 @@ async def run_skill(
     ``github_read_only``: On the Fly runner, take the read-class GitHub token
     (contents and pull requests, read-only) and never the delivery contract,
     even when include_github_contract=True. include_github_contract keeps its
-    local meaning (prompt contract, Codex network). No effect on a local run.
+    local meaning (prompt contract, Codex network). A Fly read job also gets
+    Codex network when its GitHub credential is explicitly requested.
 
     ``resolved_tier``: a tier the caller already resolved (and, for a caller
     that enforces a ceiling, already checked). It is used as-is for every
