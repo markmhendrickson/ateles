@@ -248,7 +248,7 @@ def _warn_missing_credentials_once(session_id: str, log_tag: str) -> None:
     mark_credentials_warning_delivered(session_id)
 
 
-def read_hook_input() -> dict:
+def read_hook_input(*, strict: bool = False) -> dict:
     """Claude Code passes a JSON event object on stdin. Fail-open to {}.
 
     The harness contract is always a JSON object, but `json.loads` will
@@ -260,12 +260,25 @@ def read_hook_input() -> dict:
     copy, which is the "extend the mechanism that already generalizes, not a
     parallel one" mistake CLAUDE.md names — moved here so every caller of
     this shared helper gets it, not just one.
+
+    When strict is true, reject missing, malformed, or non-object input so a
+    caller guarding a specific tool can deny an event it cannot identify.
     """
     try:
         raw = sys.stdin.read()
-        ev = json.loads(raw) if raw.strip() else {}
-        return ev if isinstance(ev, dict) else {}
-    except Exception as exc:  # noqa: BLE001 — fail open
+        if not raw.strip():
+            if strict:
+                raise ValueError("empty hook stdin")
+            return {}
+        ev = json.loads(raw)
+        if not isinstance(ev, dict):
+            if strict:
+                raise ValueError("hook stdin must be a JSON object")
+            return {}
+        return ev
+    except Exception as exc:  # noqa: BLE001 — strict callers fail closed
+        if strict:
+            raise ValueError("could not parse hook stdin") from exc
         log(f"could not parse hook stdin: {exc}")
         return {}
 

@@ -26,12 +26,12 @@ def is_decisions_desk_role(role: object) -> bool:
     return isinstance(role, str) and role.strip().casefold() == DESK_ROLE
 
 
-def deny() -> int:
+def deny(reason: str = GUIDANCE) -> int:
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": GUIDANCE,
+            "permissionDecisionReason": reason,
         }
     }))
     return 2
@@ -41,8 +41,14 @@ def main() -> int:
     from _session_integrity import read_hook_input
     from reinject_working_method import assigned_role_record
 
-    event = read_hook_input()
-    if event.get("tool_name") != QUESTION_TOOL:
+    try:
+        event = read_hook_input(strict=True)
+    except ValueError:
+        return deny("Could not parse hook stdin; AskUserQuestion is denied. " + GUIDANCE)
+    tool_name = event.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return deny("Hook event has no tool name; AskUserQuestion is denied. " + GUIDANCE)
+    if tool_name != QUESTION_TOOL:
         return 0
     session_id = event.get("session_id")
     record, _ = assigned_role_record(session_id)

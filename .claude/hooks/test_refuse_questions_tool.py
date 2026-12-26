@@ -88,15 +88,27 @@ def test_title_cannot_claim_desk_role(tmp_path):
     assert result.returncode == 2
 
 
-def test_malformed_input_is_denied(tmp_path):
+@pytest.mark.parametrize("stdin_text", ["{", "", "[]", "null"])
+def test_malformed_input_is_denied(tmp_path, stdin_text):
     result = subprocess.run(
         [sys.executable, str(HOOK)],
-        input="{",
+        input=stdin_text,
         capture_output=True,
         text=True,
         env=dict(os.environ, CLAUDE_PROJECT_DIR=str(tmp_path)),
     )
     assert result.returncode == 2
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "Could not parse hook stdin" in output["permissionDecisionReason"]
+
+
+def test_missing_tool_name_is_denied(tmp_path):
+    result = _run(tmp_path, {"session_id": "sample-session"})
+    assert result.returncode == 2
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "no tool name" in output["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize("role", ["Decisions desk liaison", "Decisions desk: Lead", "You are the Decisions desk for Lead"])
