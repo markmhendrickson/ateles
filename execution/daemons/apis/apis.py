@@ -286,6 +286,7 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     close_checkpoint_without_release,
     entity_record_digest,
     execution_policy_revision,
+    match_operator_ruling,
     operator_rulings_for_task,
     fetch_checkpoint_record,
     fetch_entity_observations_strict,
@@ -704,7 +705,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -4860,24 +4860,19 @@ async def _dispatch_task(
             # second planning hold. The task is still not dispatched: an
             # external effect needs its own release authority at the take.
             ruling_task = fetch_task_record(entity_id)
-            ruling_check = evaluate_gate(
-                confidence=confidence,
-                action_type=action_type,
-                policy=policy,
-                successful_recurrences=_successful_recurrences(snapshot),
-                confidence_unscored=confidence_unscored,
-                task=ruling_task if ruling_task is not None else {},
-                task_revision=(entity_record_digest(ruling_task)
-                               if ruling_task is not None else ""),
-                operator_rulings=operator_rulings_for_task(entity_id),
+            ruling_check = match_operator_ruling(
+                ruling_task.get("entity_id") if isinstance(ruling_task, dict) else None,
+                action_type,
+                entity_record_digest(ruling_task) if isinstance(ruling_task, dict) else "",
+                operator_rulings_for_task(entity_id),
             )
-            decision.planning_hold_satisfied = ruling_check.planning_hold_satisfied
-            decision.ruling_outcome = ruling_check.ruling_outcome
-            decision.ruling_reason = ruling_check.ruling_reason
-            if ruling_check.ruling_outcome == "refused":
+            decision.planning_hold_satisfied = ruling_check.outcome == "matched"
+            decision.ruling_outcome = ruling_check.outcome
+            decision.ruling_reason = ruling_check.reason
+            if ruling_check.outcome == "refused":
                 decision = dataclasses.replace(
                     decision,
-                    reason=f"{decision.reason}; {ruling_check.ruling_reason}",
+                    reason=f"{decision.reason}; {ruling_check.reason}",
                 )
         log.info(
             f"[{DAEMON_NAME}] gate: task={entity_id} → {skill} "

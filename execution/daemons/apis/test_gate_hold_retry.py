@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apis  # noqa: E402
 from lib.daemon_runtime import gating  # noqa: E402
 from lib.daemon_runtime.test_gating import _FakeNeotoma, _http_signer  # noqa: E402
-from lib.daemon_runtime.gating import BlastRadius, ExecutionPolicy, GateAction, GateDecision
+from lib.daemon_runtime.gating import (
+    BlastRadius, ExecutionPolicy, GateAction, GateDecision, OperatorRuling,
+)
 
 
 def _task(status="awaiting_approval", reason="gate reason"):
@@ -259,12 +261,20 @@ def test_matching_preparation_ruling_does_not_create_second_hold(monkeypatch):
         action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,
         confidence=0.2, threshold=0.85, policy_id="policy", reason="gate reason",
     )
-    decisions = iter([decision, GateDecision(
-        action=GateAction.CHECKPOINT, blast_radius=BlastRadius.HIGH,
-        confidence=0.2, threshold=0.85, policy_id="policy", reason="gate reason",
-        planning_hold_satisfied=True, ruling_outcome="matched",
-        ruling_reason="authenticated preparation ruling matches",
-    )])
+    task_record = _task("routed", "")
+    ruling = OperatorRuling(
+        task_entity_id="ent_task", action_type="open_or_merge_pr",
+        task_revision=gating.entity_record_digest(task_record),
+        expires_at="9999-12-31T00:00:00Z", permission_scope="prepare",
+        observation_id="obs-approval",
+    )
+    gate_calls = []
+
+    def evaluate_once(**kwargs):
+        gate_calls.append(kwargs)
+        if len(gate_calls) > 1:
+            raise RecursionError("held dispatch re-entered the gate")
+        return decision
     writes = []
 
     class Notifier:
@@ -281,12 +291,13 @@ def test_matching_preparation_ruling_does_not_create_second_hold(monkeypatch):
     monkeypatch.setattr(apis, "READINESS_GATE", False)
     monkeypatch.setattr(apis, "set_task_status", lambda *a, **k: writes.append((a, k)))
     monkeypatch.setattr(apis, "resolve_policy_for_agent", lambda _skill: policy)
-    monkeypatch.setattr(apis, "evaluate_gate", lambda **_kw: next(decisions))
-    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: _task("routed", ""))
-    monkeypatch.setattr(apis, "operator_rulings_for_task", lambda _id: [])
+    monkeypatch.setattr(apis, "evaluate_gate", evaluate_once)
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: task_record)
+    monkeypatch.setattr(apis, "operator_rulings_for_task", lambda _id: [ruling])
     monkeypatch.setattr(apis, "write_checkpoint_brief", lambda **_kw: pytest.fail("duplicate hold"))
 
     asyncio.run(apis.dispatch_task(
         "ent_task", snapshot, trigger="created", notifier=Notifier(), snapshot_hydrated=True,
     ))
-    assert writes == []
+    assert not any(args[1] == apis.TaskStatus.AWAITING_APPROVAL for args, _ in writes)
+    assert len(gate_calls) == 1
