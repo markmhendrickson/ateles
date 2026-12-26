@@ -24,6 +24,8 @@ _MAX_ROWS = 100
 _ROLE = re.compile(r"^([A-Za-z][A-Za-z ]{0,55} (?:lead|desk))(?=$|\s*[-—:;,])", re.I)
 _HELD = {"awaiting_approval", "approved", "queued", "executing"}
 _OPEN = {"pending", "in_progress"}
+_ENTITY_ID = re.compile(r"^ent_[A-Za-z0-9_]+$")
+_WATCHER = re.compile(r"(?:^|\n)\s*watcher_id:\s*(ent_[A-Za-z0-9_]+)\s*(?:\n|$)")
 
 
 def _owner(role: str) -> str | None:
@@ -85,7 +87,27 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
             return rows
 
 
-def _movable(row: dict, owner: str) -> bool:
+def read_reference(identifier: str, base: str, bearer: str) -> dict:
+    """Read a referenced entity through the same bounded, no-redirect client."""
+    req = urllib.request.Request(
+        base.rstrip("/") + "/entities/" + identifier,
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    opener = urllib.request.build_opener(si._NoRedirectHandler)
+    with opener.open(req, timeout=5) as response:
+        data = json.loads(response.read(256_000))
+    if not isinstance(data, dict) or any(data.get(key) for key in (
+            "error", "error_code", "errors", "detail")):
+        raise ValueError("unreadable referenced entity")
+    entity = data.get("entity", data)
+    if not isinstance(entity, dict) or not isinstance(entity.get("snapshot"), dict):
+        raise ValueError("unreadable referenced entity")
+    if entity.get("entity_id", identifier) != identifier:
+        raise ValueError("referenced entity differs from requested id")
+    return entity
+
+
+def _movable(row: dict, owner: str, base: str, bearer: str) -> bool:
     if not isinstance(row, dict):
         raise ValueError("unreadable task row")
     snap = row.get("snapshot")
@@ -107,6 +129,19 @@ def _movable(row: dict, owner: str) -> bool:
         raise ValueError("unreadable task blocker")
     if isinstance(snap.get("blocked_reason"), str) and snap["blocked_reason"].strip():
         return False
+    card = snap.get("decision_request")
+    notes = snap.get("notes")
+    watcher = snap.get("watcher_id")
+    if watcher is None and isinstance(notes, str):
+        match = _WATCHER.search(notes)
+        watcher = match.group(1) if match else None
+    for identifier in (card, watcher):
+        if isinstance(identifier, str) and _ENTITY_ID.fullmatch(identifier):
+            reference = read_reference(identifier, base, bearer)
+            if (isinstance(reference, dict)
+                    and reference.get("entity_id") == identifier
+                    and isinstance(reference.get("snapshot"), dict)):
+                return False
     return True
 
 
@@ -119,7 +154,7 @@ def _block(reason: str) -> int:
 def main() -> int:
     try:
         event = read_hook_input()
-        if event.get("stop_hook_active"):
+        if event.get("stop_hook_active") is True:
             return 0
         record = assigned_role(event.get("session_id"))
         if record is None:
@@ -134,7 +169,7 @@ def main() -> int:
         return 0
     try:
         rows = query_owned_tasks(owner, base, bearer)
-        pending = [row for row in rows if _movable(row, owner)]
+        pending = [row for row in rows if _movable(row, owner, base, bearer)]
         if not pending:
             return 0
         labels = []

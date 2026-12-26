@@ -38,17 +38,24 @@ class IdleStopGateTests(unittest.TestCase):
             "record": "ent_0123456789abcdef01234567",
         }))
 
-    def run_gate(self, rows, event=None):
+    def run_gate(self, rows, event=None, references=None):
         seen = []
+        references = references or {}
         def query(owner, base, bearer):
             seen.append(owner)
             if isinstance(rows, Exception):
                 raise rows
             return rows
+        def read_reference(identifier, *_):
+            result = references.get(identifier)
+            if isinstance(result, Exception):
+                raise result
+            return result
         out = io.StringIO()
         with patch.object(gate, "read_hook_input", return_value={"session_id": "session-one", **(event or {})}), \
              patch.object(gate, "neotoma_credentials", return_value=("https://example.test", "opaque-value")), \
              patch.object(gate, "query_owned_tasks", side_effect=query), \
+             patch.object(gate, "read_reference", side_effect=read_reference, create=True), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = gate.main()
         return code, seen, out.getvalue()
@@ -74,6 +81,56 @@ class IdleStopGateTests(unittest.TestCase):
                         {"notes": "watcher_id: ent_watch1"}):
             with self.subTest(changes=changes):
                 self.assertEqual(self.run_gate([task(**changes)])[0], 2)
+
+    def test_verified_card_and_watcher_exempt_task(self):
+        for changes, reference in (
+            ({"decision_request": "ent_card1"}, "ent_card1"),
+            ({"notes": "watcher_id: ent_watch1"}, "ent_watch1"),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_gate([task(**changes)], references={
+                    reference: {"entity_id": reference, "entity_type": "checkpoint_brief",
+                                "snapshot": {"status": "awaiting_operator"}},
+                })[0], 0)
+
+    def test_reference_read_failure_refuses_stop(self):
+        code, _, out = self.run_gate([task(decision_request="ent_card1")],
+                                     references={"ent_card1": OSError("offline")})
+        self.assertEqual(code, 2)
+        self.assertIn("unknown", json.loads(out)["reason"].lower())
+
+    def test_wrong_reference_does_not_exempt_task(self):
+        code, _, _ = self.run_gate([task(decision_request="ent_card1")], references={
+            "ent_card1": {"entity_id": "ent_other", "snapshot": {"status": "pending"}},
+        })
+        self.assertEqual(code, 2)
+
+    def test_reference_is_read_back_from_neotoma(self):
+        captured = {}
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return json.dumps({"entity_id": "ent_card1", "entity_type": "checkpoint_brief",
+                                   "snapshot": {"status": "awaiting_operator"}}).encode()
+        class Opener:
+            def open(self, req, timeout):
+                captured["request"] = req
+                captured["timeout"] = timeout
+                return Response()
+        with patch.object(gate.urllib.request, "build_opener", return_value=Opener()):
+            reference = gate.read_reference("ent_card1", "https://example.test", "opaque-value")
+        self.assertEqual(reference["entity_id"], "ent_card1")
+        self.assertEqual(captured["request"].full_url, "https://example.test/entities/ent_card1")
+        self.assertEqual(captured["request"].get_header("Authorization"), "Bearer opaque-value")
+        self.assertEqual(captured["timeout"], 5)
+
+    def test_only_literal_true_is_a_retry(self):
+        for marker in ("true", 1, [True], {"active": True}):
+            with self.subTest(marker=marker):
+                self.assertEqual(self.run_gate([task()], {"stop_hook_active": marker})[0], 2)
 
     def test_malformed_row_refuses_stop_even_with_movable_task(self):
         code, _, out = self.run_gate([{"entity_id": "bad"}, task()])
