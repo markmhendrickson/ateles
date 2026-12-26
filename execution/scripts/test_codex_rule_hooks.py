@@ -1000,6 +1000,26 @@ class TestCodexGuardEffect(unittest.TestCase):
         self.assertEqual(output["hookEventName"], "PreToolUse")
         self.assertEqual(output["permissionDecision"], "deny")
 
+    def test_configured_gh_identity_guard_refuses_review_write(self) -> None:
+        commands = _hook_commands("PreToolUse")
+        command = next(c for c in commands if "gh_identity_guard.py" in c)
+        result = _run(
+            command,
+            {
+                "session_id": "codex-review-session",
+                "turn_id": "turn-review",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_use_id": "call-review",
+                "tool_input": {"command": "gh pr review 4 --approve"},
+                "cwd": str(REPO_ROOT),
+            },
+        )
+        self.assertEqual(result.returncode, 2)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("gh pr review", output["permissionDecisionReason"])
+
     def test_configured_sibling_guard_blocks_apply_patch_to_shared_clone(self) -> None:
         data = json.loads(HOOKS_FILE.read_text(encoding="utf-8"))
         groups = data["hooks"]["PreToolUse"]
