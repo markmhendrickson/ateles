@@ -199,6 +199,12 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ("Update the workflow file at `.github/workflows/check.yml`.", True),
     ("Update GitHub Actions workflow .github/workflows/ci.yml.", True),
     ("In `.github/workflows/check.yml`, edit the job.", True),
+    ("Add a lint step to .github/workflows/check.yml", True),
+    ("Change the build job in .github/workflows/check.yml", True),
+    ("Change CI in .github/workflows/ci.yml", True),
+    ("In .github/workflows/check.yml, edit nothing", False),
+    ("Do not, in .github/workflows/check.yml, edit the job.", False),
+    ("Read .github/workflows/ci.yml for context", False),
     ("The failure was in .github/workflows/check.yml; edit the parser.", False),
     ("Read .github/workflows/check.yml for context, then edit app.py.", False),
     ("Do not edit `.github/workflows/check.yml`.", False),
@@ -229,6 +235,29 @@ def test_workflow_file_brief_refused_before_build(monkeypatch, brief, refused):
     else:
         assert got.ok
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("brief, refused", [
+    ("Change CI in .github/workflows/ci.yml", True),
+    ("Read .github/workflows/ci.yml for context", False),
+])
+def test_workflow_file_title_refused_before_build(monkeypatch, brief, refused):
+    calls = []
+
+    async def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result()
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", run)
+    snapshot = task_snapshot()
+    snapshot["title"] = brief
+    snapshot["description"] = "Deliver the approved change"
+    assert delivery.brief_changes_workflow_file(brief) is refused
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(),
+        role="cicada"))
+    assert got.ok is not refused
+    assert len(calls) == (0 if refused else 1)
 
 
 def test_workflow_file_correction_refused_before_build(monkeypatch):

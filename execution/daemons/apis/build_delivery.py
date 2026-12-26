@@ -83,35 +83,33 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
-# Match a direct edit target in either order. The words between a verb and a
-# path are limited to file descriptors, so "edit the parser" after a contextual
-# mention of the path does not become a workflow edit.
-_WORKFLOW_PATH = r"\.github/workflows/[A-Za-z0-9._/-]+"
-_WORKFLOW_EDIT_VERB = r"(?:edit|add|change|delete|update|remove|create|modify)"
-_WORKFLOW_EDIT_RE = re.compile(
-    rf"\b{_WORKFLOW_EDIT_VERB}\s+"
-    rf"(?:(?:the|a|an|contents|of|workflow|file|at|github|actions|in)\s+){{0,8}}"
-    rf"[ `\"']*{_WORKFLOW_PATH}",
+# A direct request can name a job or step between the verb and the file. Check
+# both anywhere in the same instruction, while keeping context-only clauses and
+# explicitly negative instructions out of the refusal path.
+_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/[A-Za-z0-9._/-]+", re.IGNORECASE)
+_WORKFLOW_EDIT_VERB_RE = re.compile(
+    r"\b(?:add|change|edit|modify|update|create|delete|remove|rename|replace|"
+    r"write|fix|patch|extend|adjust|insert|append|rewrite)\b",
     re.IGNORECASE,
 )
-_WORKFLOW_PATH_FIRST_RE = re.compile(
-    rf"(?:\b(?:in|within)\s+|(?:^|[\n;])\s*)"
-    rf"[`\"']*{_WORKFLOW_PATH}[`\"']*\s*[:,]\s*"
-    rf"{_WORKFLOW_EDIT_VERB}\b",
+_WORKFLOW_NEGATION_RE = re.compile(
+    r"\b(?:not|don't|can't|cannot|do\s+not|never|no|nothing|without|avoid|leave|"
+    r"only\s+read)\b",
     re.IGNORECASE,
 )
-_NEGATED_EDIT_RE = re.compile(
-    r"(?:\b(?:do|should|must|can)\s+not|\b(?:don't|can't|never|avoid|without))\s+$",
-    re.IGNORECASE,
+_WORKFLOW_INSTRUCTION_BOUNDARY_RE = re.compile(
+    r"[.!?;](?=\s|$)\s*|\n+|,\s*then\s+", re.IGNORECASE
 )
 
 
 def brief_changes_workflow_file(brief: str) -> bool:
     """Whether the brief directly asks to change a GitHub Actions file."""
-    for match in _WORKFLOW_EDIT_RE.finditer(brief):
-        if not _NEGATED_EDIT_RE.search(brief[max(0, match.start() - 24):match.start()]):
-            return True
-    return bool(_WORKFLOW_PATH_FIRST_RE.search(brief))
+    return any(
+        _WORKFLOW_PATH_RE.search(instruction)
+        and _WORKFLOW_EDIT_VERB_RE.search(instruction)
+        and not _WORKFLOW_NEGATION_RE.search(instruction)
+        for instruction in _WORKFLOW_INSTRUCTION_BOUNDARY_RE.split(brief)
+    )
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────
