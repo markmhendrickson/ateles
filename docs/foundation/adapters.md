@@ -10,6 +10,23 @@ operator's 2026-09-05 review (the inbound-delivery question and the adapter-pack
 below as open; and revision 18: when an artifact comes into existence, and what holds an effect before
 it has an external id), and the operator's 2026-09-05 review of review relevance (revision 19: the `applies_when` condition on an optional step, and two terms retired in favour of `review step`), and the operator's request for visuals during review (revision 20: the inbound-outcome and step-boundary diagrams), and revision 21 (the per-system Gmail and Calendar documents, whose sections here become pointers), and the operator's 2026-09-05 question of whether the foundation anticipates the swarm's addition of adapters (revision 22: the admission contract, the adapter document contract, who admits an adapter, and the degrees of trust grants already express), and revision 24 (the per-system Telegram and Payments documents, whose sections here become pointers), and PR #745 operator review (2026-09-05, rulings 13–14, 16–18, 23–29: decision 16 ruled here; the two-level artifact rule stated under linkage), and the operator's 2026-09-05 ruling of decision 15 (revision 27: adapters bundled in this repository until a second consumer of them exists), and the operator's 2026-09-05 22:02–22:13 memos on how tasks come into existence (revision 30, 2026-09-06: continual inbound named as the inbound side, and the record's subscriptions as what an intake rule evaluates through). What is built, and where the adapter and the engine are still one process, is `status.md`.
 Amendment history: `revisions.md#adaptersmd`.
+
+## Task change-watch slice
+
+`lib/daemon_runtime/task_change_watch.py` accepts a complete task-list snapshot
+(`id`, `status`, `blocked_reason`) and a cursor file path. Its first poll records
+the boundary; later polls return status transitions and newly set blocked
+reasons. The cursor is written atomically on disk, and unchanged observations
+return an empty list without invoking a model. The caller owns task scope and
+must finish pagination before calling the detector. A malformed cursor is an
+error, not a fresh baseline. This slice does not schedule polls or deliver wake-ups.
+
+Later adapters should expose a bounded `poll() -> complete snapshot` interface:
+mail supplies message or thread identifiers and state, chat supplies channel
+event identifiers and state, and CI supplies run identifiers and conclusion.
+Each adapter owns its polling credential, scope, pagination, and rate limit;
+the shared change detector consumes normalized observations after a complete
+read. Session delivery and an outbox/receipt for transitions remain later work.
 ## Purpose
 
 State how an external system (a code host, a mail system, a chat channel, a calendar, a payment rail) is
