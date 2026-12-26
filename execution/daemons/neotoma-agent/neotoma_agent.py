@@ -75,6 +75,9 @@ from lib import claude_launch  # noqa: E402
 from lib.daemon_runtime import label_gate  # noqa: E402
 from lib.daemon_runtime.neotoma_correct import correct_field  # noqa: E402
 from lib.daemon_runtime.task_lifecycle import is_backlog  # noqa: E402
+from lib.daemon_runtime.task_ownership import (  # noqa: E402
+    ExecutionEligibility, execution_eligibility,
+)
 from lib.notify import Notifier, Priority  # noqa: E402
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -261,6 +264,8 @@ async def apply_due_date_hygiene(entity_id: str, snapshot: dict) -> None:
     - Append any inferred domain tags not already present.
     - Uses Neotoma corrections API (field-level correction, audit-safe).
     """
+    if execution_eligibility(snapshot) is not ExecutionEligibility.EXECUTABLE:
+        return
     if not NEOTOMA_BEARER_TOKEN:
         log.debug(
             f"[{DAEMON_NAME}] NEOTOMA_BEARER_TOKEN not set — skipping due-date hygiene"
@@ -555,7 +560,8 @@ async def handle_event(event: NeotomaEvent, notifier: Notifier, grants: GrantChe
                     "read — skipping due-date hygiene rather than writing on "
                     "unknown fields"
                 )
-            elif is_backlog(live.get("status")):
+            elif (is_backlog(live.get("status"))
+                  or execution_eligibility(live) is not ExecutionEligibility.EXECUTABLE):
                 # Parked by planning: a default due date would turn a kept
                 # task into due/overdue alerts, and inferred tags would decide
                 # its route when it is moved back to pending.

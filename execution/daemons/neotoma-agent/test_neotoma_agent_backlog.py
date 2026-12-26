@@ -60,7 +60,7 @@ def _run(monkeypatch, *, embedded=None, live=_UNREADABLE):
     return calls, reads
 
 
-_PENDING = {"title": "Synthetic", "status": "pending"}
+_PENDING = {"title": "Synthetic", "status": "pending", "assigned_to": "cicada"}
 _BACKLOG = {"title": "Synthetic", "status": "backlog"}
 
 
@@ -73,6 +73,11 @@ def test_pending_task_still_gets_due_date_hygiene(monkeypatch):
     calls, reads = _run(monkeypatch, live=_PENDING)
     assert calls == [_PENDING]
     assert reads == ["ent_hyg_1"]  # the hydrator's own read, not a second one
+
+
+def test_ownerless_payment_note_keeps_date_and_tags_absent(monkeypatch):
+    calls, _ = _run(monkeypatch, live={"title": "Payment note", "status": "pending"})
+    assert calls == []
 
 
 def test_embedded_pending_snapshot_defers_to_live_backlog(monkeypatch):

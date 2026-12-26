@@ -137,7 +137,7 @@ def test_neotoma_agent_hygiene_posts_to_correct(monkeypatch):
     monkeypatch.setattr(
         agent.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(s.handler))
     )
-    asyncio.run(agent.apply_due_date_hygiene("ent_t", {"title": "pay invoice", "body": ""}))
+    asyncio.run(agent.apply_due_date_hygiene("ent_t", {"title": "pay invoice", "body": "", "assigned_to": "monedula"}))
     posts = _posts(s)
     assert posts and {p for p, _ in posts} == {"/correct"}
     assert all(b["entity_type"] == "task" and b["entity_id"] == "ent_t" for _, b in posts)
@@ -153,7 +153,7 @@ def test_neotoma_agent_hygiene_posts_to_correct(monkeypatch):
     h = logging.Handler()
     h.emit = lambda r: errs.append(r) if r.levelno >= logging.ERROR else None
     logging.getLogger().addHandler(h)
-    asyncio.run(agent.apply_due_date_hygiene("ent_t", {"title": "pay invoice", "body": ""}))
+    asyncio.run(agent.apply_due_date_hygiene("ent_t", {"title": "pay invoice", "body": "", "assigned_to": "monedula"}))
     logging.getLogger().removeHandler(h)
     assert any("NOT applied" in r.getMessage() for r in errs)
 

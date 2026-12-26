@@ -164,17 +164,19 @@ def test_high_blast_set_is_not_empty():
 
 
 @pytest.mark.parametrize("action", _HIGH_BLAST + _RESERVED)
-def test_guessed_owner_with_any_non_low_action_still_reaches_the_gate(world, action):
-    _run(_guessed(action_type=action))
-    assert [s for _i, s, _r in world["statuses"]][-1] == TaskStatus.AWAITING_APPROVAL
-    assert len(world["briefs"]) == 1
+def test_guessed_owner_with_any_non_low_action_requests_classification(world, action):
+    notifier = _run(_guessed(action_type=action))
+    assert world["statuses"] == []
+    assert world["briefs"] == []
     assert world["spawns"] == []
+    assert any("classification" in message for message in notifier.sent)
 
 
 @pytest.mark.parametrize("action", sorted(_POLICY.low_blast_action_types))
 def test_guessed_owner_with_any_low_action_is_left_as_filed(world, action):
     notifier = _run(_guessed(action_type=action))
-    _nothing_happened(world, notifier)
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert any("classification" in message for message in notifier.sent)
 
 
 def test_guard_fails_closed_on_policy_read_failure(monkeypatch):
@@ -225,7 +227,7 @@ def test_unrecognised_status_holds_dispatch(world, status):
     assert "Dispatch is held for this task; reconcile its status." in notifier.sent[0]
 
 
-def test_guessed_owner_with_effect_action_inferred_from_text_still_holds(world):
+def test_guessed_owner_with_effect_action_inferred_from_text_does_not_hold(world):
     # No declared action_type: the agent prior for the guessed skill is the
     # effect action `payment`.
     _run(
@@ -235,7 +237,15 @@ def test_guessed_owner_with_effect_action_inferred_from_text_still_holds(world):
             "status": "pending",
         }
     )
-    assert len(world["briefs"]) == 1
+    assert world["briefs"] == []
+    assert world["statuses"] == []
+    assert world["spawns"] == []
+
+
+def test_ownerless_payment_words_request_classification_without_an_executor(world):
+    notifier = _run({"title": "Pay the vendor invoice", "status": "pending"})
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert any("classif" in message.lower() for message in notifier.sent)
 
 
 def test_named_assignee_is_gated_exactly_as_today(world):
@@ -250,9 +260,10 @@ def test_sentinel_assignee_reads_as_absence(world):
     _nothing_happened(world, notifier)
 
 
-def test_stored_routable_tag_is_gated_as_today(world):
-    _run(_guessed(tags=["finance_analysis"], action_type="compute_only_analysis"))
-    assert world["statuses"] and world["statuses"][0][1] == TaskStatus.ROUTED
+def test_stored_routable_tag_does_not_appoint_an_executor(world):
+    notifier = _run(_guessed(tags=["finance_analysis"], action_type="compute_only_analysis"))
+    assert world["statuses"] == [] and world["briefs"] == [] and world["spawns"] == []
+    assert any("classification" in message for message in notifier.sent)
 
 
 def test_stored_tags_that_do_not_route_do_not_make_it_owned(world):
@@ -277,18 +288,18 @@ def test_unhydrated_guessable_snapshot_is_not_left_as_filed(world, caplog):
 
 @pytest.mark.parametrize("status", ["routed", "failed", "executing"])
 def test_started_task_is_not_left_as_filed(world, status):
-    # Dispatched on purpose (watchdog retry): B never applies.
-    _run(_guessed(status=status), trigger="watchdog_retry")
-    assert world["statuses"], "a started task must keep its existing path"
+    # A previous route does not appoint an executor after a restart.
+    notifier = _run(_guessed(status=status), trigger="watchdog_retry")
+    _nothing_happened(world, notifier)
 
 
 def test_correction_and_build_released_are_not_left_as_filed(world):
-    _run(_guessed(task_type="existing_pr_correction"))
+    _run(_guessed(task_type="existing_pr_correction", assigned_to="cicada"))
     assert world["statuses"], "correction lifecycle must keep its existing path"
 
 
 def test_build_released_redispatch_keeps_existing_path(world):
-    _run(_guessed(), trigger="build_released")
+    _run(_guessed(assigned_to="cicada"), trigger="build_released")
     assert world["statuses"], "deferred-task recovery must keep its existing path"
 
 
@@ -314,10 +325,10 @@ def test_guessed_builder_default_action_is_left_as_filed(world, caplog):
     assert "left as filed" in caplog.text
 
 
-def test_declared_builder_action_still_holds(world):
-    _run(_guessed_builder(action_type="open_or_merge_pr"))
-    assert [s for _i, s, _r in world["statuses"]][-1] == TaskStatus.AWAITING_APPROVAL
-    assert len(world["briefs"]) == 1
+def test_declared_builder_action_requests_classification(world):
+    notifier = _run(_guessed_builder(action_type="open_or_merge_pr"))
+    assert world["statuses"] == [] and world["briefs"] == []
+    assert any("classification" in message for message in notifier.sent)
 
 
 @pytest.mark.parametrize(
@@ -328,10 +339,11 @@ def test_declared_builder_action_still_holds(world):
         "publish the release notes on the public blog",
     ],
 )
-def test_builder_task_whose_text_names_an_outward_action_still_holds(world, words):
-    _run(_guessed_builder(body=f"code change to the apis daemon, then {words}"))
-    assert len(world["briefs"]) == 1, world["statuses"]
+def test_builder_task_whose_text_names_an_outward_action_requests_classification(world, words):
+    notifier = _run(_guessed_builder(body=f"code change to the apis daemon, then {words}"))
+    assert world["briefs"] == [] and world["statuses"] == []
     assert world["spawns"] == []
+    assert any("classification" in message for message in notifier.sent)
 
 
 def test_exception_is_keyed_to_the_builder_by_source_not_value(monkeypatch):
@@ -388,24 +400,20 @@ def test_dispatcher_assigned_guessed_owner_is_left_as_filed(world, spelling, cap
     _nothing_happened(world, notifier)
     # This log line is the only trace the task leaves, so it must stay true for
     # a task that does name an assignee.
-    assert "no assignee that owns it" in caplog.text
+    assert "execution eligibility is passive" in caplog.text
 
 
-def test_dispatcher_assigned_guessed_owner_with_high_action_still_reaches_the_gate(world):
+def test_dispatcher_assigned_guessed_owner_with_high_action_does_not_reach_gate(world):
     # The guard only reduces: the same action holds an unassigned task and this.
     _run(_guessed(assigned_to="apis", action_type="payment"))
-    assert [s for _i, s, _r in world["statuses"]] == [
-        TaskStatus.ROUTED,
-        TaskStatus.AWAITING_APPROVAL,
-    ]
-    assert len(world["briefs"]) == 1
+    assert world["statuses"] == [] and world["briefs"] == []
 
 
-def test_dispatcher_assigned_with_a_stored_routable_tag_is_routed(world):
+def test_dispatcher_assigned_with_a_stored_routable_tag_is_not_routed(world):
     # A stored tag is a real route, so the assignee being the dispatcher does
     # not make it a guess.
     _run(_guessed(assigned_to="apis", tags=["finance_analysis"]))
-    assert world["statuses"], "a task with a stored route was left as filed"
+    assert world["statuses"] == [] and world["briefs"] == []
 
 
 # ── The readings after a hold name the skill dispatch_task runs ──────────────

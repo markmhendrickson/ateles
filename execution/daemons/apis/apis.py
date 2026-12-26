@@ -688,6 +688,9 @@ from routing import (  # noqa: E402
     resolve_role as _resolve_role,
     resolve_skill as _resolve_skill,
 )
+from lib.daemon_runtime.task_ownership import (  # noqa: E402
+    ExecutionEligibility, execution_eligibility,
+)
 
 from harness_router import ProviderPinRefused, task_provider_pin  # noqa: E402
 
@@ -4361,6 +4364,26 @@ async def _dispatch_task(
                 handler=DAEMON_NAME,
             )
         return
+
+    # A tag or a word in the title may describe a note, but cannot appoint an
+    # executor. The same intake decision guards due-date hygiene. A record with
+    # no route and no declared action keeps the existing no-owner escalation.
+    if snapshot_hydrated is not False:
+        eligibility = execution_eligibility(snapshot)
+        if (eligibility is not ExecutionEligibility.EXECUTABLE
+                and (skill is not None or eligibility is ExecutionEligibility.CLASSIFY
+                     or snapshot.get("task_type") in ("note", "operator_note", "watch", "passive_watch"))):
+            if eligibility is ExecutionEligibility.CLASSIFY:
+                notifier.send(
+                    f"Task needs execution classification: {entity_id}. "
+                    "Assign an executor explicitly before dispatch.",
+                    priority=Priority.WARN,
+                    handler=DAEMON_NAME,
+                    dedupe_key=f"apis:execution-classification:{entity_id}",
+                )
+            log.info("[%s] task %s left as filed: execution eligibility is %s",
+                     DAEMON_NAME, entity_id, eligibility.value)
+            return
 
     # ── A guessed owner is not an owner: leave the task as filed ─────────────
     # With no real `assigned_to` and no STORED tag that routes, the skill above
