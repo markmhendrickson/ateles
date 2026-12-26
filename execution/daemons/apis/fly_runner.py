@@ -2292,9 +2292,13 @@ def delivery_result_from_record(record: dict) -> dict:
     out["stop_commit_count"] = count if type(count) is int and 0 <= count <= 10000 else "unknown"
     tool = record["last_tool_class"] if "last_tool_class" in record else stop.get("last_tool_class")
     out["last_tool_class"] = tool if isinstance(tool, str) and tool in {"read", "edit", "shell", "network", "unknown"} else "unknown"
-    message = record.get("final_message", diagnostics.get("final_message"))
+    message = record.get("final_message")
+    if message is None:
+        message = diagnostics.get("final_message")
     out["final_message"] = message if isinstance(message, str) and len(message.encode("utf-8")) <= 4096 else ""
-    recent = record.get("last_tools", diagnostics.get("last_tools"))
+    recent = record.get("last_tools")
+    if recent is None:
+        recent = diagnostics.get("last_tools")
     out["last_tools"] = (recent if isinstance(recent, list) and len(recent) <= 10
                          and all(isinstance(item, dict) and set(item) == {"class", "summary"}
                                  and item["class"] in {"read", "edit", "shell", "network", "unknown"}

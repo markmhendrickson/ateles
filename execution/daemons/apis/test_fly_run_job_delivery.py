@@ -447,6 +447,23 @@ def test_streamed_assistant_tools_keep_names_and_paths_only():
                      {"class": "read", "summary": "Read docs/cloud_hosting.md"}]
 
 
+def test_streamed_assistant_missing_content_and_null_file_path():
+    events = [
+        {"type": "assistant", "message": {"content": None}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {
+                "file_path": None, "path": "docs/cloud_hosting.md"}},
+            {"type": "tool_use", "name": "Read", "input": {
+                "file_path": "", "path": "ignored.md"}}]}},
+    ]
+    final, tools, structured = run_job.delivery_diagnostics(
+        ("\n".join(json.dumps(event) for event in events) + "\n").encode(), {})
+    assert structured
+    assert final == ""
+    assert tools == [{"class": "read", "summary": "Read docs/cloud_hosting.md"},
+                     {"class": "read", "summary": "Read "}]
+
+
 def test_last_tools_are_capped_at_ten():
     events = [json.dumps({"type": "item.started", "item": {"type": "command_execution",
               "command": "git status"}}) for _ in range(12)]

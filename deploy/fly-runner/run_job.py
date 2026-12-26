@@ -1071,7 +1071,10 @@ def delivery_diagnostics(stdout: bytes, secrets: dict[str, str]) -> tuple[str, l
             continue
         if event.get("type") == "assistant" and isinstance(event.get("message"), dict):
             structured = True
-            for block in event["message"].get("content", []):
+            content = event["message"].get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
@@ -1095,7 +1098,9 @@ def delivery_diagnostics(stdout: bytes, secrets: dict[str, str]) -> tuple[str, l
                                     if re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", command):
                                         detail += " " + command
                             elif category in {"read", "edit"}:
-                                path = args.get("file_path", args.get("path"))
+                                path = args.get("file_path")
+                                if path is None:
+                                    path = args.get("path")
                                 if isinstance(path, str):
                                     detail += " " + " ".join(path.split())
                         tools.append({"class": category,

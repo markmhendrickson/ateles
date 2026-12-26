@@ -525,6 +525,21 @@ def test_delivery_diagnostics_survive_declared_record_field_fallback():
     assert got["last_tool_class"] == "shell"
 
 
+def test_delivery_diagnostics_use_probe_values_when_record_fields_are_null():
+    record = {
+        "delivery_status": "no_changes", "final_message": None, "last_tools": None,
+        "probe_report": json.dumps({"delivery_diagnostics": {"final_message": "Already done.",
+            "last_tools": [{"class": "shell", "summary": "git"}]}})}
+    got = fly_runner.delivery_result_from_record(record)
+    assert got["final_message"] == "Already done."
+    assert got["last_tools"] == [{"class": "shell", "summary": "git"}]
+    assert got["last_tool_class"] == "shell"
+    explicit_empty = fly_runner.delivery_result_from_record({
+        "final_message": "", "last_tools": [], "probe_report": record["probe_report"]})
+    assert explicit_empty["final_message"] == ""
+    assert explicit_empty["last_tools"] == []
+
+
 def test_operator_delivery_notice_includes_bounded_stop_facts():
     import build_delivery
     result = skill_runner.SkillResult(
