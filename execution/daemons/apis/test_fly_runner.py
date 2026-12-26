@@ -3706,6 +3706,47 @@ def test_complete_output_is_not_flagged(fly_env):
     assert out == b"all\n" and job.stdout_truncated is False
 
 
+def test_short_success_with_machine_file_links_warns(fly_env):
+    report = "/dev/shm/ateles-home-fly-example/report.md"
+    audit = "/dev/shm/ateles-home-fly-example/audit.md"
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": f"[Report]({report})\n[Audit]({audit})\n",
+        "stderr_tail": "git clone unavailable: network disabled\n",
+    })
+    job = _job()
+    rc, _, _ = asyncio.run(executor.run(job))
+    assert rc == 0
+    assert job.deliverable_may_be_lost == [report, audit]
+    assert "git clone unavailable" in job.missing_deliverable_tool_note
+
+
+def test_long_report_with_machine_path_does_not_warn(fly_env):
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": "A" * 3000 + "\n/tmp/example.md\n",
+    })
+    job = _job()
+    asyncio.run(executor.run(job))
+    assert job.deliverable_may_be_lost == []
+
+
+def test_seam_notes_short_machine_link_and_keeps_success(fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    notes = []
+    monkeypatch.setattr(skill_runner, "_append_fly_deliverable_note",
+                        lambda task_id, note: notes.append((task_id, note)) or True)
+    executor, _, _ = make_executor(FakeFly(), record={
+        "exit_code": 0, "stdout": "[Report](/tmp/report.md)\n",
+        "stderr_tail": "network unavailable\n",
+    })
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(runner="fly", repository="owner/repo", github_token="",
+                       task_entity_id="ent_task")
+    assert result.ok is True
+    assert result.deliverable_may_be_lost == ["/tmp/report.md"]
+    assert len(notes) == 1 and "network unavailable" in notes[0][1]
+
+
 def test_seam_surfaces_truncation_on_the_result_and_harness_event(fly_env, seam, monkeypatch):
     spawned, fake_exec = seam
     events = []

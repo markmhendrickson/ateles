@@ -71,6 +71,12 @@ def test_a_fly_job_carries_the_short_set_and_not_the_full_block(fly_env):
         assert rule["source_policy_id"] in job.system_prompt
 
 
+def test_cloud_rule_says_final_message_must_carry_deliverable(fly_env):
+    job = _build(_claude_cmd("role prompt\n\n" + FULL_BLOCK))
+    assert "Only the final message text survives the job" in job.system_prompt
+    assert "full deliverable" in job.system_prompt
+
+
 def test_the_shipped_files_carry_only_the_short_set(fly_env):
     job = _build(_claude_cmd("role prompt\n\n" + FULL_BLOCK))
     files = {f["guest_path"]: base64.b64decode(f["raw_value"])
