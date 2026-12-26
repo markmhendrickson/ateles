@@ -94,6 +94,14 @@ def describe(key: str, entry: dict) -> str:
         f"recorded:  {_iso(entry.get('recorded_at'))}"
     )
     target = entry.get("existing_pr")
+    final = entry.get("final_message")
+    if isinstance(final, str) and final:
+        text += "\nagent final: " + final[:600]
+    tools = entry.get("last_tools")
+    if isinstance(tools, list):
+        for item in tools[:10]:
+            if isinstance(item, dict) and isinstance(item.get("class"), str) and isinstance(item.get("summary"), str):
+                text += f"\nlast tool: {item['class']} {item['summary']}"
     if isinstance(target, dict):
         text += (
             f"\nadmitted PR: #{target.get('pr_number') or 'not reported'}"

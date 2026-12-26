@@ -516,6 +516,15 @@ def test_failed_delivery_diagnostics_are_fixed_vocabulary():
     assert fallback["stop_commit_count"] == 3 and fallback["cli_exit_state"] == "exited_nonzero:2"
 
 
+def test_delivery_diagnostics_survive_declared_record_field_fallback():
+    got = fly_runner.delivery_result_from_record({"delivery_status": "no_changes",
+        "probe_report": json.dumps({"delivery_diagnostics": {"final_message": "Already done.",
+            "last_tools": [{"class": "shell", "summary": "git"}]}})})
+    assert got["final_message"] == "Already done."
+    assert got["last_tools"] == [{"class": "shell", "summary": "git"}]
+    assert got["last_tool_class"] == "shell"
+
+
 def test_operator_delivery_notice_includes_bounded_stop_facts():
     import build_delivery
     result = skill_runner.SkillResult(
@@ -525,6 +534,17 @@ def test_operator_delivery_notice_includes_bounded_stop_facts():
         fly_last_tool_class="unknown")
     text = build_delivery.fly_delivery_summary(result)
     assert "elapsed_ms=1200; cli=exited_nonzero:1; commits=2; last_tool=unknown" in text
+
+
+def test_operator_delivery_notice_includes_final_message_and_last_tools():
+    import build_delivery
+    result = skill_runner.SkillResult("cicada", False, 0, "", "",
+        fly_delivery_status="no_changes", fly_final_message="Already done. " + "x" * 700,
+        fly_last_tools=[{"class": "shell", "summary": "git"}])
+    text = build_delivery.fly_delivery_summary(result)
+    assert "Agent final message: Already done." in text
+    assert "Last tools: shell git" in text
+    assert "x" * 601 not in text
 
 
 def test_operator_delivery_notice_never_carries_the_agents_output():
