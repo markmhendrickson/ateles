@@ -306,22 +306,90 @@ class GateDecision:
     # obtained ahead of the gate (apis producer_confidence, ateles#1142). Lets a
     # producer score be told apart from an estimate on the record.
     confidence_source: str = ""
+    # A prior ruling may suppress another planning hold. It never grants the
+    # external effect or changes the action to AUTO_EXECUTE.
+    planning_hold_satisfied: bool = False
+    ruling_outcome: str = ""
+    ruling_reason: str = ""
 
     @property
     def may_auto_execute(self) -> bool:
-        """True only for an AUTO_EXECUTE decision that is not never-tier.
-
-        The blast-radius clause is redundant against `evaluate_gate`, which
-        short-circuits NEVER before it can produce AUTO_EXECUTE. It is kept as
-        a belt-and-braces check on the value callers actually branch on, so a
-        hand-constructed or future-refactored GateDecision cannot present a
-        never-auto-executable action as dispatchable (ateles#715).
-        """
+        """Only an AUTO_EXECUTE decision outside the never tier can dispatch."""
         return (
             self.action == GateAction.AUTO_EXECUTE
             and self.blast_radius != BlastRadius.NEVER
         )
 
+
+@dataclass(frozen=True)
+class OperatorRuling:
+    """A ruling extracted from an authenticated checkpoint resolution."""
+
+    task_entity_id: str
+    action_type: str
+    task_revision: str
+    expires_at: str
+    permission_scope: str
+    observation_id: str
+
+
+@dataclass(frozen=True)
+class RulingMatch:
+    outcome: str
+    reason: str
+
+
+def match_operator_ruling(
+    task_entity_id: str,
+    action_type: str,
+    task_revision: str,
+    rulings: list[OperatorRuling] | None,
+    *,
+    now: datetime | None = None,
+) -> RulingMatch:
+    """Match a trusted ruling on exact task, action, revision, scope and time.
+
+    ``None`` means the complete evidence set could not be read. A malformed
+    row makes the whole set unknown, even if another row appears to match.
+    This function never inspects task prose or grants execution permission.
+    """
+    if not isinstance(rulings, list):
+        return RulingMatch("refused", "operator ruling list unreadable")
+    if not all(isinstance(value, str) and value for value in (
+        task_entity_id, action_type, task_revision
+    )):
+        return RulingMatch("refused", "task, action or revision missing")
+    instant = now or datetime.now(timezone.utc)
+    if instant.tzinfo is None:
+        return RulingMatch("refused", "comparison time has no timezone")
+    matched = False
+    for ruling in rulings:
+        if not isinstance(ruling, OperatorRuling):
+            return RulingMatch("refused", "operator ruling record malformed")
+        if not all(isinstance(value, str) and value for value in (
+            ruling.task_entity_id, ruling.action_type, ruling.task_revision,
+            ruling.expires_at, ruling.permission_scope, ruling.observation_id,
+        )):
+            return RulingMatch("refused", "operator ruling field missing")
+        if ruling.permission_scope not in {"prepare", "external_effect"}:
+            return RulingMatch("refused", "operator ruling scope unrecognized")
+        try:
+            expires = datetime.fromisoformat(ruling.expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return RulingMatch("refused", "operator ruling expiry malformed")
+        if expires.tzinfo is None:
+            return RulingMatch("refused", "operator ruling expiry has no timezone")
+        if (
+            ruling.task_entity_id == task_entity_id
+            and ruling.action_type == action_type
+            and ruling.task_revision == task_revision
+            and ruling.permission_scope == "prepare"
+            and expires > instant
+        ):
+            matched = True
+    if matched:
+        return RulingMatch("matched", "authenticated preparation ruling matches")
+    return RulingMatch("not_matched", "no applicable unexpired preparation ruling")
 
 def _canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
@@ -655,7 +723,7 @@ def resolve_policy_for_agent(
     return load_policy(DEFAULT_POLICY_ID)
 
 
-def evaluate_gate(
+def _evaluate_gate_matrix(
     *,
     confidence: float,
     action_type: str | None,
@@ -776,6 +844,40 @@ def evaluate_gate(
     )
 
 
+def evaluate_gate(
+    *,
+    confidence: float,
+    action_type: str | None,
+    policy: ExecutionPolicy,
+    successful_recurrences: int = 0,
+    confidence_unscored: bool = False,
+    task: dict | None = None,
+    task_revision: str | None = None,
+    operator_rulings: list[OperatorRuling] | None = None,
+    now: datetime | None = None,
+) -> GateDecision:
+    """Evaluate the action, then check whether its planning hold was ruled on."""
+    decision = _evaluate_gate_matrix(
+        confidence=confidence,
+        action_type=action_type,
+        policy=policy,
+        successful_recurrences=successful_recurrences,
+        confidence_unscored=confidence_unscored,
+    )
+    if task is None:
+        return decision
+    result = match_operator_ruling(
+        task.get("entity_id"), action_type, task_revision,
+        operator_rulings, now=now,
+    )
+    decision.ruling_reason = result.reason
+    decision.ruling_outcome = result.outcome
+    decision.planning_hold_satisfied = (
+        result.outcome == "matched" and decision.action != GateAction.AUTO_EXECUTE
+    )
+    return decision
+
+
 CHECKPOINT_AUTHORIZATION_VERSION = 2
 _TRUSTED_AAUTH_TIERS = frozenset({"software", "operator_attested", "hardware"})
 CHECKPOINT_REQUIRED_APPROVER_SUB = os.environ.get(
@@ -892,7 +994,7 @@ def read_authenticated_checkpoint_authorization(
                 if observations is not None
                 else _fetch_entity_observations(checkpoint_id)
             )
-            if item.get("id") == observation_id
+            if isinstance(item, dict) and item.get("id") == observation_id
         ),
         None,
     )
@@ -1113,6 +1215,7 @@ def _read_authenticated_field_observation(
     required_approver_sub: str,
     required_approver_jkt: str,
     expected_user_id: str,
+    observations: list[dict] | None = None,
 ) -> dict | None:
     """Shared provenance verifier behind every authenticated field read.
 
@@ -1146,8 +1249,11 @@ def _read_authenticated_field_observation(
     observation = next(
         (
             item
-            for item in _fetch_entity_observations(entity_id)
-            if item.get("id") == observation_id
+            for item in (
+                observations if observations is not None
+                else _fetch_entity_observations(entity_id)
+            )
+            if isinstance(item, dict) and item.get("id") == observation_id
         ),
         None,
     )
@@ -1188,6 +1294,7 @@ def read_authenticated_checkpoint_resolution(
     required_approver_jkt: str,
     expected_user_id: str,
     expected_resolution: str = "approved",
+    observations: list[dict] | None = None,
 ) -> dict | None:
     """Read a resolution only from its authenticated principal observation.
 
@@ -1209,11 +1316,98 @@ def read_authenticated_checkpoint_resolution(
         required_approver_sub=required_approver_sub,
         required_approver_jkt=required_approver_jkt,
         expected_user_id=expected_user_id,
+        observations=observations,
     )
     if verified is None:
         return None
     verified.pop("observation_fields", None)
     return verified
+
+
+def operator_rulings_for_task(task_entity_id: str) -> list[OperatorRuling] | None:
+    """Read complete checkpoint evidence and extract preparation rulings.
+
+    A failed or partial listing, an unreadable approval history, or any
+    unauthenticated approved row makes the entire evidence set unknown.
+    Ordinary pending checkpoints are not rulings.
+    """
+    rows = checkpoints_for_task(task_entity_id, strict=True)
+    if not isinstance(rows, list):
+        return None
+    rulings: list[OperatorRuling] = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("snapshot"), dict):
+            return None
+        snapshot = _snapshot_of(row)
+        if not isinstance(snapshot, dict):
+            return None
+        if snapshot.get("task_entity_id") != task_entity_id:
+            return None
+        status = snapshot.get("status")
+        if not isinstance(status, str):
+            return None
+        if status in {
+            CHECKPOINT_AWAITING_OPERATOR,
+            CHECKPOINT_APPROVED_NO_RELEASE,
+            CHECKPOINT_REQUIRES_FRESH_APPROVAL,
+            "rejected", "reject", "declined", "denied",
+        }:
+            continue
+        if read_checkpoint_resolution(snapshot) != "approved":
+            return None
+        checkpoint_id = row.get("entity_id") or row.get("id")
+        if not isinstance(checkpoint_id, str) or not checkpoint_id:
+            return None
+        observations = fetch_entity_observations_strict(checkpoint_id)
+        if not isinstance(observations, list):
+            return None
+        authority = read_authenticated_checkpoint_authorization(
+            checkpoint_id, row, observations=observations,
+        )
+        if not isinstance(authority, dict):
+            return None
+        scope, _reason = classify_checkpoint_effect_scope_with_reason(
+            row, authority, observations,
+        )
+        if scope != SCOPE_ORDINARY:
+            return None
+        resolution = read_authenticated_checkpoint_resolution(
+            checkpoint_id, row,
+            required_approver_sub=authority.get("required_approver_sub", ""),
+            required_approver_jkt=authority.get("required_approver_jkt", ""),
+            expected_user_id=authority.get("user_id", ""),
+            observations=observations,
+        )
+        if not isinstance(resolution, dict):
+            return None
+        observation_id = resolution["observation_id"]
+        observation = next(
+            (item for item in observations
+             if isinstance(item, dict) and item.get("id") == observation_id),
+            None,
+        )
+        fields = observation.get("fields") if isinstance(observation, dict) else None
+        provenance = row.get("provenance")
+        if (
+            not isinstance(fields, dict)
+            or not isinstance(provenance, dict)
+            or any(provenance.get(field) != observation_id for field in (
+                "permission_scope", "expires_at"
+            ))
+            or any(snapshot.get(field) != fields.get(field) for field in (
+                "permission_scope", "expires_at"
+            ))
+        ):
+            return None
+        rulings.append(OperatorRuling(
+            task_entity_id=authority.get("task_entity_id"),
+            action_type=authority.get("action_type"),
+            task_revision=authority.get("task_revision"),
+            expires_at=fields.get("expires_at"),
+            permission_scope=fields.get("permission_scope"),
+            observation_id=observation_id,
+        ))
+    return rulings
 
 
 def read_authenticated_field_value(

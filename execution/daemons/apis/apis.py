@@ -279,6 +279,7 @@ from lib.daemon_runtime.action_type import (  # noqa: E402
 from lib.daemon_runtime.gating import (  # noqa: E402
     _snapshot_with_tenant,
     ExecutionPolicy,
+    RulingMatch,
     checkpoint_already_dispatched,
     checkpoint_effect_scope_with_reason,
     checkpoint_scope_permits_ordinary_effects,
@@ -286,6 +287,8 @@ from lib.daemon_runtime.gating import (  # noqa: E402
     close_checkpoint_without_release,
     entity_record_digest,
     execution_policy_revision,
+    match_operator_ruling,
+    operator_rulings_for_task,
     fetch_checkpoint_record,
     fetch_entity_observations_strict,
     fetch_entity_user_id,
@@ -703,7 +706,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -4854,6 +4856,37 @@ async def _dispatch_task(
             decision = dataclasses.replace(
                 decision, reason=f"{decision.reason}; {resolved_action.note}"
             )
+        if decision.action != GateAction.AUTO_EXECUTE:
+            # A matching authenticated preparation ruling suppresses only a
+            # second planning hold. The task is still not dispatched: an
+            # external effect needs its own release authority at the take.
+            # Recovery must not inspect this task during the evidence reads:
+            # otherwise its own task read can be re-entered by the gate read.
+            with _gate_hold_proving(entity_id):
+                rulings = operator_rulings_for_task(entity_id)
+                if isinstance(rulings, list) and not rulings:
+                    # No candidate requires a revision comparison.
+                    ruling_check = RulingMatch(
+                        "not_matched", "no applicable unexpired preparation ruling"
+                    )
+                elif rulings is None:
+                    ruling_check = RulingMatch("refused", "operator ruling list unreadable")
+                else:
+                    ruling_task = fetch_task_record(entity_id)
+                    ruling_check = match_operator_ruling(
+                        ruling_task.get("entity_id") if isinstance(ruling_task, dict) else None,
+                        action_type,
+                        entity_record_digest(ruling_task) if isinstance(ruling_task, dict) else "",
+                        rulings,
+                    )
+            decision.planning_hold_satisfied = ruling_check.outcome == "matched"
+            decision.ruling_outcome = ruling_check.outcome
+            decision.ruling_reason = ruling_check.reason
+            if ruling_check.outcome == "refused":
+                log.warning(
+                    "[%s] task %s: preparation ruling unknown: %s",
+                    DAEMON_NAME, entity_id, ruling_check.reason,
+                )
         log.info(
             f"[{DAEMON_NAME}] gate: task={entity_id} → {skill} "
             f"action={action_type} ({resolved_action.source}) "
@@ -4863,6 +4896,14 @@ async def _dispatch_task(
             f"→ {decision.action.value} ({decision.reason})"
         )
         if decision.action != GateAction.AUTO_EXECUTE:
+            if decision.planning_hold_satisfied:
+                log.info(
+                    "[%s] task %s has an applicable preparation ruling; "
+                    "no duplicate planning hold or external effect",
+                    DAEMON_NAME, entity_id,
+                )
+                job.finished(f"task {entity_id} planning hold already ruled on")
+                return
             # Freeze the task before creating the authority the operator will
             # approve.  The authenticated checkpoint binds the complete
             # read-back record after this hold lands; creating it first would
