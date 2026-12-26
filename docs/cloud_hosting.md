@@ -56,6 +56,8 @@ unknown; this generic guide cannot supply them.
 | [`execution/daemons/apis/fly_runner.py`](../execution/daemons/apis/fly_runner.py) | Eligibility, Fly API lifecycle, login queues, budget ledger and result collection. |
 | [`execution/daemons/apis/dispatch_role.py`](../execution/daemons/apis/dispatch_role.py) | Existing role-dispatch CLI, including `--runner fly`, `--provider` and `--repository`. |
 
+Runner machines use 4 GB of memory because builds were killed at 2 GB.
+
 An image build must use the runner Dockerfile and its adjacent
 `Dockerfile.dockerignore`. After the instance binding and build authority are
 verified, the existing build-only invocation can be parameterized from that
