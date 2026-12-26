@@ -42,6 +42,8 @@ class IdleStopGateTests(unittest.TestCase):
         seen = []
         def query(owner, base, bearer):
             seen.append(owner)
+            if isinstance(rows, Exception):
+                raise rows
             return rows
         out = io.StringIO()
         with patch.object(gate, "read_hook_input", return_value={"session_id": "session-one", **(event or {})}), \
@@ -58,16 +60,35 @@ class IdleStopGateTests(unittest.TestCase):
         self.assertIn("Move the review", json.loads(out)["reason"])
         self.assertEqual(self.run_gate([task()], {"stop_hook_active": True})[0], 0)
 
-    def test_blocker_card_watcher_and_held_tasks_pass(self):
+    def test_recorded_blocker_and_held_tasks_pass(self):
         for changes in (
             {"blocked_reason": "Waiting on source"},
-            {"decision_request": "ent_card1"},
-            {"notes": "watcher_id: ent_watch1"},
             *({"status": status} for status in (
                 "awaiting_approval", "approved", "queued", "executing")),
         ):
             with self.subTest(changes=changes):
                 self.assertEqual(self.run_gate([task(**changes)])[0], 0)
+
+    def test_unverified_card_and_watcher_do_not_exempt_task(self):
+        for changes in ({"decision_request": "ent_card1"},
+                        {"notes": "watcher_id: ent_watch1"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_gate([task(**changes)])[0], 2)
+
+    def test_malformed_row_refuses_stop_even_with_movable_task(self):
+        code, _, out = self.run_gate([{"entity_id": "bad"}, task()])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown", json.loads(out)["reason"].lower())
+
+    def test_owner_mismatch_refuses_stop(self):
+        code, _, out = self.run_gate([task(assigned_to="Other lead session")])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown", json.loads(out)["reason"].lower())
+
+    def test_incomplete_query_refuses_stop(self):
+        code, _, out = self.run_gate(ValueError("task read incomplete"))
+        self.assertEqual(code, 2)
+        self.assertIn("unknown", json.loads(out)["reason"].lower())
 
     def test_desk_coordinator_and_nonlead_pass(self):
         for role in ("Decisions desk", "Swarm coordinator", "Payments worker"):
@@ -79,11 +100,11 @@ class IdleStopGateTests(unittest.TestCase):
         self.role_record(session_id="another-session")
         self.assertEqual(self.run_gate([task()])[:2], (0, []))
 
-    def test_errors_and_missing_configuration_pass(self):
+    def test_errors_refuse_stop_and_missing_configuration_passes(self):
         with patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
              patch.object(gate, "neotoma_credentials", return_value=("https://example.test", "opaque-value")), \
              patch.object(gate, "query_owned_tasks", side_effect=OSError("offline")):
-            self.assertEqual(gate.main(), 0)
+            self.assertEqual(gate.main(), 2)
         with patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
              patch.object(gate, "neotoma_credentials", return_value=("", "")):
             self.assertEqual(gate.main(), 0)
@@ -120,10 +141,12 @@ class IdleStopGateTests(unittest.TestCase):
         self.assertEqual(body["snapshot_filters"]["assigned_to"],
                          {"op": "eq", "value": "Payments lead session"})
         self.assertEqual(body["snapshot_filters"]["status"]["op"], "in")
+        self.assertEqual(body["snapshot_filters"]["status"]["value"],
+                         ["in_progress", "pending"])
         self.assertLessEqual(body["limit"], 25)
         self.assertEqual(captured["timeout"], 5)
 
-    def test_incomplete_read_fails_open(self):
+    def test_incomplete_read_raises(self):
         class Response:
             def __enter__(self):
                 return self
@@ -136,6 +159,74 @@ class IdleStopGateTests(unittest.TestCase):
                 return Response()
         with patch.object(gate.urllib.request, "build_opener", return_value=Opener()):
             with self.assertRaises(ValueError):
+                gate.query_owned_tasks("Payments lead session", "https://example.test", "opaque-value")
+
+    def test_exactly_25_rows_are_checked(self):
+        rows = [task(title=f"Review {i}") for i in range(25)]
+        for i, row in enumerate(rows):
+            row["entity_id"] = f"ent_task{i}"
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return json.dumps({"entities": rows, "total": 25}).encode()
+        class Opener:
+            def open(self, req, timeout):
+                return Response()
+        out = io.StringIO()
+        with patch.object(gate.urllib.request, "build_opener", return_value=Opener()), \
+             patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+             patch.object(gate, "neotoma_credentials", return_value=("https://example.test", "opaque-value")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main()
+        self.assertEqual(code, 2)
+        self.assertIn("Review 0", json.loads(out.getvalue())["reason"])
+
+    def test_more_than_25_rows_continue_to_movable_task(self):
+        rows = [task(blocked_reason="held") for _ in range(25)] + [task(title="Next review")]
+        for i, row in enumerate(rows):
+            row["entity_id"] = f"ent_task{i}"
+        offsets = []
+        class Response:
+            def __init__(self, offset):
+                self.offset = offset
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return json.dumps({"entities": rows[self.offset:self.offset + 25],
+                                   "total": len(rows), "offset": self.offset}).encode()
+        class Opener:
+            def open(self, req, timeout):
+                offset = json.loads(req.data).get("offset", 0)
+                offsets.append(offset)
+                return Response(offset)
+        out = io.StringIO()
+        with patch.object(gate.urllib.request, "build_opener", return_value=Opener()), \
+             patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+             patch.object(gate, "neotoma_credentials", return_value=("https://example.test", "opaque-value")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main()
+        self.assertEqual(offsets, [0, 25])
+        self.assertEqual(code, 2)
+        self.assertIn("Next review", json.loads(out.getvalue())["reason"])
+
+    def test_over_budget_read_refuses_stop(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                return json.dumps({"entities": [task()], "total": 101}).encode()
+        class Opener:
+            def open(self, req, timeout):
+                return Response()
+        with patch.object(gate.urllib.request, "build_opener", return_value=Opener()):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
                 gate.query_owned_tasks("Payments lead session", "https://example.test", "opaque-value")
 
 

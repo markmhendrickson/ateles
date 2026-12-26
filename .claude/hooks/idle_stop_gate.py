@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stop once when a lead or desk still owns movable work in Neotoma.
 
-Only an exact local assigned-role record can activate this gate. Reads are
-bounded and fail open on missing configuration, transport errors, or unclear
-results. The Stop retry is always allowed.
+Only an exact local assigned-role record can activate this gate. Task reads
+are bounded; once activated, an unclear read refuses Stop. The Stop retry is
+always allowed.
 """
 
 import json
@@ -20,8 +20,8 @@ read_hook_input = si.read_hook_input
 neotoma_credentials = si.neotoma_credentials
 
 _LIMIT = 25
+_MAX_ROWS = 100
 _ROLE = re.compile(r"^([A-Za-z][A-Za-z ]{0,55} (?:lead|desk))(?=$|\s*[-—:;,])", re.I)
-_WATCH = re.compile(r"\bwatch(?:er)?[ _-]?id\s*[:=]\s*[A-Za-z0-9_-]+", re.I)
 _HELD = {"awaiting_approval", "approved", "queued", "executing"}
 _OPEN = {"pending", "in_progress"}
 
@@ -47,24 +47,42 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
             "status": {"op": "in", "value": sorted(_OPEN)},
         },
     }
-    req = urllib.request.Request(
-        base.rstrip("/") + "/entities/query",
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
-    )
     # The shared integrity helper uses this same redirect refusal for outbound
     # authenticated requests. A redirect must never forward Authorization.
     opener = urllib.request.build_opener(si._NoRedirectHandler)
-    with opener.open(req, timeout=5) as response:
-        data = json.loads(response.read(256_000))
-    if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
-        raise ValueError("unreadable task response")
-    rows = data["entities"]
-    total = data.get("total")
-    if not isinstance(total, int) or total != len(rows) or len(rows) >= _LIMIT:
-        raise ValueError("task read incomplete")
-    return rows
+    rows = []
+    expected_total = None
+    while True:
+        body["offset"] = len(rows)
+        req = urllib.request.Request(
+            base.rstrip("/") + "/entities/query",
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=5) as response:
+            data = json.loads(response.read(256_000))
+        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+            raise ValueError("unreadable task response")
+        page = data["entities"]
+        total = data.get("total")
+        if (type(total) is not int or total < 0 or total > _MAX_ROWS
+                or (expected_total is not None and total != expected_total)
+                or data.get("offset", len(rows)) != len(rows)
+                or (rows and "offset" not in data)
+                or len(page) != min(_LIMIT, total - len(rows))):
+            raise ValueError("task read incomplete")
+        prior_ids = {row["entity_id"] for row in rows}
+        page_ids = [row.get("entity_id") for row in page if isinstance(row, dict)]
+        if (len(page_ids) != len(page)
+                or any(not isinstance(identifier, str) or not identifier for identifier in page_ids)
+                or len(set(page_ids)) != len(page_ids)
+                or any(identifier in prior_ids for identifier in page_ids)):
+            raise ValueError("task read contains an unreadable or repeated row")
+        expected_total = total
+        rows.extend(page)
+        if len(rows) == total:
+            return rows
 
 
 def _movable(row: dict, owner: str) -> bool:
@@ -73,20 +91,29 @@ def _movable(row: dict, owner: str) -> bool:
     snap = row.get("snapshot")
     if not isinstance(snap, dict):
         raise ValueError("unreadable task snapshot")
+    if "snapshot" in snap and not isinstance(snap["snapshot"], dict):
+        raise ValueError("unreadable nested task snapshot")
     if isinstance(snap.get("snapshot"), dict):
         snap = snap["snapshot"]
-    if snap.get("assigned_to") != owner or snap.get("status") in _HELD:
+    if not isinstance(snap.get("assigned_to"), str) or not isinstance(snap.get("status"), str):
+        raise ValueError("unreadable task state")
+    if snap.get("assigned_to") != owner:
+        raise ValueError("task owner differs from filtered owner")
+    if snap.get("status") in _HELD:
         return False
     if snap.get("status") not in _OPEN:
-        return False
+        raise ValueError("unrecognized task state")
+    if snap.get("blocked_reason") is not None and not isinstance(snap["blocked_reason"], str):
+        raise ValueError("unreadable task blocker")
     if isinstance(snap.get("blocked_reason"), str) and snap["blocked_reason"].strip():
         return False
-    if snap.get("decision_request"):
-        return False
-    notes = snap.get("notes")
-    if isinstance(notes, str) and _WATCH.search(notes):
-        return False
     return True
+
+
+def _block(reason: str) -> int:
+    print(json.dumps({"decision": "block", "reason": reason}))
+    sys.stderr.write(reason + "\n")
+    return 2
 
 
 def main() -> int:
@@ -103,6 +130,9 @@ def main() -> int:
         base, bearer = neotoma_credentials()
         if not base or not bearer or si.credentials_have_control_char(base, bearer):
             return 0
+    except Exception:  # noqa: BLE001 — no authenticated role or endpoint was established
+        return 0
+    try:
         rows = query_owned_tasks(owner, base, bearer)
         pending = [row for row in rows if _movable(row, owner)]
         if not pending:
@@ -118,11 +148,9 @@ def main() -> int:
             "Owned tasks still need movement: " + "; ".join(labels)
             + ". Move them now or record the blocker on each task before ending the turn."
         )
-        print(json.dumps({"decision": "block", "reason": reason}))
-        sys.stderr.write(reason + "\n")
-        return 2
-    except Exception:  # noqa: BLE001 — any uncertainty must permit Stop
-        return 0
+        return _block(reason)
+    except Exception:  # noqa: BLE001 — an activated gate cannot trust an uncertain read
+        return _block("Owned task state is unknown; cannot permit Stop until the read succeeds.")
 
 
 if __name__ == "__main__":
