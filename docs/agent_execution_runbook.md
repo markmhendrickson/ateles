@@ -425,6 +425,15 @@ what opts a role in.
 
 ### Cause codes (`[ARTIFACT_GATE] <code> role=… kind=…`)
 
+Apis task status compatibility: `todo` (case insensitive, with surrounding
+whitespace ignored) is a not-started spelling of `pending`; it can enter the
+normal routing and gate path, including the reconciliation sweep. `in_progress`
+is recognized as parked work already in someone's hands. Apis leaves it as
+filed on direct dispatch and excludes it from both sweeps; it is not an
+`executing` run and has no watchdog lease or retry semantics. Other unknown
+words, including `wip`, and explicit empty or whitespace-only status values
+are held and reported as unrecognized. An absent status remains a new task.
+
 Two task statuses, two very different consequences:
 
 * **FAILED is re-run automatically.** `TaskWatchdog.classify("failed")` returns

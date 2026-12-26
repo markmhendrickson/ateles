@@ -120,6 +120,21 @@ def test_absent_status_counts_as_pending(monkeypatch):
     assert calls == [("ent_legacy", "reconcile")]
 
 
+@pytest.mark.parametrize("status,expected", [
+    ("todo", True), ("TODO", True), (" ToDo ", True),
+    ("in_progress", False), ("IN_PROGRESS", False), (" In_Progress ", False),
+])
+def test_alias_sweep_eligibility(monkeypatch, status, expected):
+    rec = tr.TaskReconciler()
+    monkeypatch.setattr(tr, "_query_tasks", _one_page([
+        ("ent_alias", {"status": status, "updated_at": tr._iso_ago(_OLD)}),
+    ]))
+    calls, dispatch_fn = _recorder()
+    counts = asyncio.run(rec.sweep(dispatch_fn))
+    assert calls == ([("ent_alias", "reconcile")] if expected else [])
+    assert counts["dispatched"] == int(expected)
+
+
 # ── 2. in-flight work is NOT double-dispatched ───────────────────────────────
 
 
