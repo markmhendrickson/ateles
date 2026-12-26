@@ -122,6 +122,24 @@ def test_pending_owned_task_is_still_gated_as_today(world):
     assert len(world["briefs"]) == 1
 
 
+@pytest.mark.parametrize("status", ["todo", "TODO", " ToDo "])
+def test_todo_routes_and_reaches_gate_like_pending(world, status):
+    _run(_owned(status=status, action_type="payment"))
+    assert [s for _i, s, _r in world["statuses"]] == [
+        TaskStatus.ROUTED, TaskStatus.AWAITING_APPROVAL,
+    ]
+    assert len(world["briefs"]) == 1
+
+
+@pytest.mark.parametrize("status", ["in_progress", "IN_PROGRESS", " In_Progress "])
+@pytest.mark.parametrize("trigger,override", [("created", False),
+                                              ("watchdog_retry", False),
+                                              ("approved", True)])
+def test_in_progress_is_parked_before_routing_or_gate(world, status, trigger, override):
+    notifier = _run(_owned(status=status), trigger=trigger, override=override)
+    _nothing_happened(world, notifier)
+
+
 @pytest.mark.parametrize("status", ["done", "completed"])
 def test_terminal_guard_unchanged(world, status):
     notifier = _run(_owned(status=status))

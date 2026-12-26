@@ -52,9 +52,10 @@ class TaskStatus(str, Enum):
     """Canonical task lifecycle vocabulary.
 
     Values that already existed in prod data (pending, done, blocked, declined,
-    superseded) keep their spelling so this layers onto live tasks without a
-    migration; the new states (routed, executing, verified, failed,
+    superseded, in_progress) keep their spelling so this layers onto live tasks
+    without a migration; the new states (routed, executing, verified, failed,
     awaiting_approval) name the transitions the dispatcher now makes explicit.
+    `todo` is a reader alias for pending; `in_progress` is recognized but parked.
     """
 
     PENDING = "pending"               # created, not yet routed
@@ -66,6 +67,7 @@ class TaskStatus(str, Enum):
     BLOCKED = "blocked"               # needs operator (retries exhausted / blocker)
     AWAITING_APPROVAL = "awaiting_approval"  # held at a gate checkpoint
     AWAITING_INPUT = "awaiting_input"  # parked: under-specified, needs operator context (readiness gate)
+    IN_PROGRESS = "in_progress"       # parked: work already in someone's hands; no automatic dispatch
     DECLINED = "declined"             # operator rejected
     SUPERSEDED = "superseded"         # replaced by another task
     BACKLOG = "backlog"               # kept, not dispatched until moved back to pending
@@ -86,10 +88,11 @@ class TaskStatus(str, Enum):
 # nobody mapped is indistinguishable from a status nobody has heard of, and the
 # unknown branch is the permissive one.
 #
-# Only synonyms for TERMINAL states are mapped. An active-state synonym would be
-# a convenience; a terminal-state synonym is a safety property, and this map is
-# deliberately limited to the values that carry the safety meaning.
+# Terminal synonyms preserve the no-reopen safety property. `todo` is the
+# observed not-started spelling of pending; normalizing it here keeps direct
+# dispatch and the reconciliation sweep on the same status decision.
 _STATUS_SYNONYMS: dict[str, str] = {
+    "todo": TaskStatus.PENDING.value,
     "completed": TaskStatus.DONE.value,
     "complete": TaskStatus.DONE.value,
     "finished": TaskStatus.DONE.value,
@@ -171,6 +174,8 @@ _TRANSITIONS: dict[str, frozenset[str]] = {
     TaskStatus.BACKLOG.value: frozenset(
         {TaskStatus.PENDING.value, TaskStatus.DECLINED.value, TaskStatus.SUPERSEDED.value}
     ),
+    # Work in another principal's hands is never an automatic retry origin.
+    TaskStatus.IN_PROGRESS.value: frozenset(),
     # Operator remediation reopens a blocked task for re-dispatch.
     TaskStatus.BLOCKED.value: frozenset(
         {TaskStatus.ROUTED.value, TaskStatus.DECLINED.value, TaskStatus.SUPERSEDED.value}

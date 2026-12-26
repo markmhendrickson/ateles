@@ -43,6 +43,14 @@ def test_handsoff_states():
         assert wd.classify("t", s, 99999) == tw.WatchdogAction.NONE
 
 
+@pytest.mark.parametrize("status", ["todo", "TODO", " ToDo ",
+                                    "in_progress", "IN_PROGRESS", " In_Progress "])
+def test_status_aliases_never_retry_as_stalled_runs(status):
+    wd = tw.TaskWatchdog(stall_seconds=1)
+    wd._state["t"] = tw._AttemptState(attempts=tw.MAX_ATTEMPTS)
+    assert wd.classify("t", status, 99999) == tw.WatchdogAction.NONE
+
+
 def test_verified_reconciles_instead_of_retrying():
     wd = tw.TaskWatchdog(stall_seconds=3600)
     assert wd.classify("t", "verified", 99999) == tw.WatchdogAction.RECONCILE

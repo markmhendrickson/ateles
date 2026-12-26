@@ -3442,8 +3442,8 @@ def _advance_correction_lifecycle(binding, status, *, clear_reason=False):
 
 # Statuses that mean "filed, nothing has happened to it yet". An allow-list: a
 # status the lifecycle does not know, or any started one (routed, executing,
-# failed, blocked, ...), keeps its normal dispatch path. `open` is what some
-# producers write for a new task.
+# failed, blocked, ...), keeps its normal dispatch path. `open` and `todo` are
+# producer spellings for a new task; `todo` normalizes to pending.
 _NOT_STARTED_STATUSES = frozenset({"", TaskStatus.PENDING.value, "open"})
 
 
@@ -3703,10 +3703,9 @@ def _unreadable_noowner_decision_fields(snapshot: dict) -> list[str]:
 # The status values a routing decision may rest on, derived (never copied) from
 # the lifecycle vocabulary: every `TaskStatus` value, matched after
 # `normalize_status`, which strips, lowercases and folds the terminal synonyms
-# the lifecycle module already maps ("completed" -> done, "cancelled" ->
-# declined, ...). Legacy policy: the only other accepted spelling is the
-# not-started legacy value `_NOT_STARTED_STATUSES` already maps ("open"), which
-# is read through that mapping exactly as before. An absent status (None) is a
+# the lifecycle module already maps ("completed" -> done, "todo" -> pending,
+# ...). The other accepted legacy spelling is `_NOT_STARTED_STATUSES`' "open".
+# An absent status (None) is a
 # newly filed task. Anything else -- an empty or whitespace-only string, or a
 # value nobody maps -- is UNKNOWN: the transition helper treats an unknown
 # origin as permissive, so it must never reach a routing write or the gate.
@@ -4149,6 +4148,16 @@ async def _dispatch_task(
         log.info(
             f"[{DAEMON_NAME}] task {entity_id!r} has a completed effect with "
             f"pending provenance (trigger={trigger}) — not dispatching"
+        )
+        return
+
+    # `in_progress` says another principal has the work, without asserting an
+    # Apis subprocess or lease. Leave it untouched on every entry, including
+    # a stale approval release, before any routing write or gate.
+    if normalize_status(guard_status) == TaskStatus.IN_PROGRESS.value:
+        log.info(
+            "[%s] task %s is already in progress (trigger=%s) — not dispatching",
+            DAEMON_NAME, entity_id, trigger,
         )
         return
 

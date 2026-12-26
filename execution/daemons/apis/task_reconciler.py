@@ -179,6 +179,7 @@ PAGES_PER_SWEEP = max(1, int(os.environ.get("APIS_RECONCILE_PAGES_PER_SWEEP", "5
 
 # Double-dispatch layer 1: the only statuses this sweep will act on. An absent
 # or empty status counts as pending — legacy rows predate the lifecycle field.
+# `todo` normalizes to pending in the lifecycle module; `in_progress` is parked.
 _SWEEPABLE = frozenset({TaskStatus.PENDING.value, ""})
 
 

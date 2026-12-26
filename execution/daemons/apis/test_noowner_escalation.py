@@ -1071,6 +1071,15 @@ def test_other_owners_still_block_and_page(_world, snapshot):
     assert _world["spawns"] == []
 
 
+@pytest.mark.parametrize("status", ["todo", "TODO", " ToDo "])
+def test_unowned_todo_uses_new_task_no_owner_path(_world, status):
+    n = _Notifier()
+    _dispatch_with({"title": "Something with no domain words", "status": status,
+                    "tags": []}, n)
+    assert [s for s, _r in _world["statuses"]] == [apis.TaskStatus.BLOCKED]
+    assert len(n.sent) == 1 and "unroutable" in n.sent[0]
+
+
 @pytest.mark.parametrize(
     "assignee",
     ["claude-theodore-lead", "codex-recordings-desk", "Claude finances lead",
@@ -1092,8 +1101,8 @@ def test_marker_or_role_word_alone_still_blocks(_world, assignee):
 
 # ── a snapshot read that raced the task's own write is not "no owner" ────────
 
-# Recognised lifecycle states only: an unrecognised one ("waiting",
-# "in_progress") is ownership-unknown, see the decision-field tests below.
+# Recognised lifecycle states only: an unrecognised one ("waiting") is
+# ownership-unknown, see the decision-field tests below.
 @pytest.mark.parametrize("status", ["routed", "executing", "blocked",
                                     "awaiting_approval", "pending"])
 def test_unroutable_task_preserves_existing_status_and_reason(_world, status):
@@ -1348,7 +1357,7 @@ def _assert_refused(writes, n, eid, phrase, *, expected_alert="ownership unknown
 
 
 @pytest.mark.parametrize("status", ["banana", "", " ", "queued!", "pending-ish",
-                                    "waiting", "in_progress"])
+                                    "waiting", "wip"])
 def test_unrecognised_status_holds_dispatch_and_never_routes(monkeypatch, status):
     writes = _refusal_harness(monkeypatch)
     n = _Notifier()

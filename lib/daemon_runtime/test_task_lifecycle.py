@@ -67,6 +67,21 @@ def test_guards():
     assert can_transition("PENDING", "Routed")             # case-insensitive
 
 
+@pytest.mark.parametrize("status", ["todo", "TODO", " ToDo "])
+def test_todo_is_pending_origin(status):
+    assert tl.normalize(status) == TaskStatus.PENDING.value
+    assert can_transition(status, "routed")
+    assert not can_transition(status, "done")
+
+
+@pytest.mark.parametrize("status", ["in_progress", "IN_PROGRESS", " In_Progress "])
+def test_in_progress_is_recognised_but_not_automatic_origin(status):
+    assert tl.normalize(status) == TaskStatus.IN_PROGRESS.value
+    assert not can_transition(status, "routed")
+    assert not can_transition(status, "awaiting_approval")
+    assert not tl.is_terminal(status)
+
+
 def test_retry_policy():
     assert backoff_seconds(1) < backoff_seconds(2) < backoff_seconds(3)
     assert backoff_seconds(99) <= tl._BACKOFF_CAP
