@@ -1,14 +1,17 @@
 """Effect tests for the coordinator's daily, read-only stall scan."""
 
 import importlib.util
+import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-
 MODULE = Path(__file__).with_name("daily_stall_scan.py")
 NOW = datetime(2026, 12, 26, 8, 0, tzinfo=timezone.utc)
+RECENT = "2026-12-26T07:00:00Z"
+OLD = "2026-12-15T00:00:00Z"
 
 
 @pytest.fixture
@@ -23,70 +26,187 @@ def row(ident, **fields):
     return {"entity_id": ident, "snapshot": fields}
 
 
-def test_owned_task_stall_and_fresh_observation(scan):
-    old = "2026-12-23T08:00:00Z"
-    fresh = "2026-12-26T07:00:00Z"
+def test_owned_tasks_are_windowed_and_unowned_are_counted(scan):
     tasks = [
-        {**row("ent_stalled", title="Stalled", priority="urgent", current_owner="cicada", status="in_progress"), "last_observation_at": old},
-        {**row("ent_fresh", title="Fresh", priority="high", current_owner="pavo", status="in_progress"), "last_observation_at": fresh},
+        {**row("ent_recent", priority="high", status="in_progress", owner="pavo"), "last_observation_at": RECENT},
+        {**row("ent_window", priority="urgent", status="open", owner="cicada"), "last_observation_at": "2026-12-23T08:00:00Z"},
+        {**row("ent_oldest", priority="high", status="open", owner="cicada"), "last_observation_at": "2026-12-01T08:00:00Z"},
+        {**row("ent_older", priority="high", status="open", owner="cicada"), "last_observation_at": OLD},
+        {**row("ent_unowned", priority="high", status="open"), "last_observation_at": OLD},
     ]
     findings = scan.scan_owned_tasks(tasks, NOW)
+    assert len(findings) == 3
+    assert any("ent_window" in line and "owner=cicada" in line for line in findings)
+    assert any("owner=cicada" in line and "count=2" in line and "ent_oldest" in line for line in findings)
+    assert any("owner=unknown" in line and "count=1" in line for line in findings)
+    assert all("ent_recent" not in line for line in findings)
+
+
+def test_held_approval_uses_only_recorded_task_or_goal_id(scan):
+    tasks = [row("ent_direct", status="held", owner="cicada"),
+             row("ent_goal_task", status="awaiting_approval", goal_id="ent_goal"),
+             row("ent_blocked", status="blocked", goal_id="ent_goal")]
+    findings = scan.scan_approved_holds(tasks, {"ent_direct", "ent_goal"})
+    assert len(findings) == 2
+    assert any("ent_direct" in line for line in findings)
+    assert any("ent_goal_task" in line for line in findings)
+    assert all("ent_blocked" not in line for line in findings)
+
+
+def test_prs_use_list_updated_at_and_skip_drafts(scan):
+    prs = [
+        {"number": 1, "user": {"login": "author"}, "updated_at": "2026-12-23T08:00:00Z", "draft": False},
+        {"number": 2, "user": {"login": "author"}, "updated_at": OLD, "draft": False},
+        {"number": 3, "user": {"login": "author"}, "updated_at": "2026-12-01T00:00:00Z", "draft": False},
+        {"number": 4, "user": {"login": "author"}, "updated_at": OLD, "draft": True},
+        {"number": 5, "user": {"login": "author"}, "updated_at": RECENT, "draft": False},
+    ]
+    findings = scan.scan_prs("owner/repo", prs, NOW)
+    assert len(findings) == 2
+    assert any("#1" in line and "owner=author" in line for line in findings)
+    assert any("owner=author" in line and "count=2" in line and "#3" in line for line in findings)
+    assert all("#4" not in line for line in findings)
+
+
+def test_receipts_report_outcomes_with_run_ids_and_validate_all_entries(scan):
+    receipts = {
+        "owner/repo#task:ent_task": {"status": "no_changes", "run_id": "fly-1", "task_id": "ent_task",
+                                     "recorded_at": NOW.timestamp() - 3600},
+        "older": {"status": "launching", "run_id": "fly-2", "recorded_at": NOW.timestamp() - 7 * 3600},
+        "fresh": {"status": "launching", "recorded_at": NOW.timestamp() - 3600},
+        "done": {"status": "opened", "recorded_at": NOW.timestamp() - 3600},
+    }
+    findings = scan.scan_fly_receipts(receipts, {"ent_task": row("ent_task", owner="cicada")}, NOW)
+    assert len(findings) == 2
+    assert any("ent_task" in line and "owner=cicada" in line for line in findings)
+    assert any("older" in line and "owner=ateles dev" in line for line in findings)
+    with pytest.raises(RuntimeError, match="status"):
+        scan.scan_fly_receipts({"bad": {"status": "unlisted", "recorded_at": NOW.timestamp()}}, {}, NOW)
+    with pytest.raises(RuntimeError, match="time"):
+        scan.scan_fly_receipts({"bad": {"status": "opened", "recorded_at": "bad"}}, {}, NOW)
+
+
+def test_old_receipts_have_one_summary_line(scan):
+    receipts = {str(i): {"status": status, "recorded_at": NOW.timestamp() - 9 * 86400}
+                for i, status in enumerate(("not_delivered", "push_failed", "pr_failed", "clone_failed", "unknown"))}
+    findings = scan.scan_fly_receipts(receipts, {}, NOW)
     assert len(findings) == 1
-    assert "ent_stalled" in findings[0] and "cicada" in findings[0]
+    assert "count=5" in findings[0]
 
 
-def test_held_step_inherits_goal_approval(scan):
-    tasks = [row("ent_step", title="Step", owner="cicada", status="awaiting_approval", goal_entity_id="ent_goal")]
-    goals = {"ent_goal": row("ent_goal", status="approved")}
-    findings = scan.scan_approved_holds(tasks, goals)
-    assert len(findings) == 1
-    assert "ent_step" in findings[0] and "cicada" in findings[0]
-
-
-def test_open_pr_without_review_or_push(scan):
-    prs = [{"number": 1916, "title": "Waiting", "user": {"login": "author"},
-            "created_at": "2026-12-15T00:00:00Z", "updated_at": "2026-12-15T00:00:00Z"}]
-    findings = scan.scan_prs("owner/repo", prs, lambda number: [],
-                            lambda number: "2026-12-15T00:00:00Z", NOW)
-    assert len(findings) == 1
-    assert "1916" in findings[0] and "author" in findings[0]
-    old_review = lambda number: [{"submitted_at": "2026-12-15T12:00:00Z"}]
-    assert len(scan.scan_prs("owner/repo", prs, old_review,
-                            lambda number: "2026-12-15T00:00:00Z", NOW)) == 1
-
-
-def test_empty_fly_build_without_run_record(scan):
-    receipts = {"owner/repo#42": {"status": "no_changes", "commit": "", "run_id": "", "owner": "cicada"}}
-    findings = scan.scan_fly_receipts(receipts)
-    assert len(findings) == 1
-    assert "owner/repo#42" in findings[0] and "cicada" in findings[0]
-
-
-def test_query_fails_closed_at_row_bound(scan):
-    reader = object.__new__(scan.NeotomaRead)
+def fake_server(scan, rows):
     calls = []
 
     def read(path, body):
+        assert path == "/entities/query"
         calls.append(body)
-        return {"entities": [row(f"ent_{body['offset'] + i}") for i in range(scan.PAGE)]}
+        assert body["limit"] == 200
+        assert body["offset"] <= 2000
+        selected = [item for item in rows[body["entity_type"]]
+                    if all((item["snapshot"].get(key) == rule["value"] if rule["op"] == "eq"
+                            else item["snapshot"].get(key) in rule["value"])
+                           for key, rule in body["snapshot_filters"].items())]
+        return {"entities": selected[body["offset"]:body["offset"] + body["limit"]], "total": len(selected)}
 
-    reader.read = read
-    with pytest.raises(RuntimeError, match="reached 500 rows"):
-        reader.query("task", {"priority": {"op": "eq", "value": "high"}})
-    assert len(calls) == 10
-    assert all(call["snapshot_filters"]["priority"]["value"] == "high" for call in calls)
+    scan.NeotomaRead.__init__ = lambda self: None
+    scan.NeotomaRead.read = lambda self, path, body=None: read(path, body)
+    return calls
+
+
+def test_large_scan_paginates_without_per_task_reads(scan, monkeypatch, tmp_path):
+    tasks = [{**row(f"ent_open_{i}", priority="high" if i < 1150 else "urgent",
+                   status="in_progress", owner="cicada"), "last_observation_at": RECENT}
+             for i in range(2300)]
+    tasks += [row(f"ent_held_{i}", status="held" if i < 950 else "awaiting_approval", owner="cicada",
+                  **({"goal_id": "ent_goal"} if i == 1 else {}))
+              for i in range(1900)]
+    briefs = [row(f"ent_brief_{i}", status="approved", task_entity_id="ent_held_0" if i == 0 else f"ent_absent_{i}",
+                  **({"goal_entity_id": "ent_goal"} if i == 1 else {}))
+              for i in range(1529)]
+    calls = fake_server(scan, {"task": tasks, "checkpoint_brief": briefs})  # vocab-ok: live record type
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"deliveries": {}}))
+    monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
+    monkeypatch.setattr(scan, "gh_pages", lambda path: [])
+    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
+    findings = scan.run(NOW)
+    assert any("ent_held_0" in line for line in findings)
+    assert any("ent_held_1" in line for line in findings)
+    assert len(calls) == 40
+
+
+def test_query_rejects_missing_total_short_page_and_duplicate_rows(scan):
+    reader = object.__new__(scan.NeotomaRead)
+    filters = {"priority": {"op": "eq", "value": "high"}}
+    reader.read = lambda path, body: {"entities": [], "total": 0}
+    assert reader.query("task", filters) == []
+    reader.read = lambda path, body: {"entities": []}
+    with pytest.raises(RuntimeError, match="total.*task"):
+        reader.query("task", filters)
+    reader.read = lambda path, body: {"entities": [], "total": 2001}
+    with pytest.raises(RuntimeError, match="2000"):
+        reader.query("task", filters)
+    reader.read = lambda path, body: {"entities": [row("ent_one")] if body["offset"] == 0 else [], "total": 201}
+    with pytest.raises(RuntimeError, match="unique.*201"):
+        reader.query("task", filters)
+    reader.read = lambda path, body: {"entities": [row("ent_same")] * 2, "total": 2}
+    with pytest.raises(RuntimeError, match="unique.*2"):
+        reader.query("task", filters)
 
 
 def test_zero_report_is_not_trusted_without_known_stall(scan, monkeypatch, tmp_path):
-    class Reader:
-        def query(self, kind, filters):
-            return []
-
+    calls = fake_server(scan, {"task": [], "checkpoint_brief": []})  # vocab-ok: live record type
     ledger = tmp_path / "ledger.json"
     ledger.write_text('{"deliveries": {}}')
     monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
-    monkeypatch.setattr(scan, "NeotomaRead", Reader)
     monkeypatch.setattr(scan, "gh_pages", lambda path: [])
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     with pytest.raises(RuntimeError, match="zero findings unverified"):
         scan.run(NOW)
+    assert calls
+
+
+def test_zero_sections_show_checked_rows_when_another_section_has_finding(scan, monkeypatch, tmp_path):
+    calls = fake_server(scan, {"task": [row("ent_held", status="held", owner="cicada")],
+                               "checkpoint_brief": [row("ent_brief", status="approved", task_entity_id="ent_held")]})  # vocab-ok: live record type
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text('{"deliveries": {}}')
+    monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
+    monkeypatch.setattr(scan, "gh_pages", lambda path: [])
+    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
+    findings = scan.run(NOW)
+    assert "TASK 0, checked 0 rows" in findings
+    assert "PR owner/repo 0, checked 0 rows" in findings
+    assert "FLY 0, checked 0 rows" in findings
+    assert len(calls) == 15
+
+
+def test_time_limit_aborts_without_partial_report(scan):
+    with pytest.raises(RuntimeError, match="exceeded 5 minutes; report incomplete"):
+        with scan.scan_limit(0.01):
+            time.sleep(0.05)
+
+
+def test_http_read_sends_user_agent(scan, monkeypatch):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://prod.example.org")
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    reader = scan.NeotomaRead()
+    seen = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def read(self):
+            return b"{}"
+
+    def urlopen(request, timeout):
+        seen.append(request.get_header("User-agent"))
+        return Response()
+
+    monkeypatch.setattr(scan.urllib.request, "urlopen", urlopen)
+    reader.read("/entities/query", {})
+    assert seen == ["ateles-client/1.0"]

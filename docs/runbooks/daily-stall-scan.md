@@ -6,8 +6,9 @@ operator approvals), [failure posture](../foundation/failure_posture.md)
 
 The coordinator runs `python execution/scripts/daily_stall_scan.py` in its first
 heartbeat after 08:00 Europe/Madrid, once per Madrid calendar day. The
-coordinator wakes the `owner=` on each output line and records that wake in its
-ordinary task workflow. The script does not wake owners or schedule itself.
+coordinator follows up with the `owner=` on each finding line and records that
+follow-up in its ordinary task workflow. Summary and zero-count lines provide
+scan context. The script does not wake owners or schedule itself.
 
 Configure `NEOTOMA_BASE_URL`, `NEOTOMA_BEARER_TOKEN` and
 `ATELES_STALL_REPOS` (comma-separated `owner/repo` names) in the coordinator's
@@ -18,10 +19,28 @@ otherwise the runner's default ledger path. Configure
 empty, the scan reads that task directly and refuses to report an unverified
 zero. Replace the probe when its stall is resolved.
 
-Neotoma queries are server-filtered, sequential, and capped at 500 rows per
-query. GitHub lists are capped at four pages. A cap, malformed result, failed
-read, or missing Fly ledger exits nonzero; the coordinator treats that as an
-unknown scan result and investigates rather than recording an all-clear.
-GitHub's PR `updated_at` is an upper bound on the last push, because comments
-also update it; this can delay a PR finding. A submitted review resets the
-24-hour review clock.
+Neotoma reads use pages of 200, one query per priority and status, and at most
+two page requests at once. Each query must return a total of no more than 2,000
+and exactly that many unique entities. The scan reads approved checkpoint
+records once. It flags a task in `held` or `awaiting_approval` when an approved
+checkpoint names that task or a goal ID on the task record. Goals reached only
+through a planning link are not checked yet. `blocked` tasks are not treated as
+approval holds.
+
+High or urgent open tasks quiet for 48 hours through 7 days get one line each.
+Older tasks get one count and oldest ID per owner; unowned tasks get one count
+line. Open, non-draft pull requests follow the same windows, using only the list
+page's `updated_at` time. A push, review comment, or other comment moves that
+time. Older pull requests get one count and oldest ID per author.
+
+The Fly ledger reports `launching` receipts older than six hours and receipts
+with `no_changes`, `not_delivered`, `push_failed`, `pr_failed`, `clone_failed`,
+`no_time`, or `unknown` outcomes. Recent receipts get one line each; those
+older than seven days get one summary. The owner comes from an already read
+task record when available, otherwise it is `ateles dev`. Receipt times are
+Unix seconds. Every unknown status or unreadable time makes the result unknown.
+
+Every section without findings prints `0, checked N rows`. An entirely empty
+report still requires the known stalled task probe. GitHub lists are capped at
+four pages. A cap, malformed result, failed read, missing Fly ledger, or scan
+lasting more than five minutes exits nonzero without a partial report.

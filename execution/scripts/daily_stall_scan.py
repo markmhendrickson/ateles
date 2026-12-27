@@ -13,8 +13,11 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+from contextlib import contextmanager
+
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,10 +25,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-PAGE = 50
-MAX_ROWS = 500
-OPEN_STATES = ("pending", "in_progress", "open", "todo", "blocked", "awaiting_approval", "held")
-HOLD_STATES = ("held", "awaiting_approval", "blocked")
+PAGE = 200
+MAX_ROWS = 2000
+OPEN_STATES = ("pending", "in_progress", "open", "todo", "awaiting_approval", "held")
+HOLD_STATES = ("held", "awaiting_approval")
+DELIVERY_STATUSES = frozenset({"launching", "opened", "updated", "no_changes", "not_delivered",
+                               "push_failed", "pr_failed", "clone_failed", "no_time", "unknown"})
+FAILED_DELIVERIES = frozenset({"no_changes", "not_delivered", "push_failed", "pr_failed",
+                               "clone_failed", "no_time", "unknown"})
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 
 
@@ -52,28 +59,43 @@ def owner(row):
     return label(fields.get("current_owner") or fields.get("assigned_to") or fields.get("owner"))
 
 
+def oldest_summaries(prefix, old):
+    groups = {}
+    for who, ident, seen in old:
+        group = groups.setdefault(who, [])
+        group.append((seen, ident))
+    return [f"{prefix} owner={who} older than 7d count={len(group)} oldest={min(group)[1]}"
+            for who, group in sorted(groups.items())]
+
+
 def scan_owned_tasks(tasks, now):
     findings = []
+    old = []
+    unowned = []
     for task in tasks:
         fields = snap(task)
         if fields.get("priority") not in ("high", "urgent") or fields.get("status") not in OPEN_STATES:
             continue
-        if owner(task) == "unknown":
-            continue
         seen = moment(task.get("last_observation_at") or fields.get("last_observation_at") or task.get("created_at"))
         if seen is None:
             raise RuntimeError("owned task has no readable observation time")
-        if now - seen >= timedelta(hours=48):
-            findings.append(f"TASK {label(task.get('entity_id'))} owner={owner(task)} no observation for 48h")
+        if now - seen < timedelta(hours=48):
+            continue
+        who = owner(task)
+        ident = label(task.get("entity_id"))
+        if who == "unknown":
+            unowned.append((seen, ident))
+        elif now - seen <= timedelta(days=7):
+            findings.append(f"TASK {ident} owner={who} no observation for 48h")
+        else:
+            old.append((who, ident, seen))
+    findings.extend(oldest_summaries("TASK", old))
+    if unowned:
+        findings.append(f"TASK owner=unknown count={len(unowned)} oldest={min(unowned)[1]}")
     return findings
 
 
-def scan_approved_holds(tasks, goals, approved_briefs=()):
-    approved = set()
-    for brief in approved_briefs:
-        fields = snap(brief)
-        if fields.get("status") == "approved":
-            approved.update(str(fields[key]) for key in ("task_entity_id", "goal_entity_id") if fields.get(key))
+def scan_approved_holds(tasks, approved):
     findings = []
     for task in tasks:
         fields = snap(task)
@@ -81,43 +103,58 @@ def scan_approved_holds(tasks, goals, approved_briefs=()):
             continue
         ident = str(task.get("entity_id") or "")
         goal_id = str(fields.get("goal_entity_id") or fields.get("goal_id") or "")
-        goal = snap(goals[goal_id]) if goal_id in goals else {}
-        direct = fields.get("approval_status") == "approved" or ident in approved
-        inherited = bool(goal_id) and (goal.get("approval_status") == "approved" or goal.get("status") == "approved" or goal_id in approved)
-        if direct or inherited:
+        if ident in approved or (goal_id and goal_id in approved):
             findings.append(f"HOLD {label(ident)} owner={owner(task)} approval already covers task or goal")
     return findings
 
 
-def scan_prs(repo, prs, reviews_for, last_push_for, now):
+def scan_prs(repo, prs, now):
     findings = []
+    old = []
     for pr in prs:
+        if pr.get("draft"):
+            continue
         number = pr["number"]
-        reviews = reviews_for(number)
-        review_times = [moment(review.get("submitted_at")) for review in reviews]
-        if any(value is None for value in review_times):
-            raise RuntimeError("PR review has no readable time")
-        pushed = moment(last_push_for(number))
-        created = moment(pr.get("created_at"))
-        if pushed is None or created is None:
-            raise RuntimeError("PR has no readable creation or push time")
-        if now - max([pushed, created, *review_times]) >= timedelta(hours=24):
-            author = label((pr.get("user") or {}).get("login"))
-            requested = [label(user.get("login")) for user in pr.get("requested_reviewers") or []]
-            responsible = ",".join(requested) if requested else author
-            findings.append(f"PR {repo}#{number} owner={responsible} no review or push for 24h")
+        seen = moment(pr.get("updated_at"))
+        if seen is None:
+            raise RuntimeError("PR has no readable update time")
+        age = now - seen
+        author = label((pr.get("user") or {}).get("login"))
+        if age < timedelta(hours=48):
+            continue
+        if age <= timedelta(days=7):
+            findings.append(f"PR {repo}#{number} owner={author} no update for 48h")
+        else:
+            old.append((author, f"{repo}#{number}", seen))
+    findings.extend(oldest_summaries("PR", old))
     return findings
 
 
-def scan_fly_receipts(receipts):
+def scan_fly_receipts(receipts, tasks, now):
     if not isinstance(receipts, dict):
         raise RuntimeError("Fly delivery receipts unreadable")
     findings = []
+    old = []
     for key, entry in receipts.items():
         if not isinstance(entry, dict):
             raise RuntimeError("Fly delivery receipt unreadable")
-        if entry.get("status") == "no_changes" and not entry.get("commit") and not entry.get("run_id"):
-            findings.append(f"FLY {label(key)} owner={label(entry.get('owner') or entry.get('agent') or 'cicada')} ended without commits or run record")
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in DELIVERY_STATUSES:
+            raise RuntimeError(f"Fly delivery receipt {label(key)} has unknown status")
+        recorded_at = entry.get("recorded_at")
+        if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp():
+            raise RuntimeError(f"Fly delivery receipt {label(key)} has unreadable time")
+        age = now.timestamp() - recorded_at
+        if status not in FAILED_DELIVERIES and not (status == "launching" and age > 6 * 3600):
+            continue
+        task_id = entry.get("task_id") or str(key).partition("#task:")[2] or key
+        who = owner(tasks[task_id]) if task_id in tasks else "ateles dev"
+        if age <= 7 * 86400:
+            findings.append(f"FLY {label(key)} owner={who} status={status}")
+        else:
+            old.append(("ateles dev", label(key), datetime.fromtimestamp(recorded_at, timezone.utc)))
+    if old:
+        findings.append(f"FLY older than 7d count={len(old)} oldest={min(old, key=lambda item: item[2])[1]}")
     return findings
 
 
@@ -136,42 +173,41 @@ class NeotomaRead:
     def read(self, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.base + path, data=data,
-            headers={"Authorization": "Bearer " + self.auth_value, "Content-Type": "application/json"},
+            headers={"Authorization": "Bearer " + self.auth_value, "Content-Type": "application/json",
+                     "User-Agent": "ateles-client/1.0"},
             method="POST" if body is not None else "GET")
         with urllib.request.urlopen(req, timeout=60) as response:
             return json.load(response)
 
     def query(self, kind, filters):
-        rows = []
-        for offset in range(0, MAX_ROWS, PAGE):
+        name = f"{kind} {filters}"
+
+        def page_at(offset):
             result = self.read("/entities/query", {"entity_type": kind, "include_snapshots": True,
                 "snapshot_filters": filters, "sort_by": "entity_id", "limit": PAGE, "offset": offset})
-            page = result.get("entities")
-            if not isinstance(page, list):
-                raise RuntimeError("Neotoma query returned no entity list")
-            rows.extend(page)
-            if len(page) < PAGE:
-                return rows
-            if result.get("total") is not None and offset + len(page) >= result["total"]:
-                return rows
-        raise RuntimeError(f"bounded {kind} query reached {MAX_ROWS} rows")
+            if not isinstance(result, dict) or not isinstance(result.get("entities"), list):
+                raise RuntimeError(f"Neotoma {name} has no entity list")
+            return result
+
+        first = page_at(0)
+        total = first.get("total")
+        if type(total) is not int or total < 0:
+            raise RuntimeError(f"Neotoma total missing for {name}")
+        if total > MAX_ROWS:
+            raise RuntimeError(f"Neotoma {name} total exceeds {MAX_ROWS}")
+        pages = [first["entities"]]
+        for offset in range(PAGE, total, PAGE):
+            pages.append(page_at(offset)["entities"])
+        rows = [row for page in pages for row in page]
+        ids = [row.get("entity_id") for row in rows if isinstance(row, dict)]
+        if len(ids) != total or any(not isinstance(ident, str) or not ident for ident in ids) or len(set(ids)) != total:
+            raise RuntimeError(f"Neotoma {name} unique rows differ from total {total}")
+        return rows
 
     def entity(self, ident):
         if not re.fullmatch(r"ent_[a-zA-Z0-9_]+", ident):
             raise RuntimeError("invalid goal entity ID")
         return self.read("/entities/" + ident)
-
-    def parent(self, ident):
-        related = self.read("/entities/" + ident + "/relationships")
-        edges = related.get("relationships")
-        if not isinstance(edges, list):
-            raise RuntimeError("task relationship read incomplete")
-        targets = {edge.get("target_entity_id") for edge in edges
-            if isinstance(edge, dict) and edge.get("relationship_type") == "PART_OF"
-            and edge.get("source_entity_id") == ident}
-        if len(targets) > 1:
-            raise RuntimeError("task has ambiguous planning parent")
-        return next(iter(targets), None)
 
 
 def gh(path):
@@ -199,7 +235,26 @@ def receipt_file():
     return Path(configured).expanduser() if configured else Path.home() / ".config/ateles/fly-runner-ledger.json"
 
 
+@contextmanager
+def scan_limit(seconds=300):
+    def expired(_signum, _frame):
+        raise RuntimeError("daily stall scan exceeded 5 minutes; report incomplete")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    previous_timer = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def run(now, probe_task=None):
+    with scan_limit():
+        return _run(now, probe_task)
+
+
+def _run(now, probe_task):
     if now.astimezone(ZoneInfo("Europe/Madrid")).hour < 8:
         raise RuntimeError("daily scan must run after 08:00 Madrid")
     repos = [part.strip() for part in os.environ.get("ATELES_STALL_REPOS", "").split(",") if part.strip()]
@@ -208,46 +263,39 @@ def run(now, probe_task=None):
     client = NeotomaRead()
     tasks = []
     for priority in ("high", "urgent"):
-        tasks.extend(client.query("task", {"priority": {"op": "eq", "value": priority},
-            "status": {"op": "in", "value": list(OPEN_STATES)}}))
+        for state in OPEN_STATES:
+            tasks.extend(client.query("task", {"priority": {"op": "eq", "value": priority},
+                "status": {"op": "eq", "value": state}}))
     held = []
     for state in HOLD_STATES:
         held.extend(client.query("task", {"status": {"op": "eq", "value": state}}))
-    goals = {}
-    briefs = []
-    checked_approvals = set()
-    for task in held:
-        fields = snap(task)
-        ident = fields.get("goal_entity_id") or fields.get("goal_id")
-        if not ident:
-            ident = client.parent(task["entity_id"])
-            if ident:
-                fields["goal_entity_id"] = ident
-        if ident and ident not in goals:
-            goals[ident] = client.entity(ident)
-        for target in (task["entity_id"], ident):
-            if target and target not in checked_approvals:
-                checked_approvals.add(target)
-                briefs.extend(client.query("checkpoint_brief", {  # vocab-ok: live record type, retired name pending migration
-                    "status": {"op": "eq", "value": "approved"},
-                    "task_entity_id": {"op": "eq", "value": target},
-                }))
-    findings = scan_owned_tasks({row["entity_id"]: row for row in tasks}.values(), now)
-    findings += scan_approved_holds({row["entity_id"]: row for row in held}.values(), goals, briefs)
+    briefs = client.query("checkpoint_brief", {  # vocab-ok: live record type, retired name pending migration
+        "status": {"op": "eq", "value": "approved"}})
+    approved = {str(snap(brief)[key]) for brief in briefs for key in ("task_entity_id", "goal_entity_id")
+                if snap(brief).get(key)}
+    owned_tasks = {row["entity_id"]: row for row in tasks}
+    held_tasks = {row["entity_id"]: row for row in held}
+    task_findings = scan_owned_tasks(owned_tasks.values(), now)
+    findings = list(task_findings)
+    task_count = len(owned_tasks)
+    hold_findings = scan_approved_holds(held_tasks.values(), approved)
+    if not findings:
+        findings.append(f"TASK 0, checked {task_count} rows")
+    findings.extend(hold_findings or [f"HOLD 0, checked {len(held_tasks)} rows"])
+    any_pr_findings = False
     for repo in repos:
         prs = gh_pages(f"repos/{repo}/pulls?state=open")
-        def reviews(number):
-            return gh_pages(f"repos/{repo}/pulls/{number}/reviews")
-        def push_time(number):
-            # PR updated_at includes pushes; comments can delay a finding, never create one.
-            return next(pr["updated_at"] for pr in prs if pr["number"] == number)
-        findings += scan_prs(repo, prs, reviews, push_time, now)
+        pr_findings = scan_prs(repo, prs, now)
+        any_pr_findings |= bool(pr_findings)
+        findings.extend(pr_findings or [f"PR {repo} 0, checked {len(prs)} rows"])
     path = receipt_file()
     if not path.exists():
         raise RuntimeError("Fly ledger missing; empty builds cannot be checked")
     ledger = json.loads(path.read_text(encoding="utf-8"))
-    findings += scan_fly_receipts(ledger.get("deliveries"))
-    if not findings:
+    receipts = ledger.get("deliveries")
+    fly_findings = scan_fly_receipts(receipts, {**owned_tasks, **held_tasks}, now)
+    findings.extend(fly_findings or [f"FLY 0, checked {len(receipts)} rows"])
+    if not any((task_findings, hold_findings, any_pr_findings, fly_findings)):
         if not probe_task:
             raise RuntimeError("zero findings unverified: configure a known stalled task probe")
         known = client.entity(probe_task)
