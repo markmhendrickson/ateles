@@ -112,6 +112,27 @@ def test_missing_tool_name_refused(tmp_path):
     assert "tool name" in _reason(_run(tmp_path, {"session_id": "sample-session"}))
 
 
+@pytest.mark.parametrize("session_id", [None, "", 7, ["a"]])
+def test_missing_session_id_refused(tmp_path, session_id):
+    event = {"tool_name": "AskUserQuestion"}
+    if session_id is not None:
+        event["session_id"] = session_id
+    assert "session id" in _reason(_run(tmp_path, event))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may search any folder")
+@pytest.mark.parametrize("mode", [0o000, 0o600])
+def test_unsearchable_state_folder_refused(tmp_path, mode):
+    path = _record(tmp_path)
+    path.parent.chmod(mode)
+    try:
+        reason = _reason(_run(tmp_path, _event()))
+    finally:
+        path.parent.chmod(0o700)
+    assert "damaged" in reason
+    assert str(path) in reason
+
+
 def test_unrelated_tool_untouched(tmp_path):
     _record(tmp_path)
     result = _run(tmp_path, {**_event(), "tool_name": "Bash"})

@@ -10,6 +10,7 @@ also refuse it. A session without a role record is outside this rule.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -37,6 +38,17 @@ def deny(reason: str) -> int:
     return 2
 
 
+def _absent(path: Path) -> bool:
+    """True only when the lookup itself says there is no such file."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:  # e.g. a folder this process may not search
+        return False
+    return False
+
+
 def main() -> int:
     from _session_integrity import read_hook_input, state_path
     from reinject_working_method import assigned_role_record
@@ -53,9 +65,15 @@ def main() -> int:
     session_id = event.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return deny("Hook event has no session id; AskUserQuestion is denied. " + GUIDANCE)
-    record, invalid = assigned_role_record(session_id)
-    path = state_path(session_id + "-role")
-    if invalid or (record is None and (path.exists() or path.is_symlink())):
+    try:
+        path = state_path(session_id + "-role")
+        record, invalid = assigned_role_record(session_id)
+    except OSError:
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or Path(__file__).resolve().parent.parent.parent
+        safe = "".join(c for c in session_id + "-role" if c.isalnum() or c in "-_")
+        path = Path(root) / ".claude" / ".session_state" / f"{safe}.json"
+        record, invalid = None, True
+    if invalid or (record is None and not _absent(path)):
         return deny(
             f"The assigned-role record is damaged at {path}. The Decisions desk "
             "must repair that record before asking through this tool; any other "
