@@ -49,10 +49,13 @@ import math
 import os
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 LEDGER_ENV = "APIS_FLY_LEDGER_FILE"
+DRAIN_MAX_SECONDS_ENV = "APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS"
+DEFAULT_DRAIN_MAX_SECONDS = 90 * 60
 
 # A run whose deadline has passed may still be collecting its last answer and
 # settling its result (confirming termination, charging runtime, releasing the
@@ -96,6 +99,57 @@ def admission_lock_path(ledger: Path) -> Path:
     """The admission lock file, named exactly as ``FlyExecutor._admission``."""
     ledger = Path(ledger)
     return ledger.with_name(ledger.name + ".admission.lock")
+
+
+def drain_path(ledger: Path) -> Path:
+    return Path(ledger).with_name(Path(ledger).name + ".deploy-drain.json")
+
+
+def drain_max_seconds(env: dict | None = None) -> float:
+    env = os.environ if env is None else env
+    try:
+        value = float(env.get(DRAIN_MAX_SECONDS_ENV, DEFAULT_DRAIN_MAX_SECONDS))
+    except (TypeError, ValueError):
+        return float(DEFAULT_DRAIN_MAX_SECONDS)
+    return value if math.isfinite(value) and value > 0 else float(DEFAULT_DRAIN_MAX_SECONDS)
+
+
+def drain_active(ledger: Path, now: float) -> bool:
+    try:
+        row = json.loads(drain_path(ledger).read_text(encoding="utf-8"))
+        written = row["written_at"]
+        target = row["target"]
+        return (isinstance(written, (int, float)) and not isinstance(written, bool)
+                and math.isfinite(written) and 0 <= now - written < drain_max_seconds()
+                and isinstance(target, str) and bool(target))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def write_drain(ledger: Path, target: str) -> None:
+    path = drain_path(ledger)
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        if previous.get("target") == target and isinstance(previous.get("written_at"),
+                                                           (int, float)):
+            return  # An expired drain must not be renewed on every poll.
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", delete=False) as file:
+            name = file.name
+            json.dump({"written_at": time.time(), "target": target}, file)
+        os.replace(name, path)
+    finally:
+        if name is not None and os.path.exists(name):
+            os.unlink(name)
+
+
+def clear_drain(ledger: Path) -> None:
+    drain_path(ledger).unlink(missing_ok=True)
 
 
 def _live(entry: object, now: float) -> bool:
@@ -229,7 +283,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait", type=float, default=LOCK_WAIT_SECONDS)
     parser.add_argument("--ending-file", default=None,
                         help="created just before the holder ends its parent")
+    parser.add_argument("--write-drain", metavar="TARGET_COMMIT")
+    parser.add_argument("--clear-drain", action="store_true")
     args = parser.parse_args(argv)
+    if args.write_drain:
+        write_drain(ledger_path(), args.write_drain)
+        return 0
+    if args.clear_drain:
+        clear_drain(ledger_path())
+        return 0
     if args.hold is not None:
         return hold(args.hold, wait=args.wait, ending_file=args.ending_file)
     count = count_in_flight(ledger_path(), time.time())

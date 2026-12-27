@@ -1602,6 +1602,83 @@ def test_settle_by_run_id_settles_only_when_every_machine_is_gone(fly_env, monke
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 
+def test_deploy_drain_keeps_login_waiters_queued_until_cleared(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    jobs = [_job(), _job()]
+    jobs[1].role = sorted(fly_runner.LENS_REVIEW_ROLES)[0]
+    notes = []
+    for job in jobs:
+        job.queue_note = lambda line, version: notes.append(line) or "v2"
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+
+    async def go():
+        tasks = [asyncio.create_task(executor.run(job)) for job in jobs]
+        for _ in range(50):
+            if len(executor.ledger.queue_snapshot("claude", executor._clock())[0]) == 2:
+                break
+            await asyncio.sleep(0.05)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        order = [row["run_id"] for row in rows]
+        assert set(order) == {job.run_id for job in jobs}
+        await asyncio.sleep(0.1)
+        assert [row["run_id"] for row in executor.ledger.queue_snapshot(
+            "claude", executor._clock())[0]] == order
+        assert all(not task.done() for task in tasks)  # waiting, not refused
+        assert not fake.calls("POST", "/start")
+        assert any("waiting for a deploy to drain" in line for line in notes)
+        marker.unlink()
+        return await asyncio.wait_for(asyncio.gather(*tasks), 20)
+
+    assert all(result[0] == 0 for result in asyncio.run(go()))
+
+
+def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock() - 5401,
+                                  "target": "new-head"}))
+    assert asyncio.run(executor.run(_job()))[0] == 0
+    assert fake.calls("POST", "/start")
+
+
+def test_drain_arriving_after_queue_handoff_preserves_waiter(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+    handed_off = asyncio.Event()
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        handed_off.set()
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+
+    async def go():
+        task = asyncio.create_task(executor.run(job))
+        await asyncio.wait_for(handed_off.wait(), 5)
+        await asyncio.sleep(0.1)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        assert [row["run_id"] for row in rows] == [job.run_id]
+        assert not task.done() and not fake.calls("POST", "/start")
+        marker.unlink()
+        return await asyncio.wait_for(task, 10)
+
+    assert asyncio.run(go())[0] == 0
+
+
 def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     fake = FakeFly()

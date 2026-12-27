@@ -112,6 +112,8 @@ LOCAL="$(git rev-parse HEAD)"
 REMOTE="$(git rev-parse "origin/$BRANCH")"
 
 if [ "$LOCAL" = "$REMOTE" ]; then
+  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain || \
+    log "WARNING: could not clear Fly deploy drain marker."
   log "deploy checkout already at origin/$BRANCH ($(git rev-parse --short HEAD)); nothing to do."
   exit 0
 fi
@@ -159,6 +161,8 @@ case "$HOLDER_REPLY" in
   "ok 0")
     : ;;  # nothing in flight; keep the lock through the restarts
   ok\ [1-9]*)
+    python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --write-drain "$REMOTE" || \
+      log "WARNING: could not write Fly deploy drain marker."
     log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) in flight; leaving deploy checkout and daemons unchanged until the next run."
     exit 0 ;;
   *)
@@ -241,6 +245,8 @@ RESTARTS_DONE=1
 release_admission
 
 if [ "$rc" -eq 0 ]; then
+  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain || \
+    log "WARNING: could not clear Fly deploy drain marker."
   log "DEPLOYED: all daemons restarted at $(git rev-parse --short HEAD)."
 else
   log "DEPLOYED with warnings: some daemons could not be restarted (see above)."

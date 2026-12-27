@@ -322,6 +322,8 @@ def test_redeploy_defers_while_a_fly_job_is_in_flight(tmp_path):
     assert "DEFERRED: 1 Fly job(s) in flight" in result.stdout
     assert "merge --ff-only" not in calls
     assert "kickstart" not in calls
+    marker = helper.drain_path(ledger)
+    assert json.loads(marker.read_text())["target"] == "bbbbbbb"
     assert FIXTURE_NONCE not in result.stdout + result.stderr
 
 
@@ -372,6 +374,47 @@ def test_redeploy_retries_after_deferred_job_finishes(tmp_path):
     assert "DEFERRED" not in second.stdout
     assert "git merge --ff-only origin/main" in second_calls
     assert second_calls.count("launchctl kickstart -k") == 3
+    assert not helper.drain_path(ledger).exists()
+
+
+def test_current_checkout_clears_old_drain_without_restart(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    env, calls_file = _setup_redeploy(tmp_path, ledger)
+    helper.drain_path(ledger).write_text(json.dumps({"written_at": time.time(),
+                                                    "target": "bbbbbbb"}))
+    env["SAME_HEAD"] = "1"
+    result, calls = _invoke(env, calls_file)
+    assert result.returncode == 0
+    assert "kickstart" not in calls
+    assert not helper.drain_path(ledger).exists()
+
+
+def test_expired_drain_is_ignored_and_not_renewed(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    marker = helper.drain_path(ledger)
+    marker.write_text(json.dumps({"written_at": time.time() - 5401,
+                                  "target": "bbbbbbb"}))
+    result, _ = _run_redeploy(tmp_path, ledger)
+    assert "DEFERRED" in result.stdout
+    assert not helper.drain_active(ledger, time.time())
+    assert json.loads(marker.read_text())["written_at"] < time.time() - 5400
+
+
+def test_drain_marker_does_not_change_running_reservations(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    before = ledger.read_bytes()
+    helper.write_drain(ledger, "new-head")
+    assert ledger.read_bytes() == before
+    assert helper.count_in_flight(ledger, time.time()) == 1
+    assert helper.drain_active(ledger, time.time())
+
+
+def test_invalid_drain_marker_does_not_block_admission(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    marker = helper.drain_path(ledger)
+    for contents in ("{broken", "[]", '{"written_at": true, "target": "x"}'):
+        marker.write_text(contents)
+        assert not helper.drain_active(ledger, time.time())
 
 
 def test_redeploy_fails_open_when_the_holder_cannot_start(tmp_path):

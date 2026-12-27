@@ -3477,6 +3477,29 @@ LOGIN_REVIEW_POLL_SECONDS = 0.25
 # inside the watchdog's slack), so a stuck review waiter cannot hold a build
 # past it: once spent, the build competes for the machine as before.
 LOGIN_REVIEW_YIELD_MAX_SECONDS = 60.0
+DEPLOY_DRAIN_MAX_SECONDS = 90 * 60
+
+
+def _deploy_drain_active(ledger_path: Path, now: float) -> bool:
+    """An expired or unreadable drain does not hold Fly admission."""
+    path = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+        written = row["written_at"]
+        target = row["target"]
+        try:
+            maximum = float(os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS",
+                                           DEPLOY_DRAIN_MAX_SECONDS))
+            if not math.isfinite(maximum) or maximum <= 0:
+                maximum = DEPLOY_DRAIN_MAX_SECONDS
+        except (ValueError, OverflowError):
+            maximum = DEPLOY_DRAIN_MAX_SECONDS
+        return (isinstance(written, (int, float)) and not isinstance(written, bool)
+                and math.isfinite(written)
+                and 0 <= now - written < maximum
+                and isinstance(target, str) and bool(target))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return False
 
 # The roles whose jobs are lens reviews: the review panel's registry (the list
 # fly_lens_review.LENS_ROLES must equal), less the lenses the approval tooling
@@ -3861,6 +3884,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     waiters.append((ticket, review))
     marker = None
     reported_unknown = False
+    reported_drain = False
     credited = 0.0
     try:
         if review:
@@ -3917,9 +3941,15 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     await wait_report(message)
                                 reported_unknown = True
                         if eligible:
-                            for mid, lock in zip(machine_ids, locks):
-                                if await lock.try_acquire(review=review):
-                                    return mid, lock
+                            if ledger is not None and _deploy_drain_active(ledger.path, clock()):
+                                if wait_report is not None and not reported_drain:
+                                    await wait_report("waiting for a deploy to drain")
+                                reported_drain = True
+                            else:
+                                reported_drain = False
+                                for mid, lock in zip(machine_ids, locks):
+                                    if await lock.try_acquire(review=review):
+                                        return mid, lock
             await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
                                     LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
     finally:
@@ -4366,8 +4396,10 @@ class FlyExecutor:
         outside = " plus other processes" if elsewhere else ""
         if job.queue_last_note_at is None or now - job.queue_last_note_at >= 600:
             job.queue_last_note_at = now
+            drain = ("waiting for a deploy to drain; "
+                     if _deploy_drain_active(self.ledger.path, now) else "")
             await self._queued_task_note(
-                job, f"queued for {job.provider}: position {position} "
+                job, f"{drain}queued for {job.provider}: position {position} "
                 f"({ahead} waiter(s) ahead in this process{outside}); "
                 f"estimated wait {estimate}; wait limit ends {_render_wall(entered + limit)}")
         return position
@@ -4390,18 +4422,17 @@ class FlyExecutor:
     async def _launch(self, job: FlyJob, tokens: _TokenOwner, launch: _LaunchState) -> FlyHandle:
         await self.maybe_reap()
         max_run = job.timeout + APIS_DEADLINE_GRACE_SECONDS
+        entered = self._clock()
+        queue_wait = self.config.queue_max_wait_seconds
         if job.delivery is not None:
             # The deadline the token's life was checked against (#1469).
             max_run = int(delivery_run_seconds(job.timeout))
+            queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
         if job.login:
             machine_ids = login_machine_ids(self.config.login_machines[job.provider])
             # Queue status reads the first machine's lock; the acquire below
             # takes whichever configured machine is free first.
             lock = _config_login_lock(self.config, job.provider, machine_ids[0])
-            queue_wait = self.config.queue_max_wait_seconds
-            if job.delivery is not None:
-                queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
-            entered = self._clock()
             entry_read = await self._queued_task_read(job)
             entry_snapshot = entry_read[0] if entry_read is not None else None
             job.queue_generation = entry_read[1] if entry_read is not None else None
@@ -4433,10 +4464,12 @@ class FlyExecutor:
                     raise asyncio.TimeoutError
                 job.machine_id = login_id
             except asyncio.TimeoutError:
+                drain_reason = ("waiting for a deploy to drain; "
+                                if _deploy_drain_active(self.ledger.path, self._clock()) else "")
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
                     f"{queue_wait}s (position {entry_position} at entry; "
-                    f"waited {int(max(0, self._clock() - entered))}s); "
+                    f"waited {int(max(0, self._clock() - entered))}s); {drain_reason}"
                     "the provider login machine was busy; nothing was run",
                     _render_wall(self._clock() + 300),
                 ) from None
@@ -4497,6 +4530,28 @@ class FlyExecutor:
                 if name not in job.child_credential_names:
                     job.child_credential_names.append(name)
         async with self._admission() as pause:
+            drain_registered = False
+            try:
+                while _deploy_drain_active(self.ledger.path, self._clock()):
+                    # The marker may arrive after the queue handed us the login
+                    # lock. Keep our original queue position during this race.
+                    if job.login and not drain_registered:
+                        await asyncio.to_thread(
+                            self.ledger.queue_enter, job.run_id, job.provider,
+                            job.task_id, self.instance_id, entered,
+                            review=is_lens_review_role(job.role))
+                        drain_registered = True
+                        await self._queued_task_note(job, "waiting for a deploy to drain")
+                    if self._clock() - entered >= queue_wait:
+                        raise FlyRefusal(
+                            f"{job.provider} queue wait exceeded {queue_wait}s "
+                            "while waiting for a deploy to drain; nothing was run",
+                            _render_wall(self._clock() + 300))
+                    await pause(min(LOGIN_LOCK_POLL_SECONDS,
+                                    queue_wait - (self._clock() - entered)))
+            finally:
+                if drain_registered:
+                    await asyncio.to_thread(self.ledger.queue_leave, job.run_id)
             self._refuse_if_halted(job)  # before the reservation
             # build_job refused a login provider with no machine configured.
             login_id = login_id if job.login else ""
