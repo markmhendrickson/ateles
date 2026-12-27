@@ -1578,7 +1578,7 @@ class TestNonRequiredLensLiveBlockRefuses:
 
         assert code == 1
         assert "lenses: ALL PASS" in out  # the required-floor check alone still passes
-        assert "overall: FAIL" in out  # but the non-required block sinks the overall gate
+        assert "gate: FAIL" in out  # but the non-required block sinks the gate
         assert "arch" in out
         assert "waxwing" in out
 
@@ -5012,7 +5012,7 @@ class TestRoundCap:
         out = capsys.readouterr().out
         assert code == 1 and client.posted == []
         assert "round cap reached: split or cut scope" in out
-        assert "round cap: REACHED" in out and "overall: FAIL" in out
+        assert "round cap: REACHED" in out and "gate: FAIL" in out
 
     async def test_a_dry_run_reports_the_cap_too(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
@@ -5915,7 +5915,8 @@ class TestGitHubRateLimit:
         monkeypatch.setattr(target, "run", _boom)
         assert target.main() == target.EXIT_RATE_LIMITED == 75
         out = capsys.readouterr().out.strip().splitlines()
-        assert len(out) == 1 and "rate limit" in out[0] and "UTC" in out[0]
+        assert "rate limit" in out[0] and "UTC" in out[0]
+        assert out[-1].startswith("RESULT: NOT APPROVED:")
 
     def test_secondary_limit_with_retry_after(self):
         import asyncio
@@ -6214,7 +6215,7 @@ class TestJsonResult:
         async def fake_run(repo, pr, extra_lenses, *, apply, panel_all=False, panel_mode=""):
             seen.append(apply)
             print(f"head_sha={head}")
-            print("overall: PASS")
+            print("gate: PASS (approval not yet posted)")
             return 0
 
         code, out = self._main(monkeypatch, capsys, ["--json"], fake_run)
@@ -6224,7 +6225,7 @@ class TestJsonResult:
         assert result["exit_code"] == 0
         assert result["head_sha"] == head
         assert result["overall_pass"] is True
-        assert "overall: PASS" in result["report"]
+        assert "gate: PASS (approval not yet posted)" in result["report"]
         assert seen == [False], "--json is always a dry run"
 
     def test_refusal_is_reported_in_the_result(self, monkeypatch, capsys):
@@ -6253,12 +6254,81 @@ class TestJsonResult:
 
         code, out = self._main(monkeypatch, capsys, ["--json", "--apply"], fake_run)
         assert code == 2
-        assert json.loads(out.strip())["overall_pass"] is False
+        lines = out.strip().splitlines()
+        assert json.loads(lines[0])["overall_pass"] is False
+        assert lines[-1].startswith("RESULT: NOT APPROVED:")
 
     def test_pass_word_without_zero_exit_is_not_a_pass(self):
-        r = target.gate_result(1, "head_sha=" + "e" * 40 + "\noverall: PASS\n")
+        r = target.gate_result(
+            1, "head_sha=" + "e" * 40 + "\ngate: PASS (approval not yet posted)\n"
+        )
         assert r["overall_pass"] is False
 
     def test_two_heads_in_one_report_name_no_head(self):
-        r = target.gate_result(0, "head_sha=" + "e" * 40 + "\nhead_sha=" + "f" * 40 + "\noverall: PASS")
+        r = target.gate_result(
+            0,
+            "head_sha=" + "e" * 40 + "\nhead_sha=" + "f" * 40
+            + "\ngate: PASS (approval not yet posted)",
+        )
         assert r["head_sha"] == ""
+
+
+class TestTextResult:
+    def test_apply_usage_error_ends_with_not_approved(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["approve_pr_as_app.py", "--apply"])
+        with pytest.raises(SystemExit) as exc:
+            target.main()
+        assert exc.value.code == 2
+        assert capsys.readouterr().out.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+
+    def test_apply_unexpected_error_ends_with_not_approved(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            sys, "argv", ["approve_pr_as_app.py", "--repo", REPO, "--pr", str(PR), "--apply"]
+        )
+
+        async def fail(*_args, **_kwargs):
+            raise RuntimeError("synthetic failure")
+
+        monkeypatch.setattr(target, "run", fail)
+        assert target.main() == 1
+        assert capsys.readouterr().out.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+
+    def _main(self, monkeypatch, capsys, client, *, apply):
+        _install_client(monkeypatch, client)
+        _install_app_mint(monkeypatch)
+        monkeypatch.setattr(
+            sys, "argv",
+            [
+                "approve_pr_as_app.py", "--repo", REPO, "--pr", str(PR),
+                "--panel", "required", "--lenses", ",".join(ALL_FOUR),
+                *(["--apply"] if apply else []),
+            ],
+        )
+        code = target.main()
+        return code, capsys.readouterr().out.splitlines()
+
+    def test_refused_post_ends_with_not_approved(self, monkeypatch, capsys):
+        class RefusingClient(_FakeClient):
+            async def post(self, url, json=None, headers=None):
+                return _FakeResponse({}, 422, "Cannot approve your own pull request")
+
+        client = RefusingClient(comments=_all_clear_comments(ALL_FOUR), check_runs=_green_checks())
+        code, lines = self._main(monkeypatch, capsys, client, apply=True)
+        assert code != 0
+        assert client.posted == []
+        assert lines[-1].startswith("RESULT: NOT APPROVED:")
+        assert "overall: PASS" not in lines
+
+    def test_confirmed_post_ends_with_approved_review_id(self, monkeypatch, capsys):
+        client = _FakeClient(comments=_all_clear_comments(ALL_FOUR), check_runs=_green_checks())
+        code, lines = self._main(monkeypatch, capsys, client, apply=True)
+        assert code == 0
+        assert len(client.posted) == 1
+        assert lines[-1] == "RESULT: APPROVED (review id 999)"
+
+    def test_dry_run_ends_with_dry_run(self, monkeypatch, capsys):
+        client = _FakeClient(comments=_all_clear_comments(ALL_FOUR), check_runs=_green_checks())
+        code, lines = self._main(monkeypatch, capsys, client, apply=False)
+        assert code == 0
+        assert client.posted == []
+        assert lines[-1] == "RESULT: DRY RUN, nothing posted"

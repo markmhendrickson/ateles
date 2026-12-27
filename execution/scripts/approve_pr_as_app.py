@@ -2869,7 +2869,7 @@ async def run(
                else "INDETERMINATE (refusing)" if order_indeterminate
                else "REACHED (split or cut scope)" if rounds.round_number > rounds.cap else "OK")
         )
-        print(f"overall: {'PASS' if overall_pass else 'FAIL'}")
+        print(f"gate: {'PASS (approval not yet posted)' if overall_pass else 'FAIL'}")
 
         # Who would approve, worked out BEFORE the apply branch so that the real
         # cause of a refusal (an unusable lens App) is printed ahead of the
@@ -3052,7 +3052,12 @@ def main() -> int:
             "caller that runs this tool as its own process. Refuses --apply."
         ),
     )
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    except SystemExit as exc:
+        if exc.code and "--apply" in sys.argv[1:]:
+            print("RESULT: NOT APPROVED: invalid command-line arguments")
+        raise
 
     extra_lenses = [x.strip() for x in args.lenses.split(",") if x.strip()]
 
@@ -3061,16 +3066,46 @@ def main() -> int:
             print(json.dumps({"exit_code": 2, "head_sha": "", "overall_pass": False,
                               "refusing": "--json is a dry run and does not combine with --apply",
                               "report": ""}))
+            print("RESULT: NOT APPROVED: --json is a dry run and does not combine with --apply")
             return 2
         result = evaluate_cli(args, extra_lenses)
         print(json.dumps(result))
         return int(result["exit_code"])
 
-    try:
-        return _run_cli(args, extra_lenses)
-    except GitHubRateLimited as exc:
-        print(exc.report())
-        return EXIT_RATE_LIMITED_AFTER_SUBMIT if exc.submitted else EXIT_RATE_LIMITED
+    report_buffer = io.StringIO()
+    with contextlib.redirect_stdout(report_buffer):
+        try:
+            code = _run_cli(args, extra_lenses)
+        except GitHubRateLimited as exc:
+            print(exc.report())
+            code = EXIT_RATE_LIMITED_AFTER_SUBMIT if exc.submitted else EXIT_RATE_LIMITED
+        except Exception as exc:  # noqa: BLE001 — preserve a final refusal on unexpected errors
+            print(f"approval FAILED: {exc.__class__.__name__}: {exc}")
+            code = 1
+    report = report_buffer.getvalue()
+    print(report, end="" if report.endswith("\n") else "\n")
+    print(_text_result(code, report, apply=args.apply))
+    return code
+
+
+def _text_result(exit_code: int, report: str, *, apply: bool) -> str:
+    """The last text line reflects confirmed posting, not the earlier gate verdict."""
+    if exit_code == 0:
+        if not apply:
+            return "RESULT: DRY RUN, nothing posted"
+        review_ids = re.findall(r"^APPROVED as .*?review id=(\d+)\b", report, re.MULTILINE)
+        if review_ids:
+            label = "review id" if len(review_ids) == 1 else "review ids"
+            return f"RESULT: APPROVED ({label} {', '.join(review_ids)})"
+        return "RESULT: NOT APPROVED: no confirmed review id was reported"
+    if exit_code == EXIT_RATE_LIMITED_AFTER_SUBMIT:
+        return "RESULT: NOT APPROVED: approval read-back is unconfirmed after rate limit"
+    if exit_code == EXIT_RATE_LIMITED:
+        return "RESULT: NOT APPROVED: GitHub rate limit before confirmed approval"
+    for line in reversed(report.splitlines()):
+        if line.startswith(("approval FAILED:", "refusing", "approvers: UNUSABLE")):
+            return f"RESULT: NOT APPROVED: {line}"
+    return "RESULT: NOT APPROVED: gate failed or approval was not confirmed"
 
 
 def gate_result(exit_code: int, report: str) -> dict:
@@ -3083,7 +3118,7 @@ def gate_result(exit_code: int, report: str) -> dict:
     return {
         "exit_code": exit_code,
         "head_sha": heads[-1] if len(heads) == 1 else "",
-        "overall_pass": exit_code == 0 and "overall: PASS" in lines,
+        "overall_pass": exit_code == 0 and "gate: PASS (approval not yet posted)" in lines,
         "refusing": refusing,
         "report": report,
     }
