@@ -186,6 +186,11 @@ def resolve_head(repo: str, pr: int) -> str:
     return sha
 
 
+def read_dispatched_heads(repo: str, numbers: set[int]) -> dict[int, set[str]]:
+    """Read complete prior dispatch rounds from the receipt ledger."""
+    return lens_receipts.dispatched_heads(repo, numbers)
+
+
 def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
     """Use the receipt count and approval tool's replacement-chain counter."""
     if str(APIS_DIR) not in sys.path:
@@ -195,7 +200,7 @@ def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
     import review_rounds  # noqa: PLC0415
 
     async def read() -> tuple[bool, str]:
-        receipts = await asyncio.to_thread(lens_receipts.dispatched_heads, repo, {pr})
+        receipts = await asyncio.to_thread(read_dispatched_heads, repo, {pr})
         if not receipts[pr]:
             first = review_rounds.dispatched_round_status({}, receipts, [pr], head)
             return True, first.describe()

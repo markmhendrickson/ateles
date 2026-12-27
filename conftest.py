@@ -50,6 +50,25 @@ from lib.credential_env_names import is_credential_env_name  # noqa: E402
 from lib.environment_allowlist import plan_env_scrub  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _lens_driver_zero_prior_rounds(request, monkeypatch):
+    """Lens-driver callers start with a complete, empty receipt count."""
+    if request.node.path.name not in {
+        "test_fly_lens_review.py", "test_fly_lens_review_prompt.py",
+        "test_fly_pause.py", "test_fly_role_block.py",
+    }:
+        return
+    scripts = str(Path(_REPO_ROOT) / "execution" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import fly_lens_review  # noqa: PLC0415
+
+    monkeypatch.setattr(
+        fly_lens_review, "read_dispatched_heads",
+        lambda repo, numbers: {number: set() for number in numbers},
+    )
+
+
 def credential_env_names(environ) -> list[str]:
     """The credential-named keys currently in *environ* (names only, never values)."""
     return sorted(name for name in list(environ) if is_credential_env_name(name))

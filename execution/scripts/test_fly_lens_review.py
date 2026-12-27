@@ -24,7 +24,6 @@ def _no_real_github_for_prompts(monkeypatch):
     """main() reads each lens prompt with the real `gh` unless a test says otherwise."""
     monkeypatch.setattr(f, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
-    monkeypatch.setattr(f, "check_round_gate", lambda repo, pr, head: (True, "round 1 of 3"))
     monkeypatch.setattr(f.lens_receipts, "reserve", lambda key, meta: (
         "reserved", f.lens_receipts.Reservation(key, "token", meta)))
     monkeypatch.setattr(f.lens_receipts, "settle", lambda *args, **kwargs: True)
@@ -125,7 +124,7 @@ def test_unreadable_receipt_refuses_launcher(monkeypatch):
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", unreadable)
-    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+    monkeypatch.setattr(f, "read_dispatched_heads",
                         lambda repo, numbers: {7: {"1" * 40}})
     allowed, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)
     assert not allowed and "ledger unreadable" in reason
@@ -134,7 +133,7 @@ def test_unreadable_receipt_refuses_launcher(monkeypatch):
 def test_no_review_receipts_starts_first_round_without_remote_count(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+    monkeypatch.setattr(f, "read_dispatched_heads",
                         lambda repo, numbers: {7: set()})
     monkeypatch.setattr(approval, "_new_client",
                         lambda: pytest.fail("empty receipt count needs no remote read"))
@@ -162,7 +161,7 @@ def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsy
         return "", "", "owner unavailable"
 
     prior = {"1" * 40, "2" * 40, "3" * 40}
-    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+    monkeypatch.setattr(f, "read_dispatched_heads",
                         lambda repo, numbers: {7: prior})
     monkeypatch.setattr(approval, "_new_client", Client)
     monkeypatch.setattr(approval, "_fetch_pr", pr_data)
@@ -190,6 +189,7 @@ def test_unreadable_round_receipts_refuse_launcher_before_dispatch(
             return {f"lens:o/r#7@{HEAD}:pm": "malformed"}
 
     monkeypatch.setattr(lens_receipts, "_ledger", lambda ledger: Ledger())
+    monkeypatch.setattr(f, "read_dispatched_heads", lens_receipts.dispatched_heads)
     monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
     dispatch = Script(ok_env())
     code, _ = run(tmp_path, dispatch)
@@ -232,7 +232,7 @@ def test_launcher_uses_verified_operator_override(monkeypatch, override, allowed
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", rounds)
-    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+    monkeypatch.setattr(f, "read_dispatched_heads",
                         lambda repo, numbers: {7: {"1" * 40}})
     monkeypatch.setattr(approval, "_repository_operator", operator)
     monkeypatch.setattr(review_rounds, "operator_override", lambda *args: override)
