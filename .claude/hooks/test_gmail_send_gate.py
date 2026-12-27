@@ -78,8 +78,10 @@ ALLOW = [
 ]
 
 
-def run(command, tool="Bash", env=None):
-    payload = json.dumps({"tool_name": tool, "tool_input": {"command": command}})
+def run(command, tool="Bash", env=None, cwd=None):
+    payload = json.dumps(
+        {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(cwd) if cwd else None}
+    )
     child_env = None
     if env:
         child_env = dict(os.environ)
@@ -90,8 +92,118 @@ def run(command, tool="Bash", env=None):
         capture_output=True,
         text=True,
         env=child_env,
+        cwd=cwd,
     )
     return p.returncode
+
+
+def test_draft_delete_requires_inline_override():
+    for command in [f"{U} drafts delete --params x", f"echo ok && {U} drafts delete --params x"]:
+        assert run(command) == 2, command
+    assert run(f"{OVR} {U} drafts delete --params x") == 0
+
+
+SCRIPT_INDICATORS = [
+    f"subprocess.run('{U} messages {SEND}', shell=True)",
+    f"subprocess.run('{U} drafts delete', shell=True)",
+    "requests.delete('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc')",
+    "requests.post('https://gmail.googleapis.com/gmail/v1/users/me/messages/send')",
+    "requests.post('https://gmail.googleapis.com/gmail/v1/users/me/drafts/send')",
+    "service.users().drafts().delete(userId='me', id='abc')",
+    "service.users().drafts().send(userId='me')",
+    "service.users().messages().send(userId='me')",
+    "client.drafts.delete({id: 'abc'})",
+    "client.messages.send({raw: 'abc'})",
+]
+SCRIPT_RUNNERS = ["python", "python3 -I", "node", "ruby", "perl", "bash", "sh", "zsh", "./"]
+
+
+def test_script_indicators_are_blocked(tmp_path):
+    script = tmp_path / "mail_task"
+    for source in SCRIPT_INDICATORS:
+        for runner in SCRIPT_RUNNERS:
+            script.write_text(f"#!/usr/bin/env python3\n{source}" if runner == "./" else source)
+            if runner == "./":
+                script.chmod(0o755)
+            command = f"./{script.name}" if runner == "./" else f"{runner} {script.name}"
+            assert run(command, cwd=tmp_path) == 2, (source, runner)
+            assert run(f"{OVR} {command}", cwd=tmp_path) == 0, (source, runner)
+
+
+def test_inline_code_is_checked():
+    for command in [
+        f"python3 -c \"{U} messages {SEND}\"",
+        "node -e \"client.drafts.delete({id: 'abc'})\"",
+    ]:
+        assert run(command) == 2, command
+
+
+OVERRIDE_ASSIGNMENTS = [
+    'os.environ["ATELES_ALLOW_GMAIL_SEND"] = "1"',
+    'env = {"ATELES_ALLOW_GMAIL_SEND": "1"}',
+    'os.environ.update({"ATELES_ALLOW_GMAIL_SEND": "1"})',
+    'env.update(ATELES_ALLOW_GMAIL_SEND="1")',
+    'env = dict(ATELES_ALLOW_GMAIL_SEND="1")',
+    'env["ATELES_ALLOW_GMAIL_SEND"] = "1"',
+    'subprocess.run(["true"], env={"ATELES_ALLOW_GMAIL_SEND": "1"})',
+    'export ATELES_ALLOW_GMAIL_SEND=1',
+    'ATELES_ALLOW_GMAIL_SEND=1 true',
+]
+
+
+def test_script_cannot_set_its_own_override(tmp_path):
+    script = tmp_path / "task.py"
+    for source in OVERRIDE_ASSIGNMENTS:
+        script.write_text(source)
+        assert run(f"python3 {script.name}", cwd=tmp_path) == 2, source
+        assert run(f"{OVR} python3 {script.name}", cwd=tmp_path) == 2, source
+
+
+def test_safe_scripts_staging_and_compounds(tmp_path):
+    script = tmp_path / "read.py"
+    script.write_text("service.users().messages().list(userId='me')")
+    assert run(f"python3 {script.name}", cwd=tmp_path) == 0
+    script.write_text(f"{U} drafts create\n{U} drafts get\n{U} drafts list\n{U} messages list")
+    assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 0
+    script.write_text(f"{U} drafts delete")
+    assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 2
+
+
+def test_override_mentions_are_not_assignments(tmp_path):
+    script = tmp_path / "read.py"
+    script.write_text('# ATELES_ALLOW_GMAIL_SEND=1\nprint("ATELES_ALLOW_GMAIL_SEND")')
+    assert run(f"python3 {script.name}", cwd=tmp_path) == 0
+    script.write_text('env = {"ATELES_ALLOW_GMAIL_SEND": "1"}')
+    assert run(f"python3 {script.name}", cwd=tmp_path) == 2
+
+
+def test_inline_code_cannot_set_override():
+    command = "python3 -c 'import os; os.environ[\"ATELES_ALLOW_GMAIL_SEND\"] = \"1\"'"
+    assert run(command) == 2
+    assert run(f"{OVR} {command}") == 2
+
+
+def test_script_uses_payload_directory(tmp_path):
+    (tmp_path / "action.py").write_text("client.messages.send({raw: 'abc'})")
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "python3 action.py"}, "cwd": str(tmp_path)})
+    result = subprocess.run(
+        [sys.executable, HOOK], input=payload, capture_output=True, text=True, cwd=Path(__file__).parent
+    )
+    assert result.returncode == 2
+
+
+def test_missing_script_warns_and_allows(tmp_path):
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "python3 absent.py"}, "cwd": str(tmp_path)})
+    result = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "warning" in result.stderr.lower()
+
+
+def test_script_symlink_is_followed(tmp_path):
+    target = tmp_path / "actual.py"
+    target.write_text("client.messages.send({raw: 'abc'})")
+    (tmp_path / "link.py").symlink_to(target)
+    assert run("python3 link.py", cwd=tmp_path) == 2
 
 
 def main():

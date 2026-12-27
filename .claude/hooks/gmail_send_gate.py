@@ -22,9 +22,12 @@ instruction-dependent. It blocks, at PreToolUse:
     on this same per-message override below — that per-command approval is
     what makes the in-place edit safe, not rebuilding a new draft.
   - `gws gmail users drafts send`    — an explicit send, still operator-gated.
+  - `gws gmail users drafts delete`  — permanently removes a draft.
   - `gws gmail users messages send`  — likewise.
   - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
     that deliver.
+  - Interpreter and executable script files containing Gmail send/delete calls
+    or assignments to the override name.
 
 Explicitly NOT covered (allowed):
   - `gws gmail users drafts create` / `get` / `list` — staging and reads.
@@ -54,6 +57,7 @@ own bug).
 """
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -75,6 +79,11 @@ SENDING_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
+        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bdelete\b"),
+        "drafts delete",
+        "This permanently deletes a draft.",
+    ),
+    (
         re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bsend\b"),
         "drafts send",
         "This delivers the draft.",
@@ -90,8 +99,6 @@ SENDING_PATTERNS = [
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
 ]
-
-SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
 # Commands that merely CARRY the pattern as text rather than invoking it: a
 # commit message documenting the hazard, a grep for it. Matching those blocks
@@ -113,6 +120,24 @@ TEXT_BEARING_LEADERS = re.compile(
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
+SCRIPT_RUNNERS = {"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"}
+SCRIPT_LIMIT = 1024 * 1024
+REST_ACTION = re.compile(
+    r"/gmail/v1/users/[^\s'\"]+/(?:messages/send|drafts/send)\b"
+    r"|/gmail/v1/users/[^\s'\"]+/drafts/[^\s'\"/?]+",
+    re.IGNORECASE,
+)
+CLIENT_ACTION = re.compile(
+    r"\.drafts\(\)\.delete\b|\.drafts\(\)\.send\b|\.messages\(\)\.send\b"
+    r"|\bdrafts\.delete\b|\bmessages\.send\b"
+)
+OVERRIDE_ASSIGNMENT = re.compile(
+    rf"(?:\b(?:os\.)?(?:environ|env)\s*\[\s*['\"]{OVERRIDE_ENV}['\"]\s*\]\s*="
+    rf"|['\"]{OVERRIDE_ENV}['\"]\s*:"
+    rf"|\b(?:(?:os\.)?(?:environ|env)\.update|dict)\s*\(\s*{OVERRIDE_ENV}\s*="
+    rf"|^\s*(?:(?:export|env)\s+)?{OVERRIDE_ENV}=)",
+    re.MULTILINE,
+)
 
 
 def log(msg: str) -> None:
@@ -143,8 +168,14 @@ def deny(reason: str) -> int:
 
 
 def guidance(label: str, why: str) -> str:
+    if label == "script override assignment":
+        return (
+            "Refused: a script cannot set its own Gmail send override. "
+            "Remove the assignment. Only an inline prefix on the command "
+            "segment can record an operator-approved action."
+        )
     return (
-        f"Refused: `{label}` can send mail on the operator's behalf without an "
+        f"Refused: `{label}` can send mail or permanently delete a draft without an "
         f"explicit approval.\n\n{why}\n\n"
         f"Sending requires a per-message yes from the operator in chat — approval for "
         f"one message never carries to the next. Once the operator has approved THIS "
@@ -166,7 +197,97 @@ def _join_line_continuations(command: str) -> str:
     return re.sub(r"\\[ \t]*\n", " ", command)
 
 
-def find_sending_call(command: str):
+def _segments(command: str):
+    """Split shell separators while preserving quoted inline programs."""
+    command = _join_line_continuations(command)
+    start = 0
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char in {"'", '"'}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+        elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
+            yield command[start:index]
+            if command[index:index + 2] == "&&":
+                index += 1
+            start = index + 1
+        index += 1
+    yield command[start:]
+
+
+def _script_source(segment: str, cwd: Path) -> str | None:
+    """Return inline code or a bounded script file for an interpreter segment."""
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        return None
+    while words and (words[0] == "env" or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0])):
+        words.pop(0)
+    if not words:
+        return None
+    runner = Path(words[0]).name
+    args = words[1:]
+    if runner in SCRIPT_RUNNERS:
+        for index, arg in enumerate(args):
+            if arg in {"-c", "-e"}:
+                return args[index + 1] if index + 1 < len(args) else None
+            if arg.startswith("-"):
+                continue
+            if arg == "--":
+                continue
+            path = cwd / arg
+            break
+        else:
+            return None
+    elif words[0].startswith("./"):
+        path = cwd / words[0]
+    else:
+        return None
+    try:
+        with path.open("rb") as script:
+            source = script.read(SCRIPT_LIMIT + 1)
+        if len(source) > SCRIPT_LIMIT:
+            log(f"warning: script exceeds 1 MB scan limit: {path}")
+            source = source[:SCRIPT_LIMIT]
+        text = source.decode("utf-8", errors="replace")
+        if runner not in SCRIPT_RUNNERS and not text.startswith("#!"):
+            return None
+        return text
+    except OSError as exc:
+        log(f"warning: cannot read script {path}: {exc.strerror or exc}")
+        return None
+
+
+def _script_hit(source: str):
+    """Find self-approval or a Gmail destructive action in script text."""
+    active_lines = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+    if OVERRIDE_ASSIGNMENT.search(active_lines):
+        return "script override assignment", "A script cannot set its own send approval override."
+    if re.search(r"\bgws\s+gmail\b", source, re.IGNORECASE):
+        for pattern, label, why in SENDING_PATTERNS:
+            if pattern.search(source):
+                return label, why
+        if re.search(r"\bgws\s+gmail\b.*\b(?:send|delete)\b", source, re.IGNORECASE | re.DOTALL):
+            return "Gmail script action", "This script can send mail or delete a draft."
+    for match in REST_ACTION.finditer(source):
+        route = match.group().lower()
+        if route.endswith("/send") or re.search(r"\bDELETE\b", source, re.IGNORECASE):
+            return "Gmail REST action", "This script can send mail or delete a draft."
+    if CLIENT_ACTION.search(source):
+        return "Gmail client action", "This script can send mail or delete a draft."
+    return None
+
+
+def find_sending_call(command: str, cwd: Path | None = None):
     """Return (label, why) for the first unapproved sending segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
@@ -175,7 +296,8 @@ def find_sending_call(command: str):
     `ATELES_ALLOW_GMAIL_SEND=1 echo ok && gws gmail ... send` would smuggle a
     send past the gate.
     """
-    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+    cwd = cwd or Path.cwd()
+    for segment in _segments(command):
         normalized = " ".join(segment.split())
         if not normalized:
             continue
@@ -186,6 +308,17 @@ def find_sending_call(command: str):
         # two segments and the sending one is still judged on its own.
         if TEXT_BEARING_LEADERS.match(normalized):
             continue
+        source = _script_source(segment, cwd)
+        if source is not None:
+            hit = _script_hit(source)
+            if hit:
+                label = hit[0]
+                if label == "script override assignment":
+                    return hit
+                if OVERRIDE_PREFIX.match(normalized):
+                    log(f"inline override prefixes this {label}; allowing")
+                    continue
+                return hit
         for pattern, label, why in SENDING_PATTERNS:
             if pattern.search(normalized):
                 if OVERRIDE_PREFIX.match(normalized):
@@ -202,7 +335,7 @@ def main() -> int:
         return 0
 
     command = (payload.get("tool_input") or {}).get("command")
-    if not isinstance(command, str) or "gmail" not in command:
+    if not isinstance(command, str):
         return 0
 
     # The inline form (ATELES_ALLOW_GMAIL_SEND=1 gws ...) is the ONLY approval
@@ -214,7 +347,9 @@ def main() -> int:
     # the session — the exact "approval carries forward" failure this gate
     # exists to close (see ateles#387). Approval is per message; the override
     # must be re-typed per command.
-    hit = find_sending_call(command)
+    cwd_value = payload.get("cwd")
+    cwd = Path(cwd_value) if isinstance(cwd_value, str) and cwd_value else Path.cwd()
+    hit = find_sending_call(command, cwd)
     if hit is None:
         return 0
 
