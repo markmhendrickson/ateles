@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import logging
 import json
 import os
@@ -52,7 +53,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("apis.build_delivery")
 
@@ -84,15 +85,29 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
 
 
 _WORKFLOW_PATH_RE = re.compile(
-    r"\.github[/\\]workflows[/\\][A-Za-z0-9._-]+(?:[/\\][A-Za-z0-9._-]+)*\.ya?ml"
-    r"(?![A-Za-z0-9._-])",
+    r"(?:^|[\s/\\'\"`(\[{<:=])\.github[/\\]workflows[/\\]"
+    r"(?:[^/\\]+[/\\])*[^/\\]+?\.ya?ml"
+    r"(?=$|[\s'\"`)\]}>;,!?:]|\.(?=$|[\s'\"`)\]}>;,!?:]))",
     re.IGNORECASE,
 )
+_ESCAPED_PATH_CHAR_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 
 
 def brief_changes_workflow_file(brief: str) -> bool:
     """Whether the brief names a GitHub Actions workflow file anywhere."""
-    return _WORKFLOW_PATH_RE.search(brief) is not None
+    # Briefs can quote URLs or escaped paths. Decode a few layers so encoded
+    # separators and the .github segment cannot hide a named workflow file.
+    for _ in range(5):
+        if _WORKFLOW_PATH_RE.search(brief):
+            return True
+        decoded = unquote(html.unescape(brief))
+        decoded = _ESCAPED_PATH_CHAR_RE.sub(
+            lambda match: chr(int(match.group(1) or match.group(2), 16)), decoded
+        )
+        if decoded == brief:
+            break
+        brief = decoded
+    return False
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────
