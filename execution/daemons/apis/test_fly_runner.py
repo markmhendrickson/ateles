@@ -2142,6 +2142,62 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     assert "the provider login machine was busy; nothing was run" in str(exc.value)
 
 
+def test_queue_timeout_names_unknown_holder_at_entry(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
+    job = _job()
+    assert executor.ledger.snapshot()["in_flight"] == {}
+
+    async def timed_out(*args, **kwargs):
+        raise asyncio.TimeoutError
+
+    async def inline_read(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    _no_reap(executor, monkeypatch)
+    monkeypatch.setattr(fly_runner, "_first_free_login", timed_out)
+    monkeypatch.setattr(fly_runner.asyncio, "to_thread", inline_read)
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(
+            executor._launch(
+                job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+            )
+        )
+    assert "machine held by unknown at entry" in str(exc.value)
+
+
+def test_cancelled_queue_status_removes_persisted_waiter(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly())
+    _no_reap(executor, monkeypatch)
+    job = _job()
+
+    async def cancel_while_queued():
+        reading_status = asyncio.Event()
+        release_status = asyncio.Event()
+
+        async def held_status(*args):
+            assert job.run_id in executor.ledger.snapshot()["queue_waiters"]
+            reading_status.set()
+            await release_status.wait()
+
+        monkeypatch.setattr(executor, "_queue_status", held_status)
+        task = asyncio.create_task(
+            executor._launch(
+                job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+            )
+        )
+        await reading_status.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert executor.ledger.snapshot()["queue_waiters"] == {}
+
+    asyncio.run(cancel_while_queued())
+
+
 def test_queue_enter_readback_failure_removes_persisted_waiter(
         fly_env, claude_login, monkeypatch):
     executor, _, _ = make_executor(FakeFly())
