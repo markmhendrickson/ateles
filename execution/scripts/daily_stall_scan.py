@@ -16,17 +16,22 @@ import re
 import signal
 import subprocess
 import sys
-from contextlib import contextmanager
-
-import urllib.error
 import urllib.parse
-import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.capabilities import neotoma_http  # noqa: E402
+
 PAGE = 200
-MAX_ROWS = 2000
+MAX_ROWS = 6000
+TRIES = 3
+FLY_OWNER = "ateles dev"
 OPEN_STATES = ("pending", "in_progress", "open", "todo", "awaiting_approval", "held")
 HOLD_STATES = ("held", "awaiting_approval")
 DELIVERY_STATUSES = frozenset({"launching", "opened", "updated", "no_changes", "not_delivered",
@@ -47,7 +52,18 @@ def moment(value):
 
 
 def snap(row):
-    return row.get("snapshot") if isinstance(row.get("snapshot"), dict) else row
+    if not isinstance(row, dict) or not isinstance(row.get("snapshot"), dict):
+        raise RuntimeError("Neotoma row has no readable snapshot")
+    return row["snapshot"]
+
+
+def matches(row, filters):
+    """Whether a row carries the values its query asked for. An unreadable row raises."""
+    fields = snap(row)
+    if not isinstance(row.get("entity_id"), str) or not row["entity_id"]:
+        raise RuntimeError("Neotoma row has no ID")
+    return all(fields.get(key) in (rule["value"] if rule["op"] == "in" else [rule["value"]])
+               for key, rule in filters.items())
 
 
 def label(value):
@@ -112,6 +128,8 @@ def scan_prs(repo, prs, now):
     findings = []
     old = []
     for pr in prs:
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+            raise RuntimeError("PR row unreadable")
         if pr.get("draft"):
             continue
         number = pr["number"]
@@ -148,84 +166,80 @@ def scan_fly_receipts(receipts, tasks, now):
         if status not in FAILED_DELIVERIES and not (status == "launching" and age > 6 * 3600):
             continue
         task_id = entry.get("task_id") or str(key).partition("#task:")[2] or key
-        who = owner(tasks[task_id]) if task_id in tasks else "ateles dev"
+        who = owner(tasks[task_id]) if task_id in tasks else "unknown"
+        if who == "unknown":
+            who = FLY_OWNER
         if age <= 7 * 86400:
             findings.append(f"FLY {label(key)} owner={who} status={status}")
         else:
-            old.append(("ateles dev", label(key), datetime.fromtimestamp(recorded_at, timezone.utc)))
-    if old:
-        findings.append(f"FLY older than 7d count={len(old)} oldest={min(old, key=lambda item: item[2])[1]}")
+            old.append((who, label(key), datetime.fromtimestamp(recorded_at, timezone.utc)))
+    findings.extend(oldest_summaries("FLY", old))
     return findings
 
 
 class NeotomaRead:
+    """Bounded reads through the shared client, which never follows a redirect."""
+
     def __init__(self):
-        base = os.environ.get("NEOTOMA_BASE_URL", "").rstrip("/")
-        auth_value = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
-        parsed = urllib.parse.urlparse(base)
-        if parsed.scheme != "https" or not parsed.hostname or not auth_value:
+        parsed = urllib.parse.urlparse(neotoma_http.base_url())
+        neotoma_http.bearer_token()
+        if parsed.scheme != "https" or not parsed.hostname:
             raise RuntimeError("production Neotoma read configuration missing")
         if set(parsed.hostname.split(".")) & {"dev", "test", "staging", "localhost"}:
             raise RuntimeError("Neotoma target is not production")
-        self.base = base
-        self.auth_value = auth_value
 
     def read(self, path, body=None):
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.base + path, data=data,
-            headers={"Authorization": "Bearer " + self.auth_value, "Content-Type": "application/json",
-                     "User-Agent": "ateles-client/1.0"},
-            method="POST" if body is not None else "GET")
-        with urllib.request.urlopen(req, timeout=60) as response:
-            return json.load(response)
+        return neotoma_http.request_json("GET" if body is None else "POST", path, body, timeout=60)
 
     def query(self, kind, filters):
-        name = f"{kind} {filters}"
+        """Every row that matched for the whole read, or an error.
 
-        def page_at(offset):
+        Rows come in entity ID order and each page starts with the last row of
+        the page before it. If that row is no longer there, or a row no longer
+        carries the values asked for, the query starts again. A row that changes during the read may be left
+        out; the change itself is an observation, so the row is not stalled.
+        """
+        name = label(f"{kind} {filters}")
+        for _ in range(TRIES):
+            rows = self._read_once(kind, filters, name)
+            if rows is not None:
+                return rows
+        raise RuntimeError(f"Neotoma {name} rows moved or did not match in each of {TRIES} tries")
+
+    def _read_once(self, kind, filters, name):
+        rows = []
+        first_total = None
+        while True:
+            offset = max(0, len(rows) - 1)
             result = self.read("/entities/query", {"entity_type": kind, "include_snapshots": True,
                 "snapshot_filters": filters, "sort_by": "entity_id", "limit": PAGE, "offset": offset})
-            if not isinstance(result, dict) or not isinstance(result.get("entities"), list):
+            page = result.get("entities") if isinstance(result, dict) else None
+            if not isinstance(page, list):
                 raise RuntimeError(f"Neotoma {name} has no entity list")
-            return result
-
-        for attempt in range(1, 4):
-            first = page_at(0)
-            total = first.get("total")
+            total = result.get("total")
             if type(total) is not int or total < 0:
                 raise RuntimeError(f"Neotoma total missing for {name}")
             if total > MAX_ROWS:
                 raise RuntimeError(f"Neotoma {name} total exceeds {MAX_ROWS}")
-            pages = [first["entities"]]
-            for offset in range(PAGE, total, PAGE):
-                pages.append(page_at(offset)["entities"])
-            rows = [row for page in pages for row in page]
-            ids = [row.get("entity_id") for row in rows if isinstance(row, dict)]
-            if len(ids) == total and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == total:
+            first_total = total if first_total is None else first_total
+            if total != first_total or len(page) != min(PAGE, total - offset):
+                return None
+            if not all([matches(row, filters) for row in page]):
+                return None
+            if rows:
+                if page[0]["entity_id"] != rows[-1]["entity_id"]:
+                    return None
+                page = page[1:]
+            rows.extend(page)
+            ids = [row["entity_id"] for row in rows]
+            if any(one >= two for one, two in zip(ids, ids[1:])):
+                return None
+            if len(rows) == total:
                 return rows
-        raise RuntimeError(f"Neotoma {name} unique rows differ from total {total} after {attempt} tries")
-
-    def held_tasks(self, state):
-        filters = {"status": {"op": "eq", "value": state}}
-        first = self.read("/entities/query", {"entity_type": "task", "include_snapshots": True,
-            "snapshot_filters": filters, "sort_by": "entity_id", "limit": PAGE, "offset": 0})
-        if not isinstance(first, dict) or type(first.get("total")) is not int or first["total"] < 0:
-            raise RuntimeError(f"Neotoma held task total missing for {state}")
-        total = first["total"]
-        if total <= MAX_ROWS:
-            return self.query("task", filters), 0
-        low = self.query("task", {**filters, "title": {"op": "lt", "value": "G"}})
-        high = self.query("task", {**filters, "title": {"op": "gte", "value": "G"}})
-        if len({row["entity_id"] for row in low + high}) != len(low) + len(high):
-            raise RuntimeError(f"Neotoma held task title split has duplicate rows for {state}")
-        missing = total - len(low) - len(high)
-        if missing < 0:
-            raise RuntimeError(f"Neotoma held task total changed during title split for {state}")
-        return low + high, missing
 
     def entity(self, ident):
         if not re.fullmatch(r"ent_[a-zA-Z0-9_]+", ident):
-            raise RuntimeError("invalid goal entity ID")
+            raise RuntimeError("invalid probe entity ID")
         return self.read("/entities/" + ident)
 
 
@@ -285,13 +299,8 @@ def _run(now, probe_task):
         for state in OPEN_STATES:
             tasks.extend(client.query("task", {"priority": {"op": "eq", "value": priority},
                 "status": {"op": "eq", "value": state}}))
-    held = []
-    untitled = 0
-    for state in HOLD_STATES:
-        rows, missing = client.held_tasks(state)
-        held.extend(rows)
-        untitled += missing
-    held_tasks = {row["entity_id"]: row for row in held}
+    held_tasks = {row["entity_id"]: row for state in HOLD_STATES
+                  for row in client.query("task", {"status": {"op": "eq", "value": state}})}
     task_ids = sorted(held_tasks)
     goal_ids = sorted({str(goal) for row in held_tasks.values()
         if (goal := snap(row).get("goal_entity_id") or snap(row).get("goal_id"))})
@@ -311,8 +320,6 @@ def _run(now, probe_task):
     if not findings:
         findings.append(f"TASK 0, checked {task_count} rows")
     findings.extend(hold_findings or [f"HOLD 0, checked {len(held_tasks)} rows"])
-    if untitled:
-        findings.append(f"HOLD {untitled} tasks without a title not checked")
     any_pr_findings = False
     for repo in repos:
         prs = gh_pages(f"repos/{repo}/pulls?state=open")
@@ -324,6 +331,8 @@ def _run(now, probe_task):
         raise RuntimeError("Fly ledger missing; empty builds cannot be checked")
     ledger = json.loads(path.read_text(encoding="utf-8"))
     ledger_now = datetime.now(timezone.utc)
+    if not isinstance(ledger, dict):
+        raise RuntimeError("Fly ledger unreadable")
     receipts = ledger.get("deliveries")
     fly_findings = scan_fly_receipts(receipts, {**owned_tasks, **held_tasks}, ledger_now)
     findings.extend(fly_findings or [f"FLY 0, checked {len(receipts)} rows"])
@@ -347,7 +356,7 @@ def main(argv=None):
     try:
         for finding in run(datetime.now(timezone.utc), args.probe_task):
             print(finding)
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, urllib.error.URLError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"STALL SCAN UNKNOWN: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     return 0

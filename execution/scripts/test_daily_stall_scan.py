@@ -1,7 +1,9 @@
 """Effect tests for the coordinator's daily, read-only stall scan."""
 
+import http.server
 import importlib.util
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -101,21 +103,19 @@ def fake_server(scan, rows):
         assert path == "/entities/query"
         calls.append(body)
         assert body["limit"] == 200
-        assert body["offset"] <= 2000
+        assert body["offset"] <= scan.MAX_ROWS
         def matches(item, key, rule):
             value = item["snapshot"].get(key)
             if rule["op"] == "eq":
                 return value == rule["value"]
             if rule["op"] == "in":
                 return value in rule["value"]
-            if rule["op"] == "lt":
-                return value is not None and value < rule["value"]
-            if rule["op"] == "gte":
-                return value is not None and value >= rule["value"]
             raise AssertionError(f"unsupported filter {rule['op']}")
 
-        selected = [item for item in rows[body["entity_type"]]
-                    if all(matches(item, key, rule) for key, rule in body["snapshot_filters"].items())]
+        assert body["sort_by"] == "entity_id"
+        selected = sorted((item for item in rows[body["entity_type"]]
+                           if all(matches(item, key, rule) for key, rule in body["snapshot_filters"].items())),
+                          key=lambda item: item["entity_id"])
         return {"entities": selected[body["offset"]:body["offset"] + body["limit"]], "total": len(selected)}
 
     scan.NeotomaRead.__init__ = lambda self: None
@@ -142,7 +142,7 @@ def test_large_scan_paginates_without_per_task_reads(scan, monkeypatch, tmp_path
     findings = scan.run(NOW)
     assert any("ent_held_0" in line for line in findings)
     assert any("ent_held_1" in line for line in findings)
-    assert len(calls) == 45
+    assert len(calls) == 43
 
 
 def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tmp_path):
@@ -171,9 +171,8 @@ def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tm
 
 
 def test_large_held_and_approval_history_are_bounded(scan, monkeypatch, tmp_path):
-    held = [row(f"ent_held_{i}", status="held", title=("A" if i < 1150 else "H") + str(i))
-            for i in range(2296)]
-    held += [row(f"ent_untitled_{i}", status="held") for i in range(4)]
+    held = [row(f"ent_held_{i}", status="held", **({"title": str(i)} if i > 4 else {}))
+            for i in range(2300)]
     briefs = [row(f"ent_brief_{i}", status="approved", task_entity_id=(f"ent_held_{i}" if i < 5
                   else f"ent_absent_{i}")) for i in range(5000)]
     calls = fake_server(scan, {"task": held, "checkpoint_brief": briefs})  # vocab-ok: live record type
@@ -184,67 +183,146 @@ def test_large_held_and_approval_history_are_bounded(scan, monkeypatch, tmp_path
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     findings = scan.run(NOW)
     assert len([line for line in findings if "approval already covers" in line]) == 5
-    assert "HOLD 4 tasks without a title not checked" in findings
+    held_calls = [call for call in calls if call["snapshot_filters"].get("status", {}).get("value") == "held"
+                  and "priority" not in call["snapshot_filters"]]
+    assert len(held_calls) == 12
     approval_calls = [call for call in calls if call["entity_type"] == "checkpoint_brief"]  # vocab-ok: live record type
     assert all("task_entity_id" in call["snapshot_filters"] or "goal_entity_id" in call["snapshot_filters"]
                for call in approval_calls)
     assert len(approval_calls) <= 24
 
 
-def test_query_retries_a_moving_total_once(scan):
-    reader = object.__new__(scan.NeotomaRead)
-    calls = []
-
-    def read(path, body):
-        calls.append(body["offset"])
-        total = 201 if len(calls) <= 2 else 200
-        rows = [row(f"ent_{i}") for i in range(200)] if body["offset"] == 0 else []
-        return {"entities": rows, "total": total}
-
-    reader.read = read
-    assert len(reader.query("task", {"status": {"op": "eq", "value": "held"}})) == 200
-    assert calls == [0, 200, 0]
+def test_query_retries_a_row_that_changes_while_it_is_read(scan):
+    changed = [row("ent_0001", status="done")]
+    reader, offsets = reader_over(scan, lambda n, offset: (changed, 1) if n == 0 else ([], 0))
+    assert reader.query("task", HELD) == []
+    assert offsets == [0, 0]
 
 
-def test_query_fails_after_three_inconsistent_reads(scan):
+def reader_over(scan, answers):
+    """A reader whose nth read gets answers(n, offset) as (rows, total)."""
     reader = object.__new__(scan.NeotomaRead)
     offsets = []
 
     def read(path, body):
+        rows, total = answers(len(offsets), body["offset"])
         offsets.append(body["offset"])
-        return {"entities": [row("ent_only")] if body["offset"] == 0 else [], "total": 201}
+        return {"entities": rows[body["offset"]:body["offset"] + body["limit"]], "total": total}
 
     reader.read = read
-    with pytest.raises(RuntimeError, match="after 3 tries"):
-        reader.query("task", {"status": {"op": "eq", "value": "held"}})
-    assert offsets == [0, 200] * 3
+    return reader, offsets
 
 
-def test_held_title_partition_still_fails_if_over_limit(scan):
-    calls = fake_server(scan, {"task": [row(f"ent_{i}", status="held", title="A")
-                                        for i in range(2001)], "checkpoint_brief": []})  # vocab-ok: live record type
-    with pytest.raises(RuntimeError, match="total exceeds 2000"):
-        scan.NeotomaRead().held_tasks("held")
-    assert calls[-1]["snapshot_filters"]["title"] == {"op": "lt", "value": "G"}
+HELD = {"status": {"op": "eq", "value": "held"}}
+
+
+def held_rows(*numbers):
+    return [row(f"ent_{number:04}", status="held") for number in numbers]
+
+
+def test_query_retries_when_the_total_moves(scan):
+    before, after = held_rows(*range(201)), held_rows(*range(200))
+    reader, offsets = reader_over(scan, lambda n, offset: (before, 201) if n == 0 else (after, 200))
+    assert len(reader.query("task", HELD)) == 200
+    assert offsets == [0, 199, 0]
+
+
+def test_query_retries_a_page_shift_that_keeps_the_total(scan):
+    """One row leaves the first page while another joins at the end."""
+    before = held_rows(*range(201))
+    after = held_rows(*range(5), *range(6, 202))
+    reader, offsets = reader_over(scan, lambda n, offset: (before, 201) if n == 0 else (after, 201))
+    assert reader.query("task", HELD) == after
+    assert offsets == [0, 199, 0, 199]
+
+
+def test_query_fails_when_rows_shift_on_every_try(scan):
+    def answers(n, offset):
+        return held_rows(*range(n, n + 201)), 201
+
+    reader, offsets = reader_over(scan, answers)
+    with pytest.raises(RuntimeError, match="in each of 3 tries"):
+        reader.query("task", HELD)
+    assert offsets == [0, 199] * 3
+
+
+@pytest.mark.parametrize("bad", [
+    None, "ent_1", {}, {"entity_id": "ent_1"}, {"entity_id": "ent_1", "snapshot": None},
+    {"entity_id": "ent_1", "snapshot": []}, {"entity_id": "ent_1", "snapshot": {}},
+    {"entity_id": "ent_1", "snapshot": {"status": "done"}}, {"snapshot": {"status": "held"}},
+    {"entity_id": 7, "snapshot": {"status": "held"}}, {"entity_id": "", "snapshot": {"status": "held"}},
+])
+def test_unreadable_row_ends_the_scan(scan, bad):
+    reader, _ = reader_over(scan, lambda n, offset: ([bad], 1))
+    with pytest.raises(RuntimeError, match="snapshot|has no ID|did not match in each of 3 tries"):
+        reader.query("task", HELD)
+
+
+@pytest.mark.parametrize("kind", ["task", "checkpoint_brief"])  # vocab-ok: live record type
+def test_unreadable_row_leaves_no_partial_report(scan, monkeypatch, tmp_path, capsys, kind):
+    rows = {"task": [row("ent_held", status="held", owner="cicada")],
+            "checkpoint_brief": [row("ent_brief", status="approved", task_entity_id="ent_held")]}  # vocab-ok: live record type
+    fake_server(scan, rows)
+    clean = scan.NeotomaRead.read
+
+    def read(self, path, body=None):
+        answer = clean(self, path, body)
+        if body["entity_type"] == kind and answer["entities"]:
+            answer["entities"] = [{"entity_id": answer["entities"][0]["entity_id"]}]
+        return answer
+
+    monkeypatch.setattr(scan.NeotomaRead, "read", read)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"deliveries": {"bad": {"status": "no_changes", "recorded_at": time.time()}}}))
+    monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
+    monkeypatch.setattr(scan, "gh_pages", lambda path: [])
+    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
+    run = scan.run
+    monkeypatch.setattr(scan, "run", lambda now, probe: run(NOW, probe))
+    assert scan.main([]) == 1
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert "STALL SCAN UNKNOWN" in printed.err and "snapshot" in printed.err
+
+
+def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
+    tasks = [{**row("ent_old", priority="high", status="open", owner="cicada"), "last_observation_at": OLD},
+             {**row("ent_unowned", priority="high", status="open"), "last_observation_at": OLD},
+             row("ent_held", status="held")]
+    fake_server(scan, {"task": tasks, "checkpoint_brief": [  # vocab-ok: live record type
+        row("ent_brief", status="approved", task_entity_id="ent_held")]})
+    recorded = time.time()
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"deliveries": {
+        "new": {"status": "no_changes", "recorded_at": recorded},
+        "old": {"status": "no_changes", "recorded_at": recorded - 9 * 86400},
+        "old-owned": {"status": "no_time", "task_id": "ent_old", "recorded_at": recorded - 8 * 86400},
+        "old-unowned": {"status": "no_time", "task_id": "ent_unowned", "recorded_at": recorded - 8 * 86400}}}))
+    monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
+    monkeypatch.setattr(scan, "gh_pages", lambda path: [
+        {"number": 2, "user": {"login": "author"}, "updated_at": OLD, "draft": False}])
+    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
+    findings = scan.run(NOW)
+    assert all("owner=" in line for line in findings), findings
+    assert "FLY owner=ateles dev older than 7d count=2 oldest=old" in findings
+    assert "FLY owner=cicada older than 7d count=1 oldest=old-owned" in findings
+    assert any(line.startswith("HOLD ent_held owner=unknown") for line in findings)
 
 
 def test_query_rejects_missing_total_short_page_and_duplicate_rows(scan):
     reader = object.__new__(scan.NeotomaRead)
-    filters = {"priority": {"op": "eq", "value": "high"}}
     reader.read = lambda path, body: {"entities": [], "total": 0}
-    assert reader.query("task", filters) == []
+    assert reader.query("task", HELD) == []
     reader.read = lambda path, body: {"entities": []}
     with pytest.raises(RuntimeError, match="total.*task"):
-        reader.query("task", filters)
-    reader.read = lambda path, body: {"entities": [], "total": 2001}
-    with pytest.raises(RuntimeError, match="2000"):
-        reader.query("task", filters)
-    reader.read = lambda path, body: {"entities": [row("ent_one")] if body["offset"] == 0 else [], "total": 201}
-    with pytest.raises(RuntimeError, match="unique.*201"):
-        reader.query("task", filters)
-    reader.read = lambda path, body: {"entities": [row("ent_same")] * 2, "total": 2}
-    with pytest.raises(RuntimeError, match="unique.*2"):
-        reader.query("task", filters)
+        reader.query("task", HELD)
+    reader.read = lambda path, body: {"entities": [], "total": scan.MAX_ROWS + 1}
+    with pytest.raises(RuntimeError, match=f"exceeds {scan.MAX_ROWS}"):
+        reader.query("task", HELD)
+    for rows, total in ((held_rows(1), 201), (held_rows(1, 1), 2), (held_rows(2, 1), 2)):
+        reader.read = lambda path, body, rows=rows, total=total: {"entities": rows, "total": total}
+        with pytest.raises(RuntimeError, match="in each of 3 tries"):
+            reader.query("task", HELD)
 
 
 def test_zero_report_is_not_trusted_without_known_stall(scan, monkeypatch, tmp_path):
@@ -271,7 +349,7 @@ def test_zero_sections_show_checked_rows_when_another_section_has_finding(scan, 
     assert "TASK 0, checked 0 rows" in findings
     assert "PR owner/repo 0, checked 0 rows" in findings
     assert "FLY 0, checked 0 rows" in findings
-    assert len(calls) == 17
+    assert len(calls) == 15
 
 
 def test_time_limit_aborts_without_partial_report(scan):
@@ -280,26 +358,42 @@ def test_time_limit_aborts_without_partial_report(scan):
             time.sleep(0.05)
 
 
-def test_http_read_sends_user_agent(scan, monkeypatch):
-    monkeypatch.setenv("NEOTOMA_BASE_URL", "https://prod.example.org")
-    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
-    reader = scan.NeotomaRead()
+def test_token_is_never_sent_to_a_redirect_target(scan, monkeypatch):
     seen = []
 
-    class Response:
-        def __enter__(self):
-            return self
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.path, self.headers.get("Authorization"), self.headers.get("User-Agent")))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
-        def __exit__(self, *_):
-            return None
+        do_GET = do_POST
 
-        def read(self):
-            return b"{}"
+        def log_message(self, *_):
+            pass
 
-    def urlopen(request, timeout):
-        seen.append(request.get_header("User-agent"))
-        return Response()
+    server = http.server.ThreadingHTTPServer(("localhost", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("NEOTOMA_BASE_URL", f"http://localhost:{server.server_address[1]}")
+        monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+        with pytest.raises(RuntimeError, match="302"):
+            object.__new__(scan.NeotomaRead).read("/entities/query", {})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [path for path, _, _ in seen] == ["/entities/query"]
+    assert seen[0][1] == "Bearer synthetic-token"
+    assert not seen[0][2].startswith("Python-urllib")
 
-    monkeypatch.setattr(scan.urllib.request, "urlopen", urlopen)
-    reader.read("/entities/query", {})
-    assert seen == ["ateles-client/1.0"]
+
+@pytest.mark.parametrize("base", ["", "http://prod.example.org", "https://", "http://localhost:3080",
+                                  "https://dev.example.org", "https://staging.example.org"])
+def test_only_a_production_https_target_is_read(scan, monkeypatch, base):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", base)
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    with pytest.raises(RuntimeError):
+        scan.NeotomaRead()
