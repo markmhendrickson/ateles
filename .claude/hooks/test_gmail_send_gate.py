@@ -7,6 +7,7 @@ harness that runs it.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -276,6 +277,124 @@ def test_large_script_scan_is_linear(tmp_path):
         started = time.monotonic()
         assert run("python3 action.py", cwd=tmp_path) == 0
         assert time.monotonic() - started < 1.0
+
+
+def _main_segments(command):
+    """Frozen main splitter: continuations, quotes and shell separators only."""
+    command = re.sub(r"\\\\[ \t]*\n", " ", command)
+    start = 0
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char in {"'", '"'}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+        elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
+            yield command[start:index]
+            if command[index:index + 2] == "&&":
+                index += 1
+            start = index + 1
+        index += 1
+    yield command[start:]
+
+
+def _main_refuses(command):
+    sep = r"[\s\[\],'\"]+"
+    patterns = [
+        rf"\bgws{sep}gmail{sep}users{sep}drafts{sep}(?:update|delete|send)\b",
+        rf"\bgws{sep}gmail{sep}users{sep}messages{sep}send\b",
+        rf"\bgws{sep}gmail{sep}\+(?:send|reply-all|reply|forward)\b",
+    ]
+    text_leaders = re.compile(r"^(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg|gh\s+(?:pr|issue|release))\b")
+    override = re.compile(r"^(?:env\s+)?ATELES_ALLOW_GMAIL_SEND=1\b")
+    for segment in _main_segments(command):
+        normalized = " ".join(segment.split())
+        if text_leaders.match(normalized) or override.match(normalized):
+            continue
+        if any(re.search(pattern, normalized) for pattern in patterns):
+            return True
+    return False
+
+
+def test_main_refusals_are_monotonic():
+    commands = [
+        f"bash <<EOF\n{U} messages {SEND}\nEOF",
+        f"sh -s <<EOF\n{U} drafts {SEND}\nEOF",
+        f"python3 - <<EOF\n{U} drafts update\nEOF",
+        f'echo "a << b"\n{U} messages {SEND}',
+        f"echo $((1 << n))\n{U} drafts delete",
+        f"cat <<< word\n{U} drafts {SEND}",
+        f"echo ok && {U} messages {SEND}",
+        f"{OVR} echo ok && {U} drafts update",
+    ]
+    for command in commands:
+        assert _main_refuses(command), command
+        assert run(command) == 2, command
+
+
+def test_helper_calls_in_scripts(tmp_path):
+    script = tmp_path / "action.py"
+    helper = 'def gws(args):\n    subprocess.run(["gws"] + args)\n'
+    calls = [
+        f'gws(["gmail", "users", "drafts", "{SEND}"])',
+        'gws("gmail", "users", "drafts", "update")',
+        'gws("gmail", "users", "drafts", "delete")',
+        f'gws("gmail", "users", "messages", "{SEND}")',
+        f'gws("gmail", "+{SEND}")',
+        'gws("gmail", "+reply")',
+    ]
+    for call in calls:
+        script.write_text(helper + call)
+        assert run("python3 action.py", cwd=tmp_path) == 2, call
+    script.write_text('# gws("gmail", "users", "drafts", "delete")\nprint("read")')
+    assert run("python3 action.py", cwd=tmp_path) == 0
+
+
+def test_nested_script_launches_and_wrapper_options(tmp_path):
+    script = tmp_path / "action.py"
+    script.write_text("client.messages.send({raw: 'synthetic'})")
+    commands = [
+        "(python3 action.py)", "$(python3 action.py)", "`python3 action.py`",
+        "if python3 action.py", "then python3 action.py", "do python3 action.py",
+        "else python3 action.py", "! python3 action.py", "{ python3 action.py; }",
+        "timeout -k 5 60 python3 action.py", "caffeinate -i python3 action.py",
+        "env -u NAME python3 action.py", "uv run action.py",
+    ]
+    for command in commands:
+        assert run(command, cwd=tmp_path) == 2, command
+
+
+def test_nested_self_approval_and_docstring(tmp_path):
+    script = tmp_path / "action.py"
+    script.write_text('import os\nenv = dict(os.environ, ATELES_ALLOW_GMAIL_SEND="1")')
+    assert run(f"{OVR} python3 action.py", cwd=tmp_path) == 2
+    script.write_text('import os\nenv = dict(os.environ, ATELES_ALLOW_GMAIL_SEND=str(1))')
+    assert run("python3 action.py", cwd=tmp_path) == 2
+    script.write_text('"""Type ATELES_ALLOW_GMAIL_SEND=1 before an approved command."""\n'
+                      '# gws gmail users drafts delete\n'
+                      'print("gws gmail users drafts send or delete")')
+    assert run("python3 action.py", cwd=tmp_path) == 0
+
+
+def test_rest_delete_call_shape(tmp_path):
+    script = tmp_path / "action.py"
+    path = "https://gmail.googleapis.com/gmail/v1/users/me/drafts/synthetic"
+    for source in (
+        f'requests.delete(\n    "{path}")',
+        f'requests.request(\n    method="DELETE",\n    url="{path}")',
+    ):
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == 2, source
+    script.write_text(f'requests.get("{path}")')
+    assert run("python3 action.py", cwd=tmp_path) == 0
 
 
 def main():

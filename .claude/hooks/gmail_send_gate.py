@@ -54,8 +54,9 @@ close. Approval is per message, so the override is re-typed per command.
 
 This is a tripwire, not a security boundary: dynamic command construction,
 aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
-and unreadable files can escape inspection. Fail-open: any error or unparseable
-input → exit 0 (never block a session on our own bug).
+and unreadable files can escape inspection. Lists joined from parts, names
+built at run time, and modules launched with `-m` are not inspected. Fail-open:
+any error or unparseable input → exit 0 (never block a session on our own bug).
 """
 import json
 import re
@@ -143,6 +144,20 @@ OVERRIDE_ASSIGNMENT = re.compile(
     rf"|^\s*(?:(?:export|env)\s+)?{OVERRIDE_ENV}=)",
     re.MULTILINE,
 )
+NESTED_OVERRIDE_ASSIGNMENT = re.compile(
+    rf"[\(,]\s*{OVERRIDE_ENV}\s*=\s*(?:['\"]|str\s*\()"
+)
+HELPER_ACTION = re.compile(
+    rf"\bgws\s*\(\s*\[?\s*['\"]gmail['\"]{SEP}"
+    rf"(?:['\"]users['\"]{SEP}['\"]drafts['\"]{SEP}['\"](?:send|update|delete)['\"]"
+    rf"|['\"]users['\"]{SEP}['\"]messages['\"]{SEP}['\"]send['\"]"
+    rf"|['\"]\+(?:send|reply-all|reply|forward)['\"])",
+)
+SCRIPT_LAUNCH = re.compile(
+    r"(?<![\w./-])(?:python\d*(?:\.\d+)?|node|ruby|perl|bash|sh|zsh|uv|"
+    r"source|timeout|caffeinate|env|nohup|time)\b"
+    r"|(?<!\w)(?:\./|[\w.-]+/)[\w./-]+"
+)
 
 
 def log(msg: str) -> None:
@@ -203,22 +218,8 @@ def _join_line_continuations(command: str) -> str:
 
 
 def _segments(command: str):
-    """Split shell separators while preserving quoted inline programs."""
+    """Split shell separators with the original command gate rules."""
     command = _join_line_continuations(command)
-    # Heredoc prose is data, including apostrophes that would otherwise leave
-    # the shell quote tracker open across a later command.
-    lines = command.splitlines(keepends=True)
-    delimiter = None
-    for number, line in enumerate(lines):
-        if delimiter is not None:
-            if line.strip() == delimiter:
-                delimiter = None
-            lines[number] = "\n" if line.endswith("\n") else ""
-        else:
-            match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
-            if match:
-                delimiter = match.group(1)
-    command = "".join(lines)
     start = 0
     quote = None
     escaped = False
@@ -234,10 +235,6 @@ def _segments(command: str):
                 quote = char
             elif quote == char:
                 quote = None
-        elif char == "#" and quote is None and (index == 0 or command[index - 1].isspace()):
-            end = command.find("\n", index)
-            index = len(command) if end < 0 else end
-            continue
         elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
             yield command[start:index]
             if command[index:index + 2] == "&&":
@@ -254,10 +251,19 @@ def _script_source(segment: str, cwd: Path) -> str | None:
     except ValueError:
         return None
     while words:
-        if words[0] in {"env", "nohup", "time", "caffeinate"} or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+        if words[0] in {"env", "nohup", "time", "caffeinate"}:
+            words.pop(0)
+            if words and words[0] == "-u" and len(words) > 1:
+                words = words[2:]
+            while words and words[0] in {"-i", "-d", "-s", "-w"}:
+                words.pop(0)
+        elif re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
             words.pop(0)
         elif words[0] == "timeout" and len(words) > 1:
-            words = words[2:]
+            words.pop(0)
+            if words[:1] == ["-k"] and len(words) > 2:
+                words = words[2:]
+            words = words[1:]
         elif words[:2] == ["uv", "run"]:
             words = words[2:]
         else:
@@ -283,14 +289,16 @@ def _script_source(segment: str, cwd: Path) -> str | None:
             if arg == "--":
                 index += 1
                 continue
-            path = cwd / arg
+            path = cwd / arg.rstrip(")`};")
             break
         else:
             return None
     elif runner in {"source", "."} and args:
-        path = cwd / args[0]
+        path = cwd / args[0].rstrip(")`};")
+    elif runner.endswith(".py") and len(words) > 0:
+        path = cwd / words[0].rstrip(")`};")
     elif "/" in words[0]:
-        path = cwd / words[0]
+        path = cwd / words[0].rstrip(")`};")
     else:
         return None
     try:
@@ -300,7 +308,7 @@ def _script_source(segment: str, cwd: Path) -> str | None:
             log(f"warning: script exceeds 1 MB scan limit: {path}")
             source = source[:SCRIPT_LIMIT]
         text = source.decode("utf-8", errors="replace")
-        if runner not in SCRIPT_RUNNERS and not re.fullmatch(r"python\d+(?:\.\d+)?", runner) and runner not in {"source", "."} and not text.startswith("#!"):
+        if runner not in SCRIPT_RUNNERS and not re.fullmatch(r"python\d+(?:\.\d+)?", runner) and runner not in {"source", "."} and not runner.endswith(".py") and not text.startswith("#!"):
             return None
         return text
     except OSError as exc:
@@ -310,18 +318,27 @@ def _script_source(segment: str, cwd: Path) -> str | None:
 
 def _script_hit(source: str):
     """Find self-approval or a Gmail destructive action in script text."""
-    active_lines = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
-    if OVERRIDE_ASSIGNMENT.search(active_lines):
+    active_lines = "\n".join(line for line in source.splitlines()
+                             if not line.lstrip().startswith("#") and not line.lstrip().startswith("print("))
+    active_lines = re.sub(r"(?:'''|\"\"\")[\s\S]*?(?:'''|\"\"\")", "", active_lines)
+    if OVERRIDE_ASSIGNMENT.search(active_lines) or NESTED_OVERRIDE_ASSIGNMENT.search(active_lines):
         return "script override assignment", "A script cannot set its own send approval override."
+    if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):
+        return "Gmail helper call", "This script can send mail or delete a draft."
     for pattern, label, why in SENDING_PATTERNS:
         if pattern.search(active_lines):
             return label, why
-    for match in REST_ACTION.finditer(source):
+    for match in REST_ACTION.finditer(active_lines):
         route = match.group().lower()
-        statement = source[max(source.rfind(";", 0, match.start()), source.rfind("\n", 0, match.start())) + 1:match.start()]
-        if route.endswith("/send") or re.search(r"\b(?:requests\.)?delete\s*\(|\b(?:requests\.)?request\s*\(\s*['\"]DELETE['\"]", statement, re.IGNORECASE):
+        call_start = active_lines.rfind("requests.", max(0, match.start() - 500), match.start())
+        call_end = active_lines.find(")", match.end())
+        call = active_lines[call_start:call_end + 1] if call_start >= 0 and call_end >= 0 else ""
+        if route.endswith("/send") or re.match(r"requests\.delete\s*\(", call, re.IGNORECASE) or (
+            re.match(r"requests\.request\s*\(", call, re.IGNORECASE)
+            and re.search(r"(?:\bmethod\s*=\s*|\(\s*)['\"]DELETE['\"]", call, re.IGNORECASE)
+        ):
             return "Gmail REST action", "This script can send mail or delete a draft."
-    if CLIENT_ACTION.search(source):
+    if CLIENT_ACTION.search(active_lines):
         return "Gmail client action", "This script can send mail or delete a draft."
     return None
 
@@ -336,6 +353,14 @@ def find_sending_call(command: str, cwd: Path | None = None):
     send past the gate.
     """
     cwd = cwd or Path.cwd()
+    # A comment apostrophe can leave the baseline quote tracker open. This
+    # additive check still catches a literal command on the following line.
+    for line in command.splitlines()[1:]:
+        normalized_line = " ".join(line.split())
+        if not OVERRIDE_PREFIX.match(normalized_line):
+            for pattern, label, why in SENDING_PATTERNS:
+                if pattern.search(normalized_line) and not TEXT_BEARING_LEADERS.match(normalized_line):
+                    return label, why
     for segment in _segments(command):
         normalized = " ".join(segment.split())
         if not normalized:
@@ -354,8 +379,20 @@ def find_sending_call(command: str, cwd: Path | None = None):
             except (ValueError, IndexError):
                 pass
             continue
-        source = _script_source(segment, cwd)
-        if source is not None:
+        for pattern, label, why in SENDING_PATTERNS:
+            if pattern.search(normalized):
+                if OVERRIDE_PREFIX.match(normalized):
+                    log(f"inline override prefixes this {label}; allowing")
+                    break
+                return label, why
+        # Additive script inspection runs after the original command patterns.
+        # Candidate launches may be nested inside shell grouping or control flow.
+        candidates = [segment]
+        candidates.extend(segment[match.start():] for match in SCRIPT_LAUNCH.finditer(segment))
+        for candidate in candidates:
+            source = _script_source(candidate, cwd)
+            if source is None:
+                continue
             hit = _script_hit(source)
             if hit:
                 label = hit[0]
@@ -363,14 +400,8 @@ def find_sending_call(command: str, cwd: Path | None = None):
                     return hit
                 if OVERRIDE_PREFIX.match(normalized):
                     log(f"inline override prefixes this {label}; allowing")
-                    continue
-                return hit
-        for pattern, label, why in SENDING_PATTERNS:
-            if pattern.search(normalized):
-                if OVERRIDE_PREFIX.match(normalized):
-                    log(f"inline override prefixes this {label}; allowing")
                     break
-                return label, why
+                return hit
     return None
 
 
