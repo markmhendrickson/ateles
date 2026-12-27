@@ -2,12 +2,17 @@
 """Stop an assigned lead or desk once when it still owns movable tasks."""
 
 import json
+import os
 import re
 import sys
+import tempfile
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _session_integrity as si  # noqa: E402
@@ -18,12 +23,14 @@ neotoma_credentials = si.neotoma_credentials
 # Only these assigned role suffixes activate the gate; other roles stay exempt.
 GATED_ROLE_SUFFIXES = (" lead", " desk")
 _EXEMPT_ROLES = {"Decisions desk", "Swarm coordinator"}
-_OPEN = {"pending", "in_progress"}
 _HELD = {"awaiting_approval", "approved", "queued", "executing"}
 _ENTITY_ID = re.compile(r"ent_[A-Za-z0-9_]+\Z")
 _RECORD_ID = re.compile(r"ent_[0-9a-f]{24}\Z")
 _LIMIT = 25
-_MAX_ROWS = 100
+_MAX_ROWS = 200
+_MAX_BYTES = 4_000_000
+_HOOK_SECONDS = 20
+_REPEAT_SECONDS = 4 * 60 * 60
 
 
 def normalize_role(value: str) -> str:
@@ -31,7 +38,7 @@ def normalize_role(value: str) -> str:
     return " ".join(value.split())
 
 
-def read_assigned_role(session_id: str) -> str | None:
+def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
     """Return None only when this session has no role record."""
     path = si.state_path(session_id + "-role")
     try:
@@ -49,35 +56,49 @@ def read_assigned_role(session_id: str) -> str | None:
         if (not isinstance(role, str) or not role.strip() or len(role) > 600
                 or not isinstance(identifier, str) or not _RECORD_ID.fullmatch(identifier)):
             raise ValueError("role record invalid")
-        return normalize_role(role)
+        owner = record.get("task_owner")
+        if owner is not None and (not isinstance(owner, str) or not owner.strip()
+                                  or len(owner) > 200 or "\n" in owner or "\r" in owner):
+            raise ValueError("task owner invalid")
+        return (role if "\n" in role or "\r" in role else normalize_role(role),
+                owner.strip() if owner is not None else None)
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise ValueError("role record unreadable or invalid") from exc
 
 
-def _read_json(request: urllib.request.Request) -> dict:
+def _read_json(request: urllib.request.Request, deadline: float) -> dict:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("20-second hook limit exceeded")
     opener = urllib.request.build_opener(si._NoRedirectHandler)
-    with opener.open(request, timeout=5) as response:
-        raw = response.read(256_001)
-    if len(raw) > 256_000:
-        raise ValueError("response too large")
+    with opener.open(request, timeout=min(5, remaining)) as response:
+        raw = response.read(_MAX_BYTES + 1)
+    if len(raw) > _MAX_BYTES:
+        raise ValueError("4 MB response limit exceeded")
+    if time.monotonic() > deadline:
+        raise ValueError("20-second hook limit exceeded")
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("unreadable response")
     return value
 
 
-def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
+def query_owned_tasks(owner: str, base: str, bearer: str, status: str,
+                      deadline: float, today: str | None = None) -> list[dict]:
     """Read every bounded page and reject partial, repeated or drifting results."""
     rows = []
     expected_total = None
     while True:
+        filters = {
+            "assigned_to": {"op": "eq", "value": owner},
+            "status": {"op": "eq", "value": status},
+        }
+        if today is not None:
+            filters["due_date"] = {"op": "lte", "value": today}
         body = {
             "entity_type": "task", "include_snapshots": True,
             "limit": _LIMIT, "offset": len(rows),
-            "snapshot_filters": {
-                "assigned_to": {"op": "eq", "value": owner},
-                "status": {"op": "in", "value": sorted(_OPEN)},
-            },
+            "snapshot_filters": filters,
         }
         request = urllib.request.Request(
             base.rstrip("/") + "/entities/query", data=json.dumps(body).encode(),
@@ -85,7 +106,7 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
                 "Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
             },
         )
-        data = _read_json(request)
+        data = _read_json(request, deadline)
         page = data.get("entities")
         total = data.get("total")
         if (not isinstance(page, list) or type(total) is not int or total < 0
@@ -93,7 +114,7 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
                 or data.get("offset", len(rows)) != len(rows)
                 or (rows and "offset" not in data)
                 or len(page) != min(_LIMIT, total - len(rows))):
-            raise ValueError("task read incomplete")
+            raise ValueError("200-row query limit or task read incomplete")
         identifiers = [row.get("entity_id") for row in page if isinstance(row, dict)]
         if (len(identifiers) != len(page)
                 or any(not isinstance(value, str) or not value for value in identifiers)
@@ -106,12 +127,32 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
             return rows
 
 
-def read_reference(identifier: str, base: str, bearer: str) -> dict:
+def owner_has_any_task(owner: str, base: str, bearer: str, deadline: float) -> bool:
+    body = {"entity_type": "task", "include_snapshots": False, "limit": 1,
+            "offset": 0, "snapshot_filters": {
+                "assigned_to": {"op": "eq", "value": owner},
+            }}
+    request = urllib.request.Request(
+        base.rstrip("/") + "/entities/query", data=json.dumps(body).encode(),
+        method="POST", headers={
+            "Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
+        },
+    )
+    data = _read_json(request, deadline)
+    page = data.get("entities")
+    total = data.get("total")
+    if (not isinstance(page, list) or type(total) is not int or total < 0
+            or len(page) != min(1, total) or data.get("offset", 0) != 0):
+        raise ValueError("owner existence read incomplete")
+    return bool(page)
+
+
+def read_reference(identifier: str, base: str, bearer: str, deadline: float) -> dict:
     request = urllib.request.Request(
         base.rstrip("/") + "/entities/" + identifier,
         headers={"Authorization": f"Bearer {bearer}"},
     )
-    data = _read_json(request)
+    data = _read_json(request, deadline)
     if any(data.get(key) for key in ("error", "error_code", "errors", "detail")):
         raise ValueError("unreadable referenced entity")
     entity = data.get("entity", data)
@@ -127,7 +168,8 @@ def _has_blocker(value: str) -> bool:
                for char in value)
 
 
-def _movable(row: dict, owner: str, base: str, bearer: str) -> bool:
+def _movable(row: dict, owner: str, base: str, bearer: str, deadline: float,
+             today: str) -> tuple[bool, str]:
     if not isinstance(row, dict) or not isinstance(row.get("snapshot"), dict):
         raise ValueError("unreadable task snapshot")
     snapshot = row["snapshot"]
@@ -139,28 +181,88 @@ def _movable(row: dict, owner: str, base: str, bearer: str) -> bool:
         raise ValueError("task owner differs from filtered owner")
     status = snapshot.get("status")
     if status in _HELD:
-        return False
-    if status not in _OPEN:
+        raise ValueError("task status differs from filtered status")
+    if status not in {"pending", "in_progress"}:
         raise ValueError("unrecognized task state")
+    due = snapshot.get("due_date")
+    if status == "pending":
+        if not isinstance(due, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+            raise ValueError("pending task due date unreadable")
+        if due > today:
+            raise ValueError("pending task due date differs from filter")
     blocker = snapshot.get("blocked_reason")
     if blocker is not None and not isinstance(blocker, str):
         raise ValueError("unreadable task blocker")
     if isinstance(blocker, str) and _has_blocker(blocker):
-        return False
+        return False, ""
     card = snapshot.get("decision_request")
     if isinstance(card, str) and _ENTITY_ID.fullmatch(card):
-        reference = read_reference(card, base, bearer)
+        reference = read_reference(card, base, bearer, deadline)
         if (reference.get("entity_id") == card
                 and reference.get("entity_type") == "decision_request"
                 and reference["snapshot"].get("status") == "open"):
-            return False
-    return True
+            return False, ""
+    return True, "in progress" if status == "in_progress" else f"due {due}"
 
 
 def _block(reason: str) -> int:
     print(json.dumps({"decision": "block", "reason": reason}))
     sys.stderr.write(reason + "\n")
     return 2
+
+
+def _refuse(session_id: str, reason_key: str, identifiers: list[str], message: str) -> int:
+    """Suppress a repeated refusal only when a valid recent receipt covers every ID."""
+    path = si.state_path(session_id + "-idle-stop")
+    now = time.time()
+    ids = sorted(set(identifiers))
+    try:
+        if path.exists() or path.is_symlink():
+            if path.is_symlink() or path.stat().st_size > 32_000:
+                raise ValueError("unreadable refusal state")
+            state = json.loads(path.read_text(encoding="utf-8"))
+            at = state.get("at")
+            old_ids = state.get("task_ids")
+            if (state.get("session_id") == session_id and state.get("reason") == reason_key
+                    and type(at) in (int, float) and 0 <= now - at < _REPEAT_SECONDS
+                    and isinstance(old_ids, list) and all(isinstance(item, str) for item in old_ids)
+                    and set(ids).issubset(old_ids)):
+                return 0
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass  # Unknown receipt state must refuse again.
+    payload = {"session_id": session_id, "reason": reason_key, "task_ids": ids, "at": now}
+    temp_path = None
+    try:
+        fd, name = tempfile.mkstemp(prefix="idle-stop-", dir=path.parent)
+        temp_path = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    except OSError:
+        pass  # Failed persistence cannot turn a refusal into a pass.
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    return _block(message)
+
+
+def _invalid_refusal_state(session_id: str) -> bool:
+    path = si.state_path(session_id + "-idle-stop")
+    try:
+        if not path.exists() and not path.is_symlink():
+            return False
+        if path.is_symlink() or path.stat().st_size > 32_000:
+            return True
+        state = json.loads(path.read_text(encoding="utf-8"))
+        at = state.get("at")
+        return (state.get("session_id") != session_id
+                or not isinstance(state.get("reason"), str)
+                or not isinstance(state.get("task_ids"), list)
+                or any(not isinstance(item, str) for item in state["task_ids"])
+                or type(at) not in (int, float) or at > time.time())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True
 
 
 def _credentials_valid(base: str, bearer: str) -> bool:
@@ -204,6 +306,7 @@ def _unknown_event() -> int:
 
 
 def main() -> int:
+    deadline = time.monotonic() + _HOOK_SECONDS
     try:
         event = read_hook_input()
     except Exception:  # noqa: BLE001 — event cannot identify the session
@@ -216,33 +319,65 @@ def main() -> int:
     if not isinstance(session_id, str) or not session_id.strip():
         return _unknown_event()
     try:
-        role = read_assigned_role(session_id)
+        assignment = read_assigned_role(session_id)
     except Exception:  # noqa: BLE001 — role lookup cannot establish absence
         return _unknown_role()
     try:
-        if role is None or role in _EXEMPT_ROLES or not role.endswith(GATED_ROLE_SUFFIXES):
+        if assignment is None:
             return 0
+        role, task_owner = assignment
+        if len(role) > 60 or "\n" in role or "\r" in role:
+            sys.stderr.write("Stop gate warning: role record needs a short role name.\n")
+            return 0
+        if role in _EXEMPT_ROLES or not role.endswith(GATED_ROLE_SUFFIXES):
+            return 0
+        if _invalid_refusal_state(session_id):
+            return _refuse(session_id, "state invalid", [],
+                           "Owned task state is unknown: refusal state is unreadable or future-dated.")
         try:
             base, bearer = neotoma_credentials()
             if not _credentials_valid(base, bearer):
-                return _block(
+                return _refuse(session_id, "credentials", [],
                     "Owned task state is unknown: task read could not be made "
                     "because Neotoma credentials are missing or malformed."
                 )
-            owner = normalize_role(role) + " session"
-            rows = query_owned_tasks(owner, base, bearer)
-            pending = [row for row in rows if _movable(row, owner, base, bearer)]
+            owner = task_owner or role + " session"
+            today = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
+            active = query_owned_tasks(owner, base, bearer, "in_progress", deadline)
+            due = query_owned_tasks(owner, base, bearer, "pending", deadline, today)
+            if not active and not due and not owner_has_any_task(owner, base, bearer, deadline):
+                return _refuse(session_id, "owner missing", [],
+                               f"No task is assigned to '{owner}'. Set task_owner in the role record.")
+            pending = []
+            for row, expected in [(row, "in_progress") for row in active] + [
+                (row, "pending") for row in due
+            ]:
+                snapshot = row.get("snapshot", {})
+                if isinstance(snapshot, dict):
+                    snapshot = snapshot.get("snapshot", snapshot)
+                if not isinstance(snapshot, dict) or snapshot.get("status") != expected:
+                    raise ValueError("task status differs from filter")
+                movable, why = _movable(row, owner, base, bearer, deadline, today)
+                if movable:
+                    pending.append((row["entity_id"], why))
+            if time.monotonic() > deadline:
+                raise ValueError("20-second hook limit exceeded")
             if not pending:
                 return 0
-            identifiers = [row["entity_id"] for row in pending[:3]]
-            return _block(
-                "Owned tasks still need movement: " + ", ".join(identifiers)
-                + ". Move them or record a blocker on each task before ending the turn."
-            )
-        except Exception:  # noqa: BLE001 — activated gate cannot trust a partial read
-            return _block(
+            identifiers = sorted(identifier for identifier, _ in pending)
+            named = sorted(pending)[:3]
+            others = len(pending) - len(named)
+            reason = "Owned tasks still need movement: " + ", ".join(
+                f"{identifier} ({why})" for identifier, why in named
+            ) + (f" and {others} others" if others else "")
+            return _refuse(session_id, "movable", identifiers,
+                           reason + ". Move them or record a blocker on each task before ending the turn.")
+        except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
+            detail = str(exc)
+            limit = detail if "limit" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
+            return _refuse(session_id, "unknown: " + limit, [],
                 "Owned task state is unknown: task read could not be made "
-                "because Neotoma is unreachable or the task response is unreadable or incomplete."
+                "because " + limit + "."
             )
     except Exception:  # noqa: BLE001 — role was found, so unknown stays closed
         return _block(
