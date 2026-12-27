@@ -56,6 +56,13 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
 
 ### Coordinator resolver contract
 
+The signed answer script is now `execution/scripts/payment_answer.py` in this
+repository. It takes the approval entity id, the literal answer, and
+`approved` or `rejected`. It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
+`ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
+`NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
+the answer before the status and reads their observation attribution back.
+
 - **Entity and filter:** `entity_type: payment_approval`, `status == "awaiting_operator"`.
 - **Order of corrections:** `operator_answer` (the operator's literal text) first,
   then `status` (`approved` or `rejected`). Writing `status` first leaves an
