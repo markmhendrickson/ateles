@@ -1,14 +1,14 @@
 """Offline contract tests for the payment answer CLI."""
 
-import hashlib
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import CompletedProcess
 
-sys.path.insert(0, str(Path(__file__).parent))
+import pytest
 
+sys.path.insert(0, str(Path(__file__).parent))
 import payment_answer  # noqa: E402
 
 
@@ -22,204 +22,266 @@ def configured_env():
     }
 
 
-def fake_runner(calls, observations=None):
-    def run(argv, *, env):
-        calls.append((argv, env))
-        if "listObservationsForEntity" in argv:
+class FakeNeotoma:
+    def __init__(
+        self,
+        *,
+        entity_type="payment_approval",
+        status="awaiting_operator",
+        handler="session",
+    ):
+        self.snapshot = {
+            "entity_type": entity_type,
+            "snapshot": {"status": status, "handler": handler},
+        }
+        self.observations = [self.row("initial", {"status": status}, None)]
+        self.calls = []
+        self.writes = []
+        self.override_readback = None
+        self.fail_operation = None
+
+    @staticmethod
+    def row(row_id, fields, sub):
+        return {
+            "id": row_id,
+            "observed_at": (
+                f"2026-12-27T00:00:{int(row_id.split('-')[-1]):02d}Z"
+                if row_id.startswith("write-")
+                else "2026-12-26T00:00:00Z"
+            ),
+            "created_at": "2026-12-27T00:00:00Z",
+            "fields": fields,
+            "provenance": (
+                None
+                if sub is None
+                else {"agent_sub": sub, "attribution_tier": "signed"}
+            ),
+        }
+
+    def __call__(self, argv, *, env):
+        operation = argv[argv.index("--operation") + 1]
+        body = json.loads(argv[-1])
+        self.calls.append((operation, body, argv, env))
+        if operation == self.fail_operation:
             return CompletedProcess(
-                argv, 0, json.dumps({"observations": observations or []}), ""
+                argv, 17, "synthetic-secret-token", "synthetic-key-path"
             )
-        return CompletedProcess(argv, 0, "{}", "")
+        if operation == "getEntitySnapshot":
+            assert body == {"entity_id": "ent_123"}
+            response = self.snapshot
+        elif operation == "listObservationsForEntity":
+            assert set(body) == {"entity_id", "limit", "offset"}
+            rows = (
+                self.override_readback
+                if self.override_readback is not None and self.writes
+                else self.observations
+            )
+            response = {
+                "observations": rows[body["offset"] : body["offset"] + body["limit"]]
+            }
+        elif operation == "correct":
+            if set(body) != {
+                "entity_id", "entity_type", "field", "value", "idempotency_key"
+            }:
+                return CompletedProcess(argv, 17, "invalid body", "")
+            assert body["entity_id"] == "ent_123"
+            assert body["entity_type"] == "payment_approval"
+            self.writes.append(body)
+            self.observations.append(
+                self.row(
+                    f"write-{len(self.writes)}",
+                    {body["field"]: body["value"]},
+                    env["NEOTOMA_AAUTH_SUB"],
+                )
+            )
+            response = {}
+        else:
+            raise AssertionError(operation)
+        return CompletedProcess(argv, 0, json.dumps(response), "")
 
-    return run
+
+def invoke(fake, answer="attended session", status="approved"):
+    return payment_answer.main(
+        ["ent_123", answer, status],
+        runner=fake,
+        environ=configured_env(),
+        now=datetime(2026, 12, 27, tzinfo=timezone.utc),
+    )
 
 
-def test_invalid_status_and_entity_refused_without_calls():
-    calls = []
-    run = fake_runner(calls)
+def test_invalid_input_and_missing_configuration_make_no_calls(capsys):
+    fake = FakeNeotoma()
     assert (
         payment_answer.main(
-            ["ent_123", "yes", "pending"], runner=run, environ=configured_env()
+            ["ent_123", "yes", "pending"], runner=fake, environ=configured_env()
         )
         == 2
     )
     assert (
         payment_answer.main(
-            ["bad", "yes", "approved"], runner=run, environ=configured_env()
+            ["bad", "yes", "approved"], runner=fake, environ=configured_env()
         )
         == 2
     )
-    assert not calls
-
-
-def test_each_missing_variable_is_named_and_nothing_is_sent(capsys):
     for name in configured_env():
         env = configured_env()
         del env[name]
-        calls = []
         assert (
             payment_answer.main(
-                ["ent_123", "yes", "approved"],
-                runner=fake_runner(calls),
-                environ=env,
+                ["ent_123", "yes", "approved"], runner=fake, environ=env
             )
             == 2
         )
         assert name in capsys.readouterr().err
-        assert not calls
+    assert not fake.calls
 
 
-def test_order_keys_and_identity_are_explicit(capsys):
-    calls = []
-    now = datetime(2026, 12, 27, 23, 30, tzinfo=timezone.utc)
-    observations = [
-        {
-            "fields": {"operator_answer": "attended session"},
-            "provenance": {"agent_sub": "synthetic-sub", "attribution_tier": "signed"},
-        },
-        {
-            "fields": {"status": "approved"},
-            "provenance": {"agent_sub": "synthetic-sub", "attribution_tier": "signed"},
-        },
+def test_correct_body_order_identity_and_literal_answer():
+    fake = FakeNeotoma()
+    assert invoke(fake, "  YES SESSION  ") == 0
+    assert [call[0] for call in fake.calls if call[0] == "correct"] == [
+        "correct", "correct"
     ]
-    assert (
-        payment_answer.main(
-            ["ent_123", "attended session", "approved"],
-            runner=fake_runner(calls, observations),
-            environ=configured_env(),
-            now=now,
-        )
-        == 0
-    )
-    writes = [json.loads(call[0][-1]) for call in calls[:2]]
-    assert [body["fields"] for body in writes] == [
-        {"operator_answer": "attended session"},
-        {"status": "approved"},
-    ]
-    for argv, env in calls[:2]:
+    assert fake.writes[0]["field"] == "operator_answer"
+    assert fake.writes[0]["value"] == "  YES SESSION  "
+    assert fake.writes[1]["field"] == "status"
+    assert fake.writes[1]["value"] == "approved"
+    for body in fake.writes:
+        assert set(body) == {
+            "entity_id", "entity_type", "field", "value", "idempotency_key"
+        }
+    for operation, _, argv, env in fake.calls:
         assert argv[:3] == ["neotoma", "--base-url", "https://synthetic.invalid"]
-        assert argv[3:7] == ["--api-only", "request", "--aauth", "--operation"]
-        assert argv[7:9] == ["correct", "--body"]
-        assert env["NEOTOMA_AAUTH_PRIVATE_JWK_PATH"] == "synthetic-key-path"
+        assert ("--aauth" in argv) == (operation == "correct")
         assert env["NEOTOMA_AAUTH_SUB"] == "synthetic-sub"
         assert env["NEOTOMA_AAUTH_ISS"] == "synthetic-issuer"
-    assert writes[0]["idempotency_key"] == (
-        "payment-answer-ent_123-2026-12-27-"
-        + hashlib.sha256(b"attended session").hexdigest()[:12]
-    )
-    assert writes[1]["idempotency_key"] == (
-        "payment-status-ent_123-2026-12-27-"
-        + hashlib.sha256(b"approved").hexdigest()[:12]
-    )
-    output = capsys.readouterr().out
-    assert (
-        "operator_answer: attended session; agent_sub: synthetic-sub; "
-        "attribution_tier: signed" in output
-    )
-    assert (
-        "status: approved; agent_sub: synthetic-sub; attribution_tier: signed"
-        in output
-    )
 
 
-def test_different_answers_have_different_keys_and_repeat_is_stable():
+@pytest.mark.parametrize(
+    "entity_type,status,handler",
+    [
+        ("other", "awaiting_operator", "session"),
+        ("payment_approval", "approved", "session"),
+        ("payment_approval", "awaiting_operator", None),
+        ("payment_approval", "awaiting_operator", "Session"),
+    ],
+)
+def test_record_guard_refuses_without_writes(entity_type, status, handler):
+    fake = FakeNeotoma(entity_type=entity_type, status=status, handler=handler)
+    assert invoke(fake) == 1
+    assert fake.calls[0][0] == "getEntitySnapshot"
+    assert not fake.writes
+
+
+@pytest.mark.parametrize("answer,status,accepted", [
+    ("attended session", "approved", True),
+    ("YES SESSION", "approved", True),
+    ("no", "rejected", True),
+    ("yes", "approved", False),
+    ("no", "approved", False),
+    ("attended session", "rejected", False),
+    ("yes other", "approved", False),
+])
+def test_answer_status_agreement(answer, status, accepted, capsys):
+    fake = FakeNeotoma()
+    assert (invoke(fake, answer, status) == 0) == accepted
+    if not accepted:
+        assert not fake.writes
+        error = capsys.readouterr().err
+        assert "attended session" in error
+        assert "yes session" in error
+        assert "no" in error
+
+
+def test_accepted_forms_agree_with_real_parser():
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[1] / "daemons" / "monedula")
+    )
+    import monedula
+
+    for answer, status, expected in (
+        ("attended session", "approved", {"session"}),
+        ("YES SESSION", "approved", {"session"}),
+        ("no", "rejected", set()),
+    ):
+        fake = FakeNeotoma()
+        assert invoke(fake, answer, status) == 0
+        assert monedula._parse_reply(answer, ["session"]) == expected
+
+
+def test_keys_include_answer_status_and_latest_prewrite_observation():
     keys = []
-    for answer in ("one", "two", "one"):
-        calls = []
-        assert (
-            payment_answer.main(
-                ["ent_123", answer, "rejected"],
-                runner=fake_runner(calls),
-                environ=configured_env(),
-                now=datetime(2026, 12, 27, tzinfo=timezone.utc),
-            )
-            == 0
-        )
-        keys.append(json.loads(calls[0][0][-1])["idempotency_key"])
+    for answer, status, observation_id in (
+        ("attended session", "approved", "initial"),
+        ("yes session", "approved", "initial"),
+        ("attended session", "approved", "initial"),
+        ("no", "rejected", "changed"),
+        ("attended session", "approved", "changed-again"),
+        ("attended session", "approved", "changed-again"),
+    ):
+        fake = FakeNeotoma()
+        fake.observations[0]["id"] = observation_id
+        assert invoke(fake, answer, status) == 0
+        keys.append(tuple(body["idempotency_key"] for body in fake.writes))
     assert keys[0] != keys[1]
     assert keys[0] == keys[2]
+    assert len(set((keys[0], keys[3], keys[4]))) == 3
+    assert keys[4] == keys[5]
+    assert keys[0][0] != keys[0][1]
 
 
-def test_missing_readback_and_secrets_never_print(capsys):
-    calls = []
-    assert (
-        payment_answer.main(
-            ["ent_123", "answer", "rejected"],
-            runner=fake_runner(calls),
-            environ=configured_env(),
-        )
-        == 0
+@pytest.mark.parametrize(
+    "field,fault",
+    [
+        (field, fault)
+        for field in ("operator_answer", "status")
+        for fault in ("wrong_value", "wrong_writer", "null_provenance", "missing_field")
+    ],
+)
+def test_readback_refuses_each_field_failure(field, fault):
+    fake = FakeNeotoma()
+    answer_row = fake.row(
+        "write-1", {"operator_answer": "attended session"}, "synthetic-sub"
     )
-    output = capsys.readouterr()
-    assert "operator_answer: MISSING" in output.out
-    assert "status: MISSING" in output.out
-    assert "synthetic-key-path" not in output.out + output.err
-    assert "synthetic-secret-token" not in output.out + output.err
+    status_row = fake.row("write-2", {"status": "approved"}, "synthetic-sub")
+    target = answer_row if field == "operator_answer" else status_row
+    if fault == "wrong_value":
+        target["fields"][field] = "wrong"
+    elif fault == "wrong_writer":
+        target["provenance"]["agent_sub"] = "other"
+    elif fault == "null_provenance":
+        target["provenance"] = None
+    else:
+        target["fields"] = {}
+    fake.override_readback = [fake.observations[0], answer_row, status_row]
+    assert invoke(fake) == 1
+    assert len(fake.writes) == 2
 
 
-def test_failed_answer_write_stops_before_status_and_hides_subprocess_output(capsys):
-    calls = []
-
-    def failing_runner(argv, *, env):
-        calls.append(argv)
-        return CompletedProcess(argv, 1, "synthetic-secret-token", "synthetic-key-path")
-
-    assert (
-        payment_answer.main(
-            ["ent_123", "answer", "approved"],
-            runner=failing_runner,
-            environ=configured_env(),
-        )
-        == 1
-    )
-    assert len(calls) == 1
-    output = capsys.readouterr()
-    assert "synthetic-key-path" not in output.out + output.err
-    assert "synthetic-secret-token" not in output.out + output.err
+def test_readback_fetches_all_pages_without_total():
+    fake = FakeNeotoma()
+    fake.observations = [
+        fake.row(f"old-{n}", {"status": "awaiting_operator"}, None)
+        for n in range(101)
+    ]
+    assert invoke(fake) == 0
+    offsets = [
+        body["offset"]
+        for operation, body, _, _ in fake.calls
+        if operation == "listObservationsForEntity"
+    ]
+    assert offsets == [0, 100, 0, 100]
 
 
-def test_readback_fetches_all_pages_before_reporting(capsys):
-    calls = []
-
-    def paged_runner(argv, *, env):
-        calls.append(argv)
-        if "listObservationsForEntity" not in argv:
-            return CompletedProcess(argv, 0, "{}", "")
-        offset = json.loads(argv[-1])["offset"]
-        field = "operator_answer" if offset == 0 else "status"
-        row = {"fields": {field: "recorded"}, "provenance": {"agent_sub": "sub"}}
-        return CompletedProcess(
-            argv, 0, json.dumps({"observations": [row], "total": 2}), ""
-        )
-
-    assert (
-        payment_answer.main(
-            ["ent_123", "recorded", "approved"],
-            runner=paged_runner,
-            environ=configured_env(),
-        )
-        == 0
-    )
-    assert len(calls) == 4
-    output = capsys.readouterr().out
-    assert "operator_answer: recorded" in output
-    assert "status: recorded" in output
-
-
-def test_partial_readback_is_an_error(capsys):
-    def partial_runner(argv, *, env):
-        if "listObservationsForEntity" in argv:
-            return CompletedProcess(
-                argv, 0, json.dumps({"observations": [], "total": 1}), ""
-            )
-        return CompletedProcess(argv, 0, "{}", "")
-
-    assert (
-        payment_answer.main(
-            ["ent_123", "answer", "approved"],
-            runner=partial_runner,
-            environ=configured_env(),
-        )
-        == 1
-    )
-    assert "MISSING" not in capsys.readouterr().out
+@pytest.mark.parametrize(
+    "operation", ["getEntitySnapshot", "listObservationsForEntity", "correct"]
+)
+def test_failure_reports_operation_and_exit_code_without_output(operation, capsys):
+    fake = FakeNeotoma()
+    fake.fail_operation = operation
+    assert invoke(fake) == 1
+    result = capsys.readouterr()
+    assert operation in result.err
+    assert "17" in result.err
+    assert "synthetic-secret-token" not in result.out + result.err
+    assert "synthetic-key-path" not in result.out + result.err

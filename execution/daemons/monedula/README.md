@@ -56,12 +56,14 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
 
 ### Coordinator resolver contract
 
-The signed answer script is now `execution/scripts/payment_answer.py` in this
+The signed answer script is `execution/scripts/payment_answer.py` in this
 repository. It takes the approval entity id, the literal answer, and
 `approved` or `rejected`. It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
 `ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
 `NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
-the answer before the status and reads their observation attribution back.
+the answer before the status and verifies both values and their observation
+writers on read-back. The operator's current script stays in use until the
+operator switches to this command.
 
 - **Entity and filter:** `entity_type: payment_approval`, `status == "awaiting_operator"`.
 - **Order of corrections:** `operator_answer` (the operator's literal text) first,
@@ -81,7 +83,9 @@ the answer before the status and reads their observation attribution back.
   else withdraws the approval.
 - **Recovery:** a record with `status` approved but no (or a wrong) answer is held and
   alerted per payment; correct `operator_answer` on the SAME record (as the
-  configured resolver), then it is re-read on the next tick.
+  configured resolver), then it is re-read on the next tick. Records already
+  resolved with a wrong answer or signer remain on the current repair method:
+  `payment_answer.py` accepts only records still awaiting an operator answer.
 - **Operator alerts (all deduped per payment key):** a blocker when a record is raised
   (handler, session date, amount, short key), a blocker when it has been
   `awaiting_operator` longer than `MONEDULA_APPROVAL_STALE_HOURS` (default 24), a
