@@ -1343,6 +1343,34 @@ class FlyLedger:
 
         return self._write_delivery(key, write)
 
+    def settle_orphaned_delivery(self, key: str, expected: dict, task_id: str,
+                                 started_at: float, *, before) -> bool:
+        """Settle a pre-start, runless launch under the ledger lock.
+
+        The callback writes the audit intent before the replacement. A changed
+        receipt or a newly reserved run leaves the receipt untouched.
+        """
+        with self._locked():
+            data = self._load()
+            held = data.get("deliveries", {}).get(key)
+            if (held != expected or held.get("status") != "launching"
+                    or held.get("run_id") != ""
+                    or held.get("commit") not in (None, "")
+                    or held.get("task_id") != task_id
+                    or not _finite_number(held.get("recorded_at"), 0, started_at)
+                    or held["recorded_at"] >= started_at
+                    or any(row.get("task_id") == task_id
+                           for row in data["in_flight"].values())):
+                return False
+            before()
+            replacement = {**held, "status": "not_delivered", "commit": "",
+                           "orphaned_at": started_at}
+            data["deliveries"][key] = replacement
+            self._save(data)
+            if self._snapshot(self._clock()).deliveries.get(key) != replacement:
+                raise FlyLedgerError("orphaned delivery did not read back")
+            return True
+
     def supersede_delivery(self, stored: str, expected: dict, key: str, entry: dict, *,
                            before=None) -> bool:
         """Swap the receipt held under *stored* for the reservation *entry*

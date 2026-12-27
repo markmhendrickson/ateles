@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import apis
+import build_delivery
 import fly_queue_report as report
 import fly_runner
 
@@ -116,6 +118,234 @@ def test_unreadable_ledger_blocks_all_task_notes(monkeypatch):
     asyncio.run(report.report_dead_waiters(notices))
     assert notes["writes"] == 0
     assert len(notices.messages) == 1 and "unknown" in notices.messages[0]
+
+
+def test_startup_settles_dead_waiter_task_and_empty_launching_receipt(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    owner = fly_runner.this_process_owner("old")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = owner
+        ledger._save(doc)
+    key = "owner/repo#task:" + TASK
+    assert ledger.reserve_delivery(key, {"status": "launching", "run_id": "",
+                                         "commit": "", "task_id": TASK,
+                                         "recorded_at": 1, "branch": "branch", "token": "t"})
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    counts = asyncio.run(apis.settle_orphaned_fly_startup())
+    assert counts == {"tasks": 1, "receipts": 1}
+    assert state["status"] == "failed" and RUN in state["notes"]
+    assert ledger.delivery_receipts()[key]["status"] == "not_delivered"
+    assert "settle_delivery_receipt" in (tmp_path / "ledger.json.audit.jsonl").read_text()
+
+
+def test_startup_leaves_live_owner_and_launched_receipt_untouched(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    owner = fly_runner.this_process_owner("old")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = owner
+        ledger._save(doc)
+    key = "owner/repo#task:" + TASK
+    assert ledger.reserve_delivery(key, {"status": "launching", "run_id": RUN,
+                                         "task_id": TASK, "recorded_at": 1,
+                                         "branch": "branch", "token": "t"})
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: False)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing"
+    assert ledger.delivery_receipts()[key]["status"] == "launching"
+
+
+def test_startup_leaves_launched_receipt_with_dead_waiter(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(doc)
+    key = "owner/repo#task:" + TASK
+    assert ledger.reserve_delivery(key, {"status": "launching", "run_id": RUN,
+                                         "task_id": TASK, "recorded_at": 1,
+                                         "branch": "branch", "token": "t"})
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 1, "receipts": 0}
+    assert ledger.delivery_receipts()[key]["status"] == "launching"
+
+
+def test_startup_leaves_executing_task_with_live_owner(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(doc)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: False)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing" and state["notes"] == ""
+
+
+def test_startup_leaves_executing_task_with_live_machine(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(doc)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+
+    async def active_machines(_):
+        return {"complete": True, "machines": [{"run_id": RUN, "job_run_id": None}]}
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", active_machines)
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing" and state["notes"] == ""
+
+
+def test_startup_clears_waiter_after_prior_task_status_write(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(doc)
+    state = {"status": "failed", "notes": f"Fly run {RUN} orphaned after dispatcher restart",
+             "version": 2}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert RUN not in ledger.snapshot().get("queue_waiters", {})
+
+
+def test_startup_leaves_task_with_live_ledger_entry(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        doc["in_flight"][RUN] = {
+            "run_id": RUN, "owner": "old", "started_at": 1, "deadline": 2,
+            "max_cost_usd": 1, "login": False, "task_id": TASK}
+        ledger._save(doc)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing"
+
+
+def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("APIS_CLOUD_ONLY", "1")
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    assert ledger.reserve_delivery("owner/repo#task:" + TASK, {
+        "status": "launching", "run_id": "", "task_id": TASK, "recorded_at": 1,
+        "branch": "branch", "token": "t"})
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis, "run_skill", lambda *a, **k: pytest.fail("agent started"))
+    monkeypatch.setattr(apis, "dispatch_task", lambda *a, **k: pytest.fail("dispatch started"))
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 1}
+    source = Path(apis.__file__).read_text()
+    assert "await settle_orphaned_fly_startup()" in source
+
+
+def test_settled_runless_correction_can_be_superseded_against_same_head(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#42"
+    head = "a" * 40
+    target = build_delivery.ExistingPRTarget(42, "branch", "main", head)
+    plan = build_delivery.FlyDeliveryPlan("owner/repo", "branch", "main", key, None,
+                                          target=target, task_id=TASK)
+    receipt = {"status": "launching", "run_id": "", "task_id": TASK,
+               "recorded_at": 1, "branch": "branch", "token": "t",
+               "existing_pr": {"pr_number": 42, "branch": "branch",
+                               "base_branch": "main", "head_sha": head}}
+    assert ledger.reserve_delivery(key, receipt)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 1}
+    settled = ledger.delivery_receipts()[key]
+    assert build_delivery.supersedable_correction(plan, key, settled)
+    assert build_delivery.fly_delivery_entrance_blocker(
+        key, receipt_key=key, target=target) == ""
+    assert not build_delivery.supersedable_correction(
+        build_delivery.FlyDeliveryPlan("owner/repo", "branch", "main", key, None,
+                                        target=build_delivery.ExistingPRTarget(
+                                            42, "branch", "main", "b" * 40)), key, settled)
+
+
+def test_settlement_refuses_in_flight_task_and_failed_audit(tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["in_flight"][RUN] = {
+            "run_id": RUN, "owner": "old", "started_at": 1, "deadline": 2,
+            "max_cost_usd": 1, "login": False, "task_id": TASK}
+        doc["owners"]["old"] = fly_runner.this_process_owner("old")
+        ledger._save(doc)
+    expected = ledger.delivery_receipts()[key]
+    assert not ledger.settle_orphaned_delivery(
+        key, expected, TASK, 3, before=lambda: pytest.fail("audit called"))
+    with ledger._locked():
+        doc = ledger._load()
+        del doc["in_flight"][RUN]
+        ledger._save(doc)
+
+    def broken_audit():
+        raise OSError("audit unavailable")
+
+    with pytest.raises(OSError):
+        ledger.settle_orphaned_delivery(key, expected, TASK, 3, before=broken_audit)
+    assert ledger.delivery_receipts()[key] == expected
+
+
+async def _empty_machines():
+    return {"complete": True, "machines": []}
+
+
+def _task_writes(monkeypatch, state):
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _: dict(state))
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _: (dict(state), str(state["version"])))
+
+    def write(_, field, value, *, expected_version, **_kw):
+        assert expected_version == str(state["version"])
+        state[field] = value
+        state["version"] += 1
+        return SimpleNamespace(ok=True, version=str(state["version"]))
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", write)
 
 
 def test_missing_owner_record_blocks_without_note(monkeypatch):

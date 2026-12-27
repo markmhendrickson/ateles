@@ -6,8 +6,8 @@ With ``APIS_CLOUD_ONLY`` on, this dispatcher
   refuses before it spawns, and a Fly run that would have fallen back to the
   host is refused too. Fly launches are otherwise unchanged, with their own
   gates;
-* runs none of its start-up or periodic catch-up and clean-up. Live events are
-  still handled.
+* runs its narrow Fly orphan settlement at start-up, but none of its other
+  start-up or periodic catch-up and clean-up. Live events are still handled.
 
 Off means the variable is unset or exactly ``""``, ``"0"`` or ``"false"``. Any
 other value turns the mode on, so a mistyped value restricts rather than
