@@ -635,6 +635,9 @@ def test_repositoryless_delivery_is_blocked_before_local_launch(
     writes, _, store = dispatch_env
     _held_store(monkeypatch, writes, store)
     monkeypatch.setattr(apis, "_spawn_harness_skill", _REAL_SPAWN)
+    failed_messages = []
+    job = SimpleNamespace(failed=failed_messages.append)
+    monkeypatch.setattr(apis, "_activity", SimpleNamespace(started=lambda *_a, **_kw: job))
 
     async def no_local_run(*args, **kwargs):
         pytest.fail("a repositoryless delivery reached the local runner")
@@ -657,6 +660,8 @@ def test_repositoryless_delivery_is_blocked_before_local_launch(
     assert row["blocked_reason"] == reason
     assert row["result"] == reason
     assert any(reason in message for message in notifier.sent)
+    assert len(failed_messages) == 1
+    assert "names no repository" in failed_messages[0]
     assert (eid, "failed") not in writes and (eid, "completed") not in writes
 
 
