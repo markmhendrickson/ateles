@@ -79,6 +79,17 @@ def test_warn_and_above_summary_excludes_lower_and_unclassified_rows(tmp_path, c
     assert "incomplete: 2 unreadable rows" in output
 
 
+def test_summary_rejects_unknown_min_level(tmp_path):
+    with pytest.raises(ValueError, match="^unknown minimum level: unexpected$"):
+        sink.summarize(directory=tmp_path, min_level="unexpected")
+
+
+def test_summary_cli_rejects_unknown_min_level():
+    with pytest.raises(SystemExit) as exc_info:
+        sink.main(["--summary", "--min-level", "unexpected"])
+    assert exc_info.value.code == 2
+
+
 class FakeHttp:
     """Fake transport; replays the old result for a repeated idempotency key."""
 
