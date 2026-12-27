@@ -126,6 +126,24 @@ REFUSE_CASES = (
     "gh pr comment 1 -b 'GH_TOKEN=tok-operator'",
     'GITHUB_TOKEN=tok-swarm-bot GH_TOKEN=tok-operator gh pr merge 1',
     'GH_TOKEN="" gh pr create -t a', 'GH_TOKEN="" gh release create v1',
+    'GH_TOKEN=tok-operator GITHUB_TOKEN=tok-swarm-bot gh pr merge 1',
+    'export GH_TOKEN=tok-operator; gh pr merge 1', 'echo ok | gh pr comment 1', "sh -c 'gh issue close 1'",
+    # GraphQL that is a mutation, or starts with text only the shell knows
+    "gh api graphql -f query='\n  mutation($a:ID!){ x }'", "gh api graphql -f query='# note\nmutation { x }'",
+    "gh api graphql -f query=', mutation { x }'", "gh api graphql -f query='query A { x }, mutation B { y }'",
+    'gh api graphql -f query="$A $B"', 'gh api graphql -f query="${Q} { x }"',
+    'gh api graphql -f query="$(cat a) $(cat b)"', 'gh api graphql -f query="query { x } $MORE"',
+    'gh api graphql --input body.json', "bash -c 'gh api graphql -f query=\"\nmutation { x }\"'", "bash -c 'gh\tpr\tmerge\t1'",
+    "/usr/bin/gh -R o/r pr update-branch 4", "gh -Ro/r issue unknown-action 4",
+    "gh --repo=o/r pr merge 4", "gh --hostname=example.test issue delete 4",
+    "gh --hostname example.test --repo o/r pr review 4",
+    "gh api -H 'Accept: x' -X POST /repos/o/r/pulls",
+    "gh api --jq . -XPATCH https://api.example.test/repos/o/r/issues/4/labels?x=1",
+    "gh api -q . -t x --cache 1h --preview foo --method=DELETE repos/{owner}/{repo}/issues/4/lock",
+    "gh api repos/o/r/issues -fkey=value", "gh api repos/o/r/pulls --raw-field=x=y",
+    "gh api repos/o/r/issues --input=missing.json",
+    "gh api graphql -f query='mutation Named { arbitraryMutation(input: {}) { id } }'",
+    "gh api graphql -f query=@missing.graphql",
 )
 
 ALLOW_CASES = (
@@ -156,6 +174,10 @@ ALLOW_CASES = (
     "cat > n.md <<'EOF'\ngh pr merge 1\nEOF",
     "echo bash <<'EOF'\ngh pr merge 1\nEOF",
     "git status # don't", 'gh run list',
+    "gh pr view 1 --body 'gh pr merge 1'", "echo 'gh issue close 1'", 'gh pr diff 1', 'gh pr checks 1',
+    'gh pr status', 'gh issue view 1', 'gh issue list', 'gh issue status', 'gh api repos/o/r/issues -X HEAD',
+    "gh api graphql -f query='\nquery($n:Int!) {\n  x(n: $n) { id }\n}\n' -F n=\"$N\"",
+    'gh api graphql -f query="query { x(id: $ID) { id } }"', "git commit -m 'one\ngh pr merge 1'",
 )
 
 
@@ -253,14 +275,9 @@ def test_large_command_parser_under_half_second(piece, count, tail):
     assert time.monotonic() - started < 0.5
 
 
-@pytest.mark.parametrize("action", PR_ACTIONS)
-def test_pr_actions_refuse_operator(action, fake_gh):
-    assert run(f"gh pr {action} 4", fake_gh)[0] == 2
-
-
-@pytest.mark.parametrize("action", ISSUE_ACTIONS)
-def test_issue_actions_refuse_operator(action, fake_gh):
-    assert run(f"gh issue {action} 4", fake_gh)[0] == 2
+@pytest.mark.parametrize("action", [f"pr {a}" for a in PR_ACTIONS] + [f"issue {a}" for a in ISSUE_ACTIONS])
+def test_actions_refuse_operator(action, fake_gh):
+    assert run(f"gh {action} 4", fake_gh)[0] == 2
 
 
 @pytest.mark.parametrize("path", API_PATHS)
@@ -297,27 +314,6 @@ def test_unresolved_identity_refused(command, fake_gh):
     assert "Next step:" in output
 
 
-@pytest.mark.parametrize("command", (
-    "gh pr view 4", "gh pr list", "gh pr diff 4", "gh pr checks 4", "gh pr status",
-    "gh issue view 4", "gh issue list", "gh issue status",
-    "gh api repos/o/r/issues", "gh api repos/o/r/issues -X GET",
-))
-def test_reads_allowed(command, fake_gh):
-    assert run(command, fake_gh)[0] == 0
-
-
-@pytest.mark.parametrize("command", (
-    "echo ok && gh pr merge 4", "echo ok; gh issue close 4",
-    "echo ok | gh pr comment 4", "echo ok\ngh issue delete 4",
-    "echo $(gh pr merge 4)", "bash -c 'gh pr merge 4'",
-    "sh -c 'gh issue close 4'", "env gh pr merge 4",
-    "command gh issue close 4",
-    "export GH_TOKEN=tok-operator; gh pr merge 4",
-))
-def test_compounds_and_wrappers_refused(command, fake_gh):
-    assert run(command, fake_gh)[0] == 2
-
-
 def test_agent_token_allowed(fake_gh):
     assert run("gh pr create --title x", fake_gh, token="tok-swarm-bot")[0] == 0
 
@@ -330,71 +326,26 @@ def test_non_bash_ignored(fake_gh):
     assert run("gh pr merge 4", fake_gh, tool="Edit")[0] == 0
 
 
-@pytest.mark.parametrize("command", (
-    "/usr/bin/gh -R o/r pr update-branch 4", "gh -Ro/r issue unknown-action 4",
-    "gh --repo=o/r pr merge 4", "gh --hostname=example.test issue delete 4",
-    "gh --hostname example.test --repo o/r pr review 4",
-    "gh api -H 'Accept: x' -X POST /repos/o/r/pulls",
-    "gh api --jq . -XPATCH https://api.example.test/repos/o/r/issues/4/labels?x=1",
-    "gh api -q . -t x --cache 1h --preview foo --method=DELETE repos/{owner}/{repo}/issues/4/lock",
-    "gh api repos/o/r/issues -fkey=value", "gh api repos/o/r/pulls --raw-field=x=y",
-    "gh api repos/o/r/issues --input=missing.json",
-    "gh api graphql -f query='mutation Named { arbitraryMutation(input: {}) { id } }'",
-    "gh api graphql -f query=@missing.graphql",
-))
-def test_unlisted_writes_refuse_operator(command, fake_gh):
-    assert run(command, fake_gh)[0] == 2
-
-
-@pytest.mark.parametrize("command", (
-    "GH_TOKEN=$(gh auth token --user swarm-bot) gh pr merge 4",
-    "export GH_TOKEN=$(gh auth token --user swarm-bot); gh issue close 4",
-    "export GH_TOKEN=$(gh auth token --user swarm-bot) && gh pr review 4",
-    "GH_TOKEN=tok-operator GITHUB_TOKEN=tok-swarm-bot gh pr merge 4",
-))
-def test_real_agent_assignment_allowed(command, fake_gh):
-    assert run(command, fake_gh)[0] == (2 if "GH_TOKEN=tok-operator" in command else 0)
-
-
-def test_agent_token_through_shell_variable(fake_gh):
-    assert run('TOKEN=$(gh auth token --user swarm-bot); GH_TOKEN="$TOKEN" gh pr merge 4', fake_gh)[0] == 0
-
-
-def test_default_profile_is_read_and_cached(fake_gh, tmp_path):
+def _profile_guard(monkeypatch, tmp_path, **page):
     guard = _load_guard()
-    body = {"entities": [{"snapshot": {"profile_key": "default", "github_login": "operator"}}],
-            "total": 1, "has_more": False}
-    guard.neotoma_credentials = lambda: ("https://example.test", "synthetic")
-    guard.state_dir = lambda: tmp_path
-    original_urlopen = guard.urllib.request.urlopen
-    guard.urllib.request.urlopen = lambda request, timeout: io.BytesIO(json.dumps(body).encode())
-    old = os.environ.pop("APIS_OPERATOR_LOGIN", None)
-    try:
-        assert guard._operator_profile_login() == "operator"
-        assert (tmp_path / "gh_operator_login.json").stat().st_mode & 0o777 == 0o600
-        guard.urllib.request.urlopen = lambda request, timeout: (_ for _ in ()).throw(OSError())
-        assert guard._operator_profile_login() == "operator"
-    finally:
-        guard.urllib.request.urlopen = original_urlopen
-        if old is not None:
-            os.environ["APIS_OPERATOR_LOGIN"] = old
+    body = {"entities": [{"snapshot": {"profile_key": "default", "github_login": "operator"}}], **page}
+    monkeypatch.delenv("APIS_OPERATOR_LOGIN", raising=False)
+    monkeypatch.setattr(guard, "neotoma_credentials", lambda: ("https://example.test", "synthetic"))
+    monkeypatch.setattr(guard, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(guard.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(json.dumps(body).encode()))
+    return guard
 
 
-def test_partial_profile_refuses(fake_gh, tmp_path):
-    guard = _load_guard()
-    body = {"entities": [{"snapshot": {"profile_key": "default", "github_login": "operator"}}],
-            "total": 2, "has_more": True}
-    guard.neotoma_credentials = lambda: ("https://example.test", "synthetic")
-    guard.state_dir = lambda: tmp_path
-    original_urlopen = guard.urllib.request.urlopen
-    guard.urllib.request.urlopen = lambda request, timeout: io.BytesIO(json.dumps(body).encode())
-    old = os.environ.pop("APIS_OPERATOR_LOGIN", None)
-    try:
-        assert guard._operator_profile_login() == ""
-    finally:
-        guard.urllib.request.urlopen = original_urlopen
-        if old is not None:
-            os.environ["APIS_OPERATOR_LOGIN"] = old
+def test_default_profile_is_read_and_cached(monkeypatch, tmp_path):
+    guard = _profile_guard(monkeypatch, tmp_path, total=1, has_more=False)
+    assert guard._operator_profile_login() == "operator"
+    assert (tmp_path / "gh_operator_login.json").stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(guard.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    assert guard._operator_profile_login() == "operator"
+
+
+def test_partial_profile_refuses(monkeypatch, tmp_path):
+    assert _profile_guard(monkeypatch, tmp_path, total=2, has_more=True)._operator_profile_login() == ""
 
 
 def _load_guard():
@@ -402,31 +353,6 @@ def _load_guard():
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
     return guard
-
-
-@pytest.mark.parametrize("command", (
-    "git commit -m 'gh pr merge 4'", "echo 'gh issue close 4'",
-    "gh pr view 4 --body 'gh pr merge 4'", "cat > note <<'EOF'\ngh pr merge 4\nEOF",
-))
-def test_text_is_not_a_call(command, fake_gh):
-    assert run(command, fake_gh)[0] == 0
-
-
-@pytest.mark.parametrize("command", (
-    "bash -c 'gh pr merge 4'", "bash <<'EOF'\ngh pr merge 4\nEOF",
-    "echo $(gh pr merge 4)",
-))
-def test_shell_text_is_a_call(command, fake_gh):
-    assert run(command, fake_gh)[0] == 2
-
-
-@pytest.mark.parametrize("command", (
-    "gh pr view 4", "gh issue status", "gh pr merge --help",
-    "gh api -H 'Accept: x' repos/o/r/issues/4", "gh api repos/o/r/issues -X HEAD",
-    "gh api graphql -f query='query Named { viewer { login } }'",
-))
-def test_extended_reads_allowed(command, fake_gh):
-    assert run(command, fake_gh)[0] == 0
 
 
 @pytest.mark.parametrize("command", (

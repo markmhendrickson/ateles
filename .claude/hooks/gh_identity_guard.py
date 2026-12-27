@@ -114,7 +114,8 @@ def _operator_profile_login() -> str:
         return ""
 
 
-def _api_write(args: list[str]) -> bool:
+def _api_request(args: list[str]) -> tuple[str, str]:
+    """The method and the path of a gh api call."""
     method = None
     has_field = False
     path = ""
@@ -143,6 +144,11 @@ def _api_write(args: list[str]) -> bool:
         if not word.startswith("-") and not path:
             path = word
         i += 1
+    return method or ("POST" if has_field else "GET"), path
+
+
+def _api_write(args: list[str]) -> bool:
+    method, path = _api_request(args)
     if path == "graphql":
         documents = []
         for j, word in enumerate(args):
@@ -152,10 +158,10 @@ def _api_write(args: list[str]) -> bool:
                 documents.append((word.split("=", 1)[0] if word.startswith("--") else word[:2],
                                   word.split("=", 1)[1] if "=" in word else word[2:]))
         for option, document in documents:
+            if option == "--input":
+                return True  # a JSON body, which this hook does not read
             if document.startswith("query="):
                 document = document[6:]
-            if option == "--input" and not document.startswith("@"):
-                document = "@" + document
             if document.startswith("@"):
                 try:
                     source = Path(document[1:])
@@ -165,15 +171,15 @@ def _api_write(args: list[str]) -> bool:
                 except (OSError, UnicodeError):
                     return True
             graphql_code = re.sub(r'""".*?"""|"(?:\\.|[^"\\])*"|#[^\n]*', ' ', document, flags=re.S)
-            if re.search(r"(?:\A|\})\s*mutation\b", graphql_code, re.I):
-                return True
-            if document in {"-", ""} or VARIABLE.fullmatch(document) or MARKER.fullmatch(document) or document == NO_GH:
+            # A mutation, or shell text that could hold one, where an operation can start.
+            if document in {"-", ""} or re.search(
+                    r"(?:\A|\})[\s,\ufeff]*(?:mutation\b|[$\ue000]|__GH_SUB_)", graphql_code, re.I):
                 return True
         return any(word in {"--input", "-f", "-F"} and j + 1 >= len(args) for j, word in enumerate(args))
     segments = [unquote(segment).lower() for segment in urlsplit(path).path.split("/") if segment]
     if not any(segment in {"pulls", "issues"} for segment in segments):
         return False
-    return (method or ("POST" if has_field else "GET")) not in {"GET", "HEAD"}
+    return method not in {"GET", "HEAD"}
 
 
 def _gh_action(words: list[str]) -> str | None:
@@ -207,21 +213,8 @@ def _empty_token_action(words: list[str], assignments: dict[str, str]) -> str | 
         return "gh release " + subcommand if subcommand not in {"view", "list", "download"} else None
     if "api" in words and words.index("api") + 1 < len(words):
         args = words[words.index("api") + 1:]
-        if _api_write(args):
-            return "gh api write"
-        # Empty token must not silently fall through for any REST mutation.
-        method = None
-        has_field = False
-        for i, word in enumerate(args):
-            if word in {"-X", "--method"} and i + 1 < len(args):
-                method = args[i + 1].upper()
-            elif word.startswith("--method="):
-                method = word.split("=", 1)[1].upper()
-            elif word.startswith("-X") and word != "-X":
-                method = word[2:].upper()
-            if word in FIELD_OPTIONS or word.startswith(("-f", "-F", "--field=", "--raw-field=", "--input=")):
-                has_field = True
-        if (method or ("POST" if has_field else "GET")) not in {"GET", "HEAD"}:
+        # An empty token must not silently fall through for any REST write.
+        if _api_write(args) or _api_request(args)[0] not in {"GET", "HEAD"}:
             return "gh api write"
     return None
 
@@ -377,26 +370,28 @@ def _scan_command(command: str, found: Substitutions) -> str:
             continue
         if char == "\n" and quote is None and pending:
             runs_shell = _heredoc_runs_shell("".join(out[line_start:]))
-            out.append("\n")
+            out.append(" ; ")
             i += 1
             for delimiter, literal in pending:
                 text, i = _heredoc_body(command, i, delimiter)
                 if runs_shell:  # its own process, so its variables stay inside
-                    out.append(f"( {_scan_command(text, found)}\n )\n")
+                    out.append(f"( {_scan_command(text, found)} ; ) ; ")
                 elif not literal:  # the shell still runs substitutions in the data
                     at = 0
                     while at < len(text):
                         if text[at] == "`" or text.startswith("$(", at) and not text.startswith("$((", at):
                             content, at = _substitution(text, at)
-                            out.append(found.add(content) + "\n")
+                            out.append(found.add(content) + " ; ")
                         else:
                             at += 2 if text[at] == "\\" else 1
             pending.clear()
             line_start = len(out)
             continue
-        out.append(char)
         if char == "\n" and quote is None:
+            out.append(" ; ")
             line_start = len(out)
+        else:
+            out.append(char)
         i += 1
     return "".join(out)
 
@@ -427,7 +422,7 @@ def _heredoc_runs_shell(line: str) -> bool:
 
 
 def _lexer(command: str):
-    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
     lexer.whitespace_split = True
     lexer.commenters = ""
     return lexer
@@ -529,7 +524,6 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
             continue
         local = shell.copy()
         env = shell_seen = False
-        gh_words = 0
         for index, word in enumerate(words):
             match = ASSIGNMENT.fullmatch(word)
             if match:
@@ -547,13 +541,10 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
             if name in SHELL_COMMANDS and not shell_seen:
                 shell_seen = True  # its later words are the scripts, for any number of shell names
                 for script in words[index + 1:]:
-                    if " " in script:
+                    if len(script.split()) > 1:
                         yield from run(script, local)
             if name != "gh":
                 continue
-            gh_words += 1
-            if gh_words > MAX_GH_WORDS:
-                raise ValueError("too many gh words in one command")
             call = words[index:]
             action = _gh_action(call) or _empty_token_action(call, local.exported)
             if action:
