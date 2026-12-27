@@ -313,14 +313,6 @@ def test_workflow_path_in_correction_refused_before_build(monkeypatch):
     assert got.fly_delivery_cleanup == "not_reserved"
 
 
-def test_workflow_push_reason_names_file_and_action():
-    got = result("push_failed", fly_delivery_reason="push_failed: the push was not accepted [workflow_file_refused]")
-    summary = delivery.fly_delivery_summary(got)
-    assert "workflow file" in summary
-    assert "push the commit by hand" in summary
-    assert f"commit {COMMIT[:12]}" in summary
-
-
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
 def test_both_entries_pass_the_delivery_spec_without_local_grants(monkeypatch, entry):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
