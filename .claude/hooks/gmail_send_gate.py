@@ -58,10 +58,14 @@ built at run time, and modules launched with `-m` are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
 Comment lines, docstrings and prints of plain text are not inspected.
 """
+from __future__ import annotations  # keeps the hook loading on Python 3.9
+
+import ast
 import json
 import re
 import shlex
 import sys
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -183,36 +187,49 @@ SCRIPT_LAUNCH = re.compile(
     r"source|timeout|caffeinate|env|nohup|time)\b"
     r"|(?<!\w)(?:\./|[\w.-]+/)[\w./-]+"
 )
-STRING = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"")
-TRIPLE = re.compile(r"\"\"\"|\'\'\'")
-OPENS_LINE = re.compile(r"(?:\A|\n)[ \t]*[rRuU]?\Z")
-ENDS_LINE = re.compile(r"[ \t]*(?:\n|\Z)")
+PLAIN_NODES = (
+    ast.Constant, ast.JoinedStr, ast.FormattedValue, ast.Name, ast.Attribute,
+    ast.Load, ast.keyword,
+)
 
 
-def without_docstrings(source):
-    """Drop triple-quoted text that stands alone as a statement. Pairs quotes in one pass."""
-    kept, at, look = [], 0, 0
-    while opening := TRIPLE.search(source, look):
-        end = source.find(opening[0], opening.end())
-        if end < 0:
-            break  # unclosed: keep the rest, so it is still inspected
-        look = end + 3
-        if OPENS_LINE.search(source, max(0, opening.start() - 200), opening.start()) and ENDS_LINE.match(source, look):
-            kept.append(source[at:opening.start()])
-            at = look
-    return "".join(kept) + source[at:]
+def without_comments(source):
+    """Script text without blank lines and lines that hold only a comment."""
+    return "\n".join(line for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+
+def _is_inactive(node):
+    """Whether a statement is a docstring, or a print of plain text and names."""
+    if not isinstance(node, ast.Expr):
+        return False
+    value = node.value
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, str)
+    return (
+        isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "print"
+        and all(isinstance(part, PLAIN_NODES) for item in [*value.args, *value.keywords] for part in ast.walk(item))
+    )
 
 
 def active_text(source):
-    """Script text without comment lines, docstrings and prints of plain text."""
-    lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
-    kept = []
-    for line in without_docstrings("\n".join(lines)).splitlines():
-        bare = line.strip()
-        if bare.startswith("print(") and bare.endswith(")") and STRING.sub("", bare).count("(") == 1:
-            continue
-        kept.append(line)
-    return "\n".join(kept)
+    """Python text without comment lines, docstrings and prints of plain text.
+
+    Python's own parser finds them. Text it cannot parse, such as a shell
+    script, is inspected whole apart from its comment lines.
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+        found = [node for node in ast.walk(tree) if _is_inactive(node)]
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return without_comments(source)
+    lines = [line.encode() for line in re.split(r"\r\n|\r|\n", source)]
+    for node in sorted(found, key=lambda item: (item.lineno, item.col_offset), reverse=True):
+        first, last = node.lineno - 1, node.end_lineno - 1
+        kept = lines[first][:node.col_offset], lines[last][node.end_col_offset:]
+        lines[first:last + 1] = [b"".join(kept)] + [b""] * (last - first)
+    return without_comments(b"\n".join(lines).decode())
 
 
 def log(msg: str) -> None:
@@ -387,8 +404,13 @@ def _script_source(segment: str, cwd: Path) -> str | None:
 
 
 def _script_hit(source: str):
-    """Find self-approval or a Gmail destructive action in script text."""
-    active_lines = active_text(source)
+    """Find self-approval or a Gmail destructive action in active script text."""
+    if _text_hit(without_comments(source)) is None:
+        return None  # parse only a script that would be refused
+    return _text_hit(active_text(source))
+
+
+def _text_hit(active_lines: str):
     if OVERRIDE_ASSIGNMENT.search(active_lines) or NESTED_OVERRIDE_ASSIGNMENT.search(active_lines):
         return "script override assignment", "A script cannot set its own send approval override."
     if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):

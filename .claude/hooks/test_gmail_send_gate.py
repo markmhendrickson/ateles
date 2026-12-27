@@ -427,6 +427,15 @@ def test_script_active_text_keeps_executed_calls(tmp_path):
         ("single-line docstring", f'"""never run {shell_delete}"""', 0),
         ("multiline docstring", f'"""\nnever run {shell_delete}\n"""', 0),
         ("raw function docstring", f'a = """template"""\ndef f():\n    r"""never run {shell_delete}"""', 0),
+        ("plain f-string print with a name", f'print(f"never run {shell_delete} {{name}}")', 0),
+        ("f-string print with a call", """print(f"deleted {gws('gmail', 'users', 'drafts', 'delete')}")""", 2),
+        ("second string is an f-string", """print("a", f"{gws('gmail', 'users', 'drafts', 'delete')}")""", 2),
+        ("argument on its own line", f'run(\n"""{shell_delete}"""\n)', 2),
+        ("list item on its own line", f'for c in [\n"""{shell_delete}"""\n]:\n    os.system(c)', 2),
+        ("joined text on its own line", f'c = (\n"""{shell_delete}"""\n)\nos.system(c)', 2),
+        ("quotes inside a string", f"x = 'a\\\n\"\"\"'\n{delete}\n\"\"\"\n\"\"\"", 2),
+        ("call after a docstring", f'"""a"""; {delete}', 2),
+        ("shell script", f"echo ready\n{shell_delete}", 2),
         ("comment line", f'# never run {shell_delete}', 0),
     ]
     for label, source, expected in cases:
