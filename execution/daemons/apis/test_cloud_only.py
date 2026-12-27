@@ -629,6 +629,42 @@ def test_a_refused_task_is_blocked_with_the_reason(
     assert any(MARK in m for m in notifier.sent)
 
 
+def test_repositoryless_delivery_is_blocked_before_local_launch(
+    monkeypatch, dispatch_env, on  # noqa: F811
+):
+    writes, _, store = dispatch_env
+    _held_store(monkeypatch, writes, store)
+    monkeypatch.setattr(apis, "_spawn_harness_skill", _REAL_SPAWN)
+    failed_messages = []
+    job = SimpleNamespace(failed=failed_messages.append)
+    monkeypatch.setattr(apis, "_activity", SimpleNamespace(started=lambda *_a, **_kw: job))
+
+    async def no_local_run(*args, **kwargs):
+        pytest.fail("a repositoryless delivery reached the local runner")
+
+    monkeypatch.setattr(apis, "run_skill", no_local_run)
+    eid = "ent_eval_missing_repository"
+    snapshot = dict(
+        title="Implement the approved spec", description="Open a PR",
+        assigned_to="cicada", status="pending", confidence=0.95,
+        action_type="open_or_merge_pr",
+    )
+    store.rows[eid] = dict(snapshot)
+    notifier = _StubNotifier()
+
+    asyncio.run(apis.dispatch_task(eid, snapshot, "approved", notifier, gate_override=True))
+
+    row = store.rows[eid]
+    reason = "names no repository: set the repository field (owner/name) and release it again"
+    assert row["status"] == "blocked"
+    assert row["blocked_reason"] == reason
+    assert row["result"] == reason
+    assert any(reason in message for message in notifier.sent)
+    assert len(failed_messages) == 1
+    assert "names no repository" in failed_messages[0]
+    assert (eid, "failed") not in writes and (eid, "completed") not in writes
+
+
 @pytest.mark.parametrize("value, scheduled", [("0", 1), ("1", 0)])
 def test_a_build_release_schedules_recovery_only_with_the_mode_off(
     monkeypatch, value, scheduled
