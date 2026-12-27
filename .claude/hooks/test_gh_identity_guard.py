@@ -3,6 +3,9 @@ import json
 import os
 import subprocess
 import sys
+import importlib.util
+import io
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -44,7 +47,7 @@ else:
     return tmp_path
 
 
-def run(command, fake_gh, *, token=None, github_token=None, operator="operator", tool="Bash"):
+def run(command, fake_gh, *, token=None, github_token=None, operator="operator", tool="Bash", extra_env=None):
     env = os.environ.copy()
     env["PATH"] = str(fake_gh) + os.pathsep + env["PATH"]
     env["APIS_OPERATOR_LOGIN"] = operator
@@ -54,6 +57,7 @@ def run(command, fake_gh, *, token=None, github_token=None, operator="operator",
         env["GH_TOKEN"] = token
     if github_token is not None:
         env["GITHUB_TOKEN"] = github_token
+    env.update(extra_env or {})
     result = subprocess.run(
         [sys.executable, str(HOOK)],
         input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}),
@@ -103,7 +107,7 @@ def test_operator_identity_paths(command, fake_gh):
 def test_unresolved_identity_refused(command, fake_gh):
     code, output = run(command, fake_gh, token="unknown-token" if command == "gh pr merge 4" else None)
     assert code == 2
-    assert "verified-identity helper" in output
+    assert "Next step:" in output
 
 
 @pytest.mark.parametrize("command", (
@@ -137,3 +141,127 @@ def test_missing_operator_login_refused(fake_gh):
 
 def test_non_bash_ignored(fake_gh):
     assert run("gh pr merge 4", fake_gh, tool="Edit")[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    "/usr/bin/gh -R o/r pr update-branch 4", "gh -Ro/r issue unknown-action 4",
+    "gh --repo=o/r pr merge 4", "gh --hostname=example.test issue delete 4",
+    "gh --hostname example.test --repo o/r pr review 4",
+    "gh api -H 'Accept: x' -X POST /repos/o/r/pulls",
+    "gh api --jq . -XPATCH https://api.example.test/repos/o/r/issues/4/labels?x=1",
+    "gh api -q . -t x --cache 1h --preview foo --method=DELETE repos/{owner}/{repo}/issues/4/lock",
+    "gh api repos/o/r/issues -fkey=value", "gh api repos/o/r/pulls --raw-field=x=y",
+    "gh api repos/o/r/issues --input=missing.json",
+    "gh api graphql -f query='mutation Named { arbitraryMutation(input: {}) { id } }'",
+    "gh api graphql -f query=@missing.graphql",
+))
+def test_unlisted_writes_refuse_operator(command, fake_gh):
+    assert run(command, fake_gh)[0] == 2
+
+
+@pytest.mark.parametrize("command", (
+    "GH_TOKEN=$(gh auth token --user agent) gh pr merge 4",
+    "export GH_TOKEN=$(gh auth token --user agent); gh issue close 4",
+    "export GH_TOKEN=$(gh auth token --user agent) && gh pr review 4",
+    "GH_TOKEN=operator-token GITHUB_TOKEN=agent-token gh pr merge 4",
+))
+def test_real_agent_assignment_allowed(command, fake_gh):
+    assert run(command, fake_gh)[0] == (2 if "GH_TOKEN=operator-token" in command else 0)
+
+
+def test_agent_token_through_shell_variable(fake_gh):
+    assert run('TOKEN=$(gh auth token --user agent); GH_TOKEN="$TOKEN" gh pr merge 4', fake_gh)[0] == 0
+
+
+def test_default_profile_is_read_and_cached(fake_gh, tmp_path):
+    guard = _load_guard()
+    body = {"entities": [{"snapshot": {"profile_key": "default", "github_login": "operator"}}],
+            "total": 1, "has_more": False}
+    guard.neotoma_credentials = lambda: ("https://example.test", "synthetic")
+    guard.state_dir = lambda: tmp_path
+    original_urlopen = guard.urllib.request.urlopen
+    guard.urllib.request.urlopen = lambda request, timeout: io.BytesIO(json.dumps(body).encode())
+    old = os.environ.pop("APIS_OPERATOR_LOGIN", None)
+    try:
+        assert guard._operator_profile_login() == "operator"
+        assert (tmp_path / "gh_operator_login.json").stat().st_mode & 0o777 == 0o600
+        guard.urllib.request.urlopen = lambda request, timeout: (_ for _ in ()).throw(OSError())
+        assert guard._operator_profile_login() == "operator"
+    finally:
+        guard.urllib.request.urlopen = original_urlopen
+        if old is not None:
+            os.environ["APIS_OPERATOR_LOGIN"] = old
+
+
+def test_partial_profile_refuses(fake_gh, tmp_path):
+    guard = _load_guard()
+    body = {"entities": [{"snapshot": {"profile_key": "default", "github_login": "operator"}}],
+            "total": 2, "has_more": True}
+    guard.neotoma_credentials = lambda: ("https://example.test", "synthetic")
+    guard.state_dir = lambda: tmp_path
+    original_urlopen = guard.urllib.request.urlopen
+    guard.urllib.request.urlopen = lambda request, timeout: io.BytesIO(json.dumps(body).encode())
+    old = os.environ.pop("APIS_OPERATOR_LOGIN", None)
+    try:
+        assert guard._operator_profile_login() == ""
+    finally:
+        guard.urllib.request.urlopen = original_urlopen
+        if old is not None:
+            os.environ["APIS_OPERATOR_LOGIN"] = old
+
+
+def _load_guard():
+    spec = importlib.util.spec_from_file_location("guard_under_test", HOOK)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return guard
+
+
+@pytest.mark.parametrize("command", (
+    "git commit -m 'gh pr merge 4'", "echo 'gh issue close 4'",
+    "gh pr view 4 --body 'gh pr merge 4'", "cat > note <<'EOF'\ngh pr merge 4\nEOF",
+))
+def test_text_is_not_a_call(command, fake_gh):
+    assert run(command, fake_gh)[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    "bash -c 'gh pr merge 4'", "bash <<'EOF'\ngh pr merge 4\nEOF",
+    "echo $(gh pr merge 4)",
+))
+def test_shell_text_is_a_call(command, fake_gh):
+    assert run(command, fake_gh)[0] == 2
+
+
+@pytest.mark.parametrize("command", (
+    "gh pr view 4", "gh issue status", "gh pr merge --help",
+    "gh api -H 'Accept: x' repos/o/r/issues/4", "gh api repos/o/r/issues -X HEAD",
+    "gh api graphql -f query='query Named { viewer { login } }'",
+))
+def test_extended_reads_allowed(command, fake_gh):
+    assert run(command, fake_gh)[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    'GH_TOKEN="" gh release create v1',
+    'GH_TOKEN="" gh api repos/o/r/releases -X POST',
+    'GH_TOKEN="" gh api repos/o/r/labels -f name=x',
+))
+def test_empty_inline_token_refuses_other_mutations(command, fake_gh):
+    code, output = run(command, fake_gh)
+    assert code == 2
+    assert "token is empty" in output
+
+
+def test_internal_error_refuses_only_covered_call():
+    guard = _load_guard()
+    guard.find_violation = lambda command: (_ for _ in ()).throw(RuntimeError("synthetic"))
+    output = io.StringIO()
+    guard.read_hook_input = lambda: {"tool_name": "Bash", "tool_input": {"command": "git status"}}
+    with contextlib.redirect_stderr(output):
+        assert guard.main() == 0
+    assert "internal error" in output.getvalue()
+    guard.read_hook_input = lambda: {"tool_name": "Bash", "tool_input": {"command": "gh -Ro/r pr merge 4"}}
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        assert guard.main() == 2
+    assert "gh pr/issue/api call" in output.getvalue()

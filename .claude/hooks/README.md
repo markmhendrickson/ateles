@@ -2,6 +2,20 @@
 
 Repo-scoped Claude Code hooks, registered in `../settings.json`.
 
+## `gh_identity_guard.py` (PreToolUse)
+
+Checks Bash command text for `gh pr`, `gh issue`, and mutating `gh api` calls.
+It allows the short list of read actions and refuses covered writes when the
+resolved GitHub login is the operator, cannot be read, or cannot be compared
+with the default operator profile. An empty inline token is refused. Use a
+verified swarm token, for example
+`GH_TOKEN="$(gh auth token --user <agent-login>)" <the same command>`.
+
+The operator login comes from `APIS_OPERATOR_LOGIN` or a complete default
+`operator_profile` read; a successful read is cached for 24 hours in hook
+state. The hook judges command text only. Direct HTTP, scripts that call `gh`,
+and commands on other machines are outside its scope.
+
 ## `ateles-session-start.sh` (SessionStart)
 
 Makes **Ateles** — the T2 resident "primary operator interface" / orchestrator
