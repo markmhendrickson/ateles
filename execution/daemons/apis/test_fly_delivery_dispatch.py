@@ -206,6 +206,7 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ("Edit .github/workflows/release[final].yml", True),
     ("Edit .github/workflows/nested/release candidate.yaml", True),
     ("Edit https://example.invalid/repo/.github/workflows/check.yml", True),
+    ("Edit https://example.invalid/repo/.github/workflows/check.yml#L4", True),
     (r"Edit C:\repo\.github\workflows\release candidate.yaml", True),
     ("Edit .github%2Fworkflows%2Frelease%20candidate.yml", True),
     ("Edit .github%5Cworkflows%5Ccheck.yml", True),

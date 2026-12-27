@@ -87,7 +87,7 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
 _WORKFLOW_PATH_RE = re.compile(
     r"(?:^|[\s/\\'\"`(\[{<:=])\.github[/\\]workflows[/\\]"
     r"(?:[^/\\]+[/\\])*[^/\\]+?\.ya?ml"
-    r"(?=$|[\s'\"`)\]}>;,!?:]|\.(?=$|[\s'\"`)\]}>;,!?:]))",
+    r"(?=$|[\s'\"`)\]}>;,!?:#]|\.(?=$|[\s'\"`)\]}>;,!?:#]))",
     re.IGNORECASE,
 )
 _ESCAPED_PATH_CHAR_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
