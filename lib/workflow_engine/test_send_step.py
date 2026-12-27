@@ -114,6 +114,23 @@ def test_approval_without_content_hash_never_sends():
     assert adapter.sends == []
 
 
+@pytest.mark.parametrize("recipients", ["", [], [""]])
+def test_empty_recipient_never_calls_adapter(recipients):
+    message = {**DRAFT["message"], "to": recipients}
+    draft = {**DRAFT, "message": message}
+    approval = {**APPROVAL, "content_hash": sha256(json.dumps(
+        message, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")).hexdigest()}
+    adapter, ledger = FakeMailAdapter(), {}
+
+    result = run(adapter=adapter, ledger=ledger, draft=draft, approval=approval)
+
+    assert result["result"] == "not_sent"
+    assert result["reason_category"] == "content_mismatch"
+    assert adapter.sends == []
+    assert ledger == {}
+
+
 def test_send_uses_approved_message_snapshot():
     draft = {**DRAFT, "message": DRAFT["message"].copy()}
 
@@ -148,8 +165,6 @@ def test_read_back_confirms_send_and_ledger_precedes_confirmation():
     assert adapter.reads == ["provider-a"]
     assert ledger[("draft-a", 3)] == {"draft_id": "draft-a", "draft_version": 3,
                                       "key": ("draft-a", 3),
-                                      "content_hash": APPROVAL["content_hash"],
-                                      "provider_id": "provider-a",
                                       "result": "sent", "time": NOW.isoformat(),
                                       "reason_category": None}
 
@@ -163,7 +178,7 @@ def test_two_calls_one_send_returns_stored_result():
     assert len(adapter.reads) == 1
 
 
-def test_same_identifiers_with_new_approved_content_fail_closed():
+def test_same_identifiers_with_new_approved_content_replays_without_resend():
     adapter, ledger = FakeMailAdapter(), {}
     first = run(adapter=adapter, ledger=ledger)
     changed = {**DRAFT, "message": {**DRAFT["message"], "body": "New approved reply."}}
@@ -174,8 +189,7 @@ def test_same_identifiers_with_new_approved_content_fail_closed():
     second = run(adapter=adapter, ledger=ledger, draft=changed, approval=approval)
 
     assert first["result"] == "sent"
-    assert second["result"] == "unknown"
-    assert second["do_not_resend"] is True
+    assert second == first
     assert adapter.sends == [DRAFT["message"]]
     assert adapter.reads == ["provider-a"]
 
@@ -195,8 +209,7 @@ def test_confirmation_is_built_after_final_ledger_write(monkeypatch):
 
 
 VALID_RECORD = {"draft_id": "draft-a", "draft_version": 3, "key": ("draft-a", 3),
-                "content_hash": APPROVAL["content_hash"],
-                "provider_id": "provider-a", "result": "sent", "time": NOW.isoformat(),
+                "result": "sent", "time": NOW.isoformat(),
                 "reason_category": None}
 
 
@@ -216,9 +229,8 @@ VALID_RECORD = {"draft_id": "draft-a", "draft_version": 3, "key": ("draft-a", 3)
     {**VALID_RECORD, "draft_version": 4},
     {**VALID_RECORD, "draft_version": 3.0},
     {key: value for key, value in VALID_RECORD.items() if key != "draft_version"},
-    {**VALID_RECORD, "content_hash": "different"},
-    {**VALID_RECORD, "content_hash": "é"},
-    {key: value for key, value in VALID_RECORD.items() if key != "content_hash"},
+    {**VALID_RECORD, "content_hash": APPROVAL["content_hash"]},
+    {**VALID_RECORD, "provider_id": "provider-a"},
 ])
 def test_malformed_ledger_record_fails_closed(stored):
     adapter = FakeMailAdapter()
@@ -301,3 +313,25 @@ def test_confirmation_uses_passed_language_table(language, expected):
     policy = {"send_external_comms": True, "language": language,
               "language_table": LANGUAGE_TABLE}
     assert run(policy=policy)["confirmation"] == expected
+
+
+@pytest.mark.parametrize("outcome,template", [
+    ("sent", "Sent at {missing}."),
+    ("sent", "Sent at {reason}."),
+    ("sent", "Sent at {time:invalid}."),
+    ("sent", "Sent at {time[0]}"),
+    ("not_sent", "Not sent: {missing}."),
+    ("unknown", "Unknown: {missing}."),
+    ("sent", "Sent at {time"),
+])
+def test_invalid_confirmation_template_prevents_send(outcome, template):
+    adapter, ledger = FakeMailAdapter(), {}
+    table = {**LANGUAGE_TABLE["en"], outcome: template}
+    policy = {"send_external_comms": True, "language": "en",
+              "language_table": {"en": table}}
+
+    with pytest.raises(ValueError, match="invalid language table"):
+        run(adapter=adapter, ledger=ledger, policy=policy)
+
+    assert adapter.sends == []
+    assert ledger == {}

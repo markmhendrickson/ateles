@@ -11,6 +11,7 @@ from datetime import datetime
 from hashlib import sha256
 from hmac import compare_digest
 import json
+from string import Formatter
 from typing import Protocol
 
 
@@ -24,9 +25,9 @@ def _approved_message_snapshot(message: object) -> tuple[str, dict] | None:
     if not isinstance(message, dict) or not isinstance(message.get("body"), str):
         return None
     recipients = message.get("to")
-    if not (isinstance(recipients, str) or
-            isinstance(recipients, list) and all(isinstance(item, str)
-                                                 for item in recipients)):
+    if not (isinstance(recipients, str) and bool(recipients) or
+            isinstance(recipients, list) and bool(recipients) and
+            all(isinstance(item, str) and bool(item) for item in recipients)):
         return None
     try:
         content = json.dumps(message, sort_keys=True, separators=(",", ":"),
@@ -47,16 +48,15 @@ def _valid_time(value: object) -> bool:
 
 
 def _valid_record(record: object, key: tuple, draft_id: object,
-                  version: object, approved_hash: str) -> bool:
-    if not isinstance(record, dict) or record.get("key") != key:
+                  version: object) -> bool:
+    if (not isinstance(record, dict) or
+            set(record) != {"draft_id", "draft_version", "key", "result",
+                            "time", "reason_category"} or record.get("key") != key):
         return False
     if (type(record.get("draft_id")) is not type(draft_id) or
             record.get("draft_id") != draft_id or
             type(record.get("draft_version")) is not type(version) or
-            record.get("draft_version") != version or
-            not isinstance(record.get("content_hash"), str) or
-            not record["content_hash"].isascii() or
-            not compare_digest(record["content_hash"], approved_hash)):
+            record.get("draft_version") != version):
         return False
     result = record.get("result")
     reason = record.get("reason_category")
@@ -81,6 +81,22 @@ def _confirmation(record: dict, policy: dict) -> str:
     return templates["unknown"]
 
 
+def _validate_templates(templates: dict) -> None:
+    allowed_fields = {"sent": "time", "not_sent": "reason", "unknown": None}
+    formatter = Formatter()
+    try:
+        for outcome, allowed_field in allowed_fields.items():
+            template = templates[outcome]
+            if not isinstance(template, str):
+                raise ValueError("invalid language table")
+            for _, field, format_spec, conversion in formatter.parse(template):
+                if field is not None and (field != allowed_field or
+                                          format_spec or conversion):
+                    raise ValueError("invalid language table")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid language table") from exc
+
+
 def _response(record: dict, policy: dict) -> dict:
     outcome = record["result"]
     return {"result": outcome, "reason_category": record["reason_category"],
@@ -92,10 +108,7 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
               adapter: MailAdapter, ledger: dict, now) -> dict:
     """Send only an exactly approved draft; return only categorized outcomes."""
     # Validate the presentation input before the irreversible operation.
-    templates = policy["language_table"][policy["language"]]
-    for outcome in ("sent", "not_sent", "unknown"):
-        if not isinstance(templates[outcome], str):
-            raise ValueError("invalid language table")
+    _validate_templates(policy["language_table"][policy["language"]])
     if policy.get("send_external_comms") is not True:
         return _response({"result": "not_sent", "reason_category": "sending_off",
                           "time": None}, policy)
@@ -117,17 +130,19 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
         return _response({"result": "not_sent", "reason_category": "content_mismatch",
                           "time": None}, policy)
 
+    sent_time = now.isoformat()
+    if not _valid_time(sent_time):
+        raise ValueError("invalid send time")
+
     key = (draft_id, version)
     # A failed claim prevents any adapter call. An interrupted or failed final
     # write leaves the claimed unknown record in place.
     record = {"draft_id": draft_id, "draft_version": version, "key": key,
-              "content_hash": approved_hash,
-              "provider_id": None, "result": "unknown", "time": None,
-              "reason_category": "send_unknown"}
+              "result": "unknown", "time": None, "reason_category": "send_unknown"}
     claim = record.copy()
     prior = ledger.setdefault(key, claim)
     if prior is not claim:
-        if not _valid_record(prior, key, draft_id, version, approved_hash):
+        if not _valid_record(prior, key, draft_id, version):
             return _response({"result": "unknown", "reason_category": "ledger_unknown",
                               "time": None}, policy)
         return _response(prior, policy)
@@ -140,7 +155,6 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
     if provider_id is None:
         record.update(result="not_sent", reason_category="adapter_refused")
     elif isinstance(provider_id, str) and provider_id:
-        record["provider_id"] = provider_id
         record["reason_category"] = "read_back_unknown"
         try:
             read_back = adapter.read_back(provider_id)
@@ -149,7 +163,7 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
         if (isinstance(read_back, dict) and
                 read_back.get("provider_id") == provider_id):
             if read_back.get("status") == "sent":
-                record.update(result="sent", time=now.isoformat(),
+                record.update(result="sent", time=sent_time,
                               reason_category=None)
             elif read_back.get("status") == "refused":
                 record.update(result="not_sent", reason_category="provider_refused")
