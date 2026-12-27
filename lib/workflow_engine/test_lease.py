@@ -57,14 +57,57 @@ def test_reclaim_by_current_holder_is_idempotent():
     assert client.lease_write_count == writes
 
 
-def test_future_return_does_not_make_lease_returned_yet():
+def test_future_return_makes_lease_unreadable_until_return_time():
     client = record()
     assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
     assert return_lease(client, writer(client), "task-1", "mine", NOW + timedelta(minutes=2))
 
-    assert read_state(client, "task-1", NOW + timedelta(minutes=1)).state == "held"
-    assert claim(client, writer(client), "task-1", "other", NOW + timedelta(minutes=1), TTL).status is LeaseStatus.OTHER_HOLDER
+    with pytest.raises(RuntimeError):
+        read_state(client, "task-1", NOW + timedelta(minutes=1))
+    assert claim(client, writer(client), "task-1", "other", NOW + timedelta(minutes=1), TTL).status is LeaseStatus.UNREADABLE_LEASE
     assert client.lease_write_count == 2
+
+
+@pytest.mark.parametrize("changes,at", [
+    ({"task_id": ""}, NOW),
+    ({"task_id": 1}, NOW),
+    ({"task_id": "task-2"}, NOW),
+    ({"runner_id": ""}, NOW),
+    ({"runner_id": 1}, NOW),
+    ({"claimed_at": None}, NOW),
+    ({"claimed_at": "bad"}, NOW),
+    ({"expires_at": None}, NOW),
+    ({"expires_at": "bad"}, NOW),
+    ({"expires_at": NOW - TTL}, NOW),
+    ({"returned_at": "bad"}, NOW),
+    ({"returned_at": NOW - timedelta(seconds=1)}, NOW),
+    ({"returned_at": NOW + TTL + timedelta(seconds=1)}, NOW),
+    ({"returned_at": NOW + timedelta(seconds=1)}, NOW),
+    ({}, NOW - timedelta(seconds=1)),
+])
+def test_malformed_lease_edge_refuses_claim_without_write(changes, at):
+    client = record()
+    client._leases["task-1"] = replace(LeaseEdge("task-1", "mine", NOW, NOW + TTL), **changes)
+
+    assert claim(client, writer(client), "task-1", "mine", at, TTL).status is LeaseStatus.UNREADABLE_LEASE
+    assert client.lease_write_count == 0
+
+
+@pytest.mark.parametrize("runner_id", ["", None, 1])
+def test_claim_refuses_invalid_runner_even_when_unassigned(runner_id):
+    client = record()
+    assert not claim(client, writer(client), "task-1", runner_id, NOW, TTL)
+    assert client.lease_write_count == 0
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+@pytest.mark.parametrize("runner_id", ["", None, 1])
+def test_sink_refuses_invalid_runner_even_when_unassigned(surface, runner_id):
+    client = record()
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", runner_id, NOW, NOW + TTL)
+    assert not sink.compare_and_write_lease("task-1", None, edge, new_claim=True)
+    assert client.lease_write_count == 0
 
 
 @pytest.mark.parametrize("surface", ["fake", "wrapper"])

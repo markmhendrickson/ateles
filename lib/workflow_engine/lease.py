@@ -15,6 +15,7 @@ from lib.workflow_engine.record import (
     NonProductionCheckpointWriter,
     ProductionWriteRefused,
     lease_task_row,
+    valid_lease_edge,
 )
 
 
@@ -89,8 +90,8 @@ def read_state(record: FakeRecordClient, task_id: str, now: datetime) -> LeaseSt
         return None
     if edge is UNKNOWN:
         raise RuntimeError("lease read is unknown")
-    if edge.task_id != task_id:
-        raise RuntimeError("lease task does not match requested task")
+    if not valid_lease_edge(edge, task_id, now):
+        raise RuntimeError("lease edge is unreadable")
     if edge.returned_at is not None and edge.returned_at <= now:
         state = "returned"
     elif edge.expires_at <= now:
@@ -121,6 +122,8 @@ def claim(
     _writer(record, writer)
     if ttl <= timedelta(0):
         raise ValueError("lease ttl must be positive")
+    if not isinstance(runner_id, str) or not runner_id:
+        return LeaseResult(LeaseStatus.INELIGIBLE_TASK)
     try:
         tasks = record.read_rows("task", scope=task_id)
     except Exception:

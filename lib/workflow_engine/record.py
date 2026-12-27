@@ -135,6 +135,38 @@ class LeaseEdge:
     returned_at: datetime | None = None
 
 
+def valid_lease_edge(edge: object, task_id: str, now: datetime) -> bool:
+    """A lease edge may authorize only after its complete lifecycle is readable."""
+    if not isinstance(edge, LeaseEdge) or not isinstance(task_id, str) or not task_id:
+        return False
+    if not isinstance(edge.task_id, str) or not edge.task_id or edge.task_id != task_id:
+        return False
+    if not isinstance(edge.runner_id, str) or not edge.runner_id:
+        return False
+    if (
+        not isinstance(now, datetime)
+        or not isinstance(edge.claimed_at, datetime)
+        or not isinstance(edge.expires_at, datetime)
+    ):
+        return False
+    if edge.returned_at is not None and not isinstance(edge.returned_at, datetime):
+        return False
+    try:
+        return (
+            edge.claimed_at <= edge.expires_at
+            and edge.claimed_at <= now
+            and (
+                edge.returned_at is None
+                or (
+                    edge.claimed_at <= edge.returned_at <= edge.expires_at
+                    and edge.returned_at <= now
+                )
+            )
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 class LeaseWriteStatus(str, Enum):
     COMMITTED = "committed"
     CONFLICT = "conflict"
@@ -400,6 +432,11 @@ class FakeRecordClient:
         self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, new_claim: bool,
         at: datetime | None = None,
     ) -> bool:
+        write_at = getattr(edge, "claimed_at", None) if new_claim else at
+        if not valid_lease_edge(edge, task_id, write_at) or (
+            expected is not None and not valid_lease_edge(expected, task_id, write_at)
+        ):
+            return False
         try:
             tasks = self.read_rows("task", scope=task_id)
             task, valid = lease_task_row(tasks, task_id)
