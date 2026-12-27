@@ -14,7 +14,7 @@
     [
       "PreToolUse",
       "gh_identity_guard.py",
-      "Edit|Write|NotebookEdit|Bash"
+      "Bash"
     ],
     [
       "PreToolUse",

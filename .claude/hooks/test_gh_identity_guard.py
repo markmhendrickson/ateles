@@ -1,103 +1,139 @@
-#!/usr/bin/env python3
-"""Exercise gh_identity_guard.py against block/allow cases.
-
-The hazard: `GH_TOKEN=""` (empty but SET) is not "no token" to `gh` — it
-silently falls back to the ambient keyring identity instead of erroring,
-which is how a PR landed under the operator's own account instead of the
-intended agent's. This hook catches the literal empty-token-prefix shape on
-a mutating `gh` call at PreToolUse, before the network round-trip;
-execution/scripts/verify_gh_identity.py is the authoritative live check for
-everywhere else (daemons, scripts) that a shell-command pattern can't see.
-"""
+"""Exercise the GitHub write guard with a controlled gh identity resolver."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-HOOK = str(Path(__file__).with_name("gh_identity_guard.py"))
-
-BLOCK = [
-    ("empty GH_TOKEN, double-quoted, pr create", 'GH_TOKEN="" gh pr create --title x --body-file b.md'),
-    ("empty GH_TOKEN, single-quoted, pr create", "GH_TOKEN='' gh pr create --title x"),
-    ("GH_TOKEN= with nothing after, pr create", "GH_TOKEN= gh pr create --title x"),
-    ("empty GITHUB_TOKEN, pr merge", 'GITHUB_TOKEN="" gh pr merge 123 --squash'),
-    ("empty GH_TOKEN, issue create", 'GH_TOKEN="" gh issue create --title x --body y'),
-    ("empty GH_TOKEN, issue comment", 'GH_TOKEN="" gh issue comment 5 --body hi'),
-    ("empty GH_TOKEN, release create", 'GH_TOKEN="" gh release create v1.0.0'),
-    ("empty GH_TOKEN, api POST via -X", 'GH_TOKEN="" gh api repos/o/r/issues -X POST -f title=x'),
-    ("empty GH_TOKEN, api POST via --method", 'GH_TOKEN="" gh api repos/o/r/issues --method POST -f title=x'),
-    ("empty GH_TOKEN with env prefix form", 'env GH_TOKEN="" gh pr create --title x'),
-    ("hidden after innocuous first segment", 'echo staging && GH_TOKEN="" gh pr create --title x'),
-    ("hidden after cd", 'cd /tmp && GH_TOKEN="" gh pr create --title x'),
-    ("multiple segments, violation last", 'echo a; echo b; GH_TOKEN="" gh pr merge 1'),
-    ("newline-separated segments", 'echo a\nGH_TOKEN="" gh pr create --title x'),
-]
-
-ALLOW = [
-    ("valid-looking token, pr create", "GH_TOKEN=ghp_realvaluehere1234567890 gh pr create --title x"),
-    ("valid-looking token, pr merge", "GH_TOKEN=ghp_realvaluehere1234567890 gh pr merge 1 --squash"),
-    ("empty token but read-only pr view", 'GH_TOKEN="" gh pr view 123'),
-    ("empty token but read-only pr list", 'GH_TOKEN="" gh pr list'),
-    ("empty token but read-only issue view", 'GH_TOKEN="" gh issue view 5'),
-    ("empty token but api GET (no mutating verb)", 'GH_TOKEN="" gh api repos/o/r/issues'),
-    ("empty token but auth status", 'GH_TOKEN="" gh auth status'),
-    ("empty token, no gh at all", 'GH_TOKEN="" echo hello'),
-    ("no gh mentioned", "echo hello world"),
-    ("commit message documenting the hazard", 'git commit -m "fix: block GH_TOKEN=\\"\\" gh pr create"'),
-    ("real token present, unrelated later segment", "GH_TOKEN=ghp_x gh pr create --title x && echo done"),
-]
+HOOK = Path(__file__).with_name("gh_identity_guard.py")
+PR_ACTIONS = ("create", "merge", "review", "close", "reopen", "comment", "edit", "ready")
+ISSUE_ACTIONS = ("create", "comment", "edit", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin")
+API_PATHS = (
+    "repos/o/r/pulls/4/merge", "repos/o/r/pulls/4/reviews",
+    "repos/o/r/pulls/4/comments", "repos/o/r/pulls/4/reviews/8/events",
+    "repos/o/r/pulls/4/reviews/8/dismissals", "repos/o/r/issues", "repos/o/r/issues/4",
+    "repos/o/r/issues/4/comments",
+)
+GRAPHQL_MUTATIONS = (
+    "mergePullRequest", "addPullRequestReview", "createIssue", "updateIssue",
+    "addComment", "closeIssue", "submitPullRequestReview",
+    "updatePullRequestReview", "dismissPullRequestReview", "addPullRequestReviewThread",
+)
 
 
-def run(command, tool="Bash"):
-    payload = json.dumps({"tool_name": tool, "tool_input": {"command": command}})
-    p = subprocess.run(
-        [sys.executable, HOOK],
-        input=payload,
-        capture_output=True,
-        text=True,
+@pytest.fixture
+def fake_gh(tmp_path):
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if args[:3] == ['auth', 'token', '--user']:
+    print('operator-token' if args[3] == 'operator' else 'agent-token')
+elif 'api' in args and 'user' in args:
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+
+    if token not in (None, '', 'operator-token', 'agent-token'):
+        sys.exit(1)
+    print('operator' if token == 'operator-token' or not token else 'agent')
+else:
+    sys.exit(1)
+""")
+    gh.chmod(0o755)
+    return tmp_path
+
+
+def run(command, fake_gh, *, token=None, github_token=None, operator="operator", tool="Bash"):
+    env = os.environ.copy()
+    env["PATH"] = str(fake_gh) + os.pathsep + env["PATH"]
+    env["APIS_OPERATOR_LOGIN"] = operator
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
+    if token is not None:
+        env["GH_TOKEN"] = token
+    if github_token is not None:
+        env["GITHUB_TOKEN"] = github_token
+    result = subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}),
+        capture_output=True, text=True, env=env,
     )
-    return p.returncode
+    return result.returncode, result.stdout
 
 
-@pytest.mark.parametrize("label,cmd", BLOCK, ids=[label for label, _ in BLOCK])
-def test_block_empty_token_mutating_gh(label, cmd):
-    assert run(cmd) == 2, label
+@pytest.mark.parametrize("action", PR_ACTIONS)
+def test_pr_actions_refuse_operator(action, fake_gh):
+    assert run(f"gh pr {action} 4", fake_gh)[0] == 2
 
 
-@pytest.mark.parametrize("label,cmd", ALLOW, ids=[label for label, _ in ALLOW])
-def test_allow_safe_or_read_only(label, cmd):
-    assert run(cmd) == 0, label
+@pytest.mark.parametrize("action", ISSUE_ACTIONS)
+def test_issue_actions_refuse_operator(action, fake_gh):
+    assert run(f"gh issue {action} 4", fake_gh)[0] == 2
 
 
-def test_non_bash_tool_is_ignored():
-    assert run('GH_TOKEN="" gh pr create --title x', tool="Edit") == 0
+@pytest.mark.parametrize("path", API_PATHS)
+@pytest.mark.parametrize("method", ("POST", "PATCH", "PUT", "DELETE"))
+def test_api_writes_refuse_operator(path, method, fake_gh):
+    assert run(f"gh api {path} --method {method}", fake_gh)[0] == 2
 
 
-def test_malformed_json_fail_open():
-    p = subprocess.run(
-        [sys.executable, HOOK], input="not json", capture_output=True, text=True
-    )
-    assert p.returncode == 0
+@pytest.mark.parametrize("mutation", GRAPHQL_MUTATIONS)
+def test_graphql_mutations_refuse_operator(mutation, fake_gh):
+    cmd = f"gh api graphql -f query='mutation {{ {mutation}(input: {{}}) {{ clientMutationId }} }}'"
+    assert run(cmd, fake_gh)[0] == 2
 
 
-def test_empty_stdin_fail_open():
-    p = subprocess.run(
-        [sys.executable, HOOK], input="", capture_output=True, text=True
-    )
-    assert p.returncode == 0
+@pytest.mark.parametrize("command", (
+    "GH_TOKEN=operator-token gh pr merge 4",
+    "GITHUB_TOKEN=operator-token gh issue close 4",
+    "env GH_TOKEN=operator-token gh pr comment 4",
+    "gh pr merge 4 --hostname github.example",
+    "GH_TOKEN=$(gh auth token --user operator) gh pr merge 4",
+    "gh pr merge 4",
+))
+def test_operator_identity_paths(command, fake_gh):
+    assert run(command, fake_gh, token="agent-token" if "GH_TOKEN=" in command and "GITHUB_TOKEN=" not in command else None)[0] == 2
 
 
-def test_missing_tool_input_fail_open():
-    p = subprocess.run(
-        [sys.executable, HOOK],
-        input=json.dumps({"tool_name": "Bash"}),
-        capture_output=True,
-        text=True,
-    )
-    assert p.returncode == 0
+@pytest.mark.parametrize("command", (
+    "GH_TOKEN= gh pr merge 4", "GH_TOKEN='' gh issue close 4",
+    "GH_TOKEN=unknown-token gh pr merge 4", "gh pr merge 4",
+))
+def test_unresolved_identity_refused(command, fake_gh):
+    code, output = run(command, fake_gh, token="unknown-token" if command == "gh pr merge 4" else None)
+    assert code == 2
+    assert "verified-identity helper" in output
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+@pytest.mark.parametrize("command", (
+    "gh pr view 4", "gh pr list", "gh pr diff 4", "gh pr checks 4", "gh pr status",
+    "gh issue view 4", "gh issue list", "gh issue status",
+    "gh api repos/o/r/issues", "gh api repos/o/r/issues -X GET",
+))
+def test_reads_allowed(command, fake_gh):
+    assert run(command, fake_gh)[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    "echo ok && gh pr merge 4", "echo ok; gh issue close 4",
+    "echo ok | gh pr comment 4", "echo ok\ngh issue delete 4",
+    "echo $(gh pr merge 4)", "bash -c 'gh pr merge 4'",
+    "sh -c 'gh issue close 4'", "env gh pr merge 4",
+    "command gh issue close 4",
+    "export GH_TOKEN=operator-token; gh pr merge 4",
+))
+def test_compounds_and_wrappers_refused(command, fake_gh):
+    assert run(command, fake_gh)[0] == 2
+
+
+def test_agent_token_allowed(fake_gh):
+    assert run("gh pr create --title x", fake_gh, token="agent-token")[0] == 0
+
+
+def test_missing_operator_login_refused(fake_gh):
+    assert run("gh pr create --title x", fake_gh, token="agent-token", operator="")[0] == 2
+
+
+def test_non_bash_ignored(fake_gh):
+    assert run("gh pr merge 4", fake_gh, tool="Edit")[0] == 0

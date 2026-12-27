@@ -1,147 +1,177 @@
 #!/usr/bin/env python3
-"""PreToolUse hook — refuse a `gh` mutating call staged with an EMPTY GH_TOKEN.
+"""Refuse GitHub pull-request and issue writes without a verified swarm identity.
 
-Companion to execution/scripts/verify_gh_identity.py, which does the
-authoritative live check (asks GitHub who a token actually resolves to).
-This hook catches the same hazard one step earlier, at the shell-command
-level, before the network round-trip: a Bash command of the form
-
-    GH_TOKEN="" gh pr create ...
-    GH_TOKEN= gh pr create ...
-
-An empty-but-SET GH_TOKEN/GITHUB_TOKEN is not "no token" to `gh` — `gh`
-silently treats it the same as unset and falls back to whatever account is
-active in the shared keyring session on this host. That produced a PR opened
-under the operator's own account instead of the intended agent's, with no
-error anywhere in the path (repro: `GH_TOKEN="" gh api user --jq .login`
-succeeds and prints the keyring identity; `GH_TOKEN="badtoken" gh api user`
-correctly fails loudly instead — the empty-string case is the one gap).
-
-This hook only catches the LITERAL shape of an inline empty-token prefix on
-a mutating `gh` invocation (pr create, pr merge, pr close, issue
-create/close/comment, api with a mutating verb, release create). It cannot
-see a token that is empty because of an *unset* shell variable expanding to
-nothing several layers up (e.g. a variable set by a script that itself
-silently resolved empty) — that is exactly why
-execution/scripts/verify_gh_identity.py exists as the authoritative,
-call-anywhere check: run it before spawning a child or invoking `gh` from
-any script, not only from an interactively-typed shell command.
-
-Explicitly NOT covered (allowed):
-  - Any gh invocation with a non-empty (even if invalid) GH_TOKEN/GITHUB_TOKEN
-    prefix — an invalid token already fails loudly at the API, which is
-    correct behaviour; this hook only closes the SILENT gap.
-  - Read-only gh calls (pr view, pr list, issue view, api GET, auth status).
-  - `gh auth login` / `gh auth switch` — those are flagged elsewhere (project
-    convention: interactive-only, never run by an agent) and are out of scope
-    for this specific empty-token hazard.
-  - Any command that doesn't mention `gh`.
-
-Fail-open: any error or unparseable input → exit 0 (never block a session on
-our own bug).
+This PreToolUse hook judges Bash commands before the shared gh keyring can
+silently supply the operator's login. Identity lookup is read-only. An unknown
+identity is a refusal for the covered write actions.
 """
+from __future__ import annotations
+
 import json
+import os
 import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 
-# Matches GH_TOKEN="" / GH_TOKEN='' / GH_TOKEN= (nothing) / GITHUB_TOKEN
-# equivalents, optionally after `env `, immediately followed by whitespace
-# then a `gh` invocation somewhere later in the same segment.
-EMPTY_TOKEN_PREFIX = re.compile(
-    r"(?:^|(?<=[\s;&|]))"
-    r"(?:env\s+)?"
-    r"(GH_TOKEN|GITHUB_TOKEN)="
-    r"(?:\"\"|''|)(?=[\s]|$)"
-)
-
-# Mutating gh subcommands worth gating. Reads (view/list/status) are allowed —
-# an empty-token READ under the wrong identity is not a delivered side effect,
-# and gating it too would make every `gh pr view` sensitive to this hook.
-MUTATING_GH = re.compile(
-    r"\bgh\b.*\b(?:"
-    r"pr\s+(?:create|merge|close|edit|comment|review)|"
-    r"issue\s+(?:create|close|comment|edit)|"
-    r"release\s+(?:create|delete|edit)|"
-    r"api\s+.*(?:-X\s*(?:POST|PATCH|PUT|DELETE)|--method\s*(?:POST|PATCH|PUT|DELETE))"
-    r")\b"
-)
-
-SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
+PR_ACTIONS = {"merge", "review", "close", "reopen", "comment", "edit", "ready", "create"}
+ISSUE_ACTIONS = {"create", "comment", "edit", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin"}
+API_PATH = re.compile(r"^/?repos/[^/]+/[^/]+/(?:pulls/\d+/(?:merge|comments|reviews(?:/\d+(?:/(?:events|dismissals))?)?|pending[_-]reviews(?:/\d+)?)|issues(?:/\d+(?:/comments)?)?)(?:\?.*)?$")
+GRAPHQL_MUTATION = re.compile(r"\b(?:mergePullRequest|addPullRequestReview(?:Thread)?|submitPullRequestReview|updatePullRequestReview|dismissPullRequestReview|createIssue|updateIssue|addComment|closeIssue)\b")
+SEGMENTS = re.compile(r"&&|\|\||[;|\n]|\$\(|`")
+GH_CALL = re.compile(r"\bgh\s+(?:(?:--hostname|--repo)\s+\S+\s+)*(?:pr|issue|api)\b")
+TEXT_LEADER = re.compile(r"^\s*(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg)\b")
+TOKEN_ASSIGNMENT = re.compile(r"\b(GH_TOKEN|GITHUB_TOKEN)=([^\s;|&]*)")
+TOKEN_SUBSTITUTION = re.compile(r"gh\s+auth\s+token\s+--user\s+([\w-]+)")
+FIX = "Run as the swarm account via the verified-identity helper."
 
 
-def log(msg: str) -> None:
-    try:
-        print(f"[gh_identity_guard] {msg}", file=sys.stderr)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def deny(reason: str) -> int:
-    print(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": reason,
-                }
-            }
-        )
-    )
+def deny() -> int:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "Refused GitHub pull-request or issue write: identity is the operator or could not be verified. " + FIX,
+    }}))
     return 2
 
 
-def guidance(var_name: str) -> str:
-    return (
-        f"Refused: this command prefixes a `gh` call with an EMPTY "
-        f"{var_name} (`{var_name}=\"\"` or `{var_name}=` with nothing after it).\n\n"
-        f"`gh` treats an empty-but-set {var_name} the same as unset and "
-        f"silently falls back to whatever account is active in the shared "
-        f"keyring session — this is the exact failure that opened a PR under "
-        f"the operator's own account instead of the intended agent's, with "
-        f"no error anywhere in the path.\n\n"
-        f"Fix: provision the real token before running this command, or run\n"
-        f"  python3 execution/scripts/verify_gh_identity.py --expect-login <agent>\n"
-        f"first to confirm what identity you actually have. Never let a `gh` "
-        f"mutating call proceed on an empty token."
-    )
+def _words(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
 
 
-def find_violation(command: str):
-    for segment in SEGMENT_SPLIT.split(command):
-        normalized = segment.strip()
-        if not normalized or "gh" not in normalized:
+def _is_write(segment: str) -> bool:
+    words = _words(segment)
+    for index, word in enumerate(words):
+        if word in {"bash", "sh", "zsh"} and index + 2 < len(words) and words[index + 1] in {"-c", "-lc"}:
+            if _is_write(words[index + 2]):
+                return True
+        if word != "gh":
             continue
-        m = EMPTY_TOKEN_PREFIX.search(normalized)
-        if m and MUTATING_GH.search(normalized):
-            return m.group(1)
-    return None
+        args = words[index + 1:]
+        while args and args[0] in {"--hostname", "--repo", "-R"}:
+            args = args[2:]
+        if len(args) < 2:
+            continue
+        if args[0] == "pr" and args[1] in PR_ACTIONS:
+            return True
+        if args[0] == "issue" and args[1] in ISSUE_ACTIONS:
+            return True
+        if args[0] != "api":
+            continue
+        path = next((arg for arg in args[1:] if not arg.startswith("-") and arg not in {"POST", "PATCH", "PUT", "DELETE", "GET"}), "")
+        if path == "graphql":
+            if GRAPHQL_MUTATION.search(segment) and re.search(r"\bmutation\b", segment, re.I):
+                return True
+            file_arg = next((arg.split("@", 1)[1] for arg in args if "query=@" in arg), None)
+            if "--input" in args:
+                position = args.index("--input")
+                file_arg = args[position + 1] if position + 1 < len(args) else None
+            if file_arg:
+                try:
+                    source = Path(file_arg)
+                    if source.stat().st_size > 1024 * 1024:
+                        return True
+                    content = source.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    return True
+                return bool(GRAPHQL_MUTATION.search(content) and re.search(r"\bmutation\b", content, re.I))
+            if "--input" in args or "query=@" in segment:
+                return True
+            return False
+        if not API_PATH.search(path):
+            continue
+        method = "GET"
+        for position, arg in enumerate(args):
+            if arg in {"-X", "--method"} and position + 1 < len(args):
+                method = args[position + 1].upper()
+            elif arg.startswith("--method="):
+                method = arg.split("=", 1)[1].upper()
+            elif arg.startswith("-X") and len(arg) > 2:
+                method = arg[2:].upper()
+        if method != "GET" or any(arg in {"-f", "-F", "--field", "--raw-field", "--input"} for arg in args):
+            return True
+    return False
+
+
+def _token_from_substitution(command: str, host: str | None) -> str | None:
+    match = TOKEN_SUBSTITUTION.search(command)
+    if not match:
+        return None
+    args = ["gh", "auth", "token", "--user", match.group(1)]
+    if host:
+        args.extend(["--hostname", host])
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _identity(command: str, segment: str) -> str | None:
+    host_match = re.search(r"--hostname(?:=|\s+)([\w.-]+)", segment)
+    host = host_match.group(1) if host_match else None
+    env = os.environ.copy()
+    assignment = TOKEN_ASSIGNMENT.search(segment)
+    substituted = _token_from_substitution(command, host)
+    if assignment:
+        value = assignment.group(2).strip("\"'")
+        if "$" in value or "`" in value:
+            value = substituted or ""
+        if not value:
+            return None
+        env[assignment.group(1)] = value
+    elif substituted is not None:
+        if not substituted:
+            return None
+        env["GH_TOKEN"] = substituted
+    # An explicitly empty token may fall through to the keyring in gh.
+    if any(name in env and not env[name] for name in ("GH_TOKEN", "GITHUB_TOKEN")):
+        return None
+    args = ["gh", "api"]
+    if host:
+        args.extend(["--hostname", host])
+    args.extend(["user", "--jq", ".login"])
+    try:
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def find_violation(command: str) -> bool:
+    operator = os.environ.get("APIS_OPERATOR_LOGIN", "").strip()
+    command = re.sub(r"\\[ \t]*\n", " ", command)
+    for segment in SEGMENTS.split(command):
+        if TEXT_LEADER.match(segment) and not re.search(r"\b(?:bash|sh)\s+-c\b", segment):
+            continue
+        if not GH_CALL.search(segment) or not _is_write(segment):
+            continue
+        if TOKEN_ASSIGNMENT.search(command) and not TOKEN_ASSIGNMENT.search(segment) and not TOKEN_SUBSTITUTION.search(command):
+            return True
+        login = _identity(command, segment)
+        if not login or not operator or login.casefold() == operator.casefold():
+            return True
+    return False
 
 
 def main() -> int:
     payload = read_hook_input()
     if payload.get("tool_name") != "Bash":
         return 0
-
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str) or "gh" not in command:
         return 0
-
-    var_name = find_violation(command)
-    if var_name is None:
-        return 0
-
-    log(f"blocking empty {var_name} on a mutating gh call")
-    return deny(guidance(var_name))
+    return deny() if find_violation(command) else 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception as exc:  # noqa: BLE001 — fail open, never break a session
-        log(f"internal error, failing open: {exc}")
-        sys.exit(0)
+    except Exception:  # noqa: BLE001
+        sys.exit(deny())
