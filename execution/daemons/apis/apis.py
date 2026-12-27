@@ -912,6 +912,11 @@ def _dispatch_mode_from_snapshot(snapshot: dict) -> str | None:
 
 
 
+_MISSING_DELIVERY_REPOSITORY_REASON = (
+    "names no repository: set the repository field (owner/name) and release it again"
+)
+
+
 def _correction_not_started(skill: str, reason: str):
     return SkillResult(skill, False, None, "", "", error=reason,
                        fly_delivery_not_launched=True, fly_delivery_cleanup="not_reserved")
@@ -1031,8 +1036,8 @@ async def _spawn_harness_skill(
     # the gate holds for the operator) gets what delivery needs, exactly as the
     # swarm build handoff does: a dedicated worktree as cwd (git-root grants on
     # Codex are derived from it) and a scoped network grant. A task of any other
-    # class, or one that names no repository, runs as before with neither — the
-    # sandbox is widened for a dispatch that delivers and for nothing else
+    # class runs as before with neither — the sandbox is widened for a dispatch
+    # that delivers and for nothing else
     # (ateles#590). Without this, a task-routed build wrote correct code and
     # then failed with "sandbox denied network access" (ateles#1448).
     delivery: dict[str, object] = {}
@@ -1055,6 +1060,12 @@ async def _spawn_harness_skill(
             return _correction_not_started(skill, "the correction source already has an active builder")
     if build_delivery.is_delivery_dispatch(skill, action_class):
         if not repository:
+            if cloud_only.enabled():
+                return SkillResult(
+                    skill, False, None, "", "",
+                    error=_MISSING_DELIVERY_REPOSITORY_REASON,
+                    local_launch_refused=True,
+                )
             log.warning(
                 f"[{DAEMON_NAME}] {skill} task {entity_id} is a delivery task but "
                 "names no repository — running without worktree or network"
@@ -5767,13 +5778,16 @@ async def _dispatch_task(
             notifier.send(notice, priority=Priority.BLOCKER, handler=DAEMON_NAME)
             job.failed(f"task {entity_id} → {skill} prelaunch technical repair")
         elif getattr(result, "local_launch_refused", False):
-            # Cloud-only mode refused the launch: nothing ran. BLOCKED, not
+            # Cloud-only mode stopped this dispatch: nothing ran. BLOCKED, not
             # FAILED: the watchdog retries FAILED tasks.
-            reason = (
-                f"not started: {result.error}. Nothing ran, and this task is not "
-                "retried automatically: dispatch it again once it can run on Fly or "
-                "the mode is off (turning it off also restarts the catch-up sweeps)"
-            )
+            if result.error == _MISSING_DELIVERY_REPOSITORY_REASON:
+                reason = result.error
+            else:
+                reason = (
+                    f"not started: {result.error}. Nothing ran, and this task is not "
+                    "retried automatically: dispatch it again once it can run on Fly or "
+                    "the mode is off (turning it off also restarts the catch-up sweeps)"
+                )
             _run_stage("assistant", f"{skill}: {reason}", stage="blocked")
             if run_session:
                 update_run_session_status(run_session, status="failed")
@@ -5786,7 +5800,9 @@ async def _dispatch_task(
                 f"{skill} on {entity_id}: {reason}",
                 priority=Priority.OPERATOR_DECISION, handler=DAEMON_NAME,
             )
-            job.failed(f"task {entity_id} → {skill} refused by cloud-only mode")
+            failure = ("names no repository" if result.error == _MISSING_DELIVERY_REPOSITORY_REASON
+                       else "refused by cloud-only mode")
+            job.failed(f"task {entity_id} → {skill} {failure}")
         elif getattr(result, "remote_outcome_unknown", False):
             # ateles#1456: the remote run may have done its work. BLOCKED, not
             # FAILED: the watchdog retries FAILED tasks and leaves BLOCKED ones
