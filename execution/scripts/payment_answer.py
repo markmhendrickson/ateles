@@ -13,8 +13,13 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from lib.daemon_runtime.neotoma_signed import TRUSTED_ATTRIBUTION_TIERS  # noqa: E402
 
 REQUIRED_ENV = (
     "ATELES_PAYMENT_APPROVER_JWK_PATH",
@@ -27,8 +32,23 @@ REQUIRED_ENV = (
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-def _run(argv: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
+class RequestFailure(RuntimeError):
+    def __init__(self, message: str, *, unknown: bool = False) -> None:
+        super().__init__(message)
+        self.unknown = unknown
+
+
+class RefusingArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def _run(
+    argv: list[str], *, env: dict[str, str], timeout: int
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv, env=env, capture_output=True, text=True, check=False, timeout=timeout
+    )
 
 
 def _request(
@@ -44,9 +64,12 @@ def _request(
     if signed:
         argv.append("--aauth")
     argv.extend(["--operation", operation, "--body", json.dumps(body)])
-    result = runner(argv, env=env)
+    try:
+        result = runner(argv, env=env, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise RequestFailure(f"{operation} timed out after 60 seconds", unknown=True) from exc
     if result.returncode != 0:
-        raise RuntimeError(f"{operation} failed with exit code {result.returncode}")
+        raise RequestFailure(f"{operation} failed with exit code {result.returncode}")
     try:
         payload = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
@@ -62,7 +85,8 @@ def _read_observations(
     runner: Runner, base_url: str, entity_id: str, env: dict[str, str]
 ) -> list[dict]:
     observations: list[dict] = []
-    while True:
+    seen_ids: set[str] = set()
+    for _ in range(50):
         page = _request(
             runner,
             base_url,
@@ -74,9 +98,15 @@ def _read_observations(
         rows = page.get("observations")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise RuntimeError("observation read returned an invalid response")
+        for row in rows:
+            row_id = row.get("id")
+            if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
+                raise RuntimeError("observation read repeated or omitted an id")
+            seen_ids.add(row_id)
         observations.extend(rows)
         if len(rows) < 100:
             return observations
+    raise RuntimeError("observation read exceeded 50 pages")
 
 
 def _latest(observations: list[dict], field: str | None = None) -> dict | None:
@@ -99,7 +129,7 @@ def _latest(observations: list[dict], field: str | None = None) -> dict | None:
 
 
 def _verify_readback(
-    observations: list[dict], expected: dict[str, str], sub: str
+    observations: list[dict], expected: dict[str, str], sub: str, expected_jkt: str | None
 ) -> None:
     for field, value in expected.items():
         row = _latest(observations, field)
@@ -108,6 +138,14 @@ def _verify_readback(
         provenance = row.get("provenance")
         if not isinstance(provenance, dict) or provenance.get("agent_sub") != sub:
             raise RuntimeError(f"observation read did not confirm {field} writer")
+        tier = provenance.get("attribution_tier")
+        if not isinstance(tier, str) or tier not in TRUSTED_ATTRIBUTION_TIERS:
+            raise RuntimeError(f"observation read did not confirm {field} attribution tier")
+        thumbprint = provenance.get("agent_thumbprint")
+        if not isinstance(thumbprint, str) or not thumbprint.strip():
+            raise RuntimeError(f"observation read did not confirm {field} key thumbprint")
+        if expected_jkt is not None and thumbprint != expected_jkt:
+            raise RuntimeError(f"observation read did not confirm {field} key thumbprint")
 
 
 def _print_observations(observations: list[dict]) -> None:
@@ -133,27 +171,31 @@ def main(
     environ: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(
+    parser = RefusingArgumentParser(
         description="Record a signed payment approval answer."
     )
     parser.add_argument("entity_id")
     parser.add_argument("answer")
     parser.add_argument("status")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except ValueError as exc:
+        print(f"Refusing: {exc}. Nothing was written.", file=sys.stderr)
+        return 1
     if not args.entity_id.startswith("ent_") or len(args.entity_id) <= 4:
         print(
-            "Refusing: entity_id must start with ent_ and have an identifier.",
+            "Refusing: entity_id must start with ent_ and have an identifier. Nothing was written.",
             file=sys.stderr,
         )
-        return 2
+        return 1
     if args.status not in ("approved", "rejected"):
-        print("Refusing: status must be approved or rejected.", file=sys.stderr)
-        return 2
+        print("Refusing: status must be approved or rejected. Nothing was written.", file=sys.stderr)
+        return 1
     config = os.environ if environ is None else environ
     for name in REQUIRED_ENV:
         if not config.get(name):
-            print(f"Refusing: {name} is required.", file=sys.stderr)
-            return 2
+            print(f"Refusing: {name} is required. Nothing was written.", file=sys.stderr)
+            return 1
 
     process_env = dict(config)
     process_env.update(
@@ -169,6 +211,7 @@ def main(
         (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date().isoformat()
     )
     base_url = config["NEOTOMA_BASE_URL"]
+    write_results = {"operator_answer": "not sent", "status": "not sent"}
     try:
         record = _request(
             runner,
@@ -192,12 +235,25 @@ def main(
             raise RuntimeError("record handler is not canonical")
         accepted = (f"attended {handler}", f"yes {handler}")
         normalized = args.answer.strip().lower()
+        rejection = (
+            args.answer.lower() == "no"
+            or (
+                len(args.answer) >= 3
+                and args.answer[:2].lower() == "no"
+                and (
+                    args.answer[2] == " "
+                    or unicodedata.category(args.answer[2]).startswith("P")
+                )
+                and "\n" not in args.answer
+                and "\r" not in args.answer
+            )
+        )
         if (args.status == "approved" and normalized not in accepted) or (
-            args.status == "rejected" and normalized != "no"
+            args.status == "rejected" and not rejection
         ):
             raise RuntimeError(
                 "answer and status disagree; accepted forms: "
-                f"{accepted[0]!r}, {accepted[1]!r} for approved; 'no' for rejected"
+                f"{accepted[0]!r}, {accepted[1]!r} for approved; 'no' with optional reason for rejected"
             )
         before = _read_observations(runner, base_url, args.entity_id, process_env)
         latest = _latest(before)
@@ -213,20 +269,27 @@ def main(
                 separators=(",", ":"),
             )
             digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
-            _request(
-                runner,
-                base_url,
-                "correct",
-                {
-                    "entity_id": args.entity_id,
-                    "entity_type": "payment_approval",
-                    "field": field,
-                    "value": value,
-                    "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
-                },
-                process_env,
-                signed=True,
-            )
+            write_results[field] = "unknown result"
+            try:
+                _request(
+                    runner,
+                    base_url,
+                    "correct",
+                    {
+                        "entity_id": args.entity_id,
+                        "entity_type": "payment_approval",
+                        "field": field,
+                        "value": value,
+                        "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
+                    },
+                    process_env,
+                    signed=True,
+                )
+            except RequestFailure as exc:
+                if not exc.unknown:
+                    write_results[field] = "failed"
+                raise
+            write_results[field] = "succeeded"
         observations = _read_observations(
             runner, base_url, args.entity_id, process_env
         )
@@ -234,11 +297,21 @@ def main(
             observations,
             {"operator_answer": args.answer, "status": args.status},
             config["ATELES_PAYMENT_APPROVER_SUB"],
+            config.get("MONEDULA_PAYMENT_APPROVER_JKT"),
         )
         _print_observations(observations)
+        if not config.get("MONEDULA_PAYMENT_APPROVER_JKT"):
+            print("Key thumbprint was not compared with MONEDULA_PAYMENT_APPROVER_JKT.")
     except (OSError, RuntimeError) as exc:
-        print(f"Refusing: {exc}.", file=sys.stderr)
-        return 1
+        if write_results["operator_answer"] == "not sent":
+            print(f"Refusing: {exc}. Nothing was written.", file=sys.stderr)
+            return 1
+        print(
+            f"NOT CONFIRMED: {exc}; operator_answer write {write_results['operator_answer']}; "
+            f"status write {write_results['status']}. Read the record before doing anything else.",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 

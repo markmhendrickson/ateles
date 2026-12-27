@@ -56,14 +56,19 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
 
 ### Coordinator resolver contract
 
-The signed answer script is `execution/scripts/payment_answer.py` in this
-repository. It takes the approval entity id, the literal answer, and
+The operator's current resolution script remains the route in use until a live
+run of `execution/scripts/payment_answer.py` on a zero-amount test approval
+has passed and the operator switches routes. The new signed answer script takes
+the approval entity id, the literal answer, and
 `approved` or `rejected`. It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
 `ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
 `NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
 the answer before the status and verifies both values and their observation
-writers on read-back. The operator's current script stays in use until the
-operator switches to this command.
+signatures on read-back. Exit 1 means refusal before any write was sent; exit 3
+means at least one write was sent and the result is not confirmed. In the latter
+case, read the record before doing anything else. Repairing a record already
+resolved is the operator's own action with the current method;
+`payment_answer.py` refuses resolved records by design.
 
 - **Entity and filter:** `entity_type: payment_approval`, `status == "awaiting_operator"`.
 - **Order of corrections:** `operator_answer` (the operator's literal text) first,

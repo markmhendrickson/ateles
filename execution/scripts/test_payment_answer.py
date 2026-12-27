@@ -10,6 +10,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import payment_answer  # noqa: E402
+from lib.daemon_runtime.neotoma_signed import TRUSTED_ATTRIBUTION_TIERS
+
+
+# Neotoma openapi.yaml, operationId: correct, commit 160aa270134e3b55e03fe313641254d9e10fe7b5.
+CORRECT_REQUEST_SCHEMA = json.loads('''{"type":"object","additionalProperties":false,"required":["entity_id","entity_type","field","value","idempotency_key"],"properties":{"entity_id":{"type":"string"},"entity_type":{"type":"string"},"field":{"type":"string"},"value":{},"idempotency_key":{"type":"string"},"user_id":{"type":"string"},"expected_version":{"type":"string"},"overwrite":{"type":"boolean"}}}''')
+TEST_JKT = "synthetic-thumbprint"
 
 
 def configured_env():
@@ -39,6 +45,9 @@ class FakeNeotoma:
         self.writes = []
         self.override_readback = None
         self.fail_operation = None
+        self.fail_write_number = None
+        self.fail_readback = False
+        self.timeout_write_number = None
 
     @staticmethod
     def row(row_id, fields, sub):
@@ -54,11 +63,16 @@ class FakeNeotoma:
             "provenance": (
                 None
                 if sub is None
-                else {"agent_sub": sub, "attribution_tier": "signed"}
+                else {
+                    "agent_sub": sub,
+                    "attribution_tier": "software",
+                    "agent_thumbprint": TEST_JKT,
+                }
             ),
         }
 
-    def __call__(self, argv, *, env):
+    def __call__(self, argv, *, env, timeout=None):
+        assert timeout == 60
         operation = argv[argv.index("--operation") + 1]
         body = json.loads(argv[-1])
         self.calls.append((operation, body, argv, env))
@@ -66,6 +80,14 @@ class FakeNeotoma:
             return CompletedProcess(
                 argv, 17, "synthetic-secret-token", "synthetic-key-path"
             )
+        if operation == "correct" and self.timeout_write_number == len(self.writes) + 1:
+            from subprocess import TimeoutExpired
+
+            raise TimeoutExpired(argv, timeout)
+        if operation == "correct" and self.fail_write_number == len(self.writes) + 1:
+            return CompletedProcess(argv, 17, "", "")
+        if operation == "listObservationsForEntity" and self.fail_readback and self.writes:
+            return CompletedProcess(argv, 17, "", "")
         if operation == "getEntitySnapshot":
             assert body == {"entity_id": "ent_123"}
             response = self.snapshot
@@ -80,10 +102,13 @@ class FakeNeotoma:
                 "observations": rows[body["offset"] : body["offset"] + body["limit"]]
             }
         elif operation == "correct":
-            if set(body) != {
-                "entity_id", "entity_type", "field", "value", "idempotency_key"
-            }:
-                return CompletedProcess(argv, 17, "invalid body", "")
+            assert set(CORRECT_REQUEST_SCHEMA["required"]) <= set(body)
+            assert set(body) <= set(CORRECT_REQUEST_SCHEMA["properties"])
+            for key, spec in CORRECT_REQUEST_SCHEMA["properties"].items():
+                if key in body and spec.get("type") == "string":
+                    assert isinstance(body[key], str)
+                if key in body and spec.get("type") == "boolean":
+                    assert isinstance(body[key], bool)
             assert body["entity_id"] == "ent_123"
             assert body["entity_type"] == "payment_approval"
             self.writes.append(body)
@@ -115,13 +140,13 @@ def test_invalid_input_and_missing_configuration_make_no_calls(capsys):
         payment_answer.main(
             ["ent_123", "yes", "pending"], runner=fake, environ=configured_env()
         )
-        == 2
+        == 1
     )
     assert (
         payment_answer.main(
             ["bad", "yes", "approved"], runner=fake, environ=configured_env()
         )
-        == 2
+        == 1
     )
     for name in configured_env():
         env = configured_env()
@@ -130,9 +155,16 @@ def test_invalid_input_and_missing_configuration_make_no_calls(capsys):
             payment_answer.main(
                 ["ent_123", "yes", "approved"], runner=fake, environ=env
             )
-            == 2
+            == 1
         )
         assert name in capsys.readouterr().err
+    assert not fake.calls
+
+
+def test_missing_cli_argument_refuses_before_write(capsys):
+    fake = FakeNeotoma()
+    assert payment_answer.main(["ent_123"], runner=fake, environ=configured_env()) == 1
+    assert "Nothing was written" in capsys.readouterr().err
     assert not fake.calls
 
 
@@ -147,9 +179,8 @@ def test_correct_body_order_identity_and_literal_answer():
     assert fake.writes[1]["field"] == "status"
     assert fake.writes[1]["value"] == "approved"
     for body in fake.writes:
-        assert set(body) == {
-            "entity_id", "entity_type", "field", "value", "idempotency_key"
-        }
+        assert set(CORRECT_REQUEST_SCHEMA["required"]) <= set(body)
+        assert set(body) <= set(CORRECT_REQUEST_SCHEMA["properties"])
     for operation, _, argv, env in fake.calls:
         assert argv[:3] == ["neotoma", "--base-url", "https://synthetic.invalid"]
         assert ("--aauth" in argv) == (operation == "correct")
@@ -173,15 +204,25 @@ def test_record_guard_refuses_without_writes(entity_type, status, handler):
     assert not fake.writes
 
 
-@pytest.mark.parametrize("answer,status,accepted", [
-    ("attended session", "approved", True),
-    ("YES SESSION", "approved", True),
-    ("no", "rejected", True),
-    ("yes", "approved", False),
-    ("no", "approved", False),
-    ("attended session", "rejected", False),
-    ("yes other", "approved", False),
-])
+@pytest.mark.parametrize(
+    "answer,status,accepted",
+    [
+        ("attended session", "approved", True),
+        ("YES SESSION", "approved", True),
+        ("no", "rejected", True),
+        ("NO, wrong session, don't pay", "rejected", True),
+        ("No wrong session", "rejected", True),
+        ("no!", "rejected", True),
+        ("not this one", "rejected", False),
+        ("nobody", "rejected", False),
+        ("", "rejected", False),
+        ("no\nwrong session", "rejected", False),
+        ("yes", "approved", False),
+        ("no", "approved", False),
+        ("attended session", "rejected", False),
+        ("yes other", "approved", False),
+    ],
+)
 def test_answer_status_agreement(answer, status, accepted, capsys):
     fake = FakeNeotoma()
     assert (invoke(fake, answer, status) == 0) == accepted
@@ -203,6 +244,9 @@ def test_accepted_forms_agree_with_real_parser():
         ("attended session", "approved", {"session"}),
         ("YES SESSION", "approved", {"session"}),
         ("no", "rejected", set()),
+        ("NO, wrong session, don't pay", "rejected", set()),
+        ("No wrong session", "rejected", set()),
+        ("no!", "rejected", set()),
     ):
         fake = FakeNeotoma()
         assert invoke(fake, answer, status) == 0
@@ -254,8 +298,104 @@ def test_readback_refuses_each_field_failure(field, fault):
     else:
         target["fields"] = {}
     fake.override_readback = [fake.observations[0], answer_row, status_row]
-    assert invoke(fake) == 1
+    assert invoke(fake) == 3
     assert len(fake.writes) == 2
+
+
+@pytest.mark.parametrize("failed_write,expected", [(1, "operator_answer"), (2, "status")])
+def test_write_failure_reports_partial_state(failed_write, expected, capsys):
+    fake = FakeNeotoma()
+    fake.fail_write_number = failed_write
+    assert invoke(fake) == 3
+    error = capsys.readouterr().err
+    assert "NOT CONFIRMED" in error
+    assert expected in error
+    assert "read the record before doing anything else" in error
+
+
+def test_prewrite_failure_reports_nothing_written(capsys):
+    fake = FakeNeotoma(status="approved")
+    assert invoke(fake) == 1
+    assert "Nothing was written" in capsys.readouterr().err
+
+
+def test_readback_failure_reports_both_writes_unknown(capsys):
+    fake = FakeNeotoma()
+    fake.fail_readback = True
+    assert invoke(fake) == 3
+    assert len(fake.writes) == 2
+    assert "NOT CONFIRMED" in capsys.readouterr().err
+
+
+def test_write_timeout_reports_unknown(capsys):
+    fake = FakeNeotoma()
+    fake.timeout_write_number = 1
+    assert invoke(fake) == 3
+    assert "unknown" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "tier,jkt,accepted",
+    [
+        ("software", TEST_JKT, True),
+        ("hardware", TEST_JKT, True),
+        ("operator_attested", TEST_JKT, True),
+        ("signed", TEST_JKT, False),
+        ([], TEST_JKT, False),
+        ("software", "", False),
+        ("software", "different-thumbprint", False),
+    ],
+)
+def test_readback_signature(tier, jkt, accepted, capsys):
+    if isinstance(tier, str) and tier != "signed":
+        assert tier in TRUSTED_ATTRIBUTION_TIERS
+    fake = FakeNeotoma()
+
+    def signed_row(row_id, field, value):
+        row = fake.row(row_id, {field: value}, "synthetic-sub")
+        row["provenance"].update(attribution_tier=tier, agent_thumbprint=jkt)
+        return row
+
+    fake.override_readback = [
+        fake.observations[0],
+        signed_row("write-1", "operator_answer", "attended session"),
+        signed_row("write-2", "status", "approved"),
+    ]
+    env = configured_env()
+    env["MONEDULA_PAYMENT_APPROVER_JKT"] = TEST_JKT
+    result = payment_answer.main(
+        ["ent_123", "attended session", "approved"],
+        runner=fake,
+        environ=env,
+        now=datetime(2026, 12, 27, tzinfo=timezone.utc),
+    )
+    assert (result == 0) == accepted
+    if not accepted:
+        assert "NOT CONFIRMED" in capsys.readouterr().err
+
+
+def test_unconfigured_key_comparison_is_reported(capsys):
+    assert invoke(FakeNeotoma()) == 0
+    assert "key thumbprint was not compared" in capsys.readouterr().out.lower()
+
+
+def test_observation_pagination_refuses_repeated_id_and_excess_pages():
+    for repeated in (True, False):
+
+        class EndlessPages(FakeNeotoma):
+            def __call__(self, argv, *, env, timeout=None):
+                if "listObservationsForEntity" in argv:
+                    offset = json.loads(argv[-1])["offset"]
+                    rows = [
+                        self.row(f"page-{0 if repeated else offset + n}", {}, None)
+                        for n in range(100)
+                    ]
+                    return CompletedProcess(argv, 0, json.dumps({"observations": rows}), "")
+                return super().__call__(argv, env=env, timeout=timeout)
+
+        fake = EndlessPages()
+        assert invoke(fake) == 1
+        assert not fake.writes
 
 
 def test_readback_fetches_all_pages_without_total():
@@ -279,7 +419,7 @@ def test_readback_fetches_all_pages_without_total():
 def test_failure_reports_operation_and_exit_code_without_output(operation, capsys):
     fake = FakeNeotoma()
     fake.fail_operation = operation
-    assert invoke(fake) == 1
+    assert invoke(fake) == (3 if operation == "correct" else 1)
     result = capsys.readouterr()
     assert operation in result.err
     assert "17" in result.err
