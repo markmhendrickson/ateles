@@ -83,6 +83,18 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
+_WORKFLOW_PATH_RE = re.compile(
+    r"\.github[/\\]workflows[/\\][A-Za-z0-9._-]+(?:[/\\][A-Za-z0-9._-]+)*\.ya?ml"
+    r"(?![A-Za-z0-9._-])",
+    re.IGNORECASE,
+)
+
+
+def brief_changes_workflow_file(brief: str) -> bool:
+    """Whether the brief names a GitHub Actions workflow file anywhere."""
+    return _WORKFLOW_PATH_RE.search(brief) is not None
+
+
 # ── Which issue does a task belong to? ───────────────────────────────────────
 #
 # The REPOSITORY is never decided here. The caller passes the one the dispatcher
@@ -1926,6 +1938,11 @@ def fly_delivery_summary(result, key: str = "") -> str:
                  f"but existing PR #{existing} could not be confirmed")
     if result.fly_delivery_reason and status not in ("opened", "updated"):
         text += f" ({result.fly_delivery_reason})"
+    if status == "push_failed" and "[workflow_file_refused]" in (result.fly_delivery_reason or ""):
+        commit = (result.fly_delivery_commit or "")[:12] or "unreported"
+        text += ("; the push was refused because the change edits a workflow file and "
+                 "the runner credential cannot change workflow files; "
+                 f"push the commit by hand (commit {commit}) or split the workflow change out")
     if status in ("opened", "updated"):
         return text + (
             f". Run {result.remote_run_id or 'not reported'}; "

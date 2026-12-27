@@ -190,6 +190,77 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     assert fly_runner.wants_fly("fly", "open_or_merge_pr")
 
 
+@pytest.mark.parametrize("brief, refused", [
+    ("Edit .github/workflows/check.yml", True),
+    ("Edit .github/workflows/check.yaml", True),
+    ("Edit ./.github/workflows/check.yml", True),
+    ("Edit /work/repo/.github/workflows/check.yml", True),
+    ("Edit ../../.github/workflows/check.yaml", True),
+    ("Edit `.github/workflows/check.yml`.", True),
+    ("Edit '.github/workflows/check.yml', please", True),
+    ("Edit (.github/workflows/check.yml); please", True),
+    ("Read .github/workflows/check.yml for context, then edit app.py", True),
+    ("Edit .GITHUB/WORKFLOWS/check.yml", True),
+    (r"Edit .github\workflows\check.yml", True),
+    ("Edit app.py", False),
+    ("Read .github/other/check.yml and edit app.py", False),
+])
+def test_workflow_path_in_body_refused_before_build(monkeypatch, brief, refused):
+    calls = []
+
+    async def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result()
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", run)
+    snapshot = task_snapshot()
+    snapshot["description"] = brief
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert got.ok is not refused
+    assert len(calls) == (0 if refused else 1)
+    if refused:
+        assert "workflow" in got.error.lower()
+        assert "any mention" in got.error.lower()
+        assert "\n" not in got.error
+
+
+def test_workflow_path_in_title_refused_before_build(monkeypatch):
+    async def never(*args, **kwargs):
+        raise AssertionError("the build was launched")
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
+    snapshot = task_snapshot()
+    snapshot["title"] = "Update ../.github/workflows/check.yaml"
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert not got.ok
+    assert "workflow" in got.error.lower()
+
+
+def test_workflow_path_in_correction_refused_before_build(monkeypatch):
+    async def never(*args, **kwargs):
+        raise AssertionError("the build was launched")
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
+    snapshot = task_snapshot()
+    snapshot.update(task_type="existing_pr_correction", pr_number=2042,
+                    head_sha=COMMIT, description="Read .github/workflows/check.yml for context")
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert not got.ok
+    assert got.fly_delivery_not_launched is True
+    assert got.fly_delivery_cleanup == "not_reserved"
+
+
+def test_workflow_push_reason_names_file_and_action():
+    got = result("push_failed", fly_delivery_reason="push_failed: the push was not accepted [workflow_file_refused]")
+    summary = delivery.fly_delivery_summary(got)
+    assert "workflow file" in summary
+    assert "push the commit by hand" in summary
+    assert f"commit {COMMIT[:12]}" in summary
+
+
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
 def test_both_entries_pass_the_delivery_spec_without_local_grants(monkeypatch, entry):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
