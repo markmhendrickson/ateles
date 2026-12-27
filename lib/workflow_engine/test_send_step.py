@@ -8,6 +8,7 @@ from threading import Barrier
 
 import pytest
 
+import lib.workflow_engine.send_step as send_module
 from lib.workflow_engine.send_step import send_step
 
 
@@ -26,6 +27,60 @@ APPROVAL = {"kind": "approve", "draft_id": "draft-a", "draft_version": 3,
             "content_hash": sha256(json.dumps(DRAFT["message"], sort_keys=True,
                                                separators=(",", ":"), ensure_ascii=False
                                                ).encode("utf-8")).hexdigest()}
+
+
+def test_module_documents_complete_ledger_record_boundary():
+    description = send_module.__doc__
+    assert description is not None
+    assert "SHA-256" in description
+    assert "one-way digest" in description
+    assert "ids, version, key, result, time, reason category, and content digest" in description
+    assert "approved content itself is never stored" in description
+
+
+@pytest.mark.parametrize("mode", ["success", "raises"])
+def test_reserved_and_final_records_hold_digest_without_approved_text(mode):
+    class ObservedLedger(dict):
+        def __init__(self):
+            super().__init__()
+            self.writes = []
+
+        def setdefault(self, key, value):
+            self.writes.append(value.copy())
+            return super().setdefault(key, value)
+
+        def __setitem__(self, key, value):
+            self.writes.append(value.copy())
+            return super().__setitem__(key, value)
+
+    message = {"to": "unique-recipient@example.test",
+               "body": "Distinctive approved response with private words."}
+    draft = {**DRAFT, "message": message}
+    digest = sha256(json.dumps(message, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False).encode("utf-8")).hexdigest()
+    approval = {**APPROVAL, "content_hash": digest}
+    ledger = ObservedLedger()
+
+    run(adapter=FakeMailAdapter(mode), ledger=ledger, draft=draft, approval=approval)
+
+    assert ledger.writes
+    assert ledger.writes[0]["result"] == "unknown"
+    assert set(ledger.writes[-1]) == {"draft_id", "draft_version", "key",
+                                     "content_hash", "result", "time",
+                                     "reason_category"}
+    for record in [*ledger.writes, *ledger.values()]:
+        assert record["content_hash"] == digest
+        serialized = repr(record)
+        for value in message.values():
+            assert all(value[start:end] not in serialized
+                       for start in range(len(value))
+                       for end in range(start + 8, len(value) + 1))
+
+    changed = {**message, "body": "Another approved response with private words."}
+    changed_digest = sha256(json.dumps(changed, sort_keys=True,
+                                       separators=(",", ":"),
+                                       ensure_ascii=False).encode("utf-8")).hexdigest()
+    assert changed_digest != digest
 
 
 class FakeMailAdapter:

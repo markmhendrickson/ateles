@@ -1,9 +1,12 @@
 """Customer-reply send with injected adapter and ledger.
 
-The mapping ledger is keyed by ``(draft_id, draft_version)`` and records the
-approved content hash. Its ``setdefault`` must atomically create the provisional
-unknown record or return the existing record. A real integration must provide
-durable, atomic claim semantics.
+The mapping ledger is keyed by ``(draft_id, draft_version)``. Each reserved or
+final record holds ids, version, key, result, time, reason category, and content digest.
+The content digest is a one-way digest computed with SHA-256 over the approved
+content; the approved content itself is never stored. It binds a recorded outcome
+to that content so a changed message cannot replay the prior outcome. The ledger's
+``setdefault`` must atomically create the provisional unknown record or return
+the existing record. A real integration must provide durable, atomic claim semantics.
 """
 
 from __future__ import annotations
@@ -135,6 +138,7 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
         return _response({"result": "not_sent", "reason_category": "content_mismatch",
                           "time": None}, policy)
 
+    content_digest = snapshot[0]
     sent_time = now.isoformat()
     if not _valid_time(sent_time):
         raise ValueError("invalid send time")
@@ -143,12 +147,12 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
     # A failed claim prevents any adapter call. An interrupted or failed final
     # write leaves the claimed unknown record in place.
     record = {"draft_id": draft_id, "draft_version": version, "key": key,
-              "content_hash": approved_hash,
+              "content_hash": content_digest,
               "result": "unknown", "time": None, "reason_category": "send_unknown"}
     claim = record.copy()
     prior = ledger.setdefault(key, claim)
     if prior is not claim:
-        if not _valid_record(prior, key, draft_id, version, approved_hash):
+        if not _valid_record(prior, key, draft_id, version, content_digest):
             return _response({"result": "unknown", "reason_category": "ledger_unknown",
                               "time": None}, policy)
         return _response(prior, policy)
