@@ -46,6 +46,11 @@ class VersionConflict(RequestFailure):
 
 
 VERSION_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+REPAIR = (
+    "Nothing is retried automatically, and this script will not send a second "
+    "answer. Any repair is the operator's, with the current resolution script "
+    "(answer.sh)."
+)
 
 
 class RefusingArgumentParser(argparse.ArgumentParser):
@@ -260,6 +265,8 @@ def main(
             or snapshot.get("status") != "awaiting_operator"
         ):
             raise PaymentAnswerError("record must be a payment_approval awaiting_operator")
+        if snapshot.get("operator_answer") not in (None, ""):
+            raise PaymentAnswerError(f"the record already has an answer. {REPAIR}")
         version = record.get("entity_version")
         if not isinstance(version, str) or not VERSION_PATTERN.fullmatch(version):
             raise PaymentAnswerError("record has no valid entity version")
@@ -291,6 +298,8 @@ def main(
                 "'no' or 'no' followed by a reason, e.g. 'no, wrong session', for rejected"
             )
         before = _read_observations(runner, base_url, args.entity_id, process_env)
+        if any(row["fields"].get("operator_answer") not in (None, "") for row in before):
+            raise PaymentAnswerError(f"the record already has an answer. {REPAIR}")
         latest = _latest(before)
         observation_id = latest.get("id") if latest is not None else None
         if not isinstance(observation_id, str) or not observation_id:
@@ -350,11 +359,19 @@ def main(
             )
             return 1
         if all(result in ("not sent", "refused") for result in write_results.values()):
-            print(f"Refusing: {detail}. Nothing was written.", file=sys.stderr)
+            print(f"Refusing: {detail.rstrip('.')}. Nothing was written.", file=sys.stderr)
             return 1
+        plain = ""
+        if write_results["operator_answer"] == "succeeded" and write_results["status"] in (
+            "not sent",
+            "refused",
+        ):
+            plain = "The answer was recorded. The status was not. "
         print(
-            f"NOT CONFIRMED: {detail}; operator_answer write {write_results['operator_answer']}; "
-            f"status write {write_results['status']}. Read the record before doing anything else.",
+            f"NOT CONFIRMED: {plain}{detail}; "
+            f"operator_answer write {write_results['operator_answer']}; "
+            f"status write {write_results['status']}. "
+            f"Read the record before doing anything else. {REPAIR}",
             file=sys.stderr,
         )
         return 3

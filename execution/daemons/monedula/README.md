@@ -67,9 +67,12 @@ the answer before the status and verifies both values and their observation
 signatures on read-back. It asks the server to refuse each correction if the
 record changed since the preceding read or correction. If the record changes
 before the answer, the operator sees a refusal with nothing written (exit 1).
-If it changes before the status, the operator sees that the answer succeeded and
-the status was refused (exit 3), with an instruction to read the record. A
-rejected answer is `no` alone, or `no` followed by a space or punctuation and a
+If it changes before the status, the operator sees that the answer was recorded
+and the status was not (exit 3), with an instruction to read the record. Nothing
+is retried automatically. A later run refuses a record that already has an
+answer and writes nothing; the repair is the operator's, with the current
+resolution script.
+A rejected answer is `no` alone, or `no` followed by a space or punctuation and a
 reason on the same line containing a letter or number (for example,
 `no, wrong session`). The literal answer is stored. Exit 3 also covers an
 unconfirmed write or read-back; read the record before doing anything else.

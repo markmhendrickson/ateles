@@ -142,6 +142,7 @@ class FakeNeotoma:
                     "neotoma: Request failed: ERR_FIELD_VERSION_CONFLICT: synthetic-secret-token",
                 )
             self.writes.append(body)
+            self.snapshot["snapshot"][body["field"]] = body["value"]
             self.version_number += 1
             self.snapshot["entity_version"] = self.version
             self.observations.append(
@@ -554,8 +555,83 @@ def test_changed_record_refuses_without_overwriting_other_writer(
         assert "record changed after it was read" in output.err
         assert "Nothing was written" in output.err
     else:
+        assert "The answer was recorded. The status was not." in output.err
         assert "status write refused" in output.err
         assert "Read the record before doing anything else" in output.err
+        assert "Nothing is retried automatically" in output.err
+        assert "the operator's, with the current resolution script (answer.sh)" in output.err
+
+
+@pytest.mark.parametrize("stop", ["changed", "refused_status", "unknown_status", "no_version", "unknown_answer"])
+@pytest.mark.parametrize("answer,status", [("attended session", "approved"), ("no", "rejected")])
+def test_run_after_a_stop_never_sends_a_second_answer(stop, answer, status, capsys):
+    fake = FakeNeotoma()
+    if stop == "changed":  # another writer touches the record, which stays awaiting_operator
+        original = fake.other_writer_resolves
+
+        def touch():
+            original()
+            fake.snapshot["snapshot"]["status"] = "awaiting_operator"
+
+        fake.other_writer_resolves = touch
+        fake.race_at = "before_status"
+    elif stop == "refused_status":
+        fake.race_at = "before_status"
+    elif stop == "unknown_status":
+        fake.fail_write_number = 2
+    elif stop == "no_version":
+        fake.answer_version_override = "missing"
+    else:
+        fake.timeout_write_number = 1
+    assert invoke(fake, answer, status) == 3
+    capsys.readouterr()
+    fake.race_at = fake.fail_write_number = fake.timeout_write_number = None
+    fake.answer_version_override = "valid"
+    if stop == "unknown_answer":  # the server stored the answer although the reply was lost
+        fake.snapshot["snapshot"]["operator_answer"] = answer
+        fake.observations.append(
+            fake.row("late", {"operator_answer": answer}, "synthetic-sub")
+        )
+    sent = len([call for call in fake.calls if call[0] == "correct"])
+    stored = list(fake.writes)
+    assert invoke(fake, answer, status) == 1
+    assert len([call for call in fake.calls if call[0] == "correct"]) == sent
+    assert fake.writes == stored
+    assert "Nothing was written" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("place", ["snapshot", "observations"])
+def test_waiting_record_with_an_answer_is_refused(place, capsys):
+    fake = FakeNeotoma()
+    if place == "snapshot":
+        fake.snapshot["snapshot"]["operator_answer"] = "attended session"
+    else:
+        fake.observations.append(
+            fake.row("earlier", {"operator_answer": "attended session"}, "synthetic-sub")
+        )
+    assert invoke(fake) == 1
+    assert "correct" not in [call[0] for call in fake.calls]
+    error = capsys.readouterr().err
+    assert "already has an answer" in error
+    assert "Nothing is retried automatically" in error
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+def test_empty_answer_field_is_not_an_answer(empty):
+    fake = FakeNeotoma()
+    fake.snapshot["snapshot"]["operator_answer"] = empty
+    fake.observations[0]["fields"]["operator_answer"] = empty
+    assert invoke(fake, "no", "rejected") == 0
+    assert [body["value"] for body in fake.writes] == ["no", "rejected"]
+
+
+def test_plain_no_is_accepted_and_stored_as_typed():
+    fake = FakeNeotoma()
+    assert invoke(fake, "no", "rejected") == 0
+    assert [(body["field"], body["value"]) for body in fake.writes] == [
+        ("operator_answer", "no"),
+        ("status", "rejected"),
+    ]
 
 
 @pytest.mark.parametrize("bad_version", ["missing", None, "v1", "A" * 64, "g" * 64])
