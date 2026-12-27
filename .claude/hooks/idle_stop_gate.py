@@ -20,11 +20,9 @@ import _session_integrity as si  # noqa: E402
 read_hook_input = si.read_hook_input
 neotoma_credentials = si.neotoma_credentials
 
-# Only these assigned role suffixes activate the gate; other roles stay exempt.
-GATED_ROLE_SUFFIXES = (" lead", " desk")
-_EXEMPT_ROLES = {"Decisions desk", "Swarm coordinator"}
+GATED_LAST_WORDS = {"lead", "desk"}
+EXEMPT_ROLE_WORDS = {("decisions", "desk"), ("swarm", "coordinator")}
 _HELD = {"awaiting_approval", "approved", "queued", "executing"}
-_ENTITY_ID = re.compile(r"ent_[A-Za-z0-9_]+\Z")
 _RECORD_ID = re.compile(r"ent_[0-9a-f]{24}\Z")
 _LIMIT = 25
 _MAX_ROWS = 200
@@ -33,9 +31,20 @@ _HOOK_SECONDS = 20
 _REPEAT_SECONDS = 4 * 60 * 60
 
 
-def normalize_role(value: str) -> str:
-    """Use one exact-case spelling for the role record and task owner filter."""
-    return " ".join(value.split())
+def visible(value: str) -> str:
+    """Text without invisible format characters, trimmed at both ends."""
+    return "".join(c for c in value if unicodedata.category(c) != "Cf").strip()
+
+
+def role_kind(role: str) -> str:
+    """'paragraph', 'exempt', 'gated' or 'other' for the text of a role record."""
+    text = visible(role)
+    if len(text) > 60 or len(text.splitlines()) > 1:
+        return "paragraph"
+    words = tuple(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold()))
+    if words in EXEMPT_ROLE_WORDS:
+        return "exempt"
+    return "gated" if words and words[-1] in GATED_LAST_WORDS else "other"
 
 
 def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
@@ -53,14 +62,14 @@ def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
             raise ValueError("role record session differs")
         role = record.get("role")
         identifier = record.get("record")
-        if (not isinstance(role, str) or not role.strip() or len(role) > 600
+        if (not isinstance(role, str) or not visible(role) or len(role) > 600
                 or not isinstance(identifier, str) or not _RECORD_ID.fullmatch(identifier)):
             raise ValueError("role record invalid")
         owner = record.get("task_owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()
                                   or len(owner) > 200 or "\n" in owner or "\r" in owner):
             raise ValueError("task owner invalid")
-        return (role if "\n" in role or "\r" in role else normalize_role(role),
+        return (visible(role),
                 owner.strip() if owner is not None else None)
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise ValueError("role record unreadable or invalid") from exc
@@ -87,7 +96,7 @@ def _read_json(request: urllib.request.Request, deadline: float) -> dict:
 
 def query_owned_tasks(owner: str, base: str, bearer: str, status: str,
                       deadline: float, today: str | None = None) -> list[dict]:
-    """Read every bounded page and reject partial, repeated or drifting results."""
+    """Read bounded pages; a task changing between pages can be missed until the next stop."""
     rows = []
     expected_total = None
     while True:
@@ -99,7 +108,7 @@ def query_owned_tasks(owner: str, base: str, bearer: str, status: str,
             filters["due_date"] = {"op": "lte", "value": today}
         body = {
             "entity_type": "task", "include_snapshots": True,
-            "limit": _LIMIT, "offset": len(rows),
+            "limit": _LIMIT, "offset": len(rows), "sort_by": "entity_id",
             "snapshot_filters": filters,
         }
         request = urllib.request.Request(
@@ -130,8 +139,8 @@ def query_owned_tasks(owner: str, base: str, bearer: str, status: str,
 
 
 def owner_has_any_task(owner: str, base: str, bearer: str, deadline: float) -> bool:
-    body = {"entity_type": "task", "include_snapshots": False, "limit": 1,
-            "offset": 0, "snapshot_filters": {
+    body = {"entity_type": "task", "include_snapshots": True, "limit": 1,
+            "offset": 0, "sort_by": "entity_id", "snapshot_filters": {
                 "assigned_to": {"op": "eq", "value": owner},
             }}
     request = urllib.request.Request(
@@ -146,6 +155,16 @@ def owner_has_any_task(owner: str, base: str, bearer: str, deadline: float) -> b
     if (not isinstance(page, list) or type(total) is not int or total < 0
             or len(page) != min(1, total) or data.get("offset", 0) != 0):
         raise ValueError("owner existence read incomplete")
+    if page:
+        row = page[0]
+        if (not isinstance(row, dict) or not isinstance(row.get("entity_id"), str)
+                or not row["entity_id"].strip() or not isinstance(row.get("snapshot"), dict)):
+            raise ValueError("owner existence row unreadable")
+        snapshot = row["snapshot"]
+        if "snapshot" in snapshot:
+            snapshot = snapshot["snapshot"]
+        if not isinstance(snapshot, dict) or snapshot.get("assigned_to") != owner:
+            raise ValueError("owner existence row unreadable or assigned to another owner")
     return bool(page)
 
 
@@ -195,15 +214,17 @@ def _movable(row: dict, owner: str, base: str, bearer: str, deadline: float,
     blocker = snapshot.get("blocked_reason")
     if blocker is not None and not isinstance(blocker, str):
         raise ValueError("unreadable task blocker")
+    card = snapshot.get("decision_request")
+    if card is not None:
+        if not isinstance(card, str) or not _RECORD_ID.fullmatch(card):
+            raise ValueError("decision request identifier unreadable")
+        reference = read_reference(card, base, bearer, deadline)
+        if reference.get("entity_id") != card or reference.get("entity_type") != "decision_request":
+            raise ValueError("decision request record unreadable")
+        if reference["snapshot"].get("status") == "open":
+            return False, ""
     if isinstance(blocker, str) and _has_blocker(blocker):
         return False, ""
-    card = snapshot.get("decision_request")
-    if isinstance(card, str) and _ENTITY_ID.fullmatch(card):
-        reference = read_reference(card, base, bearer, deadline)
-        if (reference.get("entity_id") == card
-                and reference.get("entity_type") == "decision_request"
-                and reference["snapshot"].get("status") == "open"):
-            return False, ""
     return True, "in progress" if status == "in_progress" else f"due {due}"
 
 
@@ -213,8 +234,9 @@ def _block(reason: str) -> int:
     return 2
 
 
-def _refuse(session_id: str, reason_key: str, identifiers: list[str], message: str) -> int:
-    """Suppress a repeated refusal only when a valid recent receipt covers every ID."""
+def _refuse(session_id: str, role: str, owner: str, reason_key: str,
+            identifiers: list[str], message: str) -> int:
+    """Suppress only a recent refusal for this session, role, owner, reason and IDs."""
     path = si.state_path(session_id + "-idle-stop")
     now = time.time()
     ids = sorted(set(identifiers))
@@ -225,14 +247,16 @@ def _refuse(session_id: str, reason_key: str, identifiers: list[str], message: s
             state = json.loads(path.read_text(encoding="utf-8"))
             at = state.get("at")
             old_ids = state.get("task_ids")
-            if (state.get("session_id") == session_id and state.get("reason") == reason_key
+            if (state.get("session_id") == session_id and state.get("role") == role
+                    and state.get("owner") == owner and state.get("reason") == reason_key
                     and type(at) in (int, float) and 0 <= now - at < _REPEAT_SECONDS
                     and isinstance(old_ids, list) and all(isinstance(item, str) for item in old_ids)
                     and set(ids).issubset(old_ids)):
                 return 0
     except (OSError, ValueError, TypeError, AttributeError):
         pass  # Unknown receipt state must refuse again.
-    payload = {"session_id": session_id, "reason": reason_key, "task_ids": ids, "at": now}
+    payload = {"session_id": session_id, "role": role, "owner": owner,
+               "reason": reason_key, "task_ids": ids, "at": now}
     temp_path = None
     try:
         fd, name = tempfile.mkstemp(prefix="idle-stop-", dir=path.parent)
@@ -259,6 +283,8 @@ def _invalid_refusal_state(session_id: str) -> bool:
         state = json.loads(path.read_text(encoding="utf-8"))
         at = state.get("at")
         return (state.get("session_id") != session_id
+                or not isinstance(state.get("role"), str)
+                or not isinstance(state.get("owner"), str)
                 or not isinstance(state.get("reason"), str)
                 or not isinstance(state.get("task_ids"), list)
                 or any(not isinstance(item, str) for item in state["task_ids"])
@@ -315,6 +341,7 @@ def main() -> int:
         return _unknown_event()
     if not isinstance(event, dict):
         return _unknown_event()
+    # Claude Code sets this on a Stop event after a hook refused once in the turn.
     if event.get("stop_hook_active") is True:
         return 0
     session_id = event.get("session_id")
@@ -328,27 +355,29 @@ def main() -> int:
         if assignment is None:
             return 0
         role, task_owner = assignment
-        if len(role) > 60 or "\n" in role or "\r" in role:
+        kind = role_kind(role)
+        if kind == "paragraph":
             sys.stderr.write("Stop gate warning: role record needs a short role name.\n")
             return 0
-        if role in _EXEMPT_ROLES or not role.endswith(GATED_ROLE_SUFFIXES):
+        if kind != "gated":
             return 0
+        role = " ".join(role.split())
+        owner = task_owner or role + " session"
         if _invalid_refusal_state(session_id):
-            return _refuse(session_id, "state invalid", [],
+            return _refuse(session_id, role, owner, "state invalid", [],
                            "Owned task state is unknown: refusal state is unreadable or future-dated.")
         try:
             base, bearer = neotoma_credentials()
             if not _credentials_valid(base, bearer):
-                return _refuse(session_id, "credentials", [],
+                return _refuse(session_id, role, owner, "credentials", [],
                     "Owned task state is unknown: task read could not be made "
                     "because Neotoma credentials are missing or malformed."
                 )
-            owner = task_owner or role + " session"
             today = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
             active = query_owned_tasks(owner, base, bearer, "in_progress", deadline)
             due = query_owned_tasks(owner, base, bearer, "pending", deadline, today)
             if not active and not due and not owner_has_any_task(owner, base, bearer, deadline):
-                return _refuse(session_id, "owner missing", [],
+                return _refuse(session_id, role, owner, "owner missing", [],
                                f"No task is assigned to '{owner}'. Set task_owner in the role record.")
             pending = []
             for row, expected in [(row, "in_progress") for row in active] + [
@@ -372,12 +401,12 @@ def main() -> int:
             reason = "Owned tasks still need movement: " + ", ".join(
                 f"{identifier} ({why})" for identifier, why in named
             ) + (f" and {others} others" if others else "")
-            return _refuse(session_id, "movable", identifiers,
+            return _refuse(session_id, role, owner, "movable", identifiers,
                            reason + ". Move them or record a blocker on each task before ending the turn.")
         except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
             detail = str(exc)
             limit = detail if "limit" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
-            return _refuse(session_id, "unknown: " + limit, [],
+            return _refuse(session_id, role, owner, "unknown: " + limit, [],
                 "Owned task state is unknown: task read could not be made "
                 "because " + limit + "."
             )

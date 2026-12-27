@@ -86,11 +86,14 @@ class IdleStopGateTests(unittest.TestCase):
                         {"status": "queued"}, {"status": "executing"},
                         {"blocked_reason": "Waiting on input"}):
             with self.subTest(changes=changes):
-                self.assertEqual(self.run_gate([task(**changes)])[0], 0)
-        card = {"entity_id": "ent_card1", "entity_type": "decision_request",
+                code, seen, _ = self.run_gate([task(**changes)])
+                self.assertEqual((code, seen), (0, ["Payments lead session"] * 2))
+        card_id = "ent_111111111111111111111111"
+        card = {"entity_id": card_id, "entity_type": "decision_request",
                 "snapshot": {"status": "open"}}
-        self.assertEqual(self.run_gate([task(decision_request="ent_card1")],
-                                       references={"ent_card1": card})[0], 0)
+        code, seen, _ = self.run_gate([task(decision_request=card_id)],
+                                      references={card_id: card})
+        self.assertEqual((code, seen), (0, ["Payments lead session"] * 2))
 
     def test_other_role_and_no_record_allow_stop(self):
         for role in ("Payments worker", "Decisions desk", "Swarm coordinator"):
@@ -197,7 +200,8 @@ class IdleStopGateTests(unittest.TestCase):
                 })[0], 0)
         for value in ("café", "مرحبا", "नमस्ते", "😀"):
             with self.subTest(value=value):
-                self.assertEqual(self.run_gate([task(blocked_reason=value)])[0], 0)
+                code, seen, _ = self.run_gate([task(blocked_reason=value)])
+                self.assertEqual((code, seen), (0, ["Payments lead session"] * 2))
 
     def test_unknown_task_read_blocks_and_retry_allows(self):
         code, _, reason = self.run_gate(OSError("offline"))
@@ -321,10 +325,10 @@ class IdleStopGateTests(unittest.TestCase):
         for name, row in (
             ("status", task(status="unrecognized")),
             ("blocker", task(blocked_reason=7)),
-            ("card", task(decision_request="ent_card1")),
+            ("card", task(decision_request="ent_111111111111111111111111")),
         ):
             with self.subTest(name=name):
-                references = {"ent_card1": ValueError("unreadable card")}
+                references = {"ent_111111111111111111111111": ValueError("unreadable card")}
                 code, _, reason = self.run_gate([row], references=references)
                 self.assertEqual(code, 2)
                 self.assertIn("unknown", reason)
@@ -334,7 +338,8 @@ class IdleStopGateTests(unittest.TestCase):
     def test_pending_future_and_undated_tasks_do_not_block(self):
         rows = [task(status="pending", due_date="2099-01-01"), task(status="pending")]
         rows[1]["entity_id"] = "ent_task2"
-        self.assertEqual(self.run_gate(rows)[0], 0)
+        code, seen, _ = self.run_gate(rows)
+        self.assertEqual((code, seen), (0, ["Payments lead session"] * 2))
 
     def test_role_record_task_owner_is_used_exactly(self):
         self.role_record("Payments lead")
@@ -474,6 +479,118 @@ class IdleStopGateTests(unittest.TestCase):
         second["entity_id"] = "ent_task2"
         self.assertEqual(self.run_gate([first], preserve_state=True)[0], 2)
         self.assertEqual(self.run_gate([first, second], preserve_state=True)[0], 2)
+
+    def test_role_spellings_gate_movable_tasks(self):
+        roles = ("Trial lead\n", "\nTrial lead", "Trial lead\n\u200b",
+                 "\u200b\nTrial lead", "Trial lead\u200b", "\u200bTrial lead",
+                 "Trial Lead", "TRIAL LEAD", "Trial lead.", "Lead", "Trial-lead")
+        for role in roles:
+            with self.subTest(role=repr(role)):
+                self.role_record(role)
+                owner = " ".join("".join(c for c in role if gate.unicodedata.category(c) != "Cf").split()) + " session"
+                code, seen, reason = self.run_gate([task(assigned_to=owner)])
+                self.assertEqual(code, 2)
+                self.assertEqual(seen, [owner, owner])
+                self.assertTrue(reason.startswith("Owned tasks still need movement:"))
+
+    def test_non_gated_role_words_and_empty_visible_role(self):
+        for role in ("builder", "lead builder", "helpdesk", "Trial leader"):
+            with self.subTest(role=role):
+                self.role_record(role)
+                self.assertEqual(self.run_gate([task()])[:2], (0, []))
+        self.role_record("\u200b\u2060")
+        code, seen, reason = self.run_gate([task()])
+        self.assertEqual((code, seen), (2, []))
+        self.assertTrue(reason.startswith("Owned task state is unknown:"))
+
+    def test_receipt_is_scoped_to_role_and_owner(self):
+        row = task()
+        self.assertEqual(self.run_gate([row], preserve_state=True)[0], 2)
+        self.assertEqual(self.run_gate([row], preserve_state=True)[0], 0)
+        path = si.state_path("session-one-role")
+        record = json.loads(path.read_text())
+        record["task_owner"] = "Other lead session"
+        path.write_text(json.dumps(record))
+        code, seen, reason = self.run_gate([task(assigned_to="Other lead session")], preserve_state=True)
+        self.assertEqual((code, seen), (2, ["Other lead session"] * 2))
+        self.assertTrue(reason.startswith("Owned tasks still need movement:"))
+        record["role"] = "Alternate lead"
+        path.write_text(json.dumps(record))
+        code, seen, reason = self.run_gate([task(assigned_to="Other lead session")], preserve_state=True)
+        self.assertEqual((code, seen), (2, ["Other lead session"] * 2))
+        self.assertTrue(reason.startswith("Owned tasks still need movement:"))
+
+    def test_legacy_receipt_refuses_as_unknown(self):
+        path = si.state_path("session-one-idle-stop")
+        path.write_text(json.dumps({"session_id": "session-one", "reason": "movable",
+                                    "task_ids": ["ent_task1"], "at": gate.time.time()}))
+        code, seen, reason = self.run_gate([task()], preserve_state=True)
+        self.assertEqual((code, seen), (2, []))
+        self.assertTrue(reason.startswith("Owned task state is unknown:"))
+
+    def test_owner_existence_rows_are_validated_through_main(self):
+        valid = task(status="approved")
+        cases = (("null", None), ("no id", {"snapshot": valid["snapshot"]}),
+                 ("other owner", task(status="approved", assigned_to="Other lead session")),
+                 ("no snapshot", {"entity_id": "ent_task1"}),
+                 ("bad snapshot", {"entity_id": "ent_task1", "snapshot": []}),
+                 ("valid", valid))
+        for name, row in cases:
+            with self.subTest(name=name):
+                bodies = []
+
+                def fake_server(request, deadline):
+                    body = json.loads(request.data)
+                    bodies.append(body)
+                    return {"entities": [row] if body["limit"] == 1 else [],
+                            "total": 1 if body["limit"] == 1 else 0, "offset": 0}
+
+                with patch.object(gate, "_read_json", side_effect=fake_server):
+                    code, _, reason = self.run_gate_with_real_query()
+                self.assertEqual(len(bodies), 3)
+                self.assertTrue(all(body["include_snapshots"] for body in bodies))
+                if name == "valid":
+                    self.assertEqual((code, reason), (0, ""))
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertTrue(reason.startswith("Owned task state is unknown:"))
+
+    def test_decision_card_values_and_referenced_type_through_main(self):
+        card_id = "ent_111111111111111111111111"
+        for value in ("", " ", 7, [], {}, False, "ent_", "a sentence"):
+            for blocker in ("", "Waiting on input"):
+                with self.subTest(value=repr(value), blocker=blocker):
+                    code, seen, reason = self.run_gate([task(
+                        decision_request=value, blocked_reason=blocker,
+                    )])
+                    self.assertEqual((code, seen), (2, ["Payments lead session"] * 2))
+                    self.assertTrue(reason.startswith("Owned task state is unknown:"))
+        wrong = {"entity_id": card_id, "entity_type": "task", "snapshot": {"status": "open"}}
+        code, seen, reason = self.run_gate([task(decision_request=card_id)],
+                                          references={card_id: wrong})
+        self.assertEqual((code, seen), (2, ["Payments lead session"] * 2))
+        self.assertTrue(reason.startswith("Owned task state is unknown:"))
+        closed = {"entity_id": card_id, "entity_type": "decision_request",
+                  "snapshot": {"status": "closed"}}
+        code, seen, reason = self.run_gate([task(decision_request=card_id)],
+                                          references={card_id: closed})
+        self.assertEqual((code, seen), (2, ["Payments lead session"] * 2))
+        self.assertTrue(reason.startswith("Owned tasks still need movement:"))
+
+    def test_queries_request_stable_entity_id_sort_through_main(self):
+        bodies = []
+
+        def fake_server(request, deadline):
+            body = json.loads(request.data)
+            bodies.append(body)
+            return {"entities": [task(status="approved")] if body["limit"] == 1 else [],
+                    "total": 1 if body["limit"] == 1 else 0, "offset": 0}
+
+        with patch.object(gate, "_read_json", side_effect=fake_server):
+            code, _, reason = self.run_gate_with_real_query()
+        self.assertEqual((code, reason), (0, ""))
+        self.assertEqual(len(bodies), 3)
+        self.assertTrue(all(body["sort_by"] == "entity_id" for body in bodies))
 
 
 if __name__ == "__main__":
