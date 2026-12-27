@@ -33,9 +33,7 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 class RequestFailure(RuntimeError):
-    def __init__(self, message: str, *, unknown: bool = False) -> None:
-        super().__init__(message)
-        self.unknown = unknown
+    """A request did not return a confirmed response."""
 
 
 class RefusingArgumentParser(argparse.ArgumentParser):
@@ -67,9 +65,9 @@ def _request(
     try:
         result = runner(argv, env=env, timeout=60)
     except subprocess.TimeoutExpired as exc:
-        raise RequestFailure(f"{operation} timed out after 60 seconds", unknown=True) from exc
+        raise RequestFailure(f"{operation} timed out after 60 seconds") from exc
     if result.returncode != 0:
-        raise RequestFailure(f"{operation} failed with exit code {result.returncode}")
+        raise RequestFailure(f"{operation} returned exit code {result.returncode}")
     try:
         payload = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
@@ -270,25 +268,20 @@ def main(
             )
             digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
             write_results[field] = "unknown result"
-            try:
-                _request(
-                    runner,
-                    base_url,
-                    "correct",
-                    {
-                        "entity_id": args.entity_id,
-                        "entity_type": "payment_approval",
-                        "field": field,
-                        "value": value,
-                        "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
-                    },
-                    process_env,
-                    signed=True,
-                )
-            except RequestFailure as exc:
-                if not exc.unknown:
-                    write_results[field] = "failed"
-                raise
+            _request(
+                runner,
+                base_url,
+                "correct",
+                {
+                    "entity_id": args.entity_id,
+                    "entity_type": "payment_approval",
+                    "field": field,
+                    "value": value,
+                    "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
+                },
+                process_env,
+                signed=True,
+            )
             write_results[field] = "succeeded"
         observations = _read_observations(
             runner, base_url, args.entity_id, process_env
@@ -302,12 +295,17 @@ def main(
         _print_observations(observations)
         if not config.get("MONEDULA_PAYMENT_APPROVER_JKT"):
             print("Key thumbprint was not compared with MONEDULA_PAYMENT_APPROVER_JKT.")
-    except (OSError, RuntimeError) as exc:
+    except BaseException as exc:
+        detail = (
+            str(exc)
+            if isinstance(exc, (OSError, RuntimeError))
+            else type(exc).__name__
+        )
         if write_results["operator_answer"] == "not sent":
-            print(f"Refusing: {exc}. Nothing was written.", file=sys.stderr)
+            print(f"Refusing: {detail}. Nothing was written.", file=sys.stderr)
             return 1
         print(
-            f"NOT CONFIRMED: {exc}; operator_answer write {write_results['operator_answer']}; "
+            f"NOT CONFIRMED: {detail}; operator_answer write {write_results['operator_answer']}; "
             f"status write {write_results['status']}. Read the record before doing anything else.",
             file=sys.stderr,
         )

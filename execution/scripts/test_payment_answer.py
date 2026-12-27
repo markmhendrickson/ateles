@@ -311,7 +311,53 @@ def test_write_failure_reports_partial_state(failed_write, expected, capsys):
     error = capsys.readouterr().err
     assert "NOT CONFIRMED" in error
     assert expected in error
-    assert "read the record before doing anything else" in error
+    assert "Read the record before doing anything else" in error
+    assert f"{expected} write unknown result" in error
+    assert "write failed" not in error
+
+
+@pytest.mark.parametrize(
+    "stage", ["first_read", "write_one", "write_two", "readback"]
+)
+@pytest.mark.parametrize("error_type", [UnicodeDecodeError, KeyboardInterrupt])
+def test_unexpected_error_preserves_write_state(stage, error_type, capsys):
+    fake = FakeNeotoma()
+
+    def interrupted_runner(argv, *, env, timeout=None):
+        operation = argv[argv.index("--operation") + 1]
+        if operation == "correct":
+            current_stage = "write_two" if fake.writes else "write_one"
+        elif operation == "listObservationsForEntity":
+            current_stage = "readback" if fake.writes else "first_read"
+        else:
+            current_stage = None
+        if current_stage == stage:
+            if error_type is UnicodeDecodeError:
+                raise UnicodeDecodeError(
+                    "utf-8", b"\xff", 0, 1, "synthetic-secret-token"
+                )
+            raise KeyboardInterrupt("synthetic-secret-token")
+        return fake(argv, env=env, timeout=timeout)
+
+    assert invoke(interrupted_runner) == (1 if stage == "first_read" else 3)
+    error = capsys.readouterr().err
+    assert error_type.__name__ in error
+    assert "synthetic-secret-token" not in error
+    assert "Traceback" not in error
+    if stage == "first_read":
+        assert "Nothing was written" in error
+        assert not fake.writes
+    else:
+        assert "NOT CONFIRMED" in error
+        answer_result = "unknown result" if stage == "write_one" else "succeeded"
+        status_result = {
+            "write_one": "not sent",
+            "write_two": "unknown result",
+            "readback": "succeeded",
+        }[stage]
+        assert f"operator_answer write {answer_result}" in error
+        assert f"status write {status_result}" in error
+        assert "Read the record before doing anything else" in error
 
 
 def test_prewrite_failure_reports_nothing_written(capsys):
