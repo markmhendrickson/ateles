@@ -3258,6 +3258,40 @@ def _fair_queue_setup(monkeypatch):
     return held, attempts
 
 
+def test_login_admission_without_ledger_path_and_with_real_drain_marker(
+    monkeypatch, tmp_path,
+):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "pathless"
+    pathless = _FairQueueLedger([_fair_row("pathless", 950)])
+    real = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000)
+    real.queue_enter("real", "codex", "ent_real", "owner", 950)
+    marker = real.path.with_name(real.path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "pathless", 0.2,
+            ledger=pathless, run_id="pathless", clock=lambda: 1000)
+        assert attempts == ["pathless"]
+        lock.release()
+
+        held["caller"] = "real"
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / "real", 0.03,
+                ledger=real, run_id="real", clock=lambda: 1000,
+                wait_report=report)
+
+    asyncio.run(go())
+    assert attempts == ["pathless"]
+    assert reports == ["waiting for a deploy to drain"]
+
+
 def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
     held, attempts = _fair_queue_setup(monkeypatch)
     ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000)

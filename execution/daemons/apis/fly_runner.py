@@ -3941,7 +3941,10 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     await wait_report(message)
                                 reported_unknown = True
                         if eligible:
-                            if ledger is not None and _deploy_drain_active(ledger.path, clock()):
+                            ledger_path = getattr(ledger, "path", None)
+                            if isinstance(ledger_path, Path) and _deploy_drain_active(
+                                ledger_path, clock()
+                            ):
                                 if wait_report is not None and not reported_drain:
                                     await wait_report("waiting for a deploy to drain")
                                 reported_drain = True
