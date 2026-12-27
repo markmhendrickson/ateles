@@ -64,10 +64,17 @@ the approval entity id, the literal answer, and
 `ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
 `NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
 the answer before the status and verifies both values and their observation
-signatures on read-back. Exit 1 means refusal before any write was sent; exit 3
-means at least one write was sent and the result is not confirmed. In the latter
-case, read the record before doing anything else. Repairing a record already
-resolved is the operator's own action with the current method;
+signatures on read-back. It asks the server to refuse each correction if the
+record changed since the preceding read or correction. If the record changes
+before the answer, the operator sees a refusal with nothing written (exit 1).
+If it changes before the status, the operator sees that the answer succeeded and
+the status was refused (exit 3), with an instruction to read the record. A
+rejected answer is `no` alone, or `no` followed by a space or punctuation and a
+reason on the same line containing a letter or number (for example,
+`no, wrong session`). The literal answer is stored. Exit 3 also covers an
+unconfirmed write or read-back; read the record before doing anything else.
+Repairing a record already resolved is the operator's own action with the current
+method;
 `payment_answer.py` refuses resolved records by design.
 
 - **Entity and filter:** `entity_type: payment_approval`, `status == "awaiting_operator"`.

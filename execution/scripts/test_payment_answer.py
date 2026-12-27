@@ -1,5 +1,6 @@
 """Offline contract tests for the payment answer CLI."""
 
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ import payment_answer  # noqa: E402
 from lib.daemon_runtime.neotoma_signed import TRUSTED_ATTRIBUTION_TIERS
 
 
-# Neotoma openapi.yaml, operationId: correct, commit 160aa270134e3b55e03fe313641254d9e10fe7b5.
+# Neotoma openapi.yaml, operationId: correct, commit 7666e64b6b446b673a56cf107576b2b276de5344.
 CORRECT_REQUEST_SCHEMA = json.loads('''{"type":"object","additionalProperties":false,"required":["entity_id","entity_type","field","value","idempotency_key"],"properties":{"entity_id":{"type":"string"},"entity_type":{"type":"string"},"field":{"type":"string"},"value":{},"idempotency_key":{"type":"string"},"user_id":{"type":"string"},"expected_version":{"type":"string"},"overwrite":{"type":"boolean"}}}''')
 TEST_JKT = "synthetic-thumbprint"
 
@@ -40,6 +41,8 @@ class FakeNeotoma:
             "entity_type": entity_type,
             "snapshot": {"status": status, "handler": handler},
         }
+        self.version_number = 0
+        self.snapshot["entity_version"] = self.version
         self.observations = [self.row("initial", {"status": status}, None)]
         self.calls = []
         self.writes = []
@@ -48,6 +51,17 @@ class FakeNeotoma:
         self.fail_write_number = None
         self.fail_readback = False
         self.timeout_write_number = None
+        self.race_at = None
+        self.answer_version_override = "valid"
+
+    @property
+    def version(self):
+        return hashlib.sha256(f"synthetic-version-{self.version_number}".encode()).hexdigest()
+
+    def other_writer_resolves(self):
+        self.snapshot["snapshot"]["status"] = "rejected"
+        self.version_number += 1
+        self.snapshot["entity_version"] = self.version
 
     @staticmethod
     def row(row_id, fields, sub):
@@ -88,9 +102,12 @@ class FakeNeotoma:
             return CompletedProcess(argv, 17, "", "")
         if operation == "listObservationsForEntity" and self.fail_readback and self.writes:
             return CompletedProcess(argv, 17, "", "")
-        if operation == "getEntitySnapshot":
-            assert body == {"entity_id": "ent_123"}
-            response = self.snapshot
+        if operation == "getEntityById":
+            assert "--path" in argv and "--body" not in argv
+            assert body == {"id": "ent_123"}
+            response = json.loads(json.dumps(self.snapshot))
+            if self.race_at == "after_first_read":
+                self.other_writer_resolves()
         elif operation == "listObservationsForEntity":
             assert set(body) == {"entity_id", "limit", "offset"}
             rows = (
@@ -111,7 +128,22 @@ class FakeNeotoma:
                     assert isinstance(body[key], bool)
             assert body["entity_id"] == "ent_123"
             assert body["entity_type"] == "payment_approval"
+            assert "expected_version" in body
+            assert "overwrite" not in body
+            if self.race_at == "before_answer" and not self.writes:
+                self.other_writer_resolves()
+            if self.race_at == "before_status" and len(self.writes) == 1:
+                self.other_writer_resolves()
+            if body["expected_version"] != self.version:
+                return CompletedProcess(
+                    argv,
+                    17,
+                    "",
+                    "neotoma: Request failed: ERR_FIELD_VERSION_CONFLICT: synthetic-secret-token",
+                )
             self.writes.append(body)
+            self.version_number += 1
+            self.snapshot["entity_version"] = self.version
             self.observations.append(
                 self.row(
                     f"write-{len(self.writes)}",
@@ -119,7 +151,12 @@ class FakeNeotoma:
                     env["NEOTOMA_AAUTH_SUB"],
                 )
             )
-            response = {}
+            response = {"entity_version": self.version}
+            if len(self.writes) == 1 and self.answer_version_override != "valid":
+                response = (
+                    {} if self.answer_version_override == "missing"
+                    else {"entity_version": self.answer_version_override}
+                )
         else:
             raise AssertionError(operation)
         return CompletedProcess(argv, 0, json.dumps(response), "")
@@ -178,6 +215,12 @@ def test_correct_body_order_identity_and_literal_answer():
     assert fake.writes[0]["value"] == "  YES SESSION  "
     assert fake.writes[1]["field"] == "status"
     assert fake.writes[1]["value"] == "approved"
+    assert fake.writes[0]["expected_version"] == hashlib.sha256(
+        b"synthetic-version-0"
+    ).hexdigest()
+    assert fake.writes[1]["expected_version"] == hashlib.sha256(
+        b"synthetic-version-1"
+    ).hexdigest()
     for body in fake.writes:
         assert set(CORRECT_REQUEST_SCHEMA["required"]) <= set(body)
         assert set(body) <= set(CORRECT_REQUEST_SCHEMA["properties"])
@@ -200,7 +243,7 @@ def test_correct_body_order_identity_and_literal_answer():
 def test_record_guard_refuses_without_writes(entity_type, status, handler):
     fake = FakeNeotoma(entity_type=entity_type, status=status, handler=handler)
     assert invoke(fake) == 1
-    assert fake.calls[0][0] == "getEntitySnapshot"
+    assert fake.calls[0][0] == "getEntityById"
     assert not fake.writes
 
 
@@ -212,7 +255,14 @@ def test_record_guard_refuses_without_writes(entity_type, status, handler):
         ("no", "rejected", True),
         ("NO, wrong session, don't pay", "rejected", True),
         ("No wrong session", "rejected", True),
-        ("no!", "rejected", True),
+        ("no!", "rejected", False),
+        ("no ", "rejected", False),
+        ("no -", "rejected", False),
+        ("no ...", "rejected", False),
+        ("NO", "rejected", True),
+        ("no! wrong session", "rejected", True),
+        ("no, wrong session", "rejected", True),
+        ("no wrong session", "rejected", True),
         ("not this one", "rejected", False),
         ("nobody", "rejected", False),
         ("", "rejected", False),
@@ -227,12 +277,15 @@ def test_record_guard_refuses_without_writes(entity_type, status, handler):
 def test_answer_status_agreement(answer, status, accepted, capsys):
     fake = FakeNeotoma()
     assert (invoke(fake, answer, status) == 0) == accepted
-    if not accepted:
+    if accepted:
+        assert fake.writes[0]["value"] == answer
+    else:
         assert not fake.writes
         error = capsys.readouterr().err
         assert "attended session" in error
         assert "yes session" in error
         assert "no" in error
+        assert "no, wrong session" in error
 
 
 def test_accepted_forms_agree_with_real_parser():
@@ -247,7 +300,7 @@ def test_accepted_forms_agree_with_real_parser():
         ("no", "rejected", set()),
         ("NO, wrong session, don't pay", "rejected", set()),
         ("No wrong session", "rejected", set()),
-        ("no!", "rejected", set()),
+        ("no! wrong session", "rejected", set()),
     ):
         fake = FakeNeotoma()
         assert invoke(fake, answer, status) == 0
@@ -463,7 +516,7 @@ def test_readback_fetches_all_pages_without_total():
 
 
 @pytest.mark.parametrize(
-    "operation", ["getEntitySnapshot", "listObservationsForEntity", "correct"]
+    "operation", ["getEntityById", "listObservationsForEntity", "correct"]
 )
 def test_failure_reports_operation_and_exit_code_without_output(operation, capsys):
     fake = FakeNeotoma()
@@ -474,3 +527,109 @@ def test_failure_reports_operation_and_exit_code_without_output(operation, capsy
     assert "17" in result.err
     assert "synthetic-secret-token" not in result.out + result.err
     assert "synthetic-key-path" not in result.out + result.err
+
+
+@pytest.mark.parametrize("race_at,expected_exit,expected_fields", [
+    ("after_first_read", 1, []),
+    ("before_answer", 1, []),
+    ("before_status", 3, ["operator_answer"]),
+])
+def test_changed_record_refuses_without_overwriting_other_writer(
+    race_at, expected_exit, expected_fields, capsys
+):
+    fake = FakeNeotoma()
+    fake.race_at = race_at
+    assert invoke(fake) == expected_exit
+    assert [body["field"] for body in fake.writes] == expected_fields
+    attempted_fields = [
+        body["field"] for operation, body, _, _ in fake.calls if operation == "correct"
+    ]
+    assert attempted_fields == (
+        ["operator_answer"] if expected_exit == 1 else ["operator_answer", "status"]
+    )
+    assert fake.snapshot["snapshot"]["status"] == "rejected"
+    output = capsys.readouterr()
+    assert "synthetic-secret-token" not in output.out + output.err
+    if expected_exit == 1:
+        assert "record changed after it was read" in output.err
+        assert "Nothing was written" in output.err
+    else:
+        assert "status write refused" in output.err
+        assert "Read the record before doing anything else" in output.err
+
+
+@pytest.mark.parametrize("bad_version", ["missing", None, "v1", "A" * 64, "g" * 64])
+def test_invalid_answer_response_version_stops_status(bad_version, capsys):
+    fake = FakeNeotoma()
+    fake.answer_version_override = bad_version
+    assert invoke(fake) == 3
+    assert [body["field"] for body in fake.writes] == ["operator_answer"]
+    assert "status write not sent" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_version", [None, "v1", "A" * 64, "g" * 64])
+def test_invalid_record_version_refuses_before_write(bad_version):
+    fake = FakeNeotoma()
+    fake.snapshot["entity_version"] = bad_version
+    assert invoke(fake) == 1
+    assert not fake.writes
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing_id", "duplicate_id", "missing_fields", "bad_fields",
+        "missing_observed_at", "bad_observed_at", "naive_observed_at",
+        "missing_created_at", "bad_created_at", "naive_created_at",
+        "missing_provenance", "bad_provenance",
+    ],
+)
+@pytest.mark.parametrize("readback", [False, True])
+def test_damaged_newer_observation_fails_whole_read(damage, readback, capsys):
+    fake = FakeNeotoma()
+    bad = fake.row("damaged", {"status": "rejected"}, None)
+    bad["observed_at"] = "2026-12-28T00:00:00Z"
+    if damage == "missing_id":
+        bad.pop("id")
+    elif damage == "duplicate_id":
+        bad["id"] = "initial"
+    elif damage == "missing_fields":
+        bad.pop("fields")
+    elif damage == "bad_fields":
+        bad["fields"] = []
+    elif damage.startswith("missing_"):
+        bad.pop(damage.removeprefix("missing_"))
+    elif damage.startswith("bad_"):
+        bad[damage.removeprefix("bad_")] = (
+            "not-a-time" if damage != "bad_provenance" else []
+        )
+    elif damage.startswith("naive_"):
+        bad[damage.removeprefix("naive_")] = "2026-12-28T00:00:00"
+    if readback:
+        fake.override_readback = [
+            fake.observations[0],
+            bad,
+            fake.row("write-1", {"operator_answer": "attended session"}, "synthetic-sub"),
+            fake.row("write-2", {"status": "approved"}, "synthetic-sub"),
+        ]
+    else:
+        fake.observations.append(bad)
+    assert invoke(fake) == (3 if readback else 1)
+    assert len(fake.writes) == (2 if readback else 0)
+    assert "observation read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_latest_observation_uses_time_then_created_time_then_id(reverse):
+    fake = FakeNeotoma()
+    older = fake.row("aaa", {"status": "rejected"}, None)
+    newer = fake.row("zzz", {"status": "awaiting_operator"}, None)
+    older["observed_at"] = newer["observed_at"] = "2026-12-26T00:00:00Z"
+    older["created_at"] = "2026-12-26T00:00:01Z"
+    newer["created_at"] = "2026-12-26T00:00:02Z"
+    rows = [older, newer]
+    if reverse:
+        rows.reverse()
+    assert payment_answer._latest(rows, "status")["id"] == "zzz"
+    older["created_at"] = newer["created_at"]
+    assert payment_answer._latest(rows, "status")["id"] == "zzz"

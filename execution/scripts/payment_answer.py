@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import unicodedata
@@ -40,6 +41,13 @@ class RequestFailure(PaymentAnswerError):
     """A request did not return a confirmed response."""
 
 
+class VersionConflict(RequestFailure):
+    """The server refused a correction against a changed record."""
+
+
+VERSION_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+
+
 class RefusingArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -61,16 +69,21 @@ def _request(
     env: dict[str, str],
     *,
     signed: bool,
+    path: bool = False,
 ) -> dict:
     argv = ["neotoma", "--base-url", base_url, "--api-only", "request"]
     if signed:
         argv.append("--aauth")
-    argv.extend(["--operation", operation, "--body", json.dumps(body)])
+    argv.extend(
+        ["--operation", operation, "--path" if path else "--body", json.dumps(body)]
+    )
     try:
         result = runner(argv, env=env, timeout=60)
     except subprocess.TimeoutExpired as exc:
         raise RequestFailure(f"{operation} timed out after 60 seconds") from exc
     if result.returncode != 0:
+        if "ERR_FIELD_VERSION_CONFLICT" in (result.stderr or ""):
+            raise VersionConflict(f"{operation} refused a changed record")
         raise RequestFailure(f"{operation} returned exit code {result.returncode}")
     try:
         payload = json.loads(result.stdout)
@@ -104,6 +117,15 @@ def _read_observations(
             row_id = row.get("id")
             if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
                 raise PaymentAnswerError("observation read repeated or omitted an id")
+            if not isinstance(row.get("fields"), dict):
+                raise PaymentAnswerError("observation read returned invalid fields")
+            for name in ("observed_at", "created_at"):
+                _observation_time(row.get(name))
+            if "provenance" not in row or (
+                row["provenance"] is not None
+                and not isinstance(row["provenance"], dict)
+            ):
+                raise PaymentAnswerError("observation read returned invalid provenance")
             seen_ids.add(row_id)
         observations.extend(rows)
         if len(rows) < 100:
@@ -111,23 +133,30 @@ def _read_observations(
     raise PaymentAnswerError("observation read exceeded 50 pages")
 
 
+def _observation_time(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise PaymentAnswerError("observation read returned an invalid time")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PaymentAnswerError("observation read returned an invalid time") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PaymentAnswerError("observation read returned a time without a time zone")
+    return parsed
+
+
 def _latest(observations: list[dict], field: str | None = None) -> dict | None:
-    candidates = [
-        (index, row)
-        for index, row in enumerate(observations)
-        if field is None
-        or isinstance(row.get("fields"), dict)
-        and field in row["fields"]
-    ]
+    candidates = [row for row in observations if field is None or field in row["fields"]]
     if not candidates:
         return None
     return max(
         candidates,
-        key=lambda pair: (
-            pair[1].get("observed_at") or pair[1].get("created_at") or "",
-            pair[0],
+        key=lambda row: (
+            _observation_time(row["observed_at"]),
+            _observation_time(row["created_at"]),
+            row["id"],
         ),
-    )[1]
+    )
 
 
 def _verify_readback(
@@ -218,10 +247,11 @@ def main(
         record = _request(
             runner,
             base_url,
-            "getEntitySnapshot",
-            {"entity_id": args.entity_id},
+            "getEntityById",
+            {"id": args.entity_id},
             process_env,
             signed=False,
+            path=True,
         )
         snapshot = record.get("snapshot")
         if (
@@ -230,6 +260,9 @@ def main(
             or snapshot.get("status") != "awaiting_operator"
         ):
             raise PaymentAnswerError("record must be a payment_approval awaiting_operator")
+        version = record.get("entity_version")
+        if not isinstance(version, str) or not VERSION_PATTERN.fullmatch(version):
+            raise PaymentAnswerError("record has no valid entity version")
         handler = snapshot.get("handler")
         if not isinstance(handler, str) or not handler:
             raise PaymentAnswerError("record is missing handler")
@@ -237,16 +270,15 @@ def main(
             raise PaymentAnswerError("record handler is not canonical")
         accepted = (f"attended {handler}", f"yes {handler}")
         normalized = args.answer.strip().lower()
-        rejection = (
-            args.answer.lower() == "no"
-            or (
-                len(args.answer) >= 3
-                and args.answer[:2].lower() == "no"
-                and (
-                    args.answer[2] == " "
-                    or unicodedata.category(args.answer[2]).startswith("P")
-                )
+        reason = args.answer[3:]
+        rejection = args.answer.lower() == "no" or (
+            len(args.answer) >= 4
+            and args.answer[:2].lower() == "no"
+            and (
+                args.answer[2] == " "
+                or unicodedata.category(args.answer[2]).startswith("P")
             )
+            and any(char.isalnum() for char in reason)
         )
         if "\n" in args.answer or "\r" in args.answer or (
             args.status == "approved" and normalized not in accepted
@@ -255,7 +287,8 @@ def main(
         ):
             raise PaymentAnswerError(
                 "answer and status disagree; accepted forms: "
-                f"{accepted[0]!r}, {accepted[1]!r} for approved; 'no' with optional reason for rejected"
+                f"{accepted[0]!r}, {accepted[1]!r} for approved; "
+                "'no' or 'no' followed by a reason, e.g. 'no, wrong session', for rejected"
             )
         before = _read_observations(runner, base_url, args.entity_id, process_env)
         latest = _latest(before)
@@ -272,21 +305,30 @@ def main(
             )
             digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
             write_results[field] = "unknown result"
-            _request(
-                runner,
-                base_url,
-                "correct",
-                {
-                    "entity_id": args.entity_id,
-                    "entity_type": "payment_approval",
-                    "field": field,
-                    "value": value,
-                    "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
-                },
-                process_env,
-                signed=True,
-            )
+            try:
+                response = _request(
+                    runner,
+                    base_url,
+                    "correct",
+                    {
+                        "entity_id": args.entity_id,
+                        "entity_type": "payment_approval",
+                        "field": field,
+                        "value": value,
+                        "idempotency_key": f"{prefix}-{args.entity_id}-{day}-{digest}",
+                        "expected_version": version,
+                    },
+                    process_env,
+                    signed=True,
+                )
+            except VersionConflict:
+                write_results[field] = "refused"
+                raise
             write_results[field] = "succeeded"
+            if field == "operator_answer":
+                version = response.get("entity_version")
+                if not isinstance(version, str) or not VERSION_PATTERN.fullmatch(version):
+                    raise PaymentAnswerError("answer response has no valid entity version")
         observations = _read_observations(
             runner, base_url, args.entity_id, process_env
         )
@@ -301,7 +343,13 @@ def main(
             print("Key thumbprint was not compared with MONEDULA_PAYMENT_APPROVER_JKT.")
     except BaseException as exc:
         detail = str(exc) if isinstance(exc, PaymentAnswerError) else type(exc).__name__
-        if write_results["operator_answer"] == "not sent":
+        if isinstance(exc, VersionConflict) and write_results["operator_answer"] == "refused":
+            print(
+                "Refusing: the record changed after it was read. Nothing was written.",
+                file=sys.stderr,
+            )
+            return 1
+        if all(result in ("not sent", "refused") for result in write_results.values()):
             print(f"Refusing: {detail}. Nothing was written.", file=sys.stderr)
             return 1
         print(
