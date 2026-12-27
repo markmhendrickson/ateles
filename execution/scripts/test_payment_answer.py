@@ -217,6 +217,7 @@ def test_record_guard_refuses_without_writes(entity_type, status, handler):
         ("nobody", "rejected", False),
         ("", "rejected", False),
         ("no\nwrong session", "rejected", False),
+        ("yes session\n", "approved", False),
         ("yes", "approved", False),
         ("no", "approved", False),
         ("attended session", "rejected", False),

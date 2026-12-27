@@ -244,11 +244,11 @@ def main(
                     args.answer[2] == " "
                     or unicodedata.category(args.answer[2]).startswith("P")
                 )
-                and "\n" not in args.answer
-                and "\r" not in args.answer
             )
         )
-        if (args.status == "approved" and normalized not in accepted) or (
+        if "\n" in args.answer or "\r" in args.answer or (
+            args.status == "approved" and normalized not in accepted
+        ) or (
             args.status == "rejected" and not rejection
         ):
             raise RuntimeError(
