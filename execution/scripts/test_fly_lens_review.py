@@ -417,6 +417,61 @@ def test_main_keeps_startup_token_after_ambient_identity_changes(monkeypatch, tm
     assert rc == 0 and seen == [pinned, pinned]
 
 
+def test_main_pins_gh_auth_token_for_both_head_reads(monkeypatch, tmp_path, capsys):
+    pinned = "ghs_synthetic_token_for_tests"
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    head_tokens = []
+
+    def fake_run(cmd, **kw):
+        if cmd == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, pinned + "\n", "")
+        assert cmd == ["gh", "api", "repos/o/r/pulls/7", "--jq", ".head.sha"]
+        head_tokens.append(kw["env"]["GH_TOKEN"])
+        return subprocess.CompletedProcess(cmd, 0, HEAD + "\n", "")
+
+    monkeypatch.setattr(f.subprocess, "run", fake_run)
+    d = Script(ok_env())
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "pm",
+                 "--task-entity-id", "ent_x", "--out-dir", str(tmp_path)], dispatch=d)
+
+    assert rc == 0
+    assert len(head_tokens) == 2
+    if any(token != pinned for token in head_tokens):
+        pytest.fail("head reads did not use the pinned authentication")
+    assert len(d.calls) == 1
+    captured = capsys.readouterr()
+    if pinned in captured.out + captured.err:
+        pytest.fail("authentication appeared in output")
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "oserror", "timeout"])
+def test_main_refuses_dispatch_when_gh_auth_token_fails(
+        monkeypatch, tmp_path, capsys, failure):
+    pinned = "ghs_synthetic_token_for_tests"
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    def fake_run(cmd, **kw):
+        assert cmd == ["gh", "auth", "token"]
+        if failure == "nonzero":
+            return subprocess.CompletedProcess(cmd, 1, pinned + "\n", pinned)
+        if failure == "oserror":
+            raise OSError(pinned)
+        raise subprocess.TimeoutExpired(cmd, 30, output=pinned)
+
+    monkeypatch.setattr(f.subprocess, "run", fake_run)
+    d = Script()
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "pm",
+                 "--task-entity-id", "ent_x", "--out-dir", str(tmp_path)], dispatch=d)
+
+    assert rc == 2
+    assert d.calls == []
+    captured = capsys.readouterr()
+    if pinned in captured.out + captured.err:
+        pytest.fail("authentication appeared in output")
+
+
 def test_failed_head_read_keeps_bounded_redacted_stderr(monkeypatch):
     pinned = "ghs_" + "p" * 20
     stderr = "read failed: " + "x " * 140 + pinned + " trailing detail"
