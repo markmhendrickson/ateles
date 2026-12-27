@@ -57,10 +57,16 @@ def test_lead_is_refused_with_routing_instructions(tmp_path):
     assert "[decisions-unposed] sent to decisions" in reason
 
 
-@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatched", "oversized", "unreadable"])
+@pytest.mark.parametrize("kind", [
+    "missing", "invalid", "missing_fields", "mismatched", "oversized", "unreadable",
+])
 def test_unreadable_or_unmatched_role_record_leaves_call_alone(tmp_path, kind):
     if kind == "invalid":
         _record(tmp_path, "sample-session", "Lead").write_text("{")
+    elif kind == "missing_fields":
+        _record(tmp_path, "sample-session", "Lead").write_text(json.dumps({
+            "session_id": "sample-session", "record": RECORD_ID,
+        }))
     elif kind == "mismatched":
         path = _record(tmp_path, "sample-session", "Lead")
         rec = json.loads(path.read_text())
