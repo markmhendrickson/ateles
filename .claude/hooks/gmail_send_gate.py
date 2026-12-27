@@ -52,8 +52,10 @@ honouring it would let one `export` silently approve every send for the rest of
 the session, which is the "approval carries forward" failure this gate exists to
 close. Approval is per message, so the override is re-typed per command.
 
-Fail-open: any error or unparseable input → exit 0 (never block a session on our
-own bug).
+This is a tripwire, not a security boundary: dynamic command construction,
+aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
+and unreadable files can escape inspection. Fail-open: any error or unparseable
+input → exit 0 (never block a session on our own bug).
 """
 import json
 import re
@@ -66,11 +68,12 @@ from _session_integrity import read_hook_input  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
-# Each pattern matches a Gmail invocation that can deliver mail.
-# Matched against a whitespace-normalized segment.
+# Match only consecutive words of one invocation. The bounded separator also
+# accepts quoted argv lists; it cannot search across unrelated script text.
+SEP = r"[\s\[\],'\"]+"
 SENDING_PATTERNS = [
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bupdate\b"),
+        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}update\b"),
         "drafts update",
         "`drafts update` can CONSUME the draft and send it — this is the call that "
         "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
@@ -79,22 +82,22 @@ SENDING_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bdelete\b"),
+        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}delete\b"),
         "drafts delete",
         "This permanently deletes a draft.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bsend\b"),
+        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}send\b"),
         "drafts send",
         "This delivers the draft.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bmessages\b.*\bsend\b"),
+        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}messages{SEP}send\b"),
         "messages send",
         "This delivers a message.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\+(send|reply-all|reply|forward)\b"),
+        re.compile(rf"\bgws{SEP}gmail{SEP}\+(?:send|reply-all|reply|forward)\b"),
         "gmail helper send",
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
@@ -135,6 +138,8 @@ OVERRIDE_ASSIGNMENT = re.compile(
     rf"(?:\b(?:os\.)?(?:environ|env)\s*\[\s*['\"]{OVERRIDE_ENV}['\"]\s*\]\s*="
     rf"|['\"]{OVERRIDE_ENV}['\"]\s*:"
     rf"|\b(?:(?:os\.)?(?:environ|env)\.update|dict)\s*\(\s*{OVERRIDE_ENV}\s*="
+    rf"|\b(?:(?:os\.)?(?:environ|env)\.setdefault|(?:os\.)?putenv|setenv)\s*\(\s*['\"]{OVERRIDE_ENV}['\"]"
+    rf"|\bprocess\.env\.{OVERRIDE_ENV}\s*="
     rf"|^\s*(?:(?:export|env)\s+)?{OVERRIDE_ENV}=)",
     re.MULTILINE,
 )
@@ -200,6 +205,20 @@ def _join_line_continuations(command: str) -> str:
 def _segments(command: str):
     """Split shell separators while preserving quoted inline programs."""
     command = _join_line_continuations(command)
+    # Heredoc prose is data, including apostrophes that would otherwise leave
+    # the shell quote tracker open across a later command.
+    lines = command.splitlines(keepends=True)
+    delimiter = None
+    for number, line in enumerate(lines):
+        if delimiter is not None:
+            if line.strip() == delimiter:
+                delimiter = None
+            lines[number] = "\n" if line.endswith("\n") else ""
+        else:
+            match = re.search(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?", line)
+            if match:
+                delimiter = match.group(1)
+    command = "".join(lines)
     start = 0
     quote = None
     escaped = False
@@ -215,6 +234,10 @@ def _segments(command: str):
                 quote = char
             elif quote == char:
                 quote = None
+        elif char == "#" and quote is None and (index == 0 or command[index - 1].isspace()):
+            end = command.find("\n", index)
+            index = len(command) if end < 0 else end
+            continue
         elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
             yield command[start:index]
             if command[index:index + 2] == "&&":
@@ -230,25 +253,43 @@ def _script_source(segment: str, cwd: Path) -> str | None:
         words = shlex.split(segment)
     except ValueError:
         return None
-    while words and (words[0] == "env" or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0])):
-        words.pop(0)
+    while words:
+        if words[0] in {"env", "nohup", "time", "caffeinate"} or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+            words.pop(0)
+        elif words[0] == "timeout" and len(words) > 1:
+            words = words[2:]
+        elif words[:2] == ["uv", "run"]:
+            words = words[2:]
+        else:
+            break
     if not words:
         return None
-    runner = Path(words[0]).name
+    runner = words[0] if words[0] == "." else Path(words[0]).name
     args = words[1:]
-    if runner in SCRIPT_RUNNERS:
-        for index, arg in enumerate(args):
+    if runner in SCRIPT_RUNNERS or re.fullmatch(r"python\d+(?:\.\d+)?", runner):
+        index = 0
+        while index < len(args):
+            arg = args[index]
             if arg in {"-c", "-e"}:
                 return args[index + 1] if index + 1 < len(args) else None
+            if arg == "-m":
+                return None
+            if arg in {"-W", "-X"}:
+                index += 2
+                continue
             if arg.startswith("-"):
+                index += 1
                 continue
             if arg == "--":
+                index += 1
                 continue
             path = cwd / arg
             break
         else:
             return None
-    elif words[0].startswith("./"):
+    elif runner in {"source", "."} and args:
+        path = cwd / args[0]
+    elif "/" in words[0]:
         path = cwd / words[0]
     else:
         return None
@@ -259,7 +300,7 @@ def _script_source(segment: str, cwd: Path) -> str | None:
             log(f"warning: script exceeds 1 MB scan limit: {path}")
             source = source[:SCRIPT_LIMIT]
         text = source.decode("utf-8", errors="replace")
-        if runner not in SCRIPT_RUNNERS and not text.startswith("#!"):
+        if runner not in SCRIPT_RUNNERS and not re.fullmatch(r"python\d+(?:\.\d+)?", runner) and runner not in {"source", "."} and not text.startswith("#!"):
             return None
         return text
     except OSError as exc:
@@ -272,15 +313,13 @@ def _script_hit(source: str):
     active_lines = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
     if OVERRIDE_ASSIGNMENT.search(active_lines):
         return "script override assignment", "A script cannot set its own send approval override."
-    if re.search(r"\bgws\s+gmail\b", source, re.IGNORECASE):
-        for pattern, label, why in SENDING_PATTERNS:
-            if pattern.search(source):
-                return label, why
-        if re.search(r"\bgws\s+gmail\b.*\b(?:send|delete)\b", source, re.IGNORECASE | re.DOTALL):
-            return "Gmail script action", "This script can send mail or delete a draft."
+    for pattern, label, why in SENDING_PATTERNS:
+        if pattern.search(active_lines):
+            return label, why
     for match in REST_ACTION.finditer(source):
         route = match.group().lower()
-        if route.endswith("/send") or re.search(r"\bDELETE\b", source, re.IGNORECASE):
+        statement = source[max(source.rfind(";", 0, match.start()), source.rfind("\n", 0, match.start())) + 1:match.start()]
+        if route.endswith("/send") or re.search(r"\b(?:requests\.)?delete\s*\(|\b(?:requests\.)?request\s*\(\s*['\"]DELETE['\"]", statement, re.IGNORECASE):
             return "Gmail REST action", "This script can send mail or delete a draft."
     if CLIENT_ACTION.search(source):
         return "Gmail client action", "This script can send mail or delete a draft."
@@ -307,6 +346,13 @@ def find_sending_call(command: str, cwd: Path | None = None):
         # invocation cannot hide behind it — `echo x && gws ... ` splits into
         # two segments and the sending one is still judged on its own.
         if TEXT_BEARING_LEADERS.match(normalized):
+            continue
+        cd_match = re.fullmatch(r"\s*cd\s+(.+?)\s*", segment)
+        if cd_match:
+            try:
+                cwd = cwd / shlex.split(cd_match.group(1))[0]
+            except (ValueError, IndexError):
+                pass
             continue
         source = _script_source(segment, cwd)
         if source is not None:

@@ -9,9 +9,10 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-HOOK = str(Path(__file__).with_name("gmail_send_gate.py"))
+HOOK = str(Path(__file__).resolve().with_name("gmail_send_gate.py"))
 G = "gws gmail"
 U = f"{G} users"
 SEND = "s" + "end"  # avoid a literal `send` token adjacent to a gws invocation
@@ -204,6 +205,77 @@ def test_script_symlink_is_followed(tmp_path):
     target.write_text("client.messages.send({raw: 'abc'})")
     (tmp_path / "link.py").symlink_to(target)
     assert run("python3 link.py", cwd=tmp_path) == 2
+
+
+def test_argument_lists_and_same_call_only(tmp_path):
+    script = tmp_path / "action.py"
+    for action in ("drafts update", "drafts delete", f"drafts {SEND}", f"messages {SEND}",
+                   f"+{SEND}", "+reply", "+reply-all", "+forward"):
+        parts = ["gws", "gmail", *([] if action.startswith("+") else ["users"]), *action.split()]
+        for quote, separator in (("'", ", "), ('"', ",\n  ")):
+            script.write_text("command = [" + separator.join(quote + word + quote for word in parts) + "]")
+            assert run("python3 action.py", cwd=tmp_path) == 2, (action, quote)
+    for source in (f"command = ['gws', 'gmail', 'users', 'drafts', 'list']; note = '{SEND}'",
+                   "command = ['gws', 'gmail', 'users', 'drafts', 'get']; note = 'delete'",
+                   f"{U} drafts list; note = '{SEND}'",
+                   f"{U} drafts get; note = 'delete'",
+                   "requests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc'); method = 'DELETE'",
+                   "requests.delete('https://example.test/other')\nrequests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc')"):
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == 0, source
+
+
+def test_main_block_cases_and_comment_apostrophe():
+    for label, command in BLOCK:
+        assert run(command) == 2, label
+    assert run(f"echo hi # don't\n{U} drafts {SEND}") == 2
+    assert run(f"cat <<EOF\ndon't\nEOF\n{U} drafts {SEND}") == 2
+
+
+def test_script_runners_and_wrappers(tmp_path):
+    folder = tmp_path / "work"
+    folder.mkdir()
+    script = folder / "action.py"
+    script.write_text("#!/usr/bin/env python3\nclient.messages.send({raw: 'abc'})")
+    script.chmod(0o755)
+    commands = [
+        "cd work && python3 action.py", "python3.12 work/action.py",
+        "nohup python3 work/action.py", "time python3 work/action.py",
+        "timeout 5 python3 work/action.py", "caffeinate python3 work/action.py",
+        "uv run python3 work/action.py", "env FOO=1 python3 work/action.py",
+        "python3 -W ignore work/action.py", "python3 -X dev work/action.py",
+        "work/action.py", str(script), "source work/action.py", ". work/action.py",
+    ]
+    for command in commands:
+        assert run(command, cwd=tmp_path) == 2, command
+        approved = command.replace(" && ", f" && {OVR} ") if command.startswith("cd ") else f"{OVR} {command}"
+        assert run(approved, cwd=tmp_path) == 0, command
+
+
+def test_additional_self_approval_forms(tmp_path):
+    script = tmp_path / "action.py"
+    sources = [
+        "os.environ.setdefault('ATELES_ALLOW_GMAIL_SEND', '1')",
+        "env.setdefault('ATELES_ALLOW_GMAIL_SEND', '1')",
+        "os.putenv('ATELES_ALLOW_GMAIL_SEND', '1')",
+        "setenv('ATELES_ALLOW_GMAIL_SEND', '1')",
+        "process.env.ATELES_ALLOW_GMAIL_SEND = '1'",
+        "subprocess.run(['true'], env=dict(ATELES_ALLOW_GMAIL_SEND='1'))",
+        "subprocess.run(['true'], env={'ATELES_ALLOW_GMAIL_SEND': '1'})",
+    ]
+    for source in sources:
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == 2, source
+        assert run(f"{OVR} python3 action.py", cwd=tmp_path) == 2, source
+
+
+def test_large_script_scan_is_linear(tmp_path):
+    script = tmp_path / "action.py"
+    for source in ("gws gmail users drafts " * 50000, "print('ordinary')\n" * 60000):
+        script.write_text(source[:1024 * 1024])
+        started = time.monotonic()
+        assert run("python3 action.py", cwd=tmp_path) == 0
+        assert time.monotonic() - started < 1.0
 
 
 def main():
