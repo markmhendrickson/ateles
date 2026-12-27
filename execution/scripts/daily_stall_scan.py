@@ -142,9 +142,9 @@ def scan_fly_receipts(receipts, tasks, now):
         if not isinstance(status, str) or status not in DELIVERY_STATUSES:
             raise RuntimeError(f"Fly delivery receipt {label(key)} has unknown status")
         recorded_at = entry.get("recorded_at")
-        if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp():
+        if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp() + 300:
             raise RuntimeError(f"Fly delivery receipt {label(key)} has unreadable time")
-        age = now.timestamp() - recorded_at
+        age = max(0, now.timestamp() - recorded_at)
         if status not in FAILED_DELIVERIES and not (status == "launching" and age > 6 * 3600):
             continue
         task_id = entry.get("task_id") or str(key).partition("#task:")[2] or key
@@ -189,20 +189,39 @@ class NeotomaRead:
                 raise RuntimeError(f"Neotoma {name} has no entity list")
             return result
 
-        first = page_at(0)
-        total = first.get("total")
-        if type(total) is not int or total < 0:
-            raise RuntimeError(f"Neotoma total missing for {name}")
-        if total > MAX_ROWS:
-            raise RuntimeError(f"Neotoma {name} total exceeds {MAX_ROWS}")
-        pages = [first["entities"]]
-        for offset in range(PAGE, total, PAGE):
-            pages.append(page_at(offset)["entities"])
-        rows = [row for page in pages for row in page]
-        ids = [row.get("entity_id") for row in rows if isinstance(row, dict)]
-        if len(ids) != total or any(not isinstance(ident, str) or not ident for ident in ids) or len(set(ids)) != total:
-            raise RuntimeError(f"Neotoma {name} unique rows differ from total {total}")
-        return rows
+        for attempt in range(1, 4):
+            first = page_at(0)
+            total = first.get("total")
+            if type(total) is not int or total < 0:
+                raise RuntimeError(f"Neotoma total missing for {name}")
+            if total > MAX_ROWS:
+                raise RuntimeError(f"Neotoma {name} total exceeds {MAX_ROWS}")
+            pages = [first["entities"]]
+            for offset in range(PAGE, total, PAGE):
+                pages.append(page_at(offset)["entities"])
+            rows = [row for page in pages for row in page]
+            ids = [row.get("entity_id") for row in rows if isinstance(row, dict)]
+            if len(ids) == total and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == total:
+                return rows
+        raise RuntimeError(f"Neotoma {name} unique rows differ from total {total} after {attempt} tries")
+
+    def held_tasks(self, state):
+        filters = {"status": {"op": "eq", "value": state}}
+        first = self.read("/entities/query", {"entity_type": "task", "include_snapshots": True,
+            "snapshot_filters": filters, "sort_by": "entity_id", "limit": PAGE, "offset": 0})
+        if not isinstance(first, dict) or type(first.get("total")) is not int or first["total"] < 0:
+            raise RuntimeError(f"Neotoma held task total missing for {state}")
+        total = first["total"]
+        if total <= MAX_ROWS:
+            return self.query("task", filters), 0
+        low = self.query("task", {**filters, "title": {"op": "lt", "value": "G"}})
+        high = self.query("task", {**filters, "title": {"op": "gte", "value": "G"}})
+        if len({row["entity_id"] for row in low + high}) != len(low) + len(high):
+            raise RuntimeError(f"Neotoma held task title split has duplicate rows for {state}")
+        missing = total - len(low) - len(high)
+        if missing < 0:
+            raise RuntimeError(f"Neotoma held task total changed during title split for {state}")
+        return low + high, missing
 
     def entity(self, ident):
         if not re.fullmatch(r"ent_[a-zA-Z0-9_]+", ident):
@@ -267,14 +286,24 @@ def _run(now, probe_task):
             tasks.extend(client.query("task", {"priority": {"op": "eq", "value": priority},
                 "status": {"op": "eq", "value": state}}))
     held = []
+    untitled = 0
     for state in HOLD_STATES:
-        held.extend(client.query("task", {"status": {"op": "eq", "value": state}}))
-    briefs = client.query("checkpoint_brief", {  # vocab-ok: live record type, retired name pending migration
-        "status": {"op": "eq", "value": "approved"}})
+        rows, missing = client.held_tasks(state)
+        held.extend(rows)
+        untitled += missing
+    held_tasks = {row["entity_id"]: row for row in held}
+    task_ids = sorted(held_tasks)
+    goal_ids = sorted({str(goal) for row in held_tasks.values()
+        if (goal := snap(row).get("goal_entity_id") or snap(row).get("goal_id"))})
+    briefs = []
+    for field, ids in (("task_entity_id", task_ids), ("goal_entity_id", goal_ids)):
+        for start in range(0, len(ids), PAGE):
+            briefs.extend(client.query("checkpoint_brief", {  # vocab-ok: live record type
+                "status": {"op": "eq", "value": "approved"},
+                field: {"op": "in", "value": ids[start:start + PAGE]}}))
     approved = {str(snap(brief)[key]) for brief in briefs for key in ("task_entity_id", "goal_entity_id")
                 if snap(brief).get(key)}
     owned_tasks = {row["entity_id"]: row for row in tasks}
-    held_tasks = {row["entity_id"]: row for row in held}
     task_findings = scan_owned_tasks(owned_tasks.values(), now)
     findings = list(task_findings)
     task_count = len(owned_tasks)
@@ -282,6 +311,8 @@ def _run(now, probe_task):
     if not findings:
         findings.append(f"TASK 0, checked {task_count} rows")
     findings.extend(hold_findings or [f"HOLD 0, checked {len(held_tasks)} rows"])
+    if untitled:
+        findings.append(f"HOLD {untitled} tasks without a title not checked")
     any_pr_findings = False
     for repo in repos:
         prs = gh_pages(f"repos/{repo}/pulls?state=open")
@@ -292,8 +323,9 @@ def _run(now, probe_task):
     if not path.exists():
         raise RuntimeError("Fly ledger missing; empty builds cannot be checked")
     ledger = json.loads(path.read_text(encoding="utf-8"))
+    ledger_now = datetime.now(timezone.utc)
     receipts = ledger.get("deliveries")
-    fly_findings = scan_fly_receipts(receipts, {**owned_tasks, **held_tasks}, now)
+    fly_findings = scan_fly_receipts(receipts, {**owned_tasks, **held_tasks}, ledger_now)
     findings.extend(fly_findings or [f"FLY 0, checked {len(receipts)} rows"])
     if not any((task_findings, hold_findings, any_pr_findings, fly_findings)):
         if not probe_task:

@@ -19,10 +19,14 @@ otherwise the runner's default ledger path. Configure
 empty, the scan reads that task directly and refuses to report an unverified
 zero. Replace the probe when its stall is resolved.
 
-Neotoma reads use pages of 200, one query per priority and status, and at most
-two page requests at once. Each query must return a total of no more than 2,000
-and exactly that many unique entities. The scan reads approved checkpoint
-records once. It flags a task in `held` or `awaiting_approval` when an approved
+Neotoma reads use pages of 200, one page request at a time. Each query must
+return a total of no more than 2,000 and exactly that many unique entities.
+If rows move during a read, the scan retries that query up to two times before
+failing with the number of tries. When a held-task state exceeds 2,000 rows,
+the scan splits it at title `G` into two bounded queries. It reports the count
+of tasks without titles that those queries cannot check. Approved checkpoint
+records are queried in groups of up to 200 held task IDs and goal IDs. It flags
+a task in `held` or `awaiting_approval` when an approved
 checkpoint names that task or a goal ID on the task record. Goals reached only
 through a planning link are not checked yet. `blocked` tasks are not treated as
 approval holds.
@@ -38,7 +42,9 @@ with `no_changes`, `not_delivered`, `push_failed`, `pr_failed`, `clone_failed`,
 `no_time`, or `unknown` outcomes. Recent receipts get one line each; those
 older than seven days get one summary. The owner comes from an already read
 task record when available, otherwise it is `ateles dev`. Receipt times are
-Unix seconds. Every unknown status or unreadable time makes the result unknown.
+Unix seconds. The scan takes a fresh time after reading the ledger; receipt
+times up to five minutes after that instant have age zero. Later or nonnumeric
+times and every unknown status make the result unknown.
 
 Every section without findings prints `0, checked N rows`. An entirely empty
 report still requires the known stalled task probe. GitHub lists are capped at
