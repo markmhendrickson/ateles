@@ -319,7 +319,9 @@ def test_write_failure_reports_partial_state(failed_write, expected, capsys):
 @pytest.mark.parametrize(
     "stage", ["first_read", "write_one", "write_two", "readback"]
 )
-@pytest.mark.parametrize("error_type", [UnicodeDecodeError, KeyboardInterrupt])
+@pytest.mark.parametrize(
+    "error_type", [UnicodeDecodeError, KeyboardInterrupt, OSError, RuntimeError]
+)
 def test_unexpected_error_preserves_write_state(stage, error_type, capsys):
     fake = FakeNeotoma()
 
@@ -336,7 +338,7 @@ def test_unexpected_error_preserves_write_state(stage, error_type, capsys):
                 raise UnicodeDecodeError(
                     "utf-8", b"\xff", 0, 1, "synthetic-secret-token"
                 )
-            raise KeyboardInterrupt("synthetic-secret-token")
+            raise error_type("synthetic-secret-token")
         return fake(argv, env=env, timeout=timeout)
 
     assert invoke(interrupted_runner) == (1 if stage == "first_read" else 3)

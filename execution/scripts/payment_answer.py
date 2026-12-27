@@ -32,7 +32,11 @@ REQUIRED_ENV = (
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-class RequestFailure(RuntimeError):
+class PaymentAnswerError(RuntimeError):
+    """An expected refusal or unconfirmed result with safe diagnostic text."""
+
+
+class RequestFailure(PaymentAnswerError):
     """A request did not return a confirmed response."""
 
 
@@ -71,11 +75,11 @@ def _request(
     try:
         payload = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError(
+        raise PaymentAnswerError(
             f"{operation} returned invalid JSON with exit code 0"
         ) from exc
     if not isinstance(payload, dict):
-        raise RuntimeError(f"{operation} returned an invalid response with exit code 0")
+        raise PaymentAnswerError(f"{operation} returned an invalid response with exit code 0")
     return payload
 
 
@@ -95,16 +99,16 @@ def _read_observations(
         )
         rows = page.get("observations")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise RuntimeError("observation read returned an invalid response")
+            raise PaymentAnswerError("observation read returned an invalid response")
         for row in rows:
             row_id = row.get("id")
             if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
-                raise RuntimeError("observation read repeated or omitted an id")
+                raise PaymentAnswerError("observation read repeated or omitted an id")
             seen_ids.add(row_id)
         observations.extend(rows)
         if len(rows) < 100:
             return observations
-    raise RuntimeError("observation read exceeded 50 pages")
+    raise PaymentAnswerError("observation read exceeded 50 pages")
 
 
 def _latest(observations: list[dict], field: str | None = None) -> dict | None:
@@ -132,18 +136,18 @@ def _verify_readback(
     for field, value in expected.items():
         row = _latest(observations, field)
         if row is None or row["fields"][field] != value:
-            raise RuntimeError(f"observation read did not confirm {field} value")
+            raise PaymentAnswerError(f"observation read did not confirm {field} value")
         provenance = row.get("provenance")
         if not isinstance(provenance, dict) or provenance.get("agent_sub") != sub:
-            raise RuntimeError(f"observation read did not confirm {field} writer")
+            raise PaymentAnswerError(f"observation read did not confirm {field} writer")
         tier = provenance.get("attribution_tier")
         if not isinstance(tier, str) or tier not in TRUSTED_ATTRIBUTION_TIERS:
-            raise RuntimeError(f"observation read did not confirm {field} attribution tier")
+            raise PaymentAnswerError(f"observation read did not confirm {field} attribution tier")
         thumbprint = provenance.get("agent_thumbprint")
         if not isinstance(thumbprint, str) or not thumbprint.strip():
-            raise RuntimeError(f"observation read did not confirm {field} key thumbprint")
+            raise PaymentAnswerError(f"observation read did not confirm {field} key thumbprint")
         if expected_jkt is not None and thumbprint != expected_jkt:
-            raise RuntimeError(f"observation read did not confirm {field} key thumbprint")
+            raise PaymentAnswerError(f"observation read did not confirm {field} key thumbprint")
 
 
 def _print_observations(observations: list[dict]) -> None:
@@ -195,22 +199,22 @@ def main(
             print(f"Refusing: {name} is required. Nothing was written.", file=sys.stderr)
             return 1
 
-    process_env = dict(config)
-    process_env.update(
-        {
-            "NEOTOMA_AAUTH_PRIVATE_JWK_PATH": config[
-                "ATELES_PAYMENT_APPROVER_JWK_PATH"
-            ],
-            "NEOTOMA_AAUTH_SUB": config["ATELES_PAYMENT_APPROVER_SUB"],
-            "NEOTOMA_AAUTH_ISS": config["ATELES_PAYMENT_APPROVER_ISS"],
-        }
-    )
-    day = (
-        (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date().isoformat()
-    )
-    base_url = config["NEOTOMA_BASE_URL"]
     write_results = {"operator_answer": "not sent", "status": "not sent"}
     try:
+        process_env = dict(config)
+        process_env.update(
+            {
+                "NEOTOMA_AAUTH_PRIVATE_JWK_PATH": config[
+                    "ATELES_PAYMENT_APPROVER_JWK_PATH"
+                ],
+                "NEOTOMA_AAUTH_SUB": config["ATELES_PAYMENT_APPROVER_SUB"],
+                "NEOTOMA_AAUTH_ISS": config["ATELES_PAYMENT_APPROVER_ISS"],
+            }
+        )
+        day = (
+            (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date().isoformat()
+        )
+        base_url = config["NEOTOMA_BASE_URL"]
         record = _request(
             runner,
             base_url,
@@ -225,12 +229,12 @@ def main(
             or not isinstance(snapshot, dict)
             or snapshot.get("status") != "awaiting_operator"
         ):
-            raise RuntimeError("record must be a payment_approval awaiting_operator")
+            raise PaymentAnswerError("record must be a payment_approval awaiting_operator")
         handler = snapshot.get("handler")
         if not isinstance(handler, str) or not handler:
-            raise RuntimeError("record is missing handler")
+            raise PaymentAnswerError("record is missing handler")
         if handler != handler.strip().lower():
-            raise RuntimeError("record handler is not canonical")
+            raise PaymentAnswerError("record handler is not canonical")
         accepted = (f"attended {handler}", f"yes {handler}")
         normalized = args.answer.strip().lower()
         rejection = (
@@ -249,7 +253,7 @@ def main(
         ) or (
             args.status == "rejected" and not rejection
         ):
-            raise RuntimeError(
+            raise PaymentAnswerError(
                 "answer and status disagree; accepted forms: "
                 f"{accepted[0]!r}, {accepted[1]!r} for approved; 'no' with optional reason for rejected"
             )
@@ -257,7 +261,7 @@ def main(
         latest = _latest(before)
         observation_id = latest.get("id") if latest is not None else None
         if not isinstance(observation_id, str) or not observation_id:
-            raise RuntimeError("record has no latest observation id")
+            raise PaymentAnswerError("record has no latest observation id")
         for field, value, prefix in (
             ("operator_answer", args.answer, "payment-answer"),
             ("status", args.status, "payment-status"),
@@ -296,11 +300,7 @@ def main(
         if not config.get("MONEDULA_PAYMENT_APPROVER_JKT"):
             print("Key thumbprint was not compared with MONEDULA_PAYMENT_APPROVER_JKT.")
     except BaseException as exc:
-        detail = (
-            str(exc)
-            if isinstance(exc, (OSError, RuntimeError))
-            else type(exc).__name__
-        )
+        detail = str(exc) if isinstance(exc, PaymentAnswerError) else type(exc).__name__
         if write_results["operator_answer"] == "not sent":
             print(f"Refusing: {detail}. Nothing was written.", file=sys.stderr)
             return 1
