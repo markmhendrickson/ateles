@@ -46,9 +46,20 @@ def test_twenty_runners_one_persisted_holder_wm5():
     assert state.edge.runner_id == f"runner-{results.index(True)}"
 
 
+def test_reclaim_by_current_holder_is_idempotent():
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.ACCEPTED
+    before = read_state(client, "task-1", NOW).edge
+    writes = client.lease_write_count
+
+    assert claim(client, writer(client), "task-1", "mine", NOW + TTL / 2, TTL).status is LeaseStatus.ACCEPTED
+    assert read_state(client, "task-1", NOW + TTL / 2).edge is before
+    assert client.lease_write_count == writes
+
+
 def test_wrapper_contains_last_writer_wins_mutant_wm5_wm6():
     class LastWriterWins(FakeRecordClient):
-        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False):
+        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False, at=None):
             with self._lease_lock:
                 self._leases[task_id] = edge
                 self.lease_write_count += 1
@@ -63,8 +74,8 @@ def test_wrapper_contains_last_writer_wins_mutant_wm5_wm6():
 
 def test_success_report_with_different_persisted_holder_stops_loser():
     class WrongHolder(FakeRecordClient):
-        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False):
-            super().compare_and_write_lease(task_id, expected, replace(edge, runner_id="other"), new_claim=new_claim)
+        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False, at=None):
+            super().compare_and_write_lease(task_id, expected, replace(edge, runner_id="other"), new_claim=new_claim, at=at)
             return True
 
     client = WrongHolder()
@@ -137,7 +148,7 @@ def test_task_field_census_and_production_refusal_pr11():
 
 def test_failed_write_and_unreadable_read_do_not_authorize_work():
     class FailedWrite(FakeRecordClient):
-        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False):
+        def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False, at=None):
             return False
 
     client = FailedWrite()
@@ -169,8 +180,72 @@ def test_direct_sink_rejects_wrong_expected_holder(surface):
     before = client.read_lease("task-1")
     sink = client if surface == "fake" else writer(client)
     edge = LeaseEdge("task-1", "other", before.claimed_at, before.expires_at)
-    assert not sink.compare_and_write_lease("task-1", before, edge)
+    assert not sink.compare_and_write_lease("task-1", before, edge, at=NOW)
     assert client.read_lease("task-1") == before
+    assert client.lease_write_count == 1
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+@pytest.mark.parametrize("returned", [False, True])
+def test_direct_sink_rejects_nonclaim_update_after_lapse(surface, returned):
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    before = client.read_lease("task-1")
+    sink = client if surface == "fake" else writer(client)
+    edge = replace(
+        before,
+        expires_at=before.expires_at + TTL,
+        returned_at=before.expires_at if returned else None,
+    )
+
+    assert not sink.compare_and_write_lease("task-1", before, edge, at=before.expires_at)
+    assert client.read_lease("task-1") == before
+    assert client.lease_write_count == 1
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+def test_direct_sink_requires_time_for_nonclaim_update(surface):
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    before = client.read_lease("task-1")
+    sink = client if surface == "fake" else writer(client)
+
+    assert not sink.compare_and_write_lease("task-1", before, replace(before, expires_at=before.expires_at + TTL))
+    assert client.read_lease("task-1") is before
+    assert client.lease_write_count == 1
+
+
+@pytest.mark.parametrize("surface", ["claim", "fake", "wrapper"])
+@pytest.mark.parametrize("bad_row", [None, {"entity_id": "task-1", "assigned_to": "other"}, {"assigned_to": "mine"}, {"entity_id": "task-2", "assigned_to": []}])
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_entire_task_authorization_read_must_be_valid_and_unambiguous(surface, bad_row, bad_first):
+    client = record()
+    rows = [{"entity_id": "task-1", "assigned_to": "mine"}, bad_row]
+    client.seed_rows("task", list(reversed(rows)) if bad_first else rows)
+
+    if surface == "claim":
+        assert claim(client, writer(client), "task-1", "mine", NOW, TTL).status is LeaseStatus.UNREADABLE_TASK
+    else:
+        sink = client if surface == "fake" else writer(client)
+        edge = LeaseEdge("task-1", "mine", NOW, NOW + TTL)
+        assert not sink.compare_and_write_lease("task-1", None, edge, new_claim=True)
+    assert client.read_lease("task-1") is None
+    assert client.lease_write_count == 0
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+@pytest.mark.parametrize("bad_row", [None, {"entity_id": "task-1", "assigned_to": "other"}])
+def test_nonclaim_sink_rejects_bad_later_authorization_row(surface, bad_row):
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    before = client.read_lease("task-1")
+    client.seed_rows("task", [{"entity_id": "task-1"}, bad_row])
+    sink = client if surface == "fake" else writer(client)
+
+    assert not sink.compare_and_write_lease(
+        "task-1", before, replace(before, expires_at=before.expires_at + TTL), at=NOW
+    )
+    assert client.read_lease("task-1") is before
     assert client.lease_write_count == 1
 
 

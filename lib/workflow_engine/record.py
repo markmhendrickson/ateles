@@ -144,6 +144,27 @@ class LeaseWriteStatus(str, Enum):
         return self is LeaseWriteStatus.COMMITTED
 
 
+def lease_task_row(tasks: object, task_id: str) -> tuple[dict | None, bool]:
+    """Validate the entire scoped authorization read before selecting one task."""
+    if not isinstance(tasks, list):
+        return None, False
+    match = None
+    for row in tasks:
+        if not isinstance(row, dict):
+            return None, False
+        entity_id = row.get("entity_id")
+        assigned_to = row.get("assigned_to")
+        if not isinstance(entity_id, str) or not entity_id or (
+            assigned_to is not None and (not isinstance(assigned_to, str) or not assigned_to)
+        ):
+            return None, False
+        if entity_id == task_id:
+            if match is not None:
+                return None, False
+            match = row
+    return match, True
+
+
 class RecordReader(Protocol):
     """
     The read-only half of the seam. Carries no write method — structurally,
@@ -288,19 +309,20 @@ class NonProductionCheckpointWriter:
         return self.writer.open_checkpoints_for_task(task_id)
 
     def compare_and_write_lease(
-        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False,
+        at: datetime | None = None,
     ) -> LeaseWriteStatus:
         self._check_label(self._current_label())
         if not isinstance(self.writer, FakeRecordClient):
             raise ProductionWriteRefused("lease writes require the in-memory record double")
         with self.writer._lease_lock:
-            if not self.writer._lease_write_is_eligible(task_id, expected, edge, new_claim):
+            if not self.writer._lease_write_is_eligible(task_id, expected, edge, new_claim, at):
                 return LeaseWriteStatus.CONFLICT
             previous_leases = self.writer._leases.copy()
             previous_edges = self.writer.lease_edges.copy()
             previous_count = self.writer.lease_write_count
             try:
-                result = self.writer.compare_and_write_lease(task_id, expected, edge, new_claim=new_claim)
+                result = self.writer.compare_and_write_lease(task_id, expected, edge, new_claim=new_claim, at=at)
                 persisted = self.writer.read_lease(task_id)
             except Exception:
                 result = LeaseWriteStatus.FAILED_READBACK
@@ -375,16 +397,15 @@ class FakeRecordClient:
             return self._leases.get(task_id)
 
     def _lease_write_is_eligible(
-        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, new_claim: bool
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, new_claim: bool,
+        at: datetime | None = None,
     ) -> bool:
         try:
             tasks = self.read_rows("task", scope=task_id)
-            if not isinstance(tasks, list):
-                return False
-            task = next((row for row in tasks if row.get("entity_id") == task_id), None)
+            task, valid = lease_task_row(tasks, task_id)
         except Exception:
             return False
-        if task is None or task.get("assigned_to") not in (None, edge.runner_id):
+        if not valid or task is None or task.get("assigned_to") not in (None, edge.runner_id):
             return False
         if edge.task_id != task_id or edge.expires_at <= edge.claimed_at or self._leases.get(task_id) is not expected:
             return False
@@ -392,9 +413,15 @@ class FakeRecordClient:
             return edge.returned_at is None and (
                 expected is None or expected.returned_at is not None or expected.expires_at <= edge.claimed_at
             )
+        if expected is None or not isinstance(at, datetime):
+            return False
+        try:
+            if at < expected.claimed_at or expected.expires_at <= at:
+                return False
+        except TypeError:
+            return False
         return (
-            expected is not None
-            and expected.runner_id == edge.runner_id
+            expected.runner_id == edge.runner_id
             and expected.task_id == task_id
             and expected.returned_at is None
             and edge.claimed_at == expected.claimed_at
@@ -403,11 +430,12 @@ class FakeRecordClient:
         )
 
     def compare_and_write_lease(
-        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False
+        self, task_id: str, expected: LeaseEdge | None, edge: LeaseEdge, *, new_claim: bool = False,
+        at: datetime | None = None,
     ) -> LeaseWriteStatus:
         """Validate and atomically replace an eligible task's lease edge."""
         with self._lease_lock:
-            if not self._lease_write_is_eligible(task_id, expected, edge, new_claim):
+            if not self._lease_write_is_eligible(task_id, expected, edge, new_claim, at):
                 return LeaseWriteStatus.CONFLICT
             try:
                 readable = self.read_lease(task_id)

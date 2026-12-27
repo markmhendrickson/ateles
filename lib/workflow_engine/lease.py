@@ -7,12 +7,14 @@ from datetime import datetime, timedelta
 from enum import Enum
 
 from lib.workflow_engine.record import (
+    EMPTY,
     UNKNOWN,
     FakeRecordClient,
     LeaseEdge,
     LeaseWriteStatus,
     NonProductionCheckpointWriter,
     ProductionWriteRefused,
+    lease_task_row,
 )
 
 
@@ -121,9 +123,13 @@ def claim(
         tasks = record.read_rows("task", scope=task_id)
     except Exception:
         return LeaseResult(LeaseStatus.UNREADABLE_TASK)
-    if tasks is UNKNOWN or not isinstance(tasks, list):
-        return LeaseResult(LeaseStatus.UNREADABLE_TASK if tasks is UNKNOWN else LeaseStatus.ABSENT_TASK)
-    task = next((row for row in tasks if row.get("entity_id") == task_id), None)
+    if tasks is UNKNOWN:
+        return LeaseResult(LeaseStatus.UNREADABLE_TASK)
+    if tasks is EMPTY:
+        return LeaseResult(LeaseStatus.ABSENT_TASK)
+    task, valid = lease_task_row(tasks, task_id)
+    if not valid:
+        return LeaseResult(LeaseStatus.UNREADABLE_TASK)
     if task is None:
         return LeaseResult(LeaseStatus.ABSENT_TASK)
     if task.get("assigned_to") not in (None, runner_id):
@@ -162,7 +168,7 @@ def renew(
     if state.edge.runner_id != runner_id:
         return LeaseResult(LeaseStatus.OTHER_HOLDER)
     edge = LeaseEdge(task_id, runner_id, state.edge.claimed_at, max(state.edge.expires_at, now + ttl))
-    written = writer.compare_and_write_lease(task_id, state.edge, edge)
+    written = writer.compare_and_write_lease(task_id, state.edge, edge, at=now)
     if not written:
         return LeaseResult(LeaseStatus.FAILED_READBACK if written is LeaseWriteStatus.FAILED_READBACK else LeaseStatus.CONFLICT)
     return _persisted_result(record, task_id, now, edge, "held")
@@ -186,7 +192,7 @@ def return_lease(
     if state.edge.runner_id != runner_id:
         return LeaseResult(LeaseStatus.OTHER_HOLDER)
     edge = LeaseEdge(task_id, runner_id, state.edge.claimed_at, state.edge.expires_at, now)
-    written = writer.compare_and_write_lease(task_id, state.edge, edge)
+    written = writer.compare_and_write_lease(task_id, state.edge, edge, at=now)
     if not written:
         return LeaseResult(LeaseStatus.FAILED_READBACK if written is LeaseWriteStatus.FAILED_READBACK else LeaseStatus.CONFLICT)
     return _persisted_result(record, task_id, now, edge, "returned")
