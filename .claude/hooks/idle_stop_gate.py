@@ -78,6 +78,8 @@ def _read_json(request: urllib.request.Request, deadline: float) -> dict:
     if time.monotonic() > deadline:
         raise ValueError("20-second hook limit exceeded")
     value = json.loads(raw)
+    if time.monotonic() > deadline:
+        raise ValueError("20-second hook limit exceeded")
     if not isinstance(value, dict):
         raise ValueError("unreadable response")
     return value
