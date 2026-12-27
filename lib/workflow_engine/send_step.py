@@ -1,8 +1,9 @@
 """Customer-reply send with injected adapter and ledger.
 
-The mapping ledger is keyed by ``(draft_id, draft_version)``. Its ``setdefault``
-must atomically create the provisional unknown record or return the existing
-record. A real integration must provide durable, atomic claim semantics.
+The mapping ledger is keyed by ``(draft_id, draft_version)`` and records the
+approved content hash. Its ``setdefault`` must atomically create the provisional
+unknown record or return the existing record. A real integration must provide
+durable, atomic claim semantics.
 """
 
 from __future__ import annotations
@@ -48,15 +49,19 @@ def _valid_time(value: object) -> bool:
 
 
 def _valid_record(record: object, key: tuple, draft_id: object,
-                  version: object) -> bool:
+                  version: object, content_hash: str) -> bool:
     if (not isinstance(record, dict) or
             set(record) != {"draft_id", "draft_version", "key", "result",
-                            "time", "reason_category"} or record.get("key") != key):
+                            "time", "reason_category", "content_hash"} or
+            record.get("key") != key):
         return False
     if (type(record.get("draft_id")) is not type(draft_id) or
             record.get("draft_id") != draft_id or
             type(record.get("draft_version")) is not type(version) or
             record.get("draft_version") != version):
+        return False
+    stored_hash = record.get("content_hash")
+    if not isinstance(stored_hash, str) or not compare_digest(stored_hash, content_hash):
         return False
     result = record.get("result")
     reason = record.get("reason_category")
@@ -138,11 +143,12 @@ def send_step(approval_decision: dict, draft: dict, policy: dict,
     # A failed claim prevents any adapter call. An interrupted or failed final
     # write leaves the claimed unknown record in place.
     record = {"draft_id": draft_id, "draft_version": version, "key": key,
+              "content_hash": approved_hash,
               "result": "unknown", "time": None, "reason_category": "send_unknown"}
     claim = record.copy()
     prior = ledger.setdefault(key, claim)
     if prior is not claim:
-        if not _valid_record(prior, key, draft_id, version):
+        if not _valid_record(prior, key, draft_id, version, approved_hash):
             return _response({"result": "unknown", "reason_category": "ledger_unknown",
                               "time": None}, policy)
         return _response(prior, policy)
