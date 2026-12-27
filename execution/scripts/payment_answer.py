@@ -234,6 +234,15 @@ def main(
         if not config.get(name):
             print(f"Refusing: {name} is required. Nothing was written.", file=sys.stderr)
             return 1
+    # A blank or padded value would only show up as a failed read-back, after both writes.
+    for name in (*REQUIRED_ENV, "MONEDULA_PAYMENT_APPROVER_JKT"):
+        value = config.get(name)
+        if value is not None and (not value or value != value.strip()):
+            print(
+                f"Refusing: {name} is blank or has spaces around it. Nothing was written.",
+                file=sys.stderr,
+            )
+            return 1
 
     write_results = {"operator_answer": "not sent", "status": "not sent"}
     try:

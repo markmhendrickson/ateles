@@ -497,6 +497,20 @@ def test_readback_signature(tier, jkt, accepted, capsys):
         assert "NOT CONFIRMED" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("name", [*payment_answer.REQUIRED_ENV, "MONEDULA_PAYMENT_APPROVER_JKT"])
+@pytest.mark.parametrize("value", ["", " ", " padded", "padded\n"])
+def test_blank_or_padded_setting_is_refused_before_any_call(name, value, capsys):
+    fake = FakeNeotoma()
+    assert payment_answer.main(
+        ["ent_123", "attended session", "approved"],
+        runner=fake,
+        environ={**configured_env(), name: value},
+    ) == 1
+    error = capsys.readouterr().err
+    assert name in error and "Nothing was written" in error
+    assert not fake.calls
+
+
 def test_unconfigured_key_comparison_is_reported(capsys):
     assert invoke(FakeNeotoma()) == 0
     assert "key thumbprint was not compared" in capsys.readouterr().out.lower()
