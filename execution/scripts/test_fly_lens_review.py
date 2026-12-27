@@ -161,8 +161,11 @@ def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsy
         return "", "", "owner unavailable"
 
     prior = {"1" * 40, "2" * 40, "3" * 40}
-    monkeypatch.setattr(f, "read_dispatched_heads",
-                        lambda repo, numbers: {7: prior})
+    def dispatched_heads(repo, numbers):
+        return {number: prior for number in numbers}
+
+    monkeypatch.setattr(lens_receipts, "dispatched_heads", dispatched_heads)
+    monkeypatch.setattr(f, "read_dispatched_heads", dispatched_heads)
     monkeypatch.setattr(approval, "_new_client", Client)
     monkeypatch.setattr(approval, "_fetch_pr", pr_data)
     monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
