@@ -56,15 +56,28 @@ aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
 and unreadable files can escape inspection. Lists joined from parts, names
 built at run time, and modules launched with `-m` are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
-Comment lines, docstrings and prints of plain text are not inspected.
+Comments, docstrings and prints of plain text are not inspected.
+
+What counts as a Gmail write in a script:
+  - `gws gmail` send, reply, forward, draft update or draft delete, as text or
+    as an argument list, with options between the words or lines continued.
+  - A client-library `drafts` update, delete or send, or `messages` send, with
+    the resource and the action in one expression.
+  - In a script that names Gmail's REST address: a `messages/send` or
+    `drafts/send` path, or a path to one draft together with any DELETE or PUT
+    request. That last test looks at the whole script, not at one call, so it
+    does not depend on the client. A script that only reads that draft but
+    deletes something else over HTTP is refused too.
 """
 from __future__ import annotations  # keeps the hook loading on Python 3.9
 
 import ast
+import io
 import json
 import re
 import shlex
 import sys
+import tokenize
 import warnings
 from pathlib import Path
 
@@ -76,9 +89,15 @@ OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 # Script inspection matches only consecutive words of one invocation. The
 # command check below retains main's broader word-order matching.
 SEP = r"[\s\[\],'\"]+"
+# Between two words of a call: a separator, then up to four options, each with
+# or without a value.
+GAP = (
+    rf"{SEP}(?:-[\w-]{{1,40}}(?:=[^\s,'\"\[\]]*)?{SEP}"
+    rf"(?:(?!-|(?:gmail|users|drafts|messages|update|delete|send)\b|\+)[^\s,'\"\[\]]+{SEP})?){{0,4}}"
+)
 SCRIPT_PATTERNS = [
     (
-        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}update\b"),
+        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}update\b"),
         "drafts update",
         "`drafts update` can CONSUME the draft and send it — this is the call that "
         "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
@@ -87,22 +106,22 @@ SCRIPT_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
-        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}delete\b"),
+        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}delete\b"),
         "drafts delete",
         "This permanently deletes a draft.",
     ),
     (
-        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}send\b"),
+        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}send\b"),
         "drafts send",
         "This delivers the draft.",
     ),
     (
-        re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}messages{SEP}send\b"),
+        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}messages{GAP}send\b"),
         "messages send",
         "This delivers a message.",
     ),
     (
-        re.compile(rf"\bgws{SEP}gmail{SEP}\+(?:send|reply-all|reply|forward)\b"),
+        re.compile(rf"\bgws{GAP}gmail{GAP}\+(?:send|reply-all|reply|forward)\b"),
         "gmail helper send",
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
@@ -155,18 +174,24 @@ TEXT_BEARING_LEADERS = re.compile(
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
 SCRIPT_RUNNERS = {"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"}
 SCRIPT_LIMIT = 1024 * 1024
-REST_ACTION = re.compile(
-    r"/gmail/v1/users/[^\s'\"]+/(?:messages/send|drafts/send)\b"
-    r"|/gmail/v1/users/[^\s'\"]+/drafts/[^\s'\"/?]+",
+GMAIL_API = re.compile(r"gmail\.googleapis\.com|gmail/v1\b", re.IGNORECASE)
+REST_SEND = re.compile(r"[/'\"`](?:messages|drafts)/send\b", re.IGNORECASE)
+REST_DRAFT = re.compile(r"[/'\"`]drafts/", re.IGNORECASE)
+REST_WRITE = re.compile(
+    r"\.(?:delete|put)\s*\(|['\"`](?:delete|put)['\"`]"
+    r"|(?:-X|--request)[\s=,'\"]*(?:delete|put)\b",
     re.IGNORECASE,
 )
 CLIENT_ACTION = re.compile(
-    r"\.drafts\(\)\.delete\b|\.drafts\(\)\.send\b|\.messages\(\)\.send\b"
-    r"|\bdrafts\.delete\b|\bmessages\.send\b"
+    r"\bdrafts(?:\(\))?\s*\.\s*(?:delete|send)\b|\bmessages(?:\(\))?\s*\.\s*send\b"
+    r"|\bdrafts\(\)\s*\.\s*update\b"
 )
+# `drafts.update(` is also how a plain dictionary is filled, so this form
+# counts only on an object and in a script that mentions Gmail.
+CLIENT_UPDATE = re.compile(r"\.\s*drafts\s*\.\s*update\b")
 OVERRIDE_ASSIGNMENT = re.compile(
-    rf"(?:\b(?:os\.)?(?:environ|env)\s*\[\s*['\"]{OVERRIDE_ENV}['\"]\s*\]\s*="
-    rf"|['\"]{OVERRIDE_ENV}['\"]\s*:"
+    rf"(?:\b(?:os\.)?(?:environ|env|ENV)\s*[\[{{]\s*['\"]?{OVERRIDE_ENV}['\"]?\s*[\]}}]\s*="
+    rf"|['\"]{OVERRIDE_ENV}['\"]\s*(?::|=>)|[{{,]\s*{OVERRIDE_ENV}\s*:"
     rf"|\b(?:(?:os\.)?(?:environ|env)\.update|dict)\s*\(\s*{OVERRIDE_ENV}\s*="
     rf"|\b(?:(?:os\.)?(?:environ|env)\.setdefault|(?:os\.)?putenv|setenv)\s*\(\s*['\"]{OVERRIDE_ENV}['\"]"
     rf"|\bprocess\.env\.{OVERRIDE_ENV}\s*="
@@ -174,13 +199,21 @@ OVERRIDE_ASSIGNMENT = re.compile(
     re.MULTILINE,
 )
 NESTED_OVERRIDE_ASSIGNMENT = re.compile(
-    rf"[\(,]\s*{OVERRIDE_ENV}\s*=\s*(?:['\"]|str\s*\()"
+    rf"[\(,]\s*{OVERRIDE_ENV}\s*=(?=\s*(?:['\"]|str\s*\())"
+)
+# A value that switches the override off or clears it, and nothing after it
+# that could change the value. Read from the end of an assignment above.
+OVERRIDE_OFF = re.compile(
+    r"\s*(?:,\s*)?(?:(['\"])(?:0|false|no|off)?\1|0|false|None|null|undefined)"
+    r"[ \t]*(?:[,\)\]};#&|]|\n(?!\s*['\"])|\Z|[ \t](?!(?:if|or|and|else)\b)(?=[A-Za-z_./]))"
+    r"|(?<==)[ \t]*(?:;|\n(?!\s)|\Z)",
+    re.IGNORECASE,
 )
 HELPER_ACTION = re.compile(
-    rf"\bgws\s*\(\s*\[?\s*['\"]gmail['\"]{SEP}"
-    rf"(?:['\"]users['\"]{SEP}['\"]drafts['\"]{SEP}['\"](?:send|update|delete)['\"]"
-    rf"|['\"]users['\"]{SEP}['\"]messages['\"]{SEP}['\"]send['\"]"
-    rf"|['\"]\+(?:send|reply-all|reply|forward)['\"])",
+    rf"\bgws\s*\(\s*\[?\s*['\"]gmail{GAP}"
+    rf"(?:users{GAP}drafts{GAP}(?:send|update|delete)\b"
+    rf"|users{GAP}messages{GAP}send\b"
+    rf"|\+(?:send|reply-all|reply|forward)\b)",
 )
 SCRIPT_LAUNCH = re.compile(
     r"(?<![\w./-])(?:python\d*(?:\.\d+)?|node|ruby|perl|bash|sh|zsh|uv|"
@@ -193,9 +226,23 @@ PLAIN_NODES = (
 )
 
 
+TRAILING_COMMENT = re.compile(r"^([^'\"`$\\#]*\s)#[^'\"`$\\#]*$")
+
+
 def without_comments(source):
-    """Script text without blank lines and lines that hold only a comment."""
-    return "\n".join(line for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    """Script text without blank lines and comments, with continued lines joined.
+
+    A comment after other text goes only when its line holds no quote, `$`, `#`
+    or backslash, so a `#` inside quoted text is not taken for a comment.
+    """
+    kept = (line for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    return _join_line_continuations("\n".join(TRAILING_COMMENT.sub(r"\1", line) for line in kept))
+
+
+def _python_comments(source):
+    """Line and column of every comment in Python text."""
+    readline = io.StringIO(source, newline=None).readline
+    return [item.start for item in tokenize.generate_tokens(readline) if item.type == tokenize.COMMENT]
 
 
 def _is_inactive(node):
@@ -212,19 +259,23 @@ def _is_inactive(node):
 
 
 def active_text(source):
-    """Python text without comment lines, docstrings and prints of plain text.
+    """Python text without comments, docstrings and prints of plain text.
 
-    Python's own parser finds them. Text it cannot parse, such as a shell
-    script, is inspected whole apart from its comment lines.
+    Python's own parser and tokenizer find them. Text they cannot read, such as
+    a shell script, is inspected whole apart from its plain comments.
     """
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(source)
         found = [node for node in ast.walk(tree) if _is_inactive(node)]
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        comments = _python_comments(source) if "#" in source else []
+    except (SyntaxError, ValueError, RecursionError, MemoryError, tokenize.TokenError):
         return without_comments(source)
-    lines = [line.encode() for line in re.split(r"\r\n|\r|\n", source)]
+    texts = re.split(r"\r\n|\r|\n", source)
+    for row, column in comments:
+        texts[row - 1] = texts[row - 1][:column]  # a comment ends its line, so nothing else moves
+    lines = [line.encode() for line in texts]
     for node in sorted(found, key=lambda item: (item.lineno, item.col_offset), reverse=True):
         first, last = node.lineno - 1, node.end_lineno - 1
         kept = lines[first][:node.col_offset], lines[last][node.end_col_offset:]
@@ -410,29 +461,31 @@ def _script_hit(source: str):
     return _text_hit(active_text(source))
 
 
+def _sets_override(text: str) -> bool:
+    """Whether the script gives the override a value other than off or empty."""
+    return any(
+        not OVERRIDE_OFF.match(text, found.end())
+        for pattern in (OVERRIDE_ASSIGNMENT, NESTED_OVERRIDE_ASSIGNMENT)
+        for found in pattern.finditer(text)
+    )
+
+
 def _text_hit(active_lines: str):
-    if OVERRIDE_ASSIGNMENT.search(active_lines) or NESTED_OVERRIDE_ASSIGNMENT.search(active_lines):
+    if _sets_override(active_lines):
         return "script override assignment", "A script cannot set its own send approval override."
     if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):
         return "Gmail helper call", "This script can send mail or delete a draft."
     for pattern, label, why in SCRIPT_PATTERNS:
         if pattern.search(active_lines):
             return label, why
-    for match in REST_ACTION.finditer(active_lines):
-        route = match.group().lower()
-        call_starts = list(re.finditer(
-            r"(?:requests\.\w+|urllib\.request\.Request|Request)\s*\(",
-            active_lines[max(0, match.start() - 500):match.start()], re.IGNORECASE,
-        ))
-        call_start = max(0, match.start() - 500) + call_starts[-1].start() if call_starts else -1
-        call_end = active_lines.find(")", match.end())
-        call = active_lines[call_start:call_end + 1] if call_start >= 0 and call_end >= 0 else ""
-        if route.endswith("/send") or re.match(r"requests\.delete\s*\(", call, re.IGNORECASE) or (
-            call and re.search(r"(?:\bmethod\s*=\s*|\(\s*)['\"]DELETE['\"]", call, re.IGNORECASE)
-        ):
-            return "Gmail REST action", "This script can send mail or delete a draft."
-    if CLIENT_ACTION.search(active_lines):
-        return "Gmail client action", "This script can send mail or delete a draft."
+    if GMAIL_API.search(active_lines) and (
+        REST_SEND.search(active_lines) or (REST_DRAFT.search(active_lines) and REST_WRITE.search(active_lines))
+    ):
+        return "Gmail REST action", "This script can send mail, or update or delete a draft."
+    if CLIENT_ACTION.search(active_lines) or (
+        re.search("gmail", active_lines, re.IGNORECASE) and CLIENT_UPDATE.search(active_lines)
+    ):
+        return "Gmail client action", "This script can send mail, or update or delete a draft."
     return None
 
 

@@ -219,11 +219,14 @@ def test_argument_lists_and_same_call_only(tmp_path):
     for source in (f"command = ['gws', 'gmail', 'users', 'drafts', 'list']; note = '{SEND}'",
                    "command = ['gws', 'gmail', 'users', 'drafts', 'get']; note = 'delete'",
                    f"{U} drafts list; note = '{SEND}'",
-                   f"{U} drafts get; note = 'delete'",
-                   "requests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc'); method = 'DELETE'",
-                   "requests.delete('https://example.test/other')\nrequests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc')"):
+                   f"{U} drafts get; note = 'delete'"):
         script.write_text(source)
         assert run("python3 action.py", cwd=tmp_path) == 0, source
+    # A script that names one draft and holds a DELETE anywhere is refused, whichever call it belongs to.
+    for source in ("requests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc'); method = 'DELETE'",
+                   "requests.delete('https://example.test/other')\nrequests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc')"):
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == 2, source
 
 
 def test_main_block_cases_and_comment_apostrophe():
@@ -464,6 +467,90 @@ def test_rest_delete_call_shape(tmp_path):
         assert run("python3 action.py", cwd=tmp_path) == 2, source
     script.write_text(f'requests.get("{path}")')
     assert run("python3 action.py", cwd=tmp_path) == 0
+
+
+BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+WRITES = [
+    # client libraries
+    "service.users().drafts().update(userId='me', id=i, body=b)",
+    "service.users()\\\n    .drafts()\\\n    .delete(userId='me', id=i)",
+    "(gmail.users()\n .drafts()\n .update(userId='me', id=i, body=b))",
+    "const g = google.gmail('v1'); g.users.drafts.update({id})",
+    # REST, whichever client sends it
+    f"requests.put('{BASE}/drafts/' + i, json=b)",
+    f"session.delete(f'{BASE}/drafts/{{i}}')",
+    f"httpx.request('DELETE', f'{BASE}/drafts/{{i}}')",
+    f"url = '{BASE}/drafts/abc'\nclient.put(url, json=b)",
+    f"API = '{BASE}'\nrequests.delete(API + '/drafts/' + i)",
+    f"API = '{BASE}'\nrequests.post(f'{{API}}/messages/{SEND}', json=b)",
+    f"API = '{BASE}/'\nrequests.post(API + 'drafts/{SEND}', json=b)",
+    f"fetch(`{BASE}/drafts/${{i}}`, {{method: 'DELETE'}})",
+    f"conn.request('PUT', '/gmail/v1/users/me/drafts/abc', b)",
+    f"curl -X DELETE {BASE}/drafts/abc",
+    f"curl --request=PUT -d @b {BASE}/drafts/abc",
+    f"curl -d @b https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/{SEND}",
+    # gws with options between the words, or over several lines
+    f"gws --format json gmail users drafts {SEND} --params x",
+    f"{U} --dry-run=false messages --format json {SEND}",
+    f"{U} drafts \\\n  {SEND} --params x",
+    f"{G} \\\n  +{SEND} --to a",
+    f"run(['gws', '--format', 'json', 'gmail', 'users', 'drafts', '--params', p, '{SEND}'])",
+    "gws('gmail', '--format', 'json', 'users', 'drafts', 'delete')",
+]
+NO_WRITES = [
+    f"requests.get(f'{BASE}/drafts/{{i}}')",
+    f"requests.get('{BASE}/drafts'); requests.delete('https://example.test/1')",
+    f"requests.post('{BASE}/drafts', json=b)",
+    "service.users().drafts().get(userId='me', id=i)",
+    "drafts = {}\ndrafts.update(more)\nprint('gmail')",
+    "self.drafts.update(more)",
+    "requests.delete('https://example.test/drafts/1')",
+    f"{U} drafts --format json list; note = '{SEND}'",
+    f"x = 1  # {U} drafts delete",
+    f"x = 'a'  # {U} drafts delete",
+    "run(\n    a,  # not 'gws gmail users drafts delete'\n    b)",
+    f"if true; then\n  ls  # {U} drafts delete\nfi",
+]
+
+
+def test_every_client_shape_in_a_script(tmp_path):
+    script = tmp_path / "action.py"
+    for expected, sources in ((2, WRITES), (0, NO_WRITES)):
+        for source in sources:
+            script.write_text(source)
+            assert run("python3 action.py", cwd=tmp_path) == expected, source
+
+
+def test_text_that_runs_is_not_a_comment(tmp_path):
+    script = tmp_path / "action.sh"
+    for source in (
+        f"echo 'a # b'; {U} drafts {SEND}",
+        f"x='\na # b'; {U} drafts {SEND}",
+        f"echo ${{#x}} && {U} drafts {SEND}",
+        f"# a comment \\\n{U} drafts {SEND}",
+        f"echo a#b; {U} drafts {SEND}",
+    ):
+        script.write_text(source)
+        assert run("bash action.sh", cwd=tmp_path) == 2, source
+
+
+def test_only_an_override_that_is_on_is_self_approval(tmp_path):
+    script = tmp_path / "action.py"
+    name = OVR[:-2]
+    forms = [
+        "os.environ['{n}'] = {v}", "env = {{'{n}': {v}}}", "env = {{'{n}':\n    {v}}}", "env.update({n}={v})",
+        "env = dict(os.environ, {n}={v})", "env = dict(\n    {n}={v},\n)", "os.environ.setdefault('{n}', {v})",
+        "process.env.{n} = {v};", "const o = {{env: {{{n}: {v}}}}}", "ENV['{n}'] = {v}", "$ENV{{{n}}} = {v};",
+        "export {n}={v}", "{n}={v} true",
+    ]
+    for value, expected in (("'0'", 0), ("''", 0), ('"false"', 0), ("'1'", 2), ("'0' or '1'", 2), ("'0' if a else '1'", 2)):
+        for form in forms:
+            script.write_text(form.format(n=name, v=value))
+            assert run("python3 action.py", cwd=tmp_path) == expected, script.read_text()
+    for source, expected in ((f"export {name}=\ntrue", 0), (f"export {name}=0", 0), (f"os.environ.pop('{name}', None)", 0),
+                             (f"export {name}=0\nexport {name}=1", 2), (f"env = dict(\n    {name}=\n    '1')", 2)):
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == expected, source
 
 
 def main():
