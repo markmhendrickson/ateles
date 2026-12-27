@@ -405,6 +405,45 @@ def test_nested_self_approval_and_docstring(tmp_path):
     assert run("python3 action.py", cwd=tmp_path) == 0
 
 
+def test_script_active_text_keeps_executed_calls(tmp_path):
+    script = tmp_path / "action.py"
+    delete = 'gws("gmail", "users", "drafts", "delete", id="synthetic")'
+    shell_delete = f"{U} drafts delete --params synthetic"
+    cases = [
+        ("print with helper call", f'print("deleted:", {delete})', 2),
+        ("print with subprocess", f'print(subprocess.run(["gws", "gmail", "users", "drafts", "delete"]))', 2),
+        ("print with popen", f"print(os.popen('{shell_delete}').read())", 2),
+        ("multiline print", f'print(\n    "deleted:", {delete}\n)', 2),
+        ("single-line triple-quoted shell", f'subprocess.run("""{shell_delete}""", shell=True)', 2),
+        ("multiline triple-quoted shell", f'subprocess.run("""\n{shell_delete}\n""", shell=True)', 2),
+        ("assigned triple-quoted shell", f'cmd = """{shell_delete}"""\nos.system(cmd)', 2),
+        ("print then subprocess", f'print("x"); subprocess.run(["gws", "gmail", "users", "drafts", "delete"])', 2),
+        ("between templates", f'a = """template"""\n{delete}\nb = """template"""', 2),
+        ("between docstring and template", f'"""documentation"""\n{delete}\nb = """template"""', 2),
+        ("unclosed triple quote", f'x = """\n{delete}', 2),
+        ("comment quote before call", f'# """\n{delete}\n"""documentation"""', 2),
+        ("plain print", f'print("never run {shell_delete}")', 0),
+        ("plain f-string print", f'print(f"never run {shell_delete}")', 0),
+        ("single-line docstring", f'"""never run {shell_delete}"""', 0),
+        ("multiline docstring", f'"""\nnever run {shell_delete}\n"""', 0),
+        ("raw function docstring", f'a = """template"""\ndef f():\n    r"""never run {shell_delete}"""', 0),
+        ("comment line", f'# never run {shell_delete}', 0),
+    ]
+    for label, source, expected in cases:
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == expected, label
+
+
+def test_triple_quote_scan_scales_on_large_scripts(tmp_path):
+    script = tmp_path / "action.py"
+    delete = 'print(gws("gmail", "users", "drafts", "delete", id="synthetic"))'
+    for source in ('"""' + "x" * (1024 * 1024 - 100) + '"""', ('"""x\n' * 220000)[:1024 * 1024 - 100]):
+        script.write_text(source + "\n" + delete)
+        started = time.monotonic()
+        assert run("python3 action.py", cwd=tmp_path) == 2
+        assert time.monotonic() - started < 2.0
+
+
 def test_rest_delete_call_shape(tmp_path):
     script = tmp_path / "action.py"
     path = "https://gmail.googleapis.com/gmail/v1/users/me/drafts/synthetic"

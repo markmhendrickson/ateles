@@ -56,6 +56,7 @@ aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
 and unreadable files can escape inspection. Lists joined from parts, names
 built at run time, and modules launched with `-m` are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
+Comment lines, docstrings and prints of plain text are not inspected.
 """
 import json
 import re
@@ -182,6 +183,36 @@ SCRIPT_LAUNCH = re.compile(
     r"source|timeout|caffeinate|env|nohup|time)\b"
     r"|(?<!\w)(?:\./|[\w.-]+/)[\w./-]+"
 )
+STRING = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"")
+TRIPLE = re.compile(r"\"\"\"|\'\'\'")
+OPENS_LINE = re.compile(r"(?:\A|\n)[ \t]*[rRuU]?\Z")
+ENDS_LINE = re.compile(r"[ \t]*(?:\n|\Z)")
+
+
+def without_docstrings(source):
+    """Drop triple-quoted text that stands alone as a statement. Pairs quotes in one pass."""
+    kept, at, look = [], 0, 0
+    while opening := TRIPLE.search(source, look):
+        end = source.find(opening[0], opening.end())
+        if end < 0:
+            break  # unclosed: keep the rest, so it is still inspected
+        look = end + 3
+        if OPENS_LINE.search(source, max(0, opening.start() - 200), opening.start()) and ENDS_LINE.match(source, look):
+            kept.append(source[at:opening.start()])
+            at = look
+    return "".join(kept) + source[at:]
+
+
+def active_text(source):
+    """Script text without comment lines, docstrings and prints of plain text."""
+    lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
+    kept = []
+    for line in without_docstrings("\n".join(lines)).splitlines():
+        bare = line.strip()
+        if bare.startswith("print(") and bare.endswith(")") and STRING.sub("", bare).count("(") == 1:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def log(msg: str) -> None:
@@ -357,9 +388,7 @@ def _script_source(segment: str, cwd: Path) -> str | None:
 
 def _script_hit(source: str):
     """Find self-approval or a Gmail destructive action in script text."""
-    active_lines = "\n".join(line for line in source.splitlines()
-                             if not line.lstrip().startswith("#") and not line.lstrip().startswith("print("))
-    active_lines = re.sub(r"(?:'''|\"\"\")[\s\S]*?(?:'''|\"\"\")", "", active_lines)
+    active_lines = active_text(source)
     if OVERRIDE_ASSIGNMENT.search(active_lines) or NESTED_OVERRIDE_ASSIGNMENT.search(active_lines):
         return "script override assignment", "A script cannot set its own send approval override."
     if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):
