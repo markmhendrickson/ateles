@@ -218,6 +218,7 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ("Edit app.py", False),
     ("Read .github/other/check.yml and edit app.py", False),
     ("Edit foo.github/workflows/check.yml", False),
+    ("Edit foo%2Egithub/workflows/check.yml", False),
     ("Edit prefix+.github/workflows/check.yml", False),
     ("Edit .github/workflows/ directory", False),
     ("Edit .github/workflows/check.yml.backup", False),
@@ -242,13 +243,18 @@ def test_workflow_path_in_body_refused_before_build(monkeypatch, brief, refused)
         assert "\n" not in got.error
 
 
-def test_workflow_path_in_title_refused_before_build(monkeypatch):
+@pytest.mark.parametrize("title", [
+    "Update ../.github/workflows/check.yaml",
+    "Update .github/workflows/release candidate.yml.",
+    "Update .github%2Fworkflows%2Frelease%2Bdeploy.yml",
+])
+def test_workflow_path_in_title_refused_before_build(monkeypatch, title):
     async def never(*args, **kwargs):
         raise AssertionError("the build was launched")
 
     monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
     snapshot = task_snapshot()
-    snapshot["title"] = "Update ../.github/workflows/check.yaml"
+    snapshot["title"] = title
     got = asyncio.run(apis._spawn_harness_skill(
         "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
     assert not got.ok
