@@ -125,8 +125,79 @@ def test_unreadable_receipt_refuses_launcher(monkeypatch):
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", unreadable)
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {7: {"1" * 40}})
     allowed, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)
     assert not allowed and "ledger unreadable" in reason
+
+
+def test_no_review_receipts_starts_first_round_without_remote_count(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {7: set()})
+    monkeypatch.setattr(approval, "_new_client",
+                        lambda: pytest.fail("empty receipt count needs no remote read"))
+    monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
+    dispatch = Script(ok_env())
+    code, _ = run(tmp_path, dispatch)
+    assert code == 0 and len(dispatch.calls) == 1
+
+
+def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsys):
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
+    async def operator(*args):
+        return "", "", "owner unavailable"
+
+    prior = {"1" * 40, "2" * 40, "3" * 40}
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {7: prior})
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "_repository_operator", operator)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
+    monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
+    dispatch = Script(ok_env())
+    code, _ = run(tmp_path, dispatch)
+    assert code == 7 and dispatch.calls == []
+    assert "round 4 of 3" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["read_error", "malformed_record"])
+def test_unreadable_round_receipts_refuse_launcher_before_dispatch(
+    monkeypatch, tmp_path, capsys, failure
+):
+    class Ledger:
+        def delivery_receipts(self):
+            if failure == "read_error":
+                raise OSError("receipt count unreadable")
+            return {f"lens:o/r#7@{HEAD}:pm": "malformed"}
+
+    monkeypatch.setattr(lens_receipts, "_ledger", lambda ledger: Ledger())
+    monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
+    dispatch = Script(ok_env())
+    code, _ = run(tmp_path, dispatch)
+    assert code == 7 and dispatch.calls == []
+    output = capsys.readouterr().out
+    assert "review round count unknown:" in output
+    assert ("receipt count unreadable" if failure == "read_error" else
+            "malformed review receipt") in output
 
 
 @pytest.mark.parametrize("override,allowed", [(None, False), ({"id": 1}, True)])
@@ -161,6 +232,8 @@ def test_launcher_uses_verified_operator_override(monkeypatch, override, allowed
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", rounds)
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {7: {"1" * 40}})
     monkeypatch.setattr(approval, "_repository_operator", operator)
     monkeypatch.setattr(review_rounds, "operator_override", lambda *args: override)
     granted, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)

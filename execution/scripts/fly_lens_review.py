@@ -187,7 +187,7 @@ def resolve_head(repo: str, pr: int) -> str:
 
 
 def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
-    """Use the approval tool's receipt and replacement-chain counter before launch."""
+    """Use the receipt count and approval tool's replacement-chain counter."""
     if str(APIS_DIR) not in sys.path:
         sys.path.insert(0, str(APIS_DIR))
     import approve_pr_as_app as approval  # noqa: PLC0415
@@ -195,6 +195,10 @@ def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
     import review_rounds  # noqa: PLC0415
 
     async def read() -> tuple[bool, str]:
+        receipts = await asyncio.to_thread(lens_receipts.dispatched_heads, repo, {pr})
+        if not receipts[pr]:
+            first = review_rounds.dispatched_round_status({}, receipts, [pr], head)
+            return True, first.describe()
         async with approval._new_client() as client:
             data = await approval._fetch_pr(client, repo, pr)
             if not isinstance(data, dict) or not isinstance(data.get("head"), dict):
