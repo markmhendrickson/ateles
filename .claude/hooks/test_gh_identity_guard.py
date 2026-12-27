@@ -171,13 +171,86 @@ def test_full_table_allows(command, fake_gh):
     assert run(command, fake_gh)[0] == 0
 
 
-def test_large_command_parser_under_half_second():
+NESTED_CASES = (
+    ('export, then x=$(create)', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; URL=$(gh pr create -t a -b b); echo $URL', 0),
+    ('export, then backticks', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; URL=`gh pr create -t a -b b`', 0),
+    ('export, then echo of $( )', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; echo "$(gh pr create -t a -b b)"', 0),
+    ('inline inside $( )', 'URL=$(GH_TOKEN="$(gh auth token --user swarm-bot)" gh pr create -t a -b b)', 0),
+    ('variable, inline inside $( )', 'T="$(gh auth token --user swarm-bot)"; URL=$(GH_TOKEN="$T" gh pr create -t a -b b)', 0),
+    ('inline before bash -c', 'GH_TOKEN="$(gh auth token --user swarm-bot)" bash -c \'gh pr merge 1\'', 0),
+    ('export before bash -c', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; bash -c \'gh pr merge 1\'', 0),
+    ('export, body from $(cat)', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; gh pr comment 1 -b "$(cat f)"', 0),
+    ('two exports, last is the agent', 'export GH_TOKEN="$(gh auth token --user operator)"; export GH_TOKEN="$(gh auth token --user swarm-bot)"; gh pr merge 1', 0),
+    ('subshell export', '( export GH_TOKEN="$(gh auth token --user swarm-bot)"; gh pr merge 1 )', 0),
+    ('token view inside, then write', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; H=$(gh pr view 1 --json headRefOid); gh pr edit 1 --body-file f', 0),
+    ('nested read under the operator', 'echo $(gh pr view 1)', 0),
+    ('operator export, then x=$(create)', 'export GH_TOKEN="$(gh auth token --user operator)"; URL=$(gh pr create -t a)', 2),
+    ('operator outside, agent token named inside', 'export GH_TOKEN="$(gh auth token --user operator)"; x=$(T="$(gh auth token --user swarm-bot)"; gh pr merge 1)', 2),
+    ('operator inline before bash -c', 'GH_TOKEN="$(gh auth token --user operator)" bash -c \'gh pr merge 1\'', 2),
+    ('operator before bash -c, agent named inside', 'GH_TOKEN="$(gh auth token --user operator)" bash -c \'T=$(gh auth token --user swarm-bot); gh pr merge 1\'', 2),
+    ('agent inline on another command', 'GH_TOKEN="$(gh auth token --user swarm-bot)" gh pr view 1; gh pr merge 1', 2),
+    ('agent export inside a subshell only', '( export GH_TOKEN="$(gh auth token --user swarm-bot)" ); gh pr merge 1', 2),
+    ('agent export inside $( ) only', 'x=$(export GH_TOKEN="$(gh auth token --user swarm-bot)"; gh pr view 1); gh pr merge 1', 2),
+    ('two exports, last is the operator', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; export GH_TOKEN="$(gh auth token --user operator)"; gh pr merge 1', 2),
+    ('plain assignment, not exported', 'GH_TOKEN="$(gh auth token --user swarm-bot)"; unset GH_TOKEN; gh pr merge 1', 2),
+    ('env -u after export', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"; env -u GH_TOKEN gh pr merge 1', 2),
+    ('placeholder typed by hand', 'GH_TOKEN=__GH_TOKEN_SUB_0__ gh pr merge 1', 2),
+    ('process substitution', 'cat <(gh pr close 1)', 2),
+    ('$( ) in a heredoc body to a file', 'cat > f <<EOF\n$(gh pr close 1)\nEOF', 2),
+    ('function body', 'f() { gh pr merge 1; }; f', 2),
+    ('case branch', 'case x in x) gh pr merge 1;; esac', 2),
+    ('&& after echo', 'echo ok && gh pr merge 1', 2),
+    ('|| chain', 'gh pr view 1 || gh pr merge 1', 2),
+    ('quoted gh', "'gh' pr merge 1", 2),
+    ('command gh', 'command gh pr merge 1', 2),
+    ('find -exec', 'find . -name x -exec gh pr close {} \\;', 2),
+    ('help as a body', 'gh pr comment 1 -b --help', 2),
+    ('long option value before the path', 'gh api --paginate --slurp -X DELETE repos/a/b/issues/comments/1', 2),
+    ('body from $(cat heredoc)', 'GH_TOKEN="$(gh auth token --user swarm-bot)" gh pr create -t a --body "$(cat <<\'EOF\'\nIt\'s done (mostly:\n1) one\n2) 5\\" disk\nEOF\n)"', 0),
+    ('same, exported', 'export GH_TOKEN="$(gh auth token --user swarm-bot)"\ngh pr create -t a --body "$(cat <<\'EOF\'\nIt\'s 1) `code` and $(x\nEOF\n)"', 0),
+    ('same, without a login', 'gh pr create -t a --body "$(cat <<\'EOF\'\nIt\'s 1) one\nEOF\n)"', 2),
+    ('body mentions a write, git commit', 'git commit -m "$(cat <<\'EOF\'\nNever run gh pr merge 1) here, it\'s wrong\nEOF\n)"', 0),
+    ('write after such a commit', 'git commit -m "$(cat <<\'EOF\'\nIt\'s 1) one\nEOF\n)" && gh pr merge 1', 2),
+    ('graphql from $(cat)', 'gh api graphql -f query="$(cat m.graphql)"', 2),
+    ('graphql from $(gh ...)', 'gh api graphql -f query="$(gh pr view 1)"', 2),
+    ('bash heredoc sets a login for itself only', "bash <<'EOF'\nexport GH_TOKEN=$(gh auth token --user swarm-bot)\nEOF\ngh pr merge 1", 2),
+    ('login changed after use in a variable', 'T="$(gh auth token --user operator)"; export GH_TOKEN="$T"; T="$(gh auth token --user swarm-bot)"; gh pr merge 1', 2),
+    ('assignment without export', 'GH_TOKEN="$(gh auth token --user swarm-bot)"; gh pr merge 1', 2),
+    ('assignment, then export by name', 'GH_TOKEN="$(gh auth token --user swarm-bot)"; export GH_TOKEN; gh pr merge 1', 0),
+    ('nested write before the login is set', 'x=$(gh pr create -t a); export GH_TOKEN="$(gh auth token --user swarm-bot)"', 2),
+    ('three levels deep', 'x=$(echo $(echo $(gh pr merge 1)))', 2),
+    ('five levels deep', 'x=$(echo $(echo $(echo $(echo $(gh pr merge 1)))))', 2),
+    ('arithmetic in quotes', 'echo "$((1 + 2))"; gh pr merge 1', 2),
+    ('comment with an open substitution', '# see $(\ngh pr view 1', 0),
+    ('quoted lines, then a heredoc, then a write', 'git commit -m "one\n\ntwo" && python3 - <<\'EOF\'\nprint(1)\nEOF\ngh pr merge 1', 2),
+    ('quoted lines, then a heredoc, then a read', 'git commit -m "one\n\ntwo" && python3 - <<\'EOF\'\nprint("it\'s")\nEOF\ngh pr view 1', 0),
+    ('bash script, then a note file', "bash x.sh; cat > f <<'EOF'\nit's a note: gh pr merge 1\nEOF", 0),
+    ('note file, then a write', "bash x.sh && cat > f <<'EOF'\nit's a note\nEOF\ngh pr merge 1", 2),
+    ('bash after another command', "echo a; bash <<'EOF'\ngh pr merge 1\nEOF", 2),
+    ('heredoc through tee to bash', "cat <<'EOF' | tee f | bash\ngh pr merge 1\nEOF", 2),
+    ('subshell piped to bash', "(cat <<'EOF') | bash\ngh pr merge 1\nEOF", 2),
+    ('if bash heredoc', "if bash <<'EOF'\ngh pr merge 1\nEOF\nthen echo a; fi", 2),
+)
+
+
+@pytest.mark.parametrize("command, code", [case[1:] for case in NESTED_CASES], ids=[case[0] for case in NESTED_CASES])
+def test_login_follows_the_shell(command, code, fake_gh):
+    result, message = run(command, fake_gh)[:2]
+    assert result == code, message
+
+
+@pytest.mark.parametrize("piece, count, tail", (
+    ("`gh pr view 1`", 7140, ""), ('echo "a << b"\n', 7140, ""), ("$(", 50000, ""), ("gh $(", 20000, ""),
+    ("$(gh ", 14000, ")" * 14000), ("`gh x` ", 14000, ""), ("$((", 33000, ""), ("<<A ", 25000, "\ngh pr list\n"),
+    ("gh ", 33000, ""), ("gh api x ", 11000, ""), ("bash ", 10000, "'gh x' " * 6000), ("bash -c 'gh x' ; ", 6000, ""),
+))
+def test_large_command_parser_under_half_second(piece, count, tail):
     import time
     guard = _load_guard()
-    for command in ('`gh pr view 1`' * 7140, 'echo "a << b"\n' * 7140):
-        started = time.monotonic()
-        list(guard._find_calls(command))
-        assert time.monotonic() - started < 0.5
+    started = time.monotonic()
+    with contextlib.suppress(ValueError):  # a refused shape must be refused quickly too
+        list(guard._find_calls(piece * count + tail))
+    assert time.monotonic() - started < 0.5
 
 
 @pytest.mark.parametrize("action", PR_ACTIONS)
