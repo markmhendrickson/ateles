@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import errno
+import inspect
 import json
 import os
 import stat
@@ -1242,6 +1243,17 @@ def test_draft_delivery_spec_opens_a_draft(world):
     posts = [body for method, _, _, body in world["api"]["calls"] if method == "POST"]
     assert posts and posts[0]["draft"] is True
     assert world["api"]["created"][0]["draft"] is True
+
+
+@pytest.mark.parametrize("flag", ["true", 1, None])
+def test_malformed_draft_flag_refuses_before_push_or_pr(world, capsys, flag):
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": flag})
+    rc, record = _run(job_dir, lambda *a, **k: pytest.fail("the CLI must not run"))
+    assert rc == run_job.EXIT_JOB_INVALID and record is None
+    assert "delivery pr_draft must be a boolean" in capsys.readouterr().out
+    assert _remote_ref(world) is None
+    assert world["api"]["calls"] == []
+    assert 'raw.get("pr_draft", False)' not in inspect.getsource(run_job._load_delivery)
 
 
 # ── A correction's change summary is a comment, never a description ──────────

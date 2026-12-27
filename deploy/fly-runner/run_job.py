@@ -304,8 +304,12 @@ def _load_delivery(raw: Any, repository: str, secrets: dict[str, str],
     if keys - optional_draft not in (DELIVERY_KEYS, DELIVERY_KEYS | {"pr_number", "head_sha"}):
         raise JobError("delivery must be an object with exactly "
                        + ", ".join(sorted(DELIVERY_KEYS)))  # fmt: skip
-    if "pr_draft" in raw and type(raw["pr_draft"]) is not bool:
-        raise JobError("delivery pr_draft must be a boolean")
+    if "pr_draft" in raw:
+        if type(raw["pr_draft"]) is not bool:
+            raise JobError("delivery pr_draft must be a boolean")
+        pr_draft = raw["pr_draft"]
+    else:
+        pr_draft = False  # An omitted flag requests a ready pull request.
     if not all(isinstance(raw[k], str) and raw[k] for k in keys - optional_draft):
         raise JobError("every delivery field must be a non-empty string")
     if DELIVERY_TOKEN_NAME not in secrets:
@@ -329,7 +333,7 @@ def _load_delivery(raw: Any, repository: str, secrets: dict[str, str],
                         author_name=raw["author_name"], author_email=raw["author_email"],
                         pr_number=int(raw["pr_number"]) if "pr_number" in raw else None,
                         head_sha=raw.get("head_sha", ""),
-                        pr_draft=raw.get("pr_draft", False))  # fmt: skip
+                        pr_draft=pr_draft)  # fmt: skip
 
 
 def load_job(job_dir: Path) -> Job:
