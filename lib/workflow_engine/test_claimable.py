@@ -75,6 +75,18 @@ def test_missing_precondition_result_holds_the_step():
     ]
 
 
+@pytest.mark.parametrize("preconditions", [1, "bad", ["impl"]])
+def test_malformed_preconditions_hold_the_step(preconditions):
+    workflow = declaration()
+    workflow["gates"][3]["precondition"] = {"entity_type": "pull_request"}
+    result = open_claimable_work(workflow, task("pm", "ux", "arch"), preconditions=preconditions)
+    assert result.steps == ()
+    assert "precondition" in result.reason
+    assert [(step.name, step.reason) for step in result.held_steps] == [
+        ("impl", "precondition unreadable: impl")
+    ]
+
+
 def test_unmet_peer_does_not_open_but_ready_peer_does():
     workflow = declaration()
     workflow["gates"][6]["precondition"] = {"entity_type": "legal_review"}
@@ -254,6 +266,30 @@ def test_reader_refuses_raising_query_and_malformed_row():
 def test_reader_refuses_malformed_competing_declaration(bad_field, bad_value):
     malformed = declaration()
     malformed[bad_field] = bad_value
+    page = {
+        "entities": [
+            {"entity_id": "ent_valid", "snapshot": declaration()},
+            {"entity_id": "ent_malformed", "snapshot": malformed},
+        ],
+        "total": 2,
+        "offset": 0,
+    }
+    result = read_claimable_work(lambda *_: page, "ateles", "feature", task())
+    assert result.steps == ()
+    assert result.reason == "unreadable workflow definition"
+
+
+@pytest.mark.parametrize("scope_field", ["project", "workflow_type"])
+@pytest.mark.parametrize("bad_field", ["status", "gates", "gate_phase"])
+def test_reader_refuses_malformed_out_of_scope_row(scope_field, bad_field):
+    malformed = declaration()
+    malformed[scope_field] = "other"
+    if bad_field == "status":
+        malformed["status"] = "unknown"
+    elif bad_field == "gates":
+        malformed["gates"] = "not json"
+    else:
+        malformed["gates"][0]["phase"] = "invalid"
     page = {
         "entities": [
             {"entity_id": "ent_valid", "snapshot": declaration()},

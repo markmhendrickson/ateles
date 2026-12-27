@@ -45,6 +45,25 @@ def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
     return raw
 
 
+def _valid_gates(gates: list[Mapping[str, Any]]) -> bool:
+    names: set[str] = set()
+    for gate in gates:
+        name, owner, phase = gate.get("gate_name"), gate.get("owner_agent"), gate.get("phase")
+        if (
+            not isinstance(name, str) or not name or name in names
+            or not isinstance(owner, str) or not owner
+            or type(phase) is not int or phase < 1
+            or type(gate.get("required", True)) is not bool
+            or (
+                gate.get("precondition") is not None
+                and not isinstance(gate["precondition"], Mapping)
+            )
+        ):
+            return False
+        names.add(name)
+    return True
+
+
 def open_claimable_work(
     workflow: Mapping[str, Any] | None,
     task: Any,
@@ -71,21 +90,9 @@ def open_claimable_work(
     gates = _gates(workflow.get("gates"))
     if gates is None:
         return ClaimableWork(reason="malformed workflow: gates must be a nonempty list")
-    names: set[str] = set()
-    for gate in gates:
-        name, owner, phase = gate.get("gate_name"), gate.get("owner_agent"), gate.get("phase")
-        if (
-            not isinstance(name, str) or not name or name in names
-            or not isinstance(owner, str) or not owner
-            or type(phase) is not int or phase < 1
-            or type(gate.get("required", True)) is not bool
-            or (
-                gate.get("precondition") is not None
-                and not isinstance(gate["precondition"], Mapping)
-            )
-        ):
-            return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
-        names.add(name)
+    if not _valid_gates(gates):
+        return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
+    names = {gate["gate_name"] for gate in gates}
     statuses = task.get("gate_status")  # vocab-ok: live record field/type the daemons still read until the migration retires it
     if not isinstance(statuses, Mapping):
         return ClaimableWork(reason="unreadable task state: gate_status is missing or malformed")
@@ -103,6 +110,12 @@ def open_claimable_work(
         ]
         if not pending:
             continue
+        if preconditions is not None and not isinstance(preconditions, Mapping):
+            held = tuple(
+                HeldStep(gate["gate_name"], f"precondition unreadable: {gate['gate_name']}")
+                for gate in pending if gate.get("precondition") is not None
+            )
+            return ClaimableWork(reason="unreadable preconditions: invalid record", held_steps=held)
         ready = []
         held = []
         for gate in pending:
@@ -169,10 +182,13 @@ def read_claimable_work(
             for field in ("project", "workflow_type")
         ):
             return ClaimableWork(reason="unreadable workflow definition")
-        if snapshot["project"] != project or snapshot["workflow_type"] != workflow_type:
-            continue
         if snapshot.get("status") not in ("draft", "active", "retired"):
             return ClaimableWork(reason="unreadable workflow definition")
+        gates = _gates(snapshot.get("gates"))
+        if gates is None or not _valid_gates(gates):
+            return ClaimableWork(reason="unreadable workflow definition")
+        if snapshot["project"] != project or snapshot["workflow_type"] != workflow_type:
+            continue
         if snapshot["status"] == "active":
             matches.append(snapshot)
     if not matches:
