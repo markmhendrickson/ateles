@@ -1352,7 +1352,12 @@ class FlyLedger:
         """
         with self._locked():
             data = self._load()
-            held = data.get("deliveries", {}).get(key)
+            if "deliveries" not in data:
+                return False
+            deliveries = data["deliveries"]
+            if not isinstance(deliveries, dict):
+                raise FlyLedgerError(f"Fly ledger {self.path.name}: delivery receipts are unreadable")
+            held = deliveries.get(key)
             if (held != expected or held.get("status") != "launching"
                     or held.get("run_id") != ""
                     or held.get("commit") not in (None, "")

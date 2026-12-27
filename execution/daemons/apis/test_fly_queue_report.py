@@ -16,6 +16,16 @@ RUN = "fly-0123456789abcdef"
 TASK = "ent_task"
 
 
+def _record_owner(ledger, *, stale=False):
+    owner = fly_runner.this_process_owner("old")
+    heartbeat = ledger._clock() - 10_000 if stale else ledger._clock()
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = {**owner, "heartbeat": heartbeat}
+        ledger._save(doc)
+    assert ledger.snapshot()["owners"]["old"]["heartbeat"] == heartbeat
+
+
 class Notices:
     def __init__(self):
         self.messages = []
@@ -122,12 +132,8 @@ def test_unreadable_ledger_blocks_all_task_notes(monkeypatch):
 
 def test_startup_settles_dead_waiter_task_and_empty_launching_receipt(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
-    owner = fly_runner.this_process_owner("old")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = owner
-        ledger._save(doc)
+    _record_owner(ledger, stale=True)
     key = "owner/repo#task:" + TASK
     assert ledger.reserve_delivery(key, {"status": "launching", "run_id": "",
                                          "commit": "", "task_id": TASK,
@@ -147,12 +153,8 @@ def test_startup_settles_dead_waiter_task_and_empty_launching_receipt(monkeypatc
 
 def test_startup_leaves_live_owner_and_launched_receipt_untouched(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
-    owner = fly_runner.this_process_owner("old")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = owner
-        ledger._save(doc)
+    _record_owner(ledger)
     key = "owner/repo#task:" + TASK
     assert ledger.reserve_delivery(key, {"status": "launching", "run_id": RUN,
                                          "task_id": TASK, "recorded_at": 1,
@@ -171,10 +173,7 @@ def test_startup_leaves_live_owner_and_launched_receipt_untouched(monkeypatch, t
 def test_startup_leaves_launched_receipt_with_dead_waiter(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
-        ledger._save(doc)
+    _record_owner(ledger, stale=True)
     key = "owner/repo#task:" + TASK
     assert ledger.reserve_delivery(key, {"status": "launching", "run_id": RUN,
                                          "task_id": TASK, "recorded_at": 1,
@@ -192,10 +191,7 @@ def test_startup_leaves_launched_receipt_with_dead_waiter(monkeypatch, tmp_path)
 def test_startup_leaves_executing_task_with_live_owner(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
-        ledger._save(doc)
+    _record_owner(ledger)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: False)
@@ -207,10 +203,7 @@ def test_startup_leaves_executing_task_with_live_owner(monkeypatch, tmp_path):
 def test_startup_leaves_executing_task_with_live_machine(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
-        ledger._save(doc)
+    _record_owner(ledger, stale=True)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
@@ -228,10 +221,7 @@ def test_startup_leaves_executing_task_with_live_machine(monkeypatch, tmp_path):
 def test_startup_clears_waiter_after_prior_task_status_write(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    with ledger._locked():
-        doc = ledger._load()
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
-        ledger._save(doc)
+    _record_owner(ledger, stale=True)
     state = {"status": "failed", "notes": f"Fly run {RUN} orphaned after dispatcher restart",
              "version": 2}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
@@ -240,15 +230,16 @@ def test_startup_clears_waiter_after_prior_task_status_write(monkeypatch, tmp_pa
     monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
     _task_writes(monkeypatch, state)
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
-    assert RUN not in ledger.snapshot().get("queue_waiters", {})
+    snapshot = ledger.snapshot()
+    assert "queue_waiters" not in snapshot or RUN not in snapshot["queue_waiters"]
 
 
 def test_startup_leaves_task_with_live_ledger_entry(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
     with ledger._locked():
         doc = ledger._load()
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
         doc["in_flight"][RUN] = {
             "run_id": RUN, "owner": "old", "started_at": 1, "deadline": 2,
             "max_cost_usd": 1, "login": False, "task_id": TASK}
@@ -307,12 +298,12 @@ def test_settlement_refuses_in_flight_task_and_failed_audit(tmp_path):
     entry = {"status": "launching", "run_id": "", "task_id": TASK,
              "recorded_at": 1, "branch": "branch", "token": "t"}
     assert ledger.reserve_delivery(key, entry)
+    _record_owner(ledger, stale=True)
     with ledger._locked():
         doc = ledger._load()
         doc["in_flight"][RUN] = {
             "run_id": RUN, "owner": "old", "started_at": 1, "deadline": 2,
             "max_cost_usd": 1, "login": False, "task_id": TASK}
-        doc["owners"]["old"] = fly_runner.this_process_owner("old")
         ledger._save(doc)
     expected = ledger.delivery_receipts()[key]
     assert not ledger.settle_orphaned_delivery(
@@ -328,6 +319,36 @@ def test_settlement_refuses_in_flight_task_and_failed_audit(tmp_path):
     with pytest.raises(OSError):
         ledger.settle_orphaned_delivery(key, expected, TASK, 3, before=broken_audit)
     assert ledger.delivery_receipts()[key] == expected
+
+
+def test_settlement_skips_absent_deliveries_without_audit(tmp_path, monkeypatch):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    document = ledger.snapshot()
+    assert "deliveries" not in document
+    monkeypatch.setattr(ledger, "_load", lambda: document)
+
+    assert not ledger.settle_orphaned_delivery(
+        key, {"status": "launching"}, TASK, 3,
+        before=lambda: pytest.fail("audit called"))
+
+
+@pytest.mark.parametrize("deliveries", [None, []])
+def test_settlement_refuses_malformed_deliveries_without_audit(tmp_path, monkeypatch,
+                                                               deliveries):  # fmt: skip
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    document = ledger.snapshot()
+    document["deliveries"] = deliveries
+    monkeypatch.setattr(ledger, "_load", lambda: document)
+
+    with pytest.raises(fly_runner.FlyLedgerError, match="delivery receipts are unreadable"):
+        ledger.settle_orphaned_delivery(
+            key, entry, TASK, 3, before=lambda: pytest.fail("audit called"))
+    assert ledger.delivery_receipts()[key] == entry
 
 
 async def _empty_machines():
