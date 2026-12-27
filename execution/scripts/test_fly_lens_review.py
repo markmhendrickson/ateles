@@ -316,6 +316,121 @@ def test_moved_head_is_stale_and_not_posted(tmp_path, capsys):
     assert "STALE" in capsys.readouterr().out
 
 
+def test_transient_head_read_keeps_verdict_and_runs_next_lens(tmp_path):
+    calls = 0
+    pauses = []
+
+    def head_resolver(repo, pr):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("temporary API failure")
+        return HEAD
+
+    d = Script(*[ok_env() for _ in f.LENS_ORDER])
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "all",
+                 "--task-entity-id", "ent_x", "--out-dir", str(tmp_path)],
+                dispatch=d, head_resolver=head_resolver,
+                files_resolver=lambda repo, pr: ["README.md"], sleep=pauses.append)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert rc == 0 and len(d.calls) == len(f.LENS_ORDER)
+    assert pauses == [1]
+    assert (tmp_path / "pm.verdict.md").read_text() == GOOD
+    assert not (tmp_path / "pm.verdict.md.stale").exists()
+    assert all(row["status"] == "delivered" for row in summary["lenses"])
+
+
+def test_unreadable_head_keeps_verdict_and_stops_without_posting(tmp_path, capsys):
+    calls = 0
+    pauses = []
+    token = "ghs_" + "abcdefghij0123456789"
+
+    def head_resolver(repo, pr):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return HEAD
+        raise RuntimeError(f"gh stderr: access denied {token}")
+
+    d = Script(ok_env())
+    posts = []
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "all",
+                 "--task-entity-id", "ent_x", "--out-dir", str(tmp_path), "--post"],
+                dispatch=d, head_resolver=head_resolver,
+                files_resolver=lambda repo, pr: ["README.md"],
+                poster=lambda **kw: posts.append(kw), sleep=pauses.append)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    rows = summary["lenses"]
+    output = capsys.readouterr()
+    assert rc == 7 and calls == 4 and pauses == [1, 3]
+    assert len(d.calls) == 1 and posts == []
+    assert (tmp_path / "pm.verdict.md").read_text() == GOOD
+    assert not (tmp_path / "pm.verdict.md.stale").exists()
+    assert rows[0]["status"] == "head_unverified"
+    assert rows[0]["reason"].startswith(
+        "PR head could not be re-read after review (verdict kept, not posted)")
+    assert "access denied" in rows[0]["reason"]
+    assert all(row["status"] == "not_run" and row["reason"] ==
+               "not run: PR head unreadable" for row in rows[1:])
+    assert "head was unreadable" in output.out
+    assert "head recorded at the start" in output.out
+    assert "access denied" in output.out
+    assert token not in output.out + output.err + (tmp_path / "summary.json").read_text()
+
+
+def test_resolve_head_uses_pinned_token_when_ambient_account_cannot_read(monkeypatch):
+    pinned = "ghs_" + "p" * 20
+    monkeypatch.setenv("GH_TOKEN", "ambient-unable-to-read")
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["env"]["GH_TOKEN"])
+        if kw["env"]["GH_TOKEN"] != pinned:
+            return subprocess.CompletedProcess(cmd, 1, "", "not found")
+        return subprocess.CompletedProcess(cmd, 0, HEAD + "\n", "")
+
+    monkeypatch.setattr(f.subprocess, "run", fake_run)
+    assert f.resolve_head("o/r", 7, token=pinned) == HEAD
+    assert seen == [pinned]
+
+
+def test_main_keeps_startup_token_after_ambient_identity_changes(monkeypatch, tmp_path):
+    pinned = "ghs_" + "p" * 20
+    monkeypatch.setenv("GH_TOKEN", pinned)
+    seen = []
+
+    def fake_run(cmd, **kw):
+        used = kw["env"]["GH_TOKEN"]
+        seen.append(used)
+        if used != pinned:
+            return subprocess.CompletedProcess(cmd, 1, "", "not found")
+        return subprocess.CompletedProcess(cmd, 0, HEAD + "\n", "")
+
+    def dispatch(**kw):
+        monkeypatch.setenv("GH_TOKEN", "ambient-unable-to-read")
+        return ok_env()
+
+    monkeypatch.setattr(f.subprocess, "run", fake_run)
+    rc = f.main(["--repo", "o/r", "--pr", "7", "--lens", "pm",
+                 "--task-entity-id", "ent_x", "--out-dir", str(tmp_path)],
+                dispatch=dispatch)
+    assert rc == 0 and seen == [pinned, pinned]
+
+
+def test_failed_head_read_keeps_bounded_redacted_stderr(monkeypatch):
+    pinned = "ghs_" + "p" * 20
+    stderr = "read failed: " + "x " * 140 + pinned + " trailing detail"
+    monkeypatch.setattr(f.subprocess, "run", lambda cmd, **kw:
+                        subprocess.CompletedProcess(cmd, 1, "", stderr))
+    with pytest.raises(RuntimeError) as error:
+        f.resolve_head("o/r", 7, token=pinned)
+    message = str(error.value)
+    assert "read failed: " in message
+    assert "x " * 140 in message
+    assert pinned not in message
+    assert "trailing detail" not in message
+
+
 def test_extra_brief_passed_through(tmp_path):
     extra = tmp_path / "notes.md"
     extra.write_text("ROUND TWO: check the fixed retry path")

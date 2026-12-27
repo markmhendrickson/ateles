@@ -6,7 +6,8 @@ The supported command for "lens reviews run on Fly first" (agent_policy
 ent_161873dfe2a269554d60187f). For each requested lens it:
 
   1. resolves the PR's CURRENT head and pins the review to it (the brief names
-     the head; a head that moved while the lens ran marks the verdict STALE);
+     the head; a head confirmed to have moved while the lens ran marks the
+     verdict STALE, while an unreadable head keeps it unposted and unverified);
   2. dispatches the lens on Fly through ``dispatch_role.py --runner fly
      --github-read --action-class lens_review:<lens>``, one job at a time
      (the Fly runner admits one job per provider; the 45 minute per-job limit
@@ -45,7 +46,9 @@ into the program (never print or read that file):
 Exit codes: 0 every lens delivered (and posted, with --post); 3 at least one
 lens needs the local fallback (failed, refused, queue wait, stale); 4 verdicts
 delivered but a --post failed (a POST FAILED line names the lens); 2 usage /
-head unresolvable; 5 Fly is paused on this host (``fly_pause.py``): nothing,
+initial head unresolvable; 7 a post-review head re-read failed after retries:
+the verdict is kept but not posted, and the remaining lenses are not run;
+5 Fly is paused on this host (``fly_pause.py``): nothing,
 or nothing further, was dispatched, and the lenses are NOT to be run locally
 instead; 6 at least one lens was not run, either because its role is blocked on Fly
 (``fly_role_block.py``) or because its prompt could not be read from the swarm's
@@ -166,17 +169,42 @@ def now_iso() -> str:
 # --------------------------------------------------------------------------
 # GitHub head resolution
 # --------------------------------------------------------------------------
-def resolve_head(repo: str, pr: int) -> str:
+def pin_github_token() -> str:
+    """Capture the startup gh identity once, without printing its credential."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token
+    try:
+        proc = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("could not pin GitHub authentication at startup") from exc
+    token = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not token:
+        raise RuntimeError("could not pin GitHub authentication at startup")
+    return token
+
+
+def resolve_head(repo: str, pr: int, *, token: str | None = None) -> str:
     """The PR's current head sha, or raise RuntimeError."""
-    proc = subprocess.run(
-        ["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".head.sha"],
-        capture_output=True, text=True, timeout=60,
-    )
+    env = {**os.environ, "GH_TOKEN": token} if token else None
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".head.sha"],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"could not resolve the head of {repo}#{pr}: "
+                           f"{type(exc).__name__}") from exc
     sha = (proc.stdout or "").strip()
     if proc.returncode != 0 or not SHA_RE.match(sha):
+        stderr = (proc.stderr or "").strip()
+        if token:
+            stderr = stderr.replace(token, "[redacted]")
+        stderr = redact_reason(stderr)[:300]
         raise RuntimeError(
             f"could not resolve the head of {repo}#{pr} "
-            f"(rc={proc.returncode}): {(proc.stderr or '').strip()[:200]}"
+            f"(rc={proc.returncode}): {stderr}"
         )
     return sha
 
@@ -698,7 +726,8 @@ def main(argv: list[str] | None = None, *,
          head_resolver: Callable[[str, int], str] = resolve_head,
          poster: Callable[..., tuple[bool, str]] = post_verdict,
          files_resolver: Callable[[str, int], list[str]] = resolve_changed_files,
-         prompt_resolver: Callable[[list[str]], dict[str, str | None]] | None = None) -> int:
+         prompt_resolver: Callable[[list[str]], dict[str, str | None]] | None = None,
+         sleep: Callable[[float], None] = time.sleep) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--repo", required=True, help="owner/name")
     p.add_argument("--pr", required=True, type=int)
@@ -732,10 +761,18 @@ def main(argv: list[str] | None = None, *,
         except (OSError, ValueError) as exc:
             log(f"cannot read --extra-brief: {exc}")
             return 2
+    pinned_token = ""
     try:
-        head = head_resolver(args.repo, args.pr)
+        pinned_token = pin_github_token() if head_resolver is resolve_head else ""
+        def read_head() -> str:
+            if pinned_token:
+                return resolve_head(args.repo, args.pr, token=pinned_token)
+            return head_resolver(args.repo, args.pr)
+
+        head = read_head()
     except RuntimeError as exc:
-        log(str(exc))
+        log(redact_reason(str(exc).replace(pinned_token, "[redacted]") if pinned_token
+                          else str(exc))[:300])
         return 2
 
     out_dir = Path(args.out_dir) if args.out_dir else (
@@ -778,6 +815,7 @@ def main(argv: list[str] | None = None, *,
     fallbacks = 0
     post_failures = 0
     blocked = 0
+    head_unverified = False
     paused = ""
     try:
         for n, lens in enumerate(lenses):  # sequential: one job per provider at a time
@@ -845,11 +883,34 @@ def main(argv: list[str] | None = None, *,
                 save()
                 continue
             summary["lenses"].append(record)
-            # the head moved while the lens ran: its verdict is for an older head
-            try:
-                current = head_resolver(args.repo, args.pr)
-            except RuntimeError:
-                current = ""
+            # A failed read is unknown, not evidence that the head moved.
+            current = None
+            read_error = ""
+            for attempt in range(3):
+                try:
+                    current = read_head()
+                    break
+                except RuntimeError as exc:
+                    read_error = redact_reason(
+                        str(exc).replace(pinned_token, "[redacted]") if pinned_token
+                        else str(exc))[:500]
+                    if attempt < 2:
+                        sleep((1, 3)[attempt])
+            if current is None:
+                head_unverified = True
+                record["status"] = "head_unverified"
+                record["reason"] = (
+                    "PR head could not be re-read after review (verdict kept, not posted)"
+                    f": {read_error}")
+                for other in lenses[n + 1:]:
+                    summary["lenses"].append({
+                        "lens": other, "role": LENS_ROLES[other], "status": "not_run",
+                        "reason": "not run: PR head unreadable"})
+                print(f"stopped dispatching: the PR head was unreadable ({read_error}); "
+                      f"the kept verdict is for the head recorded at the start ({head}); "
+                      "check the head and re-run", flush=True)
+                save()
+                break
             if current != head:
                 stale = Path(record["verdict_file"])
                 stale = stale.rename(stale.with_name(stale.name + ".stale"))
@@ -911,6 +972,8 @@ def main(argv: list[str] | None = None, *,
     print(f"summary: {out_dir / 'summary.json'}", flush=True)
     if paused:
         return 5
+    if head_unverified:
+        return 7
     if blocked:
         return 6
     if fallbacks:
