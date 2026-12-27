@@ -57,6 +57,28 @@ def test_sink_summary_reports_unreadable_rows_without_losing_valid_rows(tmp_path
     assert ("sink records unavailable" in text) is (kind == "invalid")
 
 
+def test_warn_and_above_summary_excludes_lower_and_unclassified_rows(tmp_path, capsys):
+    from datetime import datetime
+
+    day = datetime.now().strftime("%Y%m%d")
+    path = tmp_path / f"shadow-{day}.jsonl"
+    rows = [
+        {"kind": "store", "title": "routine", "level": "info", "daemon": "apis"},
+        {"kind": "store", "title": "missing", "daemon": "apis"},
+        {"kind": "store", "title": "unknown", "level": "unexpected", "daemon": "apis"},
+        {"kind": "store", "title": "warning", "level": "warn", "daemon": "apis"},
+        {"kind": "store", "title": "urgent", "level": "critical", "daemon": "apis"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert sink.main(["--summary", "--min-level", "warn", "--dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "notify sink records (2 rows" in output
+    assert "warning" in output and "urgent" in output
+    assert "routine" not in output and "missing" not in output and "unknown" not in output
+    assert "incomplete: 2 unreadable rows" in output
+
+
 class FakeHttp:
     """Fake transport; replays the old result for a repeated idempotency key."""
 
