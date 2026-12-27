@@ -32,6 +32,15 @@
         ]
       },
       {
+        "matcher": "^AskUserQuestion$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/refuse_questions_tool.py\""
+          }
+        ]
+      },
+      {
         "matcher": "Bash|Read|Grep|Glob",
         "hooks": [
           {
