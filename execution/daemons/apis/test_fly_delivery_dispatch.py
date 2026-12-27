@@ -11,6 +11,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -31,6 +32,23 @@ from test_swarm_dispatch import (
 )
 
 _REAL_SPAWN = apis._spawn_harness_skill
+
+
+def _encoded_path(path: str, passes: int) -> str:
+    for _ in range(passes):
+        path = quote(path, safe="")
+    return path
+
+
+_WORKFLOW_PREFIXES = ("", ",", "*", "**", "`", '"', "'", "(", "[", "@", "-", ">", ":")
+_WORKFLOW_SPELLINGS = (
+    ".github/workflows/x.yml",
+    ".github//workflows/x.yml",
+    ".github/./workflows/x.yml",
+    r".github\workflows\x.yml",
+    ".GitHub/Workflows/x.yml",
+    *(_encoded_path(".github/workflows/x.yml", passes) for passes in range(1, 9)),
+)
 
 REPO = "owner/repo"
 BRANCH = "cicada/delivery-123456"
@@ -190,6 +208,24 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     assert fly_runner.wants_fly("fly", "open_or_merge_pr")
 
 
+@pytest.mark.parametrize("prefix", _WORKFLOW_PREFIXES)
+@pytest.mark.parametrize("spelling", _WORKFLOW_SPELLINGS)
+def test_workflow_guard_refuses_every_prefix_and_spelling(prefix, spelling):
+    assert delivery.brief_changes_workflow_file(f"Edit {prefix}{spelling}")
+
+
+@pytest.mark.parametrize("brief, refused", [
+    ("Edit app.py", False),
+    ("Read .github for context", False),
+    ("Review workflows for context", False),
+    ("Edit .github / . / workflows / x.yml", True),
+    ("Edit .github\u200b/workflows/x.yml", True),
+    (_encoded_path("%", 9), True),
+])
+def test_workflow_guard_fixed_point_and_partial_mentions(brief, refused):
+    assert delivery.brief_changes_workflow_file(brief) is refused
+
+
 @pytest.mark.parametrize("brief, refused", [
     ("Edit .github/workflows/check.yml", True),
     ("Edit .github/workflows/check.yaml", True),
@@ -218,11 +254,11 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     (r"Edit .github\workflows\check.yml", True),
     ("Edit app.py", False),
     ("Read .github/other/check.yml and edit app.py", False),
-    ("Edit foo.github/workflows/check.yml", False),
-    ("Edit foo%2Egithub/workflows/check.yml", False),
-    ("Edit prefix+.github/workflows/check.yml", False),
-    ("Edit .github/workflows/ directory", False),
-    ("Edit .github/workflows/check.yml.backup", False),
+    ("Edit foo.github/workflows/check.yml", True),
+    ("Edit foo%2Egithub/workflows/check.yml", True),
+    ("Edit prefix+.github/workflows/check.yml", True),
+    ("Edit .github/workflows/ directory", True),
+    ("Edit .github/workflows/check.yml.backup", True),
 ])
 def test_workflow_path_in_body_refused_before_build(monkeypatch, brief, refused):
     calls = []

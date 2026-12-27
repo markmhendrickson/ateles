@@ -50,6 +50,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
@@ -84,30 +85,37 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
-_WORKFLOW_PATH_RE = re.compile(
-    r"(?:^|[\s/\\'\"`(\[{<:=])\.github[/\\]workflows[/\\]"
-    r"(?:[^/\\]+[/\\])*[^/\\]+?\.ya?ml"
-    r"(?=$|[\s'\"`)\]}>;,!?:#]|\.(?=$|[\s'\"`)\]}>;,!?:#]))",
-    re.IGNORECASE,
-)
+_WORKFLOW_MENTION_RE = re.compile(r"\.github[/\.\s]+workflows")
 _ESCAPED_PATH_CHAR_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 
 
+def _mentions_workflow_path(value: str) -> bool:
+    normalized = "".join(
+        char for char in value.lower()
+        if not (unicodedata.category(char) in {"Cf", "Cc"} and not char.isspace())
+        and char != "\u034f"
+        and not "\ufe00" <= char <= "\ufe0f"
+    ).replace("\\", "/")
+    normalized = re.sub(r"/+", "/", normalized)
+    normalized = re.sub(r"(?:/\.)+/", "/", normalized)
+    return bool(_WORKFLOW_MENTION_RE.search(normalized))
+
+
 def brief_changes_workflow_file(brief: str) -> bool:
-    """Whether the brief names a GitHub Actions workflow file anywhere."""
-    # Briefs can quote URLs or escaped paths. Decode a few layers so encoded
-    # separators and the .github segment cannot hide a named workflow file.
-    for _ in range(5):
-        if _WORKFLOW_PATH_RE.search(brief):
-            return True
+    """Whether the brief mentions a GitHub Actions workflow path anywhere."""
+    if _mentions_workflow_path(brief):
+        return True
+    for _ in range(8):
         decoded = unquote(html.unescape(brief))
         decoded = _ESCAPED_PATH_CHAR_RE.sub(
             lambda match: chr(int(match.group(1) or match.group(2), 16)), decoded
         )
+        if _mentions_workflow_path(decoded):
+            return True
         if decoded == brief:
-            break
+            return False
         brief = decoded
-    return False
+    return True
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────
