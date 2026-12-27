@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -502,6 +503,20 @@ class IdleStopGateTests(unittest.TestCase):
         code, seen, reason = self.run_gate([task()])
         self.assertEqual((code, seen), (2, []))
         self.assertTrue(reason.startswith("Owned task state is unknown:"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root may search any folder")
+    def test_role_lookup_error_refuses_as_unknown(self):
+        folder = si.state_path("session-one-role").parent
+        for mode in (0o000, 0o600):
+            with self.subTest(mode=oct(mode)):
+                self.role_record("Payments lead")
+                folder.chmod(mode)
+                try:
+                    code, seen, reason = self.run_gate([task()], preserve_state=True)
+                finally:
+                    folder.chmod(0o700)
+                self.assertEqual((code, seen), (2, []))
+                self.assertTrue(reason.startswith("Owned task state is unknown:"))
 
     def test_receipt_is_scoped_to_role_and_owner(self):
         row = task()

@@ -51,8 +51,10 @@ def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
     """Return None only when this session has no role record."""
     path = si.state_path(session_id + "-role")
     try:
-        if not path.exists() and not path.is_symlink():
-            return None
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None  # any other lookup error leaves the record unknown
         if path.stat().st_size > 4096:
             raise ValueError("role record oversized")
         record = json.loads(path.read_text(encoding="utf-8"))
