@@ -47,7 +47,7 @@ def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
 
 def open_claimable_work(
     workflow: Mapping[str, Any] | None,
-    task: Mapping[str, Any],
+    task: Any,
     *,
     preconditions: Mapping[str, bool] | None = None,
 ) -> ClaimableWork:
@@ -61,6 +61,8 @@ def open_claimable_work(
         return ClaimableWork(reason="undeclared workflow")
     if not isinstance(workflow, Mapping):
         return ClaimableWork(reason="malformed workflow: invalid record")
+    if not isinstance(task, Mapping):
+        return ClaimableWork(reason="unreadable task state: invalid record")
     project = workflow.get("project")
     if not isinstance(project, str) or not project or task.get("project") != project:
         return ClaimableWork(reason="malformed workflow: declaration scope mismatch")
@@ -76,6 +78,7 @@ def open_claimable_work(
             not isinstance(name, str) or not name or name in names
             or not isinstance(owner, str) or not owner
             or type(phase) is not int or phase < 1
+            or type(gate.get("required", True)) is not bool
             or (
                 gate.get("precondition") is not None
                 and not isinstance(gate["precondition"], Mapping)

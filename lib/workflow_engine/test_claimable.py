@@ -97,6 +97,14 @@ def test_unreadable_task_gate_status_refuses_all_steps(gate_status):
     assert "unreadable task state" in result.reason
 
 
+@pytest.mark.parametrize("current_task", [None, [], [task()], "invalid", 0])
+def test_non_mapping_task_refuses_all_steps(current_task):
+    result = open_claimable_work(declaration(), current_task)
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "unreadable task state" in result.reason
+
+
 def test_missing_task_gate_status_refuses_all_steps():
     current_task = {"project": "ateles"}
     result = open_claimable_work(declaration(), current_task)
@@ -155,6 +163,45 @@ def test_undeclared_and_malformed_workflows_refuse_plainly():
     broken = declaration()
     broken["gates"][1]["owner_agent"] = ""
     assert "malformed" in open_claimable_work(broken, task()).reason
+
+
+@pytest.mark.parametrize("required", ["false", 0, 1, None, [], {}])
+def test_malformed_required_flag_refuses_all_steps(required):
+    workflow = declaration()
+    workflow["gates"][0]["required"] = required
+    result = open_claimable_work(workflow, task())
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "malformed workflow" in result.reason
+
+
+@pytest.mark.parametrize("phase", [None, 0, -1, True, "1", 1.0])
+def test_invalid_phase_refuses_all_steps(phase):
+    workflow = declaration()
+    workflow["gates"][0]["phase"] = phase
+    result = open_claimable_work(workflow, task())
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "malformed workflow" in result.reason
+
+
+def test_duplicate_gate_name_refuses_all_steps():
+    workflow = declaration()
+    workflow["gates"][1]["gate_name"] = workflow["gates"][0]["gate_name"]
+    result = open_claimable_work(workflow, task())
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "malformed workflow" in result.reason
+
+
+@pytest.mark.parametrize("precondition", [False, 0, "ready", [], ["ready"]])
+def test_malformed_precondition_refuses_all_steps(precondition):
+    workflow = declaration()
+    workflow["gates"][0]["precondition"] = precondition
+    result = open_claimable_work(workflow, task())
+    assert result.steps == ()
+    assert result.held_steps == ()
+    assert "malformed workflow" in result.reason
 
 
 def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
