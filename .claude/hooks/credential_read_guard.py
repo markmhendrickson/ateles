@@ -185,6 +185,8 @@ exposure it prevents is worse than a rare missed catch, but a hook that
 crashes the harness is worse than either.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
