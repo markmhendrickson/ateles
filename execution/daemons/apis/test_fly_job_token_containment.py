@@ -53,7 +53,7 @@ def _granted(**overrides):
     payload = {
         "token": MINTED,
         "expires_at": _iso(NOW + 3600),
-        "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"},
+        "permissions": {**fly_runner.READ_TOKEN_PERMISSIONS, "metadata": "read"},
         "repository_selection": "selected",
         "repositories": [{"full_name": REPO, "name": "repo"}],
     }
@@ -101,7 +101,7 @@ def test_the_read_class_mint_asks_for_read_only_permissions(github):
     assert github["calls"] == [(
         "POST", "/app/installations/42/access_tokens", "app-jwt",
         {"repositories": ["repo"],
-         "permissions": {"contents": "read", "pull_requests": "read"}},
+         "permissions": fly_runner.READ_TOKEN_PERMISSIONS},
     )]
     assert github["revoked"] == []
 

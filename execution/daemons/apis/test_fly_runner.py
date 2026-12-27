@@ -1121,7 +1121,8 @@ def test_mint_is_fresh_scoped_and_uncached(fly_env, monkeypatch):
     def fake_request(method, path, bearer, body=None):
         calls.append((method, path, bearer, body))
         return {"token": f"tok{len(calls)}", "expires_at": "2030-01-01T00:00:00Z",
-                "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"},
+                "permissions": {"contents": "read", "pull_requests": "read",
+                                "checks": "read", "statuses": "read", "metadata": "read"},
                 "repository_selection": "selected",
                 "repositories": [{"full_name": "owner/repo", "name": "repo"}]}
 
@@ -1132,7 +1133,8 @@ def test_mint_is_fresh_scoped_and_uncached(fly_env, monkeypatch):
     assert a != b  # one token per job, never a shared cached one
     assert calls[0][:3] == ("POST", "/app/installations/42/access_tokens", "app-jwt")
     assert calls[0][3] == {"repositories": ["repo"],
-                           "permissions": {"contents": "read", "pull_requests": "read"}}
+                           "permissions": {"contents": "read", "pull_requests": "read",
+                                           "checks": "read", "statuses": "read"}}
     fly_runner.revoke_job_github_token(a)
     assert calls[-1][:3] == ("DELETE", "/installation/token", a)
 

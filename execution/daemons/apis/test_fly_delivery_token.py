@@ -242,6 +242,10 @@ def test_the_run_a_token_must_cover_includes_the_delivery_steps():
 
 
 def test_the_read_class_job_token_is_read_only(monkeypatch):
+    expected = {"contents": "read", "pull_requests": "read",
+                "checks": "read", "statuses": "read"}
+    assert fly_runner.READ_TOKEN_PERMISSIONS == expected
+    assert set(fly_runner.READ_TOKEN_PERMISSIONS.values()) == {"read"}
     calls = []
     monkeypatch.setattr(gat, "app_configured", lambda prefix: True)
     monkeypatch.setattr(gat, "mint_app_jwt", lambda prefix: "app-jwt")
@@ -251,12 +255,28 @@ def test_the_read_class_job_token_is_read_only(monkeypatch):
     fly_runner.mint_job_github_token(REPO, "ATELES_REVIEWER_APP", clock=lambda: NOW)
     # Read only: it can no longer write what a delivery token writes.
     assert calls == [{"repositories": ["repo"],
-                      "permissions": {"contents": "read", "pull_requests": "read"}}]
+                      "permissions": expected}]
 
 
 def _granted_read():
-    return _granted(permissions={"contents": "read", "pull_requests": "read",
+    return _granted(permissions={**fly_runner.READ_TOKEN_PERMISSIONS,
                                  "metadata": "read"})
+
+
+@pytest.mark.parametrize("missing", ["checks", "statuses"])
+def test_read_class_token_missing_ci_permission_is_refused_and_revoked(monkeypatch, missing):
+    revoked = []
+    granted = _granted_read()
+    del granted["permissions"][missing]
+    monkeypatch.setattr(gat, "app_configured", lambda prefix: True)
+    monkeypatch.setattr(gat, "mint_app_jwt", lambda prefix: "app-jwt")
+    monkeypatch.setattr(gat, "_resolve_installation_id", lambda prefix, repo, f: "42")
+    monkeypatch.setattr(fly_runner, "_github_request",
+                        lambda m, p, b, body=None: granted)
+    with pytest.raises(fly_runner.FlyIneligible, match="permissions differ"):
+        fly_runner.mint_job_github_token(REPO, "ATELES_REVIEWER_APP",
+                                         clock=lambda: NOW, revoke=revoked.append)
+    assert revoked == [MINTED]
 
 
 def test_the_executor_still_mints_with_the_read_class_function():

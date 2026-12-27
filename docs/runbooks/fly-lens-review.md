@@ -163,7 +163,8 @@ that rather than re-implementing it.
   returns a model's summary of a page, not the page. Changes present only in
   Neotoma are not visible to those jobs until mirrored. A prompt that cannot be
   read (error, empty, over 60,000 bytes) means that lens is not run (exit 6).
-- The Fly job holds a read-only GitHub token for `--repo`; it cannot comment or
-  approve, which is why posting is a separate step.
+- The Fly job holds a read-only GitHub token for `--repo`, scoped to contents,
+  pull requests, checks and statuses; it cannot comment or approve, which is
+  why posting is a separate step.
 - It needs the Neotoma env pair in the environment and a Neotoma task id (the
   dispatch rule requires one).

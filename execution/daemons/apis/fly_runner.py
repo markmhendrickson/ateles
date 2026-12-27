@@ -1942,13 +1942,18 @@ def _github_request(method: str, path: str, bearer: str, body: dict | None = Non
     return json.loads(raw or b"{}")
 
 
-# The read-class job token: contents and pull requests, read only. A job that
-# only reads (reviews, carry-forward checks) gets nothing to write with, so a
-# token minted from the swarm's reviewing App cannot approve, comment, push or
-# open a pull request. GitHub adds ``metadata: read`` to every token. The token
-# is requested with exactly this block and the answer is checked against it
+# The read-class job token: contents, pull requests, checks and statuses, read
+# only. A job that only reads (reviews, carry-forward checks) gets nothing to
+# write with, so a token minted from the swarm's reviewing App cannot approve,
+# comment, push or open a pull request. GitHub adds ``metadata: read`` to every
+# token. The token is requested with exactly this block and checked against it
 # (``check_read_token_response``); a token that comes back broader is revoked.
-READ_TOKEN_PERMISSIONS: dict[str, str] = {"contents": "read", "pull_requests": "read"}
+READ_TOKEN_PERMISSIONS: dict[str, str] = {
+    "contents": "read",
+    "pull_requests": "read",
+    "checks": "read",
+    "statuses": "read",
+}
 READ_TOKEN_IMPLICIT_PERMISSIONS: dict[str, str] = {"metadata": "read"}
 
 

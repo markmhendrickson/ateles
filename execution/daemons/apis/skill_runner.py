@@ -5429,9 +5429,10 @@ async def run_skill(
     attempt; see that function (ateles#1456, the Fly executor).
 
     ``github_read_only``: On the Fly runner, take the read-class GitHub token
-    (contents and pull requests, read-only) and never the delivery contract,
-    even when include_github_contract=True. include_github_contract keeps its
-    local meaning (prompt contract, Codex network). No effect on a local run.
+    (contents, pull requests, checks and statuses, read-only) and never the
+    delivery contract, even when include_github_contract=True.
+    include_github_contract keeps its local meaning (prompt contract, Codex
+    network). No effect on a local run.
 
     ``resolved_tier``: a tier the caller already resolved (and, for a caller
     that enforces a ceiling, already checked). It is used as-is for every
