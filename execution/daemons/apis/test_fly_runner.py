@@ -34,8 +34,13 @@ for _p in (str(_REPO_ROOT), str(_DAEMON_DIR)):
         sys.path.insert(0, _p)
 
 import fly_runner  # noqa: E402
+import apis  # noqa: E402
 import skill_runner  # noqa: E402
 from lib.daemon_runtime import AgentDefinition  # noqa: E402
+from lib.daemon_runtime.action_type import (  # noqa: E402
+    QUOTED_RECORDS_START,
+    QUOTED_RECORDS_END,
+)
 
 FLY_TOKEN = "fly-deploy-token-canary-0001"
 SHARED_BEARER = "shared-daemon-bearer-canary-0002"
@@ -2300,6 +2305,44 @@ def test_quoted_analysis_refuses_without_fly_confinement(fly_env, seam, monkeypa
     monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = _once(confined_analysis=True, repository="owner/repo")
+    assert not result.ok
+    assert result.error.startswith("fly runner refused:")
+    assert spawned == []
+
+
+def test_apis_spawn_keeps_quoted_analysis_on_fly_with_both_text_fields(
+    fly_env, seam, monkeypatch,
+):
+    spawned, fake_exec = seam
+    monkeypatch.delenv("ATELES_PRIVATE_KEYS_DIR")
+    body = "Summarize the archived tasks."
+    description = (
+        f"{QUOTED_RECORDS_START}\n"
+        "Old task: deploy the sample\n"
+        f"{QUOTED_RECORDS_END}"
+    )
+    captured = {}
+
+    async def run_skill_spy(skill, prompt, **kwargs):
+        captured.update(skill=skill, prompt=prompt, **kwargs)
+        return await skill_runner._run_skill_once(
+            skill, prompt, provider="claude", role=kwargs["role"],
+            confined_analysis=kwargs["confined_analysis"],
+        )
+
+    monkeypatch.setattr(apis, "run_skill", run_skill_spy)
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = asyncio.run(apis._spawn_harness_skill(
+            "lanius", "ent_quoted_analysis",
+            {"action_type": "analysis", "title": "Review old tasks",
+             "body": body, "description": description},
+            "approved", object(),
+        ))
+
+    assert captured["confined_analysis"] is True
+    assert captured["action_class"] == "analysis"
+    assert body in captured["prompt"]
+    assert description in captured["prompt"]
     assert not result.ok
     assert result.error.startswith("fly runner refused:")
     assert spawned == []
