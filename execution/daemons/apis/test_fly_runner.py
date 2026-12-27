@@ -1646,6 +1646,37 @@ def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
     assert fake.calls("POST", "/start")
 
 
+@pytest.mark.parametrize("contents", ["{broken", "[]", '{"written_at": true, "target": "x"}'])
+def test_unknown_deploy_drain_refuses_launch(fly_env, claude_login, contents):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(contents)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_deploy_drain_refuses_launch(fly_env, claude_login, monkeypatch):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text("{}")
+    original = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == marker:
+            raise OSError("read failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
 def test_drain_arriving_after_queue_handoff_preserves_waiter(
     fly_env, claude_login, monkeypatch,
 ):

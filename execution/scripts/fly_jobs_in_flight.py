@@ -43,6 +43,7 @@ the ledger path is resolved the same way as ``FlyConfig.from_env`` in
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import math
@@ -114,26 +115,84 @@ def drain_max_seconds(env: dict | None = None) -> float:
     return value if math.isfinite(value) and value > 0 else float(DEFAULT_DRAIN_MAX_SECONDS)
 
 
-def drain_active(ledger: Path, now: float) -> bool:
+class DrainStateUnknown(Exception):
+    """The marker exists, but its admission meaning cannot be determined."""
+
+
+class DrainUnreadable(DrainStateUnknown):
+    """An existing marker could not be read."""
+
+
+def marker_state(row: object, now: float, maximum: float,
+                 target: str | None = None) -> str:
+    """Classify one marker for both admission and same-target reuse."""
+    if not isinstance(row, dict):
+        return "unknown"
+    written = row.get("written_at")
+    saved_target = row.get("target")
+    if (isinstance(written, bool) or not isinstance(written, (int, float))
+            or not isinstance(saved_target, str) or not saved_target):
+        return "unknown"
     try:
-        row = json.loads(drain_path(ledger).read_text(encoding="utf-8"))
-        written = row["written_at"]
-        target = row["target"]
-        return (isinstance(written, (int, float)) and not isinstance(written, bool)
-                and math.isfinite(written) and 0 <= now - written < drain_max_seconds()
-                and isinstance(target, str) and bool(target))
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
+        age = now - written
+        if not math.isfinite(written) or not math.isfinite(age) or age < 0:
+            return "unknown"
+    except (OverflowError, TypeError, ValueError):
+        return "unknown"
+    if age >= maximum:
+        return "expired"
+    if target is not None and saved_target != target:
+        return "other_target"
+    return "active"
 
 
-def write_drain(ledger: Path, target: str) -> None:
+def read_drain(ledger: Path, now: float, maximum: float | None = None,
+               target: str | None = None) -> str:
     path = drain_path(ledger)
     try:
-        previous = json.loads(path.read_text(encoding="utf-8"))
-        if previous.get("target") == target and isinstance(previous.get("written_at"),
-                                                           (int, float)):
-            return  # An expired drain must not be renewed on every poll.
-    except (OSError, ValueError, TypeError, AttributeError):
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise DrainUnreadable("deploy drain marker unreadable") from None
+        return "absent"
+    except (OSError, UnicodeError) as exc:
+        raise DrainUnreadable("deploy drain marker unreadable") from exc
+    try:
+        row = json.loads(content)
+    except (ValueError, TypeError) as exc:
+        raise DrainStateUnknown("deploy drain marker malformed") from exc
+    state = marker_state(row, now, drain_max_seconds() if maximum is None else maximum,
+                         target)
+    if state == "unknown":
+        raise DrainStateUnknown("deploy drain marker malformed")
+    return state
+
+
+def drain_active(ledger: Path, now: float) -> bool:
+    return read_drain(ledger, now) == "active"
+
+
+@contextlib.contextmanager
+def _marker_lock(ledger: Path):
+    path = admission_lock_path(ledger)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as file:
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
+
+def _write_drain_locked(ledger: Path, target: str) -> None:
+    path = drain_path(ledger)
+    try:
+        if read_drain(ledger, time.time(), target=target) == "active":
+            return
+    except DrainUnreadable:
+        raise
+    except DrainStateUnknown:
+        # A malformed marker cannot be reused; replace it under the lock.
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
     name = None
@@ -148,8 +207,14 @@ def write_drain(ledger: Path, target: str) -> None:
             os.unlink(name)
 
 
+def write_drain(ledger: Path, target: str) -> None:
+    with _marker_lock(ledger):
+        _write_drain_locked(ledger, target)
+
+
 def clear_drain(ledger: Path) -> None:
-    drain_path(ledger).unlink(missing_ok=True)
+    with _marker_lock(ledger):
+        drain_path(ledger).unlink(missing_ok=True)
 
 
 def _live(entry: object, now: float) -> bool:
@@ -242,7 +307,8 @@ def _end_parent(parent: int, ending_file: str | None = None) -> None:
 
 
 def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
-         limit: float | None = None, ending_file: str | None = None) -> int:
+         limit: float | None = None, ending_file: str | None = None,
+         target: str | None = None) -> int:
     """Take the admission lock, report ``ok <count>`` or ``busy``, then keep
     the lock until SIGTERM, parent death or ``limit``."""
     def _stop(_sig, _frame):
@@ -266,6 +332,12 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
                 return 0
             time.sleep(_POLL_SECONDS)
     count = count_in_flight(ledger, time.time())
+    if count > 0 and target is not None:
+        try:
+            _write_drain_locked(ledger, target)
+        except (OSError, DrainStateUnknown):
+            print("write-error", flush=True)
+            return 1
     print(f"ok {count}", flush=True)
     sys.stdout.close()
     end = time.monotonic() + (hold_limit() if limit is None else limit)
@@ -284,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ending-file", default=None,
                         help="created just before the holder ends its parent")
     parser.add_argument("--write-drain", metavar="TARGET_COMMIT")
+    parser.add_argument("--target", metavar="TARGET_COMMIT")
     parser.add_argument("--clear-drain", action="store_true")
     args = parser.parse_args(argv)
     if args.write_drain:
@@ -293,7 +366,8 @@ def main(argv: list[str] | None = None) -> int:
         clear_drain(ledger_path())
         return 0
     if args.hold is not None:
-        return hold(args.hold, wait=args.wait, ending_file=args.ending_file)
+        return hold(args.hold, wait=args.wait, ending_file=args.ending_file,
+                    target=args.target)
     count = count_in_flight(ledger_path(), time.time())
     if count > 0:
         print(count)

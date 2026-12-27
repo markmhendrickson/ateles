@@ -67,6 +67,7 @@ import httpx
 import fly_pause
 import model_tiering
 import review_panel
+from execution.scripts import fly_jobs_in_flight as deploy_drain
 
 log = logging.getLogger("apis.fly_runner")
 
@@ -3494,23 +3495,13 @@ def _deploy_drain_maximum(value: str) -> float:
 
 
 def _deploy_drain_active(ledger_path: Path, now: float) -> bool:
-    """An expired or unreadable drain does not hold Fly admission."""
-    path = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
+    """Refuse admission when an existing marker's state is unknown."""
+    value = os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS")
+    maximum = DEPLOY_DRAIN_MAX_SECONDS if value is None else _deploy_drain_maximum(value)
     try:
-        row = json.loads(path.read_text(encoding="utf-8"))
-        written = row["written_at"]
-        target = row["target"]
-        value = os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS")
-        if value is None:
-            maximum = DEPLOY_DRAIN_MAX_SECONDS
-        else:
-            maximum = _deploy_drain_maximum(value)
-        return (isinstance(written, (int, float)) and not isinstance(written, bool)
-                and math.isfinite(written)
-                and 0 <= now - written < maximum
-                and isinstance(target, str) and bool(target))
-    except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        return False
+        return deploy_drain.read_drain(ledger_path, now, maximum=maximum) == "active"
+    except deploy_drain.DrainStateUnknown:
+        raise FlyRefusal("Fly deploy drain state unknown; nothing was run", "") from None
 
 # The roles whose jobs are lens reviews: the review panel's registry (the list
 # fly_lens_review.LENS_ROLES must equal), less the lenses the approval tooling

@@ -327,6 +327,62 @@ def test_redeploy_defers_while_a_fly_job_is_in_flight(tmp_path):
     assert FIXTURE_NONCE not in result.stdout + result.stderr
 
 
+def test_redeploy_refuses_deferral_when_marker_write_fails(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    helper.drain_path(ledger).mkdir()
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert result.returncode != 0
+    assert "could not write Fly deploy drain marker" in result.stdout
+    assert "merge --ff-only" not in calls and "kickstart" not in calls
+
+
+def test_deferred_marker_is_published_while_admission_is_locked(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    lock = helper.admission_lock_path(ledger)
+    env, calls = _setup_redeploy(tmp_path, ledger)
+    with open(lock, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        proc = subprocess.Popen(["/bin/bash", str(REDEPLOY)], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(0.2)
+            assert not helper.drain_path(ledger).exists()
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            output, error = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert proc.returncode == 0, output + error
+    assert helper.drain_path(ledger).exists()
+    assert "DEFERRED" in output
+
+
+def test_marker_writer_waits_for_launch_between_check_and_reservation(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    lock = helper.admission_lock_path(ledger)
+    env = {**os.environ, "APIS_FLY_LEDGER_FILE": str(ledger)}
+    with open(lock, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        # A launch has checked the old marker and is about to reserve.
+        assert not helper.drain_path(ledger).exists()
+        writer = subprocess.Popen([sys.executable, str(HELPER), "--write-drain", "new-head"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            time.sleep(0.2)
+            assert not helper.drain_path(ledger).exists()
+            _ledger(ledger, time.time() + 600)  # reservation under the same lock
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            _, error = writer.communicate(timeout=30)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.communicate()
+    assert writer.returncode == 0, error
+    assert helper.drain_active(ledger, time.time())
+    assert helper.count_in_flight(ledger, time.time()) == 1
+
+
 def test_redeploy_proceeds_when_no_fly_job_is_in_flight(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() - 3600)
     result, calls = _run_redeploy(tmp_path, ledger)
@@ -389,15 +445,29 @@ def test_current_checkout_clears_old_drain_without_restart(tmp_path):
     assert not helper.drain_path(ledger).exists()
 
 
-def test_expired_drain_is_ignored_and_not_renewed(tmp_path):
+def test_expired_drain_is_replaced(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     marker = helper.drain_path(ledger)
     marker.write_text(json.dumps({"written_at": time.time() - 5401,
                                   "target": "bbbbbbb"}))
     result, _ = _run_redeploy(tmp_path, ledger)
     assert "DEFERRED" in result.stdout
-    assert not helper.drain_active(ledger, time.time())
-    assert json.loads(marker.read_text())["written_at"] < time.time() - 5400
+    assert helper.drain_active(ledger, time.time())
+    assert json.loads(marker.read_text())["written_at"] > time.time() - 60
+
+
+@pytest.mark.parametrize("written", [True, float("nan"), float("inf"),
+                                     "yesterday", -1, 0, "future"])
+def test_invalid_same_target_marker_is_replaced(tmp_path, written):
+    ledger = _ledger(tmp_path / "l.json")
+    marker = helper.drain_path(ledger)
+    value = time.time() + 60 if written == "future" else written
+    marker.write_text(json.dumps({"written_at": value, "target": "new-head"}))
+    helper.write_drain(ledger, "new-head")
+    row = json.loads(marker.read_text())
+    assert row["target"] == "new-head"
+    assert isinstance(row["written_at"], float)
+    assert helper.drain_active(ledger, time.time())
 
 
 def test_drain_marker_does_not_change_running_reservations(tmp_path):
@@ -409,12 +479,13 @@ def test_drain_marker_does_not_change_running_reservations(tmp_path):
     assert helper.drain_active(ledger, time.time())
 
 
-def test_invalid_drain_marker_does_not_block_admission(tmp_path):
+def test_invalid_drain_marker_state_is_unknown(tmp_path):
     ledger = _ledger(tmp_path / "l.json")
     marker = helper.drain_path(ledger)
     for contents in ("{broken", "[]", '{"written_at": true, "target": "x"}'):
         marker.write_text(contents)
-        assert not helper.drain_active(ledger, time.time())
+        with pytest.raises(helper.DrainStateUnknown):
+            helper.drain_active(ledger, time.time())
 
 
 def test_redeploy_fails_open_when_the_holder_cannot_start(tmp_path):

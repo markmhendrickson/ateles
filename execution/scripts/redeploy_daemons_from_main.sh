@@ -147,7 +147,7 @@ HOLDER_REPLY=""
 HOLDER_FAIL_OPEN=0
 if HOLDER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ateles-fly-hold.XXXXXX" 2>/dev/null)" \
    && mkfifo "$HOLDER_DIR/reply" 2>/dev/null; then
-  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --hold "$$" --ending-file "$HOLDER_DIR/ending" \
+  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --hold "$$" --target "$REMOTE" --ending-file "$HOLDER_DIR/ending" \
     >"$HOLDER_DIR/reply" 2>/dev/null </dev/null &
   HOLDER_PID=$!
   # The background child opens the fifo for writing before it execs python, so
@@ -161,10 +161,11 @@ case "$HOLDER_REPLY" in
   "ok 0")
     : ;;  # nothing in flight; keep the lock through the restarts
   ok\ [1-9]*)
-    python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --write-drain "$REMOTE" || \
-      log "WARNING: could not write Fly deploy drain marker."
     log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) in flight; leaving deploy checkout and daemons unchanged until the next run."
     exit 0 ;;
+  write-error)
+    log "ERROR: could not write Fly deploy drain marker; leaving deploy checkout and daemons unchanged."
+    exit 1 ;;
   *)
     log "WARNING: Fly in-flight check unavailable; deploying without it."
     HOLDER_FAIL_OPEN=1
