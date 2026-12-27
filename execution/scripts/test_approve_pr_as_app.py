@@ -6221,7 +6221,7 @@ class TestJsonResult:
         code, out = self._main(monkeypatch, capsys, ["--json"], fake_run)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         assert code == 0 and len(lines) == 1, out
-        result = json.loads(lines[0])
+        result = json.loads(out)
         assert result["exit_code"] == 0
         assert result["head_sha"] == head
         assert result["overall_pass"] is True
@@ -6234,9 +6234,10 @@ class TestJsonResult:
             return 1
 
         code, out = self._main(monkeypatch, capsys, ["--json"], fake_run)
-        result = json.loads(out.strip().splitlines()[-1])
+        result = json.loads(out)
         assert code == 1
         assert result["overall_pass"] is False
+        assert result["result"] == "NOT APPROVED"
         assert result["refusing"].startswith("refusing: the required-lens set")
 
     def test_a_raised_error_is_a_refusal_not_a_traceback(self, monkeypatch, capsys):
@@ -6244,7 +6245,7 @@ class TestJsonResult:
             raise RuntimeError("down")
 
         code, out = self._main(monkeypatch, capsys, ["--json"], fake_run)
-        result = json.loads(out.strip().splitlines()[-1])
+        result = json.loads(out)
         assert code == 1 and result["overall_pass"] is False
         assert "RuntimeError" in result["refusing"]
 
@@ -6254,9 +6255,104 @@ class TestJsonResult:
 
         code, out = self._main(monkeypatch, capsys, ["--json", "--apply"], fake_run)
         assert code == 2
-        lines = out.strip().splitlines()
-        assert json.loads(lines[0])["overall_pass"] is False
-        assert lines[-1].startswith("RESULT: NOT APPROVED:")
+        result = json.loads(out)
+        assert result["overall_pass"] is False
+        assert result["result"] == "NOT APPROVED"
+        assert "--apply" in result["refusing"]
+
+    @pytest.mark.parametrize(
+        "apply_args",
+        [
+            ["--apply=unexpected"],
+            ["--app"],
+            ["--repo", REPO, "--pr", "bad", "--apply"],
+            ["--app=unexpected"],
+        ],
+    )
+    @pytest.mark.parametrize("json_mode", [False, True])
+    def test_invalid_apply_forms_end_with_refusal_result(
+        self, monkeypatch, capsys, apply_args, json_mode
+    ):
+        argv = ["approve_pr_as_app.py", *apply_args]
+        if json_mode:
+            argv.append("--json")
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            target.main()
+        assert exc.value.code == 2
+        stdout = capsys.readouterr().out
+        if json_mode:
+            result = json.loads(stdout)
+            assert result["exit_code"] == 2
+            assert result["result"] == "NOT APPROVED"
+            assert result["approved"] is False
+            assert "--apply" in result["refusing"]
+        else:
+            assert stdout.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+            assert "--apply" in stdout.splitlines()[-1]
+
+    @pytest.mark.parametrize("json_mode", [False, True])
+    def test_help_exit_ends_with_mode_result(self, monkeypatch, capsys, json_mode):
+        argv = ["approve_pr_as_app.py", "--help"]
+        if json_mode:
+            argv.append("--json")
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            target.main()
+        assert exc.value.code == 0
+        stdout = capsys.readouterr().out
+        if json_mode:
+            result = json.loads(stdout)
+            assert result["result"] == "NOT APPROVED"
+        else:
+            assert stdout.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+
+    # Other main() exits: JSON gate pass/refusal/exception and JSON apply conflict;
+    # text dry run pass/refusal, apply confirmation/refusal (TestTextResult),
+    # rate limit before/after POST, and unexpected error. Parser usage errors
+    # and help are covered above.
+    @pytest.mark.parametrize("json_mode", [False, True])
+    @pytest.mark.parametrize(
+        "outcome", ["pass", "refused", "before_limit", "after_limit", "error"]
+    )
+    def test_gate_exit_paths_end_with_mode_result(
+        self, monkeypatch, capsys, json_mode, outcome
+    ):
+        async def fake_run(*_a, **_k):
+            if outcome == "pass":
+                print("gate: PASS (approval not yet posted)")
+                return 0
+            if outcome == "refused":
+                print("refusing: gate failed")
+                return 1
+            if outcome == "before_limit":
+                raise target.GitHubRateLimited("limit line.")
+            if outcome == "after_limit":
+                raise target.GitHubRateLimited("limit line.", "A review may have landed.")
+            raise RuntimeError("synthetic failure")
+
+        argv = ["approve_pr_as_app.py", "--repo", REPO, "--pr", str(PR)]
+        if json_mode:
+            argv.append("--json")
+        monkeypatch.setattr(sys, "argv", argv)
+        monkeypatch.setattr(target, "run", fake_run)
+        code = target.main()
+        stdout = capsys.readouterr().out
+        assert code == {
+            "pass": 0,
+            "refused": 1,
+            "before_limit": 75,
+            "after_limit": 76,
+            "error": 1,
+        }[outcome]
+        if json_mode:
+            result = json.loads(stdout)
+            assert result["exit_code"] == code
+            assert result["result"] == ("DRY RUN" if code == 0 else "NOT APPROVED")
+        else:
+            assert stdout.splitlines()[-1].startswith(
+                "RESULT: DRY RUN" if code == 0 else "RESULT: NOT APPROVED:"
+            )
 
     def test_pass_word_without_zero_exit_is_not_a_pass(self):
         r = target.gate_result(
