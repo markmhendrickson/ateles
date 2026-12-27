@@ -46,6 +46,7 @@ def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
 
 
 def _valid_gates(gates: list[Mapping[str, Any]]) -> bool:
+    # A malformed gate declaration, including its owner or phase, holds the page.
     names: set[str] = set()
     for gate in gates:
         name, owner, phase = gate.get("gate_name"), gate.get("owner_agent"), gate.get("phase")
@@ -94,6 +95,7 @@ def open_claimable_work(
         return ClaimableWork(reason="malformed workflow: invalid gate, owner, or phase")
     names = {gate["gate_name"] for gate in gates}
     statuses = task.get("gate_status")  # vocab-ok: live record field/type the daemons still read until the migration retires it
+    # A malformed gate status holds the page because phase ordering depends on every status.
     if not isinstance(statuses, Mapping):
         return ClaimableWork(reason="unreadable task state: gate_status is missing or malformed")
     for name, status in statuses.items():
@@ -110,23 +112,25 @@ def open_claimable_work(
         ]
         if not pending:
             continue
-        if preconditions is not None and not isinstance(preconditions, Mapping):
-            held = tuple(
-                HeldStep(gate["gate_name"], f"precondition unreadable: {gate['gate_name']}")
-                for gate in pending if gate.get("precondition") is not None
-            )
-            return ClaimableWork(reason="unreadable preconditions: invalid record", held_steps=held)
         ready = []
         held = []
         for gate in pending:
             name = gate["gate_name"]
             if statuses.get(name) == "skipped":
                 held.append(HeldStep(name, f"required gate skipped: {name}"))
-            elif gate.get("precondition") is None or (preconditions or {}).get(name) is True:
+            elif gate.get("precondition") is None:
+                ready.append(gate)
+            # A malformed precondition container or result holds only this dependent step.
+            elif preconditions is not None and not isinstance(preconditions, Mapping):
+                held.append(HeldStep(name, f"precondition unreadable: {name}"))
+            elif preconditions is None or name not in preconditions:
+                held.append(HeldStep(name, f"precondition missing: {name}"))
+            elif type(preconditions[name]) is not bool:
+                held.append(HeldStep(name, f"precondition unreadable: {name}"))
+            elif preconditions[name] is True:
                 ready.append(gate)
             else:
-                outcome = "not met" if preconditions is not None and name in preconditions else "missing"
-                held.append(HeldStep(name, f"precondition {outcome}: {name}"))
+                held.append(HeldStep(name, f"precondition not met: {name}"))
         if not ready:
             if any(step.reason.startswith("required gate skipped:") for step in held):
                 return ClaimableWork(

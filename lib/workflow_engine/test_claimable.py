@@ -99,6 +99,47 @@ def test_unmet_peer_does_not_open_but_ready_peer_does():
     ]
 
 
+@pytest.mark.parametrize(
+    ("malformed_field", "malformed_value", "expected_steps", "expected_held"),
+    [
+        ("preconditions", [], ["qa"], [("legal", "precondition unreadable: legal")]),
+        ("preconditions", 7, ["qa"], [("legal", "precondition unreadable: legal")]),
+        ("preconditions", "bad", ["qa"], [("legal", "precondition unreadable: legal")]),
+        ("preconditions", {"legal": []}, ["qa"], [("legal", "precondition unreadable: legal")]),
+        ("preconditions", {"legal": None}, ["qa"], [("legal", "precondition unreadable: legal")]),
+        ("gate_status", 7, [], []),
+        ("owner_agent", 7, [], []),
+        ("phase", "5", [], []),
+        ("precondition", [], [], []),
+        ("required", 0, [], []),
+        ("gate_name", [], [], []),
+    ],
+)
+def test_malformed_step_inputs_respect_parallel_peer_boundary(
+    malformed_field, malformed_value, expected_steps, expected_held
+):
+    workflow = declaration()
+    workflow["gates"][6]["precondition"] = {"entity_type": "legal_review"}
+    done = [name for phase, name, _ in FEATURE_GATES if phase < 5]
+    current_task = task(*done)
+    if malformed_field == "preconditions":
+        preconditions = malformed_value
+    elif malformed_field == "gate_status":
+        current_task["gate_status"]["legal"] = malformed_value  # vocab-ok: live record field/type the daemons still read until the migration retires it
+        preconditions = {"legal": True}
+    else:
+        workflow["gates"][6][malformed_field] = malformed_value
+        preconditions = {"legal": True}
+
+    result = open_claimable_work(workflow, current_task, preconditions=preconditions)
+    assert [step.name for step in result.steps] == expected_steps
+    assert [(step.name, step.reason) for step in result.held_steps] == expected_held
+    if expected_steps:
+        assert result.reason is None
+    else:
+        assert result.reason is not None
+
+
 @pytest.mark.parametrize("gate_status", [None, [], {"pm": 1}, {"pm": "unknown"}])  # vocab-ok: live record field/type the daemons still read until the migration retires it
 def test_unreadable_task_gate_status_refuses_all_steps(gate_status):
     current_task = task()
