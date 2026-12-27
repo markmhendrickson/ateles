@@ -15,6 +15,7 @@ import apis  # noqa: E402
 import reissue_held_checkpoints as cli  # noqa: E402
 from lib.daemon_runtime.gating import BlastRadius, ExecutionPolicy, GateAction, GateDecision
 from lib.daemon_runtime.neotoma_transient import RETRY_PAUSES_SECONDS
+from lib.daemon_runtime import gating
 
 
 def task(status="awaiting_approval", reason="gate reason", observation="obs-hold", observed_at="2026-01-01T00:00:00Z"):
@@ -368,3 +369,124 @@ def test_gate_hold_cli_summary_counts_unreconstructable_skip_reasons(
 
 def test_gate_hold_recovery_has_one_cli_entry_point():
     assert not Path(apis.__file__).with_name("held_checkpoint_sweep.py").exists()
+
+
+def test_terminal_sweep_closes_only_finished_task_holds(monkeypatch):
+    rows = [
+        {"entity_id": "ent_done_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_done"}},
+        {"entity_id": "ent_live_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_live"}},
+        {"entity_id": "ent_unknown_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_unknown"}},
+    ]
+    statuses = {"ent_done": "done", "ent_live": "in_progress"}
+    retired = []
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": len(rows)})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
+        {"entity_id": task_id, "entity_type": "task", "snapshot": {"status": statuses[task_id]}}
+        if task_id in statuses else None
+    ))
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda checkpoint_id: next(
+        row for row in rows if row["entity_id"] == checkpoint_id
+    ))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda checkpoint_id, **kwargs: (
+        retired.append((checkpoint_id, kwargs)) or True
+    ))
+
+    dry_counts, dry_rows = apis.sweep_terminal_task_checkpoints(apply=False)
+    assert dry_counts["would_close"] == 1
+    assert retired == []
+    assert dry_rows == [{"checkpoint_id": "ent_done_hold", "task_id": "ent_done", "task_status": "done"}]
+
+    counts, _ = apis.sweep_terminal_task_checkpoints(apply=True)
+    assert counts["closed"] == 1
+    assert counts["unknown"] == 1
+    assert retired[0][0] == "ent_done_hold"
+    assert "done" in retired[0][1]["reason"]
+
+
+def test_past_due_report_never_closes_a_hold(monkeypatch):
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": [{"entity_id": "ent_hold", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": "ent_task"}}],
+        "total": 1,
+    })
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {
+        "entity_id": "ent_task", "entity_type": "task",
+        "snapshot": {"status": "awaiting_approval", "title": "Review task", "due_date": "2026-01-01"},
+    })
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a checkpoint"))
+
+    counts, rows = apis.report_past_due_checkpoints(now=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+    assert counts == {"scanned": 1, "past_due": 1, "unknown": 0}
+    assert rows[0]["task_title"] == "Review task"
+
+
+def test_terminal_retirement_records_reason_before_status(monkeypatch):
+    record = {
+        "entity_id": "ent_hold", "entity_type": "checkpoint_brief", "entity_version": "v1",
+        "snapshot": {"status": "awaiting_operator", "reason": "gate hold"},
+    }
+    monkeypatch.setattr(gating, "fetch_checkpoint_record", lambda _id: record)
+    monkeypatch.setattr(gating, "NEOTOMA_BEARER_TOKEN", True)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    def correct(_url, *, json, **_kwargs):
+        assert json["expected_version"] == "v1"
+        assert json["field"] == "reason"
+        record["snapshot"]["reason"] = json["value"]
+        record["entity_version"] = "v2"
+        return Response()
+
+    def transition(_id, **kwargs):
+        assert kwargs["expected_version"] == "v2"
+        assert "done" in record["snapshot"]["reason"]
+        record["snapshot"]["status"] = kwargs["status"]
+        return True
+
+    monkeypatch.setattr(gating.httpx, "post", correct)
+    monkeypatch.setattr(gating, "_transition_checkpoint_status", transition)
+
+    assert gating.supersede_checkpoint(
+        "ent_hold", handler="apis", reason="task is terminal with status done", record_reason=True
+    )
+    assert record["snapshot"]["status"] == "superseded"
+
+
+def test_terminal_retirement_refuses_unmaterialized_reason(monkeypatch):
+    record = {
+        "entity_id": "ent_hold", "entity_type": "checkpoint_brief", "entity_version": "v1",
+        "snapshot": {"status": "awaiting_operator", "reason": "gate hold"},
+    }
+    monkeypatch.setattr(gating, "fetch_checkpoint_record", lambda _id: record)
+    monkeypatch.setattr(gating, "NEOTOMA_BEARER_TOKEN", True)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(gating.httpx, "post", lambda *_a, **_kw: Response())
+    monkeypatch.setattr(
+        gating, "_transition_checkpoint_status",
+        lambda *_a, **_kw: pytest.fail("status changed without a recorded reason"),
+    )
+
+    assert not gating.supersede_checkpoint(
+        "ent_hold", handler="apis", reason="task is terminal with status done", record_reason=True
+    )
+
+
+def test_terminal_sweep_rejects_partial_page(monkeypatch):
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": [{"entity_id": "ent_hold", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": "ent_task"}}],
+        "total": 2,
+    })
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: pytest.fail("partial page was used"))
+
+    counts, candidates = apis.sweep_terminal_task_checkpoints(apply=True)
+
+    assert counts["unknown"] == 1
+    assert candidates == []

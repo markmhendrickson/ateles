@@ -1936,6 +1936,7 @@ def _transition_checkpoint_status(
     reason: str,
     status: str,
     idempotency_label: str,
+    expected_version: str | None = None,
 ) -> bool:
     """Write and read back a terminal/non-releasable checkpoint status."""
     scope = checkpoint_effect_scope(checkpoint_entity_id)
@@ -1959,6 +1960,8 @@ def _transition_checkpoint_status(
         "value": status,
         "idempotency_key": f"checkpoint-{idempotency_label}-{handler}-{checkpoint_entity_id}",
     }
+    if expected_version:
+        body["expected_version"] = expected_version
     try:
         resp = httpx.post(
             f"{NEOTOMA_BASE_URL}/correct",
@@ -2010,20 +2013,69 @@ CHECKPOINT_SUPERSEDED = "superseded"
 
 
 def supersede_checkpoint(
-    checkpoint_entity_id: str, *, handler: str, reason: str
+    checkpoint_entity_id: str, *, handler: str, reason: str,
+    record_reason: bool = False,
 ) -> bool:
     """Retire a pending checkpoint that a proven replacement has taken over.
 
     ``superseded`` is neither an approved nor a rejected state, so it releases
     nothing and drops the brief out of the ``awaiting_operator`` queue.
     """
-    return _transition_checkpoint_status(
+    expected_version = None
+    if record_reason:
+        if not NEOTOMA_BEARER_TOKEN:
+            return False
+        current = fetch_checkpoint_record(checkpoint_entity_id)
+        snapshot = _snapshot_of(current) if current is not None else None
+        if not isinstance(snapshot, dict) or snapshot.get("status") != CHECKPOINT_AWAITING_OPERATOR:
+            return False
+        prior_reason = snapshot.get("reason")
+        if not isinstance(prior_reason, str):
+            return False
+        marker = f"; superseded because {reason}"
+        recorded_reason = prior_reason if prior_reason.endswith(marker) else prior_reason + marker
+        if recorded_reason != prior_reason:
+            version = current.get("entity_version")
+            if not isinstance(version, str) or not version:
+                return False
+            body = {
+                "entity_id": checkpoint_entity_id,
+                "entity_type": "checkpoint_brief",
+                "field": "reason",
+                "value": recorded_reason,
+                "expected_version": version,
+                "idempotency_key": f"checkpoint-terminal-reason-{handler}-{checkpoint_entity_id}",
+            }
+            try:
+                resp = httpx.post(
+                    f"{NEOTOMA_BASE_URL}/correct",
+                    headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
+                    json=body, timeout=15,
+                )
+                resp.raise_for_status()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[gating] failed to record checkpoint retirement reason: %s", exc)
+                return False
+            current = fetch_checkpoint_record(checkpoint_entity_id)
+            snapshot = _snapshot_of(current) if current is not None else None
+            if not isinstance(snapshot, dict) or snapshot.get("reason") != recorded_reason:
+                return False
+        expected_version = current.get("entity_version")
+        if not isinstance(expected_version, str) or not expected_version:
+            return False
+    transitioned = _transition_checkpoint_status(
         checkpoint_entity_id,
         handler=handler,
         reason=reason,
         status=CHECKPOINT_SUPERSEDED,
         idempotency_label="superseded",
+        expected_version=expected_version,
     )
+    if not transitioned or not record_reason:
+        return transitioned
+    readback = fetch_checkpoint_record(checkpoint_entity_id)
+    fields = _snapshot_of(readback) if readback is not None else None
+    return isinstance(fields, dict) and fields.get("reason") == recorded_reason
 
 
 # Neotoma refuses a ``cursor`` beside ``snapshot_filters`` (ERR_CURSOR_COMBINATION,

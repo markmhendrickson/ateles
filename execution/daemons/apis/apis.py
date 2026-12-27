@@ -7118,6 +7118,144 @@ _held_checkpoint_unreconstructable_warned: dict[tuple[str, str], None] = {}
 HELD_CHECKPOINT_WARNING_CACHE_LIMIT = 1024
 
 
+def sweep_terminal_task_checkpoints(
+    *, apply: bool = False, offset: int = 0,
+) -> tuple[dict[str, int], list[dict[str, str]]]:
+    """Inspect one page of pending briefs; retire only proven terminal tasks.
+
+    The dry run returns identifiers and task statuses, never task titles. A failed
+    or partial read is unknown, not evidence that a hold can be closed.
+    """
+    counts = {"scanned": 0, "would_close": 0, "closed": 0, "unknown": 0}
+    candidates: list[dict[str, str]] = []
+    page = query_entities(
+        "checkpoint_brief",
+        snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
+        offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
+    )
+    if not isinstance(page, dict) or not isinstance(page.get("entities"), list):
+        counts["unknown"] += 1
+        return counts, candidates
+    rows = page["entities"]
+    total = page.get("total")
+    if (
+        not isinstance(total, int) or isinstance(total, bool)
+        or total < offset + len(rows) or (not rows and offset < total)
+        or (len(rows) < HELD_CHECKPOINT_SWEEP_PAGE_SIZE and offset + len(rows) < total)
+        or ("has_more" in page and page["has_more"] != (offset + len(rows) < total))
+    ):
+        counts["unknown"] += 1
+        return counts, candidates
+    for row in rows:
+        counts["scanned"] += 1
+        if not isinstance(row, dict):
+            counts["unknown"] += 1
+            continue
+        checkpoint_id = row.get("entity_id")
+        brief = _record_snapshot(row)
+        task_id = brief.get("task_entity_id") if isinstance(brief, dict) else None
+        if (
+            not isinstance(checkpoint_id, str) or not checkpoint_id
+            or not isinstance(task_id, str) or not task_id
+            or brief.get("status") != "awaiting_operator"
+        ):
+            counts["unknown"] += 1
+            continue
+        task_record = fetch_task_record(task_id)
+        task_snapshot = _record_snapshot(task_record)
+        status = task_snapshot.get("status") if isinstance(task_snapshot, dict) else None
+        if not isinstance(status, str) or not status:
+            counts["unknown"] += 1
+            continue
+        canonical = normalize_status(status)
+        if canonical not in {TaskStatus.DONE.value, TaskStatus.SUPERSEDED.value, TaskStatus.DECLINED.value}:
+            continue
+        candidate = {"checkpoint_id": checkpoint_id, "task_id": task_id, "task_status": status}
+        candidates.append(candidate)
+        if not apply:
+            counts["would_close"] += 1
+            continue
+        # A concurrent answer or task update must not be retired on stale data.
+        fresh_brief = fetch_checkpoint_record(checkpoint_id)
+        fresh_task = fetch_task_record(task_id)
+        fresh_snapshot = _record_snapshot(fresh_brief)
+        fresh_task_snapshot = _record_snapshot(fresh_task)
+        if (
+            not isinstance(fresh_snapshot, dict)
+            or fresh_snapshot.get("status") != "awaiting_operator"
+            or fresh_snapshot.get("task_entity_id") != task_id
+            or not isinstance(fresh_task_snapshot, dict)
+            or fresh_task_snapshot.get("status") != status
+        ):
+            counts["unknown"] += 1
+            continue
+        if supersede_checkpoint(
+            checkpoint_id, handler=DAEMON_NAME,
+            reason=f"task is terminal with status {status}",
+            record_reason=True,
+        ):
+            counts["closed"] += 1
+        else:
+            counts["unknown"] += 1
+    return counts, candidates
+
+
+def report_past_due_checkpoints(
+    *, offset: int = 0, now: datetime | None = None,
+) -> tuple[dict[str, int], list[dict[str, str]]]:
+    """Read one page of pending briefs and list overdue tasks for review."""
+    counts = {"scanned": 0, "past_due": 0, "unknown": 0}
+    overdue: list[dict[str, str]] = []
+    page = query_entities(
+        "checkpoint_brief",
+        snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
+        offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
+    )
+    if not isinstance(page, dict) or not isinstance(page.get("entities"), list):
+        counts["unknown"] += 1
+        return counts, overdue
+    rows = page["entities"]
+    total = page.get("total")
+    if (
+        not isinstance(total, int) or isinstance(total, bool)
+        or total < offset + len(rows) or (not rows and offset < total)
+        or (len(rows) < HELD_CHECKPOINT_SWEEP_PAGE_SIZE and offset + len(rows) < total)
+        or ("has_more" in page and page["has_more"] != (offset + len(rows) < total))
+    ):
+        counts["unknown"] += 1
+        return counts, overdue
+    today = (now or datetime.now(timezone.utc)).date()
+    for row in rows:
+        counts["scanned"] += 1
+        brief = _record_snapshot(row)
+        task_id = brief.get("task_entity_id") if isinstance(brief, dict) else None
+        checkpoint_id = row.get("entity_id") if isinstance(row, dict) else None
+        if not isinstance(task_id, str) or not task_id or not isinstance(checkpoint_id, str):
+            counts["unknown"] += 1
+            continue
+        task_record = fetch_task_record(task_id)
+        task_snapshot = _record_snapshot(task_record)
+        if not isinstance(task_snapshot, dict):
+            counts["unknown"] += 1
+            continue
+        due = task_snapshot.get("due_date")
+        if not isinstance(due, str) or not due:
+            continue
+        try:
+            due_date = datetime.fromisoformat(due.replace("Z", "+00:00")).date()
+        except ValueError:
+            counts["unknown"] += 1
+            continue
+        if due_date < today:
+            overdue.append({
+                "checkpoint_id": checkpoint_id, "task_id": task_id,
+                "task_title": str(task_snapshot.get("title") or ""),
+                "due_date": due, "task_status": str(task_snapshot.get("status") or ""),
+            })
+            counts["past_due"] += 1
+    return counts, overdue
+
+
 def _reconcile_missing_checkpoint(
     task_id: str, *, apply: bool, now: datetime | None = None,
     skip_reasons: dict[str, int] | None = None,
@@ -8444,12 +8582,22 @@ async def main() -> None:
         if cloud_only.skip_catch_up("held-checkpoint sweep", log):
             return
         offset = 0
+        terminal_offset = 0
         while True:
             try:
                 counts, offset = await asyncio.to_thread(
                     sweep_missing_gate_checkpoints, apply=True, offset=offset
                 )
                 log.info("[%s] held-checkpoint sweep counts=%s", DAEMON_NAME, counts)
+                terminal_counts, _ = await asyncio.to_thread(
+                    sweep_terminal_task_checkpoints, apply=True, offset=terminal_offset
+                )
+                terminal_offset = (
+                    terminal_offset + terminal_counts["scanned"]
+                    if terminal_counts["scanned"] >= HELD_CHECKPOINT_SWEEP_PAGE_SIZE
+                    else 0
+                )
+                log.info("[%s] terminal-checkpoint sweep counts=%s", DAEMON_NAME, terminal_counts)
             except Exception as exc:  # noqa: BLE001 — the SSE loop stays live
                 log.warning("[%s] held-checkpoint sweep failed: %s", DAEMON_NAME, type(exc).__name__)
             await asyncio.sleep(HELD_CHECKPOINT_SWEEP_INTERVAL_SECONDS)

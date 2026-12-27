@@ -44,7 +44,14 @@ import collections
 import itertools
 import json
 
-from apis import iter_held_task_ids, reissue_held_task_checkpoint, sweep_missing_gate_checkpoints
+from apis import (
+    HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
+    iter_held_task_ids,
+    reissue_held_task_checkpoint,
+    report_past_due_checkpoints,
+    sweep_missing_gate_checkpoints,
+    sweep_terminal_task_checkpoints,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -87,7 +94,38 @@ def main() -> int:
               "default is a dry run that writes nothing; "
               "exit 1 if any hold is unreconstructable, including in dry run"),
     )
+    parser.add_argument(
+        "--terminal-holds", action="store_true",
+        help="inspect pending briefs on terminal tasks; --apply retires proven matches",
+    )
+    parser.add_argument(
+        "--past-due-holds", action="store_true",
+        help="list pending briefs whose task due date passed; always read only",
+    )
     args = parser.parse_args()
+
+    if args.terminal_holds or args.past_due_holds:
+        if args.terminal_holds and args.past_due_holds:
+            parser.error("choose one hold report")
+        if args.task or args.limit is not None or args.gate_hold_only:
+            parser.error("hold reports cannot be combined with --task, --limit or --gate-hold-only")
+        if args.past_due_holds and args.apply:
+            parser.error("--past-due-holds is read only")
+        offset = 0
+        totals: collections.Counter[str] = collections.Counter()
+        while True:
+            if args.terminal_holds:
+                counts, rows = sweep_terminal_task_checkpoints(apply=args.apply, offset=offset)
+            else:
+                counts, rows = report_past_due_checkpoints(offset=offset)
+            totals.update(counts)
+            for row in rows:
+                print(json.dumps(row, sort_keys=True))
+            if counts["unknown"] or counts["scanned"] < HELD_CHECKPOINT_SWEEP_PAGE_SIZE:
+                break
+            offset += counts["scanned"]
+        print(json.dumps({"counts": dict(totals), "applied": args.apply}, sort_keys=True))
+        return 1 if totals["unknown"] else 0
 
     if args.gate_hold_only:
         if args.task or args.limit is not None:
