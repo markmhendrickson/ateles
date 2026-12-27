@@ -183,6 +183,98 @@ def test_aligned_authenticated_domain_approves():
     assert decide(reply={"auth_results": auth}).kind == "approve"
 
 
+@pytest.mark.parametrize("method", ["spf", "dkim"])
+@pytest.mark.parametrize("sender_domain,authenticated_domain", [
+    ("ss.test", "ß.test"),
+    ("s.test", "ſ.test"),
+])
+def test_unicode_casefold_is_not_domain_alignment(method, sender_domain, authenticated_domain):
+    sender = f"staff-a@{sender_domain}"
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": sender_domain, "dkim_domain": sender_domain}
+    auth[f"{method}_domain"] = authenticated_domain
+    binding = {"registered_addresses": {sender: {"approver_id": "staff-a", "display_name": "Staff A"}}}
+    result = decide(reply={"sender_address": sender, "auth_results": auth}, binding=binding)
+    assert result.kind == "refused_unauthenticated"
+
+
+@pytest.mark.parametrize("method", ["spf", "dkim"])
+@pytest.mark.parametrize("sender_domain,authenticated_domain", [
+    ("a.test", "ａ.test"),
+    ("I.test", "ı.test"),
+    ("i.test", "İ.test"),
+])
+def test_distinct_unicode_domains_do_not_align(method, sender_domain, authenticated_domain):
+    sender = f"staff-a@{sender_domain}"
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": sender_domain, "dkim_domain": sender_domain}
+    auth[f"{method}_domain"] = authenticated_domain
+    binding = {"registered_addresses": {sender: {"approver_id": "staff-a", "display_name": "Staff A"}}}
+    result = decide(reply={"sender_address": sender, "auth_results": auth}, binding=binding)
+    assert result.kind == "refused_unauthenticated"
+
+
+@pytest.mark.parametrize("method", ["spf", "dkim"])
+@pytest.mark.parametrize("authenticated_domain", ["EXAMPLE.TEST", "example.test."])
+def test_ascii_case_and_trailing_dot_align(method, authenticated_domain):
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    auth[f"{method}_domain"] = authenticated_domain
+    assert decide(reply={"auth_results": auth}).kind == "approve"
+
+
+def test_unicode_domain_aligns_with_its_ascii_idna_name():
+    sender = "staff-a@café.test"
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "xn--caf-dma.test", "dkim_domain": "xn--caf-dma.test"}
+    binding = {"registered_addresses": {
+        "staff-a@xn--caf-dma.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+    }}
+    assert decide(reply={"sender_address": sender, "auth_results": auth}, binding=binding).kind == "approve"
+
+
+@pytest.mark.parametrize("method", ["spf", "dkim"])
+@pytest.mark.parametrize("domain", ["bad_name.test", "a..test", "\ud800.test"])
+def test_nonconvertible_authenticated_domain_refuses(method, domain):
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    auth[f"{method}_domain"] = domain
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
+
+
+def test_nonconvertible_sender_domain_refuses_alignment():
+    sender = "staff-a@bad_name.test"
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "bad_name.test", "dkim_domain": "bad_name.test"}
+    binding = {"registered_addresses": {sender: {"approver_id": "staff-a", "display_name": "Staff A"}}}
+    result = decide(reply={"sender_address": sender, "auth_results": auth}, binding=binding)
+    assert result.kind == "refused_unauthenticated"
+
+
+def test_registered_address_domain_uses_ascii_case_and_trailing_dot():
+    sender = "staff-a@EXAMPLE.TEST."
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": "example.test", "dkim_domain": "example.test"}
+    assert decide(reply={"sender_address": sender, "auth_results": auth}).kind == "approve"
+
+
+def test_ambiguous_registered_address_domain_refuses():
+    binding = {"registered_addresses": {
+        "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+        "staff-a@EXAMPLE.TEST.": {"approver_id": "staff-a", "display_name": "Staff A"},
+    }}
+    assert decide(binding=binding).kind == "refused_not_approver"
+
+
+@pytest.mark.parametrize("bad_address", ["staff-b@bad_name.test", "staff-b@a..test", 17])
+def test_malformed_registered_address_row_refuses(bad_address):
+    binding = {"registered_addresses": {
+        "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+        bad_address: {"approver_id": "staff-b", "display_name": "Staff B"},
+    }}
+    assert decide(binding=binding).kind == "refused_not_approver"
+
+
 @pytest.mark.parametrize("spf,dkim", [("pass", "none"), ("none", "pass")])
 def test_single_aligned_authentication_method_refuses_without_dmarc(spf, dkim):
     auth = {"dmarc": "none", "spf": spf, "dkim": dkim,

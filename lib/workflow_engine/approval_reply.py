@@ -85,11 +85,54 @@ def _valid_vocabulary(vocabulary: Any) -> bool:
 def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -> bool:
     if not isinstance(sender_address, str) or sender_address.count("@") != 1:
         return False
-    sender_domain = sender_address.rsplit("@", 1)[1]
+    sender_domain = _canonical_domain(sender_address.rsplit("@", 1)[1])
     authenticated_domain = auth.get(method + "_domain")
-    return (auth.get(method) == "pass" and bool(sender_domain)
-            and isinstance(authenticated_domain, str) and bool(authenticated_domain)
-            and authenticated_domain.casefold() == sender_domain.casefold())
+    return (auth.get(method) == "pass" and sender_domain is not None
+            and _canonical_domain(authenticated_domain) == sender_domain)
+
+
+def _canonical_domain(domain: Any) -> str | None:
+    if not isinstance(domain, str):
+        return None
+    name = domain.removesuffix(".")
+    if not name:
+        return None
+    try:
+        ascii_name = name.encode("idna").decode("ascii")
+        decoded_name = ascii_name.encode("ascii").decode("idna")
+    except UnicodeError:
+        return None
+    # The standard codec applies compatibility mappings. Reject lossy mappings
+    # so distinct names (such as sharp s and ss) cannot share an identity.
+    ascii_lower = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    if (not name.isascii()
+            and unicodedata.normalize("NFC", decoded_name).translate(ascii_lower) !=
+            unicodedata.normalize("NFC", name).translate(ascii_lower)):
+        return None
+    canonical = ascii_name.translate(ascii_lower)
+    if re.fullmatch(r"[a-z0-9.-]+", canonical) is None:
+        return None
+    return canonical
+
+
+def _registered_approver(addresses: Any, sender_address: str) -> Any:
+    if not isinstance(addresses, Mapping):
+        return None
+    local, domain = sender_address.rsplit("@", 1)
+    sender_domain = _canonical_domain(domain)
+    if sender_domain is None:
+        return None
+    matches = []
+    for address, approver in addresses.items():
+        if not isinstance(address, str) or address.count("@") != 1:
+            return None
+        registered_local, registered_domain = address.rsplit("@", 1)
+        canonical_registered = _canonical_domain(registered_domain)
+        if not registered_local or canonical_registered is None:
+            return None
+        if registered_local == local and canonical_registered == sender_domain:
+            matches.append(approver)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _valid_sender_address(sender_address: Any) -> bool:
@@ -129,7 +172,7 @@ def interpret_approval_reply(
         return ApprovalReplyResult("refused_not_approver")
     addresses = binding.get("registered_addresses")
     allowed = binding.get("resolve_allowed")
-    approver = addresses.get(sender_address) if isinstance(addresses, Mapping) else None
+    approver = _registered_approver(addresses, sender_address)
     approver_id = approver.get("approver_id") if isinstance(approver, Mapping) else None
     name = approver.get("display_name") if isinstance(approver, Mapping) else None
     if (not isinstance(approver_id, str) or not approver_id
