@@ -43,6 +43,7 @@ import base64
 import contextlib
 import copy
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -3480,6 +3481,18 @@ LOGIN_REVIEW_YIELD_MAX_SECONDS = 60.0
 DEPLOY_DRAIN_MAX_SECONDS = 90 * 60
 
 
+@functools.cache
+def _deploy_drain_maximum(value: str) -> float:
+    try:
+        maximum = float(value)
+    except (ValueError, OverflowError):
+        maximum = math.nan
+    if not math.isfinite(maximum) or maximum <= 0:
+        log.warning("[fly] invalid APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS %r; using default", value)
+        return DEPLOY_DRAIN_MAX_SECONDS
+    return maximum
+
+
 def _deploy_drain_active(ledger_path: Path, now: float) -> bool:
     """An expired or unreadable drain does not hold Fly admission."""
     path = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
@@ -3487,13 +3500,11 @@ def _deploy_drain_active(ledger_path: Path, now: float) -> bool:
         row = json.loads(path.read_text(encoding="utf-8"))
         written = row["written_at"]
         target = row["target"]
-        try:
-            maximum = float(os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS",
-                                           DEPLOY_DRAIN_MAX_SECONDS))
-            if not math.isfinite(maximum) or maximum <= 0:
-                maximum = DEPLOY_DRAIN_MAX_SECONDS
-        except (ValueError, OverflowError):
+        value = os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS")
+        if value is None:
             maximum = DEPLOY_DRAIN_MAX_SECONDS
+        else:
+            maximum = _deploy_drain_maximum(value)
         return (isinstance(written, (int, float)) and not isinstance(written, bool)
                 and math.isfinite(written)
                 and 0 <= now - written < maximum

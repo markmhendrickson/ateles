@@ -3276,7 +3276,7 @@ def test_login_admission_without_ledger_path_and_with_real_drain_marker(
     async def go():
         _, lock = await fly_runner._first_free_login(
             "codex", ("machine",), tmp_path / "pathless", 0.2,
-            ledger=pathless, run_id="pathless", clock=lambda: 1000)
+            review=False, ledger=pathless, run_id="pathless", clock=lambda: 1000)
         assert attempts == ["pathless"]
         lock.release()
 
@@ -3284,12 +3284,50 @@ def test_login_admission_without_ledger_path_and_with_real_drain_marker(
         with pytest.raises(asyncio.TimeoutError):
             await fly_runner._first_free_login(
                 "codex", ("machine",), tmp_path / "real", 0.03,
-                ledger=real, run_id="real", clock=lambda: 1000,
+                review=False, ledger=real, run_id="real", clock=lambda: 1000,
                 wait_report=report)
 
     asyncio.run(go())
     assert attempts == ["pathless"]
     assert reports == ["waiting for a deploy to drain"]
+
+
+@pytest.mark.parametrize("setting,expected_cap,invalid", [
+    (None, fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("17", 17, False),
+    (str(float(fly_runner.DEPLOY_DRAIN_MAX_SECONDS)),
+     fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("-1", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("0", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("not-a-number", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("inf", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("nan", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+])
+def test_deploy_drain_cap_setting_is_bounded_and_invalid_value_is_logged_once(
+    monkeypatch, tmp_path, caplog, setting, expected_cap, invalid,
+):
+    fly_runner._deploy_drain_maximum.cache_clear()
+    name = "APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS"
+    if setting is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, setting)
+    ledger_path = tmp_path / "queue.json"
+    marker = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+
+    assert math.isfinite(expected_cap) and expected_cap > 0
+    with caplog.at_level(logging.WARNING, logger="apis.fly_runner"):
+        assert fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap - 1)
+    assert not fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap)
+    warnings = [record.getMessage() for record in caplog.records
+                if name in record.getMessage()]
+    if invalid:
+        assert len(warnings) == 1
+        assert repr(setting) in warnings[0]
+    else:
+        assert warnings == []
 
 
 def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
