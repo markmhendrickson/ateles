@@ -423,7 +423,9 @@ def test_past_due_report_never_closes_a_hold(monkeypatch):
 
 def test_terminal_retirement_records_reason_before_status(monkeypatch):
     record = {
-        "entity_id": "ent_hold", "entity_type": "checkpoint_brief", "entity_version": "v1",
+        "entity_id": "ent_hold",
+        "entity_type": "checkpoint_brief",  # vocab-ok: existing persisted checkpoint wire type
+        "entity_version": "v1",
         "snapshot": {"status": "awaiting_operator", "reason": "gate hold"},
     }
     monkeypatch.setattr(gating, "fetch_checkpoint_record", lambda _id: record)
@@ -457,7 +459,9 @@ def test_terminal_retirement_records_reason_before_status(monkeypatch):
 
 def test_terminal_retirement_refuses_unmaterialized_reason(monkeypatch):
     record = {
-        "entity_id": "ent_hold", "entity_type": "checkpoint_brief", "entity_version": "v1",
+        "entity_id": "ent_hold",
+        "entity_type": "checkpoint_brief",  # vocab-ok: existing persisted checkpoint wire type
+        "entity_version": "v1",
         "snapshot": {"status": "awaiting_operator", "reason": "gate hold"},
     }
     monkeypatch.setattr(gating, "fetch_checkpoint_record", lambda _id: record)
