@@ -279,65 +279,86 @@ def test_large_script_scan_is_linear(tmp_path):
         assert time.monotonic() - started < 1.0
 
 
-def _main_segments(command):
-    """Frozen main splitter: continuations, quotes and shell separators only."""
-    command = re.sub(r"\\\\[ \t]*\n", " ", command)
-    start = 0
-    quote = None
-    escaped = False
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif char in {"'", '"'}:
-            if quote is None:
-                quote = char
-            elif quote == char:
-                quote = None
-        elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
-            yield command[start:index]
-            if command[index:index + 2] == "&&":
-                index += 1
-            start = index + 1
-        index += 1
-    yield command[start:]
-
-
 def _main_refuses(command):
-    sep = r"[\s\[\],'\"]+"
+    # Frozen from main commit 51c27ba65ed88ad4c005d59b33db0cc5ca58ae3f.
     patterns = [
-        rf"\bgws{sep}gmail{sep}users{sep}drafts{sep}(?:update|delete|send)\b",
-        rf"\bgws{sep}gmail{sep}users{sep}messages{sep}send\b",
-        rf"\bgws{sep}gmail{sep}\+(?:send|reply-all|reply|forward)\b",
+        r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bupdate\b",
+        r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bsend\b",
+        r"\bgws\b.*\bgmail\b.*\busers\b.*\bmessages\b.*\bsend\b",
+        r"\bgws\b.*\bgmail\b.*\+(send|reply-all|reply|forward)\b",
     ]
+    segment_split = re.compile(r"&&|[;\n|]")
     text_leaders = re.compile(r"^(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg|gh\s+(?:pr|issue|release))\b")
     override = re.compile(r"^(?:env\s+)?ATELES_ALLOW_GMAIL_SEND=1\b")
-    for segment in _main_segments(command):
+    for segment in segment_split.split(re.sub(r"\\[ \t]*\n", " ", command)):
         normalized = " ".join(segment.split())
-        if text_leaders.match(normalized) or override.match(normalized):
+        if not normalized or text_leaders.match(normalized):
             continue
-        if any(re.search(pattern, normalized) for pattern in patterns):
-            return True
+        for pattern in patterns:
+            if re.search(pattern, normalized):
+                if override.match(normalized):
+                    break
+                return True
     return False
 
 
 def test_main_refusals_are_monotonic():
-    commands = [
-        f"bash <<EOF\n{U} messages {SEND}\nEOF",
+    calls = [
+        f"{U} drafts {SEND} --params x",
+        f"gws --format json gmail users drafts {SEND} --params x",
+        f"gws gmail --format json users drafts {SEND} --params x",
+        f"{U} drafts --format json {SEND} --params x",
+        f"{U} messages --format json {SEND} --params x",
+        f"{U} drafts --params x {SEND}",
+        f"{G} --dry-run=false +{SEND}",
+        f"{U} drafts \\{SEND}",
+        f"{U} drafts $UNSET {SEND}",
+        f"{U} drafts --format json update",
+    ]
+    contexts = [
+        lambda call: call,
+        lambda call: f"echo a; {call}",
+        lambda call: f'echo "$(true; {call})"',
+        lambda call: f'echo "$(true && {call})"',
+        lambda call: f'echo "$(true | {call})"',
+        lambda call: f'echo "$(true\n{call})"',
+        lambda call: f'git commit -m "$(true; {call})"',
+        lambda call: f"echo it's; {call}",
+        lambda call: f"bash -c 'true; {call}'",
+        lambda call: f"bash <<EOF\n{call}\nEOF",
+        lambda call: f"echo it's; bash <<EOF\n{call}\nEOF",
+    ]
+    commands = [context(call) for call in calls for context in contexts]
+    commands.extend([
         f"sh -s <<EOF\n{U} drafts {SEND}\nEOF",
         f"python3 - <<EOF\n{U} drafts update\nEOF",
-        f'echo "a << b"\n{U} messages {SEND}',
-        f"echo $((1 << n))\n{U} drafts delete",
         f"cat <<< word\n{U} drafts {SEND}",
-        f"echo ok && {U} messages {SEND}",
         f"{OVR} echo ok && {U} drafts update",
-    ]
+    ])
     for command in commands:
-        assert _main_refuses(command), command
-        assert run(command) == 2, command
+        if _main_refuses(command):
+            assert run(command) == 2, command
+
+
+def test_rest_delete_request_method(tmp_path):
+    script = tmp_path / "action.py"
+    path = "https://gmail.googleapis.com/gmail/v1/users/me/drafts/synthetic"
+    for source in (
+        f'urllib.request.Request("{path}", method="DELETE")',
+        f'urllib.request.Request(method="DELETE", url="{path}")',
+    ):
+        script.write_text(source)
+        assert run("python3 action.py", cwd=tmp_path) == 2
+    script.write_text(f'urllib.request.Request("{path}", method="GET")')
+    assert run("python3 action.py", cwd=tmp_path) == 0
+
+
+def test_command_check_scales_on_long_lines():
+    repeated = "gws gmail users drafts "
+    for command in (repeated * 105, (repeated * 50000)[:1024 * 1024]):
+        started = time.monotonic()
+        assert run(command) == 0
+        assert time.monotonic() - started < 1.0
 
 
 def test_helper_calls_in_scripts(tmp_path):

@@ -34,9 +34,8 @@ Explicitly NOT covered (allowed):
   - All Gmail reads (`+read`, `messages list`, `messages get`, `threads get`).
   - Every non-Gmail `gws` service (calendar, drive, sheets, ...).
 
-Compound commands (`&&`, `;`, `|`, newlines) are split into segments and
-evaluated independently, so a send hidden after an innocuous first segment is
-still caught.
+The original command check splits on `&&`, `;`, `|`, and newlines even inside
+quotes, then checks every segment. Script launches get an additional inspection.
 
 Approval flow: when the operator HAS approved this specific message in chat,
 prefix ATELES_ALLOW_GMAIL_SEND=1 to that one invocation, e.g.
@@ -69,10 +68,10 @@ from _session_integrity import read_hook_input  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
-# Match only consecutive words of one invocation. The bounded separator also
-# accepts quoted argv lists; it cannot search across unrelated script text.
+# Script inspection matches only consecutive words of one invocation. The
+# command check below retains main's broader word-order matching.
 SEP = r"[\s\[\],'\"]+"
-SENDING_PATTERNS = [
+SCRIPT_PATTERNS = [
     (
         re.compile(rf"\bgws{SEP}gmail{SEP}users{SEP}drafts{SEP}update\b"),
         "drafts update",
@@ -103,6 +102,31 @@ SENDING_PATTERNS = [
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
 ]
+
+# Main's command patterns match these words in order, even when options or
+# other text appear between them. Searching one word at a time avoids the
+# pathological backtracking of chained `.*` on long commands.
+COMMAND_WORDS = [
+    (("gws", "gmail", "users", "drafts", "update"), "drafts update"),
+    (("gws", "gmail", "users", "drafts", "delete"), "drafts delete"),
+    (("gws", "gmail", "users", "drafts", "send"), "drafts send"),
+    (("gws", "gmail", "users", "messages", "send"), "messages send"),
+    (("gws", "gmail", "+"), "gmail helper send"),
+]
+WORD = {word: re.compile(rf"\b{word}\b") for words, _ in COMMAND_WORDS for word in words if word != "+"}
+WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
+COMMAND_EXPLANATIONS = {label: why for _, label, why in SCRIPT_PATTERNS}
+SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
+
+
+def in_order(text: str, words: tuple[str, ...]) -> bool:
+    at = 0
+    for word in words:
+        found = WORD[word].search(text, at)
+        if not found:
+            return False
+        at = found.end()
+    return True
 
 # Commands that merely CARRY the pattern as text rather than invoking it: a
 # commit message documenting the hazard, a grep for it. Matching those blocks
@@ -217,8 +241,23 @@ def _join_line_continuations(command: str) -> str:
     return re.sub(r"\\[ \t]*\n", " ", command)
 
 
+def _command_hit(command: str):
+    """Apply main's command gate before inspecting any script launches."""
+    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+        normalized = " ".join(segment.split())
+        if not normalized or TEXT_BEARING_LEADERS.match(normalized):
+            continue
+        for words, label in COMMAND_WORDS:
+            if in_order(normalized, words):
+                if OVERRIDE_PREFIX.match(normalized):
+                    log(f"inline override prefixes this {label}; allowing")
+                    break
+                return label, COMMAND_EXPLANATIONS[label]
+    return None
+
+
 def _segments(command: str):
-    """Split shell separators with the original command gate rules."""
+    """Split shell separators to locate script launches."""
     command = _join_line_continuations(command)
     start = 0
     quote = None
@@ -325,17 +364,20 @@ def _script_hit(source: str):
         return "script override assignment", "A script cannot set its own send approval override."
     if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):
         return "Gmail helper call", "This script can send mail or delete a draft."
-    for pattern, label, why in SENDING_PATTERNS:
+    for pattern, label, why in SCRIPT_PATTERNS:
         if pattern.search(active_lines):
             return label, why
     for match in REST_ACTION.finditer(active_lines):
         route = match.group().lower()
-        call_start = active_lines.rfind("requests.", max(0, match.start() - 500), match.start())
+        call_starts = list(re.finditer(
+            r"(?:requests\.\w+|urllib\.request\.Request|Request)\s*\(",
+            active_lines[max(0, match.start() - 500):match.start()], re.IGNORECASE,
+        ))
+        call_start = max(0, match.start() - 500) + call_starts[-1].start() if call_starts else -1
         call_end = active_lines.find(")", match.end())
         call = active_lines[call_start:call_end + 1] if call_start >= 0 and call_end >= 0 else ""
         if route.endswith("/send") or re.match(r"requests\.delete\s*\(", call, re.IGNORECASE) or (
-            re.match(r"requests\.request\s*\(", call, re.IGNORECASE)
-            and re.search(r"(?:\bmethod\s*=\s*|\(\s*)['\"]DELETE['\"]", call, re.IGNORECASE)
+            call and re.search(r"(?:\bmethod\s*=\s*|\(\s*)['\"]DELETE['\"]", call, re.IGNORECASE)
         ):
             return "Gmail REST action", "This script can send mail or delete a draft."
     if CLIENT_ACTION.search(active_lines):
@@ -352,24 +394,15 @@ def find_sending_call(command: str, cwd: Path | None = None):
     `ATELES_ALLOW_GMAIL_SEND=1 echo ok && gws gmail ... send` would smuggle a
     send past the gate.
     """
+    command_hit = _command_hit(command)
+    if command_hit:
+        return command_hit
     cwd = cwd or Path.cwd()
-    # A comment apostrophe can leave the baseline quote tracker open. This
-    # additive check still catches a literal command on the following line.
-    for line in command.splitlines()[1:]:
-        normalized_line = " ".join(line.split())
-        if not OVERRIDE_PREFIX.match(normalized_line):
-            for pattern, label, why in SENDING_PATTERNS:
-                if pattern.search(normalized_line) and not TEXT_BEARING_LEADERS.match(normalized_line):
-                    return label, why
     for segment in _segments(command):
         normalized = " ".join(segment.split())
         if not normalized:
             continue
-        # A segment led by git-commit/echo/grep/etc. carries the pattern as
-        # TEXT (a commit message, a search, a heredoc) and invokes nothing.
-        # This is not a bypass: the leader must be the first token, so a real
-        # invocation cannot hide behind it — `echo x && gws ... ` splits into
-        # two segments and the sending one is still judged on its own.
+        # Script inspection keeps the text-bearing allowance for this segment.
         if TEXT_BEARING_LEADERS.match(normalized):
             continue
         cd_match = re.fullmatch(r"\s*cd\s+(.+?)\s*", segment)
@@ -379,13 +412,7 @@ def find_sending_call(command: str, cwd: Path | None = None):
             except (ValueError, IndexError):
                 pass
             continue
-        for pattern, label, why in SENDING_PATTERNS:
-            if pattern.search(normalized):
-                if OVERRIDE_PREFIX.match(normalized):
-                    log(f"inline override prefixes this {label}; allowing")
-                    break
-                return label, why
-        # Additive script inspection runs after the original command patterns.
+        # Additive script inspection runs after the complete command check.
         # Candidate launches may be nested inside shell grouping or control flow.
         candidates = [segment]
         candidates.extend(segment[match.start():] for match in SCRIPT_LAUNCH.finditer(segment))
