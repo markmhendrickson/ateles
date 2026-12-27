@@ -32,7 +32,7 @@ def normalize_role(value: str) -> str:
 
 
 def read_assigned_role(session_id: str) -> str | None:
-    """Return None only when this session has no valid matching role record."""
+    """Return None only when this session has no role record."""
     path = si.state_path(session_id + "-role")
     try:
         if not path.exists() and not path.is_symlink():
@@ -43,7 +43,7 @@ def read_assigned_role(session_id: str) -> str | None:
         if not isinstance(record, dict):
             raise ValueError("role record is not an object")
         if record.get("session_id") != session_id:
-            return None
+            raise ValueError("role record session differs")
         role = record.get("role")
         identifier = record.get("record")
         if (not isinstance(role, str) or not role.strip() or len(role) > 600
@@ -122,8 +122,9 @@ def read_reference(identifier: str, base: str, bearer: str) -> dict:
 
 
 def _has_blocker(value: str) -> bool:
-    return any(not (char.isspace() or unicodedata.category(char).startswith("Z")
-                    or unicodedata.category(char) in {"Cc", "Cf"}) for char in value)
+    blank_symbols = {"\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"}
+    return any(unicodedata.category(char)[0] in "LNPS" and char not in blank_symbols
+               for char in value)
 
 
 def _movable(row: dict, owner: str, base: str, bearer: str) -> bool:
@@ -180,21 +181,45 @@ def _credentials_valid(base: str, bearer: str) -> bool:
             and not parsed.fragment)
 
 
+def _unknown_role() -> int:
+    return _block(
+        "Owned task state is unknown: task read could not be made "
+        "because the role record is unreadable or invalid."
+    )
+
+
+def _unknown_event() -> int:
+    try:
+        has_role_record = any(path.name.endswith("-role.json")
+                              for path in si.state_dir().iterdir())
+    except Exception:  # noqa: BLE001 — absence cannot be established
+        has_role_record = True
+    if has_role_record:
+        return _block(
+            "Owned task state is unknown: task read could not be made "
+            "because the session ID is unavailable or the event is unreadable."
+        )
+    sys.stderr.write("Stop gate warning: session ID unavailable; no role records found.\n")
+    return 0
+
+
 def main() -> int:
     try:
         event = read_hook_input()
-        if event.get("stop_hook_active") is True:
-            return 0
-        session_id = event.get("session_id")
-        if not isinstance(session_id, str) or not session_id:
-            return 0
-        try:
-            role = read_assigned_role(session_id)
-        except ValueError:
-            return _block(
-                "Owned task state is unknown: task read could not be made "
-                "because the role record is unreadable or invalid."
-            )
+    except Exception:  # noqa: BLE001 — event cannot identify the session
+        return _unknown_event()
+    if not isinstance(event, dict):
+        return _unknown_event()
+    if event.get("stop_hook_active") is True:
+        return 0
+    session_id = event.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        return _unknown_event()
+    try:
+        role = read_assigned_role(session_id)
+    except Exception:  # noqa: BLE001 — role lookup cannot establish absence
+        return _unknown_role()
+    try:
         if role is None or role in _EXEMPT_ROLES or not role.endswith(GATED_ROLE_SUFFIXES):
             return 0
         try:
@@ -219,8 +244,11 @@ def main() -> int:
                 "Owned task state is unknown: task read could not be made "
                 "because Neotoma is unreachable or the task response is unreadable or incomplete."
             )
-    except Exception:  # noqa: BLE001 — unexpected hook errors stay fail-open
-        return 0
+    except Exception:  # noqa: BLE001 — role was found, so unknown stays closed
+        return _block(
+            "Owned task state is unknown: task read could not be made "
+            "because Neotoma is unreachable or the task response is unreadable or incomplete."
+        )
 
 
 if __name__ == "__main__":

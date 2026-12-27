@@ -99,6 +99,64 @@ class IdleStopGateTests(unittest.TestCase):
         self.assertIn("task read could not be made", reason)
         self.assertEqual(self.run_gate([task()], event={"stop_hook_active": True})[0], 0)
 
+    def test_mismatched_role_record_is_unknown(self):
+        path = si.state_path("session-one-role")
+        record = json.loads(path.read_text())
+        record["session_id"] = "another-session"
+        path.write_text(json.dumps(record))
+        code, seen, reason = self.run_gate([task()])
+        self.assertEqual((code, seen), (2, []))
+        self.assertIn("unknown", reason)
+        self.assertEqual(self.run_gate([task()], event={"stop_hook_active": True})[0], 0)
+
+    def test_unexpected_role_read_error_is_unknown(self):
+        with patch.object(gate, "read_assigned_role", side_effect=RuntimeError("read failed")):
+            code, seen, reason = self.run_gate([task()])
+            self.assertEqual((code, seen), (2, []))
+            self.assertIn("unknown", reason)
+            self.assertEqual(self.run_gate([task()], event={"stop_hook_active": True})[0], 0)
+
+    def test_missing_session_id_uses_checkout_role_records(self):
+        for session_id in (None, "", 42):
+            with self.subTest(session_id=session_id):
+                code, seen, reason = self.run_gate([task()], event={"session_id": session_id})
+                self.assertEqual((code, seen), (2, []))
+                self.assertIn("unknown", reason)
+                self.assertEqual(self.run_gate([task()], event={
+                    "session_id": session_id, "stop_hook_active": True,
+                })[0], 0)
+        si.state_path("session-one-role").unlink()
+        self.assertEqual(self.run_gate([task()], event={"session_id": None})[:2], (0, []))
+
+    def test_event_read_error_uses_checkout_role_records(self):
+        with patch.object(gate, "read_hook_input", side_effect=RuntimeError("bad event")), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(), 2)
+        si.state_path("session-one-role").unlink()
+        with patch.object(gate, "read_hook_input", side_effect=RuntimeError("bad event")), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(), 0)
+
+    def test_missing_session_without_role_records_warns_once(self):
+        si.state_path("session-one-role").unlink()
+        stderr = io.StringIO()
+        with patch.object(gate, "read_hook_input", return_value={}), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            self.assertEqual(gate.main(), 0)
+        self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+        self.assertIn("no role records found", stderr.getvalue())
+
+    def test_unreadable_role_record_directory_is_unknown(self):
+        with patch.object(si, "state_dir", side_effect=OSError("unreadable")), \
+             patch.object(gate, "read_hook_input", return_value={}), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(), 2)
+
+    def test_non_object_event_is_unknown_when_role_records_exist(self):
+        with patch.object(gate, "read_hook_input", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(), 2)
+
     def test_missing_and_malformed_credentials_block_once(self):
         for credentials in (("", ""), ("https://example.test", "\n"),
                             ("not-a-url", "opaque"), ("https://[", "opaque")):
@@ -119,6 +177,18 @@ class IdleStopGateTests(unittest.TestCase):
 
     def test_invisible_only_blocker_still_blocks(self):
         self.assertEqual(self.run_gate([task(blocked_reason="\u200b\u2060\n\u00a0")])[0], 2)
+
+    def test_blocker_requires_visible_character(self):
+        for value in ("\u0301", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0",
+                      "\u200b\u2060"):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(self.run_gate([task(blocked_reason=value)])[0], 2)
+                self.assertEqual(self.run_gate([task(blocked_reason=value)], event={
+                    "stop_hook_active": True,
+                })[0], 0)
+        for value in ("café", "مرحبا", "नमस्ते", "😀"):
+            with self.subTest(value=value):
+                self.assertEqual(self.run_gate([task(blocked_reason=value)])[0], 0)
 
     def test_unknown_task_read_blocks_and_retry_allows(self):
         code, _, reason = self.run_gate(OSError("offline"))
@@ -200,6 +270,54 @@ class IdleStopGateTests(unittest.TestCase):
         with patch.object(gate.urllib.request, "build_opener", return_value=Opener()):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 gate.query_owned_tasks("Payments lead session", "https://example.test", "opaque")
+
+    def test_bad_pages_are_unknown_through_main(self):
+        first_rows = [task(blocked_reason="held") for _ in range(25)]
+        for index, row in enumerate(first_rows):
+            row["entity_id"] = f"ent_task{index}"
+        final_row = task(blocked_reason="held")
+        final_row["entity_id"] = "ent_task25"
+        first = {"entities": first_rows, "total": 26, "offset": 0}
+        cases = {
+            "repeated id": [first, {"entities": [first_rows[0]], "total": 26, "offset": 25}],
+            "changing total": [first, {"entities": [final_row], "total": 27, "offset": 25}],
+            "total over limit": [{"entities": [], "total": 101, "offset": 0}],
+            "missing second offset": [first, {"entities": [final_row], "total": 26}],
+            "wrong second offset": [first, {"entities": [final_row], "total": 26, "offset": 24}],
+        }
+        for name, pages in cases.items():
+            with self.subTest(name=name):
+                with patch.object(gate, "_read_json", side_effect=pages), \
+                     patch.object(gate, "query_owned_tasks", wraps=gate.query_owned_tasks):
+                    code, _, reason = self.run_gate_with_real_query()
+                    self.assertEqual(code, 2)
+                    self.assertIn("unknown", reason)
+                    self.assertEqual(self.run_gate_with_real_query(
+                        event={"stop_hook_active": True})[0], 0)
+
+    def run_gate_with_real_query(self, *, event=None):
+        out = io.StringIO()
+        with patch.object(gate, "read_hook_input", return_value={
+            "session_id": "session-one", **(event or {}),
+        }), patch.object(gate, "neotoma_credentials", return_value=(
+            "https://example.test", "opaque",
+        )), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main()
+        return code, None, json.loads(out.getvalue())["reason"] if out.getvalue() else ""
+
+    def test_invalid_task_values_are_unknown_through_main(self):
+        for name, row in (
+            ("status", task(status="unrecognized")),
+            ("blocker", task(blocked_reason=7)),
+            ("card", task(decision_request="ent_card1")),
+        ):
+            with self.subTest(name=name):
+                references = {"ent_card1": ValueError("unreadable card")}
+                code, _, reason = self.run_gate([row], references=references)
+                self.assertEqual(code, 2)
+                self.assertIn("unknown", reason)
+                self.assertEqual(self.run_gate([row], references=references,
+                                               event={"stop_hook_active": True})[0], 0)
 
 
 if __name__ == "__main__":
