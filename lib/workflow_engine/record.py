@@ -410,8 +410,17 @@ class FakeRecordClient:
         if edge.task_id != task_id or edge.expires_at <= edge.claimed_at or self._leases.get(task_id) is not expected:
             return False
         if new_claim:
+            if expected is not None and expected.task_id != task_id:
+                return False
             return edge.returned_at is None and (
-                expected is None or expected.returned_at is not None or expected.expires_at <= edge.claimed_at
+                expected is None
+                or (
+                    edge.claimed_at >= expected.claimed_at
+                    and (
+                        (expected.returned_at is not None and expected.returned_at <= edge.claimed_at)
+                        or expected.expires_at <= edge.claimed_at
+                    )
+                )
             )
         if expected is None or not isinstance(at, datetime):
             return False

@@ -57,6 +57,60 @@ def test_reclaim_by_current_holder_is_idempotent():
     assert client.lease_write_count == writes
 
 
+def test_future_return_does_not_make_lease_returned_yet():
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    assert return_lease(client, writer(client), "task-1", "mine", NOW + timedelta(minutes=2))
+
+    assert read_state(client, "task-1", NOW + timedelta(minutes=1)).state == "held"
+    assert claim(client, writer(client), "task-1", "other", NOW + timedelta(minutes=1), TTL).status is LeaseStatus.OTHER_HOLDER
+    assert client.lease_write_count == 2
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+def test_direct_sink_rejects_claim_before_prior_return(surface):
+    client = record()
+    assert claim(client, writer(client), "task-1", "mine", NOW, TTL)
+    assert return_lease(client, writer(client), "task-1", "mine", NOW + timedelta(minutes=2))
+    before = client.read_lease("task-1")
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", "other", NOW + timedelta(minutes=1), NOW + timedelta(minutes=1) + TTL)
+
+    assert not sink.compare_and_write_lease("task-1", before, edge, new_claim=True)
+    assert client.read_lease("task-1") is before
+    assert client.lease_write_count == 2
+
+
+@pytest.mark.parametrize("operation", ["claim", "renew", "return"])
+def test_wrong_task_lease_cannot_authorize_runner(operation):
+    client = record()
+    edge = LeaseEdge("task-2", "mine", NOW, NOW + TTL)
+    client._leases["task-1"] = edge
+
+    with pytest.raises(RuntimeError):
+        read_state(client, "task-1", NOW)
+    result = {
+        "claim": lambda: claim(client, writer(client), "task-1", "mine", NOW, TTL),
+        "renew": lambda: renew(client, writer(client), "task-1", "mine", NOW, TTL),
+        "return": lambda: return_lease(client, writer(client), "task-1", "mine", NOW),
+    }[operation]()
+    assert result.status is LeaseStatus.UNREADABLE_LEASE
+    assert client.lease_write_count == 0
+
+
+@pytest.mark.parametrize("surface", ["fake", "wrapper"])
+def test_direct_sink_rejects_expected_edge_for_other_task(surface):
+    client = record()
+    expected = LeaseEdge("task-2", "mine", NOW, NOW + TTL, NOW + timedelta(minutes=2))
+    client._leases["task-1"] = expected
+    sink = client if surface == "fake" else writer(client)
+    edge = LeaseEdge("task-1", "other", NOW + timedelta(minutes=3), NOW + timedelta(minutes=3) + TTL)
+
+    assert not sink.compare_and_write_lease("task-1", expected, edge, new_claim=True)
+    assert client.read_lease("task-1") is expected
+    assert client.lease_write_count == 0
+
+
 def test_wrapper_contains_last_writer_wins_mutant_wm5_wm6():
     class LastWriterWins(FakeRecordClient):
         def compare_and_write_lease(self, task_id, expected, edge, *, new_claim=False, at=None):

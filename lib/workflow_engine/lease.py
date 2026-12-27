@@ -89,7 +89,9 @@ def read_state(record: FakeRecordClient, task_id: str, now: datetime) -> LeaseSt
         return None
     if edge is UNKNOWN:
         raise RuntimeError("lease read is unknown")
-    if edge.returned_at is not None:
+    if edge.task_id != task_id:
+        raise RuntimeError("lease task does not match requested task")
+    if edge.returned_at is not None and edge.returned_at <= now:
         state = "returned"
     elif edge.expires_at <= now:
         state = "lapsed"
