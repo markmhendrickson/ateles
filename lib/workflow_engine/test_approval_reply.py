@@ -69,6 +69,18 @@ def test_text_decision(text, kind, reason, corrected):
     assert result.resolved_by_name == ("Staff A" if kind in {"approve", "reject", "correct"} else None)
 
 
+@pytest.mark.parametrize("action,text,expected", [
+    ("reject", "E\u0301DIT replacement", "replacement"),
+    ("correct", "E\u0301DIT replacement", "replacement"),
+])
+def test_text_decision_decomposed_supplied_word(action, text, expected):
+    words = {"approve": ["SEND"], "reject": ["NO"], "correct": ["CORREGIR"]}
+    words[action] = ["\u00c9DIT"]
+    result = decide(vocabulary=words, reply={"text": text})
+    assert result.kind == action
+    assert (result.reason, result.text) == ((expected, None) if action == "reject" else (None, expected))
+
+
 @pytest.mark.parametrize("auth", [
     {"spf": "fail", "dkim": "fail", "dmarc": "fail"},
     {"spf": "pass", "dkim": "none", "dmarc": "none"},
@@ -217,6 +229,31 @@ def test_vocabulary_is_supplied_data():
     words = {"approve": ["SEND"], "reject": ["STOP"], "correct": ["EDIT"]}
     assert decide(vocabulary=words).kind == "observation_unknown"
     assert decide(vocabulary=words, reply={"text": "send"}).kind == "approve"
+
+
+@pytest.mark.parametrize("vocabulary,text", [
+    ({"approve": ["NO"], "reject": ["no"], "correct": ["EDIT"]}, "NO"),
+    ({"approve": ["\u00c9DIT"], "reject": ["NO"], "correct": ["EDIT"]}, "E\u0301DIT replacement"),
+    ({"approve": ["SEND"], "reject": ["\u00c9DIT"], "correct": ["EDIT"]}, "E\u0301DIT replacement"),
+    ({"approve": ["\u0301"], "reject": ["NO"], "correct": ["EDIT"]}, "\u0301"),
+    ({"approve": ["SEND"], "reject": ["\u0301"], "correct": ["EDIT"]}, "SEND"),
+    ({"approve": ["SEND"], "reject": ["NO"], "correct": ["\u0301"]}, "SEND"),
+    ({"approve": ["SEND"], "reject": ["NO"], "correct": [None]}, "SEND"),
+])
+def test_invalid_vocabulary_never_approves(vocabulary, text):
+    result = decide(vocabulary=vocabulary, reply={"text": text})
+    assert (result.kind, result.reason) == ("observation_unknown", "invalid_vocabulary")
+
+
+@pytest.mark.parametrize("input_name,invalid,kind,reason", [
+    ("reply", None, "refused_unauthenticated", None),
+    ("binding", None, "refused_not_approver", None),
+    ("approval", None, "observation_unknown", "missing_or_wrong_correlation"),
+    ("vocabulary", None, "observation_unknown", "invalid_vocabulary"),
+])
+def test_malformed_top_level_inputs_return_typed_refusal(input_name, invalid, kind, reason):
+    result = decide(**{input_name: invalid})
+    assert (result.kind, result.reason) == (kind, reason)
 
 
 def test_first_failing_check_wins():

@@ -49,13 +49,33 @@ def _word_match(line: str, words: Any, *, allow_suffix: bool) -> str | None:
         if not isinstance(word, str) or not word.strip():
             continue
         token = _fold(word)
-        if token is None:
+        if not token:
             continue
         if folded == token:
             return ""
-        if allow_suffix and folded.startswith(token + " "):
-            return line[len(word.strip()):].strip()
+        if allow_suffix:
+            for boundary, character in enumerate(line):
+                if character == " " and _fold(line[:boundary]) == token:
+                    return line[boundary:].strip()
     return None
+
+
+def _valid_vocabulary(vocabulary: Any) -> bool:
+    if not isinstance(vocabulary, Mapping):
+        return False
+    seen: dict[str, str] = {}
+    for action in ("approve", "reject", "correct"):
+        words = vocabulary.get(action)
+        if not isinstance(words, (list, tuple, set)) or not words:
+            return False
+        for word in words:
+            if not isinstance(word, str):
+                return False
+            token = _fold(word)
+            if not token or (token in seen and seen[token] != action):
+                return False
+            seen[token] = action
+    return True
 
 
 def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -> bool:
@@ -77,6 +97,8 @@ def interpret_approval_reply(
     now: datetime,
 ) -> ApprovalReplyResult:
     """Decide one reply; the caller alone may resolve a checkpoint or create a draft."""
+    if not isinstance(reply, Mapping):
+        return ApprovalReplyResult("refused_unauthenticated")
     auth = reply.get("auth_results")
     if not isinstance(auth, Mapping) or any(
         not isinstance(auth.get(field), str)
@@ -91,6 +113,8 @@ def interpret_approval_reply(
                 and _aligned_domain(auth, "dkim", reply.get("sender_address")))):
         return ApprovalReplyResult("refused_unauthenticated")
 
+    if not isinstance(binding, Mapping):
+        return ApprovalReplyResult("refused_not_approver")
     addresses = binding.get("registered_addresses")
     allowed = binding.get("resolve_allowed")
     approver = addresses.get(reply.get("sender_address")) if isinstance(addresses, Mapping) else None
@@ -102,6 +126,8 @@ def interpret_approval_reply(
             or approver_id not in allowed):
         return ApprovalReplyResult("refused_not_approver")
 
+    if not isinstance(approval, Mapping):
+        return ApprovalReplyResult("observation_unknown", "missing_or_wrong_correlation")
     correlation = reply.get("correlates_to")
     if (not isinstance(correlation, Mapping)
             or not isinstance(correlation.get("approval_message_id"), str)
@@ -129,6 +155,8 @@ def interpret_approval_reply(
     lines = _unquoted_lines(body) if isinstance(body, str) else []
     if not lines:
         return ApprovalReplyResult("observation_unknown", "unrecognized_reply")
+    if not _valid_vocabulary(vocabulary):
+        return ApprovalReplyResult("observation_unknown", "invalid_vocabulary")
     first = lines[0]
     if _word_match(first, vocabulary.get("approve"), allow_suffix=False) is not None:
         action = "approve"
