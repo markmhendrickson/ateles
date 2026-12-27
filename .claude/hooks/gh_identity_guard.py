@@ -4,14 +4,15 @@
 An empty inline GH_TOKEN/GITHUB_TOKEN on a mutating gh call can fall back to
 the operator's ambient keyring login. The older check below catches that
 literal shape. The review check additionally refuses `gh pr review`, review
-REST writes, and review GraphQL mutations unless this command segment
+REST writes, review GraphQL mutations, and `gh pr merge` unless the invocation
 explicitly selects the ateles-agent token. It reads local GraphQL input files
 only to classify them; it never runs the command or prints a token or query.
 
 This is a shell-command tripwire, not an identity boundary. The live identity
-check remains execution/scripts/verify_gh_identity.py. Internal errors fail
-open, matching the other hooks; every successful refusal records a path label
-in .claude/.session_state/gh_review_refusals.log.
+check remains execution/scripts/verify_gh_identity.py. Malformed hook input
+fails open; classification and refusal-log errors do not allow a known write.
+Successful refusal logging records only a path label in
+.claude/.session_state/gh_review_refusals.log.
 """
 import json
 import re
@@ -43,17 +44,17 @@ MUTATING_GH = re.compile(
     r")\b"
 )
 
-SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
+SEGMENT_SPLIT = re.compile(r"&&|\|\||[;\n|&]")
 
 # These patterns inspect the command Claude is about to execute; the hook
 # never runs the command or resolves a token. Shell escapes/quotes are folded
 # only for classification, leaving the original command untouched.
 REVIEW_CLI = re.compile(
-    r"\bgh\b\s+(?:(?:-[\w-]+(?:=\S+)?\s+)(?:\S+\s+)?)?"
-    r"pr\s+(?:(?:-[\w-]+(?:=\S+)?\s+)(?:\S+\s+)?)?review\b",
+    r"\bgh\b\s+(?:(?:-[\w-]+(?:=\S+)?\s+)(?:\S+\s+)?)*"
+    r"pr\s+(?:(?:-[\w-]+(?:=\S+)?\s+)(?:\S+\s+)?)?(?:review|merge)\b",
     re.IGNORECASE,
 )
-GH_API = re.compile(r"\bgh\b\s+(?:(?:-[\w-]+\s+\S+\s+))?api\b", re.IGNORECASE)
+GH_API = re.compile(r"\bgh\b\s+(?:(?:-[\w-]+(?:=\S+)?\s+)(?:\S+\s+)?)*api\b", re.IGNORECASE)
 REVIEW_REST = re.compile(
     r"/(?:pulls/[^/\s?'\"]+/(?:reviews(?:/[^/\s?'\"]+(?:/(?:events|dismissals))?)?|pending[_-]reviews(?:/[^/\s?'\"]+)?)|reviews/[^/\s?'\"]+/(?:events|dismissals))\b",
     re.IGNORECASE,
@@ -141,9 +142,39 @@ def _graphql_file_text(command: str, cwd: str | None) -> str:
         path = Path(candidate)
         if not path.is_absolute():
             path = Path(cwd or Path.cwd()) / path
-        if path.is_file() and path.stat().st_size <= 1024 * 1024:
-            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+        try:
+            if path.is_file() and path.stat().st_size <= 1024 * 1024:
+                parts.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            # An unreadable input cannot establish that this is a read.
+            return "__unknown_review_input__"
     return "\n".join(parts)
+
+
+def _invocation_prefix(command: str, position: int) -> str:
+    """Return the shell clause reaching a gh invocation, including nested shells."""
+    prefix = command[:position]
+    boundary = max((match.end() for match in SEGMENT_SPLIT.finditer(prefix)), default=0)
+    # A parent assignment does not reach a command substitution executed while
+    # that assignment is still being expanded. The same applies to backticks.
+    substitutions = []
+    for match in re.finditer(r"\$\(|\)|`", prefix):
+        if match.group() == "$(":
+            substitutions.append(match.end())
+        elif match.group() == ")" and substitutions:
+            substitutions.pop()
+        elif match.group() == "`":
+            if substitutions and substitutions[-1] < 0:
+                substitutions.pop()
+            else:
+                substitutions.append(-match.end())
+    if substitutions:
+        boundary = max(boundary, abs(substitutions[-1]))
+    return prefix[boundary:].lstrip()
+
+
+def _text_is_executed(command: str) -> bool:
+    return bool(re.search(r"\|\s*(?:bash|sh|zsh|eval)\b|\beval\b|\b(?:bash|sh|zsh)\s+-c\s+\$\(", command))
 
 
 def find_review_violation(command: str, cwd: str | None = None):
@@ -151,37 +182,51 @@ def find_review_violation(command: str, cwd: str | None = None):
     flattened = re.sub(r"[\[\],]", " ", projected)
     graphql_in_command = REVIEW_GRAPHQL.search(projected)
     graphql_in_file = None
-    if re.search(r"\bgh\s+api\s+graphql\b", flattened, re.IGNORECASE):
+    if GH_API.search(flattened) and re.search(r"\bgraphql\b", flattened, re.IGNORECASE):
         graphql_in_file = REVIEW_GRAPHQL.search(_graphql_file_text(command, cwd))
 
-    for segment in SEGMENT_SPLIT.split(flattened):
-        normalized = " ".join(segment.split())
-        if not normalized or (TEXT_LEADER.match(normalized) and "$(" not in segment and "`" not in segment):
+    for match in REVIEW_CLI.finditer(flattened):
+        prefix = _invocation_prefix(flattened, match.start())
+        if TEXT_LEADER.match(prefix) and not _text_is_executed(flattened) and "$(" not in prefix and "`" not in prefix:
             continue
-        if AGENT_PREFIX.search(normalized):
+        if not AGENT_PREFIX.match(prefix):
+            return "gh pr merge" if re.search(r"\bmerge\b", match.group(), re.IGNORECASE) else "gh pr review"
+    for match in GH_API.finditer(flattened):
+        prefix = _invocation_prefix(flattened, match.start())
+        if TEXT_LEADER.match(prefix) and not _text_is_executed(flattened) and "$(" not in prefix and "`" not in prefix:
             continue
-        if REVIEW_CLI.search(normalized):
-            return "gh pr review"
-        if not GH_API.search(normalized):
+        # A text producer's token selection does not reach the shell consuming
+        # its output through a pipe.
+        if AGENT_PREFIX.match(prefix) and not (TEXT_LEADER.search(prefix) and _text_is_executed(flattened)):
             continue
+        normalized = " ".join(flattened[match.start():].split())
         if re.search(r"\bgraphql\b", normalized, re.IGNORECASE):
             if graphql_in_command or graphql_in_file:
                 return "GraphQL pull-request review mutation"
             # Unknown redirected input is not proof of a read. No request is
             # sent until an agent identity is explicitly selected.
-            if ("--input" in normalized or "<" in normalized or "query=@" in normalized or "|" in projected):
+            if ("--input" in normalized or "<" in normalized or "query=@" in normalized or "|" in projected or "__unknown_review_input__" in str(graphql_in_file)):
                 return "GraphQL review input of unknown contents"
         if REVIEW_REST.search(normalized):
             if METHOD_GET.search(normalized):
                 continue
             if METHOD_WRITE.search(normalized) or API_FIELDS.search(normalized):
                 return "review REST endpoint"
+    # A shell consuming generated text may execute a review or merge command
+    # that does not appear as contiguous words in the submitted command text.
+    for sink in re.finditer(r"\|\s*(?:bash|sh|zsh|eval)\b", flattened):
+        source = flattened[:sink.start()]
+        if re.search(r"\b(?:printf|echo|cat|sed|awk|rg|grep)\b", source):
+            return "generated shell command of unknown contents"
+    for sink in re.finditer(r"\b(?:bash|sh|zsh|eval)\s+(?:-c\s+)?\$\(", flattened):
+        if not AGENT_PREFIX.match(_invocation_prefix(flattened, sink.start())):
+            return "generated shell command of unknown contents"
     return None
 
 
 def review_guidance(path: str) -> str:
     return (
-        f"Refused: {path} can submit, edit, or dismiss a pull-request review "
+        f"Refused: {path} can perform a pull-request write "
         "under the ambient GitHub login. Use GH_TOKEN=\"$(gh auth token --user "
         "ateles-agent)\" on this command segment, or use "
         "execution/scripts/approve_pr_as_app.py for a gated approval."
@@ -202,19 +247,28 @@ def main() -> int:
     if not isinstance(command, str):
         return 0
 
-    review_path = find_review_violation(command, payload.get("cwd"))
+    var_name = find_violation(command)
+    if var_name is not None:
+        try:
+            log_refusal(f"empty {var_name} mutating gh")
+        except Exception as exc:  # noqa: BLE001 - a log error cannot undo refusal
+            log(f"refusal log unavailable: {type(exc).__name__}")
+        log(f"blocking empty {var_name} on a mutating gh call")
+        return deny(guidance(var_name))
+
+    try:
+        review_path = find_review_violation(command, payload.get("cwd"))
+    except Exception as exc:  # noqa: BLE001 - uncertain review input fails closed
+        log(f"review classification unavailable: {type(exc).__name__}")
+        review_path = "review input of unknown contents" if "gh" in command else None
     if review_path is not None:
-        log_refusal(review_path)
+        try:
+            log_refusal(review_path)
+        except Exception as exc:  # noqa: BLE001 - a log error cannot undo refusal
+            log(f"refusal log unavailable: {type(exc).__name__}")
         log(f"blocking {review_path}")
         return deny(review_guidance(review_path))
-
-    var_name = find_violation(command)
-    if var_name is None:
-        return 0
-
-    log_refusal(f"empty {var_name} mutating gh")
-    log(f"blocking empty {var_name} on a mutating gh call")
-    return deny(guidance(var_name))
+    return 0
 
 
 if __name__ == "__main__":

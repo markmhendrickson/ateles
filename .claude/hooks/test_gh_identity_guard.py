@@ -38,7 +38,6 @@ BLOCK = [
 
 ALLOW = [
     ("valid-looking token, pr create", "GH_TOKEN=ghp_realvaluehere1234567890 gh pr create --title x"),
-    ("valid-looking token, pr merge", "GH_TOKEN=ghp_realvaluehere1234567890 gh pr merge 1 --squash"),
     ("empty token but read-only pr view", 'GH_TOKEN="" gh pr view 123'),
     ("empty token but read-only pr list", 'GH_TOKEN="" gh pr list'),
     ("empty token but read-only issue view", 'GH_TOKEN="" gh issue view 5'),
@@ -114,12 +113,20 @@ REVIEW_BLOCK = [
     ("pr review inside echo substitution", "echo $(gh pr review 4 --approve)", "gh pr review"),
     ("selected outer echo with nested review", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo $(gh pr review 4 --approve)', "gh pr review"),
     ("selected outer conditional", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo ok || gh pr review 4 --approve', "gh pr review"),
+    ("selected outer and", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo ok && gh pr review 4 --approve', "gh pr review"),
     ("selected outer background", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo ok & gh pr review 4 --approve', "gh pr review"),
+    ("selected outer pipeline", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo ok | gh pr review 4 --approve', "gh pr review"),
     ("selected outer subshell", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo ok; (gh pr review 4 --approve)', "gh pr review"),
     ("selected outer backticks", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo `gh pr review 4 --approve`', "gh pr review"),
     ("review in quoted shell command", "bash -c 'gh pr review 4 --approve'", "gh pr review"),
     ("review in here document", "bash <<'EOF'\ngh pr review 4 --approve\nEOF", "gh pr review"),
     ("generated command piped to shell", "printf 'gh pr review 4 --approve' | bash", "gh pr review"),
+    ("generated command assembled for shell", "printf '%s %s %s' g h 'pr review 4' | bash", "generated shell command"),
+    ("generated command substitution for shell", "bash -c \"$(printf '%s %s %s' g h 'pr review 4')\"", "generated shell command"),
+    ("unlabelled token merge", "GH_TOKEN=ghp_realvaluehere1234567890 gh pr merge 4 --squash", "gh pr merge"),
+    ("merge in command substitution", 'GH_TOKEN="$(gh auth token --user ateles-agent)" echo $(gh pr merge 4 --squash)', "gh pr merge"),
+    ("merge in quoted shell command", "bash -c 'gh pr merge 4 --squash'", "gh pr merge"),
+    ("merge in here document", "bash <<'EOF'\ngh pr merge 4 --squash\nEOF", "gh pr merge"),
     ("pr review backticks", "`gh pr review 4 --approve`", "gh pr review"),
     ("pr review split quotes", "g'h' p'r' re'view' 4 --approve", "gh pr review"),
     ("pr review escaped letters", r"g\h pr re\view 4 --approve", "gh pr review"),
@@ -167,6 +174,7 @@ def test_review_write_refused_and_logged(label, cmd, path, tmp_path):
     "gh api repos/o/r/pulls/4/reviews",
     "gh api -X GET repos/o/r/pulls/4/reviews/8",
     'GH_TOKEN="$(gh auth token --user ateles-agent)" gh pr review 4 --approve',
+    'GH_TOKEN="$(gh auth token --user ateles-agent)" gh pr merge 4 --squash',
     "python3 execution/scripts/approve_pr_as_app.py --repo o/r --pr 4 --apply",
     "GH_TOKEN= gh api repos/o/r/pulls/4/reviews",
 ])
@@ -192,6 +200,49 @@ def test_review_graphql_file_and_stdin(tmp_path):
         assert "GraphQL" in result.stdout
     log_path = tmp_path / ".claude" / ".session_state" / "gh_review_refusals.log"
     assert len(log_path.read_text().splitlines()) == len(cases)
+
+
+def test_review_graphql_unreadable_input_is_refused(monkeypatch, tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gh_identity_guard", HOOK)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    source = tmp_path / "review.graphql"
+    source.write_text("mutation { submitPullRequestReview(input: {}) }")
+    original = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == source:
+            raise OSError("unreadable input")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    assert guard.find_review_violation(f"gh api graphql -f query=@{source}", str(tmp_path)) == "GraphQL review input of unknown contents"
+
+
+def test_refusal_log_failure_does_not_allow_review(monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gh_identity_guard", HOOK)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    monkeypatch.setattr(guard, "read_hook_input", lambda: {"tool_name": "Bash", "tool_input": {"command": "gh pr review 4 --approve"}})
+    monkeypatch.setattr(guard, "log_refusal", lambda path: (_ for _ in ()).throw(OSError("unwritable log")))
+    assert guard.main() == 2
+    assert "gh pr review" in capsys.readouterr().out
+
+
+def test_empty_token_refused_even_when_review_classification_fails(monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gh_identity_guard", HOOK)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    monkeypatch.setattr(guard, "read_hook_input", lambda: {"tool_name": "Bash", "tool_input": {"command": 'GH_TOKEN="" gh pr review 4 --approve'}})
+    monkeypatch.setattr(guard, "find_review_violation", lambda *args: (_ for _ in ()).throw(OSError("unreadable input")))
+    assert guard.main() == 2
+    assert "EMPTY GH_TOKEN" in capsys.readouterr().out
 
 
 if __name__ == "__main__":
