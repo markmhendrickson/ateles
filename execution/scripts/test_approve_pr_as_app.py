@@ -6375,7 +6375,9 @@ class TestTextResult:
         with pytest.raises(SystemExit) as exc:
             target.main()
         assert exc.value.code == 2
-        assert capsys.readouterr().out.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+        assert capsys.readouterr().out.splitlines()[-1] == (
+            "RESULT: NOT APPROVED: invalid --apply command-line arguments"
+        )
 
     def test_apply_unexpected_error_ends_with_not_approved(self, monkeypatch, capsys):
         monkeypatch.setattr(
@@ -6387,7 +6389,60 @@ class TestTextResult:
 
         monkeypatch.setattr(target, "run", fail)
         assert target.main() == 1
-        assert capsys.readouterr().out.splitlines()[-1].startswith("RESULT: NOT APPROVED:")
+        assert capsys.readouterr().out.splitlines()[-1] == (
+            "RESULT: NOT APPROVED: approval FAILED: RuntimeError: synthetic failure"
+        )
+
+    @pytest.mark.parametrize(
+        ("report", "exit_code", "expected"),
+        [
+            (
+                "refusing: gate failed",
+                1,
+                "RESULT: NOT APPROVED: refusing: gate failed",
+            ),
+            (
+                "approval FAILED: second review failed; "
+                "approvals already landed: pm (review 2002); not landed: qa",
+                1,
+                "RESULT: NOT APPROVED: approval FAILED: second review failed; "
+                "approvals already landed: pm (review 2002); not landed: qa",
+            ),
+            (
+                "rate limit before posting",
+                target.EXIT_RATE_LIMITED,
+                "RESULT: NOT APPROVED: GitHub rate limit before confirmed approval",
+            ),
+            (
+                "approval may have landed before rate limit",
+                target.EXIT_RATE_LIMITED_AFTER_SUBMIT,
+                "RESULT: NOT APPROVED: approval read-back is unconfirmed after rate limit",
+            ),
+            (
+                "gate failed",
+                1,
+                "RESULT: NOT APPROVED: gate failed or approval was not confirmed",
+            ),
+            (
+                "gate: PASS (approval not yet posted)",
+                0,
+                "RESULT: NOT APPROVED: no confirmed review id was reported",
+            ),
+        ],
+    )
+    def test_refusal_and_partial_success_end_with_exact_result(
+        self, monkeypatch, capsys, report, exit_code, expected
+    ):
+        async def fake_run(*_args, **_kwargs):
+            print(report)
+            return exit_code
+
+        monkeypatch.setattr(target, "run", fake_run)
+        monkeypatch.setattr(
+            sys, "argv", ["approve_pr_as_app.py", "--repo", REPO, "--pr", str(PR), "--apply"]
+        )
+        assert target.main() == exit_code
+        assert capsys.readouterr().out.splitlines()[-1] == expected
 
     def _main(self, monkeypatch, capsys, client, *, apply):
         _install_client(monkeypatch, client)
@@ -6421,6 +6476,37 @@ class TestTextResult:
         assert code == 0
         assert len(client.posted) == 1
         assert lines[-1] == "RESULT: APPROVED (review id 999)"
+
+    def test_two_confirmed_posts_end_with_review_ids_in_post_order(self, monkeypatch, capsys):
+        class TwoReviewClient(_PerLensClient):
+            async def post(self, url, json=None, headers=None):
+                assert url.endswith(f"/pulls/{PR}/reviews")
+                self.posted.append({"json": json, "headers": headers})
+                review_id = (2002, 1001)[len(self.posted) - 1]
+                token = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
+                self._review_logins[review_id] = _LOGIN_FOR_TOKEN[token]
+                return _FakeResponse({"id": review_id, "state": "APPROVED"})
+
+        _install_lens_apps(monkeypatch, ["pm", "qa"])
+        client = TwoReviewClient(
+            comments=_own_app_comments(["pm", "qa"], apps_for=["pm", "qa"]),
+            check_runs=_green_checks(),
+        )
+        _install_client(monkeypatch, client)
+        monkeypatch.setattr(
+            sys, "argv",
+            [
+                "approve_pr_as_app.py", "--repo", REPO, "--pr", str(PR),
+                "--panel", "required", "--apply",
+            ],
+        )
+
+        code = target.main()
+        lines = capsys.readouterr().out.splitlines()
+
+        assert code == 0
+        assert len(client.posted) == 2
+        assert lines[-1] == "RESULT: APPROVED (review ids 2002, 1001)"
 
     def test_dry_run_ends_with_dry_run(self, monkeypatch, capsys):
         client = _FakeClient(comments=_all_clear_comments(ALL_FOUR), check_runs=_green_checks())
