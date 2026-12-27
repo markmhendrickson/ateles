@@ -174,6 +174,117 @@ def _only_brief(world) -> dict:
     return world["briefs"][0]
 
 
+def _approved_build(monkeypatch, **over):
+    monkeypatch.setattr(
+        apis, "resolve_policy_for_agent",
+        lambda _skill: ExecutionPolicy(entity_id="policy", loaded=True),
+    )
+    monkeypatch.setattr(apis, "_fetch_entity", lambda _id: {
+        "entity_type": "plan", "snapshot": {"status": "approved"},
+    })
+    task = _task(assigned_to="cicada", owner="Codex session",
+                 plan_id="ent_approved_plan", action_type="open_or_merge_pr")
+    task.update(over)
+    return task
+
+
+def test_session_filed_approved_pr_build_is_scored_and_dispatched(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.93, "rationale": "approved and scoped"}')
+    _dispatch(_approved_build(monkeypatch))
+    assert world["runner_calls"]
+    assert world["briefs"] == []
+    assert world["spawns"] == [("cicada", "ent_task_1")]
+
+
+def test_session_filed_approved_pr_build_with_low_score_stays_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.40}')
+    _dispatch(_approved_build(monkeypatch))
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].reason == "below confidence threshold"
+
+
+def test_session_filed_approved_pr_build_with_explicit_low_score_stays_held(
+    world, scorer, monkeypatch
+):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.40))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].reason == "below confidence threshold"
+
+
+@pytest.mark.parametrize("parent", [
+    None,
+    {"entity_type": "plan", "snapshot": {"status": "pending"}},
+    {"entity_type": "plan", "snapshot": {}},
+    {"entity_type": "issue", "snapshot": {"status": "approved"}},
+])
+def test_unproven_parent_keeps_build_held(world, scorer, monkeypatch, parent):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+    monkeypatch.setattr(apis, "_fetch_entity", lambda _id: parent)
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+def test_parent_read_failure_keeps_build_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+
+    def unreadable(_id):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(apis, "_fetch_entity", unreadable)
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+def test_unreadable_policy_keeps_build_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+    monkeypatch.setattr(
+        apis, "resolve_policy_for_agent",
+        lambda _skill: ExecutionPolicy(entity_id="fallback", loaded=False),
+    )
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"assigned_to": "vanellus"},
+    {"action_type": "merge_pr"},
+    {"action_type": "send_external_comms"},
+    {"action_type": "payment"},
+    {"action_type": "git_push"},
+    {"action_type": "release"},
+    {"action_type": "delete_entity_or_data"},
+    {"action_type": "unknown_action"},
+    {"owner": None},
+    {"plan_id": None},
+])
+def test_session_build_exception_excludes_other_actions_and_non_session_tasks(
+    world, scorer, monkeypatch, changes
+):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, **changes))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+def test_unowned_pr_build_is_not_dispatched(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, assigned_to=None, owner=None))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+
+
 # ── 1. an unscored low-blast task is scored, then gated on that score ────────
 
 
