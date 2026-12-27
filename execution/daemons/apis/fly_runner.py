@@ -1497,7 +1497,11 @@ class FlyLedger:
         with self._locked():
             snap = self._snapshot(now)
         waiters = [dict(run_id=rid, **row) for rid, row in snap.queue_waiters.items()
-                   if row["provider"] == provider and now - row["updated_at"] <= 1200]
+                   if row["provider"] == provider and now - row["updated_at"] <= 1200
+                   and (owner := snap.owners.get(row["owner"])) is not None
+                   and not owner_provably_dead(owner)
+                   and (heartbeat := _owner_heartbeat(owner)) is not None
+                   and now - heartbeat <= REAP_GRACE_SECONDS]
         waiters.sort(key=lambda row: (row["entered_at"], row["run_id"]))
         durations = snap.run_durations[provider] if provider in snap.run_durations else []
         return waiters, sum(durations) / len(durations) if durations else None
@@ -4409,12 +4413,27 @@ class FlyExecutor:
             updater = None
             stop_updates = asyncio.Event()
             entry_position = 1
+            head_waited = 0
+            entry_holder = "unknown"
             try:
                 review = is_lens_review_role(job.role)
+                # Mark the attempt before writing: an entry can persist even
+                # when its read-back reports failure.
+                registered = True
                 await asyncio.to_thread(self.ledger.queue_enter, job.run_id, job.provider,
                                         job.task_id, self.instance_id, entered, review=review)
-                registered = True
                 entry_position = await self._queue_status(job, lock, entered, queue_wait)
+                entry_rows, _ = await asyncio.to_thread(
+                    self.ledger.queue_snapshot, job.provider, self._clock())
+                if entry_rows:
+                    head = min(entry_rows, key=lambda row: (
+                        not row.get("review", False), row["entered_at"], row["run_id"]))
+                    head_waited = int(max(0, entered - head["entered_at"]))
+                entry_ledger = await asyncio.to_thread(self.ledger.snapshot, self._clock())
+                holder = next((row for row in entry_ledger["in_flight"].values()
+                               if row.get("login") and row.get("machine_id") in machine_ids), None)
+                if holder is not None:
+                    entry_holder = holder.get("task_id") or holder["run_id"]
                 updater = asyncio.create_task(
                     self._queue_updates(job, lock, entered, queue_wait, stop_updates))
                 # The ledger orders waiters across processes; the review
@@ -4436,6 +4455,8 @@ class FlyExecutor:
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
                     f"{queue_wait}s (position {entry_position} at entry; "
+                    f"head of queue waited {head_waited}s at entry; "
+                    f"machine held by {entry_holder} at entry; "
                     f"waited {int(max(0, self._clock() - entered))}s); "
                     "the provider login machine was busy; nothing was run",
                     _render_wall(self._clock() + 300),
@@ -4448,15 +4469,19 @@ class FlyExecutor:
                     "until it is fixed (spend and caps are unknown).", "",
                 ) from None
             finally:
-                if updater is not None:
-                    stop_updates.set()
-                    await updater
-                if registered:
-                    try:
-                        await asyncio.to_thread(self.ledger.queue_leave, job.run_id)
-                    except Exception as exc:
-                        log.warning("[fly] run=%s: queue cleanup failed (%s)",
-                                    job.run_id, type(exc).__name__)
+                try:
+                    if updater is not None:
+                        stop_updates.set()
+                        await updater
+                finally:
+                    if registered:
+                        try:
+                            # No cancellation point between the exit and
+                            # removing its persisted waiter.
+                            self.ledger.queue_leave(job.run_id)
+                        except Exception as exc:
+                            log.warning("[fly] run=%s: queue cleanup failed (%s)",
+                                        job.run_id, type(exc).__name__)
             launch.lock = lock
             try:
                 fresh_read = await self._queued_task_read(job)
