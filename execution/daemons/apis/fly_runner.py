@@ -3845,16 +3845,11 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
 
 
 def _queue_head(rows: list[dict]) -> dict:
-    ordered = sorted(rows, key=lambda row: (row["entered_at"], row["run_id"]))
-    for index, row in enumerate(ordered):
-        # An absent or malformed review marker is a live waiter. It keeps
-        # its FIFO position and blocks later reviews from passing it.
-        if "review" not in row or not isinstance(row["review"], bool):
-            ahead = ordered[:index]
-            break
-    else:
-        ahead = ordered
-    return next((row for row in ahead if row["review"]), ordered[0])
+    # Only an explicit true marker grants review priority. Legacy or malformed
+    # markers remain live build waiters, ordered FIFO after reviews.
+    return min(rows, key=lambda row: (
+        row.get("review") is not True, row["entered_at"], row["run_id"]
+    ))
 
 
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,

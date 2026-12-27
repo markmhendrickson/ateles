@@ -2198,6 +2198,44 @@ def test_cancelled_queue_status_removes_persisted_waiter(
     asyncio.run(cancel_while_queued())
 
 
+def test_second_cancellation_during_queue_updater_shutdown_removes_waiter(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly())
+    _no_reap(executor, monkeypatch)
+    job = _job()
+
+    async def cancel_during_shutdown():
+        acquiring = asyncio.Event()
+        shutting_down = asyncio.Event()
+
+        async def hold_login(*args, **kwargs):
+            acquiring.set()
+            await asyncio.Event().wait()
+
+        async def hold_updater(*args):
+            stop = args[-1]
+            await stop.wait()
+            shutting_down.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(fly_runner, "_first_free_login", hold_login)
+        monkeypatch.setattr(executor, "_queue_updates", hold_updater)
+        task = asyncio.create_task(executor._launch(
+            job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+        ))
+        await acquiring.wait()
+        assert job.run_id in executor.ledger.snapshot()["queue_waiters"]
+        task.cancel()
+        await shutting_down.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert executor.ledger.snapshot()["queue_waiters"] == {}
+
+    asyncio.run(cancel_during_shutdown())
+
+
 def test_queue_enter_readback_failure_removes_persisted_waiter(
         fly_env, claude_login, monkeypatch):
     executor, _, _ = make_executor(FakeFly())
@@ -3271,6 +3309,26 @@ def _fair_queue_setup(monkeypatch):
     monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.01)
     return held, attempts
+
+
+@pytest.mark.parametrize("waiters,expected", [
+    ([("build", 900, False), ("review", 950, True)], "review"),
+    ([("review", 900, True), ("build", 950, False)], "review"),
+    ([("review-later", 950, True), ("review-first", 900, True)], "review-first"),
+    ([("build-later", 950, False), ("build-first", 900, False)], "build-first"),
+    ([("review-later", 950, True), ("missing", 900, None),
+      ("review-first", 925, True)], "review-first"),
+    ([("review-later", 950, True), ("malformed", 900, "unknown"),
+      ("review-first", 925, True)], "review-first"),
+], ids=["build-before-review", "review-before-build", "reviews-fifo",
+        "builds-fifo", "missing-marker-is-build", "malformed-marker-is-build"])
+def test_queue_head_prioritizes_reviews_and_preserves_group_fifo(waiters, expected):
+    rows = [
+        {"run_id": run_id, "entered_at": entered_at,
+         **({} if review is None else {"review": review})}
+        for run_id, entered_at, review in waiters
+    ]
+    assert fly_runner._queue_head(rows)["run_id"] == expected
 
 
 def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
