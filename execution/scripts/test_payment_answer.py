@@ -329,6 +329,26 @@ def test_keys_include_answer_status_and_latest_prewrite_observation():
     assert keys[0][0] != keys[0][1]
 
 
+def test_each_key_binds_the_record_state_right_before_its_own_write():
+    fake = FakeNeotoma()
+    assert invoke(fake) == 0
+    before_answer, before_status = (
+        hashlib.sha256(f"synthetic-version-{n}".encode()).hexdigest() for n in (0, 1)
+    )
+
+    def digest(version, field):
+        material = json.dumps(
+            ["ent_123", "2026-12-27", "attended session", "approved", "initial", version, field],
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(material.encode()).hexdigest()[:12]
+
+    answer_key, status_key = (body["idempotency_key"] for body in fake.writes)
+    assert answer_key.endswith("-" + digest(before_answer, "operator_answer"))
+    assert status_key.endswith("-" + digest(before_status, "status"))
+    assert not status_key.endswith("-" + digest(before_answer, "status"))
+
+
 @pytest.mark.parametrize(
     "field,fault",
     [

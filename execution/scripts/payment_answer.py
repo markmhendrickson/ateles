@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Record one signed payment approval answer and inspect its observations.
 
-Both idempotency keys bind the entity, UTC day, answer, status, and latest
-pre-write observation id. The answer correction is sent before the status.
+Each idempotency key binds the entity, UTC day, answer, status, field, the
+latest observation id before the answer, and the record's version immediately
+before that write. The answer correction is sent before the status, so the
+status key binds the version that the answer produced.
 """
 
 from __future__ import annotations
@@ -309,7 +311,7 @@ def main(
             ("status", args.status, "payment-status"),
         ):
             key_material = json.dumps(
-                [args.entity_id, day, args.answer, args.status, observation_id, field],
+                [args.entity_id, day, args.answer, args.status, observation_id, version, field],
                 separators=(",", ":"),
             )
             digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:12]
