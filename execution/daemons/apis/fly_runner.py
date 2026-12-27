@@ -4420,8 +4420,9 @@ class FlyExecutor:
                 # Mark the attempt before writing: an entry can persist even
                 # when its read-back reports failure.
                 registered = True
-                await asyncio.to_thread(self.ledger.queue_enter, job.run_id, job.provider,
-                                        job.task_id, self.instance_id, entered, review=review)
+                # Keep the write ordered with exit cleanup even if cancelled.
+                self.ledger.queue_enter(job.run_id, job.provider, job.task_id,
+                                        self.instance_id, entered, review=review)
                 entry_position = await self._queue_status(job, lock, entered, queue_wait)
                 entry_rows, _ = await asyncio.to_thread(
                     self.ledger.queue_snapshot, job.provider, self._clock())
