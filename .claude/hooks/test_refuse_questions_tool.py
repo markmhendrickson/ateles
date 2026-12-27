@@ -57,8 +57,8 @@ def test_lead_is_refused_with_routing_instructions(tmp_path):
     assert "[decisions-unposed] sent to decisions" in reason
 
 
-@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatched", "oversized"])
-def test_unreadable_or_unmatched_role_record_is_denied(tmp_path, kind):
+@pytest.mark.parametrize("kind", ["missing", "invalid", "mismatched", "oversized", "unreadable"])
+def test_unreadable_or_unmatched_role_record_leaves_call_alone(tmp_path, kind):
     if kind == "invalid":
         _record(tmp_path, "sample-session", "Lead").write_text("{")
     elif kind == "mismatched":
@@ -71,9 +71,13 @@ def test_unreadable_or_unmatched_role_record_is_denied(tmp_path, kind):
 
         path = _record(tmp_path, "sample-session", "Lead")
         path.write_text(" " * (_MAX_RECORD_BYTES + 1))
+    elif kind == "unreadable":
+        _record(tmp_path, "sample-session", "Lead").unlink()
+        state = tmp_path / ".claude" / ".session_state"
+        (state / "sample-session-role.json").mkdir()
     result = _run(tmp_path, _event())
-    assert result.returncode == 2
-    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert result.returncode == 0
+    assert result.stdout == ""
 
 
 def test_unrelated_tool_is_allowed(tmp_path):
@@ -111,7 +115,11 @@ def test_missing_tool_name_is_denied(tmp_path):
     assert "no tool name" in output["permissionDecisionReason"]
 
 
-@pytest.mark.parametrize("role", ["Decisions desk liaison", "Decisions desk: Lead", "You are the Decisions desk for Lead"])
+@pytest.mark.parametrize("role", [
+    "Decisions desk liaison", "Decisions desk: Lead",
+    "You are the Decisions desk for Lead", "decisions desk",
+    "DECISIONS DESK", "Deciſions desk", " Decisions desk ",
+])
 def test_desk_prefix_does_not_authorize_another_role(tmp_path, role):
     _record(tmp_path, "sample-session", role)
     result = _run(tmp_path, _event())

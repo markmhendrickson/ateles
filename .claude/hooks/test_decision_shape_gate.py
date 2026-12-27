@@ -858,6 +858,22 @@ class TestProseDecisionEndToEnd:
         assert code == 2
         assert "posed as prose" in json.loads(out)["reason"]
 
+    def test_unicode_casefold_alias_cannot_authorize_marker(self, tmp_path, monkeypatch, capsys):
+        state = tmp_path / ".claude" / ".session_state"
+        state.mkdir(parents=True)
+        (state / "s9-role.json").write_text(json.dumps({
+            "session_id": "s9", "role": "Deciſions desk",
+            "record": "ent_0123456789abcdef01234567",
+        }))
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+        code, out = self._run(
+            tmp_path, monkeypatch, capsys,
+            [_user("status?"),
+             _assistant_text(PLANTED_RED + "\n\n[decisions-unposed] sent to decisions")],
+        )
+        assert code == 2
+        assert "posed as prose" in json.loads(out)["reason"]
+
 
 class TestCheck4ScopedToInteractiveSessions:
     """Arch finding on #1344: check 4 is session conduct and must not fire in

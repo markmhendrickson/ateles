@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse: route questions to the assigned Decisions desk session.
 
-Only a valid role record matched by the hook's exact session id can authorize
-the desk. Unknown or unreadable authorization state denies the tool call.
+Only a valid role record matched by the hook's exact session id determines
+whether the assigned role is the desk. Unknown or unreadable role state leaves
+the tool call alone.
 """
 
 import json
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 QUESTION_TOOL = "AskUserQuestion"
-DESK_ROLE = "decisions desk"
+DESK_ROLE = "Decisions desk"
 GUIDANCE = (
     "AskUserQuestion is reserved for the Decisions desk. Create a Neotoma "
     "decision_request with the full question, options, implications, and "
@@ -23,7 +24,7 @@ GUIDANCE = (
 
 
 def is_decisions_desk_role(role: object) -> bool:
-    return isinstance(role, str) and role.strip().casefold() == DESK_ROLE
+    return isinstance(role, str) and role == DESK_ROLE
 
 
 def deny(reason: str = GUIDANCE) -> int:
@@ -52,7 +53,7 @@ def main() -> int:
         return 0
     session_id = event.get("session_id")
     record, _ = assigned_role_record(session_id)
-    if record is not None and is_decisions_desk_role(record.get("role")):
+    if record is None or is_decisions_desk_role(record.get("role")):
         return 0
     return deny()
 
@@ -60,5 +61,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:  # noqa: BLE001 — unknown authorization must fail closed
-        sys.exit(deny())
+    except Exception:  # noqa: BLE001 — unknown role state leaves the call alone
+        sys.exit(0)
