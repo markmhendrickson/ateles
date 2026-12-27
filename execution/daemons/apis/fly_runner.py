@@ -1175,7 +1175,7 @@ class FlyLedger:
             and isinstance(value, dict)
             and {"provider", "task_id", "owner", "entered_at", "updated_at"} <= set(value)
             and set(value) <= {"provider", "task_id", "owner", "entered_at", "updated_at", "review"}
-            # Older waiter rows have no review field; they remain builds.
+            # Older waiter rows have no review field; they remain live in FIFO order.
             and ("review" not in value or isinstance(value["review"], bool))
             and value["provider"] in LOGIN_PROVIDERS
             and isinstance(value["task_id"], str)
@@ -1455,7 +1455,10 @@ class FlyLedger:
     def snapshot(self, now: float | None = None) -> dict:
         """A copy of the validated ledger (raises ``FlyLedgerError``)."""
         with self._locked():
-            return self._snapshot(self._clock() if now is None else now).document()
+            snap = self._snapshot(self._clock() if now is None else now)
+            doc = snap.document()
+            doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
+            return doc
 
     def queue_enter(self, run_id: str, provider: str, task_id: str,
                     owner: str, now: float, *, review: bool = False) -> None:
@@ -3841,6 +3844,19 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
     return _login_lock(provider, config.ledger_path.parent, machine_id, legacy=legacy)
 
 
+def _queue_head(rows: list[dict]) -> dict:
+    ordered = sorted(rows, key=lambda row: (row["entered_at"], row["run_id"]))
+    for index, row in enumerate(ordered):
+        # An absent or malformed review marker is a live waiter. It keeps
+        # its FIFO position and blocks later reviews from passing it.
+        if "review" not in row or not isinstance(row["review"], bool):
+            ahead = ordered[:index]
+            break
+    else:
+        ahead = ordered
+    return next((row for row in ahead if row["review"]), ordered[0])
+
+
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
                             timeout: float, *, review: bool, ledger: FlyLedger | None = None,
                             run_id: str = "", clock: Callable[[], float] = time.time,
@@ -3904,12 +3920,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     ledger.queue_snapshot, provider, clock())
                                 mine = next((row for row in rows if row["run_id"] == run_id), None)
                                 if mine is not None:
-                                    def order(row):
-                                        # An absent review flag has build priority.
-                                        return (not ("review" in row and row["review"]),
-                                                row["entered_at"], row["run_id"])
-
-                                    eligible = order(mine) == min(map(order, rows))
+                                    eligible = mine is _queue_head(rows)
                                 else:
                                     unknown_reason = "caller waiter row is absent"
                             except Exception as exc:
@@ -4427,8 +4438,7 @@ class FlyExecutor:
                 entry_rows, _ = await asyncio.to_thread(
                     self.ledger.queue_snapshot, job.provider, self._clock())
                 if entry_rows:
-                    head = min(entry_rows, key=lambda row: (
-                        not row.get("review", False), row["entered_at"], row["run_id"]))
+                    head = _queue_head(entry_rows)
                     head_waited = int(max(0, entered - head["entered_at"]))
                 entry_ledger = await asyncio.to_thread(self.ledger.snapshot, self._clock())
                 holder = next((row for row in entry_ledger["in_flight"].values()
