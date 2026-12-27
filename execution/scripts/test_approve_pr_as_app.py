@@ -4992,6 +4992,8 @@ class TestRoundCap:
                              profile_response=profile_response)
         _install_client(monkeypatch, client)
         _install_app_mint(monkeypatch)
+        monkeypatch.setattr(target.lens_receipts, "dispatched_heads",
+                            lambda repo, numbers: {number: set() for number in numbers})
         if profile_response is not None:
             monkeypatch.setenv("NEOTOMA_BASE_URL", "https://records.example")
             monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-bearer")
@@ -5005,6 +5007,34 @@ class TestRoundCap:
         assert code == 0 and len(client.posted) == 1
         assert "round 3 of 3" in capsys.readouterr().out
         assert "Round cap" not in client.posted[0]["json"]["body"]
+
+    async def test_unposted_receipts_refuse_fourth_round(self, monkeypatch, capsys):
+        monkeypatch.setattr(target.lens_receipts, "dispatched_heads",
+                            lambda repo, numbers: {PR: set(ROUND_HEADS)})
+        comments = _all_clear_comments(ALL_FOUR)
+        client = _FakeClient(comments=comments, check_runs=_green_checks())
+        _install_client(monkeypatch, client)
+        _install_app_mint(monkeypatch)
+        code = await target.run(REPO, PR, ALL_FOUR, apply=True)
+        assert code == 1 and client.posted == []
+        assert "round 4 of 3" in capsys.readouterr().out
+
+    async def test_replacement_receipts_are_inherited(self, monkeypatch):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        monkeypatch.setattr(target.lens_receipts, "dispatched_heads",
+                            lambda repo, numbers: {7: set(ROUND_HEADS), PR: set()})
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset(), HEAD)
+        assert status.refused and status.round_number == 4
 
     async def test_round_four_is_refused_even_when_every_lens_cleared(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
@@ -5067,7 +5097,7 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         assert code == 0
 
-    async def test_sites_private_replay_many_clear_reviewed_heads_stay_round_two(self, monkeypatch, capsys):
+    async def test_many_clear_reviewed_heads_reach_cap_by_distinct_head(self, monkeypatch, capsys):
         heads = [f"{i:040x}" for i in range(1, 21)]
         comments = _cap_round_comments(heads[:1])
         for i, head in enumerate(heads[1:], 1):
@@ -5076,8 +5106,8 @@ class TestRoundCap:
                     _lens_comment_body(lens, target.LENS_AGENTS[lens], head=head)))
         comments += _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
-        assert code == 0 and len(client.posted) == 1
-        assert "round 2 of 3" in capsys.readouterr().out
+        assert code == 1 and client.posted == []
+        assert "round 21 of 3" in capsys.readouterr().out
 
     @pytest.mark.parametrize("bad_time", [
         "", None, "   ", "not ISO", "2026-11-17T00:00:00", "2026-02-30T00:00:00Z", 123,
@@ -5112,17 +5142,17 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         out = capsys.readouterr().out
         assert code == 1 and client.posted == []
-        assert "round 4 of 3 across the whole verdict history" in out
+        assert "round 4 of 3" in out
         assert all(head[:7] in out for head in (*ROUND_HEADS, HEAD))
 
-    async def test_all_clear_history_return_to_earlier_head_is_not_refused(self, monkeypatch):
+    async def test_all_clear_history_still_counts_distinct_heads(self, monkeypatch):
         comments = _all_clear_comments(ALL_FOUR)
         for i, head in enumerate(ROUND_HEADS):
             comments.append(_comment(1100 + i, _lens_comment_body("pm", target.LENS_AGENTS["pm"], head=head)))
         code, client = await self._run(monkeypatch, comments)
-        assert code == 0 and len(client.posted) == 1
+        assert code == 1 and client.posted == []
 
-    async def test_revisited_blocking_head_refuses_after_four_rounds(self, monkeypatch, capsys):
+    async def test_revisited_blocking_head_counts_once_per_distinct_head(self, monkeypatch, capsys):
         h1, h2, h3 = ROUND_HEADS
         sequence = [(h1, "REQUEST_CHANGES"), (h2, "SIGNED_OFF"),
                     (h1, "REQUEST_CHANGES"), (h3, "REQUEST_CHANGES")]
@@ -5133,7 +5163,7 @@ class TestRoundCap:
         ] + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
         assert code == 1 and client.posted == []
-        assert "round 5 of 3" in capsys.readouterr().out
+        assert "round 4 of 3" in capsys.readouterr().out
 
     async def test_equal_timestamp_missing_comment_id_refuses_even_with_clear_current_head(
         self, monkeypatch, capsys

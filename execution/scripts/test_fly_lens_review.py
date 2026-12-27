@@ -11,6 +11,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
+import approve_pr_as_app as approval  # noqa: E402
+import lens_receipts  # noqa: E402
+
+_REAL_ROUND_GATE = f.check_round_gate
 
 HEAD = "a" * 40
 
@@ -20,6 +24,11 @@ def _no_real_github_for_prompts(monkeypatch):
     """main() reads each lens prompt with the real `gh` unless a test says otherwise."""
     monkeypatch.setattr(f, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
+    monkeypatch.setattr(f, "check_round_gate", lambda repo, pr, head: (True, "round 1 of 3"))
+    monkeypatch.setattr(f.lens_receipts, "reserve", lambda key, meta: (
+        "reserved", f.lens_receipts.Reservation(key, "token", meta)))
+    monkeypatch.setattr(f.lens_receipts, "settle", lambda *args, **kwargs: True)
+    monkeypatch.setattr(f.lens_receipts, "release", lambda *args, **kwargs: True)
 GOOD = "**\U0001F916 Pavo - Ateles swarm, pm lens panelist**\n**SIGNED_OFF**\n\nFine.\n"
 
 
@@ -79,6 +88,83 @@ def test_head_is_pinned_in_brief_and_record(tmp_path):
     assert f"Review ONLY head `{HEAD}`" in brief and f"(head {HEAD})" in brief
     summ = json.loads((tmp_path / "summary.json").read_text())
     assert summ["head"] == HEAD and summ["lenses"][0]["reviewed_head"] == HEAD
+
+
+def test_fourth_round_refuses_before_dispatch(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(f, "check_round_gate", lambda repo, pr, head: (
+        False, "review rounds: round 4 of 3\nheads counted: 1111111, 2222222, 3333333, aaaaaaa\n"
+        "round cap reached: split or cut scope"))
+    dispatch = Script(ok_env())
+    code, posts = run(tmp_path, dispatch)
+    assert code == 7 and dispatch.calls == [] and posts == []
+    assert "round 4 of 3" in capsys.readouterr().out
+
+
+def test_unreadable_receipt_refuses_launcher(monkeypatch):
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
+    async def unreadable(*args):
+        raise lens_receipts.LensReceiptUnreadable("ledger unreadable")
+
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
+    monkeypatch.setattr(approval, "dispatched_rounds", unreadable)
+    allowed, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)
+    assert not allowed and "ledger unreadable" in reason
+
+
+@pytest.mark.parametrize("override,allowed", [(None, False), ({"id": 1}, True)])
+def test_launcher_uses_verified_operator_override(monkeypatch, override, allowed):
+    import review_rounds  # noqa: PLC0415
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
+    async def rounds(*args):
+        return review_rounds.dispatched_round_status(
+            {}, {7: {"1" * 40, "2" * 40, "3" * 40}}, [7], HEAD)
+
+    async def operator(*args):
+        return "owner", "owner", ""
+
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
+    monkeypatch.setattr(approval, "dispatched_rounds", rounds)
+    monkeypatch.setattr(approval, "_repository_operator", operator)
+    monkeypatch.setattr(review_rounds, "operator_override", lambda *args: override)
+    granted, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)
+    assert granted is allowed and "round 4 of 3" in reason
 
 
 def test_verdict_file_shape_and_summary(tmp_path):

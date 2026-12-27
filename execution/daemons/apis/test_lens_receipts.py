@@ -44,6 +44,32 @@ def test_lens_key_is_canonical_and_validated():
             lr.lens_key(*bad)
 
 
+def test_dispatched_heads_reads_all_lens_receipts(path):
+    other = lr.lens_key("owner/repo", 8, "b" * 40, "security")
+    assert lr.reserve(KEY, META, ledger=fresh(path))[0] == "reserved"
+    assert lr.reserve(other, lr.meta_for("owner/repo", 8, "b" * 40, "security"),
+                      ledger=fresh(path))[0] == "reserved"
+    assert lr.dispatched_heads("owner/repo", {7, 8}, ledger=fresh(path)) == {
+        7: {HEAD}, 8: {"b" * 40}}
+
+
+def test_dispatched_heads_fails_closed_on_read_error(path, monkeypatch):
+    def unreadable():
+        raise OSError("read failed")
+
+    ledger = fresh(path)
+    monkeypatch.setattr(ledger, "delivery_receipts", unreadable)
+    with pytest.raises(lr.LensReceiptUnreadable, match="read failed"):
+        lr.dispatched_heads("owner/repo", {7}, ledger=ledger)
+
+
+def test_dispatched_heads_fails_closed_on_malformed_relevant_row(path, monkeypatch):
+    ledger = fresh(path)
+    monkeypatch.setattr(ledger, "delivery_receipts", lambda: {KEY: {"head": HEAD}})
+    with pytest.raises(lr.LensReceiptUnreadable, match="malformed review receipt"):
+        lr.dispatched_heads("owner/repo", {7}, ledger=ledger)
+
+
 def test_reservation_survives_a_restart(path):
     outcome, res = lr.reserve(KEY, META, ledger=fresh(path))
     assert outcome == "reserved" and res.key == KEY

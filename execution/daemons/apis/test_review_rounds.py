@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,6 +35,27 @@ def _status(comments, head):
 def test_cap_stays_three():
     assert rr.ROUND_CAP == 3
     assert rr.CAP_REACHED == "round cap reached: split or cut scope"
+
+
+def test_dispatch_rounds_include_unposted_receipts_and_replacements():
+    heads = {7: {H1, H2}, 8: {H3}}
+    posted = {7: {"pm": [SimpleNamespace(head=H1)]}}
+    status = rr.dispatched_round_status(posted, heads, [7, 8], H4)
+    assert status.round_number == 4 and status.refused
+    assert all(head[:7] in status.describe() for head in (H1, H2, H3, H4))
+
+
+def test_three_dispatched_rounds_allowed_and_switch_uses_posted_only(monkeypatch):
+    heads = {7: {H1, H2}}
+    assert not rr.dispatched_round_status({}, heads, [7], H3).refused
+    monkeypatch.setattr(rr, "COUNT_EVERY_DISPATCHED_RUN", False)
+    assert rr.dispatched_round_status({}, heads, [7], H4).round_number == 1
+
+
+def test_replacement_line_is_strict():
+    assert rr.replaces_pr("Closes #1\nReplaces: #7\n") == 7
+    assert rr.replaces_pr("Replaces: #7\nReplaces: #8") is None
+    assert rr.replaces_pr("quoted Replaces: #7") is None
 
 
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():

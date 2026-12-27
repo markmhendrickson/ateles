@@ -52,12 +52,13 @@ instead; 6 at least one lens was not run, either because its role is blocked on 
 `main` (a temporary ``gh`` failure, say): do NOT run those lenses locally; clear the
 block, or re-run once the prompt is readable. 3 wins when both 3
 and 4 apply; 6 wins over 3 and 4 (still run any lens a FALL BACK line names);
-5 wins over all.
+5 wins over all; 7 means the review round cap or receipt read held launch.
 Standard library only. See docs/runbooks/fly-lens-review.md.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -107,6 +108,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 APIS_DIR = SCRIPT_DIR.parent / "daemons" / "apis"
 DEFAULT_DISPATCH = SCRIPT_DIR.parent / "daemons" / "apis" / "dispatch_role.py"
 DEFAULT_POST = SCRIPT_DIR / "post_lens_verdict.py"
+
+if str(APIS_DIR) not in sys.path:
+    sys.path.insert(0, str(APIS_DIR))
+import lens_receipts  # noqa: E402
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 VERDICT_RE = re.compile(r"^\*\*(SIGNED_OFF|APPROVE|BLOCKED|REQUEST_CHANGES)\*\*\s*$")
@@ -179,6 +184,43 @@ def resolve_head(repo: str, pr: int) -> str:
             f"(rc={proc.returncode}): {(proc.stderr or '').strip()[:200]}"
         )
     return sha
+
+
+def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
+    """Use the approval tool's receipt and replacement-chain counter before launch."""
+    if str(APIS_DIR) not in sys.path:
+        sys.path.insert(0, str(APIS_DIR))
+    import approve_pr_as_app as approval  # noqa: PLC0415
+    import lens_receipts  # noqa: PLC0415
+    import review_rounds  # noqa: PLC0415
+
+    async def read() -> tuple[bool, str]:
+        async with approval._new_client() as client:
+            data = await approval._fetch_pr(client, repo, pr)
+            if not isinstance(data, dict) or not isinstance(data.get("head"), dict):
+                raise ValueError("PR data unreadable before review round check")
+            if data["head"].get("sha") != head:
+                raise ValueError("PR head moved before review round check")
+            comments = await approval._fetch_issue_comments(client, repo, pr)
+            resolution = await asyncio.to_thread(approval.lens_comment_authors_resolution)
+            if not resolution.complete or getattr(resolution, "partial", False):
+                raise ValueError("lens comment identity resolution is incomplete")
+            status = await approval.dispatched_rounds(
+                client, repo, pr, data, comments, resolution.authors, head)
+            if not status.refused:
+                return True, status.describe()
+            owner, operator, error = await approval._repository_operator(client, repo)
+            override = (review_rounds.operator_override(comments, owner, operator, repo, pr)
+                        if owner and not error else None)
+            return bool(override), status.describe() + (
+                "\noperator override verified" if override else
+                "\nrefusing panel launch without a valid operator override")
+
+    try:
+        return asyncio.run(read())
+    except (ValueError, RuntimeError, lens_receipts.LensReceiptUnreadable,
+            approval.httpx.HTTPError, OSError) as exc:
+        return False, f"review round count unknown: {exc}; refusing panel launch"
 
 
 def resolve_changed_files(repo: str, pr: int) -> list[str]:
@@ -737,6 +779,10 @@ def main(argv: list[str] | None = None, *,
     except RuntimeError as exc:
         log(str(exc))
         return 2
+    allowed, round_message = check_round_gate(args.repo, args.pr, head)
+    print(round_message, flush=True)
+    if not allowed:
+        return 7
 
     out_dir = Path(args.out_dir) if args.out_dir else (
         Path.home() / ".ateles-work" / "fly-lens-review"
@@ -807,6 +853,18 @@ def main(argv: list[str] | None = None, *,
                 save()
                 break
             log(f"{lens}: dispatching on Fly for head {head[:12]}")
+            key = lens_receipts.lens_key(args.repo, args.pr, head, lens)
+            try:
+                receipt_state, reservation = lens_receipts.reserve(
+                    key, lens_receipts.meta_for(args.repo, args.pr, head, lens))
+            except (OSError, ValueError) as exc:
+                receipt_state, reservation = f"error ({exc.__class__.__name__})", None
+            if receipt_state != "reserved":
+                blocked += 1
+                summary["lenses"].append(blocked_row(
+                    lens, f"review receipt {receipt_state}; dispatch outcome unknown"))
+                save()
+                continue
             record: dict[str, Any]
             try:
                 record = run_lens(
@@ -814,7 +872,14 @@ def main(argv: list[str] | None = None, *,
                     task_entity_id=args.task_entity_id, out_dir=out_dir, extra=extra,
                     python=sys.executable, dispatch_script=Path(args.dispatch_script),
                     dispatch=dispatch, prompt=prompts.get(LENS_ROLES[lens]))
+                if not lens_receipts.settle(reservation, lens_receipts.AWAITING,
+                                           run_id=record.get("run_id")):
+                    blocked += 1
+                    record["status"] = "receipt_unknown"
+                    record["reason"] = "review receipt settlement failed"
             except FallBack as exc:
+                if not lens_receipts.settle(reservation, lens_receipts.FAILED):
+                    blocked += 1
                 # A refusal because Fly paused while this lens (even the last
                 # or only one) was dispatching is not a fallback: the lens is
                 # not run, here or locally, and the run ends with exit 5.
@@ -894,6 +959,11 @@ def main(argv: list[str] | None = None, *,
                 record["post_detail"] = detail
                 if ok:
                     summary["posted"] = True
+                    if not lens_receipts.release(
+                        reservation, statuses=(lens_receipts.AWAITING,)):
+                        blocked += 1
+                        record["status"] = "receipt_unknown"
+                        record["reason"] = "posted verdict receipt release failed"
                 else:
                     post_failures += 1
                     record["status"] = "post_failed"

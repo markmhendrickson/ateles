@@ -127,6 +127,44 @@ def held(key: str, *, ledger=None) -> dict | None:
         raise LensReceiptUnreadable(str(exc)) from exc
 
 
+def dispatched_heads(repository: str, pr_numbers: set[int], *, ledger=None) -> dict[int, set[str]]:
+    """Heads with retained lens dispatches for a PR and its replacements.
+
+    Confirmed posted receipts are released by the dispatcher; the caller must
+    union these heads with verified verdict comments. An unreadable or malformed
+    relevant receipt makes the count unknown and denies the gate.
+    """
+    repo = build_delivery.canonical_repository(repository)
+    try:
+        receipts = _ledger(ledger).delivery_receipts()
+    except _LEDGER_ERRORS as exc:
+        raise LensReceiptUnreadable(f"review receipt read failed: {exc}") from exc
+    if not isinstance(receipts, dict):
+        raise LensReceiptUnreadable("review receipt read returned a non-object")
+    result: dict[int, set[str]] = {number: set() for number in pr_numbers}
+    prefix = f"lens:{repo}#"
+    for key, entry in receipts.items():
+        if not isinstance(key, str) or not key.startswith(prefix):
+            continue
+        number_text = key[len(prefix):].split("@", 1)[0]
+        if not number_text.isascii() or not number_text.isdecimal():
+            raise LensReceiptUnreadable(f"malformed review receipt key: {key}")
+        number = int(number_text)
+        if number not in pr_numbers:
+            continue
+        if not isinstance(entry, dict):
+            raise LensReceiptUnreadable(f"malformed review receipt: {key}")
+        try:
+            expected = lens_key(repo, number, entry.get("head"), entry.get("lens"))
+        except ValueError as exc:
+            raise LensReceiptUnreadable(f"malformed review receipt: {key}") from exc
+        if (key != expected or entry.get("kind") != KIND
+                or entry.get("repository") != repo or entry.get("pr") != number):
+            raise LensReceiptUnreadable(f"review receipt identity mismatch: {key}")
+        result[number].add(entry["head"])
+    return result
+
+
 def claim_notification(key: str, *, ledger=None, clock=time.time) -> dict | None:
     """Mark the entry notified and return it, only for the caller whose write
     wins; None when absent, tokenless, already notified, or the write lost or
