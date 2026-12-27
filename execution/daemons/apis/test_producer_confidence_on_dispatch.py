@@ -74,6 +74,7 @@ def world(monkeypatch, tmp_path):
     rec = {
         "briefs": [], "spawns": [], "statuses": [], "runner_calls": [],
         "assessments": [], "events": [], "assessment_ok": True,
+        "status": "pending",
     }
 
     def _assess(**kw):
@@ -85,9 +86,11 @@ def world(monkeypatch, tmp_path):
 
     def _set_status(entity_id, status, **kw):
         rec["statuses"].append((entity_id, status, kw.get("reason")))
+        rec["status"] = getattr(status, "value", status)
         return True
 
     monkeypatch.setattr(apis, "set_task_status", _set_status)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: {"status": rec["status"]})
     monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {"entity_id": _id})
     monkeypatch.setattr(apis, "fetch_entity_user_id", lambda _id: "usr_test")
     monkeypatch.setattr(
@@ -257,7 +260,8 @@ def test_unreadable_policy_keeps_build_held(world, scorer, monkeypatch):
 
 
 @pytest.mark.parametrize("changes", [
-    {"assigned_to": "vanellus"},
+    # A routable non-builder reaches the gate; an unknown assignee exits earlier.
+    {"assigned_to": "monedula"},
     {"action_type": "merge_pr"},
     {"action_type": "send_external_comms"},
     {"action_type": "payment"},
