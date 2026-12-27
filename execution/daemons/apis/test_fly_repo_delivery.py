@@ -1508,6 +1508,19 @@ def test_a_missing_pull_request_is_opened_against_the_default_branch(monkeypatch
     assert calls[1][2] == {"title": "T", "head": BRANCH, "base": "main", "body": "B"}
 
 
+def test_draft_request_opens_draft_and_existing_pr_keeps_its_state(monkeypatch):
+    calls = _with_api(monkeypatch, {"GET": (200, []), "POST": (201, _pr_payload())})
+    rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                         token=TOKEN, title="T", body="B", draft=True)
+    assert calls[1][2]["draft"] is True
+
+    calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9, draft=False)]),
+                                   "PATCH": (200, None)})
+    rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                         token=TOKEN, title="T", body="B", draft=True)
+    assert "draft" not in calls[1][2]
+
+
 def test_an_existing_pull_request_is_updated_only_with_new_text(monkeypatch):
     calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9)]), "PATCH": (200, None)})
     assert _open().action == "updated" and [c[0] for c in calls] == ["GET", "PATCH"]

@@ -20,6 +20,8 @@ materialization entrypoint.
 | [Repository delivery inside a job](../deploy/fly-runner/repo_delivery.py) | Merged in [#1473](https://github.com/markmhendrickson/ateles/pull/1473). A job with a delivery specification can clone, commit, push and open or update a PR. This alone does not route normal builder work to Fly. |
 | Dispatcher routing for builder delivery | Merged in [#1475](https://github.com/markmhendrickson/ateles/pull/1475) (2026-10-20, `8656c9a2`). It adds the explicit `open_or_merge_pr` opt-in; merging it does not enable it, and this guide does not enable it. A delivery counts as verified only after the pull request is read back from GitHub and matches the runner's reported repository, base, branch and commit. |
 
+A task may set the boolean `pr_draft` field to open its delivered pull request as a draft. If the field is unset, a clear request in the task title or brief text (for example “draft PR” or “open as a draft”) also selects draft. `pr_draft: false` overrides brief text. Set `ATELES_MERGE_DEPLOYS_REPOS` to a comma-separated list of `owner/name` repositories to make every new delivered pull request for those repositories a draft; the variable is empty by default and takes precedence over the task field. Existing pull requests retain their draft state during correction and update. The dispatcher logs the reason when a new draft pull request opens.
+
 The design starts at [#1456](https://github.com/markmhendrickson/ateles/issues/1456).
 Later accepted rulings use a separate login per machine, stopped between
 jobs, including Claude. Earlier per-job Claude and API-key recommendations

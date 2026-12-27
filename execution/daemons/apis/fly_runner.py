@@ -3353,9 +3353,12 @@ def _check_delivery(delivery: Any, *, repository: str, stdin: bytes, github_requ
     """A delivery spec the job runner will accept, or ``FlyIneligible`` (the
     builder then runs locally, as today)."""
     keys = set(delivery) if isinstance(delivery, dict) else set()
-    if keys not in (set(DELIVERY_SPEC_KEYS), set(DELIVERY_SPEC_KEYS) | {"pr_number", "head_sha"}):
+    optional_draft = {"pr_draft"} if "pr_draft" in keys else set()
+    if keys - optional_draft not in (set(DELIVERY_SPEC_KEYS), set(DELIVERY_SPEC_KEYS) | {"pr_number", "head_sha"}):
         raise FlyIneligible("the delivery spec is malformed")
-    if not all(isinstance(delivery[k], str) and delivery[k] for k in keys):
+    if "pr_draft" in keys and type(delivery["pr_draft"]) is not bool:
+        raise FlyIneligible("the delivery draft field is malformed")
+    if not all(isinstance(delivery[k], str) and delivery[k] for k in keys - optional_draft):
         raise FlyIneligible("the delivery spec has an empty field")
     _delivery_repository(repository)
     if "pr_number" in delivery and (not re.fullmatch(r"[1-9][0-9]*", delivery["pr_number"])

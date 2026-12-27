@@ -190,6 +190,53 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     assert fly_runner.wants_fly("fly", "open_or_merge_pr")
 
 
+@pytest.mark.parametrize("task,merge_repos,draft,reason", [
+    ({"pr_draft": True}, "", True, "field"),
+    ({"description": "Please open a draft PR."}, "", True, "brief text"),
+    ({"description": "Open a draft pull request."}, "", True, "brief text"),
+    ({"body": "Submit this as a draft."}, "", True, "brief text"),
+    ({"brief_text": "Do not open it ready."}, "", True, "brief text"),
+    ({}, "OWNER/REPO", True, "repository list"),
+    ({"pr_draft": False}, "owner/repo", True, "repository list"),
+    ({"description": "Open a normal PR."}, "", False, ""),
+    ({"pr_draft": False, "description": "Open a draft PR."}, "", False, ""),
+])
+def test_task_draft_decision(monkeypatch, task, merge_repos, draft, reason):
+    monkeypatch.setenv("ATELES_MERGE_DEPLOYS_REPOS", merge_repos)
+    assert delivery.pr_draft_decision(task, REPO) == (draft, reason)
+
+
+def test_task_delivery_carries_draft_decision(monkeypatch):
+    monkeypatch.setattr(fly_runner, "delivery_opted_in", lambda: True)
+    snapshot = task_snapshot()
+    snapshot["pr_draft"] = True
+    plan = delivery.plan_fly_delivery(REPO, "task", key=REPO + "#123",
+                                      issue_number=123, task_snapshot=snapshot)
+    assert plan is not None and plan.spec()["pr_draft"] is True
+    assert plan.draft_reason == "field"
+    admitted = fly_runner._check_delivery(
+        plan.spec(), repository=REPO, stdin=fly_runner.PR_FILE_PLACEHOLDER.encode(),
+        github_requested=False, timeout=600)
+    assert admitted["pr_draft"] is True
+
+
+def test_opened_draft_logs_its_reason(caplog, monkeypatch):
+    plan = delivery.FlyDeliveryPlan(REPO, BRANCH, "main", REPO + "#123", 123,
+                                    pr_draft=True, draft_reason="field")
+
+    async def launch():
+        return result()
+
+    async def verified(*args):
+        return None
+
+    monkeypatch.setattr(delivery, "verify_fly_delivery", verified)
+
+    with caplog.at_level("INFO", logger="apis.build_delivery"):
+        asyncio.run(delivery.run_fly_delivery(plan, launch, lambda reason: reason))
+    assert caplog.messages.count("[apis] pull request opened as a draft (field)") == 1
+
+
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
 def test_both_entries_pass_the_delivery_spec_without_local_grants(monkeypatch, entry):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")

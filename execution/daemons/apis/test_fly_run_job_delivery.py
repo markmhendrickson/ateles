@@ -86,7 +86,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(run_job, "probe_paths_default",
                         lambda: (str(tmp_path / "operator.env"),))
     monkeypatch.setenv(run_job.DEADLINE_ENV, _deadline_in(900))
-    api = {"calls": [], "open": [], "fail": {}, "disk": []}
+    api = {"calls": [], "open": [], "fail": {}, "disk": [], "created": []}
     cleanup_errors = []
     real_clear, real_remove = rd._clear, rd.remove_work
 
@@ -120,7 +120,11 @@ def world(tmp_path, monkeypatch):
         if method == "GET":
             return 200, api["open"]
         number = 7 if method == "POST" else int(path.rsplit("/", 1)[1])
-        return (201 if method == "POST" else 200), _pr(number)
+        made = _pr(number)
+        if method == "POST":
+            made["draft"] = bool(body.get("draft", False))
+            api["created"].append(made)
+        return (201 if method == "POST" else 200), made
 
     monkeypatch.setattr(rd, "_api", fake_api)
     return {"home": home, "remote": remote, "work_root": work_root, "api": api, "tmp": tmp_path, "cleanup_errors": cleanup_errors}
@@ -449,6 +453,7 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     assert methods == ["GET", "POST"]
     post = world["api"]["calls"][1][3]
     assert post == {"title": "Fix the gate", "head": BRANCH, "base": "main", "body": "What changed."}
+    assert world["api"]["created"][0]["draft"] is False
     # The CLI ran in its checkout, was told it, and never held the token.
     assert seen["cwd"].endswith("/checkout") and seen["argv"][3] == seen["cwd"]
     assert b"@@ATELES_JOB_PR_FILE@@" not in seen["stdin"]
@@ -1067,7 +1072,8 @@ def existing_correction(world, monkeypatch, request):
 
 def test_existing_correction_preserves_wip_and_updates_only_the_admitted_pr(world, existing_correction):
     spec, calls, _ = existing_correction
-    rc, record = _run(_job(world["tmp"], delivery=spec), _agent(world))
+    # Even a draft request on a correction cannot alter the PR's state.
+    rc, record = _run(_job(world["tmp"], delivery={**spec, "pr_draft": True}), _agent(world))
     assert rc == 0 and record["delivery_status"] == "updated"
     assert record["pr_number"] == 12
     assert record["delivery_branch"] == spec["branch"]
@@ -1227,6 +1233,15 @@ def test_optional_exact_head_is_only_absent_for_legacy_new_delivery(target):
     spec = run_job._load_delivery(raw, REPO, secrets, ())
     assert spec.pr_number == (12 if target else None)
     assert spec.head_sha == ("a" * 40 if target else "")
+
+
+def test_draft_delivery_spec_opens_a_draft(world):
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    posts = [body for method, _, _, body in world["api"]["calls"] if method == "POST"]
+    assert posts and posts[0]["draft"] is True
+    assert world["api"]["created"][0]["draft"] is True
 
 
 # ── A correction's change summary is a comment, never a description ──────────

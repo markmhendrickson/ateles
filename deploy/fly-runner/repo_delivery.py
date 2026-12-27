@@ -1335,7 +1335,7 @@ def require_existing_pr(*, repository: str, number: int, branch: str,
 
 @_boundary(PR_FAILED)
 def open_or_update_pr(*, repository: str, branch: str, default_branch: str, token: str,
-                      title: str, body: str) -> PullRequest:  # fmt: skip
+                      title: str, body: str, draft: bool = False) -> PullRequest:  # fmt: skip
     """The open pull request whose head is *branch* (updated with the agent's
     text when it gave one), or a new one against the default branch."""
     check_repository(repository)
@@ -1360,9 +1360,11 @@ def open_or_update_pr(*, repository: str, branch: str, default_branch: str, toke
                 raise RepoWorkError(PR_FAILED, "the pull request could not be updated",
                                     _status_word(status))  # fmt: skip
         return PullRequest(number=existing.number, url=existing.url, action="updated")
-    status, made = _api("POST", f"/repos/{repository}/pulls", token,
-                        {"title": title or f"Changes on {branch}", "head": branch,
-                         "base": default_branch, "body": body})  # fmt: skip
+    payload = {"title": title or f"Changes on {branch}", "head": branch,
+               "base": default_branch, "body": body}
+    if draft:
+        payload["draft"] = True
+    status, made = _api("POST", f"/repos/{repository}/pulls", token, payload)
     created = _pr_from(made, repository, branch, default_branch) if status == 201 else None
     if created is None:
         raise RepoWorkError(PR_FAILED, "the pull request could not be opened", _status_word(status))
