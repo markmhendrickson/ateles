@@ -1,4 +1,8 @@
-"""Pure, fail-closed interpretation of a staff reply to one approval message."""
+"""Pure, fail-closed interpretation of a staff reply to one approval message.
+
+Within an action, the longest matching vocabulary word wins; equal lengths sort
+by the folded word for deterministic precedence.
+"""
 
 from __future__ import annotations
 
@@ -45,12 +49,12 @@ def _word_match(line: str, words: Any, *, allow_suffix: bool) -> str | None:
     folded = _fold(line)
     if folded is None:
         return None
-    for word in words:
-        if not isinstance(word, str) or not word.strip():
-            continue
-        token = _fold(word)
-        if not token:
-            continue
+    tokens = sorted(
+        (token for word in words if isinstance(word, str) and word.strip()
+         if (token := _fold(word))),
+        key=lambda token: (-len(token), token),
+    )
+    for token in tokens:
         if folded == token:
             return ""
         if allow_suffix:
@@ -88,6 +92,11 @@ def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -
             and authenticated_domain.casefold() == sender_domain.casefold())
 
 
+def _valid_sender_address(sender_address: Any) -> bool:
+    return (type(sender_address) is str
+            and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", sender_address) is not None)
+
+
 def interpret_approval_reply(
     reply: Mapping[str, Any],
     approval: Mapping[str, Any],
@@ -99,6 +108,9 @@ def interpret_approval_reply(
     """Decide one reply; the caller alone may resolve a checkpoint or create a draft."""
     if not isinstance(reply, Mapping):
         return ApprovalReplyResult("refused_unauthenticated")
+    sender_address = reply.get("sender_address")
+    if not _valid_sender_address(sender_address):
+        return ApprovalReplyResult("refused_unauthenticated")
     auth = reply.get("auth_results")
     if not isinstance(auth, Mapping) or any(
         not isinstance(auth.get(field), str)
@@ -109,15 +121,15 @@ def interpret_approval_reply(
     if auth["dmarc"] in {"fail", "unreadable"}:
         return ApprovalReplyResult("refused_unauthenticated")
     if not (auth["dmarc"] == "pass"
-            or (_aligned_domain(auth, "spf", reply.get("sender_address"))
-                and _aligned_domain(auth, "dkim", reply.get("sender_address")))):
+            or (_aligned_domain(auth, "spf", sender_address)
+                and _aligned_domain(auth, "dkim", sender_address))):
         return ApprovalReplyResult("refused_unauthenticated")
 
     if not isinstance(binding, Mapping):
         return ApprovalReplyResult("refused_not_approver")
     addresses = binding.get("registered_addresses")
     allowed = binding.get("resolve_allowed")
-    approver = addresses.get(reply.get("sender_address")) if isinstance(addresses, Mapping) else None
+    approver = addresses.get(sender_address) if isinstance(addresses, Mapping) else None
     approver_id = approver.get("approver_id") if isinstance(approver, Mapping) else None
     name = approver.get("display_name") if isinstance(approver, Mapping) else None
     if (not isinstance(approver_id, str) or not approver_id
@@ -180,7 +192,8 @@ def interpret_approval_reply(
     max_age = staleness.get("max_draft_age")
     if staleness.get("draft_inputs_changed") is not False:
         return ApprovalReplyResult("refused_stale", "draft_inputs_changed")
-    if (not isinstance(created, datetime) or not isinstance(now, datetime)
+    if (not isinstance(created, datetime) or not isinstance(last_message, datetime)
+            or not isinstance(now, datetime)
             or not isinstance(max_age, timedelta) or max_age < timedelta(0)):
         return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
     try:
@@ -188,7 +201,7 @@ def interpret_approval_reply(
             return ApprovalReplyResult("refused_stale", "invalid_staleness_data")
         if now - created > max_age:
             return ApprovalReplyResult("refused_stale", "draft_too_old")
-        if not isinstance(last_message, datetime) or last_message > created:
+        if last_message > created:
             return ApprovalReplyResult("refused_stale", "new_patient_message")
     except (TypeError, ValueError):
         return ApprovalReplyResult("refused_stale", "invalid_staleness_data")

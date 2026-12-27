@@ -10,7 +10,7 @@ from lib.workflow_engine.approval_reply import interpret_approval_reply
 NOW = datetime(2026, 12, 25, tzinfo=timezone.utc)
 
 
-def decide(*, now=NOW, **changes):
+def decide(*, now=NOW, missing_staleness_key=None, **changes):
     reply = {
         "sender_address": "staff-a@example.test",
         "text": "ENVIAR",
@@ -41,6 +41,8 @@ def decide(*, now=NOW, **changes):
             parts[key].update(value)
         else:
             parts[key] = value
+    if missing_staleness_key is not None:
+        parts["staleness"].pop(missing_staleness_key)
     return interpret_approval_reply(parts["reply"], parts["approval"], parts["binding"],
                                     parts["vocabulary"], parts["staleness"], now)
 
@@ -108,8 +110,51 @@ def test_same_display_name_does_not_authorize_another_approver():
     assert result.kind == "refused_not_approver"
 
 
+@pytest.mark.parametrize("sender", [[], "", None, "no-at-sign", "a@@example.test", " a@example.test "])
+def test_malformed_sender_refuses_before_binding_lookup(sender):
+    binding = {"registered_addresses": {
+        "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+    }}
+    if not isinstance(sender, list):
+        binding["registered_addresses"][sender] = {"approver_id": "staff-a", "display_name": "Staff A"}
+    result = decide(reply={"sender_address": sender}, binding=binding)
+    assert result.kind == "refused_unauthenticated"
+
+
+@pytest.mark.parametrize("action", ["reject", "correct"])
+@pytest.mark.parametrize("words", [["NO", "NO GRACIAS"], ["NO GRACIAS", "NO"]])
+def test_longest_word_takes_precedence_within_action(action, words):
+    vocabulary = {"approve": ["SEND"], "reject": ["STOP"], "correct": ["EDIT"]}
+    vocabulary[action] = words
+    text = "NO GRACIAS" if action == "reject" else "NO GRACIAS nuevo"
+    result = decide(vocabulary=vocabulary, reply={"text": text})
+    if action == "reject":
+        assert (result.kind, result.reason) == ("reject", None)
+    else:
+        assert (result.kind, result.text) == ("correct", "nuevo")
+
+
 def test_non_mapping_staleness_fails_closed():
     result = decide(staleness=None)
+    assert (result.kind, result.reason) == ("refused_stale", "invalid_staleness_data")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("draft_created_at", None),
+    ("draft_created_at", "bad"),
+    ("patient_last_message_at", None),
+    ("patient_last_message_at", "bad"),
+    ("now", None),
+    ("now", "bad"),
+])
+def test_malformed_freshness_inputs_fail_closed(field, value):
+    result = decide(now=value) if field == "now" else decide(staleness={field: value})
+    assert (result.kind, result.reason) == ("refused_stale", "invalid_staleness_data")
+
+
+@pytest.mark.parametrize("field", ["draft_created_at", "patient_last_message_at"])
+def test_missing_freshness_inputs_fail_closed(field):
+    result = decide(missing_staleness_key=field)
     assert (result.kind, result.reason) == ("refused_stale", "invalid_staleness_data")
 
 
