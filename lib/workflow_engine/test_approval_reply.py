@@ -215,8 +215,8 @@ def test_distinct_unicode_domains_do_not_align(method, sender_domain, authentica
 
 
 @pytest.mark.parametrize("method", ["spf", "dkim"])
-@pytest.mark.parametrize("authenticated_domain", ["EXAMPLE.TEST", "example.test."])
-def test_ascii_case_and_trailing_dot_align(method, authenticated_domain):
+@pytest.mark.parametrize("authenticated_domain", ["EXAMPLE.TEST"])
+def test_ascii_case_aligns(method, authenticated_domain):
     auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
             "spf_domain": "example.test", "dkim_domain": "example.test"}
     auth[f"{method}_domain"] = authenticated_domain
@@ -251,11 +251,26 @@ def test_nonconvertible_sender_domain_refuses_alignment():
     assert result.kind == "refused_unauthenticated"
 
 
-def test_registered_address_domain_uses_ascii_case_and_trailing_dot():
-    sender = "staff-a@EXAMPLE.TEST."
+def test_registered_address_domain_uses_ascii_case():
+    sender = "staff-a@EXAMPLE.TEST"
     auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
             "spf_domain": "example.test", "dkim_domain": "example.test"}
     assert decide(reply={"sender_address": sender, "auth_results": auth}).kind == "approve"
+
+
+def test_malformed_sender_domain_refuses_even_with_dmarc_pass():
+    sender = "staff-a@example.test."
+    binding = {"registered_addresses": {
+        sender: {"approver_id": "staff-a", "display_name": "Staff A"},
+    }}
+    assert decide(reply={"sender_address": sender}, binding=binding).kind == "refused_unauthenticated"
+
+
+@pytest.mark.parametrize("method", ["spf", "dkim"])
+def test_supplied_malformed_auth_domain_refuses_even_with_dmarc_pass(method):
+    auth = {"dmarc": "pass", "spf": "pass", "dkim": "pass",
+            f"{method}_domain": "-example.test"}
+    assert decide(reply={"auth_results": auth}).kind == "refused_unauthenticated"
 
 
 def test_ambiguous_registered_address_domain_refuses():
@@ -273,6 +288,57 @@ def test_malformed_registered_address_row_refuses(bad_address):
         bad_address: {"approver_id": "staff-b", "display_name": "Staff B"},
     }}
     assert decide(binding=binding).kind == "refused_not_approver"
+
+
+@pytest.mark.parametrize("address,record", [
+    ("staff-b@example.test", None),
+    ("staff-b@example.test", "not a record"),
+    ("staff-b@example.test", {"display_name": "Staff B"}),
+    ("staff-b@example.test", {"approver_id": "staff-b"}),
+    ("staff-b@example.test", {"approver_id": 2, "display_name": "Staff B"}),
+    ("staff-b@example.test", {"approver_id": "staff-b", "display_name": 2}),
+    ("", {"approver_id": "staff-b", "display_name": "Staff B"}),
+    (17, {"approver_id": "staff-b", "display_name": "Staff B"}),
+])
+def test_unrelated_malformed_registry_row_refuses_approval(address, record):
+    binding = {"registered_addresses": {
+        "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+        address: record,
+    }}
+    assert decide(binding=binding).kind == "refused_not_approver"
+
+
+@pytest.mark.parametrize("allowed", [
+    {"staff-a", None},
+    ["staff-a", 2],
+    ["staff-a", ""],
+    ["staff-a", {"bad": "value"}],
+])
+def test_malformed_unrelated_allowed_value_refuses_approval(allowed):
+    assert decide(binding={"resolve_allowed": allowed}).kind == "refused_not_approver"
+
+
+@pytest.mark.parametrize("domain", [
+    ".example.test", "example.test.", "example..test", "-example.test",
+    "example-.test", "", "a" * 64 + ".test", "a." * 125 + "test",
+])
+def test_malformed_domain_refuses_across_authentication_inputs(domain):
+    sender = f"staff-a@{domain}"
+    auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+            "spf_domain": domain, "dkim_domain": domain}
+    binding = {"registered_addresses": {
+        sender: {"approver_id": "staff-a", "display_name": "Staff A"},
+    }}
+    assert decide(reply={"sender_address": sender, "auth_results": auth}, binding=binding).kind == "refused_unauthenticated"
+    for method in ("spf", "dkim"):
+        method_auth = {"dmarc": "none", "spf": "pass", "dkim": "pass",
+                       "spf_domain": "example.test", "dkim_domain": "example.test"}
+        method_auth[f"{method}_domain"] = domain
+        assert decide(reply={"auth_results": method_auth}).kind == "refused_unauthenticated"
+    assert decide(binding={"registered_addresses": {
+        "staff-a@example.test": {"approver_id": "staff-a", "display_name": "Staff A"},
+        f"staff-b@{domain}": {"approver_id": "staff-b", "display_name": "Staff B"},
+    }}).kind == "refused_not_approver"
 
 
 @pytest.mark.parametrize("spf,dkim", [("pass", "none"), ("none", "pass")])

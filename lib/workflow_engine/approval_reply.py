@@ -94,7 +94,7 @@ def _aligned_domain(auth: Mapping[str, Any], method: str, sender_address: Any) -
 def _canonical_domain(domain: Any) -> str | None:
     if not isinstance(domain, str):
         return None
-    name = domain.removesuffix(".")
+    name = domain
     if not name:
         return None
     try:
@@ -110,8 +110,12 @@ def _canonical_domain(domain: Any) -> str | None:
             unicodedata.normalize("NFC", name).translate(ascii_lower)):
         return None
     canonical = ascii_name.translate(ascii_lower)
-    if re.fullmatch(r"[a-z0-9.-]+", canonical) is None:
+    if len(canonical) > 253:
         return None
+    for label in canonical.split("."):
+        if (not 1 <= len(label) <= 63 or label[0] == "-" or label[-1] == "-"
+                or re.fullmatch(r"[a-z0-9-]+", label) is None):
+            return None
     return canonical
 
 
@@ -124,11 +128,15 @@ def _registered_approver(addresses: Any, sender_address: str) -> Any:
         return None
     matches = []
     for address, approver in addresses.items():
-        if not isinstance(address, str) or address.count("@") != 1:
+        if not _valid_sender_address(address):
             return None
         registered_local, registered_domain = address.rsplit("@", 1)
         canonical_registered = _canonical_domain(registered_domain)
-        if not registered_local or canonical_registered is None:
+        if (not isinstance(approver, Mapping)
+                or type(approver.get("approver_id")) is not str
+                or not approver["approver_id"].strip()
+                or type(approver.get("display_name")) is not str
+                or not approver["display_name"].strip()):
             return None
         if registered_local == local and canonical_registered == sender_domain:
             matches.append(approver)
@@ -136,8 +144,11 @@ def _registered_approver(addresses: Any, sender_address: str) -> Any:
 
 
 def _valid_sender_address(sender_address: Any) -> bool:
-    return (type(sender_address) is str
-            and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", sender_address) is not None)
+    if type(sender_address) is not str or sender_address.count("@") != 1:
+        return False
+    local, domain = sender_address.rsplit("@", 1)
+    return bool(local and not any(character.isspace() for character in local)
+                and _canonical_domain(domain) is not None)
 
 
 def interpret_approval_reply(
@@ -159,6 +170,9 @@ def interpret_approval_reply(
         not isinstance(auth.get(field), str)
         or auth.get(field) not in {"pass", "fail", "none", "unreadable"}
         for field in ("spf", "dkim", "dmarc")
+    ) or any(
+        field in auth and _canonical_domain(auth[field]) is None
+        for field in ("spf_domain", "dkim_domain")
     ):
         return ApprovalReplyResult("refused_unauthenticated")
     if auth["dmarc"] in {"fail", "unreadable"}:
@@ -172,12 +186,14 @@ def interpret_approval_reply(
         return ApprovalReplyResult("refused_not_approver")
     addresses = binding.get("registered_addresses")
     allowed = binding.get("resolve_allowed")
+    if (not isinstance(allowed, (set, frozenset, list, tuple))
+            or any(type(value) is not str or not value.strip() for value in allowed)):
+        return ApprovalReplyResult("refused_not_approver")
     approver = _registered_approver(addresses, sender_address)
     approver_id = approver.get("approver_id") if isinstance(approver, Mapping) else None
     name = approver.get("display_name") if isinstance(approver, Mapping) else None
     if (not isinstance(approver_id, str) or not approver_id
             or not isinstance(name, str) or not name
-            or not isinstance(allowed, (set, frozenset, list, tuple))
             or approver_id not in allowed):
         return ApprovalReplyResult("refused_not_approver")
 
