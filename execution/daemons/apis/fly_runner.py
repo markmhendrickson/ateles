@@ -1344,11 +1344,13 @@ class FlyLedger:
         return self._write_delivery(key, write)
 
     def settle_orphaned_delivery(self, key: str, expected: dict, task_id: str,
-                                 started_at: float, *, before) -> bool:
+                                 started_at: float, *, machine_status: dict | None = None,
+                                 before) -> bool:
         """Settle a pre-start, runless launch under the ledger lock.
 
         The callback writes the audit intent before the replacement. A changed
-        receipt or a newly reserved run leaves the receipt untouched.
+        receipt, live or uncertain queue owner, machine read, or newly reserved
+        run leaves the receipt untouched.
         """
         with self._locked():
             data = self._load()
@@ -1366,6 +1368,38 @@ class FlyLedger:
                     or held["recorded_at"] >= started_at
                     or any(row.get("task_id") == task_id
                            for row in data["in_flight"].values())):
+                return False
+            waiters = [row for row in data.get("queue_waiters", {}).values()
+                       if row["task_id"] == task_id]
+            if any(not owner_provably_dead(data["owners"].get(row["owner"]))
+                   for row in waiters):
+                log.warning("refusing orphaned delivery settlement: queue owner live or unknown")
+                return False
+            import fly_machine_status
+
+            try:
+                fly_machine_status._check_envelope(machine_status)
+            except ValueError:
+                log.warning("refusing orphaned delivery settlement: machine read invalid")
+                return False
+            if (not isinstance(machine_status, dict)
+                    or machine_status.get("complete") is not True
+                    or not isinstance(machine_status.get("machines"), list)
+                    or not machine_status["machines"]
+                    or machine_status.get("errors") not in (None, [])
+                    or {row["provider"] for row in machine_status["machines"]}
+                    != set(fly_machine_status.PROVIDERS)
+                    or any(not isinstance(row, dict)
+                           or row.get("machine_state") == "unknown"
+                           or row.get("run_marker_present") is True
+                           or row.get("job_config_present") is True
+                           or (row.get("machine_state") != "absent"
+                               and (row.get("run_marker_present") is not False
+                                    or row.get("job_config_present") is not False))
+                           or row.get("run_id") is not None
+                           or row.get("job_run_id") is not None
+                           for row in machine_status["machines"])):
+                log.warning("refusing orphaned delivery settlement: machine state live or unknown")
                 return False
             before()
             replacement = {**held, "status": "not_delivered", "commit": "",

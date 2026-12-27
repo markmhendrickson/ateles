@@ -2722,11 +2722,16 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
     dead = [(run_id, row) for run_id, row in waiters.items()
             if not row.get("review", False)
             and fly_runner.owner_provably_dead(owners.get(row["owner"]))]
+    receipt_candidates = any(
+        entry.get("status") == "launching" and entry.get("run_id") == ""
+        for entry in doc.get("deliveries", {}).values())
     active: set[str] = set()
-    machines_known = not dead
-    if dead:
+    machines = None
+    machines_known = not dead and not receipt_candidates
+    if dead or receipt_candidates:
         try:
-            providers = tuple(sorted({row["provider"] for _, row in dead}))
+            providers = (fly_machine_status.PROVIDERS if receipt_candidates else
+                         tuple(sorted({row["provider"] for _, row in dead})))
             machines = await fly_machine_status.collect(providers)
             fly_machine_status._check_envelope(machines)
             if not machines["complete"]:
@@ -2816,8 +2821,11 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
 
             changed = await asyncio.to_thread(
                 ledger.settle_orphaned_delivery, key, entry, task_id, started_at,
+                machine_status=machines if machines_known else None,
                 before=audit_intent)
             if not changed:
+                log.info("[%s] Fly startup settlement: receipt %s left unchanged; "
+                         "live or unknown work or changed evidence", DAEMON_NAME, key)
                 continue
             counts["receipts"] += 1
             log.info("[%s] Fly startup settlement: receipt %s not_delivered (task %s)",
