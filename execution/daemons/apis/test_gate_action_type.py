@@ -64,6 +64,55 @@ scorer = _dispatch_world.scorer
 world = _dispatch_world.world
 
 FALLBACK = ExecutionPolicy(entity_id="fallback", loaded=False)
+ANALYSIS_POLICY = ExecutionPolicy(
+    entity_id="analysis-policy", loaded=True,
+    low_blast_action_types=FALLBACK.low_blast_action_types | {"analysis"},
+)
+
+
+@pytest.mark.parametrize("word", ["deploy", "send", "release"])
+def test_quoted_records_are_data_only_for_confined_analysis(word):
+    from lib.daemon_runtime.action_type import QUOTED_RECORDS_START, QUOTED_RECORDS_END
+    snap = {"action_type": "analysis", "title": "Review old task titles",
+            "description": f"Read and summarize.\n{QUOTED_RECORDS_START}\nOld task: {word} the thing\n{QUOTED_RECORDS_END}"}
+    assert apis._resolve_gate_action_type("fringilla", snap, ANALYSIS_POLICY).value == "analysis"
+    assert resolve_gate_action_type(
+        "fringilla", snap, verdict=lambda at: ANALYSIS_POLICY.blast_radius_for(at).value,
+        confined_analysis=False,
+    ).value != "analysis"
+    decision = evaluate_gate(confidence=1.0, action_type="analysis", policy=ANALYSIS_POLICY)
+    assert decision.action == GateAction.AUTO_EXECUTE
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "unterminated", "reordered", "nested", "outside"])
+def test_quoted_records_fail_closed(mutation):
+    from lib.daemon_runtime.action_type import QUOTED_RECORDS_START as start, QUOTED_RECORDS_END as end
+    middle = f"{start}\ndeploy the thing\n{end}"
+    body = {"duplicate": f"{middle}\n{start}\n{end}",
+            "unterminated": f"{start}\ndeploy the thing",
+            "reordered": f"{end}\n{start}\ndeploy the thing",
+            "nested": f"{start}\n{start}\ndeploy the thing\n{end}\n{end}",
+            "outside": f"deploy the thing\n{middle}"}[mutation]
+    snap = {"action_type": "compute_only_analysis", "description": body}
+    assert apis._resolve_gate_action_type("fringilla", snap, FALLBACK).value != "compute_only_analysis"
+
+
+def test_quoted_records_do_not_exempt_another_action_type():
+    from lib.daemon_runtime.action_type import QUOTED_RECORDS_START as start, QUOTED_RECORDS_END as end
+    snap = {"action_type": "local_edit", "description": f"{start}\ndeploy the thing\n{end}"}
+    assert apis._resolve_gate_action_type("fringilla", snap, ANALYSIS_POLICY).value == "release"
+
+
+@pytest.mark.parametrize("field", ["title", "body", "description"])
+def test_quoted_section_never_hides_an_outside_instruction(field):
+    from lib.daemon_runtime.action_type import QUOTED_RECORDS_START as start, QUOTED_RECORDS_END as end
+    description = f"{start}\ndeploy the thing\n{end}"
+    snap = {"action_type": "analysis", "description": description}
+    if field == "description":
+        snap[field] = f"deploy the thing\n{description}"
+    else:
+        snap[field] = "deploy the thing"
+    assert apis._resolve_gate_action_type("fringilla", snap, ANALYSIS_POLICY).value == "release"
 
 # ═══ A. Decoupling ═══════════════════════════════════════════════════════════
 

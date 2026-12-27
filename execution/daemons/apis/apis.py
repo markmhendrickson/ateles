@@ -273,7 +273,9 @@ from lib.daemon_runtime.action_type import (  # noqa: E402
     SOURCE_AGENT_PRIOR,
     ResolvedActionType,
     infer_action_type_from_text,
+    instruction_fields_for_gate,
     infer_dispatch_action_type,
+    quoted_records_analysis,
     resolve_gate_action_type,
 )
 from lib.daemon_runtime.gating import (  # noqa: E402
@@ -527,6 +529,9 @@ def _resolve_gate_action_type(
         snapshot,
         _AGENT_ACTION_TYPE,
         verdict=lambda at: policy.blast_radius_for(at).value,
+        # The task dispatch below forces this exact class onto a confined Fly
+        # runner. A refusal there cannot fall back to a local harness.
+        confined_analysis=quoted_records_analysis(snapshot),
     )
 
 
@@ -963,6 +968,8 @@ async def _spawn_harness_skill(
     """
     title = snapshot.get("title", "(untitled)")
     body = snapshot.get("body", "") or snapshot.get("description", "")
+    if quoted_records_analysis(snapshot) and snapshot.get("body"):
+        body = f"{snapshot['body']}\n\n{snapshot['description']}"
     prompt = (
         f"Invoke the {skill} agent per the supplied system and skill instructions.\n\n"
         f"Task {entity_id} (trigger={trigger}): {title}\n\n"
@@ -986,6 +993,7 @@ async def _spawn_harness_skill(
     # live action_policy does not map resolves to `top`, so a task with no
     # recognizable class never silently runs cheap.
     action_class = _dispatch_action_class(skill, snapshot)
+    confined_analysis = quoted_records_analysis(snapshot)
 
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch
@@ -1126,6 +1134,7 @@ async def _spawn_harness_skill(
             agent_session_id=run_agent_session_id or "",
             notifier=notifier,
             action_class=action_class,
+            confined_analysis=confined_analysis,
             **delivery,
             **pinned,
         )
@@ -3585,9 +3594,8 @@ def _guessed_owner_is_low_stakes(skill: str, snapshot: dict) -> bool:
         # action named there means this is not just the builder's default.
         return (
             infer_action_type_from_text(
-                snapshot.get("title"),
-                snapshot.get("body"),
-                snapshot.get("description"),
+                *instruction_fields_for_gate(
+                    snapshot, confined_analysis=quoted_records_analysis(snapshot)),
                 verdict=lambda at: policy.blast_radius_for(at).value,
             )
             is None

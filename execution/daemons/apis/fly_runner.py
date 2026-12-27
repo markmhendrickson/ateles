@@ -2764,6 +2764,22 @@ def confined_claude_argv(argv: list[str], role_tools: list[str]) -> list[str]:
             [*denied, *CLOUD_CONFINED_DENIED_TOOLS, *CLOUD_CONFINED_DENIED_PATHS]))]
 
 
+def confined_analysis_argv(argv: list[str]) -> list[str]:
+    """A task carrying quoted data gets no built-in or MCP tools."""
+    out, denied = _confined_base(argv)
+    out = [item for item in out if item != MCP_CONFIG_PLACEHOLDER]
+    if "--mcp-config" in out:
+        index = out.index("--mcp-config")
+        del out[index:index + 1]
+    return [*out, "--strict-mcp-config", "--setting-sources", "",
+            "--disable-slash-commands", "--tools", "",
+            "--disallowed-tools", ",".join(dict.fromkeys([
+                *denied, *CLOUD_CONFINED_DENIED_TOOLS,
+                "Edit", "Write", "NotebookEdit", "MultiEdit", "TodoWrite",
+                *CLOUD_CONFINED_DENIED_PATHS,
+            ]))]
+
+
 # Denied by name to a web-with-reads child: the confined list less the web
 # tools, plus the file-writing tools.
 CLOUD_WEB_CONFINED_DENIED_TOOLS = (
@@ -3054,6 +3070,7 @@ def build_job(
     github_read_only: bool = False,
     default_timeout: int | None = None,
     policy_prompt: str = "",
+    confined_analysis: bool = False,
 ) -> FlyJob:
     """Check eligibility and assemble the job, minus the GitHub token (which
     is minted at launch). Raises ``FlyIneligible`` with the reason.
@@ -3100,6 +3117,14 @@ def build_job(
             f"the dispatch timeout is outside 1 to {MAX_JOB_TIMEOUT_SECONDS} seconds")
     if provider not in RUNNER_BINARIES:
         raise FlyIneligible(f"provider {provider!r} has no Fly runner", provider_specific=True)
+    if confined_analysis:
+        if provider != "claude" or github_requested or delivery is not None or github_read_only:
+            raise FlyIneligible("quoted-record analysis requires a tool-free Claude Fly job",
+                                provider_specific=provider != "claude", never_local=True)
+        # The task may list a broad role grant, but no role tool or MCP server
+        # is shipped for this one job.
+        role_tools = []
+        neotoma_tools_granted = False
     for flag, why in (
         (local_review, "local_review runs stay on the Mac"),
         (inference_only, "inference_only runs stay on the Mac"),
@@ -3266,7 +3291,10 @@ def build_job(
     stdin, argv, system_prompt = _limit_job_rules(policy_prompt, stdin, argv, system_prompt)
     # Neotoma tools and any other capability never travel together: the child
     # given them is Claude, confined; every other child gets none.
-    if web_reads:
+    if confined_analysis:
+        argv = confined_analysis_argv(
+            without_ambient_mcp_config(provider, without_neotoma_mcp(provider, argv)))
+    elif web_reads:
         argv = confined_web_claude_argv(argv, role_tools)
     elif give_neotoma_tools:
         argv = confined_claude_argv(argv, role_tools)
