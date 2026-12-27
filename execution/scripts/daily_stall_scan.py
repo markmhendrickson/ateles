@@ -228,7 +228,7 @@ def run(now, probe_task=None):
         for target in (task["entity_id"], ident):
             if target and target not in checked_approvals:
                 checked_approvals.add(target)
-                briefs.extend(client.query("checkpoint_brief", {
+                briefs.extend(client.query("checkpoint_brief", {  # vocab-ok: live record type, retired name pending migration
                     "status": {"op": "eq", "value": "approved"},
                     "task_entity_id": {"op": "eq", "value": target},
                 }))
