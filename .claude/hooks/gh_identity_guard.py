@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Guard pull-request and issue writes made through literal gh shell calls.
 
-This judges command text, not programs called by the command or direct HTTP.
-Unreadable authority and identity refuse covered writes.
+This judges command text, not programs that call gh, direct HTTP, commands
+built at run time, or commands on other machines. Unreadable authority and
+identity refuse covered writes.
 """
 from __future__ import annotations
 
@@ -30,6 +31,11 @@ ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=([^\s]*)$")
 SUBSTITUTION = re.compile(r"\$\(gh auth token --user ([A-Za-z0-9-]+)\)")
 GH_SCOPE = re.compile(r"(?:^|[\s;&|(`])(?:[\w./-]*/)?gh\s+(?:(?:-R(?:\S+|\s+\S+)|--(?:repo|hostname)(?:=\S+|\s+\S+))\s+)*(?:pr|issue|api)\b")
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+TEXT_COMMANDS = {"echo", "printf", "grep", "rg", "git"}
+SHELL_COMMANDS = {"bash", "sh", "zsh", "eval"}
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1")
+SHELL_WORD = re.compile(r"(?:^|[\s;&|(/])(?:bash|sh|zsh|eval)\b")
+SIMPLE_WORDS = re.compile(r"[A-Za-z0-9_./-]+(?:[ \t]+[A-Za-z0-9_./-]+)*\Z")
 
 
 def _deny(reason: str, action: str) -> int:
@@ -160,9 +166,10 @@ def _api_write(args: list[str]) -> bool:
                     document = source.read_text(encoding="utf-8")
                 except (OSError, UnicodeError):
                     return True
-            if "mutation" in re.sub(r"#[^\n]*", "", document).lower() and re.search(r"\bmutation\b", document, re.I):
+            graphql_code = re.sub(r'""".*?"""|"(?:\\.|[^"\\])*"|#[^\n]*', ' ', document, flags=re.S)
+            if re.search(r"(?:\A|\})\s*mutation\b", graphql_code, re.I):
                 return True
-            if "$" in document or document in {"-", ""}:
+            if document in {"-", ""} or re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", document):
                 return True
         return any(word in {"--input", "-f", "-F"} and j + 1 >= len(args) for j, word in enumerate(args))
     segments = [unquote(segment).lower() for segment in urlsplit(path).path.split("/") if segment]
@@ -221,52 +228,157 @@ def _empty_token_action(words: list[str], assignments: dict[str, str]) -> str | 
     return None
 
 
-def _commands(command: str):
-    # File heredocs are data. Shell heredocs execute their bodies.
-    lines = command.splitlines()
-    kept = []
+def _scan_command(command: str) -> str:
+    """Remove comments and file heredoc data without losing executable lines."""
+    out: list[str] = []
+    pending: list[str] = []
+    quote = None
+    line_start = 0
     i = 0
-    while i < len(lines):
-        line = lines[i]
-        match = re.search(r"<<-?\s*['\"]?([A-Za-z_][\w-]*)['\"]?", line)
-        if match:
-            body = []
+    n = len(command)
+    while i < n:
+        char = command[i]
+        if char == "\\" and quote != "'":
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1] in " \t\n;(&|"):
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        elif char == "$" and command.startswith("$((", i):
+            end = command.find("))", i + 3)
+            if end >= 0:
+                out.append("0")
+                i = end + 2
+                continue
+        elif char == "<" and command.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        elif char == "<" and command.startswith("<<", i):
+            match = HEREDOC.match(command, i)
+            if match:
+                pending.append(match.group(2))
+                out.append(" ")
+                i = match.end()
+                continue
+        if char == "\n" and quote is None:
+            line = "".join(out[line_start:])
+            out.append("\n")
             i += 1
-            while i < len(lines) and lines[i].strip() != match.group(1):
-                body.append(lines[i]); i += 1
-            if re.search(r"\b(?:bash|sh|zsh)\s*<<", line):
-                kept.extend(body)
-            else:
-                kept.append(line)
-        else:
-            kept.append(line)
+            for delimiter in pending:
+                body = []
+                while i < n:
+                    end = command.find("\n", i)
+                    end = n if end < 0 else end
+                    value = command[i:end]
+                    i = min(n, end + 1)
+                    if value.strip() == delimiter:
+                        break
+                    body.append(value)
+                if _heredoc_runs_shell(line):
+                    out.append(_scan_command("\n".join(body)))
+                    out.append("\n")
+            pending.clear()
+            line_start = len(out)
+            continue
+        out.append(char)
         i += 1
-    command = ";".join(kept)
-    replacements = {}
-    def replace(match):
-        marker = f"__GH_TOKEN_SUB_{len(replacements)}__"
-        replacements[marker] = match.group(1)
-        return marker
-    command = SUBSTITUTION.sub(replace, command)
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+    return "".join(out)
+
+
+def _heredoc_runs_shell(line: str) -> bool:
+    for words in _commands(line):
+        lead = next((word for word in words if not ASSIGNMENT.fullmatch(word)), "")
+        if Path(lead).name in SHELL_COMMANDS:
+            return True
+        if lead in {"env", "command", "time", "nohup", "sudo", "exec"}:
+            if any(Path(word).name in SHELL_COMMANDS for word in words[1:]):
+                return True
+    return False
+
+
+def _extract_nested(command: str) -> tuple[str, dict[str, str], list[str]]:
+    """Keep substitutions out of the outer lexer and return their shell text."""
+    out: list[str] = []
+    replacements: dict[str, str] = {}
+    nested: list[str] = []
+    substitution_count = 0
+    quote = None
+    i = 0
+    n = len(command)
+    while i < n:
+        char = command[i]
+        if char == "\\" and quote != "'":
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        if char == "'" and quote != '"':
+            quote = None if quote == "'" else "'"
+        elif char == '"' and quote != "'":
+            quote = None if quote == '"' else '"'
+        elif quote != "'" and (char == "`" or (char == "$" and command.startswith("$(", i))):
+            tick = char == "`"
+            start = i + (1 if tick else 2)
+            if tick:
+                end = command.find("`", start)
+            else:
+                depth = 1
+                end = start
+                while end < n and depth:
+                    if command[end] == "(":
+                        depth += 1
+                    elif command[end] == ")":
+                        depth -= 1
+                    end += 1
+                end -= 1 if depth == 0 else 0
+            if end >= start and end < n:
+                content = command[start:end]
+                marker = f"__GH_TOKEN_SUB_{substitution_count}__"
+                substitution_count += 1
+                match = SUBSTITUTION.fullmatch(command[i:end + 1])
+                if match:
+                    replacements[marker] = match.group(1)
+                else:
+                    nested.append(content)
+                out.append(marker)
+                i = end + 1
+                continue
+        out.append(char)
+        i += 1
+    return "".join(out), replacements, nested
+
+
+def _commands(command: str):
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lexer.whitespace_split = True
     lexer.commenters = ""
     words = []
     for word in lexer:
-        if word in {";", "&&", "||", "|", "&"}:
+        if word and all(char in ";&|()" for char in word):
             if words:
-                yield words, replacements
+                yield words
             words = []
         else:
             words.append(word)
     if words:
-        yield words, replacements
+        yield words
 
 
-def _find_calls(command: str, exports: dict[str, str] | None = None):
+def _find_calls(command: str, exports: dict[str, str] | None = None, depth: int = 0):
+    if depth > 3:
+        return
     exports = dict(exports or {})
-    nested_calls = re.findall(r"\$\((gh\s+(?:pr|issue|api)\b[^)]*)\)", command)
-    for words, replacements in _commands(command):
+    command, replacements, nested = _extract_nested(_scan_command(command))
+    outer_words = () if ("gh" not in command and "=" not in command
+                         and not SHELL_WORD.search(command)) else _commands(command)
+    for words in outer_words:
         if words[0] == "export":
             for word in words[1:]:
                 match = ASSIGNMENT.fullmatch(word)
@@ -277,22 +389,35 @@ def _find_calls(command: str, exports: dict[str, str] | None = None):
             exports[match.group(1)] = match.group(2)
             continue
         local = dict(exports)
-        while words and (match := ASSIGNMENT.fullmatch(words[0])):
-            local[match.group(1)] = match.group(2)
-            words = words[1:]
-        if words and words[0] in {"env", "command"}:
-            words = words[1:]
-            while words and (match := ASSIGNMENT.fullmatch(words[0])):
+        lead = next((word for word in words if not ASSIGNMENT.fullmatch(word)), "")
+        if lead in TEXT_COMMANDS:
+            continue
+        for index, word in enumerate(words):
+            match = ASSIGNMENT.fullmatch(word)
+            if match:
                 local[match.group(1)] = match.group(2)
-                words = words[1:]
-        if words and Path(words[0]).name in {"bash", "sh", "zsh"}:
-            if len(words) >= 3 and words[1] in {"-c", "-lc"}:
-                yield from _find_calls(words[2], local)
-        action = _gh_action(words) or _empty_token_action(words, local)
-        if action:
-            yield action, local, replacements, words
-    for nested in nested_calls:
-        yield from _find_calls(nested, exports)
+                continue
+            if Path(word).name in SHELL_COMMANDS and depth < 3:
+                for script in words[index + 1:]:
+                    if " " in script and "gh" in script:
+                        yield from _find_calls(script, local, depth + 1)
+            if Path(word).name != "gh":
+                continue
+            call = words[index:]
+            action = _gh_action(call) or _empty_token_action(call, local)
+            if action:
+                yield action, dict(local), replacements, call
+    nested_results = {}
+    for script in nested:
+        if "gh" in script:
+            if script not in nested_results:
+                if SIMPLE_WORDS.fullmatch(script):
+                    words = script.split()
+                    action = _gh_action(words) or _empty_token_action(words, exports)
+                    nested_results[script] = ((action, dict(exports), {}, words),) if action else ()
+                else:
+                    nested_results[script] = tuple(_find_calls(script, exports, depth + 1))
+            yield from nested_results[script]
 
 
 def _identity(words: list[str], assignments: dict[str, str], replacements: dict[str, str]) -> tuple[str, str]:
