@@ -2,8 +2,8 @@
 """Read-only daily stall report for the coordinator's first post-08:00 Madrid heartbeat.
 
 Run once per day from that heartbeat; this command creates no schedule or state.
-Set NEOTOMA_BASE_URL, NEOTOMA_BEARER_TOKEN and ATELES_STALL_REPOS (comma-separated
-owner/repo names). GitHub reads use the existing gh login. A nonzero exit means a
+Set NEOTOMA_BASE_URL, NEOTOMA_PROD_BASE_URL (the same address: the scan reads no other
+server), NEOTOMA_BEARER_TOKEN and ATELES_STALL_REPOS (comma-separated owner/repo names). GitHub reads use the existing gh login. A nonzero exit means a
 source was unreadable or a bounded result was truncated, never an all-clear.
 """
 
@@ -57,6 +57,32 @@ def snap(row):
     return row["snapshot"]
 
 
+def text(fields, key):
+    """A field that must be text or absent. Anything else ends the scan."""
+    value = fields.get(key)
+    if value is not None and not isinstance(value, str):
+        raise RuntimeError(f"{key} is not text")
+    return value
+
+
+def goal_of(row):
+    fields = snap(row)
+    return text(fields, "goal_entity_id") or text(fields, "goal_id")
+
+
+def approved_ids(briefs):
+    """Tasks and goals with an approved record. A record without a readable status ends the scan."""
+    found = set()
+    for brief in briefs:
+        fields = snap(brief)
+        status = text(fields, "status")
+        if not status or not status.strip():
+            raise RuntimeError("approval record has no readable status")
+        if status == "approved":
+            found.update(filter(None, (text(fields, "task_entity_id"), text(fields, "goal_entity_id"))))
+    return found
+
+
 def matches(row, filters):
     """Whether a row carries the values its query asked for. An unreadable row raises."""
     fields = snap(row)
@@ -72,7 +98,8 @@ def label(value):
 
 def owner(row):
     fields = snap(row)
-    return label(fields.get("current_owner") or fields.get("assigned_to") or fields.get("owner"))
+    names = [text(fields, key) for key in ("current_owner", "assigned_to", "owner")]
+    return label(next((name for name in names if name), None))
 
 
 def oldest_summaries(prefix, old):
@@ -114,11 +141,10 @@ def scan_owned_tasks(tasks, now):
 def scan_approved_holds(tasks, approved):
     findings = []
     for task in tasks:
-        fields = snap(task)
-        if fields.get("status") not in HOLD_STATES:
+        if snap(task).get("status") not in HOLD_STATES:
             continue
         ident = str(task.get("entity_id") or "")
-        goal_id = str(fields.get("goal_entity_id") or fields.get("goal_id") or "")
+        goal_id = goal_of(task)
         if ident in approved or (goal_id and goal_id in approved):
             findings.append(f"HOLD {label(ident)} owner={owner(task)} approval already covers task or goal")
     return findings
@@ -130,14 +156,19 @@ def scan_prs(repo, prs, now):
     for pr in prs:
         if not isinstance(pr, dict) or type(pr.get("number")) is not int:
             raise RuntimeError("PR row unreadable")
-        if pr.get("draft"):
-            continue
         number = pr["number"]
+        # GitHub gives a null user when the author's account is gone.
+        user = pr["user"] if "user" in pr else ""
+        if type(pr.get("draft")) is not bool or not (user is None or (
+                isinstance(user, dict) and isinstance(user.get("login"), str) and user["login"].strip())):
+            raise RuntimeError(f"PR #{number} has no readable draft state or author")
+        if pr["draft"]:
+            continue
         seen = moment(pr.get("updated_at"))
         if seen is None:
             raise RuntimeError("PR has no readable update time")
         age = now - seen
-        author = label((pr.get("user") or {}).get("login"))
+        author = label(user["login"] if user else None)
         if age < timedelta(hours=48):
             continue
         if age <= timedelta(days=7):
@@ -162,10 +193,10 @@ def scan_fly_receipts(receipts, tasks, now):
         recorded_at = entry.get("recorded_at")
         if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp() + 300:
             raise RuntimeError(f"Fly delivery receipt {label(key)} has unreadable time")
+        task_id = text(entry, "task_id") or str(key).partition("#task:")[2] or key
         age = max(0, now.timestamp() - recorded_at)
         if status not in FAILED_DELIVERIES and not (status == "launching" and age > 6 * 3600):
             continue
-        task_id = entry.get("task_id") or str(key).partition("#task:")[2] or key
         who = owner(tasks[task_id]) if task_id in tasks else "unknown"
         if who == "unknown":
             who = FLY_OWNER
@@ -181,12 +212,14 @@ class NeotomaRead:
     """Bounded reads through the shared client, which never follows a redirect."""
 
     def __init__(self):
-        parsed = urllib.parse.urlparse(neotoma_http.base_url())
+        base = neotoma_http.base_url()
         neotoma_http.bearer_token()
+        production = os.environ.get("NEOTOMA_PROD_BASE_URL", "").strip().rstrip("/")
+        parsed = urllib.parse.urlparse(production)
         if parsed.scheme != "https" or not parsed.hostname:
-            raise RuntimeError("production Neotoma read configuration missing")
-        if set(parsed.hostname.split(".")) & {"dev", "test", "staging", "localhost"}:
-            raise RuntimeError("Neotoma target is not production")
+            raise RuntimeError("NEOTOMA_PROD_BASE_URL must name the production server")
+        if base != production:
+            raise RuntimeError("Neotoma target is not production: NEOTOMA_BASE_URL differs from NEOTOMA_PROD_BASE_URL")
 
     def read(self, path, body=None):
         return neotoma_http.request_json("GET" if body is None else "POST", path, body, timeout=60)
@@ -302,16 +335,14 @@ def _run(now, probe_task):
     held_tasks = {row["entity_id"]: row for state in HOLD_STATES
                   for row in client.query("task", {"status": {"op": "eq", "value": state}})}
     task_ids = sorted(held_tasks)
-    goal_ids = sorted({str(goal) for row in held_tasks.values()
-        if (goal := snap(row).get("goal_entity_id") or snap(row).get("goal_id"))})
+    goal_ids = sorted({goal for row in held_tasks.values() if (goal := goal_of(row))})
     briefs = []
     for field, ids in (("task_entity_id", task_ids), ("goal_entity_id", goal_ids)):
         for start in range(0, len(ids), PAGE):
+            # No status filter: it would hide a record whose status cannot be read.
             briefs.extend(client.query("checkpoint_brief", {  # vocab-ok: live record type
-                "status": {"op": "eq", "value": "approved"},
                 field: {"op": "in", "value": ids[start:start + PAGE]}}))
-    approved = {str(snap(brief)[key]) for brief in briefs for key in ("task_entity_id", "goal_entity_id")
-                if snap(brief).get(key)}
+    approved = approved_ids(briefs)
     owned_tasks = {row["entity_id"]: row for row in tasks}
     task_findings = scan_owned_tasks(owned_tasks.values(), now)
     findings = list(task_findings)
@@ -354,11 +385,12 @@ def main(argv=None):
                         help="known stalled task ID used to validate an otherwise empty report")
     args = parser.parse_args(argv)
     try:
-        for finding in run(datetime.now(timezone.utc), args.probe_task):
-            print(finding)
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        findings = run(datetime.now(timezone.utc), args.probe_task)
+    except Exception as exc:  # noqa: BLE001 — whatever went wrong, the report is unknown
         print(f"STALL SCAN UNKNOWN: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    for finding in findings:
+        print(finding)
     return 0
 
 

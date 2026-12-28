@@ -285,6 +285,111 @@ def test_unreadable_row_leaves_no_partial_report(scan, monkeypatch, tmp_path, ca
     assert "STALL SCAN UNKNOWN" in printed.err and "snapshot" in printed.err
 
 
+def good_world():
+    return {
+        "tasks": [row("ent_held", status="held", owner="cicada", goal_id="ent_goal")],
+        "briefs": [row("ent_brief", status="approved", task_entity_id="ent_held")],
+        "prs": [{"number": 7, "user": {"login": "author"}, "updated_at": OLD, "draft": False}],
+        "ledger": {"deliveries": {"one": {"status": "no_changes", "task_id": "ent_held",
+                                            "recorded_at": time.time()}}},
+    }
+
+
+def report(scan, monkeypatch, tmp_path, capsys, world):
+    """Run the command itself. Returns exit code, output and error text."""
+    fake_server(scan, {"task": world["tasks"], "checkpoint_brief": world["briefs"]})  # vocab-ok: live record type
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps(world["ledger"]))
+    monkeypatch.setenv("ATELES_STALL_REPOS", "owner/repo")
+    monkeypatch.setattr(scan, "gh", lambda path: world["prs"])
+    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
+    run = scan.run
+    monkeypatch.setattr(scan, "run", lambda now, probe: run(NOW, probe))
+    code = scan.main([])
+    printed = capsys.readouterr()
+    return code, printed.out, printed.err
+
+
+def answer_with(scan, briefs):
+    query = scan.NeotomaRead.query
+    return lambda self, kind, filters: query(self, kind, filters) if kind == "task" else briefs
+
+
+JUNK = [None, "", " ", "text", 7, True, [], ["a"], {}, {"a": 1}]
+PLACES = {
+    "PR row": (("prs", 0), []),
+    "PR list": (("prs",), [[]]),
+    "PR number": (("prs", 0, "number"), [7]),
+    "PR draft": (("prs", 0, "draft"), [True]),
+    "PR author": (("prs", 0, "user"), [None]),
+    "PR login": (("prs", 0, "user", "login"), ["text"]),
+    "PR time": (("prs", 0, "updated_at"), []),
+    "approval row": (("briefs", 0), []),
+    "approval status": (("briefs", 0, "snapshot", "status"), ["text"]),
+    "approval goal": (("briefs", 0, "snapshot", "goal_entity_id"), [None, "", " ", "text"]),
+    "task owner": (("tasks", 0, "snapshot", "owner"), [None, "", " ", "text"]),
+    "task goal": (("tasks", 0, "snapshot", "goal_id"), [None, "", " ", "text"]),
+    "ledger": (("ledger",), []),
+    "receipts": (("ledger", "deliveries"), [{}]),
+    "receipt": (("ledger", "deliveries", "one"), []),
+    "receipt status": (("ledger", "deliveries", "one", "status"), []),
+    "receipt task": (("ledger", "deliveries", "one", "task_id"), [None, "", " ", "text"]),
+    "receipt time": (("ledger", "deliveries", "one", "recorded_at"), [7]),
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_an_unreadable_value_anywhere_leaves_no_partial_report(scan, monkeypatch, tmp_path, capsys, place):
+    path, readable = PLACES[place]
+    for junk in JUNK:
+        world = good_world()
+        spot = world
+        for step in path[:-1]:
+            spot = spot[step]
+        spot[path[-1]] = junk
+        with monkeypatch.context() as patched:
+            if path[0] == "briefs":
+                # The server's filter would drop a damaged record, so hand it over as the answer.
+                patched.setattr(scan.NeotomaRead, "query", answer_with(scan, world["briefs"]))
+            code, out, err = report(scan, patched, tmp_path, capsys, {**world, "briefs": []}
+                                    if path[0] == "briefs" else world)
+        accepted = any(type(junk) is type(good) and junk == good for good in readable)
+        if accepted:
+            assert code == 0 and out and not err, (place, junk, err)
+        else:
+            assert (code, out) == (1, ""), (place, junk, out)
+            assert err.startswith("STALL SCAN UNKNOWN: ") and err.count("\n") == 1, (place, junk, err)
+
+
+@pytest.mark.parametrize("missing", ["number", "draft", "user", "updated_at"])
+def test_a_pr_row_without_a_needed_field_leaves_no_partial_report(scan, monkeypatch, tmp_path, capsys, missing):
+    world = good_world()
+    del world["prs"][0][missing]
+    code, out, err = report(scan, monkeypatch, tmp_path, capsys, world)
+    assert (code, out) == (1, "") and err.startswith("STALL SCAN UNKNOWN: ")
+
+
+def test_only_an_approved_record_covers_a_hold(scan, monkeypatch, tmp_path, capsys):
+    for status, covered in (("approved", True), ("superseded", False), ("awaiting_operator", False),
+                            ("approved_no_release", False)):
+        world = good_world()
+        world["briefs"][0]["snapshot"]["status"] = status
+        with monkeypatch.context() as patched:
+            code, out, _ = report(scan, patched, tmp_path, capsys, world)
+        assert code == 0
+        assert ("HOLD ent_held owner=cicada" in out) is covered
+
+
+def test_an_unforeseen_error_is_one_line_and_no_report(scan, monkeypatch, capsys):
+    def broken(now, probe):
+        raise KeyError("unforeseen")
+
+    monkeypatch.setattr(scan, "run", broken)
+    assert scan.main([]) == 1
+    printed = capsys.readouterr()
+    assert printed.out == "" and printed.err.startswith("STALL SCAN UNKNOWN: KeyError")
+
+
 def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
     tasks = [{**row("ent_old", priority="high", status="open", owner="cicada"), "last_observation_at": OLD},
              {**row("ent_unowned", priority="high", status="open"), "last_observation_at": OLD},
@@ -390,10 +495,27 @@ def test_token_is_never_sent_to_a_redirect_target(scan, monkeypatch):
     assert not seen[0][2].startswith("Python-urllib")
 
 
-@pytest.mark.parametrize("base", ["", "http://prod.example.org", "https://", "http://localhost:3080",
-                                  "https://dev.example.org", "https://staging.example.org"])
-def test_only_a_production_https_target_is_read(scan, monkeypatch, base):
+PRODUCTION = "https://memory.example.org"
+
+
+@pytest.mark.parametrize("base, production", [
+    ("", PRODUCTION), ("https://", PRODUCTION), ("https://dev.example.org", PRODUCTION),
+    ("https://other.example.org", PRODUCTION), ("https://127.0.0.1", PRODUCTION), ("https://[::1]", PRODUCTION),
+    ("https://2130706433", PRODUCTION), ("https://memory.example.org.", PRODUCTION),
+    ("https://memory.example.org:8443", PRODUCTION), ("https://memory.example.org/dev", PRODUCTION),
+    ("https://user@memory.example.org", PRODUCTION), ("https://memory%2eexample.org", PRODUCTION),
+    (PRODUCTION, ""), ("https://", "https://"), ("http://localhost:3080", "http://localhost:3080"),
+])
+def test_only_the_named_production_server_is_read(scan, monkeypatch, base, production):
     monkeypatch.setenv("NEOTOMA_BASE_URL", base)
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", production)
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     with pytest.raises(RuntimeError):
         scan.NeotomaRead()
+
+
+def test_the_named_production_server_is_accepted(scan, monkeypatch):
+    monkeypatch.setenv("NEOTOMA_BASE_URL", PRODUCTION + "/")
+    monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", PRODUCTION)
+    monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
+    scan.NeotomaRead()

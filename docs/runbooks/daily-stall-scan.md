@@ -11,9 +11,10 @@ follow-up in its ordinary task workflow. Every finding, summaries included, has
 an `owner=`. For `owner=unknown` the coordinator assigns one. Zero-count lines
 only provide scan context. The script does not wake owners or schedule itself.
 
-Configure `NEOTOMA_BASE_URL`, `NEOTOMA_BEARER_TOKEN` and
+Configure `NEOTOMA_BASE_URL`, `NEOTOMA_PROD_BASE_URL`, `NEOTOMA_BEARER_TOKEN` and
 `ATELES_STALL_REPOS` (comma-separated `owner/repo` names) in the coordinator's
-existing environment. The existing `gh` login must have read access to those
+existing environment. `NEOTOMA_PROD_BASE_URL` names the production server. The two
+addresses must be the same, or the scan ends before it sends the token. The existing `gh` login must have read access to those
 repositories. The Fly ledger uses `APIS_FLY_LEDGER_FILE` when configured, and
 otherwise the runner's default ledger path. Configure
 `ATELES_STALL_PROBE_TASK` to a task known to be stalled; if all results are
@@ -28,10 +29,12 @@ before it. If that row has moved, the total has changed or a row no longer
 carries the values asked for, the scan reads the query again, three tries in
 all, and then fails. A row that changes during the
 read may be left out; the change is itself an observation, so it is not
-stalled. A row without an ID or a readable snapshot ends the scan. Approved checkpoint
+stalled. A row without an ID or a readable snapshot ends the scan. Checkpoint
 records are queried in groups of up to 200 held task IDs and goal IDs. It flags
 a task in `held` or `awaiting_approval` when an approved
-checkpoint names that task or a goal ID on the task record. Goals reached only
+checkpoint names that task or a goal ID on the task record. All records for those
+tasks and goals are read, whatever their status, and one without a readable
+status ends the scan. Goals reached only
 through a planning link are not checked yet. `blocked` tasks are not treated as
 approval holds.
 
@@ -50,7 +53,11 @@ Unix seconds. The scan takes a fresh time after reading the ledger; receipt
 times up to five minutes after that instant have age zero. Later or nonnumeric
 times and every unknown status make the result unknown.
 
+A task is found by its stored priority and status, so a task whose priority or
+status is missing or misspelled is not in this report.
+
 Every section without findings prints `0, checked N rows`. An entirely empty
 report still requires the known stalled task probe. GitHub lists are capped at
-four pages. A cap, malformed result, failed read, missing Fly ledger, or scan
+four pages. Every pull request needs a number, a draft state, an update time and an
+author, and every receipt a known status and a time. A cap, malformed result, failed read, missing Fly ledger, or scan
 lasting more than five minutes exits nonzero without a partial report.
