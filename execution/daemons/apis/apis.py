@@ -4889,12 +4889,6 @@ async def _dispatch_task(
                 action=GateAction.CHECKPOINT,
                 reason="PR-only build scorer refused",
             )
-        if pr_build_hold_reason:
-            decision = dataclasses.replace(
-                decision,
-                action=GateAction.CHECKPOINT,
-                reason=f"PR-only proof: {pr_build_hold_reason}",
-            )
         if decision.action == GateAction.AUTO_EXECUTE and produced_score is not None:
             # A producer score is about to authorise a run. Record it durably
             # and prove it by read-back BEFORE the worker is dispatched; if that
@@ -4998,6 +4992,8 @@ async def _dispatch_task(
                         plan_summary=(
                             f"Assigned to {skill}. Action: {action_type or 'unknown'}. "
                             f"Trigger: {trigger}. {decision.reason}."
+                            + (f" PR-only proof: {pr_build_hold_reason}."
+                               if pr_build_hold_reason else "")
                             + _scoring_summary(
                                 decision.confidence_source,
                                 confidence,
