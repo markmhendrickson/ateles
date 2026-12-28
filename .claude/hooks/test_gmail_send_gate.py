@@ -132,16 +132,6 @@ def test_script_indicators_are_blocked(tmp_path):
             assert run(f"{OVR} {command}", cwd=tmp_path) == 0, (source, runner)
 
 
-def test_safe_scripts_staging_and_compounds(tmp_path):
-    script = tmp_path / "read.py"
-    script.write_text("service.users().messages().list(userId='me')")
-    assert run(f"python3 {script.name}", cwd=tmp_path) == 0
-    script.write_text(f"{U} drafts create\n{U} drafts get\n{U} drafts list\n{U} messages list")
-    assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 0
-    script.write_text(f"{U} drafts delete")
-    assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 2
-
-
 def test_script_uses_payload_directory(tmp_path):
     (tmp_path / "action.py").write_text("client.messages.send({raw: 'abc'})")
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "python3 action.py"}, "cwd": str(tmp_path)})
@@ -158,34 +148,6 @@ def test_missing_script_warns_and_allows(tmp_path):
     assert "warning" in result.stderr.lower()
 
 
-def test_script_symlink_is_followed(tmp_path):
-    target = tmp_path / "actual.py"
-    target.write_text("client.messages.send({raw: 'abc'})")
-    (tmp_path / "link.py").symlink_to(target)
-    assert run("python3 link.py", cwd=tmp_path) == 2
-
-
-def test_argument_lists_and_same_call_only(tmp_path):
-    script = tmp_path / "action.py"
-    for action in ("drafts update", "drafts delete", f"drafts {SEND}", f"messages {SEND}",
-                   f"+{SEND}", "+reply", "+reply-all", "+forward"):
-        parts = ["gws", "gmail", *([] if action.startswith("+") else ["users"]), *action.split()]
-        for quote, separator in (("'", ", "), ('"', ",\n  ")):
-            script.write_text("command = [" + separator.join(quote + word + quote for word in parts) + "]")
-            assert run("python3 action.py", cwd=tmp_path) == 2, (action, quote)
-    for source in (f"command = ['gws', 'gmail', 'users', 'drafts', 'list']; note = '{SEND}'",
-                   "command = ['gws', 'gmail', 'users', 'drafts', 'get']; note = 'delete'",
-                   f"{U} drafts list; note = '{SEND}'",
-                   f"{U} drafts get; note = 'delete'"):
-        script.write_text(source)
-        assert run("python3 action.py", cwd=tmp_path) == 0, source
-    # A script that names one draft and holds a DELETE anywhere is refused, whichever call it belongs to.
-    for source in ("requests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc'); method = 'DELETE'",
-                   "requests.delete('https://example.test/other')\nrequests.get('https://gmail.googleapis.com/gmail/v1/users/me/drafts/abc')"):
-        script.write_text(source)
-        assert run("python3 action.py", cwd=tmp_path) == 2, source
-
-
 def test_main_block_cases_and_comment_apostrophe():
     for label, command in BLOCK:
         assert run(command) == 2, label
@@ -193,33 +155,20 @@ def test_main_block_cases_and_comment_apostrophe():
     assert run(f"cat <<EOF\ndon't\nEOF\n{U} drafts {SEND}") == 2
 
 
-def test_script_runners_and_wrappers(tmp_path):
-    folder = tmp_path / "work"
-    folder.mkdir()
-    script = folder / "action.py"
-    script.write_text("#!/usr/bin/env python3\nclient.messages.send({raw: 'abc'})")
-    script.chmod(0o755)
-    commands = [
-        "cd work && python3 action.py", "python3.12 work/action.py",
-        "nohup python3 work/action.py", "time python3 work/action.py",
-        "timeout 5 python3 work/action.py", "caffeinate python3 work/action.py",
-        "uv run python3 work/action.py", "env FOO=1 python3 work/action.py",
-        "python3 -W ignore work/action.py", "python3 -X dev work/action.py",
-        "work/action.py", str(script), "source work/action.py", ". work/action.py",
-    ]
-    for command in commands:
-        assert run(command, cwd=tmp_path) == 2, command
-        approved = command.replace(" && ", f" && {OVR} ") if command.startswith("cd ") else f"{OVR} {command}"
-        assert run(approved, cwd=tmp_path) == 0, command
-
-
-def test_large_script_scan_is_linear(tmp_path):
-    script = tmp_path / "action.py"
-    for source in ("gws gmail users drafts " * 50000, "print('ordinary')\n" * 60000,
-                   (" " * 300 + "#'\n") * 3400, (" " * 300 + "\n") * 3400):
-        script.write_text(source[:1024 * 1024])
+def test_long_commands_and_large_scripts_are_checked_quickly(tmp_path):
+    megabyte, words = 1024 * 1024 - 100, f"{U} drafts "
+    delete = '\nprint(gws("gmail", "users", "drafts", "delete", id="synthetic"))'
+    for source, expected, limit in (
+        (words * 50000, 0, 1.0), ("print('ordinary')\n" * 60000, 0, 1.0), ((" " * 300 + "#'\n") * 3400, 0, 1.0), ((" " * 300 + "\n") * 3400, 0, 1.0),
+        ('"""' + "x" * (megabyte - 6) + '"""', 2, 2.0), ('"""x\n' * 220000, 2, 2.0),
+    ):
+        (tmp_path / "action.py").write_text(source[:megabyte] + (delete if expected else ""))
         started = time.monotonic()
-        assert run("python3 action.py", cwd=tmp_path) == 0
+        assert run("python3 action.py", cwd=tmp_path) == expected
+        assert time.monotonic() - started < limit
+    for command in (words * 105, (words * 50000)[:megabyte]):
+        started = time.monotonic()
+        assert run(command) == 0
         assert time.monotonic() - started < 1.0
 
 
@@ -284,67 +233,6 @@ def test_main_refusals_are_monotonic():
             assert run(command) == 2, command
 
 
-def test_rest_delete_request_method(tmp_path):
-    script = tmp_path / "action.py"
-    path = "https://gmail.googleapis.com/gmail/v1/users/me/drafts/synthetic"
-    for source in (
-        f'urllib.request.Request("{path}", method="DELETE")',
-        f'urllib.request.Request(method="DELETE", url="{path}")',
-    ):
-        script.write_text(source)
-        assert run("python3 action.py", cwd=tmp_path) == 2
-    script.write_text(f'urllib.request.Request("{path}", method="GET")')
-    assert run("python3 action.py", cwd=tmp_path) == 0
-
-
-def test_command_check_scales_on_long_lines():
-    repeated = "gws gmail users drafts "
-    for command in (repeated * 105, (repeated * 50000)[:1024 * 1024]):
-        started = time.monotonic()
-        assert run(command) == 0
-        assert time.monotonic() - started < 1.0
-
-
-def test_helper_calls_in_scripts(tmp_path):
-    script = tmp_path / "action.py"
-    helper = 'def gws(args):\n    subprocess.run(["gws"] + args)\n'
-    calls = [
-        f'gws(["gmail", "users", "drafts", "{SEND}"])',
-        'gws("gmail", "users", "drafts", "update")',
-        'gws("gmail", "users", "drafts", "delete")',
-        f'gws("gmail", "users", "messages", "{SEND}")',
-        f'gws("gmail", "+{SEND}")',
-        'gws("gmail", "+reply")',
-    ]
-    for call in calls:
-        script.write_text(helper + call)
-        assert run("python3 action.py", cwd=tmp_path) == 2, call
-    script.write_text('# gws("gmail", "users", "drafts", "delete")\nprint("read")')
-    assert run("python3 action.py", cwd=tmp_path) == 0
-
-
-def test_nested_script_launches_and_wrapper_options(tmp_path):
-    script = tmp_path / "action.py"
-    script.write_text("client.messages.send({raw: 'synthetic'})")
-    commands = [
-        "(python3 action.py)", "$(python3 action.py)", "`python3 action.py`",
-        "if python3 action.py", "then python3 action.py", "do python3 action.py",
-        "else python3 action.py", "! python3 action.py", "{ python3 action.py; }",
-        "timeout -k 5 60 python3 action.py", "caffeinate -i python3 action.py",
-        "env -u NAME python3 action.py", "uv run action.py",
-    ]
-    for command in commands:
-        assert run(command, cwd=tmp_path) == 2, command
-
-
-def test_docstring_and_print_may_show_the_command(tmp_path):
-    script = tmp_path / "action.py"
-    script.write_text('"""Type ATELES_ALLOW_GMAIL_SEND=1 before an approved command."""\n'
-                      '# gws gmail users drafts delete\n'
-                      'print("gws gmail users drafts send or delete")')
-    assert run("python3 action.py", cwd=tmp_path) == 0
-
-
 def test_script_active_text_keeps_executed_calls(tmp_path):
     script = tmp_path / "action.py"
     delete = 'gws("gmail", "users", "drafts", "delete", id="synthetic")'
@@ -386,31 +274,13 @@ def test_script_active_text_keeps_executed_calls(tmp_path):
         assert run("python3 action.py", cwd=tmp_path) == expected, label
 
 
-def test_triple_quote_scan_scales_on_large_scripts(tmp_path):
-    script = tmp_path / "action.py"
-    delete = 'print(gws("gmail", "users", "drafts", "delete", id="synthetic"))'
-    for source in ('"""' + "x" * (1024 * 1024 - 100) + '"""', ('"""x\n' * 220000)[:1024 * 1024 - 100]):
-        script.write_text(source + "\n" + delete)
-        started = time.monotonic()
-        assert run("python3 action.py", cwd=tmp_path) == 2
-        assert time.monotonic() - started < 2.0
-
-
-def test_rest_delete_call_shape(tmp_path):
-    script = tmp_path / "action.py"
-    path = "https://gmail.googleapis.com/gmail/v1/users/me/drafts/synthetic"
-    for source in (
-        f'requests.delete(\n    "{path}")',
-        f'requests.request(\n    method="DELETE",\n    url="{path}")',
-    ):
-        script.write_text(source)
-        assert run("python3 action.py", cwd=tmp_path) == 2, source
-    script.write_text(f'requests.get("{path}")')
-    assert run("python3 action.py", cwd=tmp_path) == 0
-
-
 BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+HELPER = 'def gws(args):\n    subprocess.run(["gws"] + args)\n'
+ACTIONS = ["users drafts update", "users drafts delete", f"users drafts {SEND}", f"users messages {SEND}", f"+{SEND}", "+reply", "+reply-all", "+forward"]
 WRITES = [
+    # every action as an argument list on one line and over several, and through a helper with a list and with words
+    *(form.replace("@", separator.join(quote + word + quote for word in ["gmail", *action.split()])) for action in ACTIONS for form, quote, separator in (
+        ("command = ['gws', @]", "'", ", "), ('command = ["gws",\n  @]', '"', ",\n  "), (HELPER + "gws([@])", '"', ", "), (HELPER + "gws(@)", '"', ", "))),
     # client libraries
     "service.users().drafts().update(userId='me', id=i, body=b)",
     "service.users().drafts().update(...)",
@@ -429,6 +299,10 @@ WRITES = [
     f"fetch(`{BASE}/drafts/${{i}}`, {{method: 'DELETE'}})",
     "conn.request('PUT', '/gmail/v1/users/me/drafts/abc', b)",
     f"curl -X DELETE {BASE}/drafts/abc",
+    f'urllib.request.Request("{BASE}/drafts/abc", method="DELETE")', f'urllib.request.Request(method="DELETE", url="{BASE}/drafts/abc")',
+    f'requests.delete(\n    "{BASE}/drafts/abc")', f'requests.request(\n    method="DELETE",\n    url="{BASE}/drafts/abc")',
+    # a script that names one draft and holds a DELETE anywhere, whichever call it belongs to
+    f"requests.get('{BASE}/drafts/abc'); method = 'DELETE'", f"requests.delete('https://example.test/other')\nrequests.get('{BASE}/drafts/abc')",
     f"curl --request=PUT -d @b {BASE}/drafts/abc",
     f"curl -d @b https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/{SEND}",
     # gws with options between the words, or over several lines
@@ -448,6 +322,11 @@ WRITES = [
     f"gws(['gmail', '--params', p, 'users', 'messages', '{SEND}'])",
 ]
 NO_WRITES = [
+    f"command = ['gws', 'gmail', 'users', 'drafts', 'list']; note = '{SEND}'", "command = ['gws', 'gmail', 'users', 'drafts', 'get']; note = 'delete'",
+    f"{U} drafts list; note = '{SEND}'", f"{U} drafts get; note = 'delete'", f"{U} drafts create\n{U} drafts get\n{U} drafts list\n{U} messages list",
+    "service.users().messages().list(userId='me')", f'urllib.request.Request("{BASE}/drafts/abc", method="GET")', f'requests.get("{BASE}/drafts/abc")',
+    '# gws("gmail", "users", "drafts", "delete")\nprint("read")',
+    f'"""Type {OVR} before an approved command."""\n# {U} drafts delete\nprint("{U} drafts send or delete")',
     f"requests.get(f'{BASE}/drafts/{{i}}')",
     f"requests.get('{BASE}/drafts'); requests.delete('https://example.test/1')",
     f"requests.post('{BASE}/drafts', json=b)",
@@ -588,6 +467,11 @@ LAUNCHES = [
     f"cat > new <<EOF\n#!/usr/bin/env node\n{SENDS}\nEOF\n@./new", f"echo '{SENDS}' | tee new.py; @python3 new.py",
     "@bash -euo pipefail send.py", "@node -r x send.py", "@perl -I lib send.py", "@python3 -Xdev -- send.py", "2>/dev/null python3 send.py", "@uv run --with a -q send.py",
     f"@bash -lc '{SENDS}'", f"@bash -o pipefail -ec '{SENDS}'", f"@python3 -Ic '{SENDS}'", f"@node -p '{SENDS}'", f"@node -pe '{SENDS}'", f"python3 -c \"{U} messages {SEND}\"", f"@node --eval '{SENDS}'", f"@perl -ne '{SENDS}'",
+    "(python3 send.py)", "$(python3 send.py)", "`python3 send.py`", "if python3 send.py", "then python3 send.py", "do python3 send.py", "else python3 send.py",
+    "! python3 send.py", "{ python3 send.py; }", "@timeout -k 5 60 python3 send.py", "@caffeinate -i python3 send.py", "@env -u NAME python3 send.py", "@uv run send.py",
+    "cd work && @python3 send.py", "@python3.12 work/send.py", "@nohup python3 work/send.py", "@time python3 work/send.py", "@timeout 5 python3 work/send.py",
+    "@caffeinate python3 work/send.py", "@uv run python3 work/send.py", "@env FOO=1 python3 work/send.py", "@python3 -W ignore work/send.py", "@python3 -X dev work/send.py",
+    "@work/send.py", "@$PWD/work/send.py", "@source work/send.py", "@. work/send.py", "@python3 link.py", "echo ok && @python3 send.py",
     f"@node --eval='{SENDS}'", f"@python3 -c'{SENDS}'", "@bash -c 'python3 send.py'", "@sh -c \"bash -c 'cd . && python3 send.py'\"",
 ]
 NO_LAUNCHES = [
@@ -599,9 +483,13 @@ NO_LAUNCHES = [
 
 
 def test_code_is_checked_however_it_reaches_the_interpreter(tmp_path):
+    (tmp_path / "work").mkdir()
+    (tmp_path / "link.py").symlink_to(tmp_path / "send.py")
     (tmp_path / "send.py").write_text(SENDS)
+    (tmp_path / "work/send.py").write_text(f"#!/usr/bin/env python3\n{SENDS}")
+    (tmp_path / "work/send.py").chmod(0o755)
     (tmp_path / "read.py").write_text("print(1)")
-    for command in LAUNCHES:
+    for command in [*LAUNCHES, f"@{tmp_path}/work/send.py"]:
         assert run(command.replace("@", ""), cwd=tmp_path) == 2, command
         if "@" in command:
             assert run(command.replace("@", OVR + " "), cwd=tmp_path) == 0, command
