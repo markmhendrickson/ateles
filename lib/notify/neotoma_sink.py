@@ -72,7 +72,9 @@ Token-shaped strings are scrubbed from title and body before anything is
 stored or spooled.
 
 Preview volume before switching on:
-    python3 -m lib.notify.neotoma_sink --summary [--days N]
+    python3 -m lib.notify.neotoma_sink --summary [--days N] [--min-level warn]
+The summary excludes rows below its minimum level. Rows without a known level
+are omitted and counted as unreadable, rather than assigned a severity.
 """
 
 from __future__ import annotations
@@ -813,7 +815,9 @@ def _reset_for_tests() -> None:
 _SOURCE_LABEL = {"shadow": "would store", "spool": "spooled", "stored": "stored"}
 
 
-def summarize(days: int = 7, directory: Path | None = None) -> dict[str, Any]:
+def summarize(days: int = 7, directory: Path | None = None, *, min_level: str = "info") -> dict[str, Any]:
+    if min_level not in LEVEL_RANK:
+        raise ValueError(f"unknown minimum level: {min_level}")
     d = directory or sink_dir()
     cutoff = (datetime.now() - timedelta(days=max(days, 1) - 1)).strftime("%Y%m%d")
     out: dict[str, Any] = {"files": 0, "rows": [], "dropped": Counter(),
@@ -850,8 +854,14 @@ def summarize(days: int = 7, directory: Path | None = None) -> dict[str, Any]:
                     continue
                 if r.get("kind", "store") != "store":
                     continue
+                level = r.get("level")
+                if not isinstance(level, str) or level not in LEVEL_RANK:
+                    out["unreadable_rows"] += 1
+                    continue
+                if LEVEL_RANK[level] < LEVEL_RANK[min_level]:
+                    continue
                 title = r.get("title") or (r.get("entity") or {}).get("title") or "?"
-                out["rows"].append((f"{day[:4]}-{day[4:6]}-{day[6:]}", prefix, r.get("level", "?"), r.get("daemon", "?"), title))
+                out["rows"].append((f"{day[:4]}-{day[4:6]}-{day[6:]}", prefix, level, r.get("daemon", "?"), title))
     return out
 
 
@@ -889,12 +899,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m lib.notify.neotoma_sink", description=__doc__.split("\n\n")[0])
     ap.add_argument("--summary", action="store_true", help="print counts per day, level, daemon and top titles")
     ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--min-level", choices=LEVEL_RANK, default="info", help="lowest level shown in the summary")
     ap.add_argument("--dir", type=Path, default=None)
     args = ap.parse_args(argv)
     if not args.summary:
         ap.print_help()
         return 2
-    print(_format_summary(summarize(args.days, args.dir)))
+    print(_format_summary(summarize(args.days, args.dir, min_level=args.min_level)))
     return 0
 
 
