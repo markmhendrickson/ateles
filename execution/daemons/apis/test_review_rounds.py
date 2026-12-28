@@ -106,6 +106,15 @@ def test_a_stated_cut_needs_a_column_zero_line_naming_the_smaller_scope(body, st
     assert rr.states_cut(body) is stated
 
 
+def test_candidate_head_is_never_listed_among_the_reviewed_heads():
+    status = rr.DispatchRoundStatus(("1111111", "2222222"), 2, candidate_head="2222222")
+    text = status.describe()
+    assert "heads reviewed: 1111111" in text and "heads reviewed: 1111111, 2222222" not in text
+    assert "candidate 2222222 awaiting lens verdicts" in text
+    only = rr.DispatchRoundStatus(("3333333",), 1, candidate_head="3333333").describe()
+    assert "heads reviewed" not in only and "candidate 3333333 awaiting lens verdicts" in only
+
+
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():
     status = _status([], H1)
     assert status.round_number == 1

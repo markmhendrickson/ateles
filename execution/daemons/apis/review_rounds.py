@@ -79,8 +79,12 @@ class DispatchRoundStatus:
         return self.round_number > self.cap
 
     def describe(self) -> str:
-        lines = [f"review rounds: round {self.round_number} of {self.cap}",
-                 "  heads reviewed: " + ", ".join(self.heads)]
+        lines = [f"review rounds: round {self.round_number} of {self.cap}"]
+        # The candidate is the unreviewed current head: it is shown below as
+        # awaiting verdicts and never in the reviewed list.
+        reviewed = [head for head in self.heads if head != self.candidate_head]
+        if reviewed:
+            lines.append("  heads reviewed: " + ", ".join(reviewed))
         if len(self.per_pr) > 1:
             lines.append("  rounds by PR: " + ", ".join(f"#{n}: {c}" for n, c in self.per_pr))
         if self.candidate_head:

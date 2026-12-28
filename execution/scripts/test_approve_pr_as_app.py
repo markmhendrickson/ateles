@@ -5118,6 +5118,25 @@ class TestRoundCap:
         assert client.comment_get_count >= 2
         assert "review dispatch history changed" in capsys.readouterr().out
 
+    async def test_a_new_episode_on_a_listed_head_changes_the_count_and_is_refused(
+        self, monkeypatch, capsys
+    ):
+        status = [
+            target.review_rounds.DispatchRoundStatus(("aaaaaaa", "bbbbbbb"), 2),
+            target.review_rounds.DispatchRoundStatus(("aaaaaaa", "bbbbbbb"), 3),  # same heads, one more round
+        ]
+        calls = []
+
+        async def counted(*args, **kwargs):
+            calls.append(1)
+            return status[min(len(calls), 2) - 1]
+
+        monkeypatch.setattr(target, "dispatched_rounds", counted)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert len(calls) >= 2
+        assert "review dispatch history changed" in capsys.readouterr().out
+
     async def test_round_four_is_refused_even_when_every_lens_cleared(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)

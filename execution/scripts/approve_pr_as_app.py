@@ -2950,7 +2950,9 @@ async def run(
         except (ValueError, httpx.HTTPError) as exc:
             print(f"refusing to approve: review round count unknown: {exc}. Submitting nothing.")
             return 1
-        if fresh_rounds.heads != rounds.heads:
+        # The whole counted status, not the list of heads alone: another review
+        # episode on a head already listed changes the round count and no head.
+        if fresh_rounds != rounds:
             print("refusing to approve: review dispatch history changed. Submitting nothing.")
             return 1
 
