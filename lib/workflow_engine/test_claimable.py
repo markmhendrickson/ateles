@@ -277,6 +277,29 @@ def test_dispatcher_shaped_reader_uses_stored_declaration_without_writes():
     assert workflow == original
 
 
+@pytest.mark.parametrize("text", [
+    # A repeated key would keep only its last value: the held step would open.
+    '[{"phase": 1, "gate_name": "pm", "owner_agent": "pavo", "required": true,'
+    ' "precondition": {"gate": "x"}, "precondition": null}]',
+    '[{"phase": 1, "gate_name": "pm", "owner_agent": "pavo", "required": false, "required": true}]',
+    '[{"phase": 1, "phase": 2, "gate_name": "pm", "owner_agent": "pavo"}]',
+    # Also nested inside a precondition.
+    '[{"phase": 1, "gate_name": "pm", "owner_agent": "pavo",'
+    ' "precondition": {"gate": "a", "gate": "b"}}]',
+])
+def test_stored_declaration_with_a_repeated_key_refuses_all_steps(text):
+    broken = declaration()
+    broken["gates"] = text
+    result = open_claimable_work(broken, task())
+    assert result.steps == () and "malformed" in result.reason
+
+
+def test_stored_declaration_without_repeated_keys_still_reads():
+    ok = declaration()
+    ok["gates"] = json.dumps(ok["gates"])
+    assert open_claimable_work(ok, task()).steps
+
+
 def test_reader_refuses_ambiguous_or_unreadable_declaration():
     row = {"entity_id": "ent_wf", "snapshot": declaration()}
     double_page = {"entities": [row, row], "total": 2, "offset": 0}

@@ -32,10 +32,25 @@ class ClaimableWork:
     held_steps: tuple[HeldStep, ...] = ()
 
 
+def _reject_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build an object from its pairs, refusing a repeated key at any depth.
+
+    ``json.loads`` keeps only the last value of a repeated key, so a stored
+    declaration could silently lose a precondition or change ``required``
+    before it is checked. A repeated key makes the declaration unreadable.
+    """
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"repeated key {key!r} in a stored declaration")
+        seen[key] = value
+    return seen
+
+
 def _gates(raw: Any) -> list[Mapping[str, Any]] | None:
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
+            raw = json.loads(raw, object_pairs_hook=_reject_repeated_keys)
         except ValueError:
             return None
     if not isinstance(raw, list) or not raw:
