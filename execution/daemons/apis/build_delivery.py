@@ -50,6 +50,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
@@ -1239,6 +1240,17 @@ _RECEIPT_REMOVAL_ACTIONS = frozenset({"clear_delivery_receipt", "supersede_deliv
 _RECEIPT_AUDIT_ACTIONS = _RECEIPT_REMOVAL_ACTIONS | {"settle_delivery_receipt"}
 
 
+def _is_iso_timestamp(value) -> bool:
+    """True only for text ``datetime.fromisoformat`` reads as a date and time."""
+    if not isinstance(value, str) or "T" not in value:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
 def _removal_audit_lines(ledger) -> list[dict] | None:
     """Every cleared or superseded non-lens receipt line in the ledger's audit
     file, validated in full before any caller decides a route.
@@ -1290,11 +1302,13 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
             # A settlement line is validated in full: a truncated or malformed
             # one makes the whole file unknown, like any other bad line.
             if (line.get("stage") not in ("settling", "settled")
-                    or not isinstance(line.get("status"), str)
-                    or not isinstance(line.get("run_id"), str)
+                    or line.get("by") != "apis"
+                    or line.get("status") != "launching"
+                    or line.get("run_id") != ""
+                    or "commit" not in line or line["commit"] not in (None, "")
                     or not isinstance(line.get("branch"), str)
                     or not isinstance(line.get("source_task"), str)
-                    or not isinstance(line.get("at"), str)
+                    or not _is_iso_timestamp(line.get("at"))
                     or isinstance(line.get("recorded_at"), bool)
                     or not isinstance(line.get("recorded_at"), (int, float))
                     or not math.isfinite(line["recorded_at"])):
