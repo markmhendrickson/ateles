@@ -1,0 +1,30 @@
+{
+  "date": "2031-03-04",
+  "levels": ["task", "plan", "project", "strategy", "mission"],
+  "profiles": {
+    "operator_profile": {"display_name": "Fixture Operator"},
+    "locale_profile": {"timezone": "Etc/UTC", "language": "en"}
+  },
+  "roster": {"readable": true, "leads": ["lead-alpha", "lead-beta", "lead-gamma"]},
+  "lead_reports": [
+    {"lead": "lead-alpha", "text": "Alpha: one change added to the main code."},
+    {"lead": "lead-beta", "text": "Beta: waiting on one decision."}
+  ],
+  "records": {
+    "mission-1": {"type": "mission", "title": "Fixture mission", "parents": []},
+    "strategy-1": {"type": "strategy", "title": "Fixture strategy", "parents": ["mission-1"]},
+    "project-1": {"type": "project", "title": "Fixture project", "parents": ["strategy-1"]},
+    "plan-full": {"type": "plan", "title": "Plan with a full line upward", "status": "active", "parents": ["project-1"]},
+    "plan-short": {"type": "plan", "title": "Plan with nothing above it", "status": "active", "parents": []},
+    "plan-other": {"type": "plan", "title": "Second parent plan", "status": "active", "parents": ["project-1"]},
+    "plan-quiet": {"type": "plan", "title": "Live plan with no change today", "status": "active", "parents": ["project-1"]},
+    "plan-closed": {"type": "plan", "title": "Finished plan", "status": "done", "parents": ["project-1"]},
+    "task-ok": {"type": "task", "title": "Task with one full line", "parents": ["plan-full"]},
+    "task-orphan": {"type": "task", "title": "Task with no parent", "parents": []},
+    "task-two": {"type": "task", "title": "Task with two parents", "parents": ["plan-full", "plan-other"]},
+    "task-short": {"type": "task", "title": "Task whose line stops at a plan", "parents": ["plan-short"]}
+  },
+  "changed_tasks": ["task-ok", "task-orphan", "task-two", "task-short"],
+  "inventory": {"readable": true, "limit": 200},
+  "pages": []
+}
