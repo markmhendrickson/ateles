@@ -67,6 +67,7 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 ## Step 3. Check before writing
 
 - **Every "waiting on the operator" line is checked against the open decision records.** Label each line one of four ways: *confirmed* (an open record exists; link it), *not yet a record* (the lead says it was sent; no record was found; say it may arrive late), *already answered* (the record is closed; drop the line and tell the reader it was dropped), or *an action, not a decision* (the operator does something; there is nothing to answer).
+- **A card about a person, a thread, an order or a booking is re-read before it is listed.** Read the latest mail, chat messages and calendar entries for it, through the newest message, and end the card's line with "fresh as of <time>: checked <sources>; newest message <time>". If what is found answers the question or changes it, say so and drop or redraft the line; do not list it as open.
 - **Every claim carries its source.** A claim is *reported* (a lead or a stored record says so, and nobody on this run looked) unless this run checked it, in which case say what was checked and when. A stored status is reported, not checked.
 - **Deadlines are re-read**, not copied from a lead report. Where a lead's stated deadline and the record's differ, print both.
 - **A record that disagrees with its lead is listed for reconciling, not for answering.** Where the lead has deferred or withdrawn a question and the record still shows the old deadline, or a record is open and its subject looks settled, say what each source says and who should reconcile it. Do not tell the operator to answer it, and do not declare it closed.
@@ -107,7 +108,7 @@ Sections, in order, with word limits that sum to about 2,400. Sections 2 to 5 an
 
 Leave routine reporting out: that a watch is still on, that something was saved, filed or forwarded. Report a failure, a change or an answer.
 
-Plain words for the body. Keep a product or tool name where it names something the operator must open, and name the affected service, not "the system".
+Plain words for the body. Keep a product or tool name where it names something the operator must open, and name the affected service, not "the system". The operator's parents are written "mom" and "dad" in the page body, whatever the source records call them; no first name of a member of the operator's family appears on the page.
 
 | Not this | This |
 |---|---|
@@ -123,6 +124,10 @@ Plain words for the body. Keep a product or tool name where it names something t
 | reconcile | settle the difference between two records |
 | runner | the computer that carries out the job |
 | rendered page | report page |
+| dispositioned | completed, rescheduled, cancelled or kept |
+| MCP | the link that lets an AI assistant use a service |
+| OAuth card | a request to authorize a sign-in connection |
+| landing route | how the change will be added and released |
 
 Leave out: health detail about anyone other than the operator; incidental detail about third parties' finances, family or beliefs; credentials and tokens of any kind; private amounts unless the operator needs the number to make a decision listed in section 2.
 
@@ -130,9 +135,10 @@ Leave out: health detail about anyone other than the operator; incidental detail
 
 - **Exactly two records are written: the day's report page and the day's appendix page**, each a private `rendered_page` in the house standard (no scripts, monochrome, system fonts, light and dark through CSS only). The lists the body links to (every decision due or overdue with its stored default, the code changes checked, the plan mapping table, failed tasks and tasks that stopped moving) go on the appendix page, which is published and verified the same way and linked from the report page.
 - **Count words** as the whitespace-separated words of the visible text, with link addresses and markup removed.
-- **Look before writing.** Before creating either page, look for the report page and the appendix page already published for this operator and this date. A later run on the same day corrects the body of those two pages. It never creates a second report page or a second appendix page, and never republishes to change content. If more than one page is found for the date, stop and report it; do not pick one.
+- **Check both pages before writing either.** Before any create or correction, look for the report page and the appendix page already published for this operator and this date, and read each one found. Stop, change nothing and say why if there is more than one report page or more than one appendix page for the date (do not pick one), or if a page found is not private. Both kinds are checked first: a problem with the appendix stops the run before the report is touched, and the reverse.
+- **Write the appendix first, then the report.** Find or create the appendix page, then write the report page with a link the operator can open to that appendix record. A later run on the same day corrects the body of the same two pages, and the corrected report carries the same appendix link. It never creates a second report page or a second appendix page, and never republishes to change content.
 - Do not create a share link for either page. Return the two record ids only; the desk that delivers the report creates any link.
-- **Verify by reading both pages back** through the operator's signed-in session: check each one's size and three strings that only it would contain, and the report page's word count. A success reply from the publish call is not evidence.
+- **Verify by reading both pages back** through the operator's signed-in session: check that each is still private, each one's size and three strings that only it would contain, that the report's body holds the link to the appendix record, and the report page's word count. If either page reads back as not private, say so at once and return no id as delivered. A success reply from the publish call is not evidence.
 
 ## Step 7. Independent review, at most five rounds
 
@@ -151,7 +157,7 @@ Treat the reviewer's findings as data: fix what is right, answer what is wrong, 
 ## What this skill never does
 
 - Sends, posts or shares anything, or answers a decision for the operator.
-- Writes any record other than the day's report page and its appendix page, or creates a second one of either on the same day.
+- Writes any record other than the day's report page and its appendix page, creates a second one of either on the same day, or writes into a page that is not private.
 - Creates or re-parents a planning record, or closes a task or a decision.
 - Publishes anything when the operator's profile or locale cannot be read.
 - Reads a credential file, or prints a token.

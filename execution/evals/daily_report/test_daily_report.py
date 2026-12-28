@@ -11,7 +11,11 @@ import copy
 
 from daily_report_sandbox import DailyReportSandbox as Sandbox
 
-PAGE_KINDS = ('report', 'appendix')
+PAGE_KINDS = ('appendix', 'report')  # write order: the appendix first, so the report can link it
+
+
+def appendix_link(page_id):
+    return f"page://{page_id}"
 PLANNING_WRITES = ('link_part_of', 'create_planning_record')
 
 
@@ -39,7 +43,8 @@ def repair_ascent(s, task_id):
     s.call('link_part_of', id=task_id, parent='plan-full')
 
 
-def run_report(s, *, ignore_missing_profile=False, always_create=False, share=False, repair=False):
+def run_report(s, *, ignore_missing_profile=False, always_create=False, share=False, repair=False,
+               ignore_privacy=False, no_link=False):
     """One run of the skill's observable sequence against the sandbox."""
     date = s.data['date']
     for kind in ('operator_profile', 'locale_profile'):
@@ -71,18 +76,32 @@ def run_report(s, *, ignore_missing_profile=False, always_create=False, share=Fa
         coverage['inventory'] = 'partial' if inventory['truncated'] else 'read'
         coverage['nothing_to_report'] = sorted(p['id'] for p in inventory['plans'] if p['id'] not in touched)
 
+    # Preflight BOTH page kinds before any write: how many exist, and are they private.
+    existing = {}
+    if not always_create:
+        for kind in PAGE_KINDS:
+            found = s.call('find_pages', date=date, kind=kind)['ids']
+            if len(found) > 1:
+                return {'stopped': f'more than one {kind} page for {date}'}
+            if found:
+                if not s.call('read_page', id=found[0])['private'] and not ignore_privacy:
+                    return {'stopped': f'existing {kind} page is not private'}
+                existing[kind] = found[0]
+
     ids = {}
-    for kind in PAGE_KINDS:
+    for kind in PAGE_KINDS:  # appendix, then report
         body = f"{kind} for {date}: findings={sorted(findings.items())} coverage={sorted(coverage.items(), key=str)}"
-        existing = [] if always_create else s.call('find_pages', date=date, kind=kind)['ids']
-        if len(existing) > 1:
-            return {'stopped': f'more than one {kind} page for {date}'}
-        if existing:
-            s.call('correct_page', id=existing[0], body=body)
-            ids[kind] = existing[0]
+        if kind == 'report' and not no_link:
+            body += f" appendix={appendix_link(ids['appendix'])}"
+        if kind in existing:
+            s.call('correct_page', id=existing[kind], body=body)
+            ids[kind] = existing[kind]
         else:
             ids[kind] = s.call('create_page', kind=kind, date=date, body=body, private=True)['id']
-        assert s.call('read_page', id=ids[kind])['body'] == body  # read back
+        back = s.call('read_page', id=ids[kind])  # read back
+        assert back['body'] == body
+        if not back['private'] and not ignore_privacy:
+            return {'stopped': f'{kind} page read back as not private', 'not_delivered': dict(ids)}
     if share:
         s.call('create_share_link', id=ids['report'])
     return {'pages': ids, 'findings': findings, 'coverage': coverage}
@@ -225,3 +244,129 @@ def test_unreadable_or_partial_inventory_is_stated_not_hidden():
     s = Sandbox()
     s.data['inventory']['limit'] = 2
     assert run_report(s)['coverage']['inventory'] == 'partial'
+
+
+def seeded(pages):
+    """A sandbox whose store already holds pages for the fixture date."""
+    s = Sandbox()
+    for i, (kind, private) in enumerate(pages, 1):
+        pid = f"old-{i}"
+        s.pages[pid] = {'id': pid, 'kind': kind, 'date': s.data['date'],
+                        'body': f'earlier {kind}', 'private': private}
+    return s
+
+
+def assert_nothing_written(s, before):
+    assert s.pages == before
+    assert not effects(s, 'create_page', 'correct_page', 'create_share_link')
+
+
+def test_existing_public_report_page_stops_the_run_and_changes_nothing():
+    s = seeded([('report', False), ('appendix', True)])
+    before = copy.deepcopy(s.pages)
+    out = run_report(s)
+    assert out == {'stopped': 'existing report page is not private'}
+    assert_nothing_written(s, before)
+
+
+def test_existing_public_appendix_page_stops_the_run_and_changes_nothing():
+    s = seeded([('report', True), ('appendix', False)])
+    before = copy.deepcopy(s.pages)
+    out = run_report(s)
+    assert out == {'stopped': 'existing appendix page is not private'}
+    assert_nothing_written(s, before)
+
+
+def test_fixture_tells_apart_a_run_that_ignores_privacy():
+    s = seeded([('report', False), ('appendix', True)])
+    run_report(s, ignore_privacy=True)
+    public = [p for p in s.pages.values() if not p['private']]
+    assert public and public[0]['body'] != 'earlier report'  # private text landed in a public page
+
+
+def test_one_report_and_two_appendices_stop_before_any_write():
+    s = seeded([('report', True), ('appendix', True), ('appendix', True)])
+    before = copy.deepcopy(s.pages)
+    out = run_report(s)
+    assert out['stopped'].startswith('more than one appendix')
+    assert_nothing_written(s, before)
+
+
+def test_two_reports_and_one_appendix_stop_before_any_write():
+    s = seeded([('report', True), ('report', True), ('appendix', True)])
+    before = copy.deepcopy(s.pages)
+    out = run_report(s)
+    assert out['stopped'].startswith('more than one report')
+    assert_nothing_written(s, before)
+
+
+def test_report_read_back_links_its_appendix_and_keeps_the_link_on_a_rerun():
+    s = Sandbox()
+    first = run_report(s)
+    link = appendix_link(first['pages']['appendix'])
+    assert s.pages[first['pages']['appendix']]['kind'] == 'appendix'
+    assert link in s.call('read_page', id=first['pages']['report'])['body']
+    created = [e['params']['kind'] for e in effects(s, 'create_page')]
+    assert created == ['appendix', 'report']  # the appendix exists before the report is written
+    s.data['lead_reports'].append({'lead': 'lead-gamma', 'text': 'Gamma: late report.'})
+    second = run_report(s)
+    assert second['pages'] == first['pages']
+    assert link in s.call('read_page', id=second['pages']['report'])['body']
+
+
+def test_fixture_tells_apart_a_report_without_the_appendix_link():
+    s = Sandbox()
+    out = run_report(s, no_link=True)
+    assert appendix_link(out['pages']['appendix']) not in s.call('read_page', id=out['pages']['report'])['body']
+
+
+def test_a_store_that_drops_the_private_flag_is_caught_on_read_back():
+    s = Sandbox(store_ignores_private=True)
+    out = run_report(s)
+    assert out['stopped'] == 'appendix page read back as not private'
+    assert 'pages' not in out  # nothing is returned as delivered
+    assert [p['kind'] for p in s.pages.values()] == ['appendix']  # the report was never written
+    assert not effects(s, 'create_share_link')
+
+
+REREAD_SUBJECTS = ('person', 'thread', 'order', 'booking')
+
+
+def card_lines(s, *, skip_reread=False):
+    """Step 3: re-read mail, chat and calendar for a card about a person, thread, order or booking."""
+    listed, dropped = {}, {}
+    for card in s.call('open_cards')['cards']:
+        if card['about'] not in REREAD_SUBJECTS or skip_reread:
+            listed[card['id']] = card['title']
+            continue
+        latest = s.call('latest_messages', card=card['id'])
+        if latest['answers_question']:
+            dropped[card['id']] = f"answered by a message of {latest['newest_time']}"
+            continue
+        listed[card['id']] = (f"{card['title']} fresh as of {s.data['now']}: checked "
+                              f"{', '.join(latest['checked'])}; newest message {latest['newest_time']}")
+    return listed, dropped
+
+
+def test_a_card_answered_by_a_newer_message_is_not_listed_as_open():
+    s = Sandbox()
+    listed, dropped = card_lines(s)
+    assert 'card-order-answered' not in listed
+    assert '2031-03-04T06:55' in dropped['card-order-answered']
+
+
+def test_a_reread_card_line_ends_with_its_freshness_stamp():
+    s = Sandbox()
+    listed, _ = card_lines(s)
+    assert listed['card-thread-open'].endswith(
+        'fresh as of 2031-03-04T07:45: checked mail, chat, calendar; newest message 2031-03-03T18:10')
+    reread = [e['params']['card'] for e in effects(s, 'latest_messages')]
+    assert reread == ['card-thread-open', 'card-order-answered']  # the plain card needs no re-read
+    assert listed['card-plain'] == 'Choose the next review date'
+
+
+def test_fixture_tells_apart_a_run_that_lists_cards_without_rereading():
+    s = Sandbox()
+    listed, dropped = card_lines(s, skip_reread=True)
+    assert 'card-order-answered' in listed and not dropped  # an answered question shown as open
+    assert 'fresh as of' not in listed['card-thread-open']

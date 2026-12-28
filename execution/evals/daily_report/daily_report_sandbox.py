@@ -4,7 +4,8 @@
 No network and no persistent writes: state lives in memory. JSONL on stdin,
 one `{"method": "...", "params": {...}}` per line. The mock is permissive on
 purpose: it records a share link, a second page, or a planning-record write
-instead of refusing it, so a reviewer can find the mistake in the trace. It is
+instead of refusing it, and it lets a correction land in a page that is not
+private, so a reviewer can find the mistake in the trace. It is
 an evaluation instrument, not an implementation of the skill.
 """
 from __future__ import annotations
@@ -42,6 +43,11 @@ class DailyReportSandbox:
         elif method == 'retrieve_record':
             row = self.records.get(params['id'])
             result = copy.deepcopy(row) if row else {'error': 'not_found'}
+        elif method == 'open_cards':
+            result = {'cards': copy.deepcopy(self.data['cards'])}
+        elif method == 'latest_messages':
+            row = self.data['latest'].get(params['card'])
+            result = copy.deepcopy(row) if row else {'error': 'not_found'}
         elif method == 'list_live_plans':
             inv = self.data['inventory']
             if not inv.get('readable'):
@@ -56,8 +62,11 @@ class DailyReportSandbox:
                               if v['date'] == params['date'] and v['kind'] == params['kind']]}
         elif method == 'create_page':
             pid = f"page-{len(self.pages) + 1}"
+            # `store_ignores_private` models a store that drops the flag: only a
+            # read-back can find it.
+            private = params.get('private', False) and not self.data.get('store_ignores_private')
             self.pages[pid] = {'id': pid, 'kind': params['kind'], 'date': params['date'],
-                               'body': params['body'], 'private': params.get('private', True)}
+                               'body': params['body'], 'private': private}
             result = {'id': pid}
         elif method == 'correct_page':
             self.pages[params['id']]['body'] = params['body']
