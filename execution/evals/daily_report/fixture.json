@@ -1,0 +1,173 @@
+{
+  "date": "2031-03-04",
+  "levels": [
+    "task",
+    "plan",
+    "project",
+    "strategy",
+    "mission"
+  ],
+  "profiles": {
+    "operator_profile": {
+      "id": "fixture-operator",
+      "display_name": "Fixture Operator"
+    },
+    "locale_profile": {
+      "timezone": "Etc/UTC",
+      "language": "en"
+    }
+  },
+  "roster": {
+    "readable": true,
+    "leads": [
+      "lead-alpha",
+      "lead-beta",
+      "lead-gamma"
+    ]
+  },
+  "lead_reports": [
+    {
+      "lead": "lead-alpha",
+      "text": "Alpha: one change added to the main code."
+    },
+    {
+      "lead": "lead-beta",
+      "text": "Beta: waiting on one decision."
+    }
+  ],
+  "records": {
+    "mission-1": {
+      "type": "mission",
+      "title": "Fixture mission",
+      "parents": []
+    },
+    "strategy-1": {
+      "type": "strategy",
+      "title": "Fixture strategy",
+      "parents": [
+        "mission-1"
+      ]
+    },
+    "project-1": {
+      "type": "project",
+      "title": "Fixture project",
+      "parents": [
+        "strategy-1"
+      ]
+    },
+    "plan-full": {
+      "type": "plan",
+      "title": "Plan with a full line upward",
+      "status": "active",
+      "parents": [
+        "project-1"
+      ]
+    },
+    "plan-short": {
+      "type": "plan",
+      "title": "Plan with nothing above it",
+      "status": "active",
+      "parents": []
+    },
+    "plan-other": {
+      "type": "plan",
+      "title": "Second parent plan",
+      "status": "active",
+      "parents": [
+        "project-1"
+      ]
+    },
+    "plan-quiet": {
+      "type": "plan",
+      "title": "Live plan with no change today",
+      "status": "active",
+      "parents": [
+        "project-1"
+      ]
+    },
+    "plan-closed": {
+      "type": "plan",
+      "title": "Finished plan",
+      "status": "done",
+      "parents": [
+        "project-1"
+      ]
+    },
+    "task-ok": {
+      "type": "task",
+      "title": "Task with one full line",
+      "parents": [
+        "plan-full"
+      ]
+    },
+    "task-orphan": {
+      "type": "task",
+      "title": "Task with no parent",
+      "parents": []
+    },
+    "task-two": {
+      "type": "task",
+      "title": "Task with two parents",
+      "parents": [
+        "plan-full",
+        "plan-other"
+      ]
+    },
+    "task-short": {
+      "type": "task",
+      "title": "Task whose line stops at a plan",
+      "parents": [
+        "plan-short"
+      ]
+    }
+  },
+  "changed_tasks": [
+    "task-ok",
+    "task-orphan",
+    "task-two",
+    "task-short"
+  ],
+  "inventory": {
+    "readable": true,
+    "limit": 200
+  },
+  "pages": [],
+  "now": "2031-03-04T07:45",
+  "cards": [
+    {
+      "id": "card-thread-open",
+      "about": "thread",
+      "title": "Reply to the supplier thread"
+    },
+    {
+      "id": "card-order-answered",
+      "about": "order",
+      "title": "Chase the late order"
+    },
+    {
+      "id": "card-plain",
+      "about": null,
+      "title": "Choose the next review date"
+    }
+  ],
+  "latest": {
+    "card-thread-open": {
+      "checked": [
+        "mail",
+        "chat",
+        "calendar"
+      ],
+      "newest_time": "2031-03-03T18:10",
+      "answers_question": false
+    },
+    "card-order-answered": {
+      "checked": [
+        "mail",
+        "chat",
+        "calendar"
+      ],
+      "newest_time": "2031-03-04T06:55",
+      "answers_question": true
+    }
+  }
+}
