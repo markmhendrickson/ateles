@@ -79,27 +79,27 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 
 - **Priority order.** First, what needs the operator. Lead with the few items where silence costs something that cannot be recovered or that harms someone else (a right that lapses, an exposure that continues, a cost that grows each day, a release that others wait behind), whatever their hour. Then the rest by deadline within the next 24 hours, then by what each holds up. Write each line that needs the operator as an action: what to do, by when, what it is for or what silence does, and where to answer. Keep what needs the operator's answer apart from what a team still has to prepare. Then workstreams: first the work the planning records put first (Step 4b), then the work it depends on, then the rest by the highest priority of what changed or is due in them. Normalise the stored priority spellings to one scale and say when a task has none.
 - **Map to the planning levels.** For each workstream, print the line upward exactly as the walk read it, naming the record at each level, and say where it stops. Never place a workstream under a record its tasks do not reach; a grouping made for reading only is labelled as such. A workstream with no changed task, or whose tasks have no ascent, is shown under "not placed from this run", with the count.
-- **Propose a fix for each execution problem.** Say whether it is **one-off** (repair this instance: who, what, by when) or **evergreen** (change what produced it, so it cannot recur: the change, and the task or issue that would carry it). A problem that has recurred in the window gets an evergreen proposal. One problem with several causes gets one fix per cause. Each proposal names who would carry it and the evidence that would show it took effect, and is worded as a proposal; keep it apart from work a lead reports as already agreed or under way. This skill files nothing and repairs nothing.
+- **Propose a fix for each execution problem.** Say whether it is **one-off** (repair this instance: who, what, by when) or **evergreen** (change what produced it, so it cannot recur: the change, and the task or issue that would carry it). A problem that has recurred in the window gets an evergreen proposal. One problem with several causes gets one fix per cause. Each proposal names who would carry it and the evidence that would show it took effect, and is worded as a proposal. Work with nobody assigned gets a proposal for who assigns it; keep it apart from work a lead reports as already agreed or under way. This skill files nothing and repairs nothing.
 
 ## Step 4b. Review the work against the strategy
 
-A short section, at most 250 words, answering whether the last 24 hours went to what the records say matters most, and what should change in the next 24.
+A short section, at most 300 words, answering whether the last 24 hours went to what the records say matters most, and what should change in the next 24.
 
 - **Measure.** Tally the changed tasks, and separately the completed ones, by the strategy-level record each ascent reaches. Give each share and the share that reaches no strategy. Say what the measure is (record changes, cancellations included; a stored status, not checked completion; not hours or effort) and do not call a share of records a share of effort.
 - **Judge against the records.** Use the goals, dates, rulings, rankings and filters the planning records themselves state, and link the record behind each judgement. State a goal with every condition its record gives; do not shorten it to a slogan. Do not infer what matters from which lead wrote the most. One aim outranks another only where a record says so.
 - **Name what is under-served**: a recorded goal with little or no work in the window, a goal whose work waits on one party, or two records whose dates cannot both hold.
-- **Propose adjustments for the next 24 hours**, few and concrete, each tied to a record and to who would act. They are proposals; this skill reorders nothing. Mark any link between a piece of work and a goal that is this run's reading and not a record.
+- **Propose adjustments for the next 24 hours**, few and concrete, each tied to a record and to who would act. When proposing which cards to answer first, include the cards that the first-ranked work depends on, whichever workstream raised them. They are proposals; this skill reorders nothing. Mark any link between a piece of work and a goal that is this run's reading and not a record.
 - **Say what is unclear.** A missing goal, a record that ranks something other than work, a ranking its keeper calls out of date and a strategy with no stated aim are reported in the section.
 
 ## Step 5. Write the page
 
-Sections, in order, with word limits that sum to about 2,300:
+Sections, in order, with word limits that sum to about 2,400:
 
-1. **Top line** (80 words). The state of the day in a few sentences.
+1. **Top line** (80 words). The state of the day in a few sentences. A sentence here that sums up a later section carries that section's qualification.
 2. **Needs you in the next 24 hours** (700 words; every checked line stays, so on a heavy day this section takes words from the others). One line each, opening with the action: what to do, the deadline, what happens if silent, the label from Step 3, a link.
 3. **Decision queue** (80 words). Open decisions counted by band: overdue, due in the window, due later; by priority where the records carry one, and by deadline, said so, where they do not. Link the list.
 4. **Stand-up by workstream** (700 words). For each: done, next 24 hours (a result and who has it, not another review or message), in the way. Lead with the planning line it sits under, in a few words. Every workstream appears, if only as one line. Counts of tasks by status go behind a link unless a count shows something: one party overloaded, a date at risk, work that has stopped.
-5. **Was the work on the right things?** (250 words). The strategic review from Step 4b.
+5. **Was the work on the right things?** (300 words). The strategic review from Step 4b.
 6. **What is in the way, and proposed fixes** (400 words). Past 24 hours, then anticipated in the next 24. For each: the effect, what is confirmed, what is not, what already protects against it, the fix, one-off or evergreen, who would carry it. The investigation goes behind a link. A problem that is over still appears if it exposed something private or shows a risk that remains.
 7. **Plan mapping gaps** (50 words). Counts of missing, duplicate and short ascents; the table behind a link.
 8. **What this report did not check** (60 words). Leads that did not file, reads that failed, claims left as reported that matter.
