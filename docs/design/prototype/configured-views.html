@@ -1,14 +1,15 @@
 <!doctype html>
 <!--
 README — Configured views prototype
-Design decisions shown: a menu assembled from module records; reusable list, detail,
-queue, thread, form, and metric views; read-time query, related, metric, and thread
-bindings; display labels and theme from a profile; as-of time; unknown distinct
-from zero or empty; decisions, edits, and outward requests as separate actions.
-Settings exposes the sample configuration and can hide a module without a release.
+Seven additions: (1) a reception enquiry queue; (2) approver send, decline and
+versioned edit actions; (3) urgent take-over and newer-message draft guards;
+(4) record-driven blocks and editable in-memory view/module configuration;
+(5) loading, error, empty and retry states; (6) attributed activity; and
+(7) complete English and Spanish sample content.
+Also shows decisions, read-before-write editing, unknown rather than zero,
+light/dark theme, keyboard focus and a narrow-phone layout.
 This file deliberately does not show sign-in, real access checks, network reads,
-durable writes, approvals by a real person, delivery, or a production configuration
-editor. Every sample value is invented. All changes live only in this page's memory.
+durable writes, real approvals or delivery. Every sample value is invented.
 -->
 <html lang="en">
 <head>
@@ -58,12 +59,12 @@ editor. Every sample value is invented. All changes live only in this page's mem
 </style>
 </head>
 <body>
-<div class="banner">Prototype with invented data: nothing here is real and nothing is saved</div>
+<div class="banner" id="banner"></div>
 <div class="layout">
-  <aside><strong id="brand">Sample Studio</strong><nav id="menu" aria-label="Main navigation"></nav></aside>
+  <aside><strong id="brand"></strong><nav id="menu" aria-label="Main navigation"></nav></aside>
   <main>
     <div class="top">
-      <div><h1 id="page-title"></h1><p class="muted" id="page-intro"></p></div>
+      <div><h1 id="page-title"></h1><p class="muted" id="page-intro"></p><p id="current-person"></p></div>
       <div class="switches">
         <label for="language">Language</label><select id="language"><option value="en">English</option><option value="es">Español</option></select>
         <label for="theme">Theme</label><select id="theme"><option value="light">Light</option><option value="dark">Dark</option></select>
@@ -76,147 +77,158 @@ editor. Every sample value is invented. All changes live only in this page's mem
 </div>
 <script>
 "use strict";
-// Every record and clock value below is fictional and local to this file.
-const clock = { date: "2034-05-18", time: "09:30", ticks: 0 };
-const modules = [
-  { key:"decisions", order:1, parent:null, access:"Staff", views:["decisions"], layout:"cards", visible:true },
-  { key:"reports", order:2, parent:null, access:"Staff", views:["reports"], layout:"list", visible:true },
-  { key:"enquiry", order:3, parent:null, access:"Staff", views:["enquiry","draft"], layout:"detail", visible:true },
-  { key:"results", order:4, parent:null, access:"Staff", views:["results"], layout:"metrics", visible:true },
-  { key:"edit", order:5, parent:null, access:"Editor", views:["edit"], layout:"form", visible:true },
-  { key:"settings", order:6, parent:null, access:"Staff", views:["settings"], layout:"detail", visible:true }
-];
-const views = [
-  { key:"decisions", type:"queue", binding:"query: open decisions, deadline order, page 5", fields:"title, deadline, options, recommendation", writes:"resolve a decision" },
-  { key:"reports", type:"list", binding:"query: reports, priority filter, newest first", fields:"title, priority, unread", writes:"mark read; request reply" },
-  { key:"enquiry", type:"detail", binding:"related: messages for open enquiry", fields:"subject, summary, messages, draft", writes:"create note or task" },
-  { key:"draft", type:"thread", binding:"thread: messages and events for open enquiry", fields:"time, message, draft, review", writes:"request reply" },
-  { key:"results", type:"metric", binding:"metric: count and ratio over selected window", fields:"value, window, reason", writes:"none" },
-  { key:"edit", type:"form", binding:"query: one sample record", fields:"name, category, note", writes:"edit record" },
-  { key:"settings", type:"detail", binding:"query: modules, views and display profile", fields:"module, view, binding, labels", writes:"none" }
-];
-const labels = {
-  en:{ decisions:"Decisions",reports:"Reports",enquiry:"Enquiry",draft:"Draft reply",results:"Results",edit:"Edit a record",settings:"Settings of this instance", answered:"Answered",open:"Open",back:"Back",asof:"As of", language:"Language",theme:"Theme",light:"Light",dark:"Dark",priority:"Priority",all:"All",high:"High",normal:"Normal",read:"Mark as read",reply:"Request reply",save:"Save sample edit",window:"Window",note:"Add note",task:"Create task",resolve:"Resolve",preview:"Open draft",hide:"Show Reports in menu",changed:"Simulate another change",refresh:"Read again",blocked:"Blocked",past:"Past deadline",deadline:"Deadline",recommendation:"Recommendation",chosen:"Chosen",unread:"Unread",readStatus:"Read",openReport:"Open full report",pending:"Pending approval · not sent",related:"Related messages",review:"Draft review",currentDraft:"Current draft" },
-  es:{ decisions:"Decisiones",reports:"Informes",enquiry:"Consulta",draft:"Borrador de respuesta",results:"Resultados",edit:"Editar un registro",settings:"Configuración de esta instancia", answered:"Respondidas",open:"Abiertas",back:"Volver",asof:"Datos de",language:"Idioma",theme:"Tema",light:"Claro",dark:"Oscuro",priority:"Prioridad",all:"Todas",high:"Alta",normal:"Normal",read:"Marcar como leído",reply:"Solicitar respuesta",save:"Guardar cambio de muestra",window:"Período",note:"Añadir nota",task:"Crear tarea",resolve:"Responder",preview:"Abrir borrador",hide:"Mostrar Informes en el menú",changed:"Simular otro cambio",refresh:"Leer de nuevo",blocked:"Bloqueada",past:"Plazo vencido",deadline:"Plazo",recommendation:"Recomendación",chosen:"Elegida",unread:"Sin leer",readStatus:"Leído",openReport:"Abrir informe completo",pending:"Pendiente de aprobación · no enviado",related:"Mensajes relacionados",review:"Revisión del borrador",currentDraft:"Borrador actual" }
+// Fictional records and clock values live only in this page's memory.
+const initialTime = Date.UTC(2034, 4, 18, 9, 30);
+let ticks = 0;
+const now = () => new Date(initialTime + ticks * 60000).toISOString().slice(0, 16).replace("T", " ");
+const advance = () => { ticks++; return now(); };
+const person = "Mara";
+const bilingual = (en, es) => ({en, es});
+const words = {
+  brand:bilingual("Sample workspace", "Espacio de muestra"), banner:bilingual("Invented data · nothing is saved or sent · all actions are simulations", "Datos inventados · nada se guarda ni se envía · todas las acciones son simulaciones"),
+  decisions:bilingual("Decisions", "Decisiones"), reports:bilingual("Reports", "Informes"), enquiries:bilingual("Enquiries", "Consultas"), thread:bilingual("Thread and draft", "Conversación y borrador"), results:bilingual("Results", "Resultados"), edit:bilingual("Edit a record", "Editar un registro"), settings:bilingual("Settings", "Configuración"),
+  language:bilingual("Language", "Idioma"), theme:bilingual("Theme", "Tema"), light:bilingual("Light", "Claro"), dark:bilingual("Dark", "Oscuro"), asof:bilingual("As of", "Datos de"), fictionalTime:bilingual("fictional sample time", "hora ficticia"), currentPerson:bilingual("Current person", "Persona actual"),
+  open:bilingual("Open", "Abierta"), answered:bilingual("Answered", "Respondida"), blocked:bilingual("Blocked", "Bloqueada"), deadline:bilingual("Deadline", "Plazo"), recommendation:bilingual("Recommendation", "Recomendación"), chosen:bilingual("Chosen", "Elegida"), resolve:bilingual("Answer", "Responder"), selectOption:bilingual("Choose an option before answering.", "Elija una opción antes de responder."), decisionEmpty:bilingual("No open decisions. Check the answered section.", "No hay decisiones abiertas. Consulte la sección de respondidas."), answeredEmpty:bilingual("No decisions answered yet. Choose an option above.", "Aún no hay decisiones respondidas. Elija una opción arriba."),
+  priority:bilingual("Priority", "Prioridad"), all:bilingual("All", "Todas"), high:bilingual("High", "Alta"), normal:bilingual("Normal", "Normal"), unread:bilingual("Unread", "Sin leer"), readStatus:bilingual("Read", "Leído"), openReport:bilingual("Open full report", "Abrir informe completo"), markRead:bilingual("Mark as read", "Marcar como leído"), replyRequest:bilingual("Request reply", "Solicitar respuesta"), replyText:bilingual("Reply request", "Solicitud de respuesta"), replyPlaceholder:bilingual("Write an invented reply", "Escriba una respuesta inventada"), pending:bilingual("Pending request · not sent", "Solicitud pendiente · no enviada"), reportEmpty:bilingual("No reports match this filter. Choose another priority.", "No hay informes con este filtro. Elija otra prioridad."),
+  who:bilingual("Who", "Quién"), channel:bilingual("Channel", "Canal"), age:bilingual("Age", "Antigüedad"), state:bilingual("State", "Estado"), urgency:bilingual("Urgency", "Urgencia"), urgent:bilingual("Urgent", "Urgente"), routine:bilingual("Routine", "Normal"), draftWaiting:bilingual("Draft waiting", "Borrador en espera"), sent:bilingual("Sent", "Enviado"), notSent:bilingual("Not sent", "No enviado"), unknown:bilingual("Unknown", "Desconocido"), email:bilingual("Email", "Correo"), phone:bilingual("Phone message", "Mensaje telefónico"), chat:bilingual("Chat", "Chat"), english:bilingual("English", "Inglés"), spanish:bilingual("Spanish", "Español"), minutes:bilingual("min", "min"), hours:bilingual("h", "h"), openThread:bilingual("Open thread", "Abrir conversación"), queueEmpty:bilingual("No enquiries are waiting here. Check another view or reset the sample configuration.", "No hay consultas esperando aquí. Consulte otra vista o restablezca la configuración de muestra."),
+  conversation:bilingual("Conversation", "Conversación"), currentDraft:bilingual("Current draft", "Borrador actual"), draftVersion:bilingual("Draft version", "Versión del borrador"), approveSend:bilingual("Approve and send", "Aprobar y enviar"), dontSend:bilingual("Don't send", "No enviar"), editDraft:bilingual("Edit", "Editar"), saveVersion:bilingual("Save new version", "Guardar versión nueva"), reason:bilingual("Reason", "Motivo"), reasonPlaceholder:bilingual("Why should this not be sent?", "¿Por qué no se debe enviar?"), recordReason:bilingual("Record reason", "Registrar motivo"), cancel:bilingual("Cancel", "Cancelar"), confirm:bilingual("Confirm", "Confirmar"), confirmation:bilingual("Confirm simulated send", "Confirmar envío simulado"), recipient:bilingual("Recipient", "Destinatario"), fullText:bilingual("Full text", "Texto completo"), neverSends:bilingual("Nothing is really sent from this prototype.", "Este prototipo no envía nada realmente."), newerNotice:bilingual("A newer message arrived after this draft. Read it and refresh the draft before sending.", "Llegó un mensaje nuevo después de este borrador. Léalo y actualice el borrador antes de enviar."), refreshDraft:bilingual("Refresh draft", "Actualizar borrador"), takeOver:bilingual("I'll handle it", "Me encargo"), handled:bilingual("Handled", "Atendida"), handledBy:bilingual("Handled by", "Atendida por"), openedBy:bilingual("Opened by", "Abierta por"), actedBy:bilingual("Action by", "Acción de"), outcome:bilingual("Send result", "Resultado del envío"), unknownDetail:bilingual("The send result could not be read.", "No se pudo leer el resultado del envío."), newer:bilingual("Newer message", "Mensaje nuevo"),
+  note:bilingual("Add note", "Añadir nota"), task:bilingual("Create task", "Crear tarea"), noteTask:bilingual("Create a note or task", "Crear nota o tarea"), text:bilingual("Text", "Texto"), notePlaceholder:bilingual("Invented note or task", "Nota o tarea inventada"), back:bilingual("Back", "Volver"),
+  window:bilingual("Window", "Período"), sevenDays:bilingual("7 days", "7 días"), thirtyDays:bilingual("30 days", "30 días"), entries:bilingual("Sample entries", "Registros de muestra"), completed:bilingual("Sample entries completed", "Registros de muestra completados"), completionRate:bilingual("Completion rate", "Tasa de finalización"), missingInput:bilingual("One required sample input was unavailable. Unknown is not zero.", "Faltó un dato de muestra necesario. Desconocido no es cero."),
+  readBeforeWrite:bilingual("Read before write", "Leer antes de escribir"), openedRevision:bilingual("Opened at revision", "Abierto en revisión"), changed:bilingual("Simulate another change", "Simular otro cambio"), readAgain:bilingual("Read again", "Leer de nuevo"), changedNotice:bilingual("Changed since you opened it. Read again before saving.", "Cambió desde que lo abrió. Lea de nuevo antes de guardar."), currentRevision:bilingual("The record still matches the version you opened.", "El registro sigue igual que la versión abierta."), name:bilingual("Name", "Nombre"), category:bilingual("Category", "Categoría"), save:bilingual("Save sample edit", "Guardar cambio de muestra"),
+  displayProfile:bilingual("Display profile", "Perfil de presentación"), moduleRecords:bilingual("Module records", "Registros de módulos"), viewRecords:bilingual("View records", "Registros de vistas"), visible:bilingual("Visible", "Visible"), hidden:bilingual("Hidden", "Oculto"), moveUp:bilingual("Move up", "Subir"), moveDown:bilingual("Move down", "Bajar"), reset:bilingual("Reset sample configuration", "Restablecer configuración de muestra"), simulate:bilingual("Simulate", "Simular"), normalState:bilingual("Normal", "Normal"), loading:bilingual("Loading", "Cargando"), error:bilingual("Error", "Error"), empty:bilingual("Empty", "Vacío"), retry:bilingual("Retry", "Reintentar"), loadingMessage:bilingual("Loading sample records…", "Cargando registros de muestra…"), errorMessage:bilingual("Could not read the sample records for this view.", "No se pudieron leer los registros de muestra de esta vista."), emptyMessage:bilingual("This view has no sample records. Return to Settings to restore the normal state.", "Esta vista no tiene registros de muestra. Vuelva a Configuración para restaurar el estado normal."), activity:bilingual("Activity", "Actividad"), activityEmpty:bilingual("No activity yet. Open an enquiry or answer a decision.", "Aún no hay actividad. Abra una consulta o responda una decisión."), block:bilingual("Block", "Bloque"), binding:bilingual("Binding", "Vinculación"), menu:bilingual("Menu", "Menú"), nextResult:bilingual("Next simulated send result", "Próximo resultado de envío simulado"),
+  decisionsIntro:bilingual("Choose among open decisions.", "Elija entre las decisiones abiertas."), reportsIntro:bilingual("Read sample reports and prepare a reply request.", "Lea informes de muestra y prepare una solicitud de respuesta."), enquiriesIntro:bilingual("Drafts waiting for reception, with urgent work first.", "Borradores pendientes para recepción, con lo urgente primero."), threadIntro:bilingual("Review the conversation and decide what happens to this draft.", "Revise la conversación y decida qué hacer con este borrador."), resultsIntro:bilingual("Each value belongs to a time window. Missing input stays unknown.", "Cada valor corresponde a un período. Los datos faltantes siguen desconocidos."), editIntro:bilingual("Edit one sample record after checking whether it changed.", "Edite un registro de muestra después de comprobar si cambió."), settingsIntro:bilingual("Change these records in memory to alter the real screens.", "Cambie estos registros en memoria para modificar las pantallas reales.")
 };
-const descriptions = {
-  decisions:"Choose among open decisions. Answering moves a card to the answered list.",
-  reports:"Read sample reports and prepare a reply request.",
-  enquiry:"One sample enquiry and the messages related to it.",
-  draft:"A time-ordered conversation and the current draft with its review.",
-  results:"Each value belongs to the selected window. Missing input stays unknown.",
-  edit:"Edit one sample record after checking whether it changed.",
-  settings:"These sample records determine the menu and views in this prototype."
-};
+const lang = () => document.getElementById("language").value;
+const t = key => words[key]?.[lang()] || key;
+const b = value => typeof value === "object" && value !== null ? value[lang()] : value;
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const E = value => esc(b(value));
+const $ = id => document.getElementById(id);
+const makeEnquiry = (name, channel, language, age, urgency, question, draft, extra={}) => ({name,channel,language,age,urgency,question,draft,version:1,state:"draftWaiting",messages:[{at:"2034-05-18 08:00",text:question}],...extra});
+const enquiries = [
+  makeEnquiry("Lina","phone","es",bilingual("8 min","8 min"),true,bilingual("I need help with an urgent change today.","Necesito ayuda con un cambio urgente hoy."),bilingual("Hello Lina, I will review this right away.","Hola Lina, revisaré esto enseguida.")),
+  makeEnquiry("Noa","email","en",bilingual("15 min","15 min"),false,bilingual("Could you explain the sample delivery window?","¿Puede explicar el plazo de entrega de muestra?"),bilingual("Hello Noa, the fictional delivery window is three sample days.","Hola Noa, el plazo ficticio de entrega es de tres días de muestra.")),
+  makeEnquiry("Ivo","chat","es",bilingual("22 min","22 min"),false,bilingual("Does the sample appointment still stand?","¿Sigue en pie la cita de muestra?"),bilingual("Hello Ivo, the sample appointment is still listed.","Hola Ivo, la cita de muestra sigue anotada."),{newer:bilingual("I need a different time now.","Ahora necesito otra hora.")}),
+  makeEnquiry("Ada","email","en",bilingual("1 h","1 h"),false,bilingual("Where can I find the sample form?","¿Dónde encuentro el formulario de muestra?"),bilingual("Hello Ada, the sample form is in the example folder.","Hola Ada, el formulario de muestra está en la carpeta de ejemplo.")),
+  makeEnquiry("Sol","phone","es",bilingual("2 h","2 h"),false,bilingual("Please confirm the sample opening time.","Confirme la hora de apertura de muestra."),bilingual("Hola Sol, la hora ficticia es las nueve.","Hola Sol, la hora ficticia es las nueve.")),
+  makeEnquiry("Teo","chat","en",bilingual("3 h","3 h"),false,bilingual("Can I change my sample category?","¿Puedo cambiar mi categoría de muestra?"),bilingual("Hello Teo, the sample category can be changed here.","Hola Teo, la categoría de muestra se puede cambiar aquí."))
+];
 const decisions = [
-  { title:"Sample display wording", deadline:"2034-05-16", state:"open", options:[["Use short wording","Makes the heading compact."],["Use full wording","Explains the heading in more detail."]], recommendation:"Use full wording for clarity." },
-  { title:"Sample monthly summary", deadline:"2034-05-19", state:"open", options:[["Include summary","Adds a short section to the sample report."],["Leave it out","Keeps the report brief."]], recommendation:"Include summary." },
-  { title:"Sample intake order", deadline:"2034-05-20", state:"open", options:[["Oldest first","Shows earlier sample items first."],["Newest first","Shows recent sample items first."]], recommendation:"Oldest first." },
-  { title:"Sample cover image", deadline:"2034-05-21", state:"blocked", reason:"Waiting for a sample image choice.", options:[["Plain cover","Uses no image."],["Illustrated cover","Adds a sample illustration."]], recommendation:"Plain cover until a choice is available." },
-  { title:"Sample category label", deadline:"2034-05-22", state:"open", options:[["Use Group","Shortens the label."],["Use Category","Matches the form field."]], recommendation:"Use Category." }
+  {title:bilingual("Sample display wording","Texto de muestra"),deadline:"2034-05-16",state:"open",options:[bilingual("Use short wording","Usar texto breve"),bilingual("Use full wording","Usar texto completo")],recommendation:bilingual("Use full wording for clarity.","Use texto completo para mayor claridad.")},
+  {title:bilingual("Sample monthly summary","Resumen mensual de muestra"),deadline:"2034-05-19",state:"open",options:[bilingual("Include summary","Incluir resumen"),bilingual("Leave it out","Omitirlo")],recommendation:bilingual("Include summary.","Incluya el resumen.")},
+  {title:bilingual("Sample intake order","Orden de recepción de muestra"),deadline:"2034-05-20",state:"open",options:[bilingual("Oldest first","Más antiguo primero"),bilingual("Newest first","Más reciente primero")],recommendation:bilingual("Oldest first.","Más antiguo primero.")},
+  {title:bilingual("Sample cover image","Imagen de portada de muestra"),deadline:"2034-05-21",state:"blocked",reason:bilingual("Waiting for a sample image choice.","Se espera la elección de una imagen de muestra."),options:[bilingual("Plain cover","Portada sencilla"),bilingual("Illustrated cover","Portada ilustrada")],recommendation:bilingual("Use a plain cover until a choice is available.","Use una portada sencilla hasta que se elija.")}
 ];
 const reports = [
-  { title:"Sample weekly overview", priority:"high", unread:true, body:"This invented report describes three fictional sample entries. One was completed in the sample window. Two are still open. No real person or system is represented." },
-  { title:"Sample quality notes", priority:"normal", unread:true, body:"This invented report lists a made-up review of example labels. It recommends clearer text on the sample form." },
-  { title:"Sample planning summary", priority:"high", unread:false, body:"This invented report describes a fictional planning exercise. The next step is to check the example dates." }
+  {title:bilingual("Sample weekly overview","Resumen semanal de muestra"),priority:"high",unread:true,body:bilingual("Three fictional entries were reviewed. One was completed and two remain open.","Se revisaron tres registros ficticios. Se completó uno y quedan dos abiertos.")},
+  {title:bilingual("Sample quality notes","Notas de calidad de muestra"),priority:"normal",unread:true,body:bilingual("The example labels need clearer wording on the sample form.","Las etiquetas de ejemplo necesitan textos más claros en el formulario de muestra.")},
+  {title:bilingual("Sample planning summary","Resumen de planificación de muestra"),priority:"high",unread:false,body:bilingual("The next step in this fictional plan is to check the example dates.","El siguiente paso de este plan ficticio es comprobar las fechas de ejemplo.")}
 ];
-const state = { page:"decisions", report:null, priority:"all", replies:[], notes:[], choice:{}, window:"7 days", record:{name:"Sample item A",category:"Example",note:"Invented entry"}, revision:1, openedRevision:1, saveMessage:"", status:"" };
-const $ = id => document.getElementById(id);
-const t = key => labels[$("language").value][key] || key;
-const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const stamp = () => `${clock.date} ${clock.time}`;
-function tick() {
-  clock.ticks += 1;
-  const next = new Date(Date.UTC(2034,4,18,9,30 + clock.ticks));
-  clock.date = next.toISOString().slice(0,10);
-  clock.time = next.toISOString().slice(11,16);
-}
-function setStatus(message) { state.status = message; $("status").textContent = message; }
-function go(page) { state.page = page; state.report = null; state.status = ""; render(); }
-function renderMenu() {
-  $("menu").innerHTML = modules.filter(m => m.visible).sort((a,b) => a.order-b.order).map(m => `<button type="button" data-page="${m.key}" ${state.page === m.key || (state.page === "draft" && m.key === "enquiry") ? 'aria-current="page"' : ""}>${esc(t(m.key))}</button>`).join("");
-}
+const moduleDefaults = [
+  {key:"enquiries",order:1,views:["enquiries","thread"],visible:true}, {key:"decisions",order:2,views:["decisions"],visible:true},
+  {key:"reports",order:3,views:["reports"],visible:true}, {key:"results",order:4,views:["results"],visible:true},
+  {key:"edit",order:5,views:["edit"],visible:true}, {key:"settings",order:6,views:["settings"],visible:true}
+];
+let modules = structuredClone(moduleDefaults);
+const viewDefaults = [
+  {key:"enquiries",blocks:[{type:"notice",binding:"queueIntro"},{type:"list",binding:"enquiries"}]},
+  {key:"thread",blocks:[{type:"fields",binding:"enquiry"},{type:"thread",binding:"messages"},{type:"notice",binding:"draftGuard"},{type:"form",binding:"draftActions"},{type:"related",binding:"notes"}]},
+  {key:"decisions",blocks:[{type:"list",binding:"decisions"}]},
+  {key:"reports",blocks:[{type:"list",binding:"reports"},{type:"form",binding:"reportReply"}]},
+  {key:"results",blocks:[{type:"form",binding:"window"},{type:"metric",binding:"results"}]},
+  {key:"edit",blocks:[{type:"notice",binding:"revision"},{type:"form",binding:"recordEdit"}]},
+  {key:"settings",blocks:[{type:"notice",binding:"profile"},{type:"table",binding:"modules"},{type:"table",binding:"views"},{type:"related",binding:"activity"},{type:"form",binding:"simulate"}]}
+];
+let views = structuredClone(viewDefaults);
+const state = {page:"enquiries",enquiry:null,report:null,priority:"all",window:7,choice:{},notes:[],replies:[],activity:[],status:"",confirmation:false,mode:"read",nextResult:"sent",simulation:{},record:{name:bilingual("Sample item A","Elemento de muestra A"),category:bilingual("Example","Ejemplo"),note:bilingual("Invented entry","Entrada inventada")},revision:1,openedRevision:1};
+const activity = (kind, detail) => {const at=advance(); state.activity.unshift({kind,detail,who:person,at}); return at;};
+const status = message => {state.status=message; $("status").textContent=message;};
+const go = page => {state.page=page;state.status="";state.confirmation=false;state.mode="read";render();};
+const control = (label, attr, extra="") => `<button type="button" ${attr} ${extra}>${esc(label)}</button>`;
+const tag = value => `<span class="tag">${esc(value)}</span>`;
+const card = body => `<section class="card">${body}</section>`;
+const bindings = {
+  queueIntro: () => `<p>${esc(t("enquiriesIntro"))}</p>`,
+  enquiries: () => `<div class="stack">${enquiries.map((q,i)=>({...q,i})).sort((a,b)=>Number(b.urgency&&!b.handled)-Number(a.urgency&&!a.handled)||a.i-b.i).map(q=>card(`<h3>${esc(q.name)} ${q.urgency&&!q.handled?tag(t("urgent")):""}</h3><p>${esc(t("channel"))}: ${esc(t(q.channel))} · ${esc(t("language"))}: ${esc(t(q.language==="es"?"spanish":"english"))} · ${esc(t("age"))}: ${E(q.age)}</p><p>${esc(t("state"))}: ${esc(t(q.state))} · ${esc(t("urgency"))}: ${esc(t(q.urgency?"urgent":"routine"))}</p>${control(t("openThread"),`data-enquiry="${q.i}"`)}`)).join("") || `<p>${esc(t("queueEmpty"))}</p>`}</div>`,
+  enquiry: () => {const q=enquiries[state.enquiry];return `${control(t("back"),'data-page="enquiries"')} ${card(`<h2>${esc(q.name)}</h2><p>${esc(t("channel"))}: ${esc(t(q.channel))} · ${esc(t("language"))}: ${esc(t(q.language==="es"?"spanish":"english"))}</p><p>${esc(t("openedBy"))}: ${esc(q.openedBy || person)} · ${esc(q.openedAt || now())}</p><p>${esc(t("state"))}: ${esc(t(q.state))}${q.actedAt?` · ${esc(t("actedBy"))}: ${esc(q.actedBy)} · ${esc(t("asof"))} ${esc(q.actedAt)}`:""}</p>${q.state==="unknown"?`<p class="warning">${esc(t("unknownDetail"))}</p>`:""}${q.reason?`<p>${esc(t("reason"))}: ${esc(q.reason)}</p>`:""}`)}`;},
+  messages: () => {const q=enquiries[state.enquiry];return card(`<h2>${esc(t("conversation"))}</h2><ol>${q.messages.map(m=>`<li>${esc(m.at)} · ${E(m.text)}</li>`).join("")}${q.newer?`<li><strong>${esc(t("newer"))}:</strong> ${E(q.newer)}</li>`:""}</ol><h3>${esc(t("currentDraft"))} · ${esc(t("draftVersion"))} ${q.version}</h3><p>${E(q.draft)}</p>`);},
+  draftGuard: () => {const q=enquiries[state.enquiry];return q.newer?card(`<p class="warning">${esc(t("newerNotice"))}</p>${control(t("refreshDraft"),"data-refresh-draft")}`):q.urgency&&!q.handled?card(`<p class="warning">${esc(t("urgent"))}</p>${control(t("takeOver"),"data-handle")}`):"";},
+  draftActions: () => {const q=enquiries[state.enquiry];if(q.newer||q.urgency&&!q.handled||q.state!=="draftWaiting")return "";
+    if(state.confirmation)return card(`<h2>${esc(t("confirmation"))}</h2><p>${esc(t("recipient"))}: ${esc(q.name)} · ${esc(t("channel"))}: ${esc(t(q.channel))} · ${esc(t("language"))}: ${esc(t(q.language==="es"?"spanish":"english"))}</p><p><strong>${esc(t("fullText"))}</strong></p><p>${E(q.draft)}</p><p class="warning">${esc(t("neverSends"))}</p>${control(t("confirm"),"data-confirm")} ${control(t("cancel"),"data-cancel")}`);
+    if(state.mode==="decline")return `<form id="decline-form" class="card"><label class="field">${esc(t("reason"))}<textarea name="reason" required placeholder="${esc(t("reasonPlaceholder"))}"></textarea></label><p><button type="submit">${esc(t("recordReason"))}</button> ${control(t("cancel"),"data-cancel")}</p></form>`;
+    if(state.mode==="editDraft")return `<form id="draft-form" class="card"><label class="field">${esc(t("currentDraft"))}<textarea name="draft" required>${E(q.draft)}</textarea></label><p><button type="submit">${esc(t("saveVersion"))}</button> ${control(t("cancel"),"data-cancel")}</p></form>`;
+    return card(`<div class="actions">${control(t("approveSend"),"data-approve")} ${control(t("dontSend"),"data-decline")} ${control(t("editDraft"),"data-edit-draft")}</div>`);
+  },
+  notes: () => `<form id="note-form" class="card"><h3>${esc(t("noteTask"))}</h3><label class="field">${esc(t("text"))}<input name="text" required placeholder="${esc(t("notePlaceholder"))}"></label><p><button type="submit" name="kind" value="note">${esc(t("note"))}</button> <button type="submit" name="kind" value="task">${esc(t("task"))}</button></p></form>${state.notes.filter(n=>n.enquiry===state.enquiry).map(n=>card(`<strong>${esc(t(n.kind))}</strong><p>${esc(n.text)}</p><small>${esc(n.who)} · ${esc(n.at)}</small>`)).join("")}`,
+  decisions: () => {const item=(d,i)=>card(`<h3>${E(d.title)}</h3><p>${tag(t(d.state))}${esc(t("deadline"))}: ${esc(d.deadline)}</p><p>${esc(t("recommendation"))}: ${E(d.recommendation)}</p>${d.state==="answered"?`<p>${esc(t("chosen"))}: ${E(d.answer)} · ${esc(t("actedBy"))}: ${esc(d.answeredBy)} · ${esc(d.answeredAt)}</p>`:d.state==="blocked"?`<p class="warning">${E(d.reason)}</p>`:`<div class="stack">${d.options.map((o,j)=>`<label><input type="radio" name="choice-${i}" value="${j}" ${state.choice[i]===j?"checked":""}> ${E(o)}</label>`).join("")}</div><p>${control(t("resolve"),`data-resolve="${i}"`)}</p>`}`);
+    return `<h2>${esc(t("open"))}</h2>${decisions.map(item).filter((_,i)=>decisions[i].state!=="answered").join("")||`<p>${esc(t("decisionEmpty"))}</p>`}<h2>${esc(t("answered"))}</h2>${decisions.map(item).filter((_,i)=>decisions[i].state==="answered").join("")||`<p>${esc(t("answeredEmpty"))}</p>`}`;},
+  reports: () => {if(state.report!==null){const r=reports[state.report];return `${control(t("back"),"data-back-reports")}${card(`<h2>${E(r.title)}</h2><p>${tag(t(r.priority))}${tag(t(r.unread?"unread":"readStatus"))}</p><p>${E(r.body)}</p>${control(t("markRead"),"data-mark-read")}`)}`;}
+    return `<label>${esc(t("priority"))} <select id="priority">${["all","high","normal"].map(x=>`<option value="${x}" ${state.priority===x?"selected":""}>${esc(t(x))}</option>`).join("")}</select></label><div class="stack">${reports.map((r,i)=>({...r,i})).filter(r=>state.priority==="all"||r.priority===state.priority).map(r=>card(`<h3>${E(r.title)}</h3><p>${tag(t(r.priority))}${tag(t(r.unread?"unread":"readStatus"))}</p>${control(t("openReport"),`data-report="${r.i}"`)}`)).join("")||`<p>${esc(t("reportEmpty"))}</p>`}</div>`;},
+  reportReply: () => state.report===null?"":`<form id="reply-form" class="card"><label class="field">${esc(t("replyText"))}<textarea name="reply" required placeholder="${esc(t("replyPlaceholder"))}"></textarea></label><p>${esc(t("neverSends"))}</p><button type="submit">${esc(t("replyRequest"))}</button></form>${state.replies.filter(r=>r.report===state.report).map(r=>card(`<strong>${esc(t("pending"))}</strong><p>${esc(r.text)}</p><small>${esc(r.at)}</small>`)).join("")}`,
+  window: () => `<label>${esc(t("window"))} <select id="window"><option value="7" ${state.window===7?"selected":""}>${esc(t("sevenDays"))}</option><option value="30" ${state.window===30?"selected":""}>${esc(t("thirtyDays"))}</option></select></label>`,
+  results: () => `<div class="grid">${[[state.window===7?"12":"48","entries"],[state.window===7?"4":"19","completed"],[t("unknown"),"completionRate"]].map(([value,label])=>card(`<h2>${esc(value)}</h2><p>${esc(t(label))} · ${esc(t(state.window===7?"sevenDays":"thirtyDays"))}</p>${label==="completionRate"?`<p class="warning">${esc(t("missingInput"))}</p>`:""}`)).join("")}</div>`,
+  revision: () => card(`<p><strong>${esc(t("readBeforeWrite"))}:</strong> ${esc(t("openedRevision"))} ${state.openedRevision}.</p>${control(t("changed"),"data-changed")} ${control(t("readAgain"),"data-read-again")}<p class="${state.revision!==state.openedRevision?"warning":"muted"}">${esc(t(state.revision!==state.openedRevision?"changedNotice":"currentRevision"))}</p>`),
+  recordEdit: () => `<form id="edit-form" class="card stack">${["name","category","note"].map(k=>`<label class="field">${esc(t(k))}<input name="${k}" required value="${E(state.record[k])}"></label>`).join("")}<button type="submit" ${state.revision!==state.openedRevision?"disabled":""}>${esc(t("save"))}</button></form>`,
+  profile: () => card(`<h2>${esc(t("displayProfile"))}</h2><p>${esc(t("settingsIntro"))}</p>${control(t("reset"),"data-reset")}`),
+  modules: () => card(`<h2>${esc(t("moduleRecords"))}</h2><div class="tablewrap"><table><thead><tr><th>${esc(t("menu"))}</th><th>${esc(t("visible"))}</th></tr></thead><tbody>${modules.map(m=>`<tr><td>${esc(t(m.key))}</td><td><label><input type="checkbox" data-module="${m.key}" ${m.visible?"checked":""}> ${esc(t(m.visible?"visible":"hidden"))}</label></td></tr>`).join("")}</tbody></table></div>`),
+  views: () => card(`<h2>${esc(t("viewRecords"))}</h2>${views.filter(v=>v.key!=="settings").map(v=>`<h3>${esc(t(v.key))}</h3><ol>${v.blocks.map((block,i)=>`<li>${esc(t("block"))}: ${esc(block.type)} · ${esc(t("binding"))}: ${esc(block.binding)} <label><input type="checkbox" data-block="${v.key}:${i}" ${block.hidden?"":"checked"}> ${esc(t(block.hidden?"hidden":"visible"))}</label> ${control(t("moveUp"),`data-move="${v.key}:${i}:-1"`,i===0?"disabled":"")} ${control(t("moveDown"),`data-move="${v.key}:${i}:1"`,i===v.blocks.length-1?"disabled":"")}</li>`).join("")}</ol>`).join("")}`),
+  activity: () => card(`<h2>${esc(t("activity"))}</h2>${state.activity.length?`<ol>${state.activity.map(a=>`<li>${esc(a.at)} · ${esc(a.who)} · ${esc(t(a.kind))}${a.detail?` · ${E(a.detail)}`:""}</li>`).join("")}</ol>`:`<p>${esc(t("activityEmpty"))}</p>`}`),
+  simulate: () => card(`<h2>${esc(t("simulate"))}</h2><label>${esc(t("viewRecords"))} <select id="simulate-view">${views.filter(v=>v.key!=="settings").map(v=>`<option value="${v.key}">${esc(t(v.key))}</option>`).join("")}</select></label> <label>${esc(t("state"))} <select id="simulate-state">${["normalState","loading","error","empty"].map(x=>`<option value="${x}">${esc(t(x))}</option>`).join("")}</select></label> ${control(t("simulate"),"data-simulate")}<p><label>${esc(t("nextResult"))} <select id="next-result">${["sent","notSent","unknown"].map(x=>`<option value="${x}" ${state.nextResult===x?"selected":""}>${esc(t(x))}</option>`).join("")}</select></label></p>`)
+};
+const renderers = Object.fromEntries(["list","table","fields","related","notice","metric","thread","form"].map(type=>[type, block => bindings[block.binding]?.() || ""]));
 function render() {
-  document.documentElement.lang = $("language").value;
-  document.body.classList.toggle("dark", $("theme").value === "dark");
-  $("brand").textContent = "Sample Studio";
-  $("page-title").textContent = t(state.page);
-  $("page-intro").textContent = descriptions[state.page];
-  $("asof").textContent = `${t("asof")} ${stamp()} · fictional sample time`;
-  document.querySelector('label[for="language"]').textContent = t("language");
-  document.querySelector('label[for="theme"]').textContent = t("theme");
-  $("theme").options[0].textContent = t("light");
-  $("theme").options[1].textContent = t("dark");
-  renderMenu();
-  const screens = {decisions:renderDecisions,reports:renderReports,enquiry:renderEnquiry,draft:renderDraft,results:renderResults,edit:renderEdit,settings:renderSettings};
-  $("content").innerHTML = screens[state.page]();
-  $("status").textContent = state.status;
+  document.documentElement.lang=lang();document.body.classList.toggle("dark",$("theme").value==="dark");
+  $("brand").textContent=t("brand");$("banner").textContent=t("banner");$("current-person").textContent=`${t("currentPerson")}: ${person}`;
+  $("page-title").textContent=t(state.page);$("page-intro").textContent=t(`${state.page}Intro`);
+  $("asof").textContent=`${t("asof")} ${now()} · ${t("fictionalTime")}`;
+  document.querySelector('label[for="language"]').textContent=t("language");document.querySelector('label[for="theme"]').textContent=t("theme");
+  $("theme").options[0].textContent=t("light");$("theme").options[1].textContent=t("dark");
+  $("menu").innerHTML=modules.filter(m=>m.visible).sort((a,c)=>a.order-c.order).map(m=>`<button type="button" data-page="${m.key}" ${state.page===m.key||state.page==="thread"&&m.key==="enquiries"?'aria-current="page"':""}>${esc(t(m.key))}</button>`).join("");
+  const simulation=state.simulation[state.page];
+  if(simulation&&simulation!=="normalState"){$("content").innerHTML=card(`<p>${esc(t(simulation==="loading"?"loadingMessage":simulation==="error"?"errorMessage":"emptyMessage"))}</p>${simulation==="error"?control(t("retry"),"data-retry"):""}`);}
+  else {const view=views.find(v=>v.key===state.page);$("content").innerHTML=view.blocks.filter(block=>!block.hidden).map(block=>renderers[block.type](block)).join("")||card(`<p>${esc(t("emptyMessage"))}</p>`);}
+  $("status").textContent=state.status;
 }
-function renderDecisions() {
-  const ordered = decisions.map((d,i) => ({...d,i})).sort((a,b) => a.deadline.localeCompare(b.deadline));
-  const card = d => {
-    const tag = d.state === "answered" ? t("answered") : d.state === "blocked" ? t("blocked") : d.deadline < clock.date ? t("past") : t("open");
-    let body = `<p>${esc(t("recommendation"))}: ${esc(d.recommendation)}</p>`;
-    if (d.state === "answered") body = `<p>${esc(t("chosen"))}: <strong>${esc(d.answer)}</strong> · ${esc(d.answeredAt)}</p>`;
-    else if (d.state === "blocked") body += `<ul>${d.options.map(o=>`<li><strong>${esc(o[0])}</strong> — ${esc(o[1])}</li>`).join("")}</ul><p class="warning">${esc(d.reason)} Resolution is unavailable until the block is cleared.</p><button type="button" disabled>${esc(t("resolve"))} — ${esc(t("blocked"))}</button>`;
-    else {
-      body += `<div class="stack">${d.options.map((o,j) => `<label><input type="radio" name="choice-${d.i}" value="${j}" ${state.choice[d.i] === j ? "checked" : ""}> <strong>${esc(o[0])}</strong> — ${esc(o[1])}</label>`).join("")}</div>`;
-      body += `<p><button type="button" data-resolve="${d.i}">${esc(t("resolve"))}</button></p>`;
-    }
-    return `<article class="card ${d.state === "answered" ? "" : "selected"}"><h3>${esc(d.title)}</h3><p><span class="tag">${esc(tag)}</span>${esc(t("deadline"))}: ${esc(d.deadline)}</p>${body}</article>`;
-  };
-  return `<h2>${esc(t("open"))} (${ordered.filter(d=>d.state!=="answered").length})</h2>${ordered.filter(d=>d.state!=="answered").map(card).join("") || '<p>There are no open sample decisions.</p>'}<h2>${esc(t("answered"))} (${ordered.filter(d=>d.state==="answered").length})</h2>${ordered.filter(d=>d.state==="answered").map(card).join("") || '<p>No sample decisions have been answered.</p>'}`;
-}
-function renderReports() {
-  if (state.report !== null) {
-    const r=reports[state.report];
-    return `<button type="button" data-back="reports">${esc(t("back"))}</button><article class="card"><h2>${esc(r.title)}</h2><p><span class="tag">${esc(t(r.priority))} ${esc(t("priority").toLowerCase())}</span>${r.unread ? '<span class="tag">Unread</span>' : '<span class="tag">Read</span>'}</p><p>${esc(r.body)}</p><button type="button" data-read="${state.report}">${esc(t("read"))}</button></article><form id="reply-form" class="card"><label class="field">Reply request<textarea name="reply" required placeholder="Type an invented sample reply"></textarea></label><p class="muted">This creates a pending request for approval. Nothing is sent.</p><button type="submit">${esc(t("reply"))}</button></form>${state.replies.filter(x=>x.report===state.report).map(x=>`<div class="card"><strong>Pending approval · not sent</strong><p>${esc(x.text)}</p><small>${esc(x.at)}</small></div>`).join("")}`;
-  }
-  const filtered=reports.map((r,i)=>({...r,i})).filter(r=>state.priority==="all"||r.priority===state.priority);
-  return `<p>Unread: <strong>${reports.filter(r=>r.unread).length}</strong></p><label for="priority">${esc(t("priority"))}</label> <select id="priority"><option value="all" ${state.priority==="all"?"selected":""}>${esc(t("all"))}</option><option value="high" ${state.priority==="high"?"selected":""}>${esc(t("high"))}</option><option value="normal" ${state.priority==="normal"?"selected":""}>${esc(t("normal"))}</option></select><div class="stack" style="margin-top:1rem">${filtered.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p><span class="tag">${esc(t(r.priority))}</span>${r.unread?'<span class="tag">Unread</span>':'<span class="tag">Read</span>'}</p><button type="button" data-report="${r.i}">Open full report</button></article>`).join("") || '<p>No reports match this filter. The read succeeded.</p>'}</div>`;
-}
-function renderEnquiry() {
-  return `<article class="card"><h2>Sample enquiry A</h2><p>A fictional question about the example delivery window.</p><p><strong>Related messages</strong></p><ol><li>2034-05-17 10:00 — Sample sender asks about the example window.</li><li>2034-05-17 11:15 — Sample team records that a reply is being drafted.</li></ol><button type="button" data-page="draft">${esc(t("preview"))}</button></article><form id="note-form" class="card"><h3>Create a note or task</h3><label class="field">Text<input type="text" name="text" required placeholder="Invented note or task"></label><div class="actions"><button type="submit" name="kind" value="note">${esc(t("note"))}</button><button type="submit" name="kind" value="task">${esc(t("task"))}</button></div></form>${state.notes.map(n=>`<div class="card"><strong>${esc(n.kind)} · sample only</strong><p>${esc(n.text)}</p><small>${esc(n.at)}</small></div>`).join("")}`;
-}
-function renderDraft() {
-  return `<button type="button" data-page="enquiry">${esc(t("back"))}</button><div class="grid" style="margin-top:1rem"><section class="card"><h2>Conversation</h2><ol><li>2034-05-17 10:00 · Message: Could you explain the sample delivery window?</li><li>2034-05-17 11:15 · Event: a draft was prepared.</li></ol><h3>Current draft</h3><p>Hello Sample Sender, the fictional delivery window is three sample days. This is a draft only.</p><button type="button" data-draft-request>Request approval to send</button></section><section class="card"><h2>Draft review</h2><p>Clear language: passed.</p><p>Recipient details: needs review before approval.</p><p class="warning">Sending requires approval. This prototype never sends.</p></section></div>${state.replies.filter(x=>x.report==="draft").map(x=>`<p class="card"><strong>Pending approval · not sent</strong><br>${esc(x.at)}</p>`).join("")}`;
-}
-function renderResults() {
-  const days=state.window;
-  return `<label for="window">${esc(t("window"))}</label> <select id="window"><option ${days==="7 days"?"selected":""}>7 days</option><option ${days==="30 days"?"selected":""}>30 days</option></select><div class="grid" style="margin-top:1rem"><article class="card"><h2>${days==="7 days"?"12":"48"}</h2><p>Sample entries · ${esc(days)}</p></article><article class="card"><h2>${days==="7 days"?"4":"19"}</h2><p>Sample entries completed · ${esc(days)}</p></article><article class="card"><h2>UNKNOWN</h2><p>Completion rate · ${esc(days)}</p><p class="warning">Reason: one required sample input was not available. Unknown is not zero.</p></article></div>`;
-}
-function renderEdit() {
-  const changed=state.revision!==state.openedRevision;
-  return `<div class="card"><p><strong>Read before write:</strong> this sample record was opened at revision ${state.openedRevision}. Check it again before saving. Your change is only in page memory.</p><button type="button" data-changed>${esc(t("changed"))}</button> <button type="button" data-refresh>${esc(t("refresh"))}</button>${changed?'<p class="warning">Changed since you opened it. Read again before saving.</p>':'<p>Current sample record matches the version you opened.</p>'}</div><form id="edit-form" class="card stack"><label class="field">Name<input type="text" name="name" required value="${esc(state.record.name)}"></label><label class="field">Category<input type="text" name="category" required value="${esc(state.record.category)}"></label><label class="field">Note<textarea name="note">${esc(state.record.note)}</textarea></label><div><button type="submit" ${changed?"disabled":""}>${esc(t("save"))}</button></div></form>${state.saveMessage?`<p class="card">${esc(state.saveMessage)}</p>`:""}`;
-}
-function renderSettings() {
-  return `<div class="card"><h2>Display profile</h2><p>Brand: Sample Studio · themes: light and dark · labels: English and Spanish.</p><label><input type="checkbox" id="reports-visible" ${modules.find(m=>m.key==="reports").visible?"checked":""}> ${esc(t("hide"))}</label><p class="muted">This switch changes the sample menu immediately. Reloading restores it.</p></div><div class="card tablewrap"><h2>Module records</h2><table><thead><tr><th>Menu entry</th><th>Order</th><th>Parent</th><th>Access to show</th><th>Views</th><th>Layout</th></tr></thead><tbody>${modules.map(m=>`<tr><td>${esc(t(m.key))}${m.visible?"":" (hidden)"}</td><td>${m.order}</td><td>${m.parent?esc(m.parent):"None"}</td><td>${esc(m.access)}</td><td>${esc(m.views.map(t).join(", "))}</td><td>${esc(m.layout)}</td></tr>`).join("")}</tbody></table></div><div class="card tablewrap"><h2>View records</h2><table><thead><tr><th>View</th><th>Type</th><th>Read binding</th><th>Fields</th><th>Write options</th></tr></thead><tbody>${views.map(v=>`<tr><td>${esc(t(v.key))}</td><td>${esc(v.type)}</td><td>${esc(v.binding)}</td><td>${esc(v.fields)}</td><td>${esc(v.writes)}</td></tr>`).join("")}</tbody></table></div><p class="muted">A different combination of these views and reads is a record change. A new screen element requires reviewed code.</p>`;
-}
-$("menu").addEventListener("click", e => { const b=e.target.closest("[data-page]"); if(b) go(b.dataset.page); });
-$("language").addEventListener("change",render);
-$("theme").addEventListener("change",render);
-$("content").addEventListener("change",e => {
-  if(e.target.name?.startsWith("choice-")) state.choice[Number(e.target.name.slice(7))]=Number(e.target.value);
-  if(e.target.id==="priority") { state.priority=e.target.value; render(); }
-  if(e.target.id==="window") { state.window=e.target.value; render(); }
-  if(e.target.id==="reports-visible") { modules.find(m=>m.key==="reports").visible=e.target.checked; render(); setStatus(e.target.checked?"Reports is visible in the menu.":"Reports is hidden from the menu."); }
+$("menu").addEventListener("click",e=>{const target=e.target.closest("[data-page]");if(target)go(target.dataset.page);});
+$("language").addEventListener("change",render);$("theme").addEventListener("change",render);
+$("content").addEventListener("change",e=>{
+  const x=e.target;
+  if(x.name?.startsWith("choice-"))state.choice[Number(x.name.slice(7))]=Number(x.value);
+  if(x.id==="priority"){state.priority=x.value;render();}
+  if(x.id==="window"){state.window=Number(x.value);render();}
+  if(x.id==="next-result")state.nextResult=x.value;
+  if(x.dataset.module){modules.find(m=>m.key===x.dataset.module).visible=x.checked;render();}
+  if(x.dataset.block){const [key,index]=x.dataset.block.split(":");views.find(v=>v.key===key).blocks[Number(index)].hidden=!x.checked;render();}
 });
-$("content").addEventListener("click",e => {
-  const b=e.target.closest("button"); if(!b) return;
-  if(b.dataset.page) { go(b.dataset.page); return; }
-  if(b.dataset.back) { go(b.dataset.back); return; }
-  if(b.dataset.report!==undefined) { state.report=Number(b.dataset.report); render(); return; }
-  if(b.dataset.read!==undefined) { reports[Number(b.dataset.read)].unread=false; tick(); render(); setStatus("Sample report marked as read in this page only."); return; }
-  if(b.dataset.resolve!==undefined) { const i=Number(b.dataset.resolve),d=decisions[i],chosen=state.choice[i]; if(d.state==="blocked") { setStatus("This sample decision is blocked."); return; } if(chosen===undefined) { setStatus("Choose an option before answering."); return; } d.state="answered"; d.answer=d.options[chosen][0]; tick(); d.answeredAt=stamp(); render(); setStatus("Sample decision moved to Answered."); return; }
-  if(b.hasAttribute("data-draft-request")) { tick(); state.replies.push({report:"draft",at:stamp()}); render(); setStatus("Reply request is pending approval. Nothing was sent."); return; }
-  if(b.hasAttribute("data-changed")) { state.revision++; render(); setStatus("A sample change was simulated. Saving is paused."); return; }
-  if(b.hasAttribute("data-refresh")) { state.openedRevision=state.revision; render(); setStatus("Sample record read again. You may edit it now."); }
+$("content").addEventListener("click",e=>{
+  const x=e.target.closest("button");if(!x)return;
+  if(x.dataset.page){go(x.dataset.page);return;}
+  if(x.dataset.enquiry!==undefined){state.enquiry=Number(x.dataset.enquiry);const q=enquiries[state.enquiry];q.openedBy=person;q.openedAt=activity("openThread",q.name);go("thread");return;}
+  if(x.dataset.report!==undefined){state.report=Number(x.dataset.report);render();return;}
+  if(x.hasAttribute("data-back-reports")){state.report=null;render();return;}
+  if(x.hasAttribute("data-mark-read")){reports[state.report].unread=false;advance();render();return;}
+  if(x.dataset.resolve!==undefined){const i=Number(x.dataset.resolve),d=decisions[i];if(d.state!=="open")return;if(state.choice[i]===undefined){status(t("selectOption"));return;}d.state="answered";d.answer=d.options[state.choice[i]];d.answeredBy=person;d.answeredAt=activity("answered",d.title);render();return;}
+  if(x.hasAttribute("data-refresh-draft")){const q=enquiries[state.enquiry];q.messages.push({at:now(),text:q.newer});q.newer=null;q.version++;q.draft=bilingual(`Hello ${q.name}, I read your latest message and will follow up.`,`Hola ${q.name}, leí su último mensaje y le responderé.`);activity("refreshDraft",q.name);render();return;}
+  if(x.hasAttribute("data-handle")){const q=enquiries[state.enquiry];q.handled=true;q.state="handled";q.actedBy=person;q.actedAt=activity("handled",q.name);render();return;}
+  if(x.hasAttribute("data-approve")){state.confirmation=true;render();return;}
+  if(x.hasAttribute("data-decline")){state.mode="decline";render();return;}
+  if(x.hasAttribute("data-edit-draft")){state.mode="editDraft";render();return;}
+  if(x.hasAttribute("data-cancel")){state.mode="read";state.confirmation=false;render();return;}
+  if(x.hasAttribute("data-confirm")){const q=enquiries[state.enquiry];q.state=state.nextResult;q.actedBy=person;q.actedAt=activity(q.state,q.name);state.confirmation=false;render();return;}
+  if(x.hasAttribute("data-changed")){state.revision++;render();return;}
+  if(x.hasAttribute("data-read-again")){state.openedRevision=state.revision;render();return;}
+  if(x.hasAttribute("data-reset")){modules=structuredClone(moduleDefaults);views=structuredClone(viewDefaults);state.simulation={};render();return;}
+  if(x.dataset.move){const [key,indexText,directionText]=x.dataset.move.split(":"),blocks=views.find(v=>v.key===key).blocks,index=Number(indexText),other=index+Number(directionText);if(other>=0&&other<blocks.length){[blocks[index],blocks[other]]=[blocks[other],blocks[index]];render();}return;}
+  if(x.hasAttribute("data-simulate")){state.simulation[$("simulate-view").value]=$("simulate-state").value;render();return;}
+  if(x.hasAttribute("data-retry")){state.simulation[state.page]="normalState";render();}
 });
-$("content").addEventListener("submit",e => {
-  e.preventDefault(); const f=e.target;
-  if(f.id==="reply-form") { const value=f.elements.reply.value.trim(); if(!value) return; tick(); state.replies.push({report:state.report,text:value,at:stamp()}); render(); setStatus("Reply is pending approval. Nothing was sent."); }
-  if(f.id==="note-form") { const value=f.elements.text.value.trim(); if(!value) return; tick(); state.notes.push({kind:e.submitter?.value==="task"?"Task":"Note",text:value,at:stamp()}); render(); setStatus("Sample entry added to this page only."); }
-  if(f.id==="edit-form") { if(state.revision!==state.openedRevision) { render(); setStatus("Changed since you opened it. Read again before saving."); return; } const data=new FormData(f); state.record={name:String(data.get("name")).trim(),category:String(data.get("category")).trim(),note:String(data.get("note")).trim()}; if(!state.record.name||!state.record.category) return; state.revision++; state.openedRevision=state.revision; tick(); state.saveMessage=`Sample edit shown at ${stamp()}. Reloading restores the original.`; render(); setStatus("Sample edit shown in this page only."); }
+$("content").addEventListener("submit",e=>{
+  e.preventDefault();const f=e.target,data=new FormData(f);
+  if(f.id==="decline-form"){const reason=String(data.get("reason")||"").trim();if(!reason)return;const q=enquiries[state.enquiry];q.state="notSent";q.reason=reason;q.actedBy=person;q.actedAt=activity("notSent",q.name);state.mode="read";render();return;}
+  if(f.id==="draft-form"){const text=String(data.get("draft")||"").trim();if(!text)return;const q=enquiries[state.enquiry];q.draft=bilingual(text,text);q.version++;activity("editDraft",q.name);state.mode="read";render();return;}
+  if(f.id==="note-form"){const text=String(data.get("text")||"").trim();if(!text)return;state.notes.push({enquiry:state.enquiry,kind:e.submitter?.value||"note",text,who:person,at:activity("note",enquiries[state.enquiry].name)});render();return;}
+  if(f.id==="reply-form"){const text=String(data.get("reply")||"").trim();if(!text)return;state.replies.push({report:state.report,text,at:advance()});render();return;}
+  if(f.id==="edit-form"){if(state.revision!==state.openedRevision){render();return;}for(const key of ["name","category","note"]){const value=String(data.get(key)||"").trim();state.record[key]=bilingual(value,value);}state.revision++;state.openedRevision=state.revision;advance();render();}
 });
 render();
 </script>
