@@ -75,6 +75,7 @@ def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
         role = record.get("role")
         identifier = record.get("record")
         if (not isinstance(role, str) or not visible(role) or len(role) > 600
+                or any(unicodedata.category(c) == "Cc" and not c.isspace() for c in role)
                 or not isinstance(identifier, str) or not _RECORD_ID.fullmatch(identifier)):
             raise ValueError("role record invalid")
         owner = record.get("task_owner")
@@ -128,9 +129,24 @@ def _read_json(request: urllib.request.Request) -> dict:
     return value
 
 
-def _query(owner: str, base: str, bearer: str, filters: dict, limit: int,
+def _fields(row: object, owner: str, states: tuple[str, ...] | None) -> dict:
+    """The fields of a row, or an error if it is unreadable or not what was asked for."""
+    if not isinstance(row, dict) or not isinstance(row.get("entity_id"), str) or not row["entity_id"]:
+        raise ValueError("unreadable task row")
+    fields = row.get("snapshot")
+    if isinstance(fields, dict) and "snapshot" in fields:
+        fields = fields["snapshot"]
+    if not isinstance(fields, dict):
+        raise ValueError("unreadable task snapshot")
+    if fields.get("assigned_to") != owner or (states is not None and fields.get("status") not in states):
+        raise ValueError("task differs from the filter")
+    return fields
+
+
+def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, limit: int,
            offset: int) -> tuple[list, int]:
     """One page of the owner's tasks and the total, or an error if either is unclear."""
+    filters = {} if states is None else {"status": {"op": "in", "value": list(states)}}
     body = {
         "entity_type": "task", "include_snapshots": True,
         "limit": limit, "offset": offset, "sort_by": "entity_id",
@@ -147,30 +163,27 @@ def _query(owner: str, base: str, bearer: str, filters: dict, limit: int,
             or type(at) is not int or at != offset
             or len(page) != max(0, min(limit, total - offset))):
         raise ValueError("task read incomplete")
+    for row in page:
+        _fields(row, owner, states)
     return page, total
 
 
 def count_owned_tasks(owner: str, base: str, bearer: str,
                       states: tuple[str, ...] | None = None) -> int:
-    filters = {} if states is None else {"status": {"op": "in", "value": list(states)}}
-    return _query(owner, base, bearer, filters, 1, 0)[1]
+    return _query(owner, base, bearer, states, 1, 0)[1]
 
 
 def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
     """The owner's tasks in progress, in bounded pages."""
-    filters = {"status": {"op": "in", "value": list(WORKING)}}
     rows: list[dict] = []
     expected_total = None
     while True:
-        page, total = _query(owner, base, bearer, filters, _LIMIT, len(rows))
+        page, total = _query(owner, base, bearer, WORKING, _LIMIT, len(rows))
         if total > _MAX_ROWS or (expected_total is not None and total != expected_total):
             raise ValueError("200-row query limit or task read incomplete")
-        identifiers = [row.get("entity_id") for row in page if isinstance(row, dict)]
-        if (len(identifiers) != len(page)
-                or any(not isinstance(value, str) or not value for value in identifiers)
-                or len(set(identifiers)) != len(identifiers)
-                or set(identifiers).intersection(row["entity_id"] for row in rows)):
-            raise ValueError("task read contains an unreadable or repeated row")
+        identifiers = {row["entity_id"] for row in page}
+        if len(identifiers) != len(page) or identifiers.intersection(row["entity_id"] for row in rows):
+            raise ValueError("task read contains a repeated row")
         rows.extend(page)
         expected_total = total
         if len(rows) == total:
@@ -185,14 +198,7 @@ def _has_blocker(value: str) -> bool:
 
 
 def _movable(row: dict, owner: str) -> bool:
-    snapshot = row.get("snapshot")
-    if isinstance(snapshot, dict) and "snapshot" in snapshot:
-        snapshot = snapshot["snapshot"]
-    if not isinstance(snapshot, dict):
-        raise ValueError("unreadable task snapshot")
-    if snapshot.get("assigned_to") != owner or snapshot.get("status") not in WORKING:
-        raise ValueError("task differs from the filter")
-    blocker = snapshot.get("blocked_reason")
+    blocker = _fields(row, owner, WORKING).get("blocked_reason")
     if blocker is not None and not isinstance(blocker, str):
         raise ValueError("unreadable task blocker")
     return not (blocker and _has_blocker(blocker))

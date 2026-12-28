@@ -304,6 +304,32 @@ class Reads(GateCase):
             with self.subTest(name=name):
                 self.assert_refused(UNKNOWN, [task(status="done")], change=answer(row))
 
+    def test_the_row_beside_a_count_is_checked_too(self):
+        done, other = task(status="done"), [task(status="open"), task(status="on hold")]
+
+        def answer(row, among):
+            """Give this row with one of the two counts; the totals stay right."""
+            def change(body, reply):
+                counts_all = "status" not in body["snapshot_filters"]
+                return {**reply, "entities": [row]} if body["limit"] == 1 and among == counts_all else reply
+            return change
+
+        for name, row in {
+            "none": None, "text": "ent_task1", "no id": {"snapshot": done["snapshot"]},
+            "empty id": {**done, "entity_id": ""}, "number as id": {**done, "entity_id": 7},
+            "no snapshot": {"entity_id": "ent_task1"}, "list snapshot": {"entity_id": "ent_task1", "snapshot": []},
+            "nested list": {"entity_id": "ent_task1", "snapshot": {"snapshot": []}},
+            "another owner": task(status="done", assigned_to="Other lead session"),
+        }.items():
+            for among in (True, False):
+                with self.subTest(name=name, all_tasks=among):
+                    self.assert_refused(UNKNOWN, [done], change=answer(row, among))
+        for row, among, refused in ((other[0], True, False), (other[0], False, False),
+                                    (other[1], True, False), (other[1], False, True)):
+            with self.subTest(status=row["snapshot"]["status"], all_tasks=among):
+                code, reason = self.stop([done], change=answer(row, among))
+                self.assertEqual(code, 2 if refused else 0, reason)
+
     def test_a_failed_read_refuses_on_every_turn(self):
         for _ in range(3):
             self.assert_refused(UNKNOWN, OSError("offline"))
@@ -477,6 +503,9 @@ class Roles(GateCase):
                 "record": "ent_0123456789abcdef01234567"}
         for text in ("{", "[]", json.dumps({**good, "session_id": "session-two"}),
                      json.dumps({**good, "role": "\u200b\u2060"}), json.dumps({**good, "role": 7}),
+                     *(json.dumps({**good, "role": role}) for role in (
+                         "Payments lead\x1b[0m", "\x1b[1mPayments lead", "Payments lead\x00x", "Payments lead\x7f",
+                         "Payments lead\x9b0m")),
                      json.dumps({**good, "role": "x" * 601}), json.dumps({**good, "record": 7}),
                      json.dumps({**good, "record": "ent_1"}), json.dumps({**good, "task_owner": " "}),
                      json.dumps({**good, "task_owner": "a\nb"}),
