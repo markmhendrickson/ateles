@@ -73,6 +73,11 @@
     ],
     [
       "Stop",
+      "idle_stop_gate.py",
+      ""
+    ],
+    [
+      "Stop",
       "stop_finalizer.py",
       ""
     ],
