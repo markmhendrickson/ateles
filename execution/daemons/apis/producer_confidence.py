@@ -83,6 +83,7 @@ log = logging.getLogger("apis.producer_confidence")
 # The value stamped as the score's provenance. A mechanical estimate has no
 # source; only a number this module obtained does.
 PRODUCER_SOURCE = "apis_producer_scorer"
+PR_ONLY_BUILD_ACTION = "session_approved_pr_only_build"
 
 # The scorer never runs above these tiers. Index into ``model_tiering.TIERS``
 # is deliberately not used: the allowed set is named, so a future tier added

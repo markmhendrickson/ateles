@@ -74,6 +74,7 @@ def world(monkeypatch, tmp_path):
     rec = {
         "briefs": [], "spawns": [], "statuses": [], "runner_calls": [],
         "assessments": [], "events": [], "assessment_ok": True,
+        "status": "pending",
     }
 
     def _assess(**kw):
@@ -85,9 +86,11 @@ def world(monkeypatch, tmp_path):
 
     def _set_status(entity_id, status, **kw):
         rec["statuses"].append((entity_id, status, kw.get("reason")))
+        rec["status"] = getattr(status, "value", status)
         return True
 
     monkeypatch.setattr(apis, "set_task_status", _set_status)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _id: {"status": rec["status"]})
     monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {"entity_id": _id})
     monkeypatch.setattr(apis, "fetch_entity_user_id", lambda _id: "usr_test")
     monkeypatch.setattr(
@@ -172,6 +175,254 @@ def _task(**over) -> dict:
 def _only_brief(world) -> dict:
     assert len(world["briefs"]) == 1, f"expected one checkpoint brief, got {world['briefs']}"
     return world["briefs"][0]
+
+
+def _approved_build(monkeypatch, **over):
+    monkeypatch.setattr(
+        apis, "resolve_policy_for_agent",
+        lambda _skill: ExecutionPolicy(entity_id="policy", loaded=True),
+    )
+    monkeypatch.setattr(apis, "_fetch_entity", lambda _id: {
+        "entity_type": "plan", "snapshot": {"status": "approved"},
+    })
+    task = _task(assigned_to="cicada", owner="Codex session",
+                 plan_id="ent_approved_plan", action_type="open_or_merge_pr")
+    task.update(over)
+    return task
+
+
+def test_session_filed_approved_pr_build_is_scored_and_dispatched(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.93, "rationale": "approved and scoped"}')
+    _dispatch(_approved_build(monkeypatch))
+    assert world["runner_calls"]
+    assert world["briefs"] == []
+    assert world["spawns"] == [("cicada", "ent_task_1")]
+
+
+def test_session_filed_approved_pr_build_with_low_score_stays_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.40}')
+    _dispatch(_approved_build(monkeypatch))
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].reason == "below confidence threshold"
+
+
+def test_session_filed_approved_pr_build_with_explicit_low_score_stays_held(
+    world, scorer, monkeypatch
+):
+    scorer('{"confidence": 0.40}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.40))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].reason == "below confidence threshold"
+
+
+def test_stored_high_score_cannot_override_low_producer_score(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.40}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].confidence == 0.40
+
+
+def test_existing_score_without_proven_assessment_keeps_pr_build_held(
+    world, scorer, monkeypatch
+):
+    scorer('{"confidence": 0.93}')
+    world["assessment_ok"] = False
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].action.value.startswith("checkpoint")
+
+
+def test_existing_score_gets_proven_assessment_before_pr_dispatch(
+    world, scorer, monkeypatch
+):
+    scorer('{"confidence": 0.93}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.40))
+    assert len(world["runner_calls"]) == 1
+    assert world["events"] == ["assessment", "spawn"]
+    assert world["assessments"][0]["value"] == 0.93
+    assert world["assessments"][0]["source"] == producer_confidence.PRODUCER_SOURCE
+    assert world["spawns"] == [("cicada", "ent_task_1")]
+
+
+def test_existing_score_cannot_dispatch_when_scorer_is_disabled(
+    world, scorer, monkeypatch
+):
+    monkeypatch.setenv("APIS_PRODUCER_SCORER", "0")
+    world["assessment_ok"] = False
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+@pytest.mark.parametrize("reply,ok", [
+    ('{"confidence": 0.93}', False),
+    ('{"confidence": "bad"}', True),
+    (RuntimeError("scorer failed"), True),
+])
+def test_existing_score_is_held_when_scorer_refuses_or_fails(
+    world, scorer, monkeypatch, reply, ok
+):
+    scorer(reply, ok=ok)
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert "scorer refused" in _only_brief(world)["plan_summary"]
+
+
+def test_approved_task_parent_is_scored_and_dispatched(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.93}')
+    task = _approved_build(monkeypatch)
+    monkeypatch.setattr(apis, "_fetch_entity", lambda _id: {
+        "entity_type": "task", "snapshot": {"status": "approved"},
+    })
+    _dispatch(task)
+    assert world["runner_calls"]
+    assert world["spawns"] == [("cicada", "ent_task_1")]
+
+
+@pytest.mark.parametrize("task_user,parent_user,raises", [
+    (None, "usr_test", False),
+    ("usr_test", None, False),
+    ("usr_test", "usr_other", False),
+    ("usr_test", "usr_test", True),
+    (42, 42, False),
+    (["usr_test"], ["usr_test"], False),
+    ({"id": "usr_test"}, {"id": "usr_test"}, False),
+    ("", "", False),
+    (" ", " ", False),
+])
+def test_unproven_same_tenant_keeps_pr_build_held(
+    world, scorer, monkeypatch, task_user, parent_user, raises
+):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+    reads = 0
+
+    def tenant_for(entity_id):
+        nonlocal reads
+        reads += 1
+        if raises and reads == 1:
+            raise RuntimeError("tenant read failed")
+        if reads > 2:
+            return "usr_test"  # checkpoint tenant lookup after proof fails
+        return task_user if entity_id == "ent_task_1" else parent_user
+
+    monkeypatch.setattr(apis, "fetch_entity_user_id", tenant_for)
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+    assert "tenant not proven" in _only_brief(world)["plan_summary"]
+
+
+@pytest.mark.parametrize("parent", [
+    None,
+    {"entity_type": "plan", "snapshot": {"status": "pending"}},
+    {"entity_type": "plan", "snapshot": {}},
+    {"entity_type": "issue", "snapshot": {"status": "approved"}},
+    {"entity_type": "plan", "snapshot": None},
+    {"entity_type": "task", "snapshot": []},
+])
+def test_unproven_parent_keeps_build_held(world, scorer, monkeypatch, parent):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+    monkeypatch.setattr(apis, "_fetch_entity", lambda _id: parent)
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+    reason = (
+        "parent not approved"
+        if isinstance(parent, dict) and parent.get("entity_type") == "plan"
+        and isinstance(parent.get("snapshot"), dict)
+        else "parent unreadable"
+    )
+    assert reason in _only_brief(world)["plan_summary"]
+
+
+def test_parent_read_failure_keeps_build_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+
+    def unreadable(_id):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(apis, "_fetch_entity", unreadable)
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+    assert "parent unreadable" in _only_brief(world)["plan_summary"]
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"owner": None}, "missing session owner"),
+    ({"plan_id": None}, "missing or malformed parent id"),
+    ({"plan_id": "123"}, "missing or malformed parent id"),
+    ({"plan_id": "ent_"}, "missing or malformed parent id"),
+    ({"plan_id": "ent_approved_plan "}, "missing or malformed parent id"),
+    ({"plan_id": "ent_task_1"}, "missing or malformed parent id"),
+])
+def test_each_pr_proof_failure_has_its_own_held_reason(
+    world, scorer, monkeypatch, changes, reason
+):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, **changes))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert reason in _only_brief(world)["plan_summary"]
+
+
+def test_unreadable_policy_keeps_build_held(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    task = _approved_build(monkeypatch)
+    monkeypatch.setattr(
+        apis, "resolve_policy_for_agent",
+        lambda _skill: ExecutionPolicy(entity_id="fallback", loaded=False),
+    )
+    _dispatch(task)
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+    assert "PR-only policy not proven" in _only_brief(world)["plan_summary"]
+
+
+@pytest.mark.parametrize("changes", [
+    # A routable non-builder reaches the gate; an unknown assignee exits earlier.
+    {"assigned_to": "monedula"},
+    {"action_type": "merge_pr"},
+    {"action_type": "send_external_comms"},
+    {"action_type": "payment"},
+    {"action_type": "git_push"},
+    {"action_type": "release"},
+    {"action_type": "delete_entity_or_data"},
+    {"action_type": "unknown_action"},
+    {"owner": None},
+    {"owner": "operator"},
+    {"plan_id": None},
+    {"plan_id": "123"},
+    {"plan_id": "ent_task_1"},
+    {"task_type": "existing_pr_correction"},
+])
+def test_session_build_exception_excludes_other_actions_and_non_session_tasks(
+    world, scorer, monkeypatch, changes
+):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, **changes))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert world["briefs"]
+
+
+def test_unowned_pr_build_is_not_dispatched(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, assigned_to=None, owner=None))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
 
 
 # ── 1. an unscored low-blast task is scored, then gated on that score ────────
