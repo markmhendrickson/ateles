@@ -15,6 +15,8 @@ Offline: every GitHub and Fly call is a stand-in.
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -104,6 +106,76 @@ def test_the_read_class_mint_asks_for_read_only_permissions(github):
          "permissions": fly_runner.READ_TOKEN_PERMISSIONS},
     )]
     assert github["revoked"] == []
+
+
+def test_review_read_token_can_read_head_checks_and_combined_status(monkeypatch):
+    # The lens reads CI with `gh api` from its prompt. Token minting is the
+    # executable seam; the fake CLI uses the permissions the mint requested.
+    head = "a" * 40
+    grants = {}
+    calls = []
+    check_path = f"repos/{REPO}/commits/{head}/check-runs"
+    status_path = f"repos/{REPO}/commits/{head}/status"
+    checks = {"check_runs": [{"name": "tests", "conclusion": "success"}]}
+    status = {"state": "success", "statuses": [{"context": "build", "state": "success"}]}
+
+    monkeypatch.setattr(gat, "app_configured", lambda prefix: True)
+    monkeypatch.setattr(gat, "mint_app_jwt", lambda prefix: "app-jwt")
+    monkeypatch.setattr(gat, "_resolve_installation_id", lambda prefix, repo, factory: "42")
+
+    def github_request(method, path, bearer, body=None):
+        if method == "POST" and path == "/app/installations/42/access_tokens":
+            calls.append((method, path, body))
+            assert bearer == "app-jwt"
+            assert body["repositories"] == ["repo"]
+            grants[MINTED] = dict(body["permissions"])
+            return _granted(permissions={**grants[MINTED], "metadata": "read"})
+        permission = "checks" if path == check_path else "statuses" if path == status_path else None
+        if method != "GET" or permission is None:
+            raise AssertionError(f"unexpected GitHub request: {method} {path}")
+        calls.append((method, path, None))
+        if grants.get(bearer, {}).get(permission) != "read":
+            raise RuntimeError("HTTP 403")
+        return checks if permission == "checks" else status
+
+    monkeypatch.setattr(fly_runner, "_github_request", github_request)
+
+    def gh_run(argv, **kwargs):
+        assert argv[:2] == ["gh", "api"]
+        assert kwargs["capture_output"] and kwargs["text"] and kwargs["check"]
+        path = argv[2]
+        token = kwargs["env"]["GH_TOKEN"]
+        try:
+            payload = github_request("GET", path, token)
+        except RuntimeError as exc:
+            raise subprocess.CalledProcessError(1, argv, stderr=str(exc)) from exc
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr(subprocess, "run", gh_run)
+    token = _mint({"revoked": []})
+
+    def read(path):
+        return json.loads(subprocess.run(
+            ["gh", "api", path], env={"GH_TOKEN": token}, check=True,
+            capture_output=True, text=True,
+        ).stdout)
+
+    assert read(check_path) == checks
+    assert read(status_path) == status
+    assert calls == [
+        ("POST", "/app/installations/42/access_tokens",
+         {"repositories": ["repo"], "permissions": fly_runner.READ_TOKEN_PERMISSIONS}),
+        ("GET", check_path, None),
+        ("GET", status_path, None),
+    ]
+    grants["old-read-token"] = {"contents": "read", "pull_requests": "read"}
+    for path in (check_path, status_path):
+        with pytest.raises(subprocess.CalledProcessError) as denied:
+            subprocess.run(
+                ["gh", "api", path], env={"GH_TOKEN": "old-read-token"}, check=True,
+                capture_output=True, text=True,
+            )
+        assert denied.value.stderr == "HTTP 403"
 
 
 def test_the_requested_permissions_can_all_be_read_only():
