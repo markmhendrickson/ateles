@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import logging
 import json
 import math
@@ -50,11 +51,12 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("apis.build_delivery")
 
@@ -83,6 +85,53 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
         (skill or "").strip().lower() in BUILDER_SKILLS
         and (action_class or "").strip().lower() == DELIVERY_ACTION_TYPE
     )
+
+
+_WORKFLOW_PATH_RE = re.compile(r"\.github(?:\s*/\s*[^/\s,;:()]*)*")
+_ESCAPED_PATH_CHAR_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
+
+
+def _mentions_workflow_path(value: str) -> bool:
+    normalized = "".join(
+        char for char in value.lower()
+        if not (unicodedata.category(char) in {"Cf", "Cc"} and not char.isspace())
+        and char != "\u034f"
+        and not "\ufe00" <= char <= "\ufe0f"
+    ).replace("\\", "/")
+    for match in _WORKFLOW_PATH_RE.finditer(normalized):
+        parts: list[str] = []
+        for part in re.split(r"\s*/\s*", match.group()):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                if parts and parts[-1] != "..":
+                    parts.pop()
+                else:
+                    parts.append(part)
+            else:
+                parts.append(part)
+        for index in range(len(parts) - 1):
+            if parts[index:index + 2] == [".github", "workflows"]:
+                if index + 2 < len(parts) or match.group().endswith("/"):
+                    return True
+    return False
+
+
+def brief_changes_workflow_file(brief: str) -> bool:
+    """Whether the brief mentions a GitHub Actions workflow path anywhere."""
+    if _mentions_workflow_path(brief):
+        return True
+    for _ in range(8):
+        decoded = unquote(html.unescape(brief))
+        decoded = _ESCAPED_PATH_CHAR_RE.sub(
+            lambda match: chr(int(match.group(1) or match.group(2), 16)), decoded
+        )
+        if _mentions_workflow_path(decoded):
+            return True
+        if decoded == brief:
+            return False
+        brief = decoded
+    return True
 
 
 # ── Which issue does a task belong to? ───────────────────────────────────────

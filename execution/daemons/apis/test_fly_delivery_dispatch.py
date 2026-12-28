@@ -11,6 +11,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -31,6 +32,23 @@ from test_swarm_dispatch import (
 )
 
 _REAL_SPAWN = apis._spawn_harness_skill
+
+
+def _encoded_path(path: str, passes: int) -> str:
+    for _ in range(passes):
+        path = quote(path, safe="")
+    return path
+
+
+_WORKFLOW_PREFIXES = ("", ",", "*", "**", "`", '"', "'", "(", "[", "@", "-", ">", ":")
+_WORKFLOW_SPELLINGS = (
+    ".github/workflows/x.yml",
+    ".github//workflows/x.yml",
+    ".github/./workflows/x.yml",
+    r".github\workflows\x.yml",
+    ".GitHub/Workflows/x.yml",
+    *(_encoded_path(".github/workflows/x.yml", passes) for passes in range(1, 9)),
+)
 
 REPO = "owner/repo"
 BRANCH = "cicada/delivery-123456"
@@ -188,6 +206,130 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     assert fly_runner.delivery_opted_in()
     assert not fly_runner.wants_fly(None, "open_or_merge_pr")
     assert fly_runner.wants_fly("fly", "open_or_merge_pr")
+
+
+@pytest.mark.parametrize("prefix", _WORKFLOW_PREFIXES)
+@pytest.mark.parametrize("spelling", _WORKFLOW_SPELLINGS)
+def test_workflow_guard_refuses_every_prefix_and_spelling(prefix, spelling):
+    assert delivery.brief_changes_workflow_file(f"Edit {prefix}{spelling}")
+
+
+@pytest.mark.parametrize("brief, refused", [
+    ("Edit app.py", False),
+    ("Read .github for context", False),
+    ("Review workflows for context", False),
+    ("Edit .github / . / workflows / x.yml", True),
+    ("Edit .github\u200b/workflows/x.yml", True),
+    (_encoded_path("%", 9), True),
+])
+def test_workflow_guard_fixed_point_and_partial_mentions(brief, refused):
+    assert delivery.brief_changes_workflow_file(brief) is refused
+
+
+@pytest.mark.parametrize("path, refused", [
+    (".github/tmp/../workflows/check.yml", True),
+    (".github/./workflows/x.yml", True),
+    (".github//workflows/x.yml", True),
+    ("./.github/workflows/x.yml", True),
+    (".github/workflows-old/check.yml", False),
+    (".github.workflows/check.yml", False),
+    (".github/workflows", False),
+    (".github/../../workflows/check.yml", False),
+])
+def test_workflow_guard_normalized_path_components(path, refused):
+    assert delivery.brief_changes_workflow_file(f"Edit {path}") is refused
+
+
+@pytest.mark.parametrize("brief, refused", [
+    ("Edit .github/workflows/check.yml", True),
+    ("Edit .github/workflows/check.yaml", True),
+    ("Edit ./.github/workflows/check.yml", True),
+    ("Edit /work/repo/.github/workflows/check.yml", True),
+    ("Edit ../../.github/workflows/check.yaml", True),
+    ("Edit `.github/workflows/check.yml`.", True),
+    ("Edit '.github/workflows/check.yml', please", True),
+    ("Edit (.github/workflows/check.yml); please", True),
+    ("Edit .github/workflows/check.yml.", True),
+    ("Edit .github/workflows/my workflow.yml", True),
+    ("Edit .github/workflows/release+deploy.yml", True),
+    ("Edit .github/workflows/rélease 🚀.YAML.", True),
+    ("Edit .github/workflows/release[final].yml", True),
+    ("Edit .github/workflows/nested/release candidate.yaml", True),
+    ("Edit https://example.invalid/repo/.github/workflows/check.yml", True),
+    ("Edit https://example.invalid/repo/.github/workflows/check.yml#L4", True),
+    (r"Edit C:\repo\.github\workflows\release candidate.yaml", True),
+    ("Edit .github%2Fworkflows%2Frelease%20candidate.yml", True),
+    ("Edit .github%5Cworkflows%5Ccheck.yml", True),
+    ("Edit %2Egithub%252Fworkflows%252Fcheck.yaml", True),
+    ("Edit .github&#47;workflows&#47;check.yml", True),
+    (r"Edit .github\u002fworkflows\u002fcheck.yml", True),
+    ("Read .github/workflows/check.yml for context, then edit app.py", True),
+    ("Edit .GITHUB/WORKFLOWS/check.yml", True),
+    (r"Edit .github\workflows\check.yml", True),
+    ("Edit app.py", False),
+    ("Read .github/other/check.yml and edit app.py", False),
+    ("Edit foo.github/workflows/check.yml", True),
+    ("Edit foo%2Egithub/workflows/check.yml", True),
+    ("Edit prefix+.github/workflows/check.yml", True),
+    ("Edit .github/workflows/ directory", True),
+    ("Edit .github/workflows/check.yml.backup", True),
+    ("Edit .github/tmp/../workflows/check.yml", True),
+    ("Edit .github/workflows-old/check.yml", False),
+    ("Edit .github.workflows/check.yml", False),
+    ("Edit .github/workflows", False),
+    ("Edit .github/../../workflows/check.yml", False),
+])
+def test_workflow_path_in_body_refused_before_build(monkeypatch, brief, refused):
+    calls = []
+
+    async def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result()
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", run)
+    snapshot = task_snapshot()
+    snapshot["description"] = brief
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert got.ok is not refused
+    assert len(calls) == (0 if refused else 1)
+    if refused:
+        assert "workflow" in got.error.lower()
+        assert "any mention" in got.error.lower()
+        assert "\n" not in got.error
+
+
+@pytest.mark.parametrize("title", [
+    "Update ../.github/workflows/check.yaml",
+    "Update .github/workflows/release candidate.yml.",
+    "Update .github%2Fworkflows%2Frelease%2Bdeploy.yml",
+])
+def test_workflow_path_in_title_refused_before_build(monkeypatch, title):
+    async def never(*args, **kwargs):
+        raise AssertionError("the build was launched")
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
+    snapshot = task_snapshot()
+    snapshot["title"] = title
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert not got.ok
+    assert "workflow" in got.error.lower()
+
+
+def test_workflow_path_in_correction_refused_before_build(monkeypatch):
+    async def never(*args, **kwargs):
+        raise AssertionError("the build was launched")
+
+    monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
+    snapshot = task_snapshot()
+    snapshot.update(task_type="existing_pr_correction", pr_number=2042,
+                    head_sha=COMMIT, description="Read .github/tmp/../workflows/check.yml for context")
+    got = asyncio.run(apis._spawn_harness_skill(
+        "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
+    assert not got.ok
+    assert got.fly_delivery_not_launched is True
+    assert got.fly_delivery_cleanup == "not_reserved"
 
 
 @pytest.mark.parametrize("entry", ["task", "pipeline"])

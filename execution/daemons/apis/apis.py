@@ -1053,6 +1053,13 @@ async def _spawn_harness_skill(
     # recognizable class never silently runs cheap.
     action_class = _dispatch_action_class(skill, snapshot)
     confined_analysis = quoted_records_analysis(snapshot)
+    if (build_delivery.is_delivery_dispatch(skill, action_class)
+            and build_delivery.brief_changes_workflow_file(f"{title}\n{body}")):
+        reason = ("Cloud builds refuse any mention of a .github/workflows/ file path; "
+                  "rewrite context-only briefs without the path and deliver workflow changes separately.")
+        if snapshot.get("task_type") == "existing_pr_correction":
+            return _correction_not_started(skill, reason)
+        return SkillResult(skill, False, None, "", "", error=reason)
 
     # A task may require one harness provider (`harness-provider:<name>` tag).
     # Read here, on every attempt: this is the one spawn every task dispatch
