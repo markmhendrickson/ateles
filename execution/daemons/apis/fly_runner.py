@@ -4012,6 +4012,15 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                         await asyncio.to_thread(
                                             ledger.queue_enter, run_id, provider,
                                             task_id, owner, clock(), review=True)
+                                        # Recheck the live queue now. A short wait can
+                                        # expire during the next poll even though the
+                                        # re-entered review already has its turn.
+                                        rows, _ = await asyncio.to_thread(
+                                            ledger.queue_snapshot, provider, clock())
+                                        mine = next((row for row in rows
+                                                     if row["run_id"] == run_id), None)
+                                        if mine is not None:
+                                            eligible = mine is _queue_head(rows)
                             except Exception as exc:
                                 unknown_reason = f"ledger read failed ({type(exc).__name__})"
                             if unknown_reason is not None and not reported_unknown:
@@ -4031,6 +4040,10 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                             else:
                                 reported_drain = False
                                 for mid, lock in zip(machine_ids, locks):
+                                    if not review and ledger is not None:
+                                        # The ledger decides priority, but an unreadable
+                                        # marker still makes admission unsafe.
+                                        lock.review_waiting()
                                     if await lock.try_acquire(
                                             review=review,
                                             respect_review_marker=ledger is None):

@@ -2480,7 +2480,8 @@ def test_queue_returning_after_limit_refuses_before_launch(fly_env, claude_login
     returned_locks = []
 
     async def late_login(provider, machine_ids, lock_dir, timeout, *, review,
-                         ledger, run_id, clock, wait_report):
+                         ledger, run_id, task_id, owner, clock, wait_report):
+        assert task_id == job.task_id and owner == executor.instance_id
         queued_clock.now += elapsed
         lock = fly_runner._config_login_lock(executor.config, provider, machine_ids[0])
         await lock.acquire()
@@ -2570,7 +2571,8 @@ def test_queue_wait_longer_than_run_timeout_keeps_full_run_window(
     entered = queued_clock.now
 
     async def delayed_login(provider, machine_ids, lock_dir, timeout, *, review,
-                            ledger, run_id, clock, wait_report):
+                            ledger, run_id, task_id, owner, clock, wait_report):
+        assert task_id == job.task_id and owner == executor.instance_id
         queued_clock.now += 1801
         lock = fly_runner._config_login_lock(executor.config, provider, machine_ids[0])
         await lock.acquire()
@@ -2619,8 +2621,10 @@ def test_login_queue_uses_delivery_wait_only_for_builds(fly_env, claude_login, m
         pass
 
     async def wait_for_login(provider, machine_ids, lock_dir, timeout, *, review,
-                             ledger=None, run_id="", clock=fly_runner.time.time,
+                             ledger=None, run_id="", task_id="", owner="",
+                             clock=fly_runner.time.time,
                              wait_report=None):
+        assert task_id == job.task_id and owner == executor.instance_id
         assert review is (not delivering)
         assert callable(wait_report)
         assert timeout == expected
