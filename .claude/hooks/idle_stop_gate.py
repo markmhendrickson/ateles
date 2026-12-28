@@ -113,6 +113,8 @@ def _within_limit(deadline: float, read):
 
 
 def _read_json(request: urllib.request.Request) -> dict:
+    if not _credentials_valid(request.full_url, "-"):  # main() names the cause, this holds for any other caller
+        raise ValueError("address not allowed")
     handlers: list = [si._NoRedirectHandler]
     if request.type != "https":  # meant for this computer: a proxy would carry the token off it unencrypted
         handlers.append(urllib.request.ProxyHandler({}))
@@ -227,6 +229,7 @@ def _first_three(items: list[str]) -> str:
 
 
 def _block(reason: str) -> int:
+    reason = "".join(c if c.isprintable() else " " for c in reason)  # an owner or a task ID can hold terminal codes
     print(json.dumps({"decision": "block", "reason": reason}))
     sys.stderr.write(reason + "\n")
     return 2

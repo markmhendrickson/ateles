@@ -166,6 +166,16 @@ class TaskRules(GateCase):
         self.receipt.unlink()
         self.assertNotIn("others", self.assert_refused(MOVE, [task(f"ent_task{i}") for i in range(3)]))
 
+    def test_a_refusal_prints_no_terminal_codes(self):
+        self.role_record(task_owner="sites\x1b[2J session")
+        reason = self.assert_refused("No task is assigned to 'sites [2J session'")
+        self.assertEqual(self.err.getvalue(), "")
+        self.stop()
+        self.assertEqual(self.err.getvalue(), reason + "\n")
+        self.role_record()
+        self.receipt.unlink(missing_ok=True)
+        self.assertIn("ent_ [31mred", self.assert_refused(MOVE, [task("ent_\x1b[31mred")]))
+
     def test_owner_without_tasks_refuses_on_every_turn(self):
         for _ in range(2):
             self.assertIn(OWNER, self.assert_refused(
@@ -358,6 +368,10 @@ class Reads(GateCase):
                 if not valid:
                     self.assertIn("not https", self.assert_refused(UNKNOWN, [task()], credentials=(base, "opaque")))
                     self.assertEqual(self.bodies, [])
+                    for read in (gate.count_owned_tasks, gate.query_owned_tasks, gate.read_owned_state):
+                        with patch.object(gate.urllib.request, "build_opener") as build:
+                            self.assertRaises(ValueError, read, OWNER, base, "opaque")
+                            build.assert_not_called()
 
     def test_a_proxy_never_gets_the_token(self):
         """Real sockets: a request to this computer skips the proxy, https only opens a tunnel through it."""
