@@ -265,7 +265,7 @@ def _runs_from(text: str, opened: bool) -> int:
 
 
 def _reviewed(path: str) -> bool:
-    """Whether the file is the same as on main, where this branch left it. No answer counts as no."""
+    """Whether the file is the same as on main now, as far as this checkout knows it. No answer counts as no."""
     folder, name = os.path.split(os.path.realpath(path))
 
     def git(*words):
@@ -273,8 +273,7 @@ def _reviewed(path: str) -> bool:
                               check=True).stdout.strip()
 
     try:
-        base = git("merge-base", "HEAD", "origin/main")
-        return git("rev-parse", f"{base}:./{name}") == git("hash-object", "--", name)
+        return git("rev-parse", f"origin/main:./{name}") == git("hash-object", "--", name)
     except (OSError, subprocess.SubprocessError):
         return False
 

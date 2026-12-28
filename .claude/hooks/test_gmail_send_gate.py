@@ -373,10 +373,12 @@ def test_only_a_script_as_on_main_is_reviewed_code(box):
     _git(box, "commit", "-qam", "three", "--no-gpg-sign")
     _git(box, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(box, "checkout", "-q", "--detach", "HEAD~1")
+    assert _label("python3 mail.py", box) == "mail script"  # main has changed it since
+    (box / "mail.py").write_text(CALL_IN["client"])
     link = box.parent / f"{box.name}.py"
     os.symlink(box / "mail.py", link)
     for command in ("python3 mail.py", f"python3 {link}"):
-        assert _label(command, box) is None, command  # an older branch, and a link to a reviewed script
+        assert _label(command, box) is None, command  # the text that main has now, and a link to it
     with open(box / "mail.py", "a") as file:
         file.write("# changed\n")
     assert _label("python3 mail.py", box) == "mail script"  # changed since the review
