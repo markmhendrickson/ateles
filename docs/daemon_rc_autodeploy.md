@@ -44,8 +44,13 @@ reservations (`APIS_FLY_LEDGER_FILE`, default
 `~/.config/ateles/fly-runner-ledger.json`) that are still live. A reservation is
 live until 300 seconds after its `deadline`, because a run past its deadline may
 still be collecting its last answer and settling its result; `unconfirmed`
-reservations count on the same rule. If any are live, the script logs
-`DEFERRED: <n> Fly job(s) in flight`, writes a drain marker next to the ledger,
+reservations count on the same rule. `queue_waiters` entered within the last
+30 minutes also count, because their owning dispatcher would lose the wait on
+restart. If a deploy proceeds after that bound, startup recovery checks the
+task and Fly state and returns a lost wait to the failed retry lane with a
+dated note and one aggregate notice.
+If any reservation or bounded waiter is present, the script logs
+`DEFERRED: <n> Fly job(s) running or queued`, writes a drain marker next to the ledger,
 and exits 0 with the checkout unchanged; the next 120s run retries. The marker
 contains its creation time and the target commit. A valid marker keeps queued
 Fly builds and lens reviews waiting in their existing queue positions, with their

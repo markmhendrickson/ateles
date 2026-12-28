@@ -5,9 +5,9 @@ A Fly job started by Apis is awaited by that Apis process, so restarting Apis
 (``redeploy_daemons_from_main.sh`` runs ``launchctl kickstart -k``) orphans the
 job: nothing is left to read its result and the task stays ``executing``.
 
-Exit 0 and print the count when at least one ``in_flight`` reservation in the
-Fly runner ledger is still live (its ``deadline`` plus ``SETTLE_GRACE_SECONDS``
-is ahead); exit 1 otherwise.
+Exit 0 and print the count when at least one ``in_flight`` reservation is live
+(its ``deadline`` plus ``SETTLE_GRACE_SECONDS`` is ahead) or a ``queue_waiters``
+entry is within its 30-minute deploy bound; exit 1 otherwise.
 
 ``--hold`` is the form the redeploy script uses. It takes the Fly runner's own
 admission lock (``<ledger>.admission.lock``, the exclusive ``flock`` that
@@ -234,16 +234,47 @@ def _live(entry: object, now: float) -> bool:
 
 
 def count_in_flight(path: Path, now: float) -> int:
-    """Reservations still live (deadline + grace ahead), ``unconfirmed`` ones
-    included on the same rule; 0 on anything unreadable."""
+    """Live reservations and queued waiters; 0 on an unreadable ledger.
+
+    A queued waiter belongs to the dispatcher process too. The deploy must
+    wait for it just as it waits for a running reservation. Old waiters cease
+    holding the deploy after the bounded queue wait; startup recovery reports
+    and resets their tasks if the dispatcher has gone away.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         entries = data.get("in_flight")
+        waiters = data.get("queue_waiters", {})
     except Exception:  # noqa: BLE001 - fail open: a broken check never blocks deploys
         return 0
     if not isinstance(entries, dict):
         return 0
-    return sum(1 for entry in entries.values() if _live(entry, now))
+    running = sum(1 for entry in entries.values() if _live(entry, now))
+    if not isinstance(waiters, dict):
+        return running
+    queued = sum(1 for row in waiters.values()
+                 if isinstance(row, dict)
+                 and isinstance(row.get("entered_at"), (int, float))
+                 and not isinstance(row["entered_at"], bool)
+                 and math.isfinite(row["entered_at"])
+                 and 0 <= now - row["entered_at"] < 30 * 60)
+    return running + queued
+
+
+def count_expired_waiters(path: Path, now: float) -> int:
+    """Queue records past the deploy's 30-minute bound, for deploy logging."""
+    try:
+        waiters = json.loads(Path(path).read_text(encoding="utf-8")).get("queue_waiters", {})
+        if not isinstance(waiters, dict):
+            return 0
+        return sum(1 for row in waiters.values()
+                   if isinstance(row, dict)
+                   and isinstance(row.get("entered_at"), (int, float))
+                   and not isinstance(row["entered_at"], bool)
+                   and math.isfinite(row["entered_at"])
+                   and now - row["entered_at"] >= 30 * 60)
+    except Exception:  # noqa: BLE001 — logging cannot block deploy
+        return 0
 
 
 def _parent_alive(parent: int) -> bool:
@@ -369,12 +400,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-drain", metavar="TARGET_COMMIT")
     parser.add_argument("--target", metavar="TARGET_COMMIT")
     parser.add_argument("--clear-drain", action="store_true")
+    parser.add_argument("--expired-waiters", action="store_true")
     args = parser.parse_args(argv)
     if args.write_drain:
         write_drain(ledger_path(), args.write_drain)
         return 0
     if args.clear_drain:
         clear_drain(ledger_path())
+        return 0
+    if args.expired_waiters:
+        print(count_expired_waiters(ledger_path(), time.time()))
         return 0
     if args.hold is not None:
         return hold(args.hold, wait=args.wait, ending_file=args.ending_file,

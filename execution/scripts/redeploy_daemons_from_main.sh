@@ -120,11 +120,11 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   exit 0
 fi
 
-# Defer while a Fly job is in flight. Apis awaits each Fly job it starts, so a
+# Defer while a Fly job runs or waits in its provider queue. Apis owns both, so a
 # restart below would orphan the job (nothing left to read its result; the task
 # stays `executing`). The helper takes the Fly runner's own admission lock
 # (the cross-process flock every reservation is made under), counts live
-# reservations while holding it, and keeps holding it until the restarts below
+# reservations and bounded queue waiters while holding it, and keeps holding it until the restarts below
 # finish, so no new job can be reserved between this check and the restart.
 # A launch that tries meanwhile waits; one waiting inside an Apis this script
 # restarts dies with that process before it reserves or starts a machine (its
@@ -140,7 +140,7 @@ fi
 # for a holder killed from outside: the check and the kickstart are two
 # operations, so a restart can still race a holder that dies between them.
 #   busy  -> the lock is held (admission or the reaper at work): defer.
-#   ok N  -> N live reservations: defer if N > 0, else deploy holding the lock.
+#   ok N  -> N live reservations or bounded waiters: defer if N > 0.
 #   anything else (the holder could not start or answer): fail OPEN and deploy,
 #   so a broken check still cannot stop fixes from deploying.
 # Checked before the checkout is fast-forwarded, so a deferred run leaves the
@@ -161,9 +161,12 @@ case "$HOLDER_REPLY" in
     log "DEFERRED: Fly admission lock busy; leaving deploy checkout and daemons unchanged until the next run."
     exit 0 ;;
   "ok 0")
-    : ;;  # nothing in flight; keep the lock through the restarts
+    EXPIRED_WAITERS="$(python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --expired-waiters 2>/dev/null)"
+    if [ "${EXPIRED_WAITERS:-0}" -gt 0 ] 2>/dev/null; then
+      log "WARNING: ${EXPIRED_WAITERS} queued Fly wait(s) passed the 30-minute deploy bound; proceeding with restart. Startup recovery must reset any task whose wait was lost."
+    fi ;;  # keep the lock through the restarts
   ok\ [1-9]*)
-    log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) in flight; leaving deploy checkout and daemons unchanged until the next run."
+    log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) running or queued; leaving deploy checkout and daemons unchanged until the next run."
     exit 0 ;;
   write-error)
     log "ERROR: could not write Fly deploy drain marker; leaving deploy checkout and daemons unchanged."

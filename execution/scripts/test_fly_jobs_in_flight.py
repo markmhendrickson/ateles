@@ -52,6 +52,34 @@ def test_future_deadline_counts_as_in_flight(tmp_path):
     assert result.stdout.strip() == "2"
 
 
+def test_queued_waiters_defer_redeploy_and_pre_restart_check(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    doc = json.loads(ledger.read_text())
+    doc["queue_waiters"] = {"fly-0123456789abcdef": {
+        "provider": "codex", "task_id": "ent_task", "entered_at": time.time(),
+        "lease_nonce": FIXTURE_NONCE}}
+    ledger.write_text(json.dumps(doc))
+    result = _run_helper(ledger)
+    assert result.returncode == 0 and result.stdout == "1\n"
+    redeploy, calls = _run_redeploy(tmp_path, ledger)
+    assert "DEFERRED: 1 Fly job(s) running or queued" in redeploy.stdout
+    assert "kickstart" not in calls
+    assert FIXTURE_NONCE not in result.stdout + result.stderr + redeploy.stdout
+
+
+def test_expired_waiter_is_logged_before_redeploy(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    doc = json.loads(ledger.read_text())
+    doc["queue_waiters"] = {"fly-0123456789abcdef": {
+        "provider": "codex", "task_id": "ent_task",
+        "entered_at": time.time() - 31 * 60}}
+    ledger.write_text(json.dumps(doc))
+    assert helper.count_in_flight(ledger, time.time()) == 0
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert "queued Fly wait(s) passed the 30-minute deploy bound" in result.stdout
+    assert "kickstart" in calls
+
+
 GRACE = helper.SETTLE_GRACE_SECONDS
 
 
@@ -121,7 +149,7 @@ def test_corrupt_numeric_deadline_preserves_live_reservation(tmp_path):
     assert result.stdout == "1\n"
     assert result.stderr == ""
     redeploy, calls = _run_redeploy(tmp_path, ledger)
-    assert "DEFERRED: 1 Fly job(s) in flight" in redeploy.stdout
+    assert "DEFERRED: 1 Fly job(s) running or queued" in redeploy.stdout
     assert "merge --ff-only" not in calls
     assert "kickstart" not in calls
     assert FIXTURE_NONCE not in redeploy.stdout + redeploy.stderr
@@ -319,7 +347,7 @@ def test_redeploy_defers_while_a_fly_job_is_in_flight(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     result, calls = _run_redeploy(tmp_path, ledger)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "DEFERRED: 1 Fly job(s) in flight" in result.stdout
+    assert "DEFERRED: 1 Fly job(s) running or queued" in result.stdout
     assert "merge --ff-only" not in calls
     assert "kickstart" not in calls
     marker = helper.drain_path(ledger)
@@ -413,7 +441,7 @@ def test_redeploy_prevents_new_fly_admission_after_empty_snapshot(tmp_path):
 def test_deferred_run_releases_the_admission_lock(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     result, calls = _run_redeploy(tmp_path, ledger)
-    assert "DEFERRED: 1 Fly job(s) in flight" in result.stdout
+    assert "DEFERRED: 1 Fly job(s) running or queued" in result.stdout
     assert "merge" not in calls
     assert _lock_is_free(helper.admission_lock_path(ledger))
 
@@ -422,7 +450,7 @@ def test_redeploy_retries_after_deferred_job_finishes(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     env, calls_file = _setup_redeploy(tmp_path, ledger)
     first, first_calls = _invoke(env, calls_file)
-    assert "DEFERRED: 1 Fly job(s) in flight" in first.stdout
+    assert "DEFERRED: 1 Fly job(s) running or queued" in first.stdout
     assert "merge --ff-only" not in first_calls and "kickstart" not in first_calls
     _ledger(ledger)  # the job finished: its reservation is released
     second, second_calls = _invoke(env, calls_file)

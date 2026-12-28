@@ -756,6 +756,18 @@ def test_matching_note_still_emits_dedupe_journal_alert(monkeypatch):
     ]
 
 
+def test_reporter_does_not_repeat_startup_recovery_notice(monkeypatch):
+    notes = _setup(monkeypatch)
+    notes["value"] = "2026-12-28: the dispatcher restarted while this was queued; it did not run"
+    original = report.fetch_task_snapshot_and_version
+    monkeypatch.setattr(report, "fetch_task_snapshot_and_version",
+                        lambda task_id: ({**original(task_id)[0], "status": "failed"}, "v1"))
+    notices = Notices()
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 0
+    assert notices.messages == []
+
+
 def test_reporter_has_no_delivery_or_dispatch_calls():
     source = Path(report.__file__).read_text()
     assert "run_fly_delivery(" not in source
@@ -770,6 +782,121 @@ def test_report_scheduled_in_cloud_only_mode():
     assert "await fly_queue_report.report_dead_waiters(notifier)" in sweep
     assert "await asyncio.sleep(_RECOVERY_INTERVAL_S)" in sweep
     assert "        fly_queue_report_sweep()," in source
+
+
+@pytest.mark.parametrize("cloud_only", [False, True])
+def test_restart_resets_queued_task_missing_from_ledger(monkeypatch, tmp_path, cloud_only):
+    if cloud_only:
+        monkeypatch.setenv("APIS_CLOUD_ONLY", "1")
+    state = {"version": 1, "status": "executing", "run_id": "",
+             "notes": "2026-12-28: queued for codex: position 1; wait limit 17:15"}
+    _task_writes(monkeypatch, state)
+    monkeypatch.setattr(apis, "query_all_entities", lambda *a, **k: [
+        {"entity_id": TASK, "snapshot": dict(state)}])
+    path = tmp_path / "ledger.json"
+    path.touch()
+
+    class Ledger:
+        def __init__(self, _):
+            self.path = path
+
+        def snapshot(self):
+            return {"owners": {}, "queue_waiters": {}, "in_flight": {}}
+
+    monkeypatch.setattr(apis.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(apis.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=path))
+    machines = apis.fly_machine_status
+    async def stopped(_):
+        return machines._envelope([
+            machines._placed(machines._with_queue(
+                fly_runner.status_row("codex", "stopped", False, False)),
+                "machine", None, 0, 1)], [])
+    monkeypatch.setattr(machines, "collect", stopped)
+    notices = Notices()
+    asyncio.run(apis.recover_dropped_fly_waits(notices))
+    assert state["status"] == "failed"
+    assert "the dispatcher restarted while this was queued; it did not run" in state["notes"]
+    assert len(notices.messages) == 1 and TASK in notices.messages[0]
+    source = (Path(__file__).parent / "apis.py").read_text()
+    assert "await recover_dropped_fly_waits(notifier)" in source
+
+
+def test_restart_leaves_live_waiter_alone(monkeypatch, tmp_path):
+    state = {"status": "executing", "run_id": "",
+             "notes": "queued for codex: position 1; wait limit 17:15"}
+    monkeypatch.setattr(apis, "query_all_entities", lambda *a, **k: [
+        {"entity_id": TASK, "snapshot": dict(state)}])
+    path = tmp_path / "ledger.json"
+    path.touch()
+
+    class Ledger:
+        def __init__(self, _):
+            self.path = path
+
+        def snapshot(self):
+            return {"owners": {"owner": {}}, "queue_waiters": {RUN: {
+                "owner": "owner", "task_id": TASK}}, "in_flight": {}}
+
+    monkeypatch.setattr(apis.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(apis.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=path))
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: False)
+    notices = Notices()
+    asyncio.run(apis.recover_dropped_fly_waits(notices))
+    assert state["status"] == "executing"
+    assert notices.messages == []
+
+
+def test_restart_retries_after_note_lands_but_status_write_fails(monkeypatch, tmp_path):
+    state = {"version": 1, "status": "executing", "run_id": "",
+             "notes": "queued for codex: position 1; wait limit 17:15"}
+    monkeypatch.setattr(apis, "query_all_entities", lambda *a, **k: [
+        {"entity_id": TASK, "snapshot": dict(state)}])
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda _: dict(state))
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _: (dict(state), str(state["version"])))
+    fail_status = {"value": True}
+
+    def write(_, field, value, *, expected_version, **_kw):
+        assert expected_version == str(state["version"])
+        if field == "status" and fail_status["value"]:
+            return SimpleNamespace(ok=False, version=None, conflict=False)
+        state[field] = value
+        state["version"] += 1
+        return SimpleNamespace(ok=True, version=str(state["version"]), conflict=False)
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", write)
+    path = tmp_path / "ledger.json"
+    path.touch()
+
+    class Ledger:
+        def __init__(self, _):
+            self.path = path
+
+        def snapshot(self):
+            return {"owners": {}, "queue_waiters": {}, "in_flight": {}}
+
+    monkeypatch.setattr(apis.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(apis.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=path))
+    machines = apis.fly_machine_status
+
+    async def stopped(_):
+        return machines._envelope([
+            machines._placed(machines._with_queue(
+                fly_runner.status_row("codex", "stopped", False, False)),
+                "machine", None, 0, 1)], [])
+
+    monkeypatch.setattr(machines, "collect", stopped)
+    notices = Notices()
+    asyncio.run(apis.recover_dropped_fly_waits(notices))
+    assert state["status"] == "executing"
+    assert state["notes"].count("the dispatcher restarted while this was queued") == 1
+    fail_status["value"] = False
+    asyncio.run(apis.recover_dropped_fly_waits(notices))
+    assert state["status"] == "failed"
+    assert state["notes"].count("the dispatcher restarted while this was queued") == 1
 
 
 def test_ledger_keeps_stale_waiter_and_its_owner(tmp_path, monkeypatch):

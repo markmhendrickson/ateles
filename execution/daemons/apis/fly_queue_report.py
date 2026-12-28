@@ -20,7 +20,7 @@ def _send(notifier, message: str, key: str) -> None:
                   dedupe_key=key, retryable=True)
 
 
-def _note_once(task_id: str, run_id: str, reason: str) -> bool:
+def _note_once(task_id: str, run_id: str, reason: str) -> bool | None:
     """Use the task's existing notes and versioned write as the receipt."""
     snapshot, version = fetch_task_snapshot_and_version(task_id)
     if not isinstance(snapshot, dict) or not isinstance(version, str) or not version:
@@ -30,6 +30,9 @@ def _note_once(task_id: str, run_id: str, reason: str) -> bool:
         previous = ""
     if not isinstance(previous, str):
         return False
+    if (snapshot.get("status") == "failed" and
+            "the dispatcher restarted while this was queued; it did not run" in previous):
+        return None  # startup recovery already sent the aggregate notice
     line = PREFIX + reason
     if f"{PREFIX}waiter {run_id}:" in previous:
         return True
@@ -85,6 +88,8 @@ async def report_dead_waiters(notifier) -> None:
             saved = await asyncio.to_thread(_note_once, task_id, run_id, reason)
         except Exception:
             saved = False
+        if saved is None:
+            continue
         if not saved:
             _send(notifier, f"Fly queued build report blocked for task {task_id}: "
                   "task note could not be confirmed.", f"fly-queue-report:note:{run_id}")
