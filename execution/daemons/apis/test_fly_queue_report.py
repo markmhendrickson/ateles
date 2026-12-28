@@ -520,6 +520,27 @@ def test_startup_settles_all_dead_waiters_of_one_task_together(monkeypatch, tmp_
     assert ledger.snapshot()["queue_waiters"] == {}
 
 
+def test_startup_leaves_task_when_a_live_waiter_appears_while_the_task_is_read(
+    monkeypatch, tmp_path
+):
+    state = _startup_task_world(monkeypatch, tmp_path, _machine_status())
+    ledger = apis.build_delivery._delivery_ledger()
+    real_fetch = apis.fetch_task_snapshot
+
+    def fetch_then_add_live_waiter(task_id):
+        snap = real_fetch(task_id)
+        ledger.queue_enter("fly-" + "d" * 16, "codex", TASK, "live", 1)
+        with ledger._locked():
+            doc = ledger._load()
+            doc["owners"]["live"] = {**doc["owners"]["old"], "id": "live"}
+            ledger._save(doc)
+        return snap
+
+    monkeypatch.setattr(apis, "fetch_task_snapshot", fetch_then_add_live_waiter)
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing" and state["notes"] == ""
+
+
 def test_startup_clears_waiter_after_prior_task_status_write(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)

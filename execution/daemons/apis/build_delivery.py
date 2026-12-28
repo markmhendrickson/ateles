@@ -44,6 +44,7 @@ import asyncio
 import contextlib
 import logging
 import json
+import math
 import os
 import re
 import secrets
@@ -1295,7 +1296,8 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
                     or not isinstance(line.get("source_task"), str)
                     or not isinstance(line.get("at"), str)
                     or isinstance(line.get("recorded_at"), bool)
-                    or not isinstance(line.get("recorded_at"), (int, float))):
+                    or not isinstance(line.get("recorded_at"), (int, float))
+                    or not math.isfinite(line["recorded_at"])):
                 return None
             continue
         if line.get("kind") == "lens":

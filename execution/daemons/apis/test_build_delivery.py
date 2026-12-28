@@ -2827,7 +2827,8 @@ def test_a_settlement_row_missing_a_field_makes_the_audit_file_unknown(tmp_path,
 @pytest.mark.parametrize("over", [
     {"stage": "other"}, {"stage": None}, {"status": 3}, {"run_id": None}, {"branch": 1},
     {"source_task": 7}, {"at": 5}, {"recorded_at": "1"}, {"recorded_at": True},
-    {"key": 9},
+    {"key": 9}, {"recorded_at": float("nan")}, {"recorded_at": float("inf")},
+    {"recorded_at": float("-inf")},
 ], ids=lambda over: "-".join(f"{k}={v!r}" for k, v in over.items()))
 def test_a_settlement_row_with_a_malformed_field_makes_the_audit_file_unknown(tmp_path, over):
     ledger = _write_audit_rows(tmp_path, [_settlement_row(**over)])
@@ -2836,4 +2837,10 @@ def test_a_settlement_row_with_a_malformed_field_makes_the_audit_file_unknown(tm
 
 def test_one_malformed_settlement_row_among_valid_rows_makes_the_whole_file_unknown(tmp_path):
     rows = [_settlement_row(), _settlement_row(stage="settled"), _settlement_row(stage=None)]
+    assert build_delivery._removal_audit_lines(_write_audit_rows(tmp_path, rows)) is None
+
+
+def test_a_non_finite_settlement_timestamp_among_valid_rows_makes_the_whole_file_unknown(tmp_path):
+    rows = [_settlement_row(), _settlement_row(recorded_at=float("nan")),
+            _settlement_row(stage="settled")]
     assert build_delivery._removal_audit_lines(_write_audit_rows(tmp_path, rows)) is None
