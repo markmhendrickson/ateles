@@ -1676,7 +1676,7 @@ def build_alert_message(free_gb, severity, run=None):
     else:
         left = "Nothing is waiting for your decision."
     if run.get("launch_settings") == "unreadable":
-        left += " Launch settings could not be read, so every work folder was kept."
+        left += " Every work folder was kept because launch settings could not be read."
     if critical:
         step = (
             "Please free space today, or the Mac may start failing: open the list and remove what "
