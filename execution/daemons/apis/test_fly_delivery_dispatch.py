@@ -319,22 +319,51 @@ def test_ready_pr_after_draft_request_is_not_handed_off(monkeypatch, entry):
 
 @pytest.mark.parametrize("reported_draft", [True, False, None])
 def test_dispatcher_reads_created_pr_draft_from_github(monkeypatch, reported_draft):
+    import os
     import subprocess
 
     calls = []
+    token = "test-pr-opener-token"
+    monkeypatch.setenv("GH_TOKEN", "ambient-gh-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient-github-token")
 
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
         payload = {} if reported_draft is None else {"draft": reported_draft}
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
+    def mint(identity, repository):
+        assert (identity, repository) == ("pr_opener", REPO)
+        return token
+
+    monkeypatch.setattr(github_app_token, "identity_token", mint)
     monkeypatch.setattr(delivery.subprocess, "run", run)
     got = delivery._verify_created_pr_draft(REPO, 99)
     assert (got is None) is (reported_draft is True)
     if reported_draft is not True:
         assert "draft" in got
     assert calls[0][0] == ["gh", "api", f"repos/{REPO}/pulls/99"]
-    assert calls[0][1]["env"]["GH_TOKEN"] == f"app-token-for-{REPO}"
+    assert calls[0][1]["env"]["GH_TOKEN"] == token
+    assert calls[0][1]["env"]["GITHUB_TOKEN"] == token
+    assert token not in calls[0][0]
+    assert os.environ["GH_TOKEN"] == "ambient-gh-token"
+    assert os.environ["GITHUB_TOKEN"] == "ambient-github-token"
+
+
+def test_created_pr_draft_readback_requires_pr_opener_credential(monkeypatch):
+    calls = []
+
+    def mint(identity, repository):
+        assert (identity, repository) == ("pr_opener", REPO)
+        return None
+
+    monkeypatch.setattr(github_app_token, "identity_token", mint)
+    monkeypatch.setattr(delivery.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    got = delivery._verify_created_pr_draft(REPO, 99)
+
+    assert got == "draft state could not be read back: PR-opener credential unavailable"
+    assert calls == []
 
 
 @pytest.mark.parametrize("entry,field", [
