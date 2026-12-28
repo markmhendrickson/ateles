@@ -18,16 +18,18 @@ entity_id: ent_c75295f1ffe4080e2c06162c
 
 # daily-report
 
-Compile the operator's daily stand-up: what was done in the last 24 hours, what is expected in the next 24, what is in the way, and what needs the operator. One private page, readable in full in 15 minutes.
+Compile the operator's daily stand-up: what was done in the last 24 hours, what is expected in the next 24, whether that work was on the right things, what is in the way, and what needs the operator. One private page, readable in full in 15 minutes.
 
 This skill describes a method. It names no person, client, account, amount or record id. Everything specific to an operator is read at the time of the run from that operator's own records.
 
 ## The contract
 
-- **Stand-up shape.** Four questions, in this order: what needs the operator in the next 24 hours; what was done since the last report; what is expected in the next 24 hours; what is in the way, with a proposed fix. Nothing else earns a section.
-- **Fifteen minutes.** The whole page is at most 3,000 words; aim for 2,000. Count the words before publishing and print the count on the page's verification line. When the draft is over the limit, cut detail and link to it. Never cut a decision, a deadline or an execution problem to make the count.
+- **Stand-up shape.** Five questions, in this order: what needs the operator in the next 24 hours; what was done since the last report; what is expected in the next 24 hours; whether that work was on the right things; what is in the way, with a proposed fix. Nothing else earns a section.
+- **Fifteen minutes.** The whole page is at most 3,000 words; aim for 2,000 to 2,400, and fewer on a quiet day. Count the words before publishing and print the count on the page's verification line. When the draft is over, cut detail and link to it. Never cut any of these to make the count: a decision or action that needs the operator; a deadline, an expiry or what delay costs; a material amount or commitment the operator must weigh; a risk to safety, privacy, security, a service or a relationship; a missed commitment; an uncertainty; and whether a thing is proposed, approved, sent, live or checked in use.
 - **Detail lives behind links.** The body carries the conclusion and the next step. Evidence, lists longer than five lines, counts by status and histories go behind a link the operator can open: the record itself, or an appendix page published beside the report (Step 6). A file path is not a link. A link the operator cannot open is a defect: name the record in words instead. Say once, at the top, where the links open.
-- **Plain terms.** Write for a reader who has not seen the code or the records. No record ids, commit hashes, file paths or internal status words in the body; a record id may appear once, inside the link that opens it.
+- **Plain terms.** Write for a reader who has not seen the code or the records. Say what changed for the people who use the thing first, then the evidence. No record ids, commit hashes, file paths, review counts or internal status words in the body; an identifier appears only inside a link whose text says what it opens, or where the operator must act on that exact object. Use the plain words in the table under Step 5.
+- **One current account.** Print the latest supported state once. Where it corrects something the operator was told or decided on, add one dated line saying so; the history of how the account changed goes behind a link.
+- **Each outcome once.** A result that two leads report has one home, under the work it belongs to. A shared obstacle is described once, with what it holds up. An item that has not changed since the last report gets one line: its consequence, who has it and its next date.
 - **Private.** The page is for the operator alone. This skill sends nothing, publishes nothing outside the operator's own record store, and creates no share link. It returns the page's record id and stops.
 
 ## What the run reads
@@ -40,6 +42,7 @@ Resolve these first. Each has a fallback, and no fallback invents a value.
 | Time zone, language, date style | `locale_profile` | stop and report a blocker; never assume a time zone |
 | Where the leads' daily reports are kept, the console link form, any stated absence dates | the operator's `task_policy` record for the daily report, or the invoker's instruction | ask the invoker once; if still unknown, run without lead reports and say so at the top of the page |
 | Which planning levels the instance declares | the planning types the record store marks, read from the records themselves | report the levels actually found; never assume a level exists |
+| What the work is for, and what comes first | the strategy-level planning records and the goals, dates, rulings and filters they state; the plans' own stated goals; any record the operator keeps that ranks work | judge only against what is recorded; where no record ranks one aim above another, or two disagree, say so in the strategic review and judge no further |
 | The page's look | the `style_guide` record for rendered pages | use the monochrome system-font default and say so on the verification line |
 
 Use the operator's own production record store. If which store that is cannot be established, stop.
@@ -67,32 +70,64 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 - **An answered record is said to be answered.** If the decision exists and is answered, and only a step remains, the line is an action with the answer quoted, not a missing record.
 - **Read each lead's own list of what must happen before a stated absence.** Carry every operator action on it, with the lead's timing, even when it is not a decision.
 - **Keep the unit of every count.** Approvals granted are not tasks released; records that left the open state are not all answered. Print the categories the source gives.
-- **Merged, live and seen working are three states.** Say which one a change has reached, and keep any limit the lead stated (covers few sessions so far, not yet confirmed in the live service, not deployed).
+- **Prepared, reviewed, added to the main code, live and checked in use are different states.** Say which one a change has reached, and keep any limit the lead stated (covers few sessions so far, not yet confirmed in the live service, not deployed). An estimate stays labelled an estimate, and a readiness claim keeps the limits its source gives.
+- **An item with several deadlines prints each one.**
+- **Text copied from a record is said to be copied.** A stored default or reason is the record's own wording at the time it was written. Where a later report changes the position, print the later position beside it and say which is which. Never cut a copied text in the middle of a word or a condition; give it whole, or summarise it and say the rest is in the record.
 
 ## Step 4. Order and map
 
-- **Priority order.** First, what needs the operator. Lead with the few items where silence costs something that cannot be recovered or that harms someone else (a right that lapses, an exposure that continues, a cost that grows each day, a release that others wait behind), whatever their hour. Then the rest by deadline within the next 24 hours, then by what each holds up. Then workstreams, ordered by the highest priority of the work that changed or is due in them. Normalise the stored priority spellings to one scale and say when a task has none.
+- **Priority order.** First, what needs the operator. Lead with the few items where silence costs something that cannot be recovered or that harms someone else (a right that lapses, an exposure that continues, a cost that grows each day, a release that others wait behind), whatever their hour. Then the rest by deadline within the next 24 hours, then by what each holds up. Write each line that needs the operator as an action: what to do, by when, what it is for or what silence does, and where to answer. Keep what needs the operator's answer apart from what a team still has to prepare. Then workstreams: first the work the planning records put first (Step 4b), then the work it depends on, then the rest by the highest priority of what changed or is due in them. Normalise the stored priority spellings to one scale and say when a task has none.
 - **Map to the planning levels.** For each workstream, print the line upward exactly as the walk read it, naming the record at each level, and say where it stops. Never place a workstream under a record its tasks do not reach; a grouping made for reading only is labelled as such. A workstream with no changed task, or whose tasks have no ascent, is shown under "not placed from this run", with the count.
 - **Propose a fix for each execution problem.** Say whether it is **one-off** (repair this instance: who, what, by when) or **evergreen** (change what produced it, so it cannot recur: the change, and the task or issue that would carry it). A problem that has recurred in the window gets an evergreen proposal. One problem with several causes gets one fix per cause. Each proposal names who would carry it and the evidence that would show it took effect, and is worded as a proposal; keep it apart from work a lead reports as already agreed or under way. This skill files nothing and repairs nothing.
 
+## Step 4b. Review the work against the strategy
+
+A short section, at most 250 words, answering whether the last 24 hours went to what the records say matters most, and what should change in the next 24.
+
+- **Measure.** Tally the changed tasks, and separately the completed ones, by the strategy-level record each ascent reaches. Give each share and the share that reaches no strategy. Say what the measure is (record changes, not hours) so it is not read as more.
+- **Judge against the records.** Use the goals, dates, rulings, rankings and filters the planning records themselves state, and link the record behind each judgement. Do not infer what matters from which lead wrote the most. One aim outranks another only where a record says so.
+- **Name what is under-served**: a recorded goal with little or no work in the window, a goal whose work waits on one party, or two records whose dates cannot both hold.
+- **Propose adjustments for the next 24 hours**, few and concrete, each tied to a record and to who would act. They are proposals; this skill reorders nothing. Mark any link between a piece of work and a goal that is this run's reading and not a record.
+- **Say what is unclear.** A missing goal, a record that ranks something other than work, a ranking its keeper calls out of date and a strategy with no stated aim are reported in the section.
+
 ## Step 5. Write the page
 
-Sections, in order, with word limits that sum inside the 15 minutes:
+Sections, in order, with word limits that sum to about 2,300:
 
-1. **Top line** (60 words). The state of the day in three sentences.
-2. **Needs you in the next 24 hours** (500 words). One line each: the choice or action, the deadline, what happens if silent, the label from Step 3, a link.
-3. **Decision queue** (200 words). Open decisions counted by priority band: overdue, due in the window, due later. Name the oldest overdue ones. Link the queue.
-4. **Stand-up by workstream** (1,100 words). For each, at most three lines: done, next 24 hours, in the way. Lead with the planning line it sits under.
-5. **Execution problems and proposed fixes** (500 words). Past 24 hours, then anticipated in the next 24. Problem, effect, fix, one-off or evergreen, who would carry it.
-6. **Plan mapping gaps** (120 words). Counts and the worst examples of missing, duplicate and short ascents.
-7. **What this report did not check** (120 words). Leads that did not file, reads that failed, claims left as reported that matter.
-8. **Verification line.** Window, time compiled, word count, sources read, review rounds and any open disagreement with the reviewer.
+1. **Top line** (80 words). The state of the day in a few sentences.
+2. **Needs you in the next 24 hours** (700 words; every checked line stays, so on a heavy day this section takes words from the others). One line each, opening with the action: what to do, the deadline, what happens if silent, the label from Step 3, a link.
+3. **Decision queue** (80 words). Open decisions counted by band: overdue, due in the window, due later; by priority where the records carry one, and by deadline, said so, where they do not. Link the list.
+4. **Stand-up by workstream** (700 words). For each: done, next 24 hours (a result and who has it, not another review or message), in the way. Lead with the planning line it sits under, in a few words. Every workstream appears, if only as one line. Counts of tasks by status go behind a link unless a count shows something: one party overloaded, a date at risk, work that has stopped.
+5. **Was the work on the right things?** (250 words). The strategic review from Step 4b.
+6. **What is in the way, and proposed fixes** (400 words). Past 24 hours, then anticipated in the next 24. For each: the effect, what is confirmed, what is not, what already protects against it, the fix, one-off or evergreen, who would carry it. The investigation goes behind a link. A problem that is over still appears if it exposed something private or shows a risk that remains.
+7. **Plan mapping gaps** (50 words). Counts of missing, duplicate and short ascents; the table behind a link.
+8. **What this report did not check** (60 words). Leads that did not file, reads that failed, claims left as reported that matter.
+9. **Verification line.** Window, time compiled, word count, sources read, review rounds and any open disagreement with the reviewer.
+
+Leave routine reporting out: that a watch is still on, that something was saved, filed or forwarded. Report a failure, a change or an answer.
+
+Plain words for the body. Keep a product or tool name where it names something the operator must open, and name the affected service, not "the system".
+
+| Not this | This |
+|---|---|
+| PR, pull request | a proposed code change, as the text of the link that opens it |
+| CI green | automated checks passed |
+| merged | added to the main code; not necessarily live |
+| a named set of reviews | the reviews it holds, by what each looks at |
+| an override of a review limit | permission for another review round |
+| gate, checkpoint | a required check or approval |
+| held | paused until the stated condition |
+| movable | nothing recorded in its way; the work may not have started |
+| read-back | checked the saved or live result |
+| reconcile | settle the difference between two records |
+| runner | the computer that carries out the job |
+| rendered page | report page |
 
 Leave out: health detail about anyone other than the operator; incidental detail about third parties' finances, family or beliefs; credentials and tokens of any kind; private amounts unless the operator needs the number to make a decision listed in section 2.
 
 ## Step 6. Publish and verify
 
-- One page per day, as a `rendered_page` in the house standard: no scripts, monochrome, system fonts, light and dark through CSS only. The lists the body links to (every decision due or overdue with its default, the pull requests checked, the plan mapping table, failed tasks and tasks that stopped moving) go on one appendix page, published and verified the same way and linked from the report.
+- One page per day, as a `rendered_page` in the house standard: no scripts, monochrome, system fonts, light and dark through CSS only. The lists the body links to (every decision due or overdue with its stored default, the code changes checked, the plan mapping table, failed tasks and tasks that stopped moving) go on one appendix page, published and verified the same way and linked from the report.
 - **Count words** as the whitespace-separated words of the visible text, with link addresses and markup removed.
 - A later run on the same day corrects the same page's body field. It never creates a second page and never republishes to change content.
 - Do not create a share link. Return the page's record id only; the desk that delivers the report creates the link.
@@ -100,11 +135,12 @@ Leave out: health detail about anyone other than the operator; incidental detail
 
 ## Step 7. Independent review, at most five rounds
 
-Ask a reviewer on a different model to read only the report and copies of the sources it relies on, placed in an empty folder, with no other tool. Ask for numbered findings, each marked blocking or suggestion, and a closing line that says agreed or not yet. Ask, every round:
+Ask a reviewer on a different model to read only the report and copies of the sources it relies on, placed in an empty folder, with no other tool. Put in the folder an extract that supports every claim the report marks as checked, the planning records the strategic review cites included; a claim with no extract is one the reviewer cannot confirm. Ask for numbered findings, each marked blocking or suggestion, and a closing line that says agreed or not yet. Ask, every round:
 
 - Is every waiting-on-the-operator line backed by a source?
 - Is any claim unsupported, or not labelled reported or checked?
 - Is the priority order right, and is each workstream under the right planning line?
+- Is the strategic assessment grounded in the planning records, and fair?
 - Is any execution problem missing, or any proposed fix weak?
 - Is anything private on the page that should not be?
 - Can the whole page be read in 15 minutes? Does it read as a stand-up? Is any detail in the body that belongs behind a link?
