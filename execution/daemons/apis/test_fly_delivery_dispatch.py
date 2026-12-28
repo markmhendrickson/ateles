@@ -209,11 +209,22 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
         "Please make it a draft", "Open in draft", "Open a draft PR",
         "The pull request should be in draft",
     )],
-    *[({"description": wording}, "", False, "") for wording in (
-        "not a draft", "no draft", "ready for review, not draft",
+    # Text is never read for a negation, so a negated request that still names
+    # a draft pull request opens as a draft; ``pr_draft: false`` is how a task
+    # asks for a ready one.
+    *[({"description": wording}, "", True, "brief text") for wording in (
         "don't open a draft", "do not create a draft PR",
         "Open a PR without draft status",
     )],
+    *[({"description": wording}, "", False,
+        "draft mentioned without a clear request") for wording in (
+        "not a draft", "no draft", "ready for review, not draft",
+    )],
+    ({"title": "Open a draft PR", "description": "This is not a draft of the spec."},
+     "", True, "brief text"),
+    ({"pr_draft": None}, "", True, "field"),
+    ({"pr_draft": None, "description": "Open a normal PR."}, "", True, "field"),
+    ({"pr_draft": "no"}, "", True, "field"),
     *[({"description": wording}, "", False,
         "draft mentioned without a clear request") for wording in (
         "Draft is mentioned in planning notes",

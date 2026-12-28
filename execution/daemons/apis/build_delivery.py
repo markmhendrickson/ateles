@@ -80,10 +80,6 @@ _DRAFT_REQUEST_RE = re.compile(
     r"(?:as\s+(?:a\s+)?|in\s+)draft|do\s+not\s+open\s+it\s+ready)\b",
     re.IGNORECASE,
 )
-_DRAFT_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|without|don't|do\s+not)\b(?:[ \t]+[A-Za-z]+){0,4}[ \t]+draft\b",
-    re.IGNORECASE,
-)
 
 _GIT_TIMEOUT_S = 120
 
@@ -860,13 +856,15 @@ def pr_draft_decision(snapshot: Mapping[str, object] | None,
     if repo in listed:
         return True, "repository list"
     task = snapshot or {}
-    if "pr_draft" in task and task["pr_draft"] is not None:
-        # A malformed safety field must never produce a ready PR.
+    if "pr_draft" in task:
+        # A present field that is anything but False (null and malformed values
+        # included) must never produce a ready PR.
         return (True, "field") if task["pr_draft"] is not False else (False, "")
     brief = " ".join(str(task.get(field) or "") for field in
                      ("title", "description", "body", "brief", "brief_text"))
-    if _DRAFT_NEGATION_RE.search(brief):
-        return False, ""
+    # Text is never read for a negation: one unrelated "not a draft" must not
+    # cancel a clear request elsewhere, so a clear request wins and a task that
+    # wants a ready PR says so with ``pr_draft: false``.
     if _DRAFT_REQUEST_RE.search(brief):
         return True, "brief text"
     if re.search(r"\bdraft\b", brief, re.IGNORECASE):
