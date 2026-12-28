@@ -538,18 +538,19 @@ async def dispatched_rounds(client: httpx.AsyncClient, repo: str, pr: int,
         seen.add(number)
         chain.append(number)
         records[number] = lens_records(lens_authors.scope_lens_comments(thread, authors))
-        body = data.get("body") or ""
+        body = data.get("body")
         if not isinstance(body, str):
             raise ValueError(f"PR #{number} body is unreadable")
-        previous = review_rounds.replaces_pr(body)
+        try:
+            previous = review_rounds.replaces_pr(body)
+        except ValueError as exc:
+            raise ValueError(f"PR #{number} has an ambiguous replacement link") from exc
         if previous is None:
-            if any(line.strip().startswith("Replaces:") for line in body.splitlines()):
-                raise ValueError(f"PR #{number} has an ambiguous replacement link")
             break
         number = previous
         data = await _fetch_pr(client, repo, number)
         thread = await _fetch_issue_comments(client, repo, number)
-    receipts = await asyncio.to_thread(lens_receipts.dispatched_heads, repo, seen)
+    receipts = lens_receipts.dispatched_heads(repo, seen)
     return review_rounds.dispatched_round_status(records, receipts, list(reversed(chain)), head)
 
 
@@ -2404,7 +2405,7 @@ async def submit_approvals(
     forbidden = frozenset({opener_login}) if opener_login else frozenset()
 
     print(
-        f"approving as: "
+        "approving as: "
         + (", ".join(f"{o.lens} as {login}" for o, _, login in minted) or "no lens App")
         + (
             f"; {', '.join(o.lens for o in plan.shared)} "
@@ -2940,8 +2941,10 @@ async def run(
             return 1
 
         try:
+            fresh_pr_data = await _fetch_pr(client, repo, pr)
+            fresh_comments = await _fetch_issue_comments(client, repo, pr)
             fresh_rounds = await dispatched_rounds(
-                client, repo, pr, pr_data, comments, authors, head_sha)
+                client, repo, pr, fresh_pr_data, fresh_comments, authors, head_sha)
         except (ValueError, lens_receipts.LensReceiptUnreadable, httpx.HTTPError) as exc:
             print(f"refusing to approve: review round count unknown: {exc}. Submitting nothing.")
             return 1

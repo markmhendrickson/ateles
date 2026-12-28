@@ -13,17 +13,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
 import approve_pr_as_app as approval  # noqa: E402
 import lens_receipts  # noqa: E402
+import swarm_dispatch  # noqa: E402
 
 _REAL_ROUND_GATE = f.check_round_gate
+_REAL_DISPATCHED_HEADS = lens_receipts.dispatched_heads
 
 HEAD = "a" * 40
 
 
 @pytest.fixture(autouse=True)
 def _no_real_github_for_prompts(monkeypatch):
-    """main() reads each lens prompt with the real `gh` unless a test says otherwise."""
+    """Keep prompt, round-history, and receipt reads local unless a test overrides them."""
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
+    async def operator(*args):
+        return "", "", "owner unavailable"
+
     monkeypatch.setattr(f, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "_repository_operator", operator)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {number: set() for number in numbers})
     monkeypatch.setattr(f.lens_receipts, "reserve", lambda key, meta: (
         "reserved", f.lens_receipts.Reservation(key, "token", meta)))
     monkeypatch.setattr(f.lens_receipts, "settle", lambda *args, **kwargs: True)
@@ -124,23 +152,99 @@ def test_unreadable_receipt_refuses_launcher(monkeypatch):
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", unreadable)
-    monkeypatch.setattr(f, "read_dispatched_heads",
-                        lambda repo, numbers: {7: {"1" * 40}})
     allowed, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)
     assert not allowed and "ledger unreadable" in reason
 
 
-def test_no_review_receipts_starts_first_round_without_remote_count(
-    monkeypatch, tmp_path
-):
-    monkeypatch.setattr(f, "read_dispatched_heads",
-                        lambda repo, numbers: {7: set()})
-    monkeypatch.setattr(approval, "_new_client",
-                        lambda: pytest.fail("empty receipt count needs no remote read"))
+def test_no_review_receipts_still_reads_remote_history(monkeypatch, tmp_path, capsys):
+    fetched = []
+
+    async def inline(call, *args):
+        return call(*args)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        fetched.append("pr")
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {number: set() for number in numbers})
     monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
     dispatch = Script(ok_env())
     code, _ = run(tmp_path, dispatch)
     assert code == 0 and len(dispatch.calls) == 1
+    assert fetched == ["pr"]
+    assert "round 1 of 3" in capsys.readouterr().out
+
+
+def test_replacement_without_own_receipts_inherits_three_rounds(monkeypatch, tmp_path, capsys):
+    async def inline(call, *args):
+        return call(*args)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(_client, _repo, number):
+        return {"head": {"sha": HEAD}, "body": "Replaces: #6" if number == 7 else ""}
+
+    prior_heads = [str(n) * 40 for n in range(1, 4)]
+
+    async def comments(_client, _repo, number):
+        if number == 7:
+            return []
+        return [
+            {"id": index, "user": {"login": "lens-account", "type": "User"},
+             "body": (swarm_dispatch.compose_lens_review_marker("pm", prior_head)
+                      + "\n**🤖 Pavo — Ateles swarm, pm review**\n**SIGNED_OFF**"),
+             "created_at": f"2026-10-27T10:0{index}:00Z"}
+            for index, prior_head in enumerate(prior_heads, 1)
+        ]
+
+    async def operator(*args):
+        return "", "", "owner unavailable"
+
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "_repository_operator", operator)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset({"lens-account"})})())
+    monkeypatch.setattr(lens_receipts, "dispatched_heads",
+                        lambda repo, numbers: {number: set() for number in numbers})
+    monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
+    dispatch = Script(ok_env())
+    code, _ = run(tmp_path, dispatch)
+    output = capsys.readouterr().out
+    assert code == 7 and dispatch.calls == []
+    assert "round 4 of 3" in output
+    assert all(head[:7] in output for head in prior_heads)
+    assert "split or cut scope" in output
 
 
 def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsys):
@@ -165,7 +269,6 @@ def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsy
         return {number: prior for number in numbers}
 
     monkeypatch.setattr(lens_receipts, "dispatched_heads", dispatched_heads)
-    monkeypatch.setattr(f, "read_dispatched_heads", dispatched_heads)
     monkeypatch.setattr(approval, "_new_client", Client)
     monkeypatch.setattr(approval, "_fetch_pr", pr_data)
     monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
@@ -185,6 +288,19 @@ def test_three_prior_receipt_rounds_refuse_launcher(monkeypatch, tmp_path, capsy
 def test_unreadable_round_receipts_refuse_launcher_before_dispatch(
     monkeypatch, tmp_path, capsys, failure
 ):
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def pr_data(*args):
+        return {"head": {"sha": HEAD}, "body": ""}
+
+    async def comments(*args):
+        return []
+
     class Ledger:
         def delivery_receipts(self):
             if failure == "read_error":
@@ -192,7 +308,14 @@ def test_unreadable_round_receipts_refuse_launcher_before_dispatch(
             return {f"lens:o/r#7@{HEAD}:pm": "malformed"}
 
     monkeypatch.setattr(lens_receipts, "_ledger", lambda ledger: Ledger())
-    monkeypatch.setattr(f, "read_dispatched_heads", lens_receipts.dispatched_heads)
+    monkeypatch.setattr(lens_receipts, "dispatched_heads", _REAL_DISPATCHED_HEADS)
+    monkeypatch.setattr(approval, "_new_client", Client)
+    monkeypatch.setattr(approval, "_fetch_pr", pr_data)
+    monkeypatch.setattr(approval, "_fetch_issue_comments", comments)
+    monkeypatch.setattr(approval, "lens_comment_authors_resolution",
+                        lambda: type("Resolution", (), {"complete": True,
+                                                         "partial": False,
+                                                         "authors": frozenset()})())
     monkeypatch.setattr(f, "check_round_gate", _REAL_ROUND_GATE)
     dispatch = Script(ok_env())
     code, _ = run(tmp_path, dispatch)
@@ -235,8 +358,6 @@ def test_launcher_uses_verified_operator_override(monkeypatch, override, allowed
                                                          "partial": False,
                                                          "authors": frozenset()})())
     monkeypatch.setattr(approval, "dispatched_rounds", rounds)
-    monkeypatch.setattr(f, "read_dispatched_heads",
-                        lambda repo, numbers: {7: {"1" * 40}})
     monkeypatch.setattr(approval, "_repository_operator", operator)
     monkeypatch.setattr(review_rounds, "operator_override", lambda *args: override)
     granted, reason = _REAL_ROUND_GATE("o/r", 7, HEAD)

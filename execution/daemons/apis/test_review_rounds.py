@@ -54,8 +54,17 @@ def test_three_dispatched_rounds_allowed_and_switch_uses_posted_only(monkeypatch
 
 def test_replacement_line_is_strict():
     assert rr.replaces_pr("Closes #1\nReplaces: #7\n") == 7
-    assert rr.replaces_pr("Replaces: #7\nReplaces: #8") is None
     assert rr.replaces_pr("quoted Replaces: #7") is None
+
+
+@pytest.mark.parametrize("body", [
+    "Replaces: #7\nReplaces: later",
+    "Replaces: #7\nReplaces: #8",
+    "Replaces: #7\nReplaces: #7",
+])
+def test_ambiguous_replacement_declaration_is_unknown(body):
+    with pytest.raises(ValueError, match="ambiguous replacement link"):
+        rr.replaces_pr(body)
 
 
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():

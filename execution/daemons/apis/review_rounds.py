@@ -37,10 +37,19 @@ _REPLACES = re.compile(r"Replaces: #([1-9][0-9]*)\Z")
 
 
 def replaces_pr(body: str) -> int | None:
-    """The single explicit replacement PR, or None for absent/ambiguous text."""
-    matches = [_REPLACES.fullmatch(line.strip()) for line in body.splitlines()]
-    numbers = [int(match.group(1)) for match in matches if match]
-    return numbers[0] if len(numbers) == 1 else None
+    """The single explicit replacement PR; reject unreadable declarations."""
+    if not isinstance(body, str):
+        raise ValueError("PR body is unreadable")
+    numbers: list[int] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not re.match(r"Replaces\b", stripped, re.IGNORECASE):
+            continue
+        match = _REPLACES.fullmatch(stripped)
+        if match is None or numbers:
+            raise ValueError("ambiguous replacement link")
+        numbers.append(int(match.group(1)))
+    return numbers[0] if numbers else None
 
 
 @dataclass(frozen=True)

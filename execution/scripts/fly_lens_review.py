@@ -187,12 +187,12 @@ def resolve_head(repo: str, pr: int) -> str:
 
 
 def read_dispatched_heads(repo: str, numbers: set[int]) -> dict[int, set[str]]:
-    """Read complete prior dispatch rounds from the receipt ledger."""
+    """Compatibility receipt reader for callers that inspect the ledger."""
     return lens_receipts.dispatched_heads(repo, numbers)
 
 
 def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
-    """Use the receipt count and approval tool's replacement-chain counter."""
+    """Use the approval tool's complete replacement-chain counter."""
     if str(APIS_DIR) not in sys.path:
         sys.path.insert(0, str(APIS_DIR))
     import approve_pr_as_app as approval  # noqa: PLC0415
@@ -200,10 +200,6 @@ def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
     import review_rounds  # noqa: PLC0415
 
     async def read() -> tuple[bool, str]:
-        receipts = await asyncio.to_thread(read_dispatched_heads, repo, {pr})
-        if not receipts[pr]:
-            first = review_rounds.dispatched_round_status({}, receipts, [pr], head)
-            return True, first.describe()
         async with approval._new_client() as client:
             data = await approval._fetch_pr(client, repo, pr)
             if not isinstance(data, dict) or not isinstance(data.get("head"), dict):
@@ -211,7 +207,7 @@ def check_round_gate(repo: str, pr: int, head: str) -> tuple[bool, str]:
             if data["head"].get("sha") != head:
                 raise ValueError("PR head moved before review round check")
             comments = await approval._fetch_issue_comments(client, repo, pr)
-            resolution = await asyncio.to_thread(approval.lens_comment_authors_resolution)
+            resolution = approval.lens_comment_authors_resolution()
             if not resolution.complete or getattr(resolution, "partial", False):
                 raise ValueError("lens comment identity resolution is incomplete")
             status = await approval.dispatched_rounds(

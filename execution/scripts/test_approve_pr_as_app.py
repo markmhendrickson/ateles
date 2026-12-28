@@ -5036,6 +5036,48 @@ class TestRoundCap:
             object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset(), HEAD)
         assert status.refused and status.round_number == 4
 
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7\nReplaces: later",
+        "Replaces: #7\nReplaces: #8",
+        None,
+        0,
+        [],
+    ])
+    async def test_unknown_replacement_history_refuses(self, monkeypatch, body):
+        async def inline(call, *args):
+            return call(*args)
+
+        monkeypatch.setattr(target.asyncio, "to_thread", inline)
+
+        async def former_pr(client, repo, number):
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        monkeypatch.setattr(target.lens_receipts, "dispatched_heads",
+                            lambda repo, numbers: {number: set() for number in numbers})
+        with pytest.raises(ValueError, match="body is unreadable|ambiguous replacement link"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
+
+    async def test_new_verdict_changes_pre_submission_round_count(self, monkeypatch, capsys):
+        async def inline(call, *args):
+            return call(*args)
+
+        monkeypatch.setattr(target.asyncio, "to_thread", inline)
+
+        comments = _all_clear_comments(ALL_FOUR)
+        late = _comment(1300, _lens_comment_body(
+            "pm", target.LENS_AGENTS["pm"], head=OLD_HEAD, verdict="REQUEST_CHANGES"))
+        code, client = await self._run(
+            monkeypatch, comments, comments_after_first_get=comments + [late])
+        assert code == 1 and client.posted == []
+        assert client.comment_get_count >= 2
+        assert "review dispatch history changed" in capsys.readouterr().out
+
     async def test_round_four_is_refused_even_when_every_lens_cleared(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
@@ -5665,7 +5707,7 @@ class TestRoundCapOverride:
         _install_app_mint(monkeypatch)
         assert await target.run(REPO, PR, ALL_FOUR, apply=True) == 1
         assert client.posted == [] and client.pr_get_count >= 3
-        assert "PR state changed before approval submission" in capsys.readouterr().out
+        assert "refusing to approve a head the panel did not clear" in capsys.readouterr().out
 
     async def test_new_lens_comment_at_approval_boundary_refuses(self, monkeypatch, capsys):
         comments = _all_clear_comments(ALL_FOUR)
