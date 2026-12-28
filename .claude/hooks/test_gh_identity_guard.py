@@ -119,6 +119,55 @@ REFUSE_CASES = (
     # on h.example the login is the operator's
     'R=h.example/o/r; GH_TOKEN="{BOT}" gh -R $R pr merge 1', 'export GH_REPO=h.example/o/r; GH_TOKEN="{BOT}" gh pr merge 1',
     'GH_TOKEN="{BOT}" gh pr merge https://h.example/o/r/pull/1',
+    'gh api -X PATCH repos/a/b/issues/1', "gh api graphql -f query='mutation { x }'",
+    'gh api repos/a/b/issues/1/comments -f body=x',
+    "gh api -H 'Accept: x' -XPUT repos/a/b/pulls/1/merge",
+    'gh api --method=POST https://api.github.com/repos/a/b/pulls',
+    'gh api -X POST repos/a/b/%70ulls',
+    'gh api /repos/{owner}/{repo}/issues -F title=x',
+    "gh api -X DELETE 'repos/a/b/issues/1/labels?x=1'",
+    'gh api graphql -F query=@/nope', 'gh api graphql --input -',
+    'gh api graphql -f query="$Q"',
+    "gh api graphql -f query='\n  mutation($a:ID!){ x }'",
+    "gh api graphql -f query='# note\nmutation { x }'",
+    "gh api graphql -f query=', mutation { x }'",
+    "gh api graphql -f query='query A { x }, mutation B { y }'",
+    'gh api graphql -f query="$A $B"', 'gh api graphql -f query="${Q} { x }"',
+    'gh api graphql -f query="$(cat a) $(cat b)"',
+    'gh api graphql -f query="query { x } $MORE"',
+    'gh api graphql --input body.json',
+    'bash -c \'gh api graphql -f query="\nmutation { x }"\'',
+    "gh api -H 'Accept: x' -X POST /repos/o/r/pulls",
+    'gh api --jq . -XPATCH https://api.example.test/repos/o/r/issues/4/labels?x=1',
+    'gh api -q . -t x --cache 1h --preview foo --method=DELETE repos/{owner}/{repo}/issues/4/lock',
+    'gh api repos/o/r/issues -fkey=value', 'gh api repos/o/r/pulls --raw-field=x=y',
+    'gh api repos/o/r/issues --input=missing.json',
+    "gh api graphql -f query='mutation Named { arbitraryMutation(input: {}) { id } }'",
+    'gh api graphql -f query=@missing.graphql',
+    'gh api --paginate --slurp -X DELETE repos/a/b/issues/comments/1',
+    'gh api graphql -f query="$(cat m.graphql)"',
+    'gh api graphql -f query="$(gh pr view 1)"',
+    "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { addPullRequestReview(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { createIssue(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { updateIssue(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { closeIssue(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { submitPullRequestReview(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { updatePullRequestReview(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { dismissPullRequestReview(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { addPullRequestReviewThread(input: {}) { clientMutationId } }'",
+    "gh api https://api.github.com/graphql -f query='mutation { x }'",
+    "gh api /graphql -f query='mutation { x }'", "gh api GraphQL/ -f query='mutation { x }'",
+    "gh api https://h.example/api/graphql -f query='mutation { x }'",
+    "gh api $E -f query='mutation { x }'", 'gh api -X PATCH "$URL"',
+    'gh api -X PATCH "$BASE/$N"',
+    'U=repos/o/r/pulls/4; gh api -X PATCH $U',
+    'U=repos/o/r; for U in repos/o/r/pulls/4; do gh api -X PATCH $U; done',
+    'gh api -p corsair -X PATCH repos/o/r/pulls/4', 'gh api -iX PATCH repos/o/r/pulls/4',
+    'gh api -iXPATCH repos/o/r/pulls/4', 'gh api -X=PATCH repos/o/r/pulls/4',
+    'gh api -if body=x repos/o/r/issues/4/comments',
+    'gh api -X GET -X PATCH repos/o/r/issues/4',
 )
 
 # With an agent as the active account, only the changed setting is a reason to refuse.
@@ -132,6 +181,7 @@ CHANGED_CASES = (
     'x=$(gh auth login --with-token < f); gh pr merge 1', "bash -c 'gh auth refresh'; gh pr merge 1", 'export GH_TOKEN="{BOT}"; gh auth switch; gh pr merge 1',
     'GH_CONFIG_DIR=/x; gh pr merge 1', 'set -a; GH_CONFIG_DIR=/x; gh pr merge 1', 'GITHUB_TOKEN=tok-swarm-bot GH_HOST=h.example gh pr merge 1',
     'GH_TOKEN="{BOT}" sudo gh pr merge 1', 'export GH_TOKEN="{BOT}"; env -i gh pr merge 1', 'gh pr merge 1 && gh auth login',
+    'GH_CONFIG_DIR=x gh api -X PATCH repos/o/r/issues/4',
 )
 
 ALLOW_CASES = (
@@ -166,7 +216,20 @@ ALLOW_CASES = (
     'GH_REPO=o/r GH_TOKEN="{BOT}" gh pr merge 1', 'HOMES=/x GH_TOKEN="{BOT}" gh pr merge 1', 'export HOME=/x; gh pr view 1', 'set -a; GH_TOKEN="{BOT}"; gh pr merge 1',
     'set -ea; GH_TOKEN="{BOT}"; ( gh pr merge 1 )', 'set -a; ( T=1; GH_TOKEN="{BOT}"; gh pr merge 1 )',
     'R=h.example/o/r; for R in a/b; do GH_TOKEN="{BOT}" gh -R $R pr merge 1; done', 'set -o allexport; GH_TOKEN="{BOT}"; gh pr merge 1',
-    'gh api -X PATCH repos/a/b/issues/1', "gh api graphql -f query='mutation { x }'",
+    'gh api -X POST repos/a/b/merges -f base=main', 'gh api repos/a/b/pulls/1',
+    "gh api repos/a/b/issues --paginate -q '.[].title'", 'gh api -X GET search/issues -f q=x',
+    "gh api graphql -f query='query { viewer { login } }'",
+    'gh api graphql -f query=\'query { field(arg: "mutation") }\'',
+    'gh api graphql -F n=5 -f query=\'query($n:Int!){ repository(owner:"a",name:"b"){ pullRequest(number:$n){ id } } }\'',
+    'gh api repos/o/r/issues -X HEAD',
+    'gh api graphql -f query=\'\nquery($n:Int!) {\n  x(n: $n) { id }\n}\n\' -F n="$N"',
+    'gh api graphql -f query="query { x(id: $ID) { id } }"',
+    'gh api -X=GET repos/o/r/pulls/4',
+    'gh api -i repos/o/r/pulls/4', 'gh api -X PUT repos/o/r/topics',
+    'R=repos/o/r/labels; gh api -X PATCH $R/1',
+    'R=repos/o/r; gh api -X PATCH "${R}/labels/1" --input f',
+    'gh api "$URL"', "gh api https://api.github.com/graphql -f query='query { x }'",
+    'gh api -X PATCH -X GET repos/o/r/issues/4',
 )
 
 
@@ -178,6 +241,75 @@ def test_full_table_refuses(command, fake_gh):
 @pytest.mark.parametrize("command", ALLOW_CASES)
 def test_full_table_allows(command, fake_gh):
     assert run(command, fake_gh)[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    'gh api -X PATCH repos/a/b/issues/1',
+    'gh api repos/a/b/issues/1/comments -f body=x',
+    "gh api graphql -f query='mutation { x }'",
+    'gh api graphql -f query=@missing.graphql',
+    'N=4; gh api -X PATCH repos/a/b/issues/$N',
+))
+def test_api_write_allows_agent_login(command, fake_gh):
+    assert run(command, fake_gh, token="tok-swarm-bot")[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    'gh api -X PATCH "$URL"',
+    'gh api -X DELETE "$URL"',
+    "gh api -X PATCH \"$URL\" -f query='{ viewer { login } }'",
+    "gh api -X PUT $U -f query='query { x }'",
+    "gh api $U -f query='query { x }'",
+    "gh api \"$URL\" -f query='query { x }' -f title=x",
+    'gh api "$(printf %s "$URL")" -X PATCH',
+))
+def test_api_write_to_an_address_that_cannot_be_read_is_refused_even_for_the_agent_login(command, fake_gh):
+    code, output = run(command, fake_gh, token="tok-swarm-bot")
+    assert code == 2 and "cannot be resolved to a host" in output
+
+
+def test_api_write_to_an_address_with_an_explicit_host_option_is_still_checked_normally(fake_gh):
+    assert run('gh api -X PATCH "$URL" --hostname github.com', fake_gh, token="tok-swarm-bot")[0] == 0
+
+
+@pytest.mark.parametrize("options", ({"operator": ""}, {"token": "unknown-token"}))
+def test_api_write_refuses_unresolved_identity(options, fake_gh):
+    code, output = run('gh api -X PATCH repos/o/r/issues/4', fake_gh, **options)
+    assert code == 2 and "gh api write" in output
+
+
+@pytest.mark.parametrize("document, refused", (("mutation { x }", True), ("query { x }", False)))
+def test_graphql_document_from_file(document, refused, tmp_path, fake_gh):
+    source = tmp_path / "document.graphql"
+    source.write_text(document)
+    assert (run(f"gh api graphql -f query=@{source}", fake_gh)[0] == 2) is refused
+
+
+def test_graphql_oversize_document_refused(tmp_path, fake_gh):
+    source = tmp_path / "large.graphql"
+    source.write_text("query { x }" + " " * (1024 * 1024))
+    assert run(f"gh api graphql -f query=@{source}", fake_gh)[0] == 2
+
+
+@pytest.mark.parametrize("command", (
+    'gh api --hostname h.example -X PATCH repos/o/r/issues/4',
+    'gh api -X PATCH https://h.example/repos/o/r/issues/4',
+))
+def test_api_write_checks_the_destination_host(command, fake_gh):
+    assert run(command, fake_gh, token="tok-swarm-bot")[0] == 2
+
+
+@pytest.mark.parametrize("command, host", (
+    ('gh api -X PATCH https://api.github.com/repos/o/r/issues/4', None),
+    ('gh api -X PATCH https://h.example/repos/o/r/issues/4', 'h.example'),
+    ('gh api --hostname x.example -X PATCH https://h.example/repos/o/r/issues/4', 'x.example'),
+))
+def test_api_identity_uses_the_selected_host(command, host, monkeypatch):
+    guard = _load_guard()
+    seen = []
+    monkeypatch.setattr(guard.subprocess, "run", lambda args, **k: seen.append(args) or subprocess.CompletedProcess(args, 0, "swarm-bot", ""))
+    assert guard._identity(command.split(), {}, guard.Substitutions()) == ("swarm-bot", "")
+    assert seen == [["gh", "api", *(["--hostname", host] if host else []), "user", "--jq", ".login"]]
 
 
 @pytest.mark.parametrize("piece, count, tail", (
@@ -265,7 +397,9 @@ def test_empty_inline_token_refuses_other_mutations(command, fake_gh):
     ("gh -Ro/r pr merge 4", True), ("gh issue close 4", True), ('g"h" p"r" merge 4', True), ("'gh' 'issue' close 4", True),
     ("g\\h pr merge 4", True), ("gh p\\\nr merge 4", True), ("g\\\nh issue close 4", True), ("$'\\x67h' pr merge 4", True),
     ("x=$(/usr/bin/gh pr merge 4", True), ("bash -c \"gh pr merge 4", True), ("GH_TOKEN=x\tgh\tpr\tmerge 4", True),
-    ("git status", False), ("gh run list", False), ("gh api repos/o/r/issues/4 -X PATCH", False), ("echo high priority", False), ("echo pr", False),
+    ("git status", False), ("gh run list", False), ("gh api repos/o/r/issues/4 -X PATCH", True),
+    ('g"h" a"pi" repos/o/r/issues/4 -X PATCH', True), ('g\\h a\\pi repos/o/r/issues/4 -X PATCH', True),
+    ("echo high priority", False), ("echo pr", False),
 ))
 def test_an_internal_error_refuses_only_a_covered_call(command, refused, monkeypatch, capsys):
     guard = _load_guard()
@@ -275,7 +409,8 @@ def test_an_internal_error_refuses_only_a_covered_call(command, refused, monkeyp
     shown = capsys.readouterr()
     if refused:
         answer = json.loads(shown.out)["hookSpecificOutput"]
-        assert answer["permissionDecision"] == "deny" and "gh pr/issue call" in answer["permissionDecisionReason"]
+        action = "gh api write" if "api" in command.replace('"', '').replace('\\', '') else "gh pr/issue call"
+        assert answer["permissionDecision"] == "deny" and action in answer["permissionDecisionReason"]
     else:
         assert shown.out == "" and "internal error: RuntimeError" in shown.err
 

@@ -4,23 +4,28 @@ Repo-scoped Claude Code hooks, registered in `../settings.json`.
 
 ## `gh_identity_guard.py` (PreToolUse)
 
-Checks Bash command text for `gh pr` and `gh issue` calls. It allows the short
-list of read actions and refuses every other one when the GitHub login it would
+Checks Bash command text for `gh pr`, `gh issue`, and covered `gh api` writes.
+It allows the short list of read actions and refuses covered writes when the login it would
 use is the operator's, cannot be read, or cannot be compared with the default
 operator profile. It also refuses when the same command changes which account or
 settings `gh` uses (`gh auth switch`, `GH_CONFIG_DIR`, `GH_HOST`, `HOME`, `sudo`
 and the like), because the check cannot follow that. An empty inline token is
-refused, on release and `gh api` writes too. Other `gh api` writes are not
-covered yet. Use a verified swarm token, for example
+refused, on release and `gh api` writes too. Covered API writes are REST calls
+with a non-GET/HEAD method and a `pulls` or `issues` path segment, GraphQL
+mutations, and calls whose address or GraphQL document cannot be read here and
+could be such a write. REST writes to other paths, including repository labels,
+topics, releases, and branch merges, are outside this identity check. Use a verified swarm token, for example
 `GH_TOKEN="$(gh auth token --user <agent-login>)" <the same command>`.
 
 The operator login comes from `APIS_OPERATOR_LOGIN` or a complete default
 `operator_profile` read; a successful read is cached for 24 hours in hook
 state. The hook stops mistakes, not a command built to get past it: it judges
-command text only. Direct HTTP, scripts that call `gh`, `gh` aliases and extensions, text that exists only at run time (variables,
-wildcards, braces, sourced files), a host taken from the checkout's remote and commands on other machines are outside its
-scope. If the hook itself fails, it refuses text that names `gh` and then `pr` or
-`issue`, and allows everything else.
+command text only. It conservatively treats unknown API addresses and GraphQL
+documents as writes. Direct HTTP, scripts that call `gh`, `gh` aliases and
+extensions, wildcards, braces, sourced files, a host taken from the checkout's
+remote, and commands on other machines are outside its scope. If the hook
+itself fails, it refuses text that names `gh` and then `pr`,
+`issue`, or `api`, and allows everything else.
 
 ## `ateles-session-start.sh` (SessionStart)
 

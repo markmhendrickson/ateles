@@ -3,14 +3,15 @@
 
 This stops mistakes, not a command built to get past it. It judges command text
 as the shell would read it, quotes and joined lines included. It does not see
-programs and scripts that call gh, gh aliases and extensions, direct HTTP, other
-machines, or text that exists only at run time: variables, wildcards, braces,
-sourced files. A host that gh takes from the checkout's remote is not seen either.
+programs and scripts that call gh, gh aliases and extensions, direct HTTP, or
+other machines. Unknown API addresses and GraphQL documents are judged as writes;
+other run-time text such as wildcards, braces, and sourced files is not resolved.
+A host that gh takes from the checkout's remote is not seen either.
 An assignment is taken as made even when a condition, a function or a loop in a
 pipe holds it. When the login, the operator or the command itself cannot be read,
 or the command changes which account or settings gh uses, a covered write is refused.
 
-`gh api` writes are not covered, except with an empty inline token.
+`gh api` writes to pull requests and issues, and GraphQL mutations, are covered.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -156,6 +158,48 @@ def _api_method(args: list[str]) -> str:
     return method or ("POST" if body else "GET")
 
 
+def _api_address(args: list[str]) -> str:
+    return next((value for option, value in _options(args, API_FLAGS) if not option), "")
+
+
+def _may_mutate(document: str) -> bool:
+    """Whether a GraphQL document mutates, or its operation cannot be read here."""
+    document = document.removeprefix("query=")
+    if document.startswith("@"):
+        try:
+            source = Path(document[1:])
+            with source.open("rb") as stream:
+                data = stream.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024:
+                return True
+            document = data.decode("utf-8")
+        except (OSError, UnicodeError):
+            return True
+    code = re.sub(r'""".*?"""|"(?:\\.|[^"\\])*"|#[^\n]*', " ", document, flags=re.S)
+    return document in {"", "-"} or bool(re.search(
+        r"(?:\A|\})[\s,\ufeff]*(?:mutation\b|\$|\ue000|__GH_SUB_)", code, re.I))
+
+
+def _api_write(args: list[str]) -> bool:
+    address = _api_address(args)
+    path = urllib.parse.urlsplit(address).path.split("?", 1)[0]
+    parts = [urllib.parse.unquote(part).casefold() for part in path.strip("/").split("/")]
+    graphql = parts in (["graphql"], ["api", "graphql"])
+    options = list(_options(args, API_FLAGS))
+    query = next((value for option, value in options
+                  if option in {"-f", "-F", "--field", "--raw-field"} and value.startswith("query=")), None)
+    unknown_address = not address or any(mark in address for mark in ("$", "\ue000", "__GH_SUB_"))
+    # An address nobody can read is never taken for GraphQL: fields imply a POST to it, and a
+    # harmless-looking query field must not decide for a REST write to an issues path.
+    if graphql:
+        if any(option == "--input" for option, _ in options):
+            return True
+        return _may_mutate(query or "")
+    if _api_method(args) in {"GET", "HEAD"}:
+        return False
+    return any(part in {"pulls", "issues"} for part in parts) or unknown_address
+
+
 def _parse(words: list[str]) -> tuple[list[str], dict[str, str]]:
     """The words of a gh pr or issue call that are no options, and its options."""
     names = [word for option, word in _options(words, FLAGS) if not option]
@@ -168,15 +212,32 @@ def _gh_action(words: list[str]) -> str | None:
     if not words or Path(words[0]).name != "gh":
         return None
     names, options = _parse(words)
+    if len(names) >= 2 and names[1] == "api" and "--help" not in options:
+        return "gh api write" if _api_write(words[words.index("api") + 1:]) else None
     if len(names) < 2 or names[1] not in READS or "--help" in options:
         return None
     action = names[2] if len(names) > 2 else "command"
     return None if action in READS[names[1]] else f"gh {names[1]} {action}"
 
 
-def _host(words: list[str], default_repo: str) -> str | None:
-    """The host a gh pr or issue call names: an option, a repository, or the address of the item."""
+def _api_host_unreadable(words: list[str]) -> bool:
+    """True for a gh api call whose address may be a full URL on another host: it
+    starts with something the guard cannot read (a variable or a substitution) and
+    no --hostname names the host."""
     names, options = _parse(words)
+    if len(names) < 2 or names[1] != "api" or options.get("--hostname"):
+        return False
+    address = _api_address(words[words.index("api") + 1:])
+    return not address or address.startswith(("$", "\ue000", "__GH_SUB_"))
+
+
+def _host(words: list[str], default_repo: str) -> str | None:
+    """The host a gh call names: an option, a URL, a repository, or an item."""
+    names, options = _parse(words)
+    if len(names) >= 2 and names[1] == "api":
+        address = _api_address(words[words.index("api") + 1:])
+        url_host = urllib.parse.urlsplit(address).hostname if "://" in address else None
+        return options.get("--hostname") or (None if url_host == "api.github.com" else url_host)
     item = next((name for name in names if re.match(r"https?://[^/]+/[^/]+/[^/]+/(?:pull|issues)/\d", name)), "")
     # an address, or [host/]owner/name, or git@host:owner/name
     repo = re.sub(r"\A(?:\w+://)?(?:[^/@]*@)?", "", item or options.get("--repo") or default_repo)
@@ -643,6 +704,8 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
 def _identity(words: list[str], exported: dict[str, str | None] | None, found: Substitutions) -> tuple[str, str]:
     if exported is None or found.account_changed:
         return "", SETTINGS_CHANGED
+    if _api_host_unreadable(words):
+        return "", "the API address cannot be resolved to a host, so the login cannot be checked against it"
     host = _host(words, exported.get("GH_REPO", os.environ.get("GH_REPO")) or "")
     env = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
@@ -690,9 +753,10 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         text = _plain(command)
         gh = re.search(r"\bgh\b", text)
-        # The escapes in $'...' can spell gh, so there every pr or issue counts.
-        if (gh or "$'" in command) and re.search(r"\b(?:pr|issue)\b", text[gh.end() if gh else 0:]):
-            return _deny("the login could not be read", "gh pr/issue call")
+        # The escapes in $'...' can spell gh, so there every pr, issue or api counts.
+        call = re.search(r"\b(?:pr|issue|api)\b", text[gh.end() if gh else 0:]) if gh or "$'" in command else None
+        if call:
+            return _deny("the login could not be read", "gh api write" if call.group() == "api" else "gh pr/issue call")
         print(f"[gh-identity-guard] internal error: {type(exc).__name__}", file=sys.stderr)
         return 0
     return _deny(*violation) if violation else 0
