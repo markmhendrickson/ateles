@@ -992,6 +992,28 @@ def note_pending(path: Path, key: str, *, ended_at: float | None = None) -> None
         raise JournalError("pending session did not persist")
 
 
+def note_off_series(path: Path, key: str, calendar_id: str, *, ended_at: float) -> None:
+    """Keep a named event visible to ticks after its normal calendar window."""
+    data = load(path)
+    existing = data["sessions"].get(key)
+    if existing is not None:
+        if (not isinstance(existing, dict)
+                or existing.get("state") != SESSION_PENDING
+                or existing.get("off_series_calendar_id") != calendar_id):
+            raise JournalError("off-series session conflicts with existing journal state")
+        return
+    data["sessions"][key] = {
+        "state": SESSION_PENDING,
+        "first_seen": time.time(),
+        "ended_at": ended_at,
+        "off_series_calendar_id": calendar_id,
+    }
+    _write(path, data)
+    saved = load(path)["sessions"].get(key)
+    if saved != data["sessions"][key]:
+        raise JournalError("off-series session did not persist")
+
+
 def set_session_state(path: Path, key: str, state: str) -> None:
     """Move a session to a new state and read it back."""
     data = load(path)

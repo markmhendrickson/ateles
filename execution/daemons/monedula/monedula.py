@@ -10,6 +10,7 @@ sends a Telegram confirmation.
 
 Usage:
   python3 monedula.py
+  python3 monedula.py raise-off-series <profile-id> <event-id>
 """
 
 from __future__ import annotations
@@ -1884,6 +1885,10 @@ def _apply_session_journal(triggered: list[tuple], *, reconcile: bool) -> list[t
                     current = payment_journal.load(jpath)
                     if payment_journal.session_state(current, key) != payment_journal.SESSION_PENDING:
                         continue
+                    if current["sessions"][key].get("off_series_calendar_id") is not None:
+                        # The named event may have left the rolling window or
+                        # its approval write may still need a safe retry.
+                        continue
                     wise_rows = [entry for entry in current["obligations"].values()
                                  if entry.get("session_key") == key]
                     if wise_rows:
@@ -2424,6 +2429,15 @@ def main() -> bool:
         matches = handler.matches(events)
         if matches:
             triggered.append((handler, matches))
+
+    # A named approval persists its calendar id in the existing journal. Read
+    # the event again and let the ordinary consent/payment path consume it.
+    try:
+        from off_series import append_pending
+        append_pending(triggered, all_handlers, calendar_ok=calendar_fetch_ok)
+    except Exception as exc:
+        log.error("off-series approval could not be read: %s", type(exc).__name__)
+        return False
 
     # Raise-once: drop sessions already resolved, and persist the rest as
     # pending BEFORE any consent request, so a later tick that cannot see
@@ -3132,5 +3146,29 @@ def run_entrypoint() -> int:
         return 1
 
 
+def named_approval_cli(argv: list[str]) -> int:
+    """The explicit approval-only command; argument errors never run a tick."""
+    import argparse
+    from off_series import OffSeriesError, raise_named_approval
+    import payment_approval
+    import payment_journal
+
+    parser = argparse.ArgumentParser(description="Raise one named calendar approval")
+    parser.add_argument("command", choices=["raise-off-series"])
+    parser.add_argument("profile_id")
+    parser.add_argument("event_id")
+    args = parser.parse_args(argv)
+    try:
+        record_id, status = raise_named_approval(args.profile_id, args.event_id)
+    except (OffSeriesError, payment_approval.ApprovalError,
+            payment_journal.JournalError) as exc:
+        print(f"approval refused: {exc}", file=sys.stderr)
+        return 1
+    print(f"{record_id} {status}")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(named_approval_cli(sys.argv[1:]))
     sys.exit(run_entrypoint())

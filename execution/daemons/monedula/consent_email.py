@@ -46,7 +46,7 @@ from lib.approval.email_channel import (
 from lib.approval.tokens import subject_marker, token_for
 
 import payment_journal
-from handler_base import event_matches_profile
+from handler_base import event_matches_profile, title_matches_profile
 from wise_hold_message import hold_text
 
 log = logging.getLogger(__name__)
@@ -407,7 +407,9 @@ def build_pending_items(
             match_list = [
                 m for m in match_list
                 if isinstance(m, dict) and isinstance(m.get("event"), dict)
-                and event_matches_profile(profile, m["event"])
+                and (event_matches_profile(profile, m["event"])
+                     or (m.get("_off_series_approval") is True
+                         and title_matches_profile(profile, m["event"])))
             ]
         multi = len(match_list) > 1
         for idx, match in enumerate(match_list):

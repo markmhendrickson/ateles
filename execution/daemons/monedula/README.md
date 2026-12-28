@@ -176,9 +176,36 @@ method;
 - **Series mismatch notice:** if a series-bound profile sees a keyword-matching
   event outside its configured series, Monedula sends one WARN notice per
   profile and calendar date through the existing notifier. The notice gives
-  the count and date without event titles or identifiers. No payment approval
-  is raised for those events. If one should be paid, check the profile's
-  configured series id before the next tick.
+  the count and date without event titles or identifiers. The daemon does not
+  raise an approval from the notice. For a named class that should be paid, use
+  the explicit route below; the profile's series binding stays unchanged.
+
+### Named off-series calendar approval
+
+Run from the Monedula package with an active payment profile entity id and the
+exact calendar event id:
+
+```sh
+python3 monedula.py raise-off-series ent_synthetic_profile synthetic-event-123
+```
+
+The command prints the approval record id and `awaiting_operator` status. It
+does not pay or contact the payee. The operator answers through the existing
+signed `payment_approval` resolution route. A later Monedula tick re-reads the
+named event, verifies the bound payment terms, and uses the ordinary payment
+handler and journal to execute an approved payment once.
+
+The event must exist on exactly one readable calendar, have started and ended,
+not be cancelled, and match the profile's title keywords. Its series may differ
+from the profile's configured series. The command requires the
+`payment_approval` consent channel and refuses an unreadable calendar,
+an ambiguous or missing event, an invalid event, an unresolved payee, or a Wise
+profile with a nonempty payment reference. It also refuses if an approval for
+the same handler, payee and session date is awaiting, approved or paid, printing
+the blocking approval id. A refusal before a journal or approval write changes
+nothing. If approval storage fails after the event was journaled, retry the same
+command; the daemon holds the event until its approval record is readable.
+
 - **Unbound title keywords:** profiles without a calendar series id must use one
   single-word alphabetic keyword per `calendar_keywords` entry. Their timed
   events match only plain titles containing a keyword and optional neutral
