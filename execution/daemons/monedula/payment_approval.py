@@ -333,6 +333,7 @@ def blocking_same_payee_day(handler: str, session_date: str) -> str | None:
     offset = 0
     total = None
     seen: set[str] = set()
+    blocker: str | None = None
     while True:
         data = _request("POST", "/entities/query", {
             "entity_type": ENTITY_TYPE,
@@ -369,11 +370,12 @@ def blocking_same_payee_day(handler: str, session_date: str) -> str | None:
                     }):
                 raise ApprovalError("same-payee approval listing has a malformed row")
             seen.add(entity_id)
-            if snap["status"] in {STATUS_AWAITING, STATUS_APPROVED, "paid"}:
-                return entity_id
+            if blocker is None and snap["status"] in {
+                    STATUS_AWAITING, STATUS_APPROVED, "paid"}:
+                blocker = entity_id
         offset += len(rows)
         if offset == total:
-            return None
+            return blocker
         if not rows or offset > 10000:
             raise ApprovalError("same-payee approval listing is incomplete")
 

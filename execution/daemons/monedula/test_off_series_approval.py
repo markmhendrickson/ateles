@@ -26,6 +26,7 @@ from test_session_payments import _World  # noqa: E402
 
 EVENT = {
     "id": "synthetic-off-series-event",
+    "status": "confirmed",
     "summary": "Synthetic class",
     "recurringEventId": "another-series",
     "start": {"dateTime": "2026-12-28T10:00:00+01:00"},
@@ -171,8 +172,14 @@ def test_paid_journal_still_blocks_if_approval_was_later_rejected(route, monkeyp
 
 @pytest.mark.parametrize("change, message", [
     ({"summary": "Different lesson"}, "does not match"),
-    ({"status": "cancelled"}, "cancelled"),
+    ({"status": "cancelled"}, "not confirmed"),
+    ({"status": "tentative"}, "not confirmed"),
+    ({"status": "unexpected"}, "not confirmed"),
+    ({"status": None}, "not confirmed"),
     ({"start": {"dateTime": "2026-12-29T10:00:00+01:00"}}, "has not started"),
+    ({"start": {"dateTime": "2026-12-28T10:00:00+01:00"},
+      "end": {"dateTime": "2026-12-28T14:00:00+01:00"}}, "has not ended"),
+    ({"end": None}, "has not ended"),
 ])
 def test_invalid_event_writes_nothing(route, monkeypatch, change, message):
     _handler, neo = route
@@ -280,7 +287,8 @@ def test_calendar_id_read_distinguishes_not_found_from_failed_read(monkeypatch):
     def get(cmd, **kwargs):
         calendar_id = json.loads(cmd[-1])["calendarId"]
         if calendar_id == "first":
-            return subprocess.CompletedProcess(cmd, 1, "", "404 NOT_FOUND")
+            return subprocess.CompletedProcess(
+                cmd, 1, "", json.dumps({"error": {"code": 404, "status": "NOT_FOUND"}}))
         return subprocess.CompletedProcess(cmd, 0, json.dumps(EVENT), "")
 
     monkeypatch.setattr(off_series.subprocess, "run", get)
@@ -293,6 +301,123 @@ def test_calendar_id_read_distinguishes_not_found_from_failed_read(monkeypatch):
     monkeypatch.setattr(off_series.subprocess, "run", failed)
     with pytest.raises(off_series.OffSeriesError, match="read failed"):
         REAL_CALENDAR_EVENT(EVENT["id"])
+
+
+def test_unknown_calendar_read_refuses_before_approval(route, monkeypatch):
+    _handler, neo = route
+    monkeypatch.setattr(off_series.shutil, "which", lambda name: "/bin/gws")
+    monkeypatch.setattr(monedula, "_gws_pages", lambda *a, **k: [
+        {"id": "first"}, {"id": "second"}
+    ])
+    monkeypatch.setattr(off_series, "_calendar_event", REAL_CALENDAR_EVENT)
+    for stdout, stderr in [
+        ("", "calendar unavailable"),
+        (json.dumps({"error": {"code": 503, "status": "UNAVAILABLE"}}), "404 NOT_FOUND"),
+    ]:
+        def get(cmd, **kwargs):
+            if json.loads(cmd[-1])["calendarId"] == "first":
+                return subprocess.CompletedProcess(cmd, 1, stdout, stderr)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(EVENT), "")
+
+        monkeypatch.setattr(off_series.subprocess, "run", get)
+        with pytest.raises(off_series.OffSeriesError, match="read failed"):
+            off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+        assert neo.writes == 0
+
+
+def test_same_event_on_two_calendars_is_ambiguous(route, monkeypatch):
+    _handler, neo = route
+    monkeypatch.setattr(off_series.shutil, "which", lambda name: "/bin/gws")
+    monkeypatch.setattr(monedula, "_gws_pages", lambda *a, **k: [
+        {"id": "first"}, {"id": "second"}
+    ])
+    monkeypatch.setattr(off_series, "_calendar_event", REAL_CALENDAR_EVENT)
+    monkeypatch.setattr(off_series.subprocess, "run", lambda cmd, **kwargs:
+                        subprocess.CompletedProcess(cmd, 0, json.dumps(EVENT), ""))
+    with pytest.raises(off_series.OffSeriesError, match="ambiguous"):
+        off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    assert neo.writes == 0
+
+
+def test_unrecognised_event_status_is_not_appended(route, monkeypatch):
+    handler, neo = route
+    off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    neo.writes = 0
+    event = {**EVENT, "status": "unexpected"}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (event, "primary"))
+    triggered = []
+    off_series.append_pending(triggered, [handler], calendar_ok=True)
+    assert triggered == []
+    assert neo.writes == 0
+
+
+def _approval_row(entity_id, *, status="awaiting_operator", handler="synthetic",
+                  session_date="2026-12-28"):
+    return {"entity_id": entity_id, "snapshot": {
+        "handler": handler, "session_date": session_date,
+        "payee_display_name": "Synthetic class", "status": status,
+    }}
+
+
+@pytest.mark.parametrize("rows, total, has_more, message", [
+    ([_approval_row("a", status="unexpected")], 1, None, "malformed"),
+    ([None], 1, None, "malformed"),
+    ([_approval_row("a", handler="other")], 1, None, "malformed"),
+    ([_approval_row("a", session_date="2026-12-27")], 1, None, "malformed"),
+    ([_approval_row("a")], 1, True, "inconsistent paging"),
+])
+def test_same_payee_listing_refuses_bad_rows_and_paging(
+        route, monkeypatch, rows, total, has_more, message):
+    _handler, neo = route
+    def request(method, path, body=None):
+        data = {"entities": rows, "total": total}
+        if has_more is not None:
+            data["has_more"] = has_more
+        return data
+    monkeypatch.setattr(payment_approval, "_request", request)
+    with pytest.raises(payment_approval.ApprovalError, match=message):
+        payment_approval.blocking_same_payee_day("synthetic", "2026-12-28")
+    assert neo.writes == 0
+
+
+@pytest.mark.parametrize("later_row", [
+    _approval_row("first"),
+    _approval_row("second", status="unexpected"),
+])
+def test_same_payee_listing_validates_every_page_after_blocker(
+        route, monkeypatch, later_row):
+    _handler, neo = route
+    first_page = [_approval_row("first")] + [
+        _approval_row(f"other-{n}", status="rejected") for n in range(99)
+    ]
+    calls = []
+    def request(method, path, body=None):
+        calls.append((body["limit"], body["offset"]))
+        return {"entities": first_page if body["offset"] == 0 else [later_row],
+                "total": 101, "has_more": body["offset"] == 0}
+    monkeypatch.setattr(payment_approval, "_request", request)
+    with pytest.raises(payment_approval.ApprovalError, match="malformed"):
+        payment_approval.blocking_same_payee_day("synthetic", "2026-12-28")
+    assert calls == [(100, 0), (100, 100)]
+    assert neo.writes == 0
+
+
+def test_same_payee_blocker_on_second_page(route, monkeypatch):
+    _handler, neo = route
+    first_page = [_approval_row(f"rejected-{n}", status="rejected")
+                  for n in range(100)]
+    calls = []
+    def request(method, path, body=None):
+        calls.append((body["limit"], body["offset"]))
+        return {"entities": first_page if body["offset"] == 0 else
+                [_approval_row("page-two")], "total": 101,
+                "has_more": body["offset"] == 0}
+    monkeypatch.setattr(payment_approval, "_request", request)
+    assert payment_approval.blocking_same_payee_day(
+        "synthetic", "2026-12-28") == "page-two"
+    assert calls == [(100, 0), (100, 100)]
+    assert neo.writes == 0
 
 
 def test_signed_named_approval_executes_once_in_daemon(monkeypatch, tmp_path):

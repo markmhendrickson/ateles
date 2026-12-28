@@ -47,7 +47,18 @@ def _calendar_event(event_id: str, calendar_id: str | None = None) -> tuple[dict
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise OffSeriesError(f"calendar read failed: {type(exc).__name__}") from exc
         if result.returncode:
-            if "404" in result.stderr or "NOT_FOUND" in result.stderr:
+            not_found = False
+            for output in (result.stdout, result.stderr):
+                try:
+                    payload = json.loads(output)
+                except (TypeError, ValueError):
+                    continue
+                error = payload.get("error") if isinstance(payload, dict) else None
+                if (isinstance(error, dict) and type(error.get("code")) is int
+                        and error["code"] == 404
+                        and error.get("status") == "NOT_FOUND"):
+                    not_found = True
+            if not_found:
                 continue
             raise OffSeriesError("calendar event read failed")
         try:
@@ -67,8 +78,8 @@ def _calendar_event(event_id: str, calendar_id: str | None = None) -> tuple[dict
 def _validated_event(handler: Any, event: dict) -> tuple[str, float]:
     import monedula
 
-    if event.get("status") == "cancelled":
-        raise OffSeriesError("calendar event is cancelled")
+    if event.get("status") != "confirmed":
+        raise OffSeriesError("calendar event status is not confirmed")
     if not title_matches_profile(handler.profile, event):
         raise OffSeriesError("calendar event does not match profile keywords")
     start = event.get("start")
