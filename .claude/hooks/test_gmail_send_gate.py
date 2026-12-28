@@ -156,20 +156,21 @@ def test_main_block_cases_and_comment_apostrophe():
 
 
 def test_long_commands_and_large_scripts_are_checked_quickly(tmp_path):
+    # Each takes about a second on a slow machine. A pattern that scales badly takes minutes.
     megabyte, words = 1024 * 1024 - 100, f"{U} drafts "
     delete = '\nprint(gws("gmail", "users", "drafts", "delete", id="synthetic"))'
-    for source, expected, limit in (
-        (words * 50000, 0, 1.0), ("print('ordinary')\n" * 60000, 0, 1.0), ((" " * 300 + "#'\n") * 3400, 0, 1.0), ((" " * 300 + "\n") * 3400, 0, 1.0),
-        ('"""' + "x" * (megabyte - 6) + '"""', 2, 2.0), ('"""x\n' * 220000, 2, 2.0),
+    for source, expected in (
+        (words * 50000, 0), ("print('ordinary')\n" * 60000, 0), ((" " * 300 + "#'\n") * 3400, 0), ((" " * 300 + "\n") * 3400, 0),
+        ('"""' + "x" * (megabyte - 6) + '"""', 2), ('"""x\n' * 220000, 2),
     ):
         (tmp_path / "action.py").write_text(source[:megabyte] + (delete if expected else ""))
         started = time.monotonic()
         assert run("python3 action.py", cwd=tmp_path) == expected
-        assert time.monotonic() - started < limit
+        assert time.monotonic() - started < 5
     for command in (words * 105, (words * 50000)[:megabyte]):
         started = time.monotonic()
         assert run(command) == 0
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < 5
 
 
 def _main_refuses(command):
