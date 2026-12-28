@@ -461,7 +461,8 @@ def _brief(index, status="awaiting_operator"):
 
 
 @pytest.mark.parametrize("fault", ["task_unreadable", "task_status_missing", "task_status_not_text",
-                                   "brief_status_missing", "brief_status_other", "due_date_malformed",
+                                   "task_status_unrecognized", "brief_status_missing",
+                                   "brief_status_other", "due_date_malformed", "due_date_not_text",
                                    "row_not_a_mapping"])
 def test_past_due_report_lists_nothing_when_any_row_is_unknown(monkeypatch, fault):
     rows = [_brief(0), _brief(1)]
@@ -482,8 +483,12 @@ def test_past_due_report_lists_nothing_when_any_row_is_unknown(monkeypatch, faul
                 snapshot.pop("status")
             elif fault == "task_status_not_text":
                 snapshot["status"] = 7
+            elif fault == "task_status_unrecognized":
+                snapshot["status"] = "unrecognized"
             elif fault == "due_date_malformed":
                 snapshot["due_date"] = "next week"
+            elif fault == "due_date_not_text":
+                snapshot["due_date"] = 20260101
         return {"snapshot": snapshot}
 
     monkeypatch.setattr(apis, "fetch_task_record", fetch)
@@ -508,6 +513,20 @@ def test_hold_cli_prints_nothing_from_earlier_pages_when_a_later_page_is_unknown
     assert cli.main() == 1
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert len(lines) == 1 and "counts" in lines[0] and lines[0]["counts"]["unknown"] == 1
+
+
+def test_past_due_cli_exits_unknown_and_lists_nothing_for_an_unrecognised_task_status(
+    monkeypatch, capsys
+):
+    rows = [_brief(0), _brief(1)]
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": 2})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: {"snapshot": {
+        "status": "unrecognized" if task_id == "task_1" else "awaiting_approval",
+        "due_date": "2020-01-01"}})
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+    assert cli.main() == 1
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(lines) == 1 and lines[0]["counts"]["unknown"] == 1 and "task_id" not in lines[0]
 
 
 def test_past_due_cli_lists_every_page_when_all_are_known(monkeypatch, capsys):

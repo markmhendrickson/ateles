@@ -7280,9 +7280,16 @@ def report_past_due_checkpoints(
         if not isinstance(status, str) or not status:
             counts["unknown"] += 1
             break
+        # An unrecognised status is unknown, as in the terminal report.
+        if normalize_status(status) not in {item.value for item in TaskStatus}:
+            counts["unknown"] += 1
+            break
         due = task_snapshot.get("due_date")
-        if not isinstance(due, str) or not due:
-            continue
+        if due is None or due == "":
+            continue  # no due date: not overdue
+        if not isinstance(due, str):
+            counts["unknown"] += 1  # present but not text: unreadable, not absent
+            break
         try:
             due_date = datetime.fromisoformat(due.replace("Z", "+00:00")).date()
         except ValueError:
