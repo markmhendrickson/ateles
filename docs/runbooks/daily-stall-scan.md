@@ -21,27 +21,28 @@ empty, the scan reads that task directly and refuses to report an unverified
 zero. Replace the probe when its stall is resolved.
 
 Neotoma reads go through the shared client in `lib/capabilities`, which never
-follows a redirect, so the token reaches only the configured host. They use
-pages of 200, one page request at a time, and a query may match at most 6,000
-rows. Rows come in ID order and each page starts with the last row of the page
-before it. If that row has moved, the total has changed or a row no longer
-carries the values asked for, the scan reads the query again, three tries in
-all, and then fails. A row that changes during the
-read may be left out; the change is itself an observation, so it is not
-stalled. Checkpoint
-records are queried in groups of up to 200 held task IDs and goal IDs. It flags
-a task in `held` or `awaiting_approval` when an approved
-checkpoint names that task or a goal ID on the task record. All records for those
-tasks and goals are read, whatever their status. Goals reached only
-through a planning link are not checked yet. `blocked` tasks are not treated as
-approval holds.
+follows a redirect, so the token reaches only the configured host. The scan reads
+every task and every checkpoint record, without a filter, in ID order, 500 at a
+time and one request at a time. A filter would hide a record whose value it cannot
+match. The server ends a list with a page that is not full; a list more than one
+percent shorter than the server's own count, or longer than 100,000 records, ends
+the scan.
 
-The scan checks every value it uses on every record it reads, before it sorts,
-skips or reports any of them. Task owners, goals, priorities and statuses, and
-the task and goal an approval names, must be text or absent. Every task needs an
-ID and an observation time that is not in the future, every approval record an ID and
-a status, and every receipt a known status and a time. One value that does not fit ends the scan, also on a
-record that would not have been reported.
+The scan flags a task in `held` or `awaiting_approval` when an approved checkpoint
+names that task or a goal ID on the task record. Goals reached only through a
+planning link are not checked yet. `blocked` tasks are not treated as approval
+holds.
+
+The scan checks every value it uses on every record, before it sorts, skips or
+reports any of them. Owners, priorities and statuses must be text or absent; a goal
+or task a record names must be a record ID or absent. Every task needs an ID and an
+observation time that is not in the future, every checkpoint record an ID, and every
+receipt a known status and a time. The status of a checkpoint that names a held task
+or its goal must be one the dispatcher knows. Checkpoints that name no held task may
+have another status or none: other work uses the same record type. One value that
+does not fit ends the scan, also on a record that would not have been reported. The
+line on the error output names the record; correct that record and run the scan
+again.
 
 High or urgent open tasks quiet for 48 hours through 7 days get one line each.
 Older tasks get one count and oldest ID per owner; unowned tasks get one count
@@ -56,8 +57,8 @@ Unix seconds. The scan takes a fresh time after reading the ledger; receipt
 times up to five minutes after that instant have age zero. Later or nonnumeric
 times and every unknown status make the result unknown.
 
-A task is found by its stored priority and status, so a task whose priority or
-status is missing or misspelled is not in this report.
+Only the priorities `high` and `urgent` count, as stored. A task with another
+priority or status, a misspelled one or none is read and checked but not reported.
 
 Every section without findings prints `0, checked N rows`. An entirely empty
 report still requires the known stalled task probe. A cap, malformed result,

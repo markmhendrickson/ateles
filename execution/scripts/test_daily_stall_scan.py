@@ -93,26 +93,19 @@ def test_old_receipts_have_one_summary_line(scan):
 
 
 def fake_server(scan, rows):
+    """Pages like the real server: no filter, ID order, and a cursor only after a full page."""
     calls = []
 
     def read(path, body):
         assert path == "/entities/query"
         calls.append(body)
-        assert body["limit"] == 200
-        assert body["offset"] <= scan.MAX_ROWS
-        def matches(item, key, rule):
-            value = (item.get("found_by") or item["snapshot"]).get(key)
-            if rule["op"] == "eq":
-                return value == rule["value"]
-            if rule["op"] == "in":
-                return value in rule["value"]
-            raise AssertionError(f"unsupported filter {rule['op']}")
-
-        assert body["sort_by"] == "entity_id"
-        selected = sorted((item for item in rows[body["entity_type"]]
-                           if all(matches(item, key, rule) for key, rule in body["snapshot_filters"].items())),
-                          key=lambda item: item["entity_id"])
-        return {"entities": selected[body["offset"]:body["offset"] + body["limit"]], "total": len(selected)}
+        assert set(body) <= {"entity_type", "include_snapshots", "sort_by", "limit", "cursor"}
+        assert body["include_snapshots"] is True and body["sort_by"] == "entity_id"
+        ordered = sorted(rows[body["entity_type"]], key=lambda item: str(item.get("entity_id")))
+        start = int(body.get("cursor", 0))
+        page = ordered[start:start + body["limit"]]
+        return {"entities": page, "total": len(ordered),
+                **({"next_cursor": str(start + body["limit"])} if len(page) == body["limit"] else {})}
 
     scan.NeotomaRead.__init__ = lambda self: None
     scan.NeotomaRead.read = lambda self, path, body=None: read(path, body)
@@ -120,23 +113,20 @@ def fake_server(scan, rows):
 
 
 def test_large_scan_paginates_without_per_task_reads(scan, monkeypatch, tmp_path):
-    tasks = [{**row(f"ent_open_{i}", priority="high" if i < 1150 else "urgent",
-                   status="in_progress", owner="cicada"), "last_observation_at": RECENT}
-             for i in range(2300)]
-    tasks += [row(f"ent_held_{i}", status="held" if i < 950 else "awaiting_approval", owner="cicada",
+    tasks = [row(f"ent_done_{i}", priority="high", status="done", owner="cicada") for i in range(2300)]
+    tasks += [row(f"ent_held_{i}", status="held" if i < 1250 else "awaiting_approval", owner="cicada",
                   **({"goal_id": "ent_goal"} if i == 1 else {}))
-              for i in range(1900)]
+              for i in range(2500)]
     briefs = [row(f"ent_brief_{i}", status="approved", task_entity_id="ent_held_0" if i == 0 else f"ent_absent_{i}",
                   **({"goal_entity_id": "ent_goal"} if i == 1 else {}))
-              for i in range(1529)]
+              for i in range(1500)]
     calls = fake_server(scan, {"task": tasks, "checkpoint_brief": briefs})  # vocab-ok: live record type
     ledger = tmp_path / "ledger.json"
     ledger.write_text(json.dumps({"deliveries": {}}))
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     findings = scan.run(NOW)
-    assert any("ent_held_0" in line for line in findings)
-    assert any("ent_held_1" in line for line in findings)
-    assert len(calls) == 43
+    assert [line.split()[1] for line in findings if line.startswith("HOLD")] == ["ent_held_0", "ent_held_1"]
+    assert len(calls) == 10 + 4  # 4,800 tasks; 1,500 approvals fill three pages, so an empty fourth ends the list
 
 
 def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tmp_path):
@@ -162,91 +152,43 @@ def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tm
         receipts_of(scan, {"far": {"status": "opened", "recorded_at": NOW.timestamp() + 301}})
 
 
-def test_large_held_and_approval_history_are_bounded(scan, monkeypatch, tmp_path):
-    held = [row(f"ent_held_{i}", status="held", **({"title": str(i)} if i > 4 else {}))
-            for i in range(2300)]
-    briefs = [row(f"ent_brief_{i}", status="approved", task_entity_id=(f"ent_held_{i}" if i < 5
-                  else f"ent_absent_{i}")) for i in range(5000)]
-    calls = fake_server(scan, {"task": held, "checkpoint_brief": briefs})  # vocab-ok: live record type
-    ledger = tmp_path / "ledger.json"
-    ledger.write_text('{"deliveries": {}}')
-    monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
-    findings = scan.run(NOW)
-    assert len([line for line in findings if "approval already covers" in line]) == 5
-    held_calls = [call for call in calls if call["snapshot_filters"].get("status", {}).get("value") == "held"
-                  and "priority" not in call["snapshot_filters"]]
-    assert len(held_calls) == 12
-    approval_calls = [call for call in calls if call["entity_type"] == "checkpoint_brief"]  # vocab-ok: live record type
-    assert all("task_entity_id" in call["snapshot_filters"] or "goal_entity_id" in call["snapshot_filters"]
-               for call in approval_calls)
-    assert len(approval_calls) <= 24
+def listing(scan, *answers):
+    """What the scan reads when the server gives these answers, one per page."""
+    reader, left = object.__new__(scan.NeotomaRead), list(answers)
+    reader.read = lambda path, body: left.pop(0)
+    return reader.every("task", lambda one: scan.read_task(one, NOW))
 
 
-def test_query_retries_a_row_that_changes_while_it_is_read(scan):
-    changed = [row("ent_0001", status="done")]
-    reader, offsets = reader_over(scan, lambda n, offset: (changed, 1) if n == 0 else ([], 0))
-    assert reader.query("task", HELD) == []
-    assert offsets == [0, 0]
-
-
-def reader_over(scan, answers):
-    """A reader whose nth read gets answers(n, offset) as (rows, total)."""
-    reader = object.__new__(scan.NeotomaRead)
-    offsets = []
-
-    def read(path, body):
-        rows, total = answers(len(offsets), body["offset"])
-        offsets.append(body["offset"])
-        return {"entities": rows[body["offset"]:body["offset"] + body["limit"]], "total": total}
-
-    reader.read = read
-    return reader, offsets
-
-
-HELD = {"status": {"op": "eq", "value": "held"}}
-
-
-def held_rows(*numbers):
+def rows_of(*numbers):
     return [row(f"ent_{number:04}", status="held") for number in numbers]
 
 
-def test_query_retries_when_the_total_moves(scan):
-    before, after = held_rows(*range(201)), held_rows(*range(200))
-    reader, offsets = reader_over(scan, lambda n, offset: (before, 201) if n == 0 else (after, 200))
-    assert len(reader.query("task", HELD)) == 200
-    assert offsets == [0, 199, 0]
+def test_a_list_must_be_whole_and_in_order(scan, monkeypatch):
+    full, tail = rows_of(*range(500)), rows_of(500)
+    assert listing(scan, {"entities": [], "total": 0}) == []
+    assert len(listing(scan, {"entities": full, "total": 501, "next_cursor": "c"}, {"entities": tail, "total": 501})) == 501
+    assert len(listing(scan, {"entities": rows_of(*range(99)), "total": 100})) == 99  # the count may differ a little
+    for answers, reason in (
+            ([{"entities": rows_of(1)}], "no total"), ([{"entities": rows_of(1), "total": True}], "no total"),
+            ([{"entities": rows_of(1), "total": -1}], "no total"), ([[]], "no rows"), ([{"entities": {}, "total": 1}], "no rows"),
+            ([{"entities": rows_of(*range(98)), "total": 100}], "ended after 98 of 100"), ([{"entities": [], "total": 1}], "ended after 0"),
+            ([{"entities": full, "total": 500}], "goes on"), ([{"entities": full, "total": 500, "next_cursor": ""}], "goes on"),
+            ([{"entities": full, "total": 500, "next_cursor": 7}], "goes on"),
+            ([{"entities": tail, "total": 900, "next_cursor": "c"}], "goes on"),
+            ([{"entities": rows_of(1, 1), "total": 2}], "out of order"), ([{"entities": rows_of(2, 1), "total": 2}], "out of order"),
+            ([{"entities": full, "total": 501, "next_cursor": "c"}, {"entities": rows_of(499), "total": 501}], "out of order")):
+        with pytest.raises(RuntimeError, match=reason):
+            listing(scan, *answers)
+    monkeypatch.setattr(scan, "MAX_ROWS", 500)
+    with pytest.raises(RuntimeError, match="exceeds 500 rows"):
+        listing(scan, {"entities": full, "total": 501, "next_cursor": "c"}, {"entities": tail, "total": 501})
 
 
-def test_query_retries_a_page_shift_that_keeps_the_total(scan):
-    """One row leaves the first page while another joins at the end."""
-    before = held_rows(*range(201))
-    after = held_rows(*range(5), *range(6, 202))
-    reader, offsets = reader_over(scan, lambda n, offset: (before, 201) if n == 0 else (after, 201))
-    assert reader.query("task", HELD) == after
-    assert offsets == [0, 199, 0, 199]
-
-
-def test_query_fails_when_rows_shift_on_every_try(scan):
-    def answers(n, offset):
-        return held_rows(*range(n, n + 201)), 201
-
-    reader, offsets = reader_over(scan, answers)
-    with pytest.raises(RuntimeError, match="in each of 3 tries"):
-        reader.query("task", HELD)
-    assert offsets == [0, 199] * 3
-
-
-@pytest.mark.parametrize("bad", [
-    None, "ent_1", {}, {"entity_id": "ent_1"}, {"entity_id": "ent_1", "snapshot": None},
-    {"entity_id": "ent_1", "snapshot": []}, {"entity_id": "ent_1", "snapshot": {}},
-    {"entity_id": "ent_1", "snapshot": {"status": "done"}}, {"snapshot": {"status": "held"}},
-    {"entity_id": 7, "snapshot": {"status": "held"}}, {"entity_id": "", "snapshot": {"status": "held"}},
-    {"entity_id": " ", "snapshot": {"status": "held"}}, {"entity_id": "ent_1\n", "snapshot": {"status": "held"}},
-])
-def test_unreadable_row_ends_the_scan(scan, bad):
-    reader, _ = reader_over(scan, lambda n, offset: ([bad], 1))
-    with pytest.raises(RuntimeError, match="snapshot|has no ID|did not match in each of 3 tries"):
-        reader.query("task", HELD)
+def test_the_record_that_ended_the_scan_is_named(scan):
+    for bad, name in (({**row("ent_7"), "snapshot": None}, "ent_7: "), (row("ent_8", owner=["a"]), "ent_8: owner is not text"),
+                      (None, "unknown: "), ({"snapshot": {}}, "unknown: ")):
+        with pytest.raises(RuntimeError, match="task " + name):
+            listing(scan, {"entities": [bad], "total": 1})
 
 
 @pytest.mark.parametrize("kind", ["task", "checkpoint_brief"])  # vocab-ok: live record type
@@ -301,26 +243,25 @@ BLANK = [None, "", " "]
 ANY_TEXT = [*BLANK, "text"]
 FULL_TASK = {"current_owner": "a", "assigned_to": "b", "owner": "c", "goal_entity_id": "ent_g", "goal_id": "ent_h",
              "last_observation_at": RECENT}
-TASK_FIELDS = {**dict.fromkeys(("current_owner", "assigned_to", "owner", "goal_entity_id", "goal_id"), ANY_TEXT),
-               "last_observation_at": [None]}
-APPROVAL_FIELDS = {"status": ["text"], "task_entity_id": ANY_TEXT, "goal_entity_id": ANY_TEXT}
+TASK_FIELDS = {**dict.fromkeys(("current_owner", "assigned_to", "owner", "status", "priority"), ANY_TEXT),
+               **dict.fromkeys(("goal_entity_id", "goal_id"), BLANK), "last_observation_at": [None]}
+ANY_DICT = [{}, {"a": 1}]
 RECEIPT_FIELDS = {"status": [], "task_id": ANY_TEXT, "recorded_at": [7]}
 # Every variant a report treats differently, so a value is also checked where the report would skip it.
 TASKS = {f"{state} {priority} {seen[:10]}": {**row("ent_t", **FULL_TASK, status=state, priority=priority),
                                             "last_observation_at": seen, "created_at": seen}
-         for state in ("held", "open") for priority in ("high", "low") for seen in (RECENT, OLD)
-         if (state, priority) != ("open", "low")}
-APPROVALS = {status: row("ent_a", status=status, task_entity_id="ent_t", goal_entity_id="ent_g")
-             for status in ("approved", "superseded", "awaiting_operator")}
+         for state in ("held", "open", "done") for priority in ("high", "low") for seen in (RECENT, OLD)}
+APPROVALS = {f"{status} {name}": row("ent_a", status=status, task_entity_id=name, goal_entity_id="ent_x")
+             for status in ("approved", "superseded", "awaiting_operator") for name in ("ent_t", "ent_elsewhere")}
 RECEIPTS = {f"{status} {age}": {"status": status, "task_id": "ent_t", "age": age}
             for status in ("opened", "launching", "no_changes") for age in (60, 9 * 86400)}
 
 
 def damaged(record, outer, field, junk):
-    """A copy with one bad value. The fake server still finds it by its good values if the record itself is bad."""
+    """A copy with one bad value."""
     copy = json.loads(json.dumps(record))
     (copy if outer else copy["snapshot"])[field] = junk
-    return {**copy, "found_by": record["snapshot"]} if outer else copy
+    return copy
 
 
 def same(one, other):
@@ -341,8 +282,8 @@ def check(scan, monkeypatch, tmp_path, capsys, world, accepted, what):
 @pytest.mark.parametrize("variant", TASKS)
 def test_every_value_of_every_task_is_checked(scan, monkeypatch, tmp_path, capsys, variant):
     places = [(False, field, good) for field, good in TASK_FIELDS.items()]
-    places += [(True, "last_observation_at", [None]), (True, "created_at", [None]), (True, "entity_id", []),
-               (True, "snapshot", [])]
+    places += [(True, "last_observation_at", [None]), (True, "created_at", [None]), (True, "entity_id", ["text"]),
+               (True, "snapshot", ANY_DICT)]
     for outer, field, good in places:
         for junk in JUNK:
             world = {**good_world(), "tasks": [damaged(TASKS[variant], outer, field, junk)]}
@@ -351,7 +292,8 @@ def test_every_value_of_every_task_is_checked(scan, monkeypatch, tmp_path, capsy
 
 @pytest.mark.parametrize("variant", APPROVALS)
 def test_every_value_of_every_approval_is_checked(scan, monkeypatch, tmp_path, capsys, variant):
-    places = [(False, field, good) for field, good in APPROVAL_FIELDS.items()] + [(True, "entity_id", []), (True, "snapshot", [])]
+    places = [(False, "status", ANY_TEXT if "elsewhere" in variant else []), (False, "task_entity_id", BLANK),
+              (False, "goal_entity_id", BLANK), (True, "entity_id", ["text"]), (True, "snapshot", ANY_DICT)]
     for outer, field, good in places:
         for junk in JUNK:
             world = {**good_world(), "tasks": [TASKS["held high 2026-12-15"]],
@@ -401,14 +343,46 @@ def test_either_goal_on_a_task_can_be_covered(scan):
 
 
 def test_only_an_approved_record_covers_a_hold(scan, monkeypatch, tmp_path, capsys):
-    for status, covered in (("approved", True), ("superseded", False), ("awaiting_operator", False),
-                            ("approved_no_release", False)):
+    known = dict.fromkeys(scan.APPROVED, True) | dict.fromkeys(scan.NOT_APPROVED, False) | {" Approved ": True}
+    for status, covered in known.items():
         world = good_world()
         world["briefs"][0]["snapshot"]["status"] = status
         with monkeypatch.context() as patched:
             code, out, _ = report(scan, patched, tmp_path, capsys, world)
         assert code == 0
         assert ("HOLD ent_held owner=cicada" in out) is covered
+
+
+def test_an_unknown_status_matters_only_on_a_held_task(scan, monkeypatch, tmp_path, capsys):
+    """Other records of this type have statuses of their own, or none; those name no held task."""
+    for status in ("aproved", "pending", "approved by phone", None):
+        for name, ends in (("ent_held", True), ("ent_goal", True), ("ent_done", False), (None, False)):
+            world = good_world()
+            world["briefs"].append(row("ent_other", status=status, **{
+                "goal_entity_id" if name == "ent_goal" else "task_entity_id": name}))
+            with monkeypatch.context() as patched:
+                code, out, err = report(scan, patched, tmp_path, capsys, world)
+            assert (code, bool(out)) == ((1, False) if ends else (0, True)), (status, name)
+            assert ("ent_other of a held task has unknown status" in err) is ends
+
+
+def test_a_bad_link_ends_the_scan_whatever_else_the_record_says(scan, monkeypatch, tmp_path, capsys):
+    """The record that cannot be tied to a task is the one a filter on that task would never return."""
+    for link in ("ent_held ", "task ent_held", "ent-held", ["ent_held"], 7):
+        for key in ("task_entity_id", "goal_entity_id"):
+            for status in ("approved", "superseded", None):
+                world = good_world()
+                world["briefs"].append(row("ent_other", status=status, **{key: link}))
+                check(scan, monkeypatch, tmp_path, capsys, world, False, (key, link, status))
+
+
+def test_approval_words_are_those_of_the_dispatcher(scan):
+    from lib.daemon_runtime import gating
+
+    assert scan.APPROVED == gating.CHECKPOINT_APPROVED_STATES
+    assert scan.NOT_APPROVED == gating.CHECKPOINT_REJECTED_STATES | {
+        gating.CHECKPOINT_AWAITING_OPERATOR, gating.CHECKPOINT_SUPERSEDED,
+        gating.CHECKPOINT_APPROVED_NO_RELEASE, gating.CHECKPOINT_REQUIRES_FRESH_APPROVAL}
 
 
 def test_an_unforeseen_error_is_one_line_and_no_report(scan, monkeypatch, capsys):
@@ -444,22 +418,6 @@ def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
     assert any(line.startswith("HOLD ent_held owner=unknown") for line in findings)
 
 
-def test_query_rejects_missing_total_short_page_and_duplicate_rows(scan):
-    reader = object.__new__(scan.NeotomaRead)
-    reader.read = lambda path, body: {"entities": [], "total": 0}
-    assert reader.query("task", HELD) == []
-    reader.read = lambda path, body: {"entities": []}
-    with pytest.raises(RuntimeError, match="total.*task"):
-        reader.query("task", HELD)
-    reader.read = lambda path, body: {"entities": [], "total": scan.MAX_ROWS + 1}
-    with pytest.raises(RuntimeError, match=f"exceeds {scan.MAX_ROWS}"):
-        reader.query("task", HELD)
-    for rows, total in ((held_rows(1), 201), (held_rows(1, 1), 2), (held_rows(2, 1), 2)):
-        reader.read = lambda path, body, rows=rows, total=total: {"entities": rows, "total": total}
-        with pytest.raises(RuntimeError, match="in each of 3 tries"):
-            reader.query("task", HELD)
-
-
 def test_zero_report_is_not_trusted_without_known_stall(scan, monkeypatch, tmp_path):
     calls = fake_server(scan, {"task": [], "checkpoint_brief": []})  # vocab-ok: live record type
     ledger = tmp_path / "ledger.json"
@@ -476,7 +434,7 @@ def test_a_probe_never_turns_an_empty_report_into_an_all_clear(scan, monkeypatch
     ledger.write_text('{"deliveries": {}}')
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     stalled = {**row("ent_probe", priority="high", status="open", owner="cicada"), "last_observation_at": OLD}
-    for answer, reason in ((stalled, "missed by filtered query"), ({**stalled, "last_observation_at": RECENT}, "no longer"),
+    for answer, reason in ((stalled, "missing from the task list"), ({**stalled, "last_observation_at": RECENT}, "no longer"),
                            ({**stalled, "snapshot": None}, "snapshot")):
         monkeypatch.setattr(scan.NeotomaRead, "entity", lambda self, ident, answer=answer: answer)
         with pytest.raises(RuntimeError, match=reason):
@@ -493,7 +451,7 @@ def test_zero_sections_show_checked_rows_when_another_section_has_finding(scan, 
     findings = scan.run(NOW)
     assert "TASK 0, checked 0 rows" in findings
     assert "FLY 0, checked 0 rows" in findings
-    assert len(calls) == 15
+    assert len(calls) == 2
 
 
 def test_time_limit_aborts_without_partial_report(scan):

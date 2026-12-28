@@ -6,9 +6,10 @@ Set NEOTOMA_BASE_URL, NEOTOMA_PROD_BASE_URL (the same address: the scan reads no
 server) and NEOTOMA_BEARER_TOKEN. A nonzero exit means a source was unreadable or a
 bounded result was truncated, never an all-clear.
 
-Every record becomes a Task, an Approval or a Receipt before anything is sorted, skipped
-or reported. Those three readers check every value the scan uses, on every record, so an
-unreadable value ends the scan also where the report would not have shown it.
+The scan reads every task and every approval record, without a filter: a filter would hide a
+record whose value it cannot match. Each record becomes a Task, an Approval or a Receipt before
+anything is sorted, skipped or reported, and those three readers check every value the scan
+uses, so an unreadable value ends the scan also where the report would not have shown it.
 """
 
 from __future__ import annotations
@@ -32,12 +33,15 @@ if str(ROOT) not in sys.path:
 
 from lib.capabilities import neotoma_http  # noqa: E402
 
-PAGE = 200
-MAX_ROWS = 6000
-TRIES = 3
+PAGE = 500  # the most the server gives with snapshots
+MAX_ROWS = 100_000
 FLY_OWNER = "ateles dev"
 OPEN_STATES = ("pending", "in_progress", "open", "todo", "awaiting_approval", "held")
 HOLD_STATES = ("held", "awaiting_approval")
+# The same words as in lib/daemon_runtime/gating.py; a test compares them. Importing it here would need httpx.
+APPROVED = frozenset({"approved", "approve", "accepted"})
+NOT_APPROVED = frozenset({"rejected", "reject", "declined", "denied", "awaiting_operator", "superseded",
+                          "approved_no_release", "approved_requires_fresh_approval"})
 PRIORITIES = ("high", "urgent")
 DELIVERY_STATUSES = frozenset({"launching", "opened", "updated", "no_changes", "not_delivered",
                                "push_failed", "pr_failed", "clone_failed", "no_time", "unknown"})
@@ -56,6 +60,7 @@ class Task(NamedTuple):
 
 
 class Approval(NamedTuple):
+    ident: str
     status: str
     covers: frozenset
 
@@ -75,8 +80,9 @@ def snap(row):
 
 
 def entity_id(row):
+    """The ID as stored. A few old records have damaged ones, so any text will do here."""
     ident = row.get("entity_id")
-    if not isinstance(ident, str) or not ENTITY_ID.fullmatch(ident):
+    if not isinstance(ident, str) or not ident.strip():
         raise RuntimeError("Neotoma row has no ID")
     return ident
 
@@ -87,6 +93,14 @@ def text(fields, key):
     if value is not None and not isinstance(value, str):
         raise RuntimeError(f"{key} is not text")
     return value if value and value.strip() else None
+
+
+def link(fields, key):
+    """The record ID in a field, or None if it is absent or blank. Anything else ends the scan."""
+    value = text(fields, key)
+    if value and not ENTITY_ID.fullmatch(value):
+        raise RuntimeError(f"{key} is not a record ID")
+    return value
 
 
 def moment(fields, key):
@@ -106,7 +120,7 @@ def moment(fields, key):
 def read_task(row, now):
     fields = snap(row)
     owners = [text(fields, key) for key in ("current_owner", "assigned_to", "owner")]
-    goals = [text(fields, key) for key in ("goal_entity_id", "goal_id")]
+    goals = [link(fields, key) for key in ("goal_entity_id", "goal_id")]
     times = [moment(row, "last_observation_at"), moment(fields, "last_observation_at"), moment(row, "created_at")]
     seen = next((time for time in times if time), None)
     if seen is None:
@@ -119,11 +133,9 @@ def read_task(row, now):
 
 def read_approval(row):
     fields = snap(row)
-    status = text(fields, "status")
-    covers = [text(fields, key) for key in ("task_entity_id", "goal_entity_id")]
-    if status is None:
-        raise RuntimeError("approval record has no readable status")
-    return Approval(status, frozenset(filter(None, covers)))
+    covers = [link(fields, key) for key in ("task_entity_id", "goal_entity_id")]
+    status = text(fields, "status") or "none"
+    return Approval(entity_id(row), status.strip().lower(), frozenset(filter(None, covers)))
 
 
 def read_receipt(key, entry, now):
@@ -139,14 +151,6 @@ def read_receipt(key, entry, now):
                    max(0, now.timestamp() - recorded_at), task_id)
 
 
-def matches(row, filters):
-    """Whether a row carries the values its query asked for. An unreadable row raises."""
-    fields = snap(row)
-    entity_id(row)
-    return all(fields.get(key) in (rule["value"] if rule["op"] == "in" else [rule["value"]])
-               for key, rule in filters.items())
-
-
 def label(value):
     return " ".join(str(value or "unknown").split())[:100]
 
@@ -156,7 +160,7 @@ def oldest_summaries(prefix, old):
     for who, ident, seen in old:
         group = groups.setdefault(who, [])
         group.append((seen, ident))
-    return [f"{prefix} owner={who} older than 7d count={len(group)} oldest={min(group)[1]}"
+    return [f"{prefix} owner={who} older than 7d count={len(group)} oldest={label(min(group)[1])}"
             for who, group in sorted(groups.items())]
 
 
@@ -168,19 +172,28 @@ def scan_owned_tasks(tasks, now):
         if task.owner == "unknown":
             unowned.append((task.seen, task.ident))
         elif now - task.seen <= timedelta(days=7):
-            findings.append(f"TASK {task.ident} owner={task.owner} no observation for 48h")
+            findings.append(f"TASK {label(task.ident)} owner={task.owner} no observation for 48h")
         else:
             old.append((task.owner, task.ident, task.seen))
     findings.extend(oldest_summaries("TASK", old))
     if unowned:
-        findings.append(f"TASK owner=unknown count={len(unowned)} oldest={min(unowned)[1]}")
+        findings.append(f"TASK owner=unknown count={len(unowned)} oldest={label(min(unowned)[1])}")
     return findings
 
 
 def scan_approved_holds(tasks, approvals):
-    approved = frozenset().union(*(approval.covers for approval in approvals if approval.status == "approved"))
-    return [f"HOLD {task.ident} owner={task.owner} approval already covers task or goal"
-            for task in tasks if task.status in HOLD_STATES and approved & {task.ident, *task.goals}]
+    held = [task for task in tasks if task.status in HOLD_STATES]
+    wanted = frozenset().union(*({task.ident, *task.goals} for task in held))
+    approved = set()
+    for approval in approvals:
+        if not approval.covers & wanted:
+            continue
+        if approval.status in APPROVED:
+            approved |= approval.covers
+        elif approval.status not in NOT_APPROVED:
+            raise RuntimeError(f"approval {label(approval.ident)} of a held task has unknown status {label(approval.status)}")
+    return [f"HOLD {label(task.ident)} owner={task.owner} approval already covers task or goal"
+            for task in held if approved & {task.ident, *task.goals}]
 
 
 def scan_receipts(receipts, tasks):
@@ -215,51 +228,40 @@ class NeotomaRead:
     def read(self, path, body=None):
         return neotoma_http.request_json("GET" if body is None else "POST", path, body, timeout=60)
 
-    def query(self, kind, filters):
-        """Every row that matched for the whole read, or an error.
+    def every(self, kind, reader):
+        """Every record of a type, each through its reader, or an error.
 
-        Rows come in entity ID order and each page starts with the last row of
-        the page before it. If that row is no longer there, or a row no longer
-        carries the values asked for, the query starts again. A row that changes during the read may be left
-        out; the change itself is an observation, so the row is not stalled.
+        Pages come in ID order and each starts after the last ID of the page before it, so a
+        record that changes during the read stays in its place. A new one may be left out; it
+        is not stalled. The server's own count is close to the list, not equal: it counts
+        stored snapshots. A list that is over one percent short of it ends the scan.
         """
-        name = label(f"{kind} {filters}")
-        for _ in range(TRIES):
-            rows = self._read_once(kind, filters, name)
-            if rows is not None:
-                return rows
-        raise RuntimeError(f"Neotoma {name} rows moved or did not match in each of {TRIES} tries")
-
-    def _read_once(self, kind, filters, name):
-        rows = []
-        first_total = None
+        records, cursor = [], None
         while True:
-            offset = max(0, len(rows) - 1)
-            result = self.read("/entities/query", {"entity_type": kind, "include_snapshots": True,
-                "snapshot_filters": filters, "sort_by": "entity_id", "limit": PAGE, "offset": offset})
+            result = self.read("/entities/query", {"entity_type": kind, "include_snapshots": True, "sort_by": "entity_id",
+                                                   "limit": PAGE, **({"cursor": cursor} if cursor else {})})
             page = result.get("entities") if isinstance(result, dict) else None
             if not isinstance(page, list):
-                raise RuntimeError(f"Neotoma {name} has no entity list")
-            total = result.get("total")
+                raise RuntimeError(f"Neotoma {kind} list has no rows")
+            total, cursor = result.get("total"), result.get("next_cursor")
             if type(total) is not int or total < 0:
-                raise RuntimeError(f"Neotoma total missing for {name}")
-            if total > MAX_ROWS:
-                raise RuntimeError(f"Neotoma {name} total exceeds {MAX_ROWS}")
-            first_total = total if first_total is None else first_total
-            if total != first_total or len(page) != min(PAGE, total - offset):
-                return None
-            if not all([matches(row, filters) for row in page]):
-                return None
-            if rows:
-                if page[0]["entity_id"] != rows[-1]["entity_id"]:
-                    return None
-                page = page[1:]
-            rows.extend(page)
-            ids = [row["entity_id"] for row in rows]
-            if any(one >= two for one, two in zip(ids, ids[1:])):
-                return None
-            if len(rows) == total:
-                return rows
+                raise RuntimeError(f"Neotoma {kind} list has no total")
+            if (cursor is None) != (len(page) < PAGE) or not isinstance(cursor, (str, type(None))) or cursor == "":
+                raise RuntimeError(f"Neotoma {kind} list does not say whether it goes on")
+            for row in page:
+                try:
+                    record = reader(row)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{kind} {label(row.get('entity_id') if isinstance(row, dict) else None)}: {exc}") from None
+                if records and record.ident <= records[-1].ident:
+                    raise RuntimeError(f"Neotoma {kind} list is out of order")
+                records.append(record)
+            if len(records) > MAX_ROWS:
+                raise RuntimeError(f"Neotoma {kind} list exceeds {MAX_ROWS} rows")
+            if cursor is None:
+                if len(records) < total * 0.99:
+                    raise RuntimeError(f"Neotoma {kind} list ended after {len(records)} of {total} rows")
+                return records
 
     def entity(self, ident):
         if not ENTITY_ID.fullmatch(ident):
@@ -295,25 +297,10 @@ def _run(now, probe_task):
     if now.astimezone(ZoneInfo("Europe/Madrid")).hour < 8:
         raise RuntimeError("daily scan must run after 08:00 Madrid")
     client = NeotomaRead()
-
-    def tasks_with(**wanted):
-        filters = {key: {"op": "eq", "value": value} for key, value in wanted.items()}
-        return {task.ident: task for task in
-                (read_task(row, now) for row in client.query("task", filters))}
-
-    owned, held = {}, {}
-    for state in OPEN_STATES:
-        for priority in PRIORITIES:
-            owned |= tasks_with(priority=priority, status=state)
-    for state in HOLD_STATES:
-        held |= tasks_with(status=state)
-    approvals = []
-    for field, ids in (("task_entity_id", sorted(held)),
-                       ("goal_entity_id", sorted({goal for task in held.values() for goal in task.goals}))):
-        for start in range(0, len(ids), PAGE):
-            # No status filter: it would hide a record whose status cannot be read.
-            approvals += map(read_approval, client.query("checkpoint_brief", {  # vocab-ok: live record type
-                field: {"op": "in", "value": ids[start:start + PAGE]}}))
+    tasks = client.every("task", lambda row: read_task(row, now))
+    approvals = client.every("checkpoint_brief", read_approval)  # vocab-ok: live record type
+    owned = [task for task in tasks if task.priority in PRIORITIES and task.status in OPEN_STATES]
+    held = [task for task in tasks if task.status in HOLD_STATES]
     path = receipt_file()
     if not path.exists():
         raise RuntimeError("Fly ledger missing; empty builds cannot be checked")
@@ -324,17 +311,17 @@ def _run(now, probe_task):
         raise RuntimeError("Fly delivery receipts unreadable")
     receipts = [read_receipt(key, entry, ledger_now) for key, entry in deliveries.items()]
 
-    sections = (("TASK", scan_owned_tasks(owned.values(), now), owned),
-                ("HOLD", scan_approved_holds(held.values(), approvals), held),
-                ("FLY", scan_receipts(receipts, {**owned, **held}), receipts))
+    sections = (("TASK", scan_owned_tasks(owned, now), owned),
+                ("HOLD", scan_approved_holds(held, approvals), held),
+                ("FLY", scan_receipts(receipts, {task.ident: task for task in owned + held}), receipts))
     if not any(found for _, found, _ in sections):
         if not probe_task:
             raise RuntimeError("zero findings unverified: configure a known stalled task probe")
         known = read_task(client.entity(probe_task), now)
         if not scan_owned_tasks([known], now):
             raise RuntimeError("probe task is no longer a known stalled case")
-        if known.ident not in owned:
-            raise RuntimeError("known stalled task missed by filtered query")
+        if known.ident not in {task.ident for task in owned}:
+            raise RuntimeError("known stalled task missing from the task list")
         raise RuntimeError("known stalled task missed by report")
     findings = [line for name, found, rows in sections
                 for line in found or [f"{name} 0, checked {len(rows)} rows"]]
