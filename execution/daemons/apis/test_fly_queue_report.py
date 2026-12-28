@@ -920,7 +920,7 @@ def test_recovery_read_failure_is_unknown_without_writes(monkeypatch, tmp_path, 
 
 
 @pytest.mark.parametrize("machine_state,marker,config,run_id,job_run_id", [
-    ("running", False, False, None, None),
+    ("started", False, False, None, None),
     ("stopped", True, False, None, None),
     ("stopped", False, None, None, None),
     ("stopped", False, False, RUN, None),

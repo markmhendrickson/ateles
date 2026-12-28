@@ -161,6 +161,7 @@ def test_redeploy_defers_when_queue_state_is_unknown(tmp_path, state):
     ledger = _ledger(tmp_path / "l.json")
     if state == "unreadable":
         ledger.unlink()
+        ledger.mkdir()
     else:
         doc = json.loads(ledger.read_text())
         if state == "invalid_reservations":

@@ -393,9 +393,19 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
             time.sleep(_POLL_SECONDS)
     try:
         count = count_in_flight(ledger, time.time())
-    except QueueStateUnknown:
-        print("unknown", flush=True)
-        return 1
+    except QueueStateUnknown as exc:
+        # A ledger that has never been created has no reservations. Confirm
+        # absence in a readable directory; a present or inaccessible record
+        # still leaves the queue state unknown.
+        try:
+            missing = (isinstance(exc.__cause__, FileNotFoundError)
+                       and ledger.name not in os.listdir(ledger.parent))
+        except OSError:
+            missing = False
+        if not missing:
+            print("unknown", flush=True)
+            return 1
+        count = 0
     if count > 0 and target is not None:
         try:
             _write_drain_locked(ledger, target)
