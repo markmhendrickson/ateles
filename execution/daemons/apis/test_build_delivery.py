@@ -2787,3 +2787,63 @@ def test_the_runner_records_pr_description_reaches_the_result(recorded, expected
         got["pr_description"] = recorded
     job = types.SimpleNamespace(delivery={"branch": "cicada/x", "pr_number": "12"}, delivery_result=got)
     assert _fly_delivery_fields(job, unknown=False)["fly_pr_description"] == expected
+
+
+def _settlement_row(**over):
+    row = {"by": "apis", "action": "settle_delivery_receipt", "key": "owner/repo#task:ent_x",
+           "status": "launching", "run_id": "", "branch": "branch", "commit": "",
+           "recorded_at": 1.5, "source_task": "ent_x", "stage": "settling",
+           "at": "2026-12-28T00:00:00+00:00"}
+    row.update(over)
+    return row
+
+
+def _write_audit_rows(tmp_path, rows):
+    import json
+
+    import fly_delivery_receipt
+    import fly_runner
+
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    path = fly_delivery_receipt.audit_path(ledger)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return ledger
+
+
+@pytest.mark.parametrize("stage", ["settling", "settled"])
+def test_valid_settlement_rows_are_validated_and_are_not_removals(tmp_path, stage):
+    ledger = _write_audit_rows(tmp_path, [_settlement_row(stage=stage)])
+    assert build_delivery._removal_audit_lines(ledger) == []
+
+
+@pytest.mark.parametrize("missing", ["stage", "status", "run_id", "branch", "source_task",
+                                     "at", "recorded_at", "key", "by", "commit"])
+def test_a_settlement_row_missing_a_field_makes_the_audit_file_unknown(tmp_path, missing):
+    row = _settlement_row()
+    del row[missing]
+    assert build_delivery._removal_audit_lines(_write_audit_rows(tmp_path, [row])) is None
+
+
+@pytest.mark.parametrize("over", [
+    {"stage": "other"}, {"stage": None}, {"status": 3}, {"run_id": None}, {"branch": 1},
+    {"source_task": 7}, {"at": 5}, {"recorded_at": "1"}, {"recorded_at": True},
+    {"key": 9}, {"recorded_at": float("nan")}, {"recorded_at": float("inf")},
+    {"recorded_at": float("-inf")},
+    {"by": "someone"}, {"by": None}, {"status": "settled"}, {"status": ""},
+    {"run_id": "fly-1"}, {"commit": "abc123"}, {"commit": 5},
+    {"at": "yesterday"}, {"at": ""}, {"at": "2026-12-28"}, {"at": "not-a-time-T"},
+], ids=lambda over: "-".join(f"{k}={v!r}" for k, v in over.items()))
+def test_a_settlement_row_with_a_malformed_field_makes_the_audit_file_unknown(tmp_path, over):
+    ledger = _write_audit_rows(tmp_path, [_settlement_row(**over)])
+    assert build_delivery._removal_audit_lines(ledger) is None
+
+
+def test_one_malformed_settlement_row_among_valid_rows_makes_the_whole_file_unknown(tmp_path):
+    rows = [_settlement_row(), _settlement_row(stage="settled"), _settlement_row(stage=None)]
+    assert build_delivery._removal_audit_lines(_write_audit_rows(tmp_path, rows)) is None
+
+
+def test_a_non_finite_settlement_timestamp_among_valid_rows_makes_the_whole_file_unknown(tmp_path):
+    rows = [_settlement_row(), _settlement_row(recorded_at=float("nan")),
+            _settlement_row(stage="settled")]
+    assert build_delivery._removal_audit_lines(_write_audit_rows(tmp_path, rows)) is None
