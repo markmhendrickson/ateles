@@ -115,6 +115,8 @@ def _read_json(request: urllib.request.Request) -> dict:
     handlers: list = [si._NoRedirectHandler]
     if request.type != "https":  # meant for this computer: a proxy would carry the token off it unencrypted
         handlers.append(urllib.request.ProxyHandler({}))
+        # A name could be looked up to another machine, a number cannot.
+        request.host = re.sub(r"(?i)\Alocalhost(?=:|\Z)", "127.0.0.1", request.host)
     opener = urllib.request.build_opener(*handlers)
     with opener.open(request, timeout=5) as response:
         raw = response.read(_MAX_BYTES + 1)
@@ -176,8 +178,9 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
 
 
 def _has_blocker(value: str) -> bool:
-    blank_symbols = {"\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"}
-    return any(unicodedata.category(char)[0] in "LNPS" and char not in blank_symbols
+    """Whether the text says something: a visible letter or digit. Marks and symbols alone do not."""
+    blank_letters = {"\u115f", "\u1160", "\u3164", "\uffa0"}
+    return any(unicodedata.category(char)[0] in "LN" and char not in blank_letters
                for char in value)
 
 

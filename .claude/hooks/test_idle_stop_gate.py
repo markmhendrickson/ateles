@@ -145,11 +145,11 @@ class TaskRules(GateCase):
             self.assertFalse(task_lifecycle.is_terminal(state))
 
     def test_only_a_visible_blocker_exempts(self):
-        for value in ("Waiting on input", "café", "مرحبا", "नमस्ते", "😀"):
+        for value in ("Waiting on input", "café", "مرحبا", "नमस्ते", "等待", "#12", "(a)"):
             with self.subTest(value=value):
                 self.assert_allowed([task(blocked_reason=value)])
         for value in (None, "", "\u200b\u2060\n\u00a0", "\u0301", "\u115f", "\u1160",
-                      "\u2800", "\u3164", "\uffa0"):
+                      "\u2800", "\u3164", "\uffa0", "-", "...", "—", "?!", "()", "_", "$", "+", "✓", "😀", " . \n"):
             with self.subTest(value=repr(value)):
                 self.receipt.unlink(missing_ok=True)
                 self.assert_refused(MOVE, [task(blocked_reason=value)])
@@ -346,13 +346,15 @@ class Reads(GateCase):
         proxy = f"http://127.0.0.1:{ports['proxy']}"
         clean = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
         with patch.dict(os.environ, {**clean, "http_proxy": proxy, "https_proxy": proxy, "all_proxy": proxy}, clear=True):
-            for scheme, host in (("http", "127.0.0.1"), ("http", "localhost"), ("HTTP", "127.0.0.1")):
+            find = socket.getaddrinfo
+            for scheme, host in (("http", "127.0.0.1"), ("http", "localhost"), ("HTTP", "LocalHost")):
                 base = f"{scheme}://{host}:{ports['server']}"
-                with self.subTest(base=base):
+                with self.subTest(base=base), patch.object(socket, "getaddrinfo", side_effect=find) as looked_up:
                     self.assertTrue(gate._credentials_valid(base, "opaque"))
                     self.assertEqual(gate._read_json(gate.urllib.request.Request(
                         base + "/x", headers={"Authorization": "Bearer opaque"})), {"total": 0})
                     self.assertIn(b"Bearer opaque", seen["server"].pop())
+                    self.assertEqual({call.args[0] for call in looked_up.call_args_list}, {"127.0.0.1"})
                     self.assertEqual(seen["proxy"], [])
             with self.assertRaises(OSError):
                 gate._read_json(gate.urllib.request.Request(
@@ -498,6 +500,19 @@ class Roles(GateCase):
                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(gate.main(), expected)
             self.role_path.unlink(missing_ok=True)
+
+    def test_the_gate_is_wired_once_and_runs_after_the_other_stop_hooks(self):
+        """Without its line in the settings the gate never runs, and nothing else would show it."""
+        hooks = Path(gate.__file__).parent
+        groups = json.loads((hooks.parent / "settings.json").read_text())["hooks"]
+        wired = [(event, group.get("matcher", ""), hook["command"].rstrip('"').rsplit("/", 1)[-1])
+                 for event, entries in groups.items() for group in entries for hook in group["hooks"]]
+        self.assertEqual([name for event, _, name in wired if event == "Stop"],
+                         ["stop_finalizer.py", "decision_shape_gate.py", "idle_stop_gate.py"])
+        reference = json.loads((hooks / "hook_wiring_reference.json").read_text())
+        for found in (wired, [tuple(entry) for entry in reference["wirings"]]):
+            self.assertEqual([entry for entry in found if "idle_stop_gate.py" in entry[-2:]],
+                             [("Stop", "", "idle_stop_gate.py")] if found is wired else [("Stop", "idle_stop_gate.py", "")])
 
 
 if __name__ == "__main__":
