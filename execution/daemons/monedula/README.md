@@ -59,8 +59,11 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
 The operator's current resolution script remains the route in use until a live
 run of `execution/scripts/payment_answer.py` on a zero-amount test approval
 has passed and the operator switches routes. The new signed answer script takes
-the approval entity id, the literal answer, and
-`approved` or `rejected`. It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
+the approval entity id, the literal answer as one argument (in quotes when it
+has spaces), and `approved` or `rejected`:
+`python3 execution/scripts/payment_answer.py <entity id> 'yes <handler>' approved`, or
+`python3 execution/scripts/payment_answer.py <entity id> 'no, wrong session' rejected`.
+It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
 `ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
 `NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
 the answer before the status and verifies both values and their observation

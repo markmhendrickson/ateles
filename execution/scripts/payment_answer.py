@@ -52,6 +52,11 @@ REPAIR = (
     "answer. Any repair is the operator's, with the current resolution script "
     "(answer.sh)."
 )
+USAGE = (
+    "The answer is one argument, so put it in quotes when it has spaces: "
+    "payment_answer.py <entity id> 'yes <handler>' approved, or "
+    "payment_answer.py <entity id> 'no, wrong session' rejected."
+)
 
 
 class RefusingArgumentParser(argparse.ArgumentParser):
@@ -209,7 +214,7 @@ def main(
     now: datetime | None = None,
 ) -> int:
     parser = RefusingArgumentParser(
-        description="Record a signed payment approval answer."
+        description="Record a signed payment approval answer. " + USAGE
     )
     parser.add_argument("entity_id")
     parser.add_argument("answer")
@@ -217,7 +222,7 @@ def main(
     try:
         args = parser.parse_args(argv)
     except ValueError as exc:
-        print(f"Refusing: {exc}. Nothing was written.", file=sys.stderr)
+        print(f"Refusing: {exc}. Nothing was written. {USAGE}", file=sys.stderr)
         return 1
     if not args.entity_id.startswith("ent_") or len(args.entity_id) <= 4:
         print(
@@ -226,7 +231,7 @@ def main(
         )
         return 1
     if args.status not in ("approved", "rejected"):
-        print("Refusing: status must be approved or rejected. Nothing was written.", file=sys.stderr)
+        print(f"Refusing: status must be approved or rejected. Nothing was written. {USAGE}", file=sys.stderr)
         return 1
     config = os.environ if environ is None else environ
     for name in REQUIRED_ENV:

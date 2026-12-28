@@ -199,10 +199,13 @@ def test_invalid_input_and_missing_configuration_make_no_calls(capsys):
     assert not fake.calls
 
 
-def test_missing_cli_argument_refuses_before_write(capsys):
+@pytest.mark.parametrize("typed", ["", "yes session approved", "attended session", "no, wrong session rejected", "yes session"])
+def test_an_answer_without_quotes_refuses_and_shows_how_to_quote(typed, capsys):
     fake = FakeNeotoma()
-    assert payment_answer.main(["ent_123"], runner=fake, environ=configured_env()) == 1
-    assert "Nothing was written" in capsys.readouterr().err
+    assert payment_answer.main(["ent_123", *typed.split()], runner=fake, environ=configured_env()) == 1
+    message = capsys.readouterr().err
+    assert "Nothing was written" in message
+    assert "in quotes" in message and "'yes <handler>' approved" in message
     assert not fake.calls
 
 
