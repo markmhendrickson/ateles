@@ -89,6 +89,8 @@ that cannot be read holds every lens.
 printed first. `summary.json` is rewritten after every lens, so an interrupt
 keeps the partial results. A verdict whose head moved is renamed
 `<lens>.verdict.md.stale` so it cannot be mistaken for a delivered one.
+A verdict whose head could not be re-read after three attempts is kept at its
+original path with status `head_unverified`; it is not posted.
 
 ## Exit codes
 
@@ -97,6 +99,7 @@ keeps the partial results. A verdict whose head moved is renamed
 | 0 | Every requested lens delivered (and, with `--post`, posted) | Nothing |
 | 2 | Usage error, or the PR head could not be read | Fix the arguments |
 | 3 | At least one `FALL BACK TO LOCAL LENS: <lens> (<reason>)` line | Run exactly those lenses locally and post as usual; delivered lenses keep their verdicts |
+| 7 | A post-review head re-read failed after three attempts | Check the head, then re-run; the unposted verdict is kept for the head recorded at startup, and remaining lenses show `not run: PR head unreadable` |
 | 4 | Verdicts delivered but a `--post` failed (`POST FAILED: <lens> (...)` line) | The verdict is NOT on the PR; post it by hand (below) or re-run if the head moved |
 | 6 | At least one lens was not run (`NOT RUN: <lens> (...)` line): its role is blocked on Fly, or its prompt could not be read from the swarm's `main` (the line says which) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the role block is cleared, or once the prompt is readable (a `gh` failure is usually temporary; check `gh auth status`). Nothing was dispatched, stored or posted for them |
 | 5 | Fly is paused on this host (`execution/scripts/fly_pause.py`); the log line starts `Fly paused` | Wait for the pause to end, then re-run. Do NOT run the lenses locally instead; lenses stopped by the pause show `not_run` in `summary.json` |
@@ -160,7 +163,8 @@ that rather than re-implementing it.
   returns a model's summary of a page, not the page. Changes present only in
   Neotoma are not visible to those jobs until mirrored. A prompt that cannot be
   read (error, empty, over 60,000 bytes) means that lens is not run (exit 6).
-- The Fly job holds a read-only GitHub token for `--repo`; it cannot comment or
-  approve, which is why posting is a separate step.
+- The Fly job holds a read-only GitHub token for `--repo`, scoped to contents,
+  pull requests, checks and statuses; it cannot comment or approve, which is
+  why posting is a separate step.
 - It needs the Neotoma env pair in the environment and a Neotoma task id (the
   dispatch rule requires one).

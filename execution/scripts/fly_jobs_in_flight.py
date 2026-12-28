@@ -135,7 +135,7 @@ def marker_state(row: object, now: float, maximum: float,
         return "unknown"
     try:
         age = now - written
-        if not math.isfinite(written) or not math.isfinite(age) or age < 0:
+        if not math.isfinite(written) or written <= 0 or not math.isfinite(age) or age < 0:
             return "unknown"
     except (OverflowError, TypeError, ValueError):
         return "unknown"

@@ -955,7 +955,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "The job reads GitHub and does not deliver to it. On Fly it gets a "
-            "read-only App token for --repository (contents and pull requests, "
+            "read-only App token for --repository (contents, pull requests, "
+            "checks and statuses, "
             "read); it cannot push, comment, approve or open a pull request. A "
             "run on this machine (--runner local, or a fallback from Fly) uses "
             "the scoped token named by --github-token-env, which is required "

@@ -57,6 +57,84 @@ def test_sink_summary_reports_unreadable_rows_without_losing_valid_rows(tmp_path
     assert ("sink records unavailable" in text) is (kind == "invalid")
 
 
+def test_warn_and_above_summary_excludes_lower_and_unclassified_rows(tmp_path, capsys):
+    from datetime import datetime
+
+    day = datetime.now().strftime("%Y%m%d")
+    path = tmp_path / f"shadow-{day}.jsonl"
+    rows = [
+        {"kind": "store", "title": "routine", "level": "info", "daemon": "apis"},
+        {"kind": "store", "title": "missing", "daemon": "apis"},
+        {"kind": "store", "title": "unknown", "level": "unexpected", "daemon": "apis"},
+        {"kind": "store", "title": "numeric", "level": 1, "daemon": "apis"},
+        {"kind": "store", "title": "warning", "level": "warn", "daemon": "apis"},
+        {"kind": "store", "title": "urgent", "level": "critical", "daemon": "apis"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert sink.main(["--summary", "--min-level", "warn", "--dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "notify sink records (2 rows" in output
+    assert "warning" in output and "urgent" in output
+    assert "routine" not in output and "missing" not in output and "unknown" not in output
+    assert "numeric" not in output
+    assert "incomplete: 3 unreadable rows" in output
+
+
+def test_summarize_min_level_warn_returns_only_warn_and_above(tmp_path):
+    from datetime import datetime
+
+    day = datetime.now().strftime("%Y%m%d")
+    path = tmp_path / f"shadow-{day}.jsonl"
+    rows = [
+        {"kind": "store", "title": "routine", "level": "info"},
+        {"kind": "store", "title": "missing"},
+        {"kind": "store", "title": "unknown", "level": "unexpected"},
+        {"kind": "store", "title": "warning", "level": "warn"},
+        {"kind": "store", "title": "urgent", "level": "critical"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    summary = sink.summarize(directory=tmp_path, min_level="warn")
+    assert [row[4] for row in summary["rows"]] == ["warning", "urgent"]
+    assert summary["unreadable_rows"] == 2
+
+
+@pytest.mark.parametrize("invalid_level", [
+    pytest.param(None, id="missing"),
+    pytest.param("unexpected", id="unknown-string"),
+    pytest.param(1, id="non-string"),
+    pytest.param("WARN", id="wrong-case"),
+    pytest.param(" warn ", id="surrounding-whitespace"),
+    pytest.param({"value": "warn"}, id="nested-dict"),
+])
+def test_summarize_rejects_each_unclassified_level(tmp_path, invalid_level):
+    from datetime import datetime
+
+    day = datetime.now().strftime("%Y%m%d")
+    path = tmp_path / f"shadow-{day}.jsonl"
+    invalid = {"kind": "store", "title": "unclassified"}
+    if invalid_level is not None:
+        invalid["level"] = invalid_level
+    rows = [invalid, {"kind": "store", "title": "warning", "level": "warn"}]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    summary = sink.summarize(directory=tmp_path, min_level="warn")
+    assert [row[4] for row in summary["rows"]] == ["warning"]
+    assert summary["unreadable_rows"] == 1
+
+
+def test_summary_rejects_unknown_min_level(tmp_path):
+    with pytest.raises(ValueError, match="^unknown minimum level: unexpected$"):
+        sink.summarize(directory=tmp_path, min_level="unexpected")
+
+
+def test_summary_cli_rejects_unknown_min_level():
+    with pytest.raises(SystemExit) as exc_info:
+        sink.main(["--summary", "--min-level", "unexpected"])
+    assert exc_info.value.code == 2
+
+
 class FakeHttp:
     """Fake transport; replays the old result for a repeated idempotency key."""
 
