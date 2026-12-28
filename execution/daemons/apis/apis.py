@@ -279,6 +279,7 @@ from lib.daemon_runtime.action_type import (  # noqa: E402
     resolve_gate_action_type,
 )
 from lib.daemon_runtime.gating import (  # noqa: E402
+    _fetch_entity,
     _snapshot_with_tenant,
     ExecutionPolicy,
     checkpoint_already_dispatched,
@@ -546,9 +547,58 @@ def _dispatch_action_class(skill: str | None, snapshot: dict) -> str:
     return _infer_action_type(skill, snapshot) or model_tiering.ACTION_TASK_DISPATCH_FALLBACK
 
 
+async def _approved_session_pr_build(
+    task_id: str, snapshot: dict, skill: str | None,
+    action_type: str | None, policy: ExecutionPolicy,
+) -> tuple[bool, str | None]:
+    """Prove the narrow PR-only build path; return a safe held reason on failure."""
+    if (
+        not build_delivery.is_delivery_dispatch(skill, action_type)
+        or snapshot.get("action_type") != build_delivery.DELIVERY_ACTION_TYPE
+        or snapshot.get("task_type") == "existing_pr_correction"
+    ):
+        return False, None
+    if not names_a_session(snapshot.get("owner")):
+        return False, "missing session owner"
+    if not policy.loaded or policy.blast_radius_for(action_type) != BlastRadius.HIGH:
+        return False, "PR-only policy not proven"
+    parent_id = snapshot.get("plan_id")
+    if (
+        not isinstance(parent_id, str)
+        or re.fullmatch(r"ent_[A-Za-z0-9_]+", parent_id) is None
+        or parent_id == task_id
+    ):
+        return False, "missing or malformed parent id"
+    try:
+        task_user = await asyncio.to_thread(fetch_entity_user_id, task_id)
+        parent_user = await asyncio.to_thread(fetch_entity_user_id, parent_id)
+    except Exception as exc:  # noqa: BLE001 — no tenant proof means no exception
+        log.warning("[%s] PR-only tenant read failed: %s", DAEMON_NAME, type(exc).__name__)
+        return False, "tenant not proven"
+    if (
+        not isinstance(task_user, str) or not task_user.strip()
+        or not isinstance(parent_user, str) or not parent_user.strip()
+        or task_user != parent_user
+    ):
+        return False, "tenant not proven"
+    try:
+        parent = await asyncio.to_thread(_fetch_entity, parent_id)
+        if not isinstance(parent, dict) or parent.get("entity_type") not in {"plan", "task"}:
+            return False, "parent unreadable"
+        fields = parent.get("snapshot")
+        if not isinstance(fields, dict):
+            return False, "parent unreadable"
+        if fields.get("status") != "approved":
+            return False, "parent not approved"
+        return True, None
+    except Exception as exc:  # noqa: BLE001 — no approval proof means no exception
+        log.warning("[%s] PR-only approval read failed: %s", DAEMON_NAME, type(exc).__name__)
+        return False, "parent unreadable"
+
+
 def _confidence_is_explicit(snapshot: dict) -> bool:
     """True when the snapshot carries a `confidence`/`confidence_score` value
-    that actually parses as a number — i.e. some producer scored this task.
+    that parses as a number. This alone does not prove producer provenance.
     """
     raw = snapshot.get("confidence", snapshot.get("confidence_score"))
     if raw is None:
@@ -700,6 +750,7 @@ import github_gateway  # noqa: E402
 import audit_queue  # noqa: E402
 
 import build_delivery  # noqa: E402
+from lib.daemon_runtime.task_ownership import names_a_session  # noqa: E402
 import fly_queue_report  # noqa: E402
 import cloud_only  # noqa: E402
 import model_tiering  # noqa: E402
@@ -4742,32 +4793,48 @@ async def _dispatch_task(
         policy = resolve_policy_for_agent(skill)
         resolved_action = _resolve_gate_action_type(skill, snapshot, policy)
         action_type = resolved_action.value
+        gate_action_type = action_type
+        gate_policy = policy
+        pr_build_proven, pr_build_hold_reason = await _approved_session_pr_build(
+            entity_id, snapshot, skill, action_type, policy
+        )
+        if pr_build_proven:
+            gate_action_type = producer_confidence.PR_ONLY_BUILD_ACTION
+            gate_policy = dataclasses.replace(
+                policy,
+                low_blast_action_types=(
+                    policy.low_blast_action_types | {gate_action_type}
+                ),
+            )
         # ateles#902: populate confidence ahead of the read. When no producer
         # scored this task, this mechanically scores it (per confidence_rubric
         # ent_22fd6f25159f1f2689726780) instead of the gate reading an absent
         # field as a silent 0.0 — and marks it unscored so the checkpoint
         # reason says "never scored", not "low confidence".
-        action_type_recognized = bool(action_type) and (
-            action_type.strip().lower()
-            in (policy.low_blast_action_types | policy.high_blast_action_types)
+        action_type_recognized = bool(gate_action_type) and (
+            gate_action_type.strip().lower()
+            in (gate_policy.low_blast_action_types | gate_policy.high_blast_action_types)
         )
         has_owner = bool(deciding_assignee) or skill is not None
         relationship_count = int(snapshot.get("relationship_count", 0) or 0)
-        # ateles#1142: a task nobody scored gets a real producer score on a
-        # cheap tier BEFORE the gate reads it, so the gate decides on a
-        # judgment instead of the mechanical estimate. Any failure leaves the
-        # snapshot as it was, which is the unscored path below, unchanged.
+        # A PR-only build always obtains a fresh producer score. Its stored
+        # number has no provenance, so remove both score aliases before the
+        # gate reads the snapshot. Other unscored tasks use the same scorer.
         confidence_source = ""
         confidence_rationale = ""
         confidence_capped_from = None
         scoring_note = ""
         produced_score = None
-        gate_snapshot = snapshot
-        if not _confidence_is_explicit(snapshot):
+        gate_snapshot = (
+            {key: value for key, value in snapshot.items()
+             if key not in {"confidence", "confidence_score"}}
+            if pr_build_proven else snapshot
+        )
+        if not _confidence_is_explicit(gate_snapshot):
             attempt = await producer_confidence.score_unscored_task(
-                snapshot,
-                action_type=action_type,
-                policy=policy,
+                gate_snapshot,
+                action_type=gate_action_type,
+                policy=gate_policy,
                 task_entity_id=entity_id,
                 mechanical_value=score_confidence(
                     snapshot,
@@ -4782,7 +4849,7 @@ async def _dispatch_task(
             produced_score = produced
             if produced is not None:
                 # The validated value, unrounded: it is what the gate compares.
-                gate_snapshot = {**snapshot, "confidence": produced.value}
+                gate_snapshot = {**gate_snapshot, "confidence": produced.value}
                 confidence_source = produced.source
                 confidence_rationale = produced.rationale
                 confidence_capped_from = produced.capped_from
@@ -4806,8 +4873,8 @@ async def _dispatch_task(
         )
         decision = evaluate_gate(
             confidence=confidence,
-            action_type=action_type,
-            policy=policy,
+            action_type=gate_action_type,
+            policy=gate_policy,
             successful_recurrences=_successful_recurrences(snapshot),
             confidence_unscored=confidence_unscored,
         )
@@ -4820,13 +4887,19 @@ async def _dispatch_task(
             # the confidence at all, so it is left as the policy decided it.
             withheld = evaluate_gate(
                 confidence=0.0,
-                action_type=action_type,
-                policy=policy,
+                action_type=gate_action_type,
+                policy=gate_policy,
                 successful_recurrences=_successful_recurrences(snapshot),
                 confidence_unscored=True,
             )
             if withheld.action != GateAction.AUTO_EXECUTE:
                 decision = dataclasses.replace(withheld, confidence=confidence)
+        if pr_build_proven and produced_score is None:
+            decision = dataclasses.replace(
+                decision,
+                action=GateAction.CHECKPOINT,
+                reason="PR-only build scorer refused",
+            )
         if decision.action == GateAction.AUTO_EXECUTE and produced_score is not None:
             # A producer score is about to authorise a run. Record it durably
             # and prove it by read-back BEFORE the worker is dispatched; if that
@@ -4930,6 +5003,8 @@ async def _dispatch_task(
                         plan_summary=(
                             f"Assigned to {skill}. Action: {action_type or 'unknown'}. "
                             f"Trigger: {trigger}. {decision.reason}."
+                            + (f" PR-only proof: {pr_build_hold_reason}."
+                               if pr_build_hold_reason else "")
                             + _scoring_summary(
                                 decision.confidence_source,
                                 confidence,
