@@ -845,10 +845,18 @@ def pr_draft_decision(snapshot: Mapping[str, object] | None,
                       repository: str) -> tuple[bool, str]:
     """Whether a new PR must be a draft, and the reason to report after opening."""
     repo = validate_repository(repository).lower()
-    listed = {name.strip().lower() for name in
-              os.environ.get(MERGE_DEPLOYS_REPOS_ENV, "").split(",")}
-    if repo in listed:
-        return True, "repository list"
+    raw = os.environ.get(MERGE_DEPLOYS_REPOS_ENV, "")
+    if raw != "":
+        # The list is a safety setting. When it is set, every entry must be a strict
+        # owner/name; a blank or malformed entry means the list cannot be trusted to
+        # name this repository, so the pull request is opened as a draft.
+        entries = [name.strip() for name in raw.split(",")]
+        try:
+            listed = {validate_repository(name).lower() for name in entries}
+        except BuildWorktreeError:
+            return True, "repository list unreadable"
+        if repo in listed:
+            return True, "repository list"
     task = snapshot or {}
     if "pr_draft" in task:
         # A present field that is anything but False (null and malformed values
@@ -1892,9 +1900,12 @@ def _verify_created_pr_draft(repository: str, number: int) -> str | None:
 
     try:
         token = github_app_token.identity_token("pr_opener", repository)
-        if not isinstance(token, str) or not token:
-            return ("draft state could not be read back: PR-opener credential unavailable, "
-                    "and the pull request could not be closed; close it by hand")
+    except (OSError, ValueError):
+        token = ""
+    if not isinstance(token, str) or not token:
+        return ("draft state could not be read back: PR-opener credential unavailable, "
+                "and the pull request could not be closed; close it by hand")
+    try:
         done = subprocess.run(
             ["gh", "api", f"repos/{repository}/pulls/{number}"],
             capture_output=True, text=True, timeout=30, check=False,

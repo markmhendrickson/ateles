@@ -205,6 +205,16 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ({"pr_draft": False}, "", False, ""),
     ({}, "", False, ""),
     ({}, "OWNER/REPO", True, "repository list"),
+    ({}, "other/one, OWNER/REPO", True, "repository list"),
+    # A malformed or blank entry makes the whole safety list untrustworthy: draft.
+    ({}, "owner/repo,", True, "repository list unreadable"),
+    ({}, ",owner/repo", True, "repository list unreadable"),
+    ({}, "owner/repo,,other/one", True, "repository list unreadable"),
+    ({}, " ", True, "repository list unreadable"),
+    ({}, "not-a-repo", True, "repository list unreadable"),
+    ({}, "owner/repo.git", True, "repository list unreadable"),
+    ({}, "owner\\repo", True, "repository list unreadable"),
+    ({"pr_draft": False}, "other/one,bad entry", True, "repository list unreadable"),
     ({"pr_draft": False}, "owner/repo", True, "repository list"),
     # The title and brief text are never read, whatever they say.
     ({"description": "Please open a draft PR."}, "", False, ""),
@@ -420,6 +430,26 @@ def test_unreadable_created_pr_state_is_also_closed_and_a_draft_is_left_alone(mo
     monkeypatch.setattr(delivery.subprocess, "run", run_draft)
     assert _REAL_VERIFY_PR_DRAFT(REPO, 99) is None
     assert len(calls) == 1  # a draft is never touched
+
+
+@pytest.mark.parametrize("fault", [OSError("no credential file"), ValueError("bad credential")])
+def test_credential_failure_in_the_draft_check_reports_it_cannot_close_the_pr(monkeypatch, fault):
+    import subprocess
+
+    calls = []
+
+    def mint(identity, repository):
+        raise fault
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(github_app_token, "identity_token", mint)
+    monkeypatch.setattr(delivery.subprocess, "run", run)
+    got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
+    assert "credential unavailable" in got and got.endswith("close it by hand")
+    assert calls == []  # nothing is read or closed without the designated credential
 
 
 def test_created_pr_draft_readback_requires_pr_opener_credential(monkeypatch):
