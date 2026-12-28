@@ -917,7 +917,10 @@ def resolve_artifact_ref(
         token = provider(repository)
     except Exception:  # noqa: BLE001 - token mint failure is unknown, never ambient fallback
         return "unavailable"
-    if token is not None and not isinstance(token, str):
+    if token is not None and (
+        not isinstance(token, str)
+        or (token and re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", token) is None)
+    ):
         return "unavailable"
     identity_kind = "pr_opener" if token else "ambient"
     child_env = (

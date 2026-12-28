@@ -1276,6 +1276,22 @@ def test_token_provider_failure_does_not_use_ambient_credentials(monkeypatch):
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "token",
+    ["token with space", "token\nnewline", "token\x1fcontrol", "x" * 256, 'token"quote'],
+    ids=["space", "newline", "control", "too-long", "quote"],
+)
+def test_malformed_provider_token_never_reaches_child_environment(monkeypatch, token):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    calls = _fake_gh(monkeypatch, returncode=0)
+
+    assert apis.resolve_artifact_ref(ref, token_provider=lambda repo: token) == "unavailable"
+    assert calls == []
+
+
 def test_private_repo_404_keeps_result_and_names_identity_without_token(
     writes, spawn, monkeypatch, caplog
 ):
