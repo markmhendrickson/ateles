@@ -3845,10 +3845,10 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
 
 
 def _queue_head(rows: list[dict]) -> dict:
-    # Only an explicit true marker grants review priority. Legacy or malformed
-    # markers remain live build waiters, ordered FIFO after reviews.
+    # Only an explicit false marker sorts behind reviews. Missing or malformed
+    # markers may be reviews, so they share the review FIFO group.
     return min(rows, key=lambda row: (
-        row.get("review") is not True, row["entered_at"], row["run_id"]
+        row.get("review") is False, row["entered_at"], row["run_id"]
     ))
 
 

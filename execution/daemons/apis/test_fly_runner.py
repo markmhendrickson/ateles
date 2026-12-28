@@ -3317,11 +3317,12 @@ def _fair_queue_setup(monkeypatch):
     ([("review-later", 950, True), ("review-first", 900, True)], "review-first"),
     ([("build-later", 950, False), ("build-first", 900, False)], "build-first"),
     ([("review-later", 950, True), ("missing", 900, None),
-      ("review-first", 925, True)], "review-first"),
+      ("review-first", 925, True)], "missing"),
     ([("review-later", 950, True), ("malformed", 900, "unknown"),
-      ("review-first", 925, True)], "review-first"),
+      ("review-first", 925, True)], "malformed"),
 ], ids=["build-before-review", "review-before-build", "reviews-fifo",
-        "builds-fifo", "missing-marker-is-build", "malformed-marker-is-build"])
+        "builds-fifo", "missing-marker-is-possible-review",
+        "malformed-marker-is-possible-review"])
 def test_queue_head_prioritizes_reviews_and_preserves_group_fifo(waiters, expected):
     rows = [
         {"run_id": run_id, "entered_at": entered_at,
