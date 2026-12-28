@@ -209,19 +209,28 @@ def test_session_filed_approved_pr_build_with_low_score_stays_held(world, scorer
 def test_session_filed_approved_pr_build_with_explicit_low_score_stays_held(
     world, scorer, monkeypatch
 ):
-    scorer('{"confidence": 0.99}')
+    scorer('{"confidence": 0.40}')
     _dispatch(_approved_build(monkeypatch, confidence=0.40))
-    assert world["runner_calls"] == []
+    assert len(world["runner_calls"]) == 1
     assert world["spawns"] == []
     assert _only_brief(world)["decision"].reason == "below confidence threshold"
+
+
+def test_stored_high_score_cannot_override_low_producer_score(world, scorer, monkeypatch):
+    scorer('{"confidence": 0.40}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert _only_brief(world)["decision"].confidence == 0.40
 
 
 def test_existing_score_without_proven_assessment_keeps_pr_build_held(
     world, scorer, monkeypatch
 ):
+    scorer('{"confidence": 0.93}')
     world["assessment_ok"] = False
     _dispatch(_approved_build(monkeypatch, confidence=0.95))
-    assert world["runner_calls"] == []
+    assert len(world["runner_calls"]) == 1
     assert world["spawns"] == []
     assert _only_brief(world)["decision"].action.value.startswith("checkpoint")
 
@@ -229,11 +238,12 @@ def test_existing_score_without_proven_assessment_keeps_pr_build_held(
 def test_existing_score_gets_proven_assessment_before_pr_dispatch(
     world, scorer, monkeypatch
 ):
-    _dispatch(_approved_build(monkeypatch, confidence=0.95))
-    assert world["runner_calls"] == []
+    scorer('{"confidence": 0.93}')
+    _dispatch(_approved_build(monkeypatch, confidence=0.40))
+    assert len(world["runner_calls"]) == 1
     assert world["events"] == ["assessment", "spawn"]
-    assert world["assessments"][0]["value"] == 0.95
-    assert world["assessments"][0]["source"] == "task_snapshot"
+    assert world["assessments"][0]["value"] == 0.93
+    assert world["assessments"][0]["source"] == producer_confidence.PRODUCER_SOURCE
     assert world["spawns"] == [("cicada", "ent_task_1")]
 
 
@@ -246,6 +256,21 @@ def test_existing_score_cannot_dispatch_when_scorer_is_disabled(
     assert world["runner_calls"] == []
     assert world["spawns"] == []
     assert world["briefs"]
+
+
+@pytest.mark.parametrize("reply,ok", [
+    ('{"confidence": 0.93}', False),
+    ('{"confidence": "bad"}', True),
+    (RuntimeError("scorer failed"), True),
+])
+def test_existing_score_is_held_when_scorer_refuses_or_fails(
+    world, scorer, monkeypatch, reply, ok
+):
+    scorer(reply, ok=ok)
+    _dispatch(_approved_build(monkeypatch, confidence=0.95))
+    assert len(world["runner_calls"]) == 1
+    assert world["spawns"] == []
+    assert "scorer refused" in _only_brief(world)["plan_summary"]
 
 
 def test_approved_task_parent_is_scored_and_dispatched(world, scorer, monkeypatch):
@@ -264,6 +289,11 @@ def test_approved_task_parent_is_scored_and_dispatched(world, scorer, monkeypatc
     ("usr_test", None, False),
     ("usr_test", "usr_other", False),
     ("usr_test", "usr_test", True),
+    (42, 42, False),
+    (["usr_test"], ["usr_test"], False),
+    ({"id": "usr_test"}, {"id": "usr_test"}, False),
+    ("", "", False),
+    (" ", " ", False),
 ])
 def test_unproven_same_tenant_keeps_pr_build_held(
     world, scorer, monkeypatch, task_user, parent_user, raises
@@ -286,6 +316,7 @@ def test_unproven_same_tenant_keeps_pr_build_held(
     assert world["runner_calls"] == []
     assert world["spawns"] == []
     assert world["briefs"]
+    assert "tenant not proven" in _only_brief(world)["plan_summary"]
 
 
 @pytest.mark.parametrize("parent", [
@@ -302,6 +333,12 @@ def test_unproven_parent_keeps_build_held(world, scorer, monkeypatch, parent):
     assert world["runner_calls"] == []
     assert world["spawns"] == []
     assert world["briefs"]
+    reason = (
+        "parent not approved"
+        if isinstance(parent, dict) and parent.get("entity_type") == "plan"
+        else "parent unreadable"
+    )
+    assert reason in _only_brief(world)["plan_summary"]
 
 
 def test_parent_read_failure_keeps_build_held(world, scorer, monkeypatch):
@@ -316,6 +353,25 @@ def test_parent_read_failure_keeps_build_held(world, scorer, monkeypatch):
     assert world["runner_calls"] == []
     assert world["spawns"] == []
     assert world["briefs"]
+    assert "parent unreadable" in _only_brief(world)["plan_summary"]
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"owner": None}, "missing session owner"),
+    ({"plan_id": None}, "missing or malformed parent id"),
+    ({"plan_id": "123"}, "missing or malformed parent id"),
+    ({"plan_id": "ent_"}, "missing or malformed parent id"),
+    ({"plan_id": "ent_approved_plan "}, "missing or malformed parent id"),
+    ({"plan_id": "ent_task_1"}, "missing or malformed parent id"),
+])
+def test_each_pr_proof_failure_has_its_own_held_reason(
+    world, scorer, monkeypatch, changes, reason
+):
+    scorer('{"confidence": 0.99}')
+    _dispatch(_approved_build(monkeypatch, **changes))
+    assert world["runner_calls"] == []
+    assert world["spawns"] == []
+    assert reason in _only_brief(world)["plan_summary"]
 
 
 def test_unreadable_policy_keeps_build_held(world, scorer, monkeypatch):
@@ -329,6 +385,7 @@ def test_unreadable_policy_keeps_build_held(world, scorer, monkeypatch):
     assert world["runner_calls"] == []
     assert world["spawns"] == []
     assert world["briefs"]
+    assert "PR-only policy not proven" in _only_brief(world)["plan_summary"]
 
 
 @pytest.mark.parametrize("changes", [
