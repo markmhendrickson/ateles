@@ -224,7 +224,7 @@ ALLOW_CASES = (
     'gh api repos/o/r/issues -X HEAD',
     'gh api graphql -f query=\'\nquery($n:Int!) {\n  x(n: $n) { id }\n}\n\' -F n="$N"',
     'gh api graphql -f query="query { x(id: $ID) { id } }"',
-    "gh api $U -f query='query { x }'", 'gh api -X=GET repos/o/r/pulls/4',
+    'gh api -X=GET repos/o/r/pulls/4',
     'gh api -i repos/o/r/pulls/4', 'gh api -X PUT repos/o/r/topics',
     'R=repos/o/r/labels; gh api -X PATCH $R/1',
     'R=repos/o/r; gh api -X PATCH "${R}/labels/1" --input f',
@@ -259,6 +259,8 @@ def test_api_write_allows_agent_login(command, fake_gh):
     'gh api -X DELETE "$URL"',
     "gh api -X PATCH \"$URL\" -f query='{ viewer { login } }'",
     "gh api -X PUT $U -f query='query { x }'",
+    "gh api $U -f query='query { x }'",
+    "gh api \"$URL\" -f query='query { x }' -f title=x",
     'gh api "$(printf %s "$URL")" -X PATCH',
 ))
 def test_api_write_to_an_address_that_cannot_be_read_is_refused_even_for_the_agent_login(command, fake_gh):

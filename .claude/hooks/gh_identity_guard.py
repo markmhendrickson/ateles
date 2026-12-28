@@ -189,10 +189,9 @@ def _api_write(args: list[str]) -> bool:
     query = next((value for option, value in options
                   if option in {"-f", "-F", "--field", "--raw-field"} and value.startswith("query=")), None)
     unknown_address = not address or any(mark in address for mark in ("$", "\ue000", "__GH_SUB_"))
-    named_method = any(option in {"-X", "--method"} for option, _ in options)
-    # An address nobody can read with a named method is a REST call whatever fields it
-    # carries: a harmless-looking query field must not decide for a PATCH or DELETE.
-    if graphql or (unknown_address and query is not None and not named_method):
+    # An address nobody can read is never taken for GraphQL: fields imply a POST to it, and a
+    # harmless-looking query field must not decide for a REST write to an issues path.
+    if graphql:
         if any(option == "--input" for option, _ in options):
             return True
         return _may_mutate(query or "")
