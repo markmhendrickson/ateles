@@ -7162,7 +7162,10 @@ def sweep_terminal_task_checkpoints(
         not isinstance(total, int) or isinstance(total, bool)
         or total < offset + len(rows) or (not rows and offset < total)
         or (len(rows) < HELD_CHECKPOINT_SWEEP_PAGE_SIZE and offset + len(rows) < total)
-        or ("has_more" in page and page["has_more"] != (offset + len(rows) < total))
+        or ("has_more" in page and (
+            not isinstance(page["has_more"], bool)
+            or page["has_more"] != (offset + len(rows) < total)
+        ))
     ):
         counts["unknown"] += 1
         return counts, candidates
@@ -7251,7 +7254,10 @@ def report_past_due_checkpoints(
         not isinstance(total, int) or isinstance(total, bool)
         or total < offset + len(rows) or (not rows and offset < total)
         or (len(rows) < HELD_CHECKPOINT_SWEEP_PAGE_SIZE and offset + len(rows) < total)
-        or ("has_more" in page and page["has_more"] != (offset + len(rows) < total))
+        or ("has_more" in page and (
+            not isinstance(page["has_more"], bool)
+            or page["has_more"] != (offset + len(rows) < total)
+        ))
     ):
         counts["unknown"] += 1
         return counts, overdue

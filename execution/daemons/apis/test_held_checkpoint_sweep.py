@@ -481,6 +481,32 @@ def test_terminal_sweep_rejects_partial_page(monkeypatch):
     assert candidates == []
 
 
+@pytest.mark.parametrize("has_more", [1, 0, "true", "false", None])
+@pytest.mark.parametrize("report", ["terminal", "past_due"])
+def test_held_checkpoint_reports_reject_non_boolean_has_more(monkeypatch, has_more, report):
+    row_count = apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE if has_more == 1 else 1
+    rows = [_brief(index) for index in range(row_count)]
+    total = row_count + 1 if has_more == 1 else row_count
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": rows, "total": total, "has_more": has_more,
+    })
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {"snapshot": {
+        "status": "done" if report == "terminal" else "awaiting_approval",
+        "due_date": "2026-01-01",
+    }})
+
+    if report == "terminal":
+        counts, listed = apis.sweep_terminal_task_checkpoints()
+        assert counts["would_close"] == 0
+    else:
+        counts, listed = apis.report_past_due_checkpoints(
+            now=datetime(2026, 1, 2, tzinfo=timezone.utc)
+        )
+        assert counts["past_due"] == 0
+    assert counts["unknown"] == 1
+    assert listed == []
+
+
 def _brief(index, status="awaiting_operator"):
     return {"entity_id": f"hold_{index}", "snapshot": {
         "status": status, "task_entity_id": f"task_{index}"}}
