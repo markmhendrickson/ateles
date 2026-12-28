@@ -614,6 +614,74 @@ def test_code_is_checked_however_it_reaches_the_interpreter(tmp_path):
     assert run("python3 0.py; " * 9, cwd=tmp_path) == 0 and run("; ".join(f"python3 {n}.py" for n in range(7)), cwd=tmp_path) == 2
 
 
+# `@` marks the segment that starts the script. in.py is in work, deep.py in work/sub, h.py in w at home, root.py here.
+FOLDER_FORMS = [
+    "cd nowhere; @python3 root.py", "cd nowhere || @python3 root.py", "cd nowhere 2>/dev/null\n@python3 root.py", "cd nowhere; @./root.py",
+    "cd nowhere; @source root.py", "cd nowhere; @python3 < root.py", "cd nowhere; cat root.py | @python3", "cd nowhere; @bash -c 'python3 root.py'",
+    'cd nowhere; @echo "$(python3 root.py)"', "cd empty; cd nowhere; cd ..; @python3 root.py", "(cd work && ls); @python3 root.py",
+    "cd work | cat; @python3 root.py", "cd work/ && cd - && @python3 root.py", "pushd work; popd; @python3 root.py", "cd work && cd .. && @python3 root.py",
+    "cd work && ls; @python3 in.py", "(cd work && python3 in.py)", "{ cd work; @python3 in.py; }", "if cd work; then python3 in.py; fi",
+    "for d in a; do cd work; @python3 in.py; done", "cd -- work && @python3 in.py", "cd -P work && @python3 in.py", "\tcd\t'work' && @python3 in.py",
+    "pushd work >/dev/null; @python3 in.py; popd", "builtin cd work && @python3 in.py", "X=1 cd work && @python3 in.py", "D=work; cd $D; @python3 in.py",
+    "D='work'; cd \"${D}/sub\" && @python3 deep.py", "cd work; cd sub; @python3 deep.py", "cd work && (cd sub && ls) && @python3 in.py",
+    "export D=work; @python3 $D/in.py", "D=work E=$D/sub; @python3 $E/deep.py", "@python3 $PWD/work/in.py", "D=work; @bash -c 'python3 $D/in.py'",
+    "@env -C work python3 in.py", "@env -i -u A -C work python3 in.py", "@env --chdir=work python3 in.py", "@uv run --directory work in.py",
+    "cd ~/w && @python3 h.py", "cd $HOME/w && @python3 h.py", 'cd "${HOME}/w" && @python3 h.py', "cd && cd w && @python3 h.py", "cd; cd w; @python3 h.py",
+    "@python3 ~/w/h.py", "@~/w/h.py", "@python3 < ~/w/h.py",
+    "cd ${HOME}/w && @python3 h.py", "cd empty && ls; @python3 < root.py", "cd empty && ls; @bash -c 'python3 root.py'",
+    'cd empty && ls; @echo "$(python3 root.py)"',
+]
+
+
+def test_a_script_is_looked_up_in_every_folder_the_command_can_be_in(tmp_path):
+    for name in ("work/sub", "empty", "home/w", *(f"many/{n}" for n in range(60))):
+        (tmp_path / name).mkdir(parents=True)
+    for name in ("root.py", "work/in.py", "work/sub/deep.py", "home/w/h.py"):
+        (tmp_path / name).write_text(f"#!/usr/bin/env python3\n{SENDS}")
+        (tmp_path / name).chmod(0o755)
+    (tmp_path / "ok.py").write_text("print(1)")
+    (tmp_path / "work/ok.py").write_text("print(2)")
+    env = {"HOME": str(tmp_path / "home")}
+    for form in FOLDER_FORMS:
+        assert run(form.replace("@", ""), env=env, cwd=tmp_path) == 2, form
+        if "@" in form:
+            assert run(form.replace("@", OVR + " "), env=env, cwd=tmp_path) == 0, form
+    for form in ("cd work; python3 ok.py", "cd nowhere; python3 ok.py", "cd work && python3 none.py", "cd nowhere; cat root.py", "cd ./work", "cd",
+                 "cd empty && python3 ./in.py", "D=empty; python3 $D/in.py", "git commit -m 'cd work'; python3 in.py",
+                 "cd -; python3 w/h.py", "./cd work; python3 in.py"):
+        assert run(form, env=env, cwd=tmp_path) == 0, form
+    many = "".join(f"cd {tmp_path}/many/{n}; " for n in range(60))
+    assert run(many + "python3 root.py", env=env, cwd=tmp_path) == 2  # the first folder is never dropped
+    started = time.monotonic()
+    for text in ("env -C a ", "cd many/1; cd ..; ", "A=$A$A; ", 'cd "a '):
+        assert run("A=aaaa; " + text * (200000 // len(text)) + "; python3 ok.py", env=env, cwd=tmp_path) == 0, text
+    assert time.monotonic() - started < 10
+
+
+def test_environment_files_are_never_opened(tmp_path):
+    (tmp_path / "settings").mkdir()
+    for name in ("settings/.env", "settings/prod.env", "settings/.env.local"):
+        (tmp_path / name).write_text(f"A='{U} drafts {SEND}'")
+    (tmp_path / "link").symlink_to(tmp_path / "settings/.env")
+    (tmp_path / "env.sh").write_text(f"{U} drafts {SEND}")
+    env = {"HOME": str(tmp_path)}
+    for command in ("set -a; source ~/settings/.env; set +a; ls", ". settings/.env", "source $HOME/settings/prod.env && ls", "source settings/.env.local",
+                    "cd settings && . ./.env", "source link", "python3 - < settings/.env", "cat settings/.env | bash"):
+        assert run(command, env=env, cwd=tmp_path) == 0, command
+    assert run("source env.sh", env=env, cwd=tmp_path) == 2
+
+
+def test_the_refusal_of_a_deletion_speaks_of_the_deletion(tmp_path):
+    (tmp_path / "x.sh").write_text(f"{U} drafts delete --params x")
+    for command, words, others in ((f"{U} drafts delete --params x", "Deleting a draft for good", "Sending requires"),
+                                   ("bash x.sh", "Deleting a draft for good", "Sending requires"),
+                                   (f"{U} drafts update --params x", "Sending requires", "Deleting a draft")):
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(tmp_path)})
+        done = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True)
+        said = done.stdout + done.stderr
+        assert done.returncode == 2 and words in said and others not in said and f"{OVR} <the same command>" in said, command
+
+
 def main():
     failures = []
     print("=== SHOULD BLOCK (expect 2) ===")

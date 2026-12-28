@@ -37,6 +37,8 @@ Explicitly NOT covered (allowed):
 
 The original command check splits on `&&`, `;`, `|`, and newlines even inside
 quotes, then checks every segment. Script launches get an additional inspection.
+A script is looked up in every folder the command could be in: a `cd` may fail or
+run in a subshell, so the folders before it count too.
 
 Approval flow: when the operator HAS approved this specific message in chat,
 prefix ATELES_ALLOW_GMAIL_SEND=1 to that one invocation, e.g.
@@ -54,7 +56,8 @@ close. Approval is per message, so the override is re-typed per command.
 
 This is a tripwire, not a security boundary: dynamic command construction,
 aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
-and unreadable files can escape inspection. Lists joined from parts, names
+unreadable files and environment files (`.env`, `x.env`, `.env.local`), which are
+never opened, can escape inspection. Lists joined from parts, names
 built at run time, modules launched with `-m`, and code that another program
 hands over (`curl ... | bash`) are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
@@ -86,6 +89,7 @@ from __future__ import annotations  # keeps the hook loading on Python 3.9
 import ast
 import io
 import json
+import os
 import re
 import shlex
 import sys
@@ -259,6 +263,12 @@ PYTHON = re.compile(r"python\d*(?:\.\d+)?")
 HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)\\?([\w.-]+)\1")
 STDIN = {"-", "/dev/stdin", "/dev/fd/0"}
 UV_VALUE = {"--with", "--python", "-p", "--extra", "--group", "--env-file", "--project", "--directory"}
+# A change of folder: `cd` or `pushd` with its options and its target, or the option of `env` or `uv`.
+SHELL_WORD = r"""(?:\$\{\w+\}|"[^"]{0,1000}"|'[^']{0,1000}'|\\.|[^\s;|&<>(){}"'\\])+"""
+FOLDER = re.compile(rf"(?<![\w./'\"-])(?:(cd|pushd)(?![\w./-])((?:\s+-[\w@-]*(?!\S))*)|-C|--chdir|--directory)(?:[\s=]*({SHELL_WORD}))?")
+ASSIGNED = re.compile(rf"(?:^|[\s;(])([A-Za-z_]\w*)=({SHELL_WORD})")
+ENV_FILE = re.compile(r"\.env(?:\.[\w-]+)*$", re.IGNORECASE)
+MAX_FOLDERS, MAX_VALUE = 50, 4000
 REDIRECT = re.compile(r"(?:\d*(?:<<<|<<-?|<|>>?)|&>>?)(.*)", re.DOTALL)
 SCRIPT_LIMIT = 1024 * 1024
 CODE_LIMIT = 5 * SCRIPT_LIMIT
@@ -425,6 +435,15 @@ def guidance(label: str, why: str) -> str:
             f"Refused: a script cannot set its own Gmail send override. Take {OVERRIDE_ENV} "
             "out of the script, also where it is only mentioned. Only an inline prefix "
             "on the command segment can record an operator-approved action."
+        )
+    if label.endswith("drafts delete"):
+        return (
+            f"Refused: `{label}` removes a draft for good, without an explicit approval."
+            f"\n\n{why}\n\n"
+            f"Deleting a draft for good requires a yes from the operator in chat for THIS "
+            f"draft — approval for one draft never carries to the next. Once the operator "
+            f"has approved this deletion, re-run the command with the override prefixed:\n"
+            f"  {OVERRIDE_ENV}=1 <the same command>"
         )
     return (
         f"Refused: `{label}` can send mail or permanently delete a draft without an "
@@ -656,8 +675,10 @@ def _is_script(runner: str, text: str) -> bool:
 
 
 def _read_script(path: Path, runner: str) -> str | None:
-    """The first part of a script file, or None when it cannot be read or is a program."""
+    """The first part of a script file, or None when it cannot be read, is a program or holds settings."""
     try:
+        if ENV_FILE.search(path.name) or ENV_FILE.search(os.path.realpath(path)):
+            return None
         with path.open("rb") as script:
             source = script.read(SCRIPT_LIMIT + 1)
     except (OSError, ValueError) as exc:
@@ -670,7 +691,33 @@ def _read_script(path: Path, runner: str) -> str | None:
     return text if _is_script(runner, text) else None
 
 
-def _sources(launched, cwd: Path, stages: list[str], fed):
+def _expand(word: str, values: dict[str, str]) -> str:
+    """The word with `~`, `$HOME`, `$PWD` and the variables this command sets filled in; others stay as written."""
+    word = re.sub(r"""["'\\]""", "", word)
+    word = re.sub(r"\$(?:(\w+)|\{(\w+)\})", lambda name: values.get(name.group(1) or name.group(2), name.group()), word)
+    return values["HOME"] + word[1:] if re.match("~(?:/|$)", word) else word
+
+
+def _follow(segment: str, folders: list[Path], values: dict[str, str]) -> list[Path]:
+    """Every folder the shell can be in after this segment, the likely one first.
+
+    Whether a `cd` succeeds, and whether it runs in a subshell, is not known here, so the earlier
+    folders stay. A folder that does not exist now holds no script that could be read.
+    """
+    for change in FOLDER.finditer(segment):
+        command, options, target = change.groups()
+        if target is None and (command != "cd" or (options or "").endswith(" -")):
+            continue  # `cd -` and a bare `pushd` go to a folder that is already known
+        target = _expand(target or "~", values)
+        reached = [Path(os.path.normpath(folder / target)) for folder in folders]
+        folders = list(dict.fromkeys([*(folder for folder in reached if os.path.isdir(folder)), *folders]))
+        if len(folders) > MAX_FOLDERS:
+            log("warning: too many changes of folder to follow every one")
+            folders = [*folders[:MAX_FOLDERS - 1], folders[-1]]
+    return folders
+
+
+def _sources(launched, folders: list[Path], values: dict[str, str], stages: list[str], fed):
     """The code a launch runs, as (text, language).
 
     `stages` are the parts of its pipe up to the launch itself. `fed` holds the line
@@ -683,22 +730,24 @@ def _sources(launched, cwd: Path, stages: list[str], fed):
         if "$(" not in code and "`" not in code:
             return
     if path is not None:
-        path = cwd / path.rstrip(")`};")
+        path = Path(_expand(path.rstrip(")`};"), values))
         for line, text, here in fed:
             if path.name in line and not here and _is_script(runner, text):  # the command writes this script itself
                 yield text, _language(runner, text)
-        text = _read_script(path, runner)
-        if text is not None:
-            yield text, _language(runner, text)
+        files = list(dict.fromkeys(folder / path for folder in folders))
+        for file in [file for file in files if os.path.exists(file)] or files[:1]:
+            text = _read_script(file, runner)
+            if text is not None:
+                yield text, _language(runner, text)
         return
     yield from ((text, _language(runner)) for _, text, here in fed if here and code is None)
     # What stands before `<` in the launch itself are its arguments, which are data.
     line = code or " | ".join([*stages[:-1], stages[-1].partition("<")[2]])
     yield line, "other"
     for word in re.findall(r"[^\s'\"<>|;&()`]+", line)[:200]:
-        file = cwd / word
-        if len(word) < 1000 and file.is_file():
-            yield _read_script(file, runner) or "", _language(runner)
+        for file in dict.fromkeys(folder / _expand(word, values) for folder in folders):
+            if len(word) < 1000 and os.path.isfile(file):
+                yield _read_script(file, runner) or "", _language(runner)
 
 
 def _script_hit(source: str, language: str = "python"):
@@ -735,7 +784,7 @@ def _text_hit(active_lines: str):
     return None
 
 
-def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
+def find_sending_call(command: str, folders: list[Path] | None = None, values: dict[str, str] | None = None, depth: int = 0):
     """Return (label, why) for the first unapproved sending segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
@@ -749,7 +798,8 @@ def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
     command_hit = _command_hit(command)
     if command_hit:
         return command_hit
-    cwd = cwd or Path.cwd()
+    folders = folders or [Path.cwd()]
+    values = {"HOME": os.path.expanduser("~"), "PWD": ".", **(values or {})}
     command = _join_line_continuations(command)
     heredocs = _heredocs(command) if "<<" in command else []
     stages, begin, wrote, judged = [], 0, [], {}
@@ -762,18 +812,15 @@ def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
             wrote.append((segment, " | ".join(stages), False))
         # The text of a text-bearing segment is not inspected, but what it runs is.
         for inner in _inner_commands(segment):
-            hit = find_sending_call(inner, cwd, depth + 1)
+            hit = find_sending_call(inner, folders, values, depth + 1)
             if hit and (hit[0] == SELF_APPROVAL or not OVERRIDE_PREFIX.match(normalized)):
                 return hit
         if TEXT_BEARING_LEADERS.match(normalized):
             continue
-        cd_match = re.fullmatch(r"\s*cd\s+(.+?)\s*", segment)
-        if cd_match:
-            try:
-                cwd = cwd / shlex.split(cd_match.group(1))[0]
-            except (ValueError, IndexError):
-                pass
-            continue
+        values.update((name, _expand(value, values)[:MAX_VALUE]) for name, value in ASSIGNED.findall(segment))
+        folders = _follow(segment, folders, values)
+        if re.match(r"\s*(?:cd|pushd)\s", segment):
+            continue  # its target is a folder, not a program
         # Additive script inspection runs after the complete command check.
         # Candidate launches may be nested inside shell grouping or control flow.
         candidates, size = [segment], 0
@@ -788,13 +835,13 @@ def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
                 continue
             fed = [(line, text, begin <= at < start + len(segment)) for at, line, text in heredocs]
             fed += [row for row in wrote if row[0] is not segment]
-            for source, language in _sources(launched, cwd, stages, fed):
+            for source, language in _sources(launched, folders, values, stages, fed):
                 if (source, language) not in judged:
                     much = sum(len(text) for text, _ in judged) > CODE_LIMIT
                     judged[source, language] = LONG_COMMAND if much else _script_hit(source, language)
                 hit = judged[source, language]
                 if not hit and launched[1] is not None and language == "shell":
-                    hit = find_sending_call(source, cwd, depth + 1)  # inline shell code may start scripts itself
+                    hit = find_sending_call(source, folders, values, depth + 1)  # inline shell code may start scripts itself
                 if not hit:
                     continue
                 if hit[0] == SELF_APPROVAL or not OVERRIDE_PREFIX.match(normalized):
@@ -824,7 +871,7 @@ def main() -> int:
     # must be re-typed per command.
     cwd_value = payload.get("cwd")
     cwd = Path(cwd_value) if isinstance(cwd_value, str) and cwd_value else Path.cwd()
-    hit = find_sending_call(command, cwd)
+    hit = find_sending_call(command, [cwd])
     if hit is None:
         return 0
 
