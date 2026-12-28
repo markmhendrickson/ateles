@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.ateles.daily-report-trigger</string>
+    <key>ProgramArguments</key>
+    <array><string>{{PYTHON}}</string><string>{{SCRIPT}}</string></array>
+    <key>StartCalendarInterval</key>
+    <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZ</key><string>Europe/Madrid</string>
+        <key>HOME</key><string>{{HOME}}</string>
+        <key>ATELES_DAILY_REPORT_COMMAND</key><string>{{COMMAND}}</string>
+        <key>ATELES_DAILY_REPORT_STATE_DIR</key><string>{{STATE_DIR}}</string>
+    </dict>
+    <key>StandardOutPath</key><string>{{LOG_DIR}}/daily-report-trigger.log</string>
+    <key>StandardErrorPath</key><string>{{LOG_DIR}}/daily-report-trigger.err</string>
+</dict>
+</plist>
