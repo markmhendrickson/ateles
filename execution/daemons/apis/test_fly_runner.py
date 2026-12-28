@@ -2338,7 +2338,7 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
         def review_waiting(self):
             return False
 
-        async def try_acquire(self, *, review=False):
+        async def try_acquire(self, *, review=False, respect_review_marker=True):
             return False
 
     async def no_reap():
@@ -2506,9 +2506,9 @@ def test_review_yield_does_not_extend_build_queue_limit(fly_env, claude_login,
     fcntl.flock(marker, fcntl.LOCK_SH)
     now = executor._clock()
     executor.ledger.queue_enter("build", "claude", "ent_build",
-                                "this-owner", now)
+                                executor.instance_id, now)
     executor.ledger.queue_enter("waiting-review", "claude", "ent_review",
-                                "other-owner", now, review=True)
+                                executor.instance_id, now, review=True)
     original_sleep = asyncio.sleep
     yielded = False
 
@@ -3503,7 +3503,7 @@ def _fair_queue_setup(monkeypatch):
         async def _mark_review_waiting(self, loop, deadline):
             return os.open(os.devnull, os.O_RDONLY)
 
-        async def try_acquire(self, *, review=False):
+        async def try_acquire(self, *, review=False, respect_review_marker=True):
             attempts.append(self.run_id)
             if held["run_id"] is not None:
                 return False
@@ -3690,6 +3690,78 @@ def test_abandoned_review_waiter_does_not_block_live_build(monkeypatch, tmp_path
 
     asyncio.run(go())
     assert attempts == ["build"]
+
+
+def test_held_review_marker_without_live_row_does_not_block_free_build(tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000,
+                                  owner=fly_runner.this_process_owner("owner"))
+    ledger.queue_enter("build", "codex", "ent_build", "owner", 990)
+    marker = tmp_path / "fly-login-codex.review-waiting.lock"
+    marker_fd = os.open(marker, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(marker_fd, fcntl.LOCK_SH)
+
+    async def go():
+        machine, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path, 0.05, review=False,
+            ledger=ledger, run_id="build", clock=lambda: 1000)
+        assert machine == "machine"
+        lock.release()
+
+    try:
+        asyncio.run(go())
+    finally:
+        os.close(marker_fd)
+
+
+@pytest.mark.parametrize("missing", ["silent", "removed"])
+def test_review_with_missing_row_reenters_queue(tmp_path, caplog, missing):
+    now = 2000
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: now,
+                                  owner=fly_runner.this_process_owner("owner"))
+    ledger.queue_enter("review", "codex", "ent_review", "owner", 0, review=True)
+    if missing == "removed":
+        ledger.queue_leave("review")
+    assert ledger.queue_snapshot("codex", now)[0] == []
+
+    async def go():
+        machine, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path, 0.1, review=True,
+            ledger=ledger, run_id="review", clock=lambda: now,
+            task_id="ent_review", owner="owner")
+        assert machine == "machine"
+        assert [row["run_id"] for row in ledger.queue_snapshot("codex", now)[0]] == ["review"]
+        lock.release()
+
+    with caplog.at_level(logging.WARNING, logger="apis.fly_runner"):
+        asyncio.run(go())
+    assert caplog.text.count("caller waiter row is absent") == 1
+
+
+def test_timed_out_review_releases_marker_and_build_can_run(tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000,
+                                  owner=fly_runner.this_process_owner("owner"))
+    ledger.queue_enter("review", "codex", "ent_review", "owner", 990, review=True)
+    ledger.queue_enter("build", "codex", "ent_build", "owner", 995)
+
+    async def go():
+        machine_lock = fly_runner._login_lock("codex", tmp_path, "machine", legacy=True)
+        await machine_lock.acquire()
+        try:
+            with pytest.raises(asyncio.TimeoutError):
+                await fly_runner._first_free_login(
+                    "codex", ("machine",), tmp_path, 0.03, review=True,
+                    ledger=ledger, run_id="review", clock=lambda: 1000,
+                    task_id="ent_review", owner="owner")
+        finally:
+            machine_lock.release()
+        assert not machine_lock.review_waiting()
+        ledger.queue_leave("review")
+        _, build_lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path, 0.1, review=False,
+            ledger=ledger, run_id="build", clock=lambda: 1000)
+        build_lock.release()
+
+    asyncio.run(go())
 
 
 def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, tmp_path):
