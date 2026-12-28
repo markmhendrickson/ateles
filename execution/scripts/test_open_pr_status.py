@@ -36,6 +36,13 @@ def test_no_panel_red_and_failed_delivery(tmp_path):
         "FAILED DELIVERY PR 12 head aaaaaaaa"]
 
 
+def test_delivery_log_finds_pr_before_or_after_failure_text(tmp_path):
+    log = tmp_path / "delivery.log"
+    log.write_text("PR #12 Fly delivery needs operator reconciliation\n"
+                   "dispatch failed for PR #13\n")
+    assert status.delivery_failures(log) == {12, 13}
+
+
 def test_table_shows_head_lens_and_round():
     text = status.render([row(verdicts={"qa": {"verdict": "APPROVE", "on_head": False}})])
     assert "aaaaaaa" in text and "qa" in text and "APPROVE@old" in text

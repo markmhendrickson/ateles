@@ -31,9 +31,14 @@ def age_seconds(stamp: str, now: float) -> int:
 def delivery_failures(path: Path | None) -> set[int]:
     if path is None:
         return set()
-    text = path.read_text(encoding="utf-8")
-    return {int(number) for number in re.findall(r"(?:delivery needs operator reconciliation|dispatch failed).*?PR #(\d+)",
-                                                  text, re.IGNORECASE)}
+    failures = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "delivery needs operator reconciliation" not in line.lower() and "dispatch failed" not in line.lower():
+            continue
+        match = re.search(r"PR #(\d+)", line, re.IGNORECASE)
+        if match:
+            failures.add(int(match.group(1)))
+    return failures
 
 
 def snapshot(repo: str, *, delivery_log: Path | None = None, now: float | None = None) -> list[dict]:
