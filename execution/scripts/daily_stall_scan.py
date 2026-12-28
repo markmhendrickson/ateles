@@ -20,6 +20,7 @@ import os
 import re
 import signal
 import sys
+import time
 import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -118,14 +119,15 @@ def moment(fields, key):
 
 
 def read_task(row, now):
+    """`now` is the moment the row arrived: a time after it would make a quiet task look active."""
     fields = snap(row)
     owners = [text(fields, key) for key in ("current_owner", "assigned_to", "owner")]
     goals = [link(fields, key) for key in ("goal_entity_id", "goal_id")]
     times = [moment(row, "last_observation_at"), moment(fields, "last_observation_at"), moment(row, "created_at")]
-    seen = next((time for time in times if time), None)
+    seen = next(filter(None, times), None)
     if seen is None:
         raise RuntimeError("task has no observation time")
-    if any(time and time > now + timedelta(minutes=10) for time in times):  # the scan itself takes up to five
+    if any(moment and moment > now for moment in times):
         raise RuntimeError("task has an observation time in the future")
     return Task(entity_id(row), label(next(filter(None, owners), None)), text(fields, "status"),
                 text(fields, "priority"), frozenset(filter(None, goals)), seen)
@@ -144,15 +146,20 @@ def read_receipt(key, entry, now):
     status, recorded_at = entry.get("status"), entry.get("recorded_at")
     if not isinstance(status, str) or status not in DELIVERY_STATUSES:
         raise RuntimeError(f"Fly delivery receipt {label(key)} has unknown status")
-    if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp() + 300:
+    if type(recorded_at) not in (int, float) or not 0 <= recorded_at <= now.timestamp():
         raise RuntimeError(f"Fly delivery receipt {label(key)} has unreadable time")
     task_id = text(entry, "task_id") or key.partition("#task:")[2] or key
     return Receipt(label(key), status, datetime.fromtimestamp(recorded_at, timezone.utc),
-                   max(0, now.timestamp() - recorded_at), task_id)
+                   now.timestamp() - recorded_at, task_id)
+
+
+def plain(value):
+    """One printable line. A stored text can hold line breaks, terminal codes or a field of its own."""
+    return " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
 
 
 def label(value):
-    return " ".join(str(value or "unknown").split())[:100]
+    return plain(value or "").replace("=", "-")[:100] or "unknown"
 
 
 def oldest_summaries(prefix, old):
@@ -215,6 +222,8 @@ def scan_receipts(receipts, tasks):
 class NeotomaRead:
     """Bounded reads through the shared client, which never follows a redirect."""
 
+    missing = 0  # how many tasks the server counts beyond its own list
+
     def __init__(self):
         base = neotoma_http.base_url()
         neotoma_http.bearer_token()
@@ -228,13 +237,14 @@ class NeotomaRead:
     def read(self, path, body=None):
         return neotoma_http.request_json("GET" if body is None else "POST", path, body, timeout=60)
 
-    def every(self, kind, reader):
+    def every(self, kind, reader, may_miss=0.0):
         """Every record of a type, each through its reader, or an error.
 
         Pages come in ID order and each starts after the last ID of the page before it, so a
         record that changes during the read stays in its place. A new one may be left out; it
-        is not stalled. The server's own count is close to the list, not equal: it counts
-        stored snapshots. A list that is over one percent short of it ends the scan.
+        is not stalled. A list shorter than the server's own count ends the scan, unless
+        `may_miss` allows that share: the server counts stored snapshots and lists records,
+        and for tasks the two differ a little. The report then says by how many.
         """
         records, cursor = [], None
         while True:
@@ -259,8 +269,9 @@ class NeotomaRead:
             if len(records) > MAX_ROWS:
                 raise RuntimeError(f"Neotoma {kind} list exceeds {MAX_ROWS} rows")
             if cursor is None:
-                if len(records) < total * 0.99:
+                if len(records) < total * (1 - may_miss):
                     raise RuntimeError(f"Neotoma {kind} list ended after {len(records)} of {total} rows")
+                self.missing += max(0, total - len(records))
                 return records
 
     def entity(self, ident):
@@ -294,10 +305,11 @@ def run(now, probe_task=None):
 
 
 def _run(now, probe_task):
-    if now.astimezone(ZoneInfo("Europe/Madrid")).hour < 8:
+    madrid, started = now.astimezone(ZoneInfo("Europe/Madrid")), time.monotonic()
+    if (madrid.hour, madrid.minute) <= (8, 0):
         raise RuntimeError("daily scan must run after 08:00 Madrid")
     client = NeotomaRead()
-    tasks = client.every("task", lambda row: read_task(row, now))
+    tasks = client.every("task", lambda row: read_task(row, now + timedelta(seconds=time.monotonic() - started)), may_miss=0.01)
     approvals = client.every("checkpoint_brief", read_approval)  # vocab-ok: live record type
     owned = [task for task in tasks if task.priority in PRIORITIES and task.status in OPEN_STATES]
     held = [task for task in tasks if task.status in HOLD_STATES]
@@ -313,7 +325,7 @@ def _run(now, probe_task):
 
     sections = (("TASK", scan_owned_tasks(owned, now), owned),
                 ("HOLD", scan_approved_holds(held, approvals), held),
-                ("FLY", scan_receipts(receipts, {task.ident: task for task in owned + held}), receipts))
+                ("FLY", scan_receipts(receipts, {task.ident: task for task in tasks}), receipts))
     if not any(found for _, found, _ in sections):
         if not probe_task:
             raise RuntimeError("zero findings unverified: configure a known stalled task probe")
@@ -325,6 +337,8 @@ def _run(now, probe_task):
         raise RuntimeError("known stalled task missed by report")
     findings = [line for name, found, rows in sections
                 for line in found or [f"{name} 0, checked {len(rows)} rows"]]
+    if client.missing:
+        findings.append(f"TASK list has {client.missing} fewer records than the server counts")
     return sorted(set(findings))
 
 
@@ -336,7 +350,7 @@ def main(argv=None):
     try:
         findings = run(datetime.now(timezone.utc), args.probe_task)
     except Exception as exc:  # noqa: BLE001 — whatever went wrong, the report is unknown
-        print(f"STALL SCAN UNKNOWN: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"STALL SCAN UNKNOWN: {type(exc).__name__}: {plain(exc)}", file=sys.stderr)
         return 1
     for finding in findings:
         print(finding)

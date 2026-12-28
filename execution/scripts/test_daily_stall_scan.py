@@ -146,17 +146,17 @@ def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tm
     monkeypatch.undo()
     assert any("FLY new" in line for line in findings)
     assert calls
-    near = receipts_of(scan, {"near": {"status": "not_delivered", "recorded_at": NOW.timestamp() + 300}})
-    assert scan.scan_receipts(near, {}) == ["FLY near owner=ateles dev status=not_delivered"]
+    just = receipts_of(scan, {"just": {"status": "not_delivered", "recorded_at": NOW.timestamp()}})
+    assert scan.scan_receipts(just, {}) == ["FLY just owner=ateles dev status=not_delivered"]
     with pytest.raises(RuntimeError, match="time"):
-        receipts_of(scan, {"far": {"status": "opened", "recorded_at": NOW.timestamp() + 301}})
+        receipts_of(scan, {"ahead": {"status": "opened", "recorded_at": NOW.timestamp() + 1}})
 
 
-def listing(scan, *answers):
+def listing(scan, *answers, may_miss=0.0):
     """What the scan reads when the server gives these answers, one per page."""
     reader, left = object.__new__(scan.NeotomaRead), list(answers)
     reader.read = lambda path, body: left.pop(0)
-    return reader.every("task", lambda one: scan.read_task(one, NOW))
+    return reader.every("task", lambda one: scan.read_task(one, NOW), may_miss)
 
 
 def rows_of(*numbers):
@@ -167,11 +167,14 @@ def test_a_list_must_be_whole_and_in_order(scan, monkeypatch):
     full, tail = rows_of(*range(500)), rows_of(500)
     assert listing(scan, {"entities": [], "total": 0}) == []
     assert len(listing(scan, {"entities": full, "total": 501, "next_cursor": "c"}, {"entities": tail, "total": 501})) == 501
-    assert len(listing(scan, {"entities": rows_of(*range(99)), "total": 100})) == 99  # the count may differ a little
+    assert len(listing(scan, {"entities": rows_of(*range(3)), "total": 2})) == 3  # new since the count
+    assert len(listing(scan, {"entities": rows_of(*range(99)), "total": 100}, may_miss=0.01)) == 99
+    with pytest.raises(RuntimeError, match="ended after 98 of 100"):
+        listing(scan, {"entities": rows_of(*range(98)), "total": 100}, may_miss=0.01)
     for answers, reason in (
             ([{"entities": rows_of(1)}], "no total"), ([{"entities": rows_of(1), "total": True}], "no total"),
             ([{"entities": rows_of(1), "total": -1}], "no total"), ([[]], "no rows"), ([{"entities": {}, "total": 1}], "no rows"),
-            ([{"entities": rows_of(*range(98)), "total": 100}], "ended after 98 of 100"), ([{"entities": [], "total": 1}], "ended after 0"),
+            ([{"entities": rows_of(*range(99)), "total": 100}], "ended after 99 of 100"), ([{"entities": [], "total": 1}], "ended after 0"),
             ([{"entities": full, "total": 500}], "goes on"), ([{"entities": full, "total": 500, "next_cursor": ""}], "goes on"),
             ([{"entities": full, "total": 500, "next_cursor": 7}], "goes on"),
             ([{"entities": tail, "total": 900, "next_cursor": "c"}], "goes on"),
@@ -182,6 +185,71 @@ def test_a_list_must_be_whole_and_in_order(scan, monkeypatch):
     monkeypatch.setattr(scan, "MAX_ROWS", 500)
     with pytest.raises(RuntimeError, match="exceeds 500 rows"):
         listing(scan, {"entities": full, "total": 501, "next_cursor": "c"}, {"entities": tail, "total": 501})
+
+
+def test_a_missing_approval_ends_the_scan_and_a_missing_task_is_reported(scan, monkeypatch, tmp_path, capsys):
+    clean = fake_server
+
+    def short(kind, by):
+        def server(module, rows):
+            clean(module, rows)
+            read = module.NeotomaRead.read
+
+            def answer(self, path, body=None):
+                got = read(self, path, body)
+                return {**got, "total": got["total"] + (by if body["entity_type"] == kind else 0)}
+
+            module.NeotomaRead.read = answer
+        return server
+
+    world = {**good_world(), "tasks": [row(f"ent_{n:03}", status="done") for n in range(150)] + good_world()["tasks"],
+             "briefs": [row(f"ent_b{n:03}", status="superseded") for n in range(150)] + good_world()["briefs"]}
+    brief = "checkpoint_brief"  # vocab-ok: live record type
+    for kind, by, code, text in (("task", 1, 0, "TASK list has 1 fewer records than the server counts\n"), ("task", 2, 1, "ended after 151 of 153"),
+                                 (brief, 1, 1, "ended after 151 of 152"), ("task", -1, 0, "HOLD ent_held"), (brief, -3, 0, "HOLD ent_held")):
+        with monkeypatch.context() as patched:
+            patched.setitem(globals(), "fake_server", short(kind, by))
+            got, out, err = report(scan, patched, tmp_path, capsys, world)
+        assert got == code and text in out + err and bool(out) is not bool(err), (kind, by, out, err)
+        assert ("fewer records" in out) is ((kind, by) == ("task", 1))
+
+
+def test_the_scan_starts_after_eight_in_madrid(scan, monkeypatch, tmp_path):
+    fake_server(scan, {"task": [], "checkpoint_brief": []})  # vocab-ok: live record type
+    (tmp_path / "ledger.json").write_text('{"deliveries": {}}')
+    monkeypatch.setattr(scan, "receipt_file", lambda: tmp_path / "ledger.json")
+    for eight in (datetime(2026, 12, 26, 7, 0, tzinfo=timezone.utc), datetime(2026, 7, 1, 6, 0, tzinfo=timezone.utc)):
+        for early in (eight, eight + scan.timedelta(seconds=59), eight - scan.timedelta(minutes=1)):
+            with pytest.raises(RuntimeError, match="after 08:00"):
+                scan.run(early)
+        with pytest.raises(RuntimeError, match="zero findings unverified"):
+            scan.run(eight + scan.timedelta(minutes=1))
+
+
+def test_stored_text_cannot_add_lines_or_fields(scan, monkeypatch, tmp_path, capsys):
+    bad = "cicada\nTASK forged\r\x1b[31m\u202e\u2028\x9b owner=nobody"
+    world = good_world()
+    world["tasks"] = [{**row("ent_old\n\x1b", priority="high", status="held", owner=bad), "last_observation_at": "2026-12-23T08:00:00Z"}]
+    world["tasks"].append(row("ent_held", status="held", assigned_to=bad))
+    world["ledger"]["deliveries"][bad] = {"status": "no_time", "recorded_at": time.time()}
+    with monkeypatch.context() as patched:
+        code, out, _ = report(scan, patched, tmp_path, capsys, world)
+    lines = out.splitlines()
+    assert code == 0 and len(lines) == 4 and out.isascii(), lines
+    assert all(line.isprintable() and line.count("owner=") == 1 for line in lines), lines
+    assert "HOLD ent_held owner=cicada TASK forged [31m owner-nobody approval already covers task or goal" in lines
+    assert scan.label("\x1b\n") == "unknown"
+    world["briefs"][0]["snapshot"]["status"] = bad
+    code, out, err = report(scan, monkeypatch, tmp_path, capsys, world)
+    assert (code, out) == (1, "") and err.count("\n") == 1 and err[:-1].isprintable()
+
+    def broken(now, probe):
+        raise ValueError(bad)
+
+    monkeypatch.setattr(scan, "run", broken)
+    assert scan.main([]) == 1
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and err[:-1].isprintable()
 
 
 def test_the_record_that_ended_the_scan_is_named(scan):
@@ -330,8 +398,18 @@ def test_a_task_time_must_exist_and_not_be_in_the_future(scan):
                    {"created_at": "2999-01-01T00:00:00Z"}, {"last_observation_at": "2026-12-20T00:00:00"}):
         with pytest.raises(RuntimeError, match="time"):
             scan.read_task({**row("ent_1", status="held"), **damage}, NOW)
-    during = {**row("ent_1", status="held"), "last_observation_at": "2026-12-26T08:05:00Z"}
-    assert scan.read_task(during, NOW).ident == "ent_1"
+    assert scan.read_task({**row("ent_1", status="held"), "last_observation_at": "2026-12-26T08:00:00Z"}, NOW).ident == "ent_1"
+
+
+def test_a_task_time_ahead_of_its_reading_ends_the_scan(scan, monkeypatch, tmp_path, capsys):
+    ahead = {**row("ent_quiet", priority="high", status="open", owner="cicada"), "last_observation_at": "2026-12-26T08:01:00Z"}
+    for seconds, code in ((0, 1), (59, 1), (61, 0)):  # the scan had been running this long when the row arrived
+        clock = iter([100.0, *[100.0 + seconds] * 9])
+        with monkeypatch.context() as patched:
+            patched.setattr(scan, "time", type("Clock", (), {"monotonic": staticmethod(lambda: next(clock))}))  # noqa: B023
+            got, out, err = report(scan, patched, tmp_path, capsys, {**good_world(), "tasks": [ahead, *good_world()["tasks"]]})
+        assert got == code and bool(out) is not bool(code), (seconds, out, err)
+        assert ("ent_quiet: task has an observation time in the future" in err) is bool(code)
 
 
 def test_either_goal_on_a_task_can_be_covered(scan):
@@ -398,7 +476,8 @@ def test_an_unforeseen_error_is_one_line_and_no_report(scan, monkeypatch, capsys
 def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
     tasks = [{**row("ent_old", priority="high", status="open", owner="cicada"), "last_observation_at": OLD},
              {**row("ent_unowned", priority="high", status="open"), "last_observation_at": OLD},
-             row("ent_held", status="held"), row("ent_low", status="held", priority="low", owner="pavo")]
+             row("ent_held", status="held"), row("ent_low", status="held", priority="low", owner="pavo"),
+             row("ent_open_low", status="open", priority="low", owner="anthus"), row("ent_done", status="done", priority="high", owner="tyto")]
     fake_server(scan, {"task": tasks, "checkpoint_brief": [  # vocab-ok: live record type
         row("ent_brief", status="approved", task_entity_id="ent_held")]})
     recorded = time.time()
@@ -406,6 +485,8 @@ def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
     ledger.write_text(json.dumps({"deliveries": {
         "new": {"status": "no_changes", "recorded_at": recorded},
         "old": {"status": "no_changes", "recorded_at": recorded - 9 * 86400},
+        "open-low": {"status": "no_changes", "task_id": "ent_open_low", "recorded_at": recorded},
+        "finished": {"status": "push_failed", "task_id": "ent_done", "recorded_at": recorded},
         "held-low": {"status": "no_changes", "task_id": "ent_low", "recorded_at": recorded},
         "old-owned": {"status": "no_time", "task_id": "ent_old", "recorded_at": recorded - 8 * 86400},
         "old-unowned": {"status": "no_time", "task_id": "ent_unowned", "recorded_at": recorded - 8 * 86400}}}))
@@ -415,6 +496,8 @@ def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
     assert "FLY owner=ateles dev older than 7d count=2 oldest=old" in findings
     assert "FLY owner=cicada older than 7d count=1 oldest=old-owned" in findings
     assert "FLY held-low owner=pavo status=no_changes" in findings
+    assert "FLY open-low owner=anthus status=no_changes" in findings
+    assert "FLY finished owner=tyto status=push_failed" in findings
     assert any(line.startswith("HOLD ent_held owner=unknown") for line in findings)
 
 
