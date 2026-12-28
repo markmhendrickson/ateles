@@ -105,6 +105,7 @@ MAX_ARGV_ELEMENT_BYTES = 100_000
 AAUTH_JWK_JOB_NAME = "NEOTOMA_AAUTH_PRIVATE_JWK"
 APIS_DEADLINE_GRACE_SECONDS = 120
 REAPER_INTERVAL_SECONDS = 600
+DEAD_LOGIN_RECHECK_SECONDS = 600
 # While Fly is paused, how often a waiting run re-reads the pause record.
 PAUSE_POLL_SECONDS = 30
 # Binary names on the runner image (argv[0] on the Mac is a local path).
@@ -3958,6 +3959,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                             timeout: float, *, review: bool, ledger: FlyLedger | None = None,
                             run_id: str = "", clock: Callable[[], float] = time.time,
                             wait_report: Callable[[str], Awaitable[None]] | None = None,
+                            legacy_machine_id: str | None = None,
                             ) -> tuple[str, _CrossProcessLoginLock]:
     """Queue locally and take a free machine when the ledger gives us a turn."""
     loop = asyncio.get_running_loop()
@@ -3966,7 +3968,8 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     if key not in _LOGIN_QUEUES:
         _LOGIN_QUEUES[key] = asyncio.Lock()
     queue = _LOGIN_QUEUES[key]
-    locks = [_login_lock(provider, lock_dir, mid, legacy=mid == machine_ids[0])
+    legacy_id = legacy_machine_id or machine_ids[0]
+    locks = [_login_lock(provider, lock_dir, mid, legacy=mid == legacy_id)
              for mid in machine_ids]
     if len(locks) == 1 and ledger is None:
         await locks[0].acquire(timeout=timeout, review=review)
@@ -4250,6 +4253,60 @@ class FlyExecutor:
         self._launched: dict[str, dict] = {}
         self._admission_async: asyncio.Lock | None = None
         self._admission_loop: Any = None
+        self._dead_login_checked: dict[str, float] = {}
+        self._dead_login_alerted: set[tuple[str, str]] = set()
+        self.notifier: Any = None
+
+    def _remember_dead_login(self, provider: str, machine_id: str,
+                             *, checked: bool = True) -> None:
+        """Keep a known-dead pool member out of selections and report it daily."""
+        now = self._clock()
+        if checked:
+            self._dead_login_checked[machine_id] = now
+        day = _day_key(now)
+        alert = (machine_id, day)
+        if alert in self._dead_login_alerted or self.notifier is None:
+            return
+        message = (f"Fly login machine {machine_id} ({provider}) is destroyed but still "
+                   f"configured; remove it from APIS_FLY_{provider.upper()}_MACHINE_IDS.")
+        try:
+            from lib.notify import Priority
+            sent = self.notifier.send(
+                message, priority=Priority.WARN, handler="apis", retryable=True,
+                dedupe_key=f"fly-dead-login:{provider}:{machine_id}:{day}")
+        except Exception as exc:  # noqa: BLE001 — alert failure must not admit a dead machine
+            log.warning("[fly] dead login machine alert failed (%s)", type(exc).__name__)
+        else:
+            if sent is True:
+                self._dead_login_alerted.add(alert)
+
+    async def _available_login_ids(self, provider: str,
+                                   machine_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Read pool health before lock selection; retry known-dead ids after 10m."""
+        available = []
+        for mid in machine_ids:
+            checked = self._dead_login_checked.get(mid)
+            if checked is not None and self._clock() - checked < DEAD_LOGIN_RECHECK_SECONDS:
+                self._remember_dead_login(provider, mid, checked=False)
+                available.append(None)
+                continue
+            try:
+                machine = await self.client.get(mid)
+            except (FlyApiError, FlyInvalid, httpx.HTTPError):
+                # Unknown health is not proof of death. Admission's normal
+                # read still refuses it before a lease or machine write.
+                available.append(mid)
+                continue
+            if machine is None or machine["state"] == "destroyed":
+                self._remember_dead_login(provider, mid)
+                available.append(None)
+            else:
+                self._dead_login_checked.pop(mid, None)
+                available.append(mid)
+        live = tuple(mid for mid in available if mid is not None)
+        if not live:
+            raise FlyRefusal(f"every configured {provider} login machine is destroyed", "")
+        return live
 
     def _admission_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -4522,6 +4579,7 @@ class FlyExecutor:
             queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
         if job.login:
             machine_ids = login_machine_ids(self.config.login_machines[job.provider])
+            selectable_ids = await self._available_login_ids(job.provider, machine_ids)
             # Queue status reads the first machine's lock; the acquire below
             # takes whichever configured machine is free first.
             lock = _config_login_lock(self.config, job.provider, machine_ids[0])
@@ -4559,11 +4617,12 @@ class FlyExecutor:
                 # marker keeps builds behind waiting lens reviews.
                 # Queue time does not count against the dispatch timeout.
                 login_id, lock = await _first_free_login(
-                    job.provider, machine_ids, self.config.ledger_path.parent,
+                    job.provider, selectable_ids, self.config.ledger_path.parent,
                     max(0.0, queue_wait - (self._clock() - entered)),
                     review=review, ledger=self.ledger, run_id=job.run_id,
                     clock=self._clock,
-                    wait_report=lambda line: self._queued_task_note(job, line))
+                    wait_report=lambda line: self._queued_task_note(job, line),
+                    legacy_machine_id=machine_ids[0])
                 # The inner queue may credit a build for yielding to a review.
                 # That priority credit cannot extend the outer queue limit.
                 if self._clock() - entered >= queue_wait:
@@ -4685,7 +4744,12 @@ class FlyExecutor:
                     if pre is not None:
                         pre = await self._settle_login_machine(pre)
                     if pre is None:
-                        raise FlyApiError(404, f"{job.provider} login machine not found")
+                        self._remember_dead_login(job.provider, login_id)
+                        raise FlyRefusal(
+                            f"{job.provider} login machine is destroyed or absent; "
+                            "nothing was changed", "")
+                    if pre["state"] == "destroyed":
+                        self._refuse_unless_free(pre, job)
                     await self._refuse_shared_login_volume(login_id, pre)
                     self._refuse_unless_free(pre, job)
                     self._refuse_if_halted(job)
@@ -4755,6 +4819,10 @@ class FlyExecutor:
         ids = sorted(configured_login_ids(self.config) | {machine_id})
         owner: dict[str, str] = {}
         for mid in ids:
+            checked = self._dead_login_checked.get(mid)
+            if (mid != machine_id and checked is not None
+                    and self._clock() - checked < DEAD_LOGIN_RECHECK_SECONDS):
+                continue
             if mid == machine_id:
                 record = machine
             else:
@@ -4767,6 +4835,9 @@ class FlyExecutor:
                         f"configured login machine {mid} could not be read "
                         f"({type(exc).__name__}); treated as sharing a volume", "",
                     ) from None
+            if (mid != machine_id and isinstance(record, dict)
+                    and record.get("state") == "destroyed"):
+                continue
             for volume in _login_machine_volumes(mid, record):
                 if volume in owner:
                     raise FlyRefusal(
@@ -4776,6 +4847,10 @@ class FlyExecutor:
                 owner[volume] = mid
 
     def _refuse_unless_free(self, machine: dict, job: FlyJob) -> None:
+        if machine.get("state") == "destroyed":
+            self._remember_dead_login(job.provider, job.machine_id)
+            raise FlyRefusal(f"{job.provider} login machine is destroyed; "
+                             "nothing was changed", "")
         refusal = _login_admission_refusal(machine, job.run_id)
         if refusal:
             raise FlyRefusal(

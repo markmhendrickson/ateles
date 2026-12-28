@@ -98,6 +98,19 @@ def test_plural_binding_reads_every_machine(env, monkeypatch, capsys, caplog):
     assert len(fake.requests) == 2
 
 
+def test_destroyed_configured_machine_has_own_status_row(env, monkeypatch, capsys, caplog):
+    monkeypatch.delenv(fly_runner.login_machine_setting("codex"))
+    monkeypatch.setenv(fly_runner.login_machines_setting("codex"), "m-dead,m-live")
+    fake = Fake({"m-dead": _machine("m-dead", "destroyed"),
+                 "m-live": _machine("m-live")})
+
+    code, out, err, _ = run(capsys, caplog, ["--provider", "codex"], fake)
+    doc = envelope(out)
+    assert code == 0 and err == "" and doc["complete"] is True
+    assert [(row["machine_id"], row["machine_state"]) for row in doc["machines"]] == [
+        ("m-dead", "destroyed"), ("m-live", "stopped")]
+
+
 @pytest.mark.parametrize("answer,state,run_id,exit_code,error_code", [
     (_machine("m-one", "started", {"env": {"ATELES_RUN_ID": RUN_ID}}),
      "started", RUN_ID, 0, None),
