@@ -9,11 +9,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fly_lens_review as f  # noqa: E402
 from test_fly_lens_review import HEAD, Script, ok_env  # noqa: E402
 
 PROMPT = "CRITERIA ONE\nCRITERIA TWO: check every changed caller.\n"
+
+
+@pytest.fixture(autouse=True)
+def _round_gate_and_receipts_stay_local(monkeypatch):
+    """main() reads the review-round count from GitHub and reserves a ledger receipt;
+    these tests are about the prompt, so both are stubbed (covered in test_fly_lens_review.py)."""
+    monkeypatch.setattr(f, "check_round_gate", lambda repo, pr, head: (True, "review rounds: stubbed"))
+    monkeypatch.setattr(f.lens_receipts, "reserve", lambda key, meta: (
+        "reserved", f.lens_receipts.Reservation(key, "token", meta)))
+    monkeypatch.setattr(f.lens_receipts, "settle", lambda *args, **kwargs: True)
+    monkeypatch.setattr(f.lens_receipts, "release", lambda *args, **kwargs: True)
 
 
 def brief(prompt=PROMPT, **kw):

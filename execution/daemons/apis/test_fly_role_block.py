@@ -789,6 +789,10 @@ def _no_real_github_for_lens_prompts(monkeypatch):
 
     monkeypatch.setattr(fly_lens_review, "fetch_lens_prompts",
                         lambda roles: {role: f"PROMPT {role}" for role in roles})
+    # the review-round gate reads GitHub; these tests are about pauses and blocks,
+    # so it allows the launch (the gate itself is covered in test_fly_lens_review.py)
+    monkeypatch.setattr(fly_lens_review, "check_round_gate",
+                        lambda repo, pr, head: (True, "review rounds: stubbed"))
 
 
 def _lens_driver():
