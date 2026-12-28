@@ -112,8 +112,10 @@ LOCAL="$(git rev-parse HEAD)"
 REMOTE="$(git rev-parse "origin/$BRANCH")"
 
 if [ "$LOCAL" = "$REMOTE" ]; then
-  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain || \
-    log "WARNING: could not clear Fly deploy drain marker."
+  if ! python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain; then
+    log "ERROR: could not clear the Fly deploy drain marker; Fly launches stay refused until it is removed by hand."
+    exit 1
+  fi
   log "deploy checkout already at origin/$BRANCH ($(git rev-parse --short HEAD)); nothing to do."
   exit 0
 fi
@@ -165,6 +167,9 @@ case "$HOLDER_REPLY" in
     exit 0 ;;
   write-error)
     log "ERROR: could not write Fly deploy drain marker; leaving deploy checkout and daemons unchanged."
+    exit 1 ;;
+  marker-unreadable)
+    log "ERROR: the Fly deploy drain marker cannot be read and so could not be cleared after a deploy; leaving deploy checkout and daemons unchanged."
     exit 1 ;;
   *)
     log "WARNING: Fly in-flight check unavailable; deploying without it."
@@ -246,8 +251,10 @@ RESTARTS_DONE=1
 release_admission
 
 if [ "$rc" -eq 0 ]; then
-  python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain || \
-    log "WARNING: could not clear Fly deploy drain marker."
+  if ! python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --clear-drain; then
+    log "ERROR: DEPLOYED at $(git rev-parse --short HEAD), but the Fly deploy drain marker could not be cleared; Fly launches stay refused until it is removed by hand."
+    exit 1
+  fi
   log "DEPLOYED: all daemons restarted at $(git rev-parse --short HEAD)."
 else
   log "DEPLOYED with warnings: some daemons could not be restarted (see above)."

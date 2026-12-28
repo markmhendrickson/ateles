@@ -338,6 +338,17 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
         except (OSError, DrainStateUnknown):
             print("write-error", flush=True)
             return 1
+    elif target is not None:
+        # Nothing in flight, so no marker will be written; but a marker that
+        # cannot be read could not be cleared after the deploy either, and the
+        # runner would then refuse every launch. Do not deploy over one.
+        try:
+            read_drain(ledger, time.time())
+        except DrainUnreadable:
+            print("marker-unreadable", flush=True)
+            return 1
+        except DrainStateUnknown:
+            pass  # readable but malformed: the clear after the deploy removes it
     print(f"ok {count}", flush=True)
     sys.stdout.close()
     end = time.monotonic() + (hold_limit() if limit is None else limit)

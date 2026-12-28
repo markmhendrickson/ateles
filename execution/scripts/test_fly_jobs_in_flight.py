@@ -459,6 +459,66 @@ def test_expired_same_target_drain_keeps_its_original_bound(tmp_path):
         assert not helper.drain_active(ledger, time.time())
 
 
+def test_active_same_target_drain_keeps_original_timestamp(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    marker = helper.drain_path(ledger)
+    original = time.time() - 60
+    marker.write_text(json.dumps({"written_at": original, "target": "bbbbbbb"}))
+    for _ in range(2):
+        result, _ = _run_redeploy(tmp_path, ledger)
+        assert "DEFERRED" in result.stdout
+        assert helper.read_drain(ledger, time.time()) == "active"
+        assert json.loads(marker.read_text())["written_at"] == original
+
+
+def test_redeploy_refuses_to_deploy_over_an_unreadable_marker_with_no_job_in_flight(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() - 3600)
+    helper.drain_path(ledger).mkdir()
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert result.returncode != 0
+    assert "cannot be read" in result.stdout
+    assert "DEPLOYED" not in result.stdout
+    assert "merge --ff-only" not in calls and "kickstart" not in calls
+
+
+def _read_only_ledger_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "ledger-dir"
+    directory.mkdir()
+    ledger = _ledger(directory / "l.json", time.time() - 3600)
+    helper.admission_lock_path(ledger).touch()
+    helper.drain_path(ledger).write_text(json.dumps({"written_at": time.time() - 60,
+                                                     "target": "bbbbbbb"}))
+    directory.chmod(0o555)  # the marker is readable but cannot be removed
+    return ledger
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_failed_marker_clear_after_deploy_is_unsuccessful_and_named(tmp_path):
+    ledger = _read_only_ledger_dir(tmp_path)
+    try:
+        result, calls = _run_redeploy(tmp_path, ledger)
+    finally:
+        ledger.parent.chmod(0o755)
+    assert result.returncode != 0
+    assert "could not be cleared" in result.stdout
+    assert "DEPLOYED: all daemons" not in result.stdout
+    assert calls.count("launchctl kickstart -k") == 3  # the deploy itself did run
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_failed_marker_clear_on_the_current_checkout_is_unsuccessful_and_named(tmp_path):
+    ledger = _read_only_ledger_dir(tmp_path)
+    env, calls_file = _setup_redeploy(tmp_path, ledger)
+    env["SAME_HEAD"] = "1"
+    try:
+        result, calls = _invoke(env, calls_file)
+    finally:
+        ledger.parent.chmod(0o755)
+    assert result.returncode != 0
+    assert "could not clear the Fly deploy drain marker" in result.stdout
+    assert "nothing to do" not in result.stdout
+
+
 def test_expired_drain_for_new_target_starts_new_window(tmp_path):
     ledger = _ledger(tmp_path / "l.json")
     marker = helper.drain_path(ledger)
@@ -536,9 +596,13 @@ def test_redeploy_fails_open_when_the_holder_cannot_start(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     broken = ("python3", "#!/bin/sh\nexit 1\n")
     result, calls = _run_redeploy(tmp_path, ledger, extra_stubs=(broken,))
-    assert result.returncode == 0, result.stdout + result.stderr
+    # the deploy goes ahead without the check; the same broken helper cannot clear
+    # the marker afterwards, and that is reported as an unsuccessful outcome
+    assert result.returncode == 1, result.stdout + result.stderr
     assert "WARNING: Fly in-flight check unavailable; deploying without it." in result.stdout
+    assert "the Fly deploy drain marker could not be cleared" in result.stdout
     assert "git merge --ff-only origin/main" in calls
+    assert calls.count("launchctl kickstart -k") == 3
     assert FIXTURE_NONCE not in result.stdout + result.stderr
 
 
