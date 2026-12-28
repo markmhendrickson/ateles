@@ -1,5 +1,7 @@
 # Review-round override: who gives the exception?
 
+For the general design across controls, see [Operator overrides in general](analysis_overrides_general_2026-12-28.md).
+
 **Claim check.** Design claims were read in the cited files and headings; checker claims in `review_rounds.py`, `operator_override`. The reported practice of renewing comments after each block is **unchecked** here.
 
 Today the checker can lift a three-round cap for one PR using `/override-round-cap` on the first line and a reason of at least 20 characters. [`operator_override`](../../execution/daemons/apis/review_rounds.py).
