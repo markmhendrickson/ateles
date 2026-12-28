@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -49,14 +50,23 @@ def _level(snap: dict[str, Any]) -> str:
     return levels[0]
 
 
-def _notify(row: dict[str, Any], *, open_only: bool = True) -> bool:
+def _notify(row: dict[str, Any], *, open_only: bool = True, identified: bool = False) -> bool:
+    """True for a notify-tagged escalation (open only, unless ``open_only`` is false).
+
+    ``identified`` demands that the record itself names its type and status; the
+    listing reads rows from a query already limited to escalations, but a record
+    about to be changed must say what it is.
+    """
     snap = _snapshot(row)
     tags = snap.get("tags")
     if not isinstance(tags, list):
         raise RuntimeError("malformed escalation tags")
+    entity_type = snap.get("entity_type", row.get("entity_type"))
+    if identified and (not isinstance(entity_type, str) or not isinstance(snap.get("status"), str)):
+        raise RuntimeError("escalation record is missing its type or status")
     if "notify" not in tags:
         return False
-    if snap.get("entity_type", row.get("entity_type", "escalation")) != "escalation":
+    if entity_type is not None and entity_type != "escalation":
         return False
     _level(snap)
     return not open_only or snap.get("status") == "open"
@@ -165,10 +175,14 @@ def _read_seen() -> set[str]:
 def _write_seen(seen: set[str]) -> None:
     path = _state_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    # A fresh, exclusively created file in the same directory (mkstemp opens with
+    # O_EXCL at 0600): a leftover or symlinked fixed name is never opened or followed.
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".alert-inbox-seen-", suffix=".tmp")
+    tmp = Path(name)
     try:
         with os.fdopen(fd, "w") as stream:
+            if os.fstat(stream.fileno()).st_mode & 0o777 != 0o600:
+                raise RuntimeError("alert watch state file has unsafe permissions")
             json.dump(sorted(seen), stream)
             stream.flush()
             os.fsync(stream.fileno())
@@ -203,13 +217,16 @@ def ack(entity_id: str, note: str | None = None) -> None:
     if not entity_id.startswith("ent_") or not entity_id[4:].isalnum():
         raise RuntimeError("invalid escalation id")
     row = _request("GET", f"/entities/{entity_id}")
-    if not _notify(row, open_only=False):
+    if not _notify(row, open_only=False, identified=True):
         raise RuntimeError("entity is not a notify-tagged escalation")
     snap = _snapshot(row)
     tags = list(snap["tags"])
     if snap.get("status") == "resolved" and "resolution:acknowledged" in tags:
         print(f"{entity_id} status=resolved resolution:acknowledged")
         return
+    if snap.get("status") != "open":
+        # resolved for another reason (or any other status): its resolution is not ours to rewrite
+        raise RuntimeError("escalation is not open and was not acknowledged here")
     if "resolution:acknowledged" not in tags:
         tags.append("resolution:acknowledged")
     fields: list[tuple[str, Any]] = [("tags", tags)]
