@@ -4744,7 +4744,9 @@ async def _run_skill_once(
                 try:
                     try:
                         _remember_fly_job_secrets(_fly_job)
-                        returncode, stdout, stderr = await fly_runner.get_executor().run(_fly_job)
+                        executor = fly_runner.get_executor()
+                        executor.notifier = notifier
+                        returncode, stdout, stderr = await executor.run(_fly_job)
                     finally:
                         # The delivery token is minted inside run(): remember it whatever the outcome.
                         _remember_fly_job_secrets(_fly_job)

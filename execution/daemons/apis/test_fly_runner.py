@@ -3361,6 +3361,62 @@ def test_distinct_volumes_across_three_machines_admit(fly_env, monkeypatch):
     assert fake.calls("POST", "/start")
 
 
+def test_destroyed_pool_member_is_skipped_before_lock_selection(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-dead,m-live")
+    fake = _volume_fake({"m-dead": [], "m-live": []})
+    fake.machines["m-dead"]["state"] = "destroyed"
+    executor, _, _ = make_executor(fake, record={"exit_code": 0})
+
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert [r.url.path.split("/")[5] for r in fake.calls("POST", "/start")] == ["m-live"]
+
+
+def test_every_destroyed_pool_member_refuses_without_busy_retry(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-dead,m-gone")
+    fake = _volume_fake({"m-dead": []})
+    fake.machines["m-dead"]["state"] = "destroyed"
+    executor, _, _ = make_executor(fake)
+
+    with pytest.raises(fly_runner.FlyRefusal, match="every configured codex login machine is destroyed") as err:
+        asyncio.run(executor.run(_codex_job()))
+    assert err.value.cooled_until == ""
+    assert not fake.calls("POST", "/start")
+
+
+def test_destroyed_pool_member_alerts_once_per_day(fly_env, monkeypatch):
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-dead,m-live")
+    fake = _volume_fake({"m-dead": [], "m-live": []})
+    fake.machines["m-dead"]["state"] = "destroyed"
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    notices = []
+
+    class Notifier:
+        def send(self, message, **kwargs):
+            notices.append((message, kwargs))
+            return True
+
+    executor.notifier = Notifier()
+    for _ in range(2):
+        assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert len(notices) == 1
+    assert "m-dead (codex) is destroyed but still configured" in notices[0][0]
+    assert notices[0][1]["dedupe_key"].endswith("m-dead:" + fly_runner._day_key(executor._clock()))
+    # A cached dead member is read again after ten minutes, and may rejoin.
+    clock.now += fly_runner.DEAD_LOGIN_RECHECK_SECONDS + 1
+    fake.machines["m-dead"]["state"] = "stopped"
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert len(notices) == 1
+    assert "m-dead" not in executor._dead_login_checked
+    fake.machines["m-dead"]["state"] = "destroyed"
+    clock.now += 86400
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert len(notices) == 2
+
+
 @pytest.mark.parametrize("case, reason", [
     ("absent", "m-two is absent"),
     ("error", "m-two could not be read"),
