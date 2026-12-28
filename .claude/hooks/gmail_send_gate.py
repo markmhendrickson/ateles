@@ -48,7 +48,8 @@ The override is recognised ONLY as an inline prefix on the gated segment
 itself. An exported/ambient ATELES_ALLOW_GMAIL_SEND is deliberately ignored:
 honouring it would let one `export` silently approve every send for the rest of
 the session, which is the "approval carries forward" failure this gate exists to
-close. Approval is per message, so the override is re-typed per command.
+close. Approval is per message, so the override is re-typed per command, and it
+covers one gated call: the one its own command makes.
 
 The gate checks the command line only. It does not read the files a command runs.
 
@@ -121,6 +122,11 @@ TEXT_BEARING_LEADERS = re.compile(
     r"gh\s+(?:pr|issue|release))\b"
 )
 
+# Where a command can start another one inside its segment. A text-bearing command runs what
+# stands there, also in double quotes, and an override does not reach past it. Single quotes
+# are not read, so a backtick in them counts too.
+NESTED = re.compile(r"`|[$<>]\(|(?<![<>])&(?!>)")
+
 # An override must PREFIX the sending segment itself (optionally after `env`),
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
@@ -187,15 +193,14 @@ def _join_line_continuations(command: str) -> str:
     return re.sub(r"\\[ \t]*\n", " ", command)
 
 
-def _in_order(text: str, words: tuple) -> bool:
-    """Whether the words stand in the text in this order, with anything between them."""
-    at = 0
+def _end(text: str, words: tuple, at: int = 0) -> int:
+    """Where the words end that stand in the text in this order, with anything between them, or 0."""
     for word in words:
         found = WORD[word].search(text, at)
         if not found:
-            return False
+            return 0
         at = found.end()
-    return True
+    return at
 
 
 def find_sending_call(command: str):
@@ -215,15 +220,23 @@ def find_sending_call(command: str):
         # TEXT (a commit message, a search, a heredoc) and invokes nothing.
         # This is not a bypass: the leader must be the first token, so a real
         # invocation cannot hide behind it — `echo x && gws ... ` splits into
-        # two segments and the sending one is still judged on its own.
+        # two segments and the sending one is still judged on its own. What
+        # the segment itself can start, such as `$(...)`, is judged as well.
         if TEXT_BEARING_LEADERS.match(normalized):
+            nested = NESTED.search(normalized)
+            if not nested:
+                continue
+            normalized = normalized[nested.start():]
+        calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
+        if not calls:
             continue
-        for words, label, why in GATED_CALLS:
-            if _in_order(normalized, words):
-                if OVERRIDE_PREFIX.match(normalized):
-                    log(f"inline override prefixes this {label}; allowing")
-                    break
-                return label, why
+        if not OVERRIDE_PREFIX.match(normalized):
+            return calls[0][1:]
+        end, label, why = min(calls)
+        if NESTED.search(normalized, 0, end) or any(_end(normalized, words, end) for words, _, _ in GATED_CALLS):
+            return label, why + (" The override covers one call, made by the command it prefixes. This part of the "
+                                 "command makes another one or starts it inside: run each call as a command of its own.")
+        log(f"inline override prefixes this {label}; allowing")
     return None
 
 

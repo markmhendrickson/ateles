@@ -30,6 +30,19 @@ BLOCK = [
     ("+send helper", f"{G} +{SEND} --to a@b.c"),
     ("+reply-all helper", f"{G} +reply-all --id 1"),
     ("+forward helper", f"{G} +forward --id 1"),
+    # A text command runs what stands in `$(...)`, backticks or `<(...)`, and what follows a single `&`.
+    ("echo of a substitution", f"echo $({U} drafts delete --params x)"),
+    ("echo of a quoted substitution", f'echo "done: $({U} messages {SEND} --params x)"'),
+    ("commit message with backticks", f'git commit -m "`{U} drafts delete`"'),
+    ("grep in a process substitution", f"grep x <({U} drafts {SEND})"),
+    ("printf into a process substitution", f"printf x > >({G} +{SEND})"),
+    ("in the background after echo", f"echo x & {U} drafts delete"),
+    # One override covers one call, made by the command it prefixes.
+    ("one override, two in the background", f"{OVR} {U} drafts delete --params a & {U} drafts delete --params b"),
+    ("one override, a second call inside", f"{OVR} {U} drafts delete --params $({U} messages {SEND})"),
+    ("one override, two in a shell string", f"{OVR} bash -c '{U} drafts delete & {G} +{SEND}'"),
+    ("override on another background command", f"{OVR} true & {U} drafts delete"),
+    ("override on a command that starts the call", f"{OVR} echo $({U} drafts delete)"),
     ("hidden in compound", f"echo ok && {U} messages {SEND} --params x"),
     ("SMUGGLED override (was a leak)", f"{OVR} echo ok && {U} messages {SEND} --params x"),
     ("override on seg2, send on seg3", f"echo a ; {OVR} echo b ; {U} drafts update --params x"),
@@ -89,6 +102,11 @@ ALLOW = [
     ("git commit documenting the command", f'git commit -m "fix: block {U} messages {SEND}"'),
     ("echo of the command", f"echo '{U} messages {SEND}'"),
     ("echo of the draft delete", f"echo '{U} drafts delete'"),
+    ("echo of the command before a substitution", f"echo '{U} drafts delete' $(date) `date` > log 2>&1"),
+    ("echo with both streams in a file", f"echo x &> log '{U} drafts delete'"),
+    ("override with a substitution as argument", f'{OVR} {U} drafts update --json "$(cat body.json)" 2>&1'),
+    ("override with an ampersand in the text", f"{OVR} {G} +{SEND} --body 'a & b'"),
+    ("override, output joined before the call ends", f"{OVR} gws 2>&1 gmail users drafts delete"),
     ("grep for the pattern", f"grep -rn '{U} drafts update' docs/"),
     ("gh pr create describing it", f'gh pr create --body "blocks {U} drafts update"'),
 ]
@@ -191,11 +209,22 @@ def test_a_refusal_says_what_needs_the_yes():
         assert f"{OVR} <the same command>" in text
 
 
+def test_an_override_on_two_calls_is_told_to_split_them():
+    twice = _refusal(f"{OVR} {U} drafts {SEND} --params a & {U} drafts delete")
+    assert "`drafts send`" in twice and "run each call as a command of its own" in twice
+    neither = _refusal(f"{U} drafts delete & {U} drafts {SEND}")
+    assert "`drafts send`" in neither and "of its own" not in neither
+
+
 def test_a_long_command_is_checked_quickly():
     # Under a second each. Patterns joined with `.*` take half a minute on the first.
     for repeats in (105, 40000):
         started = time.monotonic()
         assert run(f"{U} drafts " * repeats) == 0
+        assert time.monotonic() - started < 5
+    for command, code in ((f"{OVR} " + f"{U} drafts delete " * 30000, 2), ("echo `" + f"{U} drafts " * 40000, 0)):
+        started = time.monotonic()
+        assert run(command) == code
         assert time.monotonic() - started < 5
 
 
