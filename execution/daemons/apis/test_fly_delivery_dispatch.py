@@ -343,6 +343,56 @@ def test_dispatcher_reads_created_pr_draft_from_github(monkeypatch, reported_dra
     assert os.environ["GITHUB_TOKEN"] == "ambient-github-token"
 
 
+@pytest.mark.parametrize("close_state, said", [
+    ("closed", "and it was closed"),
+    ("open", "and it could not be closed; close it by hand"),
+])
+def test_ready_created_pr_is_closed_by_the_later_draft_check(monkeypatch, close_state, said):
+    import subprocess
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if "PATCH" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": close_state}), "")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"draft": False}), "")
+
+    monkeypatch.setattr(github_app_token, "identity_token", lambda identity, repository: "t")
+    monkeypatch.setattr(delivery.subprocess, "run", run)
+    got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
+    assert got.startswith("created pull request is ready for review despite the draft request")
+    assert got.endswith(said)
+    assert calls[1] == ["gh", "api", "-X", "PATCH", f"repos/{REPO}/pulls/99", "-f", "state=closed"]
+
+
+def test_unreadable_created_pr_state_is_also_closed_and_a_draft_is_left_alone(monkeypatch):
+    import subprocess
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if "PATCH" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "closed"}), "")
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(github_app_token, "identity_token", lambda identity, repository: "t")
+    monkeypatch.setattr(delivery.subprocess, "run", run)
+    got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
+    assert "could not be read back" in got and got.endswith("and it was closed")
+
+    calls.clear()
+
+    def run_draft(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"draft": True}), "")
+
+    monkeypatch.setattr(delivery.subprocess, "run", run_draft)
+    assert _REAL_VERIFY_PR_DRAFT(REPO, 99) is None
+    assert len(calls) == 1  # a draft is never touched
+
+
 def test_created_pr_draft_readback_requires_pr_opener_credential(monkeypatch):
     calls = []
 
@@ -355,7 +405,8 @@ def test_created_pr_draft_readback_requires_pr_opener_credential(monkeypatch):
 
     got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
 
-    assert got == "draft state could not be read back: PR-opener credential unavailable"
+    assert got == ("draft state could not be read back: PR-opener credential unavailable, "
+                   "and the pull request could not be closed; close it by hand")
     assert calls == []
 
 

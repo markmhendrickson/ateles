@@ -1540,6 +1540,8 @@ def test_created_draft_must_read_back_as_draft(monkeypatch, reported_draft):
         calls.append((method, path, body))
         if method == "POST":
             return 201, _pr_payload(draft=True)
+        if method == "PATCH":
+            return 200, {**_pr_payload(), "state": "closed"}
         if path.endswith("/pulls/5"):
             return 200, _pr_payload(**({} if reported_draft is None else {"draft": reported_draft}))
         return 200, []
@@ -1553,6 +1555,22 @@ def test_created_draft_must_read_back_as_draft(monkeypatch, reported_draft):
     assert [call[0] for call in calls] == ["GET", "POST", "GET", "PATCH"]
     assert calls[-1][1].endswith("/pulls/5") and calls[-1][2] == {"state": "closed"}
     assert "and was closed" in str(error.value)
+
+
+def test_created_draft_close_is_claimed_only_when_the_answer_says_closed(monkeypatch):
+    def api(method, path, token, body=None):
+        if method == "POST":
+            return 201, _pr_payload(draft=True)
+        if method == "PATCH":
+            return 200, {**_pr_payload(), "state": "open"}  # a 200 that did not close it
+        return (200, _pr_payload(draft=False)) if path.endswith("/pulls/5") else (200, [])
+
+    monkeypatch.setattr(rd, "_api", api)
+    with pytest.raises(rd.RepoWorkError) as error:
+        rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                             token=TOKEN, title="T", body="B", draft=True)
+    assert "and could not be closed; close it by hand" in str(error.value)
+    assert "and was closed" not in str(error.value)
 
 
 def test_created_draft_with_unreadable_readback_fails_closed(monkeypatch):

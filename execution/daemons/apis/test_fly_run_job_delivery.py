@@ -128,6 +128,8 @@ def world(tmp_path, monkeypatch):
         if method == "POST":
             made["draft"] = bool(body.get("draft", False))
             api["created"].append(made)
+        if method == "PATCH" and isinstance(body, dict) and "state" in body:
+            made["state"] = api.get("close_answer", body["state"])
         return (201 if method == "POST" else 200), made
 
     monkeypatch.setattr(rd, "_api", fake_api)
@@ -1257,6 +1259,16 @@ def test_draft_delivery_reports_ready_pr_as_failure(world):
     assert world["api"]["created"][0]["draft"] is True
     patches = [(path, body) for method, path, _, body in world["api"]["calls"] if method == "PATCH"]
     assert patches == [(f"/repos/{REPO}/pulls/7", {"state": "closed"})]
+
+
+def test_draft_delivery_does_not_claim_closed_when_github_still_shows_it_open(world):
+    world["api"]["draft_readback"] = False
+    world["api"]["close_answer"] = "open"
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "pr_failed"
+    assert "and could not be closed; close it by hand" in record["delivery_reason"]
+    assert "and was closed" not in record["delivery_reason"]
 
 
 def test_draft_delivery_says_when_the_ready_pr_could_not_be_closed(world):

@@ -1885,7 +1885,8 @@ def _verify_created_pr_draft(repository: str, number: int) -> str | None:
     try:
         token = github_app_token.identity_token("pr_opener", repository)
         if not isinstance(token, str) or not token:
-            return "draft state could not be read back: PR-opener credential unavailable"
+            return ("draft state could not be read back: PR-opener credential unavailable, "
+                    "and the pull request could not be closed; close it by hand")
         done = subprocess.run(
             ["gh", "api", f"repos/{repository}/pulls/{number}"],
             capture_output=True, text=True, timeout=30, check=False,
@@ -1895,10 +1896,30 @@ def _verify_created_pr_draft(repository: str, number: int) -> str | None:
     except (OSError, ValueError, subprocess.TimeoutExpired):
         payload = None
     if not isinstance(payload, dict) or type(payload.get("draft")) is not bool:
-        return "created pull request draft state could not be read back from GitHub"
+        return ("created pull request draft state could not be read back from GitHub, "
+                + _close_created_pr(repository, number, token))
     if payload["draft"] is not True:
-        return "created pull request is ready for review despite the draft request"
+        return ("created pull request is ready for review despite the draft request, "
+                + _close_created_pr(repository, number, token))
     return None
+
+
+def _close_created_pr(repository: str, number: int, token: str) -> str:
+    """Close the pull request this delivery just created, and say whether GitHub's
+    own answer shows it closed: a ready one must not stay open after a failed
+    draft check."""
+    try:
+        done = subprocess.run(
+            ["gh", "api", "-X", "PATCH", f"repos/{repository}/pulls/{number}", "-f", "state=closed"],
+            capture_output=True, text=True, timeout=30, check=False,
+            env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token},
+        )
+        payload = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        payload = None
+    if isinstance(payload, dict) and payload.get("state") == "closed":
+        return "and it was closed"
+    return "and it could not be closed; close it by hand"
 
 
 _FLY_STATUS_TEXT = {

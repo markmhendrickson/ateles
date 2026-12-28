@@ -1381,10 +1381,13 @@ def open_or_update_pr(*, repository: str, branch: str, default_branch: str, toke
             # The pull request this call just created may be ready for review, or
             # its state is unknown. Close it so a ready one cannot stay open, and
             # say whether that worked.
-            closed, _ = _api("PATCH", f"/repos/{repository}/pulls/{created.number}", token,
-                             {"state": "closed"})  # fmt: skip
-            outcome = ("and was closed" if closed == 200
-                       else "and could not be closed; close it by hand")
+            closed, closed_payload = _api(
+                "PATCH", f"/repos/{repository}/pulls/{created.number}", token,
+                {"state": "closed"})  # fmt: skip
+            # A 200 alone is not proof: the answer must itself say the PR is closed.
+            shut = (closed == 200 and isinstance(closed_payload, dict)
+                    and closed_payload.get("state") == "closed")
+            outcome = "and was closed" if shut else "and could not be closed; close it by hand"
             if read_pr is None or not isinstance(read_payload, dict) \
                     or not isinstance(read_payload.get("draft"), bool):
                 raise RepoWorkError(

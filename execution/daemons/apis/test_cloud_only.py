@@ -184,6 +184,8 @@ NOT_A_MODEL = {
     ("build_delivery.py", "_git", "asyncio.create_subprocess_exec"): (1, "git"),
     ("build_delivery.py", "_verify_created_pr_draft", "subprocess.run"):
         (1, "gh api read of the created pull request's draft state"),
+    ("build_delivery.py", "_close_created_pr", "subprocess.run"):
+        (1, "gh api close of a pull request this delivery just created"),
     ("swarm_dispatch.py", "_git", "asyncio.create_subprocess_exec"): (1, "git"),
     ("release_review_approval.py", "_panel_gate_real", "asyncio.create_subprocess_exec"):
         (1, "the panel-gate script, a read-only check of posted reviews"),
