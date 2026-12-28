@@ -1508,6 +1508,69 @@ def test_a_missing_pull_request_is_opened_against_the_default_branch(monkeypatch
     assert calls[1][2] == {"title": "T", "head": BRANCH, "base": "main", "body": "B"}
 
 
+def test_draft_request_opens_draft_and_existing_pr_keeps_its_state(monkeypatch):
+    calls = []
+
+    def api(method, path, token, body=None):
+        calls.append((method, path, body))
+        if method == "POST":
+            return 201, _pr_payload(draft=True)
+        if path.endswith("/pulls/5"):
+            return 200, _pr_payload(draft=True)
+        return 200, []
+
+    monkeypatch.setattr(rd, "_api", api)
+    rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                         token=TOKEN, title="T", body="B", draft=True)
+    assert calls[1][2]["draft"] is True
+    assert calls[2][1] == f"/repos/{REPO}/pulls/5"
+
+    calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9, draft=False)]),
+                                   "PATCH": (200, None)})
+    rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                         token=TOKEN, title="T", body="B", draft=True)
+    assert "draft" not in calls[1][2]
+
+
+@pytest.mark.parametrize("reported_draft", [False, None])
+def test_created_draft_must_read_back_as_draft(monkeypatch, reported_draft):
+    calls = []
+
+    def api(method, path, token, body=None):
+        calls.append((method, path, body))
+        if method == "POST":
+            return 201, _pr_payload(draft=True)
+        if path.endswith("/pulls/5"):
+            return 200, _pr_payload(**({} if reported_draft is None else {"draft": reported_draft}))
+        return 200, []
+
+    monkeypatch.setattr(rd, "_api", api)
+    with pytest.raises(rd.RepoWorkError, match="draft") as error:
+        rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                             token=TOKEN, title="T", body="B", draft=True)
+    assert error.value.category == rd.PR_FAILED
+    # the pull request this call created, ready for review or unknown, is closed
+    assert [call[0] for call in calls] == ["GET", "POST", "GET", "PATCH"]
+    assert calls[-1][1].endswith("/pulls/5") and calls[-1][2] == {"state": "closed"}
+    assert "and was closed" in str(error.value)
+
+
+def test_created_draft_with_unreadable_readback_fails_closed(monkeypatch):
+    calls = []
+
+    def api(method, path, token, body=None):
+        calls.append(method)
+        if method == "POST":
+            return 201, _pr_payload(draft=True)
+        return (503, None) if path.endswith("/pulls/5") else (200, [])
+
+    monkeypatch.setattr(rd, "_api", api)
+    with pytest.raises(rd.RepoWorkError, match="draft state could not be read back"):
+        rd.open_or_update_pr(repository=REPO, branch=BRANCH, default_branch="main",
+                             token=TOKEN, title="T", body="B", draft=True)
+    assert calls == ["GET", "POST", "GET", "PATCH"]
+
+
 def test_an_existing_pull_request_is_updated_only_with_new_text(monkeypatch):
     calls = _with_api(monkeypatch, {"GET": (200, [_pr_payload(9)]), "PATCH": (200, None)})
     assert _open().action == "updated" and [c[0] for c in calls] == ["GET", "PATCH"]
