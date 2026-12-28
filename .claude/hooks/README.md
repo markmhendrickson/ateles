@@ -4,7 +4,8 @@ Repo-scoped Claude Code hooks, registered in `../settings.json`.
 
 ## `gh_identity_guard.py` (PreToolUse)
 
-Checks Bash command text for `gh pr`, `gh issue`, and mutating `gh api` calls.
+Checks Bash command text for `gh pr` and `gh issue` calls, `gh api` writes to a
+pull request or issue path, and GraphQL mutations.
 It allows the short list of read actions and refuses covered writes when the
 resolved GitHub login is the operator, cannot be read, or cannot be compared
 with the default operator profile. An empty inline token is refused. Use a
@@ -13,8 +14,11 @@ verified swarm token, for example
 
 The operator login comes from `APIS_OPERATOR_LOGIN` or a complete default
 `operator_profile` read; a successful read is cached for 24 hours in hook
-state. The hook judges command text only. Direct HTTP, scripts that call `gh`,
-and commands on other machines are outside its scope.
+state. The hook stops mistakes, not a command built to get past it: it judges
+command text only. Direct HTTP, scripts that call `gh`, `gh` aliases and extensions, text that exists only at run time (variables,
+wildcards, braces, sourced files) and commands on other machines are outside its
+scope. If the hook itself fails, it refuses text that names `gh` and then `pr`,
+`issue` or `api`, and allows everything else.
 
 ## `ateles-session-start.sh` (SessionStart)
 

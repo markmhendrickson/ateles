@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Guard pull-request and issue writes made through literal gh shell calls.
 
-This judges command text, not programs that call gh, direct HTTP, commands
-built at run time, or commands on other machines. Unreadable authority and
-identity refuse covered writes.
+This stops mistakes, not a command built to get past it. It judges command text
+as the shell would read it, quotes and joined lines included. It does not see
+programs and scripts that call gh, gh aliases and extensions, direct HTTP, other
+machines, or text that exists only at run time: variables, wildcards, braces,
+sourced files. An assignment is taken as made even when a condition, a function
+or a loop in a pipe holds it. When the login, the operator or the command itself
+cannot be read, a covered write is refused.
 """
 from __future__ import annotations
 
@@ -25,15 +29,14 @@ READS = {"pr": {"view", "list", "status", "checks", "diff", "checkout"},
          "issue": {"list", "view", "status"}}
 VALUE_OPTIONS = {"-R", "--repo", "--hostname", "-H", "--header", "--jq", "-q",
                  "--raw-field", "-f", "--field", "-F", "--input", "-t", "--template",
-                 "--cache", "--preview", "-X", "--method"}
+                 "--cache", "--preview", "-p", "-X", "--method"}
 FIELD_OPTIONS = {"-f", "-F", "--field", "--raw-field", "--input"}
-ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=([^\s]*)$")
-TOKEN_COMMAND = re.compile(r"gh auth token --user ([A-Za-z0-9-]+)")
-GH_SCOPE = re.compile(r"(?:^|[\s;&|(`])(?:[\w./-]*/)?gh\s+(?:(?:-R(?:\S+|\s+\S+)|--(?:repo|hostname)(?:=\S+|\s+\S+))\s+)*(?:pr|issue|api)\b")
+ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
+TOKEN_OPTIONS = {"-u": "user", "--user": "user", "-h": "host", "--hostname": "host"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 TEXT_COMMANDS = {"echo", "printf", "grep", "rg", "git"}
-SHELL_COMMANDS = {"bash", "sh", "zsh", "eval"}
-SHELL_WORD = re.compile(r"(?:^|[\s;&|(/])(?:bash|sh|zsh|eval)\b")
+SHELL_COMMANDS = {"bash", "sh", "zsh", "dash", "ksh", "eval"}
+PIPES = {"|", "|&"}
 
 
 def _deny(reason: str, action: str) -> int:
@@ -114,72 +117,51 @@ def _operator_profile_login() -> str:
         return ""
 
 
-def _api_request(args: list[str]) -> tuple[str, str]:
-    """The method and the path of a gh api call."""
-    method = None
-    has_field = False
-    path = ""
-    i = 0
-    while i < len(args):
-        word = args[i]
-        key = word.split("=", 1)[0] if word.startswith("--") else word
-        if key in VALUE_OPTIONS:
-            value = word.split("=", 1)[1] if "=" in word and word.startswith("--") else (args[i + 1] if i + 1 < len(args) else "")
-            if key in FIELD_OPTIONS:
-                has_field = True
-            if key in {"-X", "--method"}:
+def _api_request(args: list[str]) -> tuple[str, str, list[str]]:
+    """The method, the path and the fields of a gh api call; a body from --input is the field "-"."""
+    method, path, fields = "", "", []
+    words = iter(args)
+    for word in words:
+        if word.startswith("--"):
+            option, joined, value = word.partition("=")
+        else:
+            word = re.sub(r"\A-i+(?=.)", "-", word)  # -i takes no value, so another option may follow it
+            option, joined, value = word[:2], word[2:], word[2:].removeprefix("=")
+        if not word.startswith("-"):
+            path = path or word
+        elif option in VALUE_OPTIONS:
+            value = value if joined else next(words, "")
+            if option in FIELD_OPTIONS:
+                fields.append("-" if option == "--input" else value)
+            elif option in {"-X", "--method"}:
                 method = value.upper()
-            i += 1 if "=" in word and word.startswith("--") else 2
-            continue
-        compact = next((p for p in ("-X", "-f", "-F", "-H", "-q", "-t") if word.startswith(p) and word != p), None)
-        if compact:
-            if compact == "-X":
-                method = word[2:].upper()
-            if compact in {"-f", "-F"}:
-                has_field = True
-            i += 1
-            continue
-        if word.startswith("--") and key in FIELD_OPTIONS:
-            has_field = True
-        if not word.startswith("-") and not path:
-            path = word
-        i += 1
-    return method or ("POST" if has_field else "GET"), path
+    return method or ("POST" if fields else "GET"), path, fields
+
+
+def _may_mutate(document: str) -> bool:
+    """Whether a GraphQL field is a mutation, or cannot be read here."""
+    document = document.removeprefix("query=")
+    if document.startswith("@"):
+        try:
+            source = Path(document[1:])
+            if source.stat().st_size > 1024 * 1024:
+                return True
+            document = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return True
+    graphql_code = re.sub(r'""".*?"""|"(?:\\.|[^"\\])*"|#[^\n]*', ' ', document, flags=re.S)
+    # A mutation, or shell text that could hold one, where an operation can start.
+    return document in {"-", ""} or bool(re.search(
+        r"(?:\A|\})[\s,\ufeff]*(?:mutation\b|[$\ue000]|__GH_SUB_)", graphql_code, re.I))
 
 
 def _api_write(args: list[str]) -> bool:
-    method, path = _api_request(args)
-    if path == "graphql":
-        documents = []
-        for j, word in enumerate(args):
-            if word in {"--input", "-f", "-F", "--field", "--raw-field"} and j + 1 < len(args):
-                documents.append((word, args[j + 1]))
-            elif any(word.startswith(p) for p in ("-f", "-F", "--field=", "--raw-field=", "--input=")):
-                documents.append((word.split("=", 1)[0] if word.startswith("--") else word[:2],
-                                  word.split("=", 1)[1] if "=" in word else word[2:]))
-        for option, document in documents:
-            if option == "--input":
-                return True  # a JSON body, which this hook does not read
-            if document.startswith("query="):
-                document = document[6:]
-            if document.startswith("@"):
-                try:
-                    source = Path(document[1:])
-                    if source.stat().st_size > 1024 * 1024:
-                        return True
-                    document = source.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
-                    return True
-            graphql_code = re.sub(r'""".*?"""|"(?:\\.|[^"\\])*"|#[^\n]*', ' ', document, flags=re.S)
-            # A mutation, or shell text that could hold one, where an operation can start.
-            if document in {"-", ""} or re.search(
-                    r"(?:\A|\})[\s,\ufeff]*(?:mutation\b|[$\ue000]|__GH_SUB_)", graphql_code, re.I):
-                return True
-        return any(word in {"--input", "-f", "-F"} and j + 1 >= len(args) for j, word in enumerate(args))
+    method, path, fields = _api_request(args)
     segments = [unquote(segment).lower() for segment in urlsplit(path).path.split("/") if segment]
-    if not any(segment in {"pulls", "issues"} for segment in segments):
-        return False
-    return method not in {"GET", "HEAD"}
+    unknown = path.startswith(("$", NO_GH, "__GH_SUB_"))  # an address only the shell knows
+    if segments in (["graphql"], ["api", "graphql"]) or unknown and any(f.startswith("query=") for f in fields):
+        return any(_may_mutate(field) for field in fields)
+    return method not in {"GET", "HEAD"} and (unknown or not {"pulls", "issues"}.isdisjoint(segments))
 
 
 def _gh_action(words: list[str]) -> str | None:
@@ -237,7 +219,7 @@ class Substitutions:
         self.known: dict[str, str] = {}
 
     def add(self, content: str) -> str:
-        if "gh" not in content:
+        if not _may_name_gh(content):
             return NO_GH
         if content not in self.known:
             if len(self.items) >= MAX_SUBSTITUTIONS:
@@ -250,10 +232,41 @@ class Substitutions:
         index = int(marker[9:-2])
         return self.items[index] if index < len(self.items) else ""
 
-    def login(self, value: str) -> str:
-        """The user named by `gh auth token --user X`, when that is the whole value."""
-        match = MARKER.fullmatch(value) and TOKEN_COMMAND.fullmatch(self.text(value).strip())
-        return match.group(1) if match else ""
+    def login(self, value: str) -> tuple[str, str]:
+        """The user and host of `gh auth token --user X`, when that is the whole value."""
+        text = self.text(value) if MARKER.fullmatch(value) else ""
+        try:
+            words = iter(shlex.split(re.sub(r"\s2>\s*/dev/null\s*\Z", "", text.replace("\\\n", ""))) if "auth" in text else ())
+        except ValueError:
+            return "", ""
+        got = {"user": "", "host": ""}
+        if [Path(next(words, "")).name, next(words, ""), next(words, "")] != ["gh", "auth", "token"]:
+            return "", ""
+        for word in words:
+            option, _, named = word.partition("=")
+            if option not in TOKEN_OPTIONS:
+                return "", ""
+            got[TOKEN_OPTIONS[option]] = named or next(words, "")
+        return (got["user"], got["host"]) if LOGIN.fullmatch(got["user"]) else ("", "")
+
+
+def _plain(text: str) -> str:
+    """Text without the quotes, backslashes and joined lines a shell takes away."""
+    return re.sub(r"\\\n|[\\'\"]", "", text)
+
+
+def _may_name_gh(text: str) -> bool:
+    return "gh" in text or "gh" in _plain(text) or "$'" in text
+
+
+def _ansi_end(command: str, i: int) -> int:
+    """The position after the $'...' text that starts at i."""
+    end = i + 2
+    while end < len(command) and command[end] != "'":
+        end += 2 if command[end] == "\\" else 1
+    if end >= len(command):
+        raise ValueError("unclosed quote")
+    return end + 1
 
 
 def _heredoc_body(command: str, i: int, delimiter: str) -> tuple[str, int]:
@@ -292,6 +305,9 @@ def _substitution(command: str, i: int) -> tuple[str, int]:
             levels[-1] = None if char == "'" else quote
         elif char == "\\":
             i += 1
+        elif quote is None and command.startswith("$'", i):
+            i = _ansi_end(command, i)
+            continue
         elif command.startswith("$(", i):
             levels.append(None)
             i += 1
@@ -337,8 +353,16 @@ def _scan_command(command: str, found: Substitutions) -> str:
     while i < n:
         char = command[i]
         if char == "\\" and quote != "'":
-            out.append(command[i:i + 2])
+            out.append(command[i:i + 2].replace("\\\n", ""))  # a joined line leaves nothing
             i += 2
+            continue
+        if quote is None and command.startswith(("$'", '$"'), i):
+            if command[i + 1] == "'":  # its escapes can spell any word
+                end = _ansi_end(command, i)
+                text = command[i + 2:end - 1].encode("latin-1", "backslashreplace")
+                out.append(shlex.quote(text.decode("unicode_escape")))
+                i = end - 1
+            i += 1
             continue
         if char == "$" and quote != "'" and arithmetic and command.startswith("$((", i):
             end = command.find("))", i + 3)
@@ -411,14 +435,16 @@ def _heredoc_runs_shell(line: str) -> bool:
         if not any(HEREDOC_HERE in words for words in group):
             continue
         for words in group:
-            words = [word for word in words if not ASSIGNMENT.fullmatch(word) and word not in KEYWORDS]
-            lead = words[0] if words else ""
-            if Path(lead).name in SHELL_COMMANDS:
+            if _starts_shell(words):
                 return True
-            if lead in {"env", "command", "time", "nohup", "sudo", "exec"}:
-                if any(Path(word).name in SHELL_COMMANDS for word in words[1:]):
-                    return True
     return False
+
+
+def _starts_shell(words: list[str]) -> bool:
+    words = [word for word in words if not ASSIGNMENT.fullmatch(word) and word not in KEYWORDS]
+    if words and words[0] in {"env", "command", "time", "nohup", "sudo", "exec"}:
+        return any(Path(word).name in SHELL_COMMANDS for word in words[1:])
+    return bool(words) and Path(words[0]).name in SHELL_COMMANDS
 
 
 def _lexer(command: str):
@@ -429,18 +455,23 @@ def _lexer(command: str):
 
 
 def _commands(command: str):
-    """Yield the words of each simple command, and "(" or ")" where a subshell starts or ends."""
+    """Yield the words of each simple command, and between them the operators as text."""
     words = []
     gh_words = 0
+    last = ""
     for word in _lexer(command):
         if word and all(char in ";&|()" for char in word):
             if words:
                 yield words
             words = []
             gh_words = 0
-            yield from (char for char in word if char in "()")
+            for operator in re.findall(r"[()]|[^()]+", word):
+                if operator.strip(";") or last not in PIPES:  # a line may break after a pipe
+                    yield operator
+                    last = operator
         elif word != HEREDOC_HERE:
             words.append(word)
+            last = ""
             if word.rsplit("/", 1)[-1] == "gh" and words[0] not in TEXT_COMMANDS:
                 gh_words += 1
                 if gh_words > MAX_GH_WORDS:
@@ -467,6 +498,12 @@ class Shell:
         if export or self.exported.get(name, os.environ.get(name)) is not None:
             self.exported[name] = value
 
+    def known(self, word: str) -> str:
+        """The word with a variable at its start replaced, when this command set it."""
+        match = re.match(r"\$(?:\{(\w+)\}|(\w+))", word)
+        value = self.variables.get(match.group(1) or match.group(2)) if match else None
+        return word if value is None else value + word[match.end():]
+
     def unset(self, name: str) -> None:
         self.variables[name] = ""
         self.exported[name] = None
@@ -478,7 +515,7 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
         raise ValueError("nested too deeply")
     shell = shell.copy() if shell else Shell()
     found = found if found is not None else Substitutions()
-    if "gh" not in command:
+    if not _may_name_gh(command):
         return
     command = _scan_command(command, found)
     outer: list[Shell] = []
@@ -490,54 +527,87 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
             done[key] = True
             yield from _find_calls(script, state, found, depth + 1)
 
-    for words in _commands(command):
+    items = ["", *_commands(command), ""]
+    feeds_shell = set()  # commands whose output reaches a shell further down the pipe
+    shell_after = False
+    for at in range(len(items) - 1, 0, -1):
+        if isinstance(items[at], str):
+            shell_after = shell_after and items[at] in {*PIPES, "(", ")"}
+        elif shell_after:
+            feeds_shell.add(at)
+        else:
+            shell_after = _starts_shell(items[at])
+    for at, words in enumerate(items):
         if words == "(":
             outer.append(shell)
             shell = shell.copy()
-            continue
         if words == ")":
             shell = outer.pop() if outer else shell
+        if isinstance(words, str):
             continue
         for word in words:
             for marker in MARKER.findall(word):
-                if not found.login(marker):
+                if not found.login(marker)[0]:
                     yield from run(found.text(marker), shell)
+        # a stage of a pipe and a background command keep their variables to themselves
+        alone = items[at - 1] in PIPES or items[at + 1] in {*PIPES, "&"}
+        state = shell.copy() if alone else shell
         while words and words[0] in KEYWORDS:
             words = words[1:]
         if not words:
             continue
-        if words[0] in {"export", "unset"}:
+        if words[0] in {"export", "declare", "typeset", "readonly", "unset"}:
+            options = "".join(word for word in words[1:] if word.startswith("-"))
             for word in words[1:]:
                 match = ASSIGNMENT.fullmatch(word)
+                name = match.group(1) if match else word
                 if words[0] == "unset":
-                    shell.unset(word)
+                    state.unset(word)
                 elif match:
-                    shell.assign(match.group(1), match.group(2), export=True)
-                elif word in shell.variables:
-                    shell.exported[word] = shell.variables[word]
+                    state.assign(*match.groups(), export=words[0] == "export" or "x" in options)
+                elif word in state.variables and (words[0] == "export" or "x" in options):
+                    state.exported[word] = state.variables[word]
+                if words[0] == "export" and "n" in options:
+                    state.exported[name] = None
             continue
+        if words[0] == "for" and len(words) > 1:
+            state.variables.pop(words[1], None)  # its values are not followed
         if all(ASSIGNMENT.fullmatch(word) for word in words):
             for word in words:
-                shell.assign(*ASSIGNMENT.fullmatch(word).groups())
+                state.assign(*ASSIGNMENT.fullmatch(word).groups())
             continue
-        if next(word for word in words if not ASSIGNMENT.fullmatch(word)) in TEXT_COMMANDS:
+        lead = next(word for word in words if not ASSIGNMENT.fullmatch(word))
+        if lead in TEXT_COMMANDS:
+            if at in feeds_shell and lead in {"echo", "printf"}:
+                yield from run(" ".join(words[words.index(lead) + 1:]), state)
             continue
-        local = shell.copy()
-        env = shell_seen = False
+        local = state.copy()
+        env = shell_seen = taken = False
+        leading = True  # only here does the shell, or env, read an assignment
         for index, word in enumerate(words):
             match = ASSIGNMENT.fullmatch(word)
-            if match:
-                local.assign(*match.groups(), export=True)
+            if taken or (leading and match):
+                if not taken:
+                    local.assign(*match.groups(), export=True)
+                taken = False
                 continue
             name = word.rsplit("/", 1)[-1]
-            if env and word in {"-u", "--unset"} and index + 1 < len(words):
-                local.unset(words[index + 1])
-            elif env and word.startswith("--unset="):
-                local.unset(word[8:])
-            elif env and word in {"-i", "-", "--ignore-environment"}:
-                for token in ("GH_TOKEN", "GITHUB_TOKEN"):
-                    local.unset(token)
-            env = env or name == "env"
+            if leading and re.match(r"\d*[<>]", word):
+                continue
+            if env and word.startswith("-"):
+                option, joined, value = word.partition("=") if word.startswith("--") else (word[:2], word[2:], word[2:])
+                if option in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                    taken = not joined
+                    value = value if joined else "".join(words[index + 1:index + 2])
+                    if option in {"-u", "--unset"}:
+                        local.unset(value)
+                    elif option in {"-S", "--split-string"}:
+                        yield from run(value, local)
+                elif word in {"-", "--ignore-environment"} or "i" in word and not word.startswith("--"):
+                    local.unset("GH_TOKEN")
+                    local.unset("GITHUB_TOKEN")
+                continue
+            env = leading = name == "env"
             if name in SHELL_COMMANDS and not shell_seen:
                 shell_seen = True  # its later words are the scripts, for any number of shell names
                 for script in words[index + 1:]:
@@ -545,7 +615,7 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
                         yield from run(script, local)
             if name != "gh":
                 continue
-            call = words[index:]
+            call = ["gh", *(local.known(argument) for argument in words[index + 1:])]
             action = _gh_action(call) or _empty_token_action(call, local.exported)
             if action:
                 yield action, dict(local.exported), found, call
@@ -566,8 +636,8 @@ def _identity(words: list[str], exported: dict[str, str | None], found: Substitu
             if value is None:
                 env.pop(name, None)
                 continue
-            login = found.login(value)
-            env[name] = _token_for_user(login, host) if login else value
+            login, token_host = found.login(value)
+            env[name] = _token_for_user(login, token_host or host) if login else value
     selected = env.get("GH_TOKEN") if "GH_TOKEN" in env else env.get("GITHUB_TOKEN")
     if selected == "":
         return "", "the token is empty"
@@ -584,7 +654,7 @@ def _identity(words: list[str], exported: dict[str, str | None], found: Substitu
 
 
 def find_violation(command: str) -> tuple[str, str] | None:
-    for action, exported, found, words in _find_calls(command.replace("\\\n", " ")):
+    for action, exported, found, words in _find_calls(command):
         login, error = _identity(words, exported, found)
         if error:
             return error, action
@@ -606,7 +676,9 @@ def main() -> int:
     try:
         violation = find_violation(command)
     except Exception as exc:  # noqa: BLE001
-        if GH_SCOPE.search(command):
+        text = _plain(command)
+        gh = re.search(r"\bgh\b", text)
+        if gh and re.search(r"\b(?:pr|issue|api)\b", text[gh.end():]):
             return _deny("the login could not be read", "gh pr/issue/api call")
         print(f"[gh-identity-guard] internal error: {type(exc).__name__}", file=sys.stderr)
         return 0
