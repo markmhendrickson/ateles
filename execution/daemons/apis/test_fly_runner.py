@@ -1121,7 +1121,8 @@ def test_mint_is_fresh_scoped_and_uncached(fly_env, monkeypatch):
     def fake_request(method, path, bearer, body=None):
         calls.append((method, path, bearer, body))
         return {"token": f"tok{len(calls)}", "expires_at": "2030-01-01T00:00:00Z",
-                "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"},
+                "permissions": {"contents": "read", "pull_requests": "read",
+                                "checks": "read", "statuses": "read", "metadata": "read"},
                 "repository_selection": "selected",
                 "repositories": [{"full_name": "owner/repo", "name": "repo"}]}
 
@@ -1132,7 +1133,8 @@ def test_mint_is_fresh_scoped_and_uncached(fly_env, monkeypatch):
     assert a != b  # one token per job, never a shared cached one
     assert calls[0][:3] == ("POST", "/app/installations/42/access_tokens", "app-jwt")
     assert calls[0][3] == {"repositories": ["repo"],
-                           "permissions": {"contents": "read", "pull_requests": "read"}}
+                           "permissions": {"contents": "read", "pull_requests": "read",
+                                           "checks": "read", "statuses": "read"}}
     fly_runner.revoke_job_github_token(a)
     assert calls[-1][:3] == ("DELETE", "/installation/token", a)
 
@@ -1602,6 +1604,218 @@ def test_settle_by_run_id_settles_only_when_every_machine_is_gone(fly_env, monke
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 
+def test_deploy_drain_keeps_login_waiters_queued_until_cleared(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    jobs = [_job(), _job()]
+    jobs[1].role = sorted(fly_runner.LENS_REVIEW_ROLES)[0]
+    notes = []
+    for job in jobs:
+        job.queue_note = lambda line, version: notes.append(line) or "v2"
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+
+    async def go():
+        tasks = [asyncio.create_task(executor.run(job)) for job in jobs]
+        for _ in range(50):
+            if len(executor.ledger.queue_snapshot("claude", executor._clock())[0]) == 2:
+                break
+            await asyncio.sleep(0.05)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        order = [row["run_id"] for row in rows]
+        assert set(order) == {job.run_id for job in jobs}
+        await asyncio.sleep(0.1)
+        assert [row["run_id"] for row in executor.ledger.queue_snapshot(
+            "claude", executor._clock())[0]] == order
+        assert all(not task.done() for task in tasks)  # waiting, not refused
+        assert not fake.calls("POST", "/start")
+        assert any("waiting for a deploy to drain" in line for line in notes)
+        marker.unlink()
+        return await asyncio.wait_for(asyncio.gather(*tasks), 20)
+
+    assert all(result[0] == 0 for result in asyncio.run(go()))
+
+
+def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock() - 5401,
+                                  "target": "new-head"}))
+    assert asyncio.run(executor.run(_job()))[0] == 0
+    assert fake.calls("POST", "/start")
+
+
+def test_clear_drain_can_take_admission_lock_while_launch_waits(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    ledger = executor.config.ledger_path
+    marker = fly_runner.deploy_drain.drain_path(ledger)
+    first_free_login = fly_runner._first_free_login
+
+    async def activate_drain_after_login_handoff(*args, **kwargs):
+        login = await first_free_login(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        return login
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", activate_drain_after_login_handoff)
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep_while_drain_active(_seconds):
+        waiting.set()
+        await resume.wait()
+
+    executor._sleep = sleep_while_drain_active
+
+    async def go():
+        launch = asyncio.create_task(executor.run(_job()))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "active"
+            assert not launch.done() and not fake.calls("POST", "/start")
+            await asyncio.wait_for(
+                asyncio.to_thread(fly_runner.deploy_drain.clear_drain, ledger), 2)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "absent"
+        finally:
+            resume.set()
+        return await asyncio.wait_for(launch, 10)
+
+    assert asyncio.run(go())[0] == 0
+    assert fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("contents", ["{broken", "[]", '{"written_at": true, "target": "x"}', "[" * 200000])
+def test_unknown_deploy_drain_refuses_launch(fly_env, claude_login, contents):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(contents)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_future_dated_deploy_drain_refuses_launch(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock() + 1, "target": "new-head"}))
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_deploy_drain_refuses_launch(fly_env, claude_login, monkeypatch):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text("{}")
+    original = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == marker:
+            raise OSError("read failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_drain_arriving_after_queue_handoff_preserves_waiter(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+    handed_off = asyncio.Event()
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        handed_off.set()
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+
+    async def go():
+        task = asyncio.create_task(executor.run(job))
+        await asyncio.wait_for(handed_off.wait(), 5)
+        await asyncio.sleep(0.1)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        assert [row["run_id"] for row in rows] == [job.run_id]
+        assert not task.done() and not fake.calls("POST", "/start")
+        marker.unlink()
+        return await asyncio.wait_for(task, 10)
+
+    assert asyncio.run(go())[0] == 0
+
+
+def _advancing_sleep(clock):
+    """A sleep that moves the test clock forward, so a deadline passes without waiting."""
+    async def sleep(seconds):
+        clock.now += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+    return sleep
+
+
+def test_persistent_drain_before_login_admission_obeys_the_queue_wait_limit(fly_env, claude_login):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+    job = _job()
+    # refused inside the queue's own wait (the first admission loop), not left waiting
+    with pytest.raises(fly_runner.FlyRefusal, match=r"busy for longer than 1s.*waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # no leftover waiter
+
+
+def test_persistent_drain_after_queue_handoff_obeys_the_queue_wait_limit(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))  # and it is never cleared
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+    with pytest.raises(fly_runner.FlyRefusal, match="queue wait exceeded 1s while waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # the temporary row is removed
+
+
 def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     fake = FakeFly()
@@ -2011,7 +2225,11 @@ def _six_durations(doc, now):
     doc["run_durations"] = {"claude": [10, 20, 30, 40, 50, 60]}
 
 
-_BAD_LEDGER_ROWS = [_drop_owner, _non_finite_entry, _six_durations]
+def _unreadable_review(doc, now):
+    doc["queue_waiters"]["fly-good0000000000"]["review"] = "unreadable"
+
+
+_BAD_LEDGER_ROWS = [_drop_owner, _non_finite_entry, _six_durations, _unreadable_review]
 
 
 @pytest.mark.parametrize("mutate", _BAD_LEDGER_ROWS, ids=lambda m: m.__name__)
@@ -2048,10 +2266,11 @@ def test_one_malformed_queue_row_makes_the_whole_ledger_unreadable(fly_env, clau
         executor.ledger.queue_snapshot("claude", executor._clock())
 
 
-def test_legacy_waiter_without_review_is_read_as_a_build(fly_env, claude_login):
+def test_legacy_waiter_without_review_remains_in_queue(fly_env, claude_login):
     executor, _, _ = make_executor(FakeFly())
     now = executor._clock()
-    executor.ledger.queue_enter("fly-legacy00000000", "claude", "ent_legacy", "owner-a", now)
+    executor.ledger.queue_enter("fly-legacy00000000", "claude", "ent_legacy",
+                                executor.instance_id, now)
     path = executor.config.ledger_path
     doc = json.loads(path.read_text(encoding="utf-8"))
     del doc["queue_waiters"]["fly-legacy00000000"]["review"]
@@ -2108,6 +2327,12 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
     job = _job()
     job.task_id = "ent_timeout"
+    machine_id = fly_runner.login_machine_ids(executor.config.login_machines[job.provider])[0]
+    executor.ledger.reserve(executor.config, run_id="holder", owner=executor.instance_id,
+                            max_run_seconds=60, login=True, machine_id=machine_id,
+                            provider=job.provider, task_id="ent_holder", now=executor._clock())
+    executor.ledger.queue_enter("earlier-review", job.provider, "ent_review",
+                                executor.instance_id, executor._clock() - 100, review=True)
 
     class TimedOut:
         def review_waiting(self):
@@ -2124,9 +2349,123 @@ def test_queue_timeout_names_entry_position_wait_and_no_run(fly_env, claude_logi
     with pytest.raises(fly_runner.FlyRefusal) as exc:
         asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
                                      fly_runner._LaunchState()))
-    assert "position 1 at entry" in str(exc.value)
+    assert "position 2 at entry" in str(exc.value)
+    assert "head of queue waited 100s at entry" in str(exc.value)
+    assert "machine held by ent_holder at entry" in str(exc.value)
     assert "waited " in str(exc.value)
     assert "the provider login machine was busy; nothing was run" in str(exc.value)
+
+
+def test_queue_timeout_names_unknown_holder_at_entry(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly(), queue_max_wait_seconds=1)
+    job = _job()
+    assert executor.ledger.snapshot()["in_flight"] == {}
+
+    async def timed_out(*args, **kwargs):
+        raise asyncio.TimeoutError
+
+    async def inline_read(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    _no_reap(executor, monkeypatch)
+    monkeypatch.setattr(fly_runner, "_first_free_login", timed_out)
+    monkeypatch.setattr(fly_runner.asyncio, "to_thread", inline_read)
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(
+            executor._launch(
+                job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+            )
+        )
+    assert "machine held by unknown at entry" in str(exc.value)
+
+
+def test_cancelled_queue_status_removes_persisted_waiter(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly())
+    _no_reap(executor, monkeypatch)
+    job = _job()
+
+    async def cancel_while_queued():
+        reading_status = asyncio.Event()
+        release_status = asyncio.Event()
+
+        async def held_status(*args):
+            assert job.run_id in executor.ledger.snapshot()["queue_waiters"]
+            reading_status.set()
+            await release_status.wait()
+
+        monkeypatch.setattr(executor, "_queue_status", held_status)
+        task = asyncio.create_task(
+            executor._launch(
+                job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+            )
+        )
+        await reading_status.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert executor.ledger.snapshot()["queue_waiters"] == {}
+
+    asyncio.run(cancel_while_queued())
+
+
+def test_second_cancellation_during_queue_updater_shutdown_removes_waiter(
+    fly_env, claude_login, monkeypatch
+):
+    executor, _, _ = make_executor(FakeFly())
+    _no_reap(executor, monkeypatch)
+    job = _job()
+
+    async def cancel_during_shutdown():
+        acquiring = asyncio.Event()
+        shutting_down = asyncio.Event()
+
+        async def hold_login(*args, **kwargs):
+            acquiring.set()
+            await asyncio.Event().wait()
+
+        async def hold_updater(*args):
+            stop = args[-1]
+            await stop.wait()
+            shutting_down.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(fly_runner, "_first_free_login", hold_login)
+        monkeypatch.setattr(executor, "_queue_updates", hold_updater)
+        task = asyncio.create_task(executor._launch(
+            job, fly_runner._TokenOwner(lambda _: None), fly_runner._LaunchState()
+        ))
+        await acquiring.wait()
+        assert job.run_id in executor.ledger.snapshot()["queue_waiters"]
+        task.cancel()
+        await shutting_down.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert executor.ledger.snapshot()["queue_waiters"] == {}
+
+    asyncio.run(cancel_during_shutdown())
+
+
+def test_queue_enter_readback_failure_removes_persisted_waiter(
+        fly_env, claude_login, monkeypatch):
+    executor, _, _ = make_executor(FakeFly())
+    _no_reap(executor, monkeypatch)
+    job = _job()
+    entered = executor.ledger.queue_enter
+
+    def failed_readback(*args, **kwargs):
+        entered(*args, **kwargs)
+        raise fly_runner.FlyLedgerError("queue entry did not read back")
+
+    monkeypatch.setattr(executor.ledger, "queue_enter", failed_readback)
+    with pytest.raises(fly_runner.FlyRefusal, match="needs operator repair"):
+        asyncio.run(executor._launch(job, fly_runner._TokenOwner(lambda _: None),
+                                     fly_runner._LaunchState()))
+    assert executor.ledger.snapshot()["queue_waiters"] == {}
 
 
 @pytest.mark.parametrize("elapsed", [21600, 21601])
@@ -3147,6 +3486,11 @@ def _fair_queue_setup(monkeypatch):
     held = {"run_id": None}
     attempts = []
 
+    async def inline_read(func, *args):
+        return func(*args)
+
+    monkeypatch.setattr(fly_runner.asyncio, "to_thread", inline_read)
+
     class FakeLock:
         _reviews_waiting = 0
 
@@ -3181,11 +3525,106 @@ def _fair_queue_setup(monkeypatch):
     return held, attempts
 
 
+def test_login_admission_without_ledger_path_and_with_real_drain_marker(
+    monkeypatch, tmp_path,
+):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "pathless"
+    pathless = _FairQueueLedger([_fair_row("pathless", 950)])
+    real = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000,
+                                 owner=fly_runner.this_process_owner("owner"))
+    real.queue_enter("real", "codex", "ent_real", "owner", 950)
+    marker = real.path.with_name(real.path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "pathless", 0.2,
+            review=False, ledger=pathless, run_id="pathless", clock=lambda: 1000)
+        assert attempts == ["pathless"]
+        lock.release()
+
+        held["caller"] = "real"
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / "real", 0.03,
+                review=False, ledger=real, run_id="real", clock=lambda: 1000,
+                wait_report=report)
+
+    asyncio.run(go())
+    assert attempts == ["pathless"]
+    assert reports == ["waiting for a deploy to drain"]
+
+
+@pytest.mark.parametrize("setting,expected_cap,invalid", [
+    (None, fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("17", 17, False),
+    (str(float(fly_runner.DEPLOY_DRAIN_MAX_SECONDS)),
+     fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("-1", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("0", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("not-a-number", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("inf", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("nan", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+])
+def test_deploy_drain_cap_setting_is_bounded_and_invalid_value_is_logged_once(
+    monkeypatch, tmp_path, caplog, setting, expected_cap, invalid,
+):
+    fly_runner._deploy_drain_maximum.cache_clear()
+    name = "APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS"
+    if setting is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, setting)
+    ledger_path = tmp_path / "queue.json"
+    marker = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+
+    assert math.isfinite(expected_cap) and expected_cap > 0
+    with caplog.at_level(logging.WARNING, logger="apis.fly_runner"):
+        assert fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap - 1)
+    assert not fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap)
+    warnings = [record.getMessage() for record in caplog.records
+                if name in record.getMessage()]
+    if invalid:
+        assert len(warnings) == 1
+        assert repr(setting) in warnings[0]
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize("waiters,expected", [
+    ([("build", 900, False), ("review", 950, True)], "review"),
+    ([("review", 900, True), ("build", 950, False)], "review"),
+    ([("review-later", 950, True), ("review-first", 900, True)], "review-first"),
+    ([("build-later", 950, False), ("build-first", 900, False)], "build-first"),
+    ([("review-later", 950, True), ("missing", 900, None),
+      ("review-first", 925, True)], "missing"),
+    ([("review-later", 950, True), ("malformed", 900, "unknown"),
+      ("review-first", 925, True)], "malformed"),
+], ids=["build-before-review", "review-before-build", "reviews-fifo",
+        "builds-fifo", "missing-marker-is-possible-review",
+        "malformed-marker-is-possible-review"])
+def test_queue_head_prioritizes_reviews_and_preserves_group_fifo(waiters, expected):
+    rows = [
+        {"run_id": run_id, "entered_at": entered_at,
+         **({} if review is None else {"review": review})}
+        for run_id, entered_at, review in waiters
+    ]
+    assert fly_runner._queue_head(rows)["run_id"] == expected
+
+
 def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeypatch, tmp_path):
     held, attempts = _fair_queue_setup(monkeypatch)
-    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000)
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000,
+                                  owner=fly_runner.this_process_owner("owner-a"))
     ledger.queue_enter("build", "codex", "ent_build", "owner-a", 900)
-    ledger.queue_enter("review", "codex", "ent_review", "owner-b", 950, review=True)
+    ledger.queue_enter("review", "codex", "ent_review", "owner-a", 950, review=True)
 
     rows, _ = ledger.queue_snapshot("codex", 1000)
     assert [row["run_id"] for row in rows] == ["build", "review"]
@@ -3222,6 +3661,35 @@ def test_real_ledger_review_waiter_takes_free_login_before_earlier_build(monkeyp
 
     asyncio.run(go())
     assert attempts == ["review", "build"]
+
+
+@pytest.mark.parametrize("owner_state", ["gone", "dead", "stale"])
+def test_abandoned_review_waiter_does_not_block_live_build(monkeypatch, tmp_path,
+                                                           owner_state):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "build"
+    now = 1000
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: now,
+                                  owner=fly_runner.this_process_owner("live"))
+    ledger.queue_enter("review", "codex", "ent_review", "former", 900, review=True)
+    ledger.queue_enter("build", "codex", "ent_build", "live", 950)
+    if owner_state != "gone":
+        doc = ledger.snapshot(now)
+        former = fly_runner.this_process_owner("former")
+        if owner_state == "dead":
+            former["pid"] = _dead_pid()
+        doc["owners"]["former"] = {**former,
+                                   "heartbeat": now - 301 if owner_state == "stale" else now}
+        ledger._save(doc)
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "build", 0.1, review=False,
+            ledger=ledger, run_id="build", clock=lambda: now)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["build"]
 
 
 def test_cross_process_earlier_waiter_wins_when_later_polls_first(monkeypatch, tmp_path):
@@ -3345,15 +3813,49 @@ def test_cross_process_queue_turn_cases(monkeypatch, tmp_path, caplog, case):
     ledger = _FairQueueLedger([earlier, current] if case != "single" else [current])
 
     async def go():
-        _, lock = await fly_runner._first_free_login(
+        acquire = fly_runner._first_free_login(
             "codex", ("machine",), tmp_path / case, 0.2,
             review=case in ("review", "legacy_row"), ledger=ledger, run_id="current",
             clock=lambda: 2001 if case == "stale" else 1000)
-        lock.release()
+        if case == "legacy_row":
+            pending = asyncio.create_task(acquire)
+            await asyncio.sleep(0.03)
+            assert attempts == []
+            ledger.rows = [current]
+            _, lock = await asyncio.wait_for(pending, 1)
+            lock.release()
+        else:
+            _, lock = await acquire
+            lock.release()
 
     asyncio.run(go())
     assert attempts == ["current"]
     assert "queue state unknown" not in caplog.text
+
+
+@pytest.mark.parametrize("marker", ["missing", "malformed"])
+def test_unreadable_review_marker_keeps_earlier_waiter_at_head(monkeypatch, tmp_path, marker):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "current"
+    earlier = _fair_row("earlier", 900)
+    if marker == "missing":
+        del earlier["review"]
+    else:
+        earlier["review"] = "unreadable"
+    ledger = _FairQueueLedger([earlier, _fair_row("current", 950, review=True)])
+
+    async def go():
+        pending = asyncio.create_task(fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path, 1, review=True,
+            ledger=ledger, run_id="current", clock=lambda: 1000))
+        await asyncio.sleep(0.03)
+        assert attempts == []
+        ledger.rows = [row for row in ledger.rows if row["run_id"] != "earlier"]
+        _, lock = await asyncio.wait_for(pending, 1)
+        lock.release()
+
+    asyncio.run(go())
+    assert attempts == ["current"]
 
 
 def test_single_and_plural_bindings_share_one_lock_per_machine(fly_env, monkeypatch, tmp_path):

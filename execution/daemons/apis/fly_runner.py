@@ -43,6 +43,7 @@ import base64
 import contextlib
 import copy
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -66,6 +67,7 @@ import httpx
 import fly_pause
 import model_tiering
 import review_panel
+from execution.scripts import fly_jobs_in_flight as deploy_drain
 
 log = logging.getLogger("apis.fly_runner")
 
@@ -1175,7 +1177,7 @@ class FlyLedger:
             and isinstance(value, dict)
             and {"provider", "task_id", "owner", "entered_at", "updated_at"} <= set(value)
             and set(value) <= {"provider", "task_id", "owner", "entered_at", "updated_at", "review"}
-            # Older waiter rows have no review field; they remain builds.
+            # Older waiter rows have no review field; they remain live in FIFO order.
             and ("review" not in value or isinstance(value["review"], bool))
             and value["provider"] in LOGIN_PROVIDERS
             and isinstance(value["task_id"], str)
@@ -1343,6 +1345,78 @@ class FlyLedger:
 
         return self._write_delivery(key, write)
 
+    def settle_orphaned_delivery(self, key: str, expected: dict, task_id: str,
+                                 started_at: float, *, machine_status: dict | None = None,
+                                 before) -> bool:
+        """Settle a pre-start, runless launch under the ledger lock.
+
+        The callback writes the audit intent before the replacement. A changed
+        receipt, live or uncertain queue owner, machine read, or newly reserved
+        run leaves the receipt untouched.
+        """
+        with self._locked():
+            _, raw = self._read_document()
+            if (not isinstance(raw, dict) or "queue_waiters" not in raw
+                    or not isinstance(raw["queue_waiters"], dict)):
+                log.warning("refusing orphaned delivery settlement: queue waiters unknown")
+                return False
+            data = self._load()
+            if "deliveries" not in data:
+                return False
+            deliveries = data["deliveries"]
+            if not isinstance(deliveries, dict):
+                raise FlyLedgerError(f"Fly ledger {self.path.name}: delivery receipts are unreadable")
+            held = deliveries.get(key)
+            if (held != expected or held.get("status") != "launching"
+                    or held.get("run_id") != ""
+                    or held.get("commit") not in (None, "")
+                    or held.get("task_id") != task_id
+                    or not _finite_number(held.get("recorded_at"), 0, started_at)
+                    or held["recorded_at"] >= started_at
+                    or any(row.get("task_id") == task_id
+                           for row in data["in_flight"].values())):
+                return False
+            waiters = [row for row in raw["queue_waiters"].values()
+                       if row["task_id"] == task_id]
+            if any(not owner_provably_dead(data["owners"].get(row["owner"]))
+                   for row in waiters):
+                log.warning("refusing orphaned delivery settlement: queue owner live or unknown")
+                return False
+            import fly_machine_status
+
+            try:
+                fly_machine_status._check_envelope(machine_status)
+            except ValueError:
+                log.warning("refusing orphaned delivery settlement: machine read invalid")
+                return False
+            if (not isinstance(machine_status, dict)
+                    or machine_status.get("complete") is not True
+                    or not isinstance(machine_status.get("machines"), list)
+                    or not machine_status["machines"]
+                    or machine_status.get("errors") not in (None, [])
+                    or {row["provider"] for row in machine_status["machines"]}
+                    != set(fly_machine_status.PROVIDERS)
+                    or any(not isinstance(row, dict)
+                           or row.get("machine_state") == "unknown"
+                           or row.get("run_marker_present") is True
+                           or row.get("job_config_present") is True
+                           or (row.get("machine_state") != "absent"
+                               and (row.get("run_marker_present") is not False
+                                    or row.get("job_config_present") is not False))
+                           or row.get("run_id") is not None
+                           or row.get("job_run_id") is not None
+                           for row in machine_status["machines"])):
+                log.warning("refusing orphaned delivery settlement: machine state live or unknown")
+                return False
+            before()
+            replacement = {**held, "status": "not_delivered", "commit": "",
+                           "orphaned_at": started_at}
+            data["deliveries"][key] = replacement
+            self._save(data)
+            if self._snapshot(self._clock()).deliveries.get(key) != replacement:
+                raise FlyLedgerError("orphaned delivery did not read back")
+            return True
+
     def supersede_delivery(self, stored: str, expected: dict, key: str, entry: dict, *,
                            before=None) -> bool:
         """Swap the receipt held under *stored* for the reservation *entry*
@@ -1455,7 +1529,10 @@ class FlyLedger:
     def snapshot(self, now: float | None = None) -> dict:
         """A copy of the validated ledger (raises ``FlyLedgerError``)."""
         with self._locked():
-            return self._snapshot(self._clock() if now is None else now).document()
+            snap = self._snapshot(self._clock() if now is None else now)
+            doc = snap.document()
+            doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
+            return doc
 
     def queue_enter(self, run_id: str, provider: str, task_id: str,
                     owner: str, now: float, *, review: bool = False) -> None:
@@ -1497,7 +1574,11 @@ class FlyLedger:
         with self._locked():
             snap = self._snapshot(now)
         waiters = [dict(run_id=rid, **row) for rid, row in snap.queue_waiters.items()
-                   if row["provider"] == provider and now - row["updated_at"] <= 1200]
+                   if row["provider"] == provider and now - row["updated_at"] <= 1200
+                   and (owner := snap.owners.get(row["owner"])) is not None
+                   and not owner_provably_dead(owner)
+                   and (heartbeat := _owner_heartbeat(owner)) is not None
+                   and now - heartbeat <= REAP_GRACE_SECONDS]
         waiters.sort(key=lambda row: (row["entered_at"], row["run_id"]))
         durations = snap.run_durations[provider] if provider in snap.run_durations else []
         return waiters, sum(durations) / len(durations) if durations else None
@@ -1942,13 +2023,18 @@ def _github_request(method: str, path: str, bearer: str, body: dict | None = Non
     return json.loads(raw or b"{}")
 
 
-# The read-class job token: contents and pull requests, read only. A job that
-# only reads (reviews, carry-forward checks) gets nothing to write with, so a
-# token minted from the swarm's reviewing App cannot approve, comment, push or
-# open a pull request. GitHub adds ``metadata: read`` to every token. The token
-# is requested with exactly this block and the answer is checked against it
+# The read-class job token: contents, pull requests, checks and statuses, read
+# only. A job that only reads (reviews, carry-forward checks) gets nothing to
+# write with, so a token minted from the swarm's reviewing App cannot approve,
+# comment, push or open a pull request. GitHub adds ``metadata: read`` to every
+# token. The token is requested with exactly this block and checked against it
 # (``check_read_token_response``); a token that comes back broader is revoked.
-READ_TOKEN_PERMISSIONS: dict[str, str] = {"contents": "read", "pull_requests": "read"}
+READ_TOKEN_PERMISSIONS: dict[str, str] = {
+    "contents": "read",
+    "pull_requests": "read",
+    "checks": "read",
+    "statuses": "read",
+}
 READ_TOKEN_IMPLICIT_PERMISSIONS: dict[str, str] = {"metadata": "read"}
 
 
@@ -3477,6 +3563,29 @@ LOGIN_REVIEW_POLL_SECONDS = 0.25
 # inside the watchdog's slack), so a stuck review waiter cannot hold a build
 # past it: once spent, the build competes for the machine as before.
 LOGIN_REVIEW_YIELD_MAX_SECONDS = 60.0
+DEPLOY_DRAIN_MAX_SECONDS = 90 * 60
+
+
+@functools.cache
+def _deploy_drain_maximum(value: str) -> float:
+    try:
+        maximum = float(value)
+    except (ValueError, OverflowError):
+        maximum = math.nan
+    if not math.isfinite(maximum) or maximum <= 0:
+        log.warning("[fly] invalid APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS %r; using default", value)
+        return DEPLOY_DRAIN_MAX_SECONDS
+    return maximum
+
+
+def _deploy_drain_active(ledger_path: Path, now: float) -> bool:
+    """Refuse admission when an existing marker's state is unknown."""
+    value = os.environ.get("APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS")
+    maximum = DEPLOY_DRAIN_MAX_SECONDS if value is None else _deploy_drain_maximum(value)
+    try:
+        return deploy_drain.read_drain(ledger_path, now, maximum=maximum) == "active"
+    except deploy_drain.DrainStateUnknown:
+        raise FlyRefusal("Fly deploy drain state unknown; nothing was run", "") from None
 
 # The roles whose jobs are lens reviews: the review panel's registry (the list
 # fly_lens_review.LENS_ROLES must equal), less the lenses the approval tooling
@@ -3837,6 +3946,14 @@ def _config_login_lock(config: FlyConfig, provider: str, machine_id: str) -> _Cr
     return _login_lock(provider, config.ledger_path.parent, machine_id, legacy=legacy)
 
 
+def _queue_head(rows: list[dict]) -> dict:
+    # Only an explicit false marker sorts behind reviews. Missing or malformed
+    # markers may be reviews, so they share the review FIFO group.
+    return min(rows, key=lambda row: (
+        row.get("review") is False, row["entered_at"], row["run_id"]
+    ))
+
+
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
                             timeout: float, *, review: bool, ledger: FlyLedger | None = None,
                             run_id: str = "", clock: Callable[[], float] = time.time,
@@ -3861,6 +3978,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     waiters.append((ticket, review))
     marker = None
     reported_unknown = False
+    reported_drain = False
     credited = 0.0
     try:
         if review:
@@ -3900,12 +4018,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     ledger.queue_snapshot, provider, clock())
                                 mine = next((row for row in rows if row["run_id"] == run_id), None)
                                 if mine is not None:
-                                    def order(row):
-                                        # An absent review flag has build priority.
-                                        return (not ("review" in row and row["review"]),
-                                                row["entered_at"], row["run_id"])
-
-                                    eligible = order(mine) == min(map(order, rows))
+                                    eligible = mine is _queue_head(rows)
                                 else:
                                     unknown_reason = "caller waiter row is absent"
                             except Exception as exc:
@@ -3917,9 +4030,18 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     await wait_report(message)
                                 reported_unknown = True
                         if eligible:
-                            for mid, lock in zip(machine_ids, locks):
-                                if await lock.try_acquire(review=review):
-                                    return mid, lock
+                            ledger_path = getattr(ledger, "path", None)
+                            if isinstance(ledger_path, Path) and _deploy_drain_active(
+                                ledger_path, clock()
+                            ):
+                                if wait_report is not None and not reported_drain:
+                                    await wait_report("waiting for a deploy to drain")
+                                reported_drain = True
+                            else:
+                                reported_drain = False
+                                for mid, lock in zip(machine_ids, locks):
+                                    if await lock.try_acquire(review=review):
+                                        return mid, lock
             await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
                                     LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
     finally:
@@ -4366,8 +4488,10 @@ class FlyExecutor:
         outside = " plus other processes" if elsewhere else ""
         if job.queue_last_note_at is None or now - job.queue_last_note_at >= 600:
             job.queue_last_note_at = now
+            drain = ("waiting for a deploy to drain; "
+                     if _deploy_drain_active(self.ledger.path, now) else "")
             await self._queued_task_note(
-                job, f"queued for {job.provider}: position {position} "
+                job, f"{drain}queued for {job.provider}: position {position} "
                 f"({ahead} waiter(s) ahead in this process{outside}); "
                 f"estimated wait {estimate}; wait limit ends {_render_wall(entered + limit)}")
         return position
@@ -4390,18 +4514,17 @@ class FlyExecutor:
     async def _launch(self, job: FlyJob, tokens: _TokenOwner, launch: _LaunchState) -> FlyHandle:
         await self.maybe_reap()
         max_run = job.timeout + APIS_DEADLINE_GRACE_SECONDS
+        entered = self._clock()
+        queue_wait = self.config.queue_max_wait_seconds
         if job.delivery is not None:
             # The deadline the token's life was checked against (#1469).
             max_run = int(delivery_run_seconds(job.timeout))
+            queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
         if job.login:
             machine_ids = login_machine_ids(self.config.login_machines[job.provider])
             # Queue status reads the first machine's lock; the acquire below
             # takes whichever configured machine is free first.
             lock = _config_login_lock(self.config, job.provider, machine_ids[0])
-            queue_wait = self.config.queue_max_wait_seconds
-            if job.delivery is not None:
-                queue_wait = max(queue_wait, self.config.build_queue_max_wait_seconds)
-            entered = self._clock()
             entry_read = await self._queued_task_read(job)
             entry_snapshot = entry_read[0] if entry_read is not None else None
             job.queue_generation = entry_read[1] if entry_read is not None else None
@@ -4409,12 +4532,27 @@ class FlyExecutor:
             updater = None
             stop_updates = asyncio.Event()
             entry_position = 1
+            head_waited = 0
+            entry_holder = "unknown"
             try:
                 review = is_lens_review_role(job.role)
-                await asyncio.to_thread(self.ledger.queue_enter, job.run_id, job.provider,
-                                        job.task_id, self.instance_id, entered, review=review)
+                # Mark the attempt before writing: an entry can persist even
+                # when its read-back reports failure.
                 registered = True
+                # Keep the write ordered with exit cleanup even if cancelled.
+                self.ledger.queue_enter(job.run_id, job.provider, job.task_id,
+                                        self.instance_id, entered, review=review)
                 entry_position = await self._queue_status(job, lock, entered, queue_wait)
+                entry_rows, _ = await asyncio.to_thread(
+                    self.ledger.queue_snapshot, job.provider, self._clock())
+                if entry_rows:
+                    head = _queue_head(entry_rows)
+                    head_waited = int(max(0, entered - head["entered_at"]))
+                entry_ledger = await asyncio.to_thread(self.ledger.snapshot, self._clock())
+                holder = next((row for row in entry_ledger["in_flight"].values()
+                               if row.get("login") and row.get("machine_id") in machine_ids), None)
+                if holder is not None:
+                    entry_holder = holder.get("task_id") or holder["run_id"]
                 updater = asyncio.create_task(
                     self._queue_updates(job, lock, entered, queue_wait, stop_updates))
                 # The ledger orders waiters across processes; the review
@@ -4433,10 +4571,14 @@ class FlyExecutor:
                     raise asyncio.TimeoutError
                 job.machine_id = login_id
             except asyncio.TimeoutError:
+                drain_reason = ("waiting for a deploy to drain; "
+                                if _deploy_drain_active(self.ledger.path, self._clock()) else "")
                 raise FlyRefusal(
                     f"{job.provider} login machine busy for longer than "
                     f"{queue_wait}s (position {entry_position} at entry; "
-                    f"waited {int(max(0, self._clock() - entered))}s); "
+                    f"head of queue waited {head_waited}s at entry; "
+                    f"machine held by {entry_holder} at entry; "
+                    f"waited {int(max(0, self._clock() - entered))}s); {drain_reason}"
                     "the provider login machine was busy; nothing was run",
                     _render_wall(self._clock() + 300),
                 ) from None
@@ -4448,15 +4590,19 @@ class FlyExecutor:
                     "until it is fixed (spend and caps are unknown).", "",
                 ) from None
             finally:
-                if updater is not None:
-                    stop_updates.set()
-                    await updater
-                if registered:
-                    try:
-                        await asyncio.to_thread(self.ledger.queue_leave, job.run_id)
-                    except Exception as exc:
-                        log.warning("[fly] run=%s: queue cleanup failed (%s)",
-                                    job.run_id, type(exc).__name__)
+                try:
+                    if updater is not None:
+                        stop_updates.set()
+                        await updater
+                finally:
+                    if registered:
+                        try:
+                            # No cancellation point between the exit and
+                            # removing its persisted waiter.
+                            self.ledger.queue_leave(job.run_id)
+                        except Exception as exc:
+                            log.warning("[fly] run=%s: queue cleanup failed (%s)",
+                                        job.run_id, type(exc).__name__)
             launch.lock = lock
             try:
                 fresh_read = await self._queued_task_read(job)
@@ -4497,6 +4643,28 @@ class FlyExecutor:
                 if name not in job.child_credential_names:
                     job.child_credential_names.append(name)
         async with self._admission() as pause:
+            drain_registered = False
+            try:
+                while _deploy_drain_active(self.ledger.path, self._clock()):
+                    # The marker may arrive after the queue handed us the login
+                    # lock. Keep our original queue position during this race.
+                    if job.login and not drain_registered:
+                        await asyncio.to_thread(
+                            self.ledger.queue_enter, job.run_id, job.provider,
+                            job.task_id, self.instance_id, entered,
+                            review=is_lens_review_role(job.role))
+                        drain_registered = True
+                        await self._queued_task_note(job, "waiting for a deploy to drain")
+                    if self._clock() - entered >= queue_wait:
+                        raise FlyRefusal(
+                            f"{job.provider} queue wait exceeded {queue_wait}s "
+                            "while waiting for a deploy to drain; nothing was run",
+                            _render_wall(self._clock() + 300))
+                    await pause(min(LOGIN_LOCK_POLL_SECONDS,
+                                    queue_wait - (self._clock() - entered)))
+            finally:
+                if drain_registered:
+                    await asyncio.to_thread(self.ledger.queue_leave, job.run_id)
             self._refuse_if_halted(job)  # before the reservation
             # build_job refused a login provider with no machine configured.
             login_id = login_id if job.login else ""

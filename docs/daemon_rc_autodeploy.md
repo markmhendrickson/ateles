@@ -24,7 +24,7 @@ This mirrors Neotoma's `~/neotoma-rc-src` + `com.neotoma.rc-autodeploy` pattern.
 merge to main ──> (≤120s) com.ateles.rc-autodeploy fires
   ──> redeploy_daemons_from_main.sh
         ├─ git fetch origin main; exit if already current
-        ├─ defer (exit 0, no change) while a Fly job is in flight
+        ├─ defer and mark a pending drain while a Fly job is in flight
         ├─ abort if deploy HEAD diverged (non-ff)
         ├─ git merge --ff-only origin/main
         ├─ refresh .venv iff daemon-requirements.txt changed
@@ -45,8 +45,30 @@ reservations (`APIS_FLY_LEDGER_FILE`, default
 live until 300 seconds after its `deadline`, because a run past its deadline may
 still be collecting its last answer and settling its result; `unconfirmed`
 reservations count on the same rule. If any are live, the script logs
-`DEFERRED: <n> Fly job(s) in flight` and exits 0 with nothing changed; the checkout
-stays behind, so the next 120s run retries. If none are, the script keeps holding
+`DEFERRED: <n> Fly job(s) in flight`, writes a drain marker next to the ledger,
+and exits 0 with the checkout unchanged; the next 120s run retries. The marker
+contains its creation time and the target commit. A valid marker keeps queued
+Fly builds and lens reviews waiting in their existing queue positions, with their
+queue wait clocks still running. Queue notes say "waiting for a deploy to drain".
+Running jobs are unaffected. `APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS` sets the marker's
+maximum age (default 90 minutes). Repeated deferrals for the same target do not
+renew it, so admission resumes after expiry even if a job is stuck. The marker
+is removed after all daemons restart successfully, or when the checkout is
+already current. An absent or expired marker does not hold admission. An active,
+valid marker holds admission. A malformed, unreadable or future-dated marker
+refuses new Fly launches with a visible `Fly deploy drain state unknown` refusal;
+it must be repaired or, for a future timestamp that becomes valid, age out.
+To recover, read the deploy log and inspect the marker at
+`<ledger>.deploy-drain.json` for its `written_at` and `target`. After checking
+that no deploy is relying on that marker, clear it with
+`python3 execution/scripts/fly_jobs_in_flight.py --clear-drain` using the same
+`APIS_FLY_LEDGER_FILE` as Apis. The next deploy poll that defers for a live job
+rewrites a malformed or future-dated marker under the admission lock; an
+unreadable marker instead makes that poll report a write error until its file
+access is repaired or the marker can be cleared. The Fly pause switch remains
+separate.
+
+If no jobs are live, the script keeps holding
 the lock through the fast-forward, any venv refresh and the restarts, so no new job
 can be reserved between the check and the restart. A launch that tries meanwhile
 waits for the lock. One waiting in another process resumes once the lock is
@@ -76,7 +98,10 @@ taken within 60 seconds (admission or the reaper is at work), the run logs
 holder cannot start or answer, the script logs one fixed warning and deploys, and a
 missing or unreadable ledger, or an entry with no readable deadline (including one
 too large to convert), never holds a deploy; a corrupt entry is skipped without
-hiding a live one.
+hiding a live one. In the holder-unavailable branch, there is no held admission
+lock or in-flight check. The script proceeds so a failed helper cannot prevent a
+fix from deploying, but a Fly queue may still admit a job in that interval; this
+branch does not carry the normal protection against orphaning an in-flight job.
 
 Accepted limits of a deploy that is ended early:
 
@@ -88,11 +113,6 @@ Accepted limits of a deploy that is ended early:
   manual restart, picks up the new build. This is how a failed `pip install` already behaved.
 - If the holder ends a deploy while `pip` is running, that `pip` child may outlive
   the script and finish its install. It restarts nothing.
-
-What remains: consecutive Fly jobs can still defer a deploy for as long as they
-keep overlapping. This change stops admission only from the check to the restart;
-it does not pause admission ahead of a pending deploy so that running jobs can
-drain. That limit is known and left for a later change.
 
 ## Per-daemon plist requirements
 

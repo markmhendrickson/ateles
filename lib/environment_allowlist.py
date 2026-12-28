@@ -145,8 +145,12 @@ DAEMON_CONFIG_NAMES: frozenset[str] = frozenset(
         "APIS_FLY_CURSOR_LOGIN_DIRS",
         "APIS_FLY_CURSOR_MACHINE_ID",
         "APIS_FLY_CURSOR_MACHINE_IDS",
+        # Maximum age in seconds for a deploy drain before Fly admission resumes.
+        "APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS",
         "APIS_FLY_DISPATCH_TIMEOUT",
         "APIS_FLY_GITHUB_APP_PREFIX",
+        # Test-only seconds cap that can shorten the deploy hold limit.
+        "APIS_FLY_HOLD_LIMIT_SECONDS",
         "APIS_FLY_IMAGE",
         "APIS_FLY_LEDGER_FILE",
         "APIS_FLY_LOCAL_FALLBACK",
