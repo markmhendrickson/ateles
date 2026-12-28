@@ -20,11 +20,11 @@ def pr(checks=None, body=BODY, additions=10, deletions=2):
     return {"headRefOid": HEAD, "baseRefName": "main", "body": body,
             "files": [{"path": "execution/scripts/a.py"}], "additions": additions,
             "deletions": deletions, "statusCheckRollup": checks if checks is not None else
-            [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"}]}
+            [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 20}]}
 
 
-def check(status="COMPLETED", conclusion="SUCCESS", when="2026-01-02T00:00:00Z"):
-    return {"name": "unit", "status": status, "conclusion": conclusion, "startedAt": when}
+def check(status="COMPLETED", conclusion="SUCCESS", id=20):
+    return {"name": "unit", "status": status, "conclusion": conclusion, "id": id}
 
 
 def reasons(data, *, paths=None, scan=True, limit=1200):
@@ -34,7 +34,7 @@ def reasons(data, *, paths=None, scan=True, limit=1200):
 
 
 def test_superseded_failure_and_clean_pass():
-    assert reasons(pr([check(conclusion="FAILURE", when="2026-01-01T00:00:00Z"), check()])) == []
+    assert reasons(pr([check(conclusion="FAILURE", id=10), check()])) == []
 
 
 def test_pending_and_no_checks_refuse():
@@ -80,7 +80,7 @@ def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=H
                 value = data if data is not None else pr()
             elif "check-runs" in command[2]:
                 value = [{"total_count": 1, "check_runs": [{"name": "unit", "status": "completed",
-                          "conclusion": "success", "started_at": "2026-01-02T00:00:00Z"}]}]
+                          "conclusion": "success", "id": 20}]}]
             elif "statuses" in command[2]:
                 value = [[]]
             else:
@@ -147,25 +147,80 @@ def test_scan_refusals_exit_one_without_a_pass(tmp_path, capsys, fault, expected
 
 @pytest.mark.parametrize("rows", [
     [None], ["text"], [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "later"}],
-    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02"}],
-    [{"name": 5, "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"}],
-    [check(), check(conclusion="FAILURE")],  # two different results at the same instant
-], ids=["null-row", "text-row", "no-stamp", "bad-stamp", "date-only", "bad-name", "same-instant-conflict"])
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": "later"}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 0}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": True}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"}],
+    [{"name": 5, "status": "COMPLETED", "conclusion": "SUCCESS", "id": 20}],
+    [check(), check(conclusion="FAILURE")],  # two different results for the same record
+], ids=["null-row", "text-row", "no-id", "text-id", "zero-id", "bool-id", "start-time-only", "bad-name",
+        "same-record-conflict"])
 def test_malformed_or_unresolved_check_history_never_passes(rows):
     state, _names = gate.check_state(rows)
     assert state == "unreadable"
     assert any(x.startswith("checks unreadable") for x in reasons(pr(rows)))
 
 
-def test_identical_duplicate_results_at_the_same_instant_are_fine():
+def test_identical_duplicate_results_for_the_same_record_are_fine():
     assert reasons(pr([check(), check()])) == []
 
 
-def test_later_instant_wins_across_timezone_spellings():
-    old = check(conclusion="FAILURE", when="2026-01-02T01:00:00+01:00")  # 00:00Z
-    new = check(when="2026-01-02T00:30:00Z")
-    assert reasons(pr([old, new])) == []
+def test_newest_record_wins_by_creation_order_not_by_list_position():
+    assert reasons(pr([check(id=30), check(conclusion="FAILURE", id=20)])) == []
+    assert any("red" in x for x in reasons(pr([check(id=20), check(conclusion="FAILURE", id=30)])))
+
+
+def test_a_status_and_a_check_run_with_the_same_name_are_separate_checks():
+    status = {"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE", "id": 5, "kind": "status"}
+    assert any("red" in x for x in reasons(pr([check(id=99), status])))
+
+
+def test_an_older_run_that_starts_later_cannot_hide_a_newer_pending_run(tmp_path, capsys):
+    """The older run (id 20) started after the newer one (id 30) was created and finished green;
+    the newer run is still pending. The command must not pass."""
+    fake_run, _seen = _runner(tmp_path)
+
+    def late_old_run(command, **kwargs):
+        if command[0] == "gh" and "check-runs" in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps([{"total_count": 2, "check_runs": [
+                {"id": 20, "name": "unit", "status": "completed", "conclusion": "success",
+                 "started_at": "2026-01-02T00:05:00Z"},
+                {"id": 30, "name": "unit", "status": "in_progress", "conclusion": None,
+                 "started_at": "2026-01-02T00:01:00Z"}]}]), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, late_old_run) == 1
+    out = capsys.readouterr().out
+    assert "GATE PASS" not in out and "pending" in out
+
+
+@pytest.mark.parametrize("which,value", [("check-runs", []), ("statuses", [])])
+def test_an_empty_page_list_is_refused_not_read_as_no_checks(tmp_path, capsys, which, value):
+    fake_run, _seen = _runner(tmp_path)
+
+    def empty(command, **kwargs):
+        if command[0] == "gh" and which in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, empty) == 1
+    out = capsys.readouterr().out
+    assert "checks unreadable" in out and "GATE PASS" not in out
+
+
+def test_a_run_without_an_id_in_the_api_reply_is_refused(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path)
+
+    def no_id(command, **kwargs):
+        if command[0] == "gh" and "check-runs" in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps([{"total_count": 1, "check_runs": [
+                {"name": "unit", "status": "completed", "conclusion": "success",
+                 "started_at": "2026-01-02T00:00:00Z"}]}]), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, no_id) == 1
+    out = capsys.readouterr().out
+    assert "check id unreadable" in out and "GATE PASS" not in out
 
 
 def test_null_check_row_in_the_api_reply_refuses_with_a_reason(tmp_path, capsys):
@@ -189,7 +244,7 @@ def test_a_failed_scan_and_red_checks_are_both_reported(tmp_path, capsys):
         if command[0] == "gh" and "check-runs" in command[2]:
             return subprocess.CompletedProcess(command, 0, json.dumps(
                 [{"total_count": 1, "check_runs": [{"name": "unit", "status": "completed",
-                  "conclusion": "failure", "started_at": "2026-01-02T00:00:00Z"}]}]), "")
+                  "conclusion": "failure", "id": 20}]}]), "")
         return fake_run(command, **kwargs)
 
     assert _main(tmp_path, red_checks) == 1
@@ -229,7 +284,7 @@ def test_unset_token_exits_one_with_its_reason_and_no_pass(tmp_path, capsys):
 @pytest.mark.parametrize("which,value,expected", [
     ("check-runs", [{"total_count": 1}], "checks unreadable: check-run pages unreadable"),
     ("check-runs", [{"total_count": 2, "check_runs": [{"name": "unit", "status": "completed",
-                     "conclusion": "success", "started_at": "2026-01-02T00:00:00Z"}]}],
+                     "conclusion": "success", "id": 20}]}],
      "checks unreadable: check-run pages incomplete"),
     ("check-runs", {"check_runs": []}, "checks unreadable: check-run pages unreadable"),
     ("statuses", {"state": "success"}, "checks unreadable: commit-status pages unreadable"),

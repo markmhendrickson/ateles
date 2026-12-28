@@ -19,7 +19,6 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis"))
@@ -30,20 +29,21 @@ PATH = re.compile(r"(?<![\w/])(?:docs/[\w./-]+|[\w.-]+/[\w./-]+\.[A-Za-z0-9]+)")
 BACKTICK_FILE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 
 
-def _instant(stamp) -> datetime:
-    """A check timestamp as an aware datetime; anything else is unreadable."""
-    if not isinstance(stamp, str) or "T" not in stamp:
-        raise ValueError("check timestamp unreadable")
-    try:
-        value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError("check timestamp unreadable") from None
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+def _creation_order(check: dict) -> int:
+    """Creation order of a check record: GitHub numbers runs and statuses in the order
+    they were created, so the newest record has the highest id. A start time is not a
+    creation order: an older run can start after a newer one was created, so a record
+    without a usable id makes the history unreadable rather than guessed."""
+    value = check.get("id")
+    if type(value) is not int or value <= 0:
+        raise ValueError("check id unreadable")
+    return value
 
 
 def latest_checks(checks: list[dict]) -> dict[str, dict]:
-    """The latest record per check name. A malformed row, an unreadable timestamp,
-    or two different results at the same instant makes the history unresolved."""
+    """The newest record per check, newest by creation order. A malformed row, an
+    unreadable id, or two different results with the same id makes the history
+    unresolved. A commit status and a check run with the same name are separate checks."""
     latest: dict[str, dict] = {}
     for check in checks:
         if not isinstance(check, dict):
@@ -51,18 +51,19 @@ def latest_checks(checks: list[dict]) -> dict[str, dict]:
         name = check.get("name") or check.get("context")
         if not isinstance(name, str) or not name:
             raise ValueError("check name unreadable")
-        when = _instant(check.get("startedAt") or check.get("createdAt"))
-        if name not in latest:
-            latest[name] = check
+        key = f"{name} [status]" if check.get("kind") == "status" else name
+        order = _creation_order(check)
+        if key not in latest:
+            latest[key] = check
             continue
-        earlier = _instant(latest[name].get("startedAt") or latest[name].get("createdAt"))
-        if when == earlier:
+        earlier = _creation_order(latest[key])
+        if order == earlier:
             same = (check.get("status"), check.get("conclusion")) == (
-                latest[name].get("status"), latest[name].get("conclusion"))
+                latest[key].get("status"), latest[key].get("conclusion"))
             if not same:
-                raise ValueError(f"check {name} has conflicting results at the same time")
-        elif when > earlier:
-            latest[name] = check
+                raise ValueError(f"check {name} has conflicting results for the same record")
+        elif order > earlier:
+            latest[key] = check
     return latest
 
 
@@ -140,25 +141,26 @@ def gh_json(args: list[str]):
 def head_checks(repo: str, head: str) -> list[dict]:
     """Read all check runs and commit statuses, including paginated histories."""
     pages = gh_json(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100", "--paginate", "--slurp"])
-    if not isinstance(pages, list) or not all(isinstance(page, dict) and isinstance(page.get("check_runs"), list)
-                                             for page in pages):
+    if not isinstance(pages, list) or not pages or not all(
+            isinstance(page, dict) and isinstance(page.get("check_runs"), list) for page in pages):
         raise ValueError("check-run pages unreadable")
     runs = [row for page in pages for row in page["check_runs"]]
     if not all(isinstance(row, dict) for row in runs):
         raise ValueError("check-run rows unreadable")
-    if pages and len(runs) != pages[0].get("total_count"):
+    total = pages[0].get("total_count")
+    if type(total) is not int or len(runs) != total:
         raise ValueError("check-run pages incomplete")
     status_pages = gh_json(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100", "--paginate", "--slurp"])
-    if not isinstance(status_pages, list) or not all(isinstance(page, list) for page in status_pages):
+    if not isinstance(status_pages, list) or not status_pages or not all(
+            isinstance(page, list) for page in status_pages):
         raise ValueError("commit-status pages unreadable")
     if not all(isinstance(row, dict) for page in status_pages for row in page):
         raise ValueError("commit-status rows unreadable")
     checks = [{"name": row.get("name"), "status": str(row.get("status") or "").upper(),
-               "conclusion": str(row.get("conclusion") or "").upper(),
-               "startedAt": row.get("started_at") or row.get("created_at")}
+               "conclusion": str(row.get("conclusion") or "").upper(), "id": row.get("id")}
               for row in runs]
     checks += [{"name": row.get("context"), "status": "COMPLETED" if row.get("state") != "pending" else "PENDING",
-                "conclusion": str(row.get("state") or "").upper(), "createdAt": row.get("created_at")}
+                "conclusion": str(row.get("state") or "").upper(), "id": row.get("id"), "kind": "status"}
                for page in status_pages for row in page]
     return checks
 
