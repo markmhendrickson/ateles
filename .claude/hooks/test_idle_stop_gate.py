@@ -323,6 +323,43 @@ class Reads(GateCase):
                     self.assertIn("not https", self.assert_refused(UNKNOWN, [task()], credentials=(base, "opaque")))
                     self.assertEqual(self.bodies, [])
 
+    def test_a_proxy_never_gets_the_token(self):
+        """Real sockets: a request to this computer skips the proxy, https only opens a tunnel through it."""
+        body = b'{"total": 0}'
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        seen = {"proxy": [], "server": []}
+        ports = {}
+        for name, reply in (("proxy", b"HTTP/1.1 502 No\r\nContent-Length: 0\r\n\r\n"), ("server", answer)):
+            listener = socket.create_server(("127.0.0.1", 0))
+            self.addCleanup(listener.close)
+            ports[name] = listener.getsockname()[1]
+
+            def serve(listener=listener, name=name, reply=reply):
+                with contextlib.suppress(OSError):
+                    while True:
+                        connection, _ = listener.accept()
+                        with connection:
+                            seen[name].append(connection.recv(65536))
+                            connection.sendall(reply)
+
+            threading.Thread(target=serve, daemon=True).start()
+        proxy = f"http://127.0.0.1:{ports['proxy']}"
+        clean = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        with patch.dict(os.environ, {**clean, "http_proxy": proxy, "https_proxy": proxy, "all_proxy": proxy}, clear=True):
+            for scheme, host in (("http", "127.0.0.1"), ("http", "localhost"), ("HTTP", "127.0.0.1")):
+                base = f"{scheme}://{host}:{ports['server']}"
+                with self.subTest(base=base):
+                    self.assertTrue(gate._credentials_valid(base, "opaque"))
+                    self.assertEqual(gate._read_json(gate.urllib.request.Request(
+                        base + "/x", headers={"Authorization": "Bearer opaque"})), {"total": 0})
+                    self.assertIn(b"Bearer opaque", seen["server"].pop())
+                    self.assertEqual(seen["proxy"], [])
+            with self.assertRaises(OSError):
+                gate._read_json(gate.urllib.request.Request(
+                    "https://example.test/x", headers={"Authorization": "Bearer opaque"}))
+        self.assertTrue(seen["proxy"][0].startswith(b"CONNECT example.test:443 "))
+        self.assertNotIn(b"opaque", b"".join(seen["proxy"]))
+
     def test_response_size_limit(self):
         request = gate.urllib.request.Request("https://example.test/entities/query")
         for size, accepted in ((gate._MAX_BYTES - 10, True), (gate._MAX_BYTES + 1, False)):

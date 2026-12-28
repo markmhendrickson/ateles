@@ -112,7 +112,10 @@ def _within_limit(deadline: float, read):
 
 
 def _read_json(request: urllib.request.Request) -> dict:
-    opener = urllib.request.build_opener(si._NoRedirectHandler)
+    handlers: list = [si._NoRedirectHandler]
+    if request.type != "https":  # meant for this computer: a proxy would carry the token off it unencrypted
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     with opener.open(request, timeout=5) as response:
         raw = response.read(_MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES:
@@ -276,8 +279,9 @@ def _credentials_valid(base: str, bearer: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    return (bool(host) and (parsed.scheme == "https" or parsed.scheme == "http" and _local(host))
-            and (port is None or port > 0)
+    # urlsplit gives the scheme in lower case, so "HTTP://" follows the rule for http.
+    private = parsed.scheme == "https" or (parsed.scheme == "http" and _local(host))
+    return (bool(host) and private and (port is None or port > 0)
             and not parsed.username and not parsed.password and not parsed.query
             and not parsed.fragment)
 
