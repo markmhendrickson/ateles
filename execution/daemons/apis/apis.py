@@ -131,6 +131,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import weakref
 from pathlib import Path
 
@@ -4860,6 +4861,26 @@ async def _dispatch_task(
             )
             if withheld.action != GateAction.AUTO_EXECUTE:
                 decision = dataclasses.replace(withheld, confidence=confidence)
+        if (decision.action == GateAction.AUTO_EXECUTE
+                and gate_action_type == producer_confidence.PR_ONLY_BUILD_ACTION
+                and produced_score is None and _confidence_is_explicit(snapshot)):
+            # The task's existing score can be used, but the PR-only exception
+            # still needs a durable assessment of that exact value. Label its
+            # source honestly; there is no new model run or inferred rationale.
+            produced_score = producer_confidence.ProducerScore(
+                value=confidence, source="task_snapshot", run_id=uuid.uuid4().hex,
+            )
+            decision.confidence_source = produced_score.source
+        if (
+            decision.action == GateAction.AUTO_EXECUTE
+            and gate_action_type == producer_confidence.PR_ONLY_BUILD_ACTION
+            and produced_score is None
+        ):
+            decision = dataclasses.replace(
+                decision,
+                action=GateAction.CHECKPOINT,
+                reason="PR-only build needs a proven producer assessment",
+            )
         if decision.action == GateAction.AUTO_EXECUTE and produced_score is not None:
             # A producer score is about to authorise a run. Record it durably
             # and prove it by read-back BEFORE the worker is dispatched; if that
