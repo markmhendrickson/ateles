@@ -2,12 +2,17 @@
 
 import contextlib
 import io
+import itertools
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,7 +73,7 @@ class GateCase(unittest.TestCase):
         """One stop event. `change(body, reply)` may damage a reply. Returns code and reason."""
         self.bodies = []
 
-        def server(request, deadline):
+        def server(request):
             self.assertEqual(request.full_url, "https://example.test/entities/query")
             body = json.loads(request.data)
             self.bodies.append(body)
@@ -134,12 +139,21 @@ class TaskRules(GateCase):
         self.assert_refused(MOVE, [task()])
         self.assert_refused(UNKNOWN, [task(), task("ent_odd", status="open", due_date="soon")])
 
-    def test_later_days_up_to_the_horizon_allow(self):
-        for days in (1, 2, 366, gate._DAYS_AHEAD):
-            with self.subTest(days=days):
-                self.assert_allowed([task(status="open", due_date=(TODAY + timedelta(days=days)).isoformat())])
-        self.assert_refused(UNKNOWN, [task(status="open", due_date=(
-            TODAY + timedelta(days=gate._DAYS_AHEAD + 1)).isoformat())])
+    def test_later_days_up_to_the_same_day_three_years_on_allow(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(*day, 12, tzinfo=tz)
+
+        for day, last, over in (
+                ((2026, 12, 28), "2029-12-28", "2029-12-29"),  # crosses 29 February 2028
+                ((2028, 3, 1), "2031-03-01", "2031-03-02"),  # crosses none
+                ((2028, 2, 29), "2031-02-28", "2031-03-01"),
+                ((2025, 2, 28), "2028-02-28", "2028-02-29")):
+            first = (date(*day) + timedelta(days=1)).isoformat()
+            with self.subTest(day=day), patch.object(gate, "datetime", Clock):
+                self.assert_allowed([task(status="open", due_date=due) for due in (first, last)])
+                self.assert_refused(UNKNOWN, [task(status="open", due_date=over)])
 
     def test_work_in_progress_refuses_whatever_its_due_date(self):
         for due in (None, "2099-01-01", "later"):
@@ -209,14 +223,104 @@ class TaskRules(GateCase):
                 "No task is assigned to", [task(assigned_to="Other lead session")]))
 
 
+class OneRefusal(GateCase):
+    """A turn is refused once, so nothing that was found may be left for a second refusal."""
+
+    def test_one_refusal_names_everything_that_was_found(self):
+        found = {
+            "ent_task1 (in progress)": task(),
+            "ent_due (due 2026-01-05)": task("ent_due", status="open", due_date="2026-01-05"),
+            "the due date of ent_early": task("ent_early", status="open", due_date="2026-02-30"),
+            "have a status this gate knows": task("ent_state", status="someday"),
+            "or is over three years away": task("ent_later", status="open", due_date="soon"),
+        }
+        for size in range(2, len(found) + 1):
+            for names in itertools.combinations(found, size):
+                with self.subTest(names=names):
+                    self.receipt.unlink(missing_ok=True)
+                    rows = [found[name] for name in names]
+                    moving = [name for name in names if name.startswith("ent_")]
+                    unknown = [name for name in names if name not in moving]
+                    reason = self.assert_refused(UNKNOWN if unknown else MOVE, rows)
+                    for name in names:
+                        self.assertIn(name, reason)
+                    # The tasks were named, so only the unknowns come back within four hours.
+                    if unknown:
+                        reason = self.assert_refused(UNKNOWN, rows)
+                        self.assertNotIn(MOVE, reason)
+                        for name in unknown:
+                            self.assertIn(name, reason)
+                    else:
+                        self.assert_allowed(rows)
+
+    def test_many_unreadable_dates_are_counted(self):
+        reason = self.assert_refused(UNKNOWN, [
+            task(f"ent_odd{i}", status="open", due_date="2026-02-30") for i in range(5)])
+        self.assertIn("ent_odd2", reason)
+        self.assertNotIn("ent_odd3", reason)
+        self.assertIn("2 others", reason)
+
+
+class TimeLimit(unittest.TestCase):
+    """The real hook in its own process, against servers that never finish an answer."""
+
+    def test_a_server_that_never_finishes_cannot_hold_the_session(self):
+        slow_body = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+        for name, start, drip in (("silent", b"", b""), ("body", slow_body, b" "),
+                                  ("headers", b"HTTP/1.1 200 OK\r\n", b"X-A: b\r\n")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root, \
+                 socket.create_server(("127.0.0.1", 0)) as listener:
+                done = threading.Event()
+
+                def serve(listener=listener, start=start, drip=drip, done=done):
+                    connection, _ = listener.accept()
+                    with connection, contextlib.suppress(OSError):
+                        connection.recv(65536)
+                        connection.sendall(start)
+                        while not done.wait(0.1):
+                            connection.sendall(drip)
+
+                server = threading.Thread(target=serve, daemon=True)
+                server.start()
+                folder = Path(root, ".claude", ".session_state")
+                folder.mkdir(parents=True)
+                env = {**os.environ, "CLAUDE_PROJECT_DIR": root, "NEOTOMA_BEARER_TOKEN": "opaque",
+                       "NEOTOMA_BASE_URL": f"http://127.0.0.1:{listener.getsockname()[1]}"}
+                with patch.dict(os.environ, env):
+                    si.state_path("session-one-role").write_text(json.dumps({
+                        "session_id": "session-one", "role": "Payments lead",
+                        "record": "ent_0123456789abcdef01234567"}))
+                began = time.monotonic()
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-c",
+                         f"import sys; sys.path.insert(0, {str(Path(gate.__file__).parent)!r})\n"
+                         "import idle_stop_gate as gate\ngate._HOOK_SECONDS = 1\nsys.exit(gate.main())"],
+                        input='{"session_id": "session-one"}', env=env, text=True,
+                        capture_output=True, timeout=15)
+                finally:
+                    done.set()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("1-second hook limit exceeded", json.loads(result.stdout)["reason"])
+                self.assertLess(time.monotonic() - began, 4.5)
+        self.assertEqual(gate._HOOK_SECONDS, 20)
+
+
 class Reads(GateCase):
+    def setUp(self):
+        super().setUp()
+        self.assertLessEqual(2 * -(-gate._MAX_ROWS // gate._LIMIT) + 4, 8)  # reads in the worst case
+        small = patch.object(gate, "_LIMIT", 25)
+        small.start()
+        self.addCleanup(small.stop)
+
     def test_all_pages_are_read_in_a_fixed_order(self):
         rows = [task(f"ent_held{i:02}", blocked_reason="held") for i in range(55)]
         rows += [task(f"ent_later{i:03}", status="open", due_date="2099-01-01") for i in range(283)]
         rows.append(task("ent_last"))
         self.assertIn("ent_last (in progress)", self.stop(rows)[1])
         self.assertEqual([(b["limit"], b["offset"]) for b in self.bodies],
-                         [(1, 0), (25, 0), (25, 25), (25, 50), (25, 0)])
+                         [(1, 0), (25, 0), (25, 25), (25, 50), (25, 0), (1, 0), (1, 0), (1, 0)])
         for body in self.bodies:
             self.assertEqual(body["sort_by"], "entity_id")
             self.assertEqual(body["snapshot_filters"]["assigned_to"], {"op": "eq", "value": OWNER})
@@ -299,14 +403,12 @@ class Reads(GateCase):
             with self.subTest(size=size), \
                  patch.object(gate.urllib.request, "build_opener", return_value=opener) as build:
                 if accepted:
-                    gate._read_json(request, gate.time.monotonic() + 20)
+                    gate._read_json(request)
                 else:
                     with self.assertRaisesRegex(ValueError, "4 MB response limit"):
-                        gate._read_json(request, gate.time.monotonic() + 20)
+                        gate._read_json(request)
                 build.assert_called_with(si._NoRedirectHandler)
                 self.assertLessEqual(opener.open.call_args.kwargs["timeout"], 5)
-        with self.assertRaisesRegex(ValueError, "20-second hook limit"):
-            gate._read_json(request, gate.time.monotonic() - 1)
 
 
 class Receipts(GateCase):

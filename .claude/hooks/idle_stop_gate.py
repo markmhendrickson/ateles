@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -34,12 +35,12 @@ RESTING = (
     "rejected", "replaced", "review", "routed", "superseded", "verified", "waiting",
 )
 _RECORD_ID = re.compile(r"ent_[0-9a-f]{24}\Z")
-_LIMIT = 25
+_LIMIT = 100  # A read takes about 1.5 seconds whatever its size: eight at most fit the limit.
 _MAX_ROWS = 200
 _MAX_BYTES = 4_000_000
 _HOOK_SECONDS = 20
 _REPEAT_SECONDS = 4 * 60 * 60
-_DAYS_AHEAD = 3 * 365
+_YEARS_AHEAD = 3
 
 
 def visible(value: str) -> str:
@@ -87,27 +88,45 @@ def read_assigned_role(session_id: str) -> tuple[str, str | None] | None:
         raise ValueError("role record unreadable or invalid") from exc
 
 
-def _read_json(request: urllib.request.Request, deadline: float) -> dict:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ValueError("20-second hook limit exceeded")
+def _within_limit(deadline: float, read):
+    """What read() returns, or an error at the deadline whatever it still waits for.
+
+    A socket timeout starts again with every byte and does not cover a name lookup, so
+    the read runs in a daemon thread, which ends with the process.
+    """
+    outcome: list[tuple] = []
+
+    def work() -> None:
+        try:
+            outcome.append((read(), None))
+        except Exception as exc:  # noqa: BLE001 — handed to the caller below
+            outcome.append((None, exc))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    if not outcome:
+        raise ValueError(f"{_HOOK_SECONDS}-second hook limit exceeded")
+    value, error = outcome[0]
+    if error is not None:
+        raise error
+    return value
+
+
+def _read_json(request: urllib.request.Request) -> dict:
     opener = urllib.request.build_opener(si._NoRedirectHandler)
-    with opener.open(request, timeout=min(5, remaining)) as response:
+    with opener.open(request, timeout=5) as response:
         raw = response.read(_MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES:
         raise ValueError("4 MB response limit exceeded")
-    if time.monotonic() > deadline:
-        raise ValueError("20-second hook limit exceeded")
     value = json.loads(raw)
-    if time.monotonic() > deadline:
-        raise ValueError("20-second hook limit exceeded")
     if not isinstance(value, dict):
         raise ValueError("unreadable response")
     return value
 
 
-def _query(owner: str, base: str, bearer: str, deadline: float, filters: dict,
-           limit: int, offset: int) -> tuple[list, int]:
+def _query(owner: str, base: str, bearer: str, filters: dict, limit: int,
+           offset: int) -> tuple[list, int]:
     """One page of the owner's tasks and the total, or an error if either is unclear."""
     body = {
         "entity_type": "task", "include_snapshots": True,
@@ -119,7 +138,7 @@ def _query(owner: str, base: str, bearer: str, deadline: float, filters: dict,
         method="POST", headers={
             "Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
         },
-    ), deadline)
+    ))
     page, total, at = data.get("entities"), data.get("total"), data.get("offset")
     if (not isinstance(page, list) or type(total) is not int or total < 0
             or type(at) is not int or at != offset
@@ -128,30 +147,37 @@ def _query(owner: str, base: str, bearer: str, deadline: float, filters: dict,
     return page, total
 
 
-def count_owned_tasks(owner: str, base: str, bearer: str, deadline: float,
+def count_owned_tasks(owner: str, base: str, bearer: str,
                       states: tuple[str, ...] | None = None) -> int:
     filters = {} if states is None else {"status": {"op": "in", "value": list(states)}}
-    return _query(owner, base, bearer, deadline, filters, 1, 0)[1]
+    return _query(owner, base, bearer, filters, 1, 0)[1]
 
 
-def count_unreadable_later_dates(owner: str, base: str, bearer: str, deadline: float,
-                                 today: str) -> int:
+def later_days(today: date) -> list[str]:
+    """Every calendar day after today, up to the same day three years on."""
+    try:
+        last = today.replace(year=today.year + _YEARS_AHEAD)
+    except ValueError:  # 29 February has no such day
+        last = date(today.year + _YEARS_AHEAD, 2, 28)
+    return [(today + timedelta(days=n)).isoformat() for n in range(1, (last - today).days + 1)]
+
+
+def count_unreadable_later_dates(owner: str, base: str, bearer: str, today: str) -> int:
     """READY tasks whose due date sorts after today as text but is no calendar day ahead.
 
     The server compares text, so "soon" or "2026-9-1" would pass as a later date.
     """
-    first = date.fromisoformat(today)
-    days = [(first + timedelta(days=n)).isoformat() for n in range(1, _DAYS_AHEAD + 1)]
     after, readable = (
-        _query(owner, base, bearer, deadline,
+        _query(owner, base, bearer,
                {"status": {"op": "in", "value": list(READY)}, "due_date": rule}, 1, 0)[1]
-        for rule in ({"op": "gt", "value": today}, {"op": "in", "value": days})
+        for rule in ({"op": "gt", "value": today},
+                     {"op": "in", "value": later_days(date.fromisoformat(today))})
     )
     return after - readable
 
 
 def query_owned_tasks(owner: str, base: str, bearer: str, states: tuple[str, ...],
-                      deadline: float, today: str | None = None) -> list[dict]:
+                      today: str | None = None) -> list[dict]:
     """Read bounded pages; a task changing between pages can be missed until the next stop."""
     filters = {"status": {"op": "in", "value": list(states)}}
     if today is not None:
@@ -159,7 +185,7 @@ def query_owned_tasks(owner: str, base: str, bearer: str, states: tuple[str, ...
     rows: list[dict] = []
     expected_total = None
     while True:
-        page, total = _query(owner, base, bearer, deadline, filters, _LIMIT, len(rows))
+        page, total = _query(owner, base, bearer, filters, _LIMIT, len(rows))
         if total > _MAX_ROWS or (expected_total is not None and total != expected_total):
             raise ValueError("200-row query limit or task read incomplete")
         identifiers = [row.get("entity_id") for row in page if isinstance(row, dict)]
@@ -180,7 +206,9 @@ def _has_blocker(value: str) -> bool:
                for char in value)
 
 
-def _movable(row: dict, owner: str, states: tuple[str, ...], today: str) -> tuple[bool, str]:
+def _movable(row: dict, owner: str, states: tuple[str, ...],
+             today: str) -> tuple[bool | None, str]:
+    """Whether the task is movable and why; None when its due date cannot be read."""
     snapshot = row.get("snapshot")
     if isinstance(snapshot, dict) and "snapshot" in snapshot:
         snapshot = snapshot["snapshot"]
@@ -196,7 +224,7 @@ def _movable(row: dict, owner: str, states: tuple[str, ...], today: str) -> tupl
         except (TypeError, ValueError):
             readable = False
         if not readable:
-            raise ValueError(f"the due date of {row['entity_id']} is not a day like {today}")
+            return None, f"the due date of {row['entity_id']} is not a day like {today}"
         if due > today:
             raise ValueError("task differs from the filter")
         why = f"due {due}"
@@ -204,6 +232,39 @@ def _movable(row: dict, owner: str, states: tuple[str, ...], today: str) -> tupl
     if blocker is not None and not isinstance(blocker, str):
         raise ValueError("unreadable task blocker")
     return not (blocker and _has_blocker(blocker)), why
+
+
+def read_owned_state(owner: str, base: str, bearer: str,
+                     today: str) -> tuple[int, list[tuple[str, str]], list[str]]:
+    """Everything the decision needs: all tasks, the movable ones, and what stays unknown."""
+    total = count_owned_tasks(owner, base, bearer)
+    movable, unknown = [], []
+    if total == 0:
+        return total, movable, unknown
+    for states, until in ((WORKING, None), (READY, today)):
+        for row in query_owned_tasks(owner, base, bearer, states, until):
+            answer, why = _movable(row, owner, states, today)
+            if answer is None:
+                unknown.append(why)
+            elif answer:
+                movable.append((row["entity_id"], why))
+    unknown = [_first_three(unknown) + "; correct the date or remove it"] if unknown else []
+    listed = count_owned_tasks(owner, base, bearer, WORKING + READY + RESTING)
+    if listed != total:
+        unknown.append(
+            f"'{owner}' owns {total} tasks and {listed} of them have a status this gate knows; "
+            "give the others a usual status, such as open, in_progress or done")
+    later = count_unreadable_later_dates(owner, base, bearer, today)
+    if later:
+        unknown.append(
+            f"{abs(later)} tasks of '{owner}' have a due date that is not a day like {today}, "
+            "or is over three years away; correct the date or remove it")
+    return total, movable, unknown
+
+
+def _first_three(items: list[str]) -> str:
+    others = len(items) - 3
+    return ", ".join(items[:3]) + (f" and {others} others" if others > 0 else "")
 
 
 def _block(reason: str) -> int:
@@ -325,43 +386,25 @@ def main() -> int:
                     "Owned task state is unknown: task read could not be made "
                     "because Neotoma credentials are missing or malformed."
                 )
-            total = count_owned_tasks(owner, base, bearer, deadline)
+            today = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
+            total, movable, unknown = _within_limit(
+                deadline, lambda: read_owned_state(owner, base, bearer, today))
             if total == 0:
                 return _block(f"No task is assigned to '{owner}'. Set task_owner in the role record.")
-            today = datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
-            pending = []
-            for states, until in ((WORKING, None), (READY, today)):
-                for row in query_owned_tasks(owner, base, bearer, states, deadline, until):
-                    movable, why = _movable(row, owner, states, today)
-                    if movable:
-                        pending.append((row["entity_id"], why))
-            identifiers = sorted(identifier for identifier, _ in pending)
-            if pending and not _already_refused(session_id, role, owner, identifiers):
+            # A turn is refused once, so the one refusal names everything that was found.
+            reasons = []
+            if unknown:
+                reasons.append("Owned task state is unknown: " + "; ".join(unknown) + ".")
+            identifiers = sorted(identifier for identifier, _ in movable)
+            if movable and not _already_refused(session_id, role, owner, identifiers):
                 _record_refusal(session_id, role, owner, identifiers)
-                named = sorted(pending)[:3]
-                others = len(pending) - len(named)
-                return _block("Owned tasks still need movement: " + ", ".join(
-                    f"{identifier} ({why})" for identifier, why in named
-                ) + (f" and {others} others" if others else "")
-                    + ". Move them or record a blocker on each task before ending the turn.")
-            listed = count_owned_tasks(owner, base, bearer, deadline, WORKING + READY + RESTING)
-            if listed != total:
-                return _block(
-                    f"Owned task state is unknown: '{owner}' owns {total} tasks and "
-                    f"{listed} of them have a status this gate knows. "
-                    "Give the others a usual status, such as open, in_progress or done."
-                )
-            unreadable = count_unreadable_later_dates(owner, base, bearer, deadline, today)
-            if unreadable:
-                return _block(
-                    f"Owned task state is unknown: {abs(unreadable)} tasks of '{owner}' have a "
-                    f"due date that is not a day like {today}, or is over three years away. "
-                    "Correct the date or remove it."
-                )
-            return 0
+                named = _first_three([f"{identifier} ({why})" for identifier, why in sorted(movable)])
+                reasons.append("Owned tasks still need movement: " + named
+                               + ". Move them or record a blocker on each task before ending the turn.")
+            return _block(" ".join(reasons)) if reasons else 0
         except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
             detail = str(exc)
-            limit = detail if "limit" in detail or "due date" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
+            limit = detail if "limit" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
             return _block(
                 "Owned task state is unknown: task read could not be made "
                 "because " + limit + "."
