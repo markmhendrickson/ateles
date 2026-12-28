@@ -26,7 +26,7 @@ This skill describes a method. It names no person, client, account, amount or re
 
 - **Stand-up shape.** Four questions, in this order: what needs the operator in the next 24 hours; what was done since the last report; what is expected in the next 24 hours; what is in the way, with a proposed fix. Nothing else earns a section.
 - **Fifteen minutes.** The whole page is at most 3,000 words; aim for 2,000. Count the words before publishing and print the count on the page's verification line. When the draft is over the limit, cut detail and link to it. Never cut a decision, a deadline or an execution problem to make the count.
-- **Detail lives behind links.** The body carries the conclusion and the next step. Evidence, lists longer than five lines, counts by status and histories go behind a link the operator can open. A link the operator cannot open is a defect: name the record in words instead.
+- **Detail lives behind links.** The body carries the conclusion and the next step. Evidence, lists longer than five lines, counts by status and histories go behind a link the operator can open: the record itself, or an appendix page published beside the report (Step 6). A file path is not a link. A link the operator cannot open is a defect: name the record in words instead. Say once, at the top, where the links open.
 - **Plain terms.** Write for a reader who has not seen the code or the records. No record ids, commit hashes, file paths or internal status words in the body; a record id may appear once, inside the link that opens it.
 - **Private.** The page is for the operator alone. This skill sends nothing, publishes nothing outside the operator's own record store, and creates no share link. It returns the page's record id and stops.
 
@@ -63,13 +63,17 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 - **Every "waiting on the operator" line is checked against the open decision records.** Label each line one of four ways: *confirmed* (an open record exists; link it), *not yet a record* (the lead says it was sent; no record was found; say it may arrive late), *already answered* (the record is closed; drop the line and tell the reader it was dropped), or *an action, not a decision* (the operator does something; there is nothing to answer).
 - **Every claim carries its source.** A claim is *reported* (a lead or a stored record says so, and nobody on this run looked) unless this run checked it, in which case say what was checked and when. A stored status is reported, not checked.
 - **Deadlines are re-read**, not copied from a lead report. Where a lead's stated deadline and the record's differ, print both.
-- **A stale record is said to be stale.** An open decision whose subject has already happened is listed for closing, not as a decision.
+- **A record that disagrees with its lead is listed for reconciling, not for answering.** Where the lead has deferred or withdrawn a question and the record still shows the old deadline, or a record is open and its subject looks settled, say what each source says and who should reconcile it. Do not tell the operator to answer it, and do not declare it closed.
+- **An answered record is said to be answered.** If the decision exists and is answered, and only a step remains, the line is an action with the answer quoted, not a missing record.
+- **Read each lead's own list of what must happen before a stated absence.** Carry every operator action on it, with the lead's timing, even when it is not a decision.
+- **Keep the unit of every count.** Approvals granted are not tasks released; records that left the open state are not all answered. Print the categories the source gives.
+- **Merged, live and seen working are three states.** Say which one a change has reached, and keep any limit the lead stated (covers few sessions so far, not yet confirmed in the live service, not deployed).
 
 ## Step 4. Order and map
 
-- **Priority order.** First, what needs the operator, by deadline within the next 24 hours, then by what it holds up. Then workstreams, ordered by the highest priority of the work that changed or is due in them. Normalise the stored priority spellings to one scale and say when a task has none.
-- **Map to the planning levels.** Group workstreams under the highest planning record their tasks reach, and show the line upward once per group, in words (for example: plan, then project, then strategy, then mission). A workstream whose tasks have no ascent is shown under "not placed in the plan", with the count.
-- **Propose a fix for each execution problem.** Say whether it is **one-off** (repair this instance: who, what, by when) or **evergreen** (change what produced it, so it cannot recur: the change, and the task or issue that would carry it). A problem that has recurred in the window gets an evergreen proposal. A proposal is a proposal: this skill files nothing and repairs nothing.
+- **Priority order.** First, what needs the operator. Lead with the few items where silence costs something that cannot be recovered or that harms someone else (a right that lapses, an exposure that continues, a cost that grows each day, a release that others wait behind), whatever their hour. Then the rest by deadline within the next 24 hours, then by what each holds up. Then workstreams, ordered by the highest priority of the work that changed or is due in them. Normalise the stored priority spellings to one scale and say when a task has none.
+- **Map to the planning levels.** For each workstream, print the line upward exactly as the walk read it, naming the record at each level, and say where it stops. Never place a workstream under a record its tasks do not reach; a grouping made for reading only is labelled as such. A workstream with no changed task, or whose tasks have no ascent, is shown under "not placed from this run", with the count.
+- **Propose a fix for each execution problem.** Say whether it is **one-off** (repair this instance: who, what, by when) or **evergreen** (change what produced it, so it cannot recur: the change, and the task or issue that would carry it). A problem that has recurred in the window gets an evergreen proposal. One problem with several causes gets one fix per cause. Each proposal names who would carry it and the evidence that would show it took effect, and is worded as a proposal; keep it apart from work a lead reports as already agreed or under way. This skill files nothing and repairs nothing.
 
 ## Step 5. Write the page
 
@@ -88,7 +92,8 @@ Leave out: health detail about anyone other than the operator; incidental detail
 
 ## Step 6. Publish and verify
 
-- One page per day, as a `rendered_page` in the house standard: no scripts, monochrome, system fonts, light and dark through CSS only.
+- One page per day, as a `rendered_page` in the house standard: no scripts, monochrome, system fonts, light and dark through CSS only. The lists the body links to (every decision due or overdue with its default, the pull requests checked, the plan mapping table, failed tasks and tasks that stopped moving) go on one appendix page, published and verified the same way and linked from the report.
+- **Count words** as the whitespace-separated words of the visible text, with link addresses and markup removed.
 - A later run on the same day corrects the same page's body field. It never creates a second page and never republishes to change content.
 - Do not create a share link. Return the page's record id only; the desk that delivers the report creates the link.
 - **Verify by reading the page back** through the operator's signed-in session: check its size, three strings that only this report would contain, and the word count. A success reply from the publish call is not evidence.
