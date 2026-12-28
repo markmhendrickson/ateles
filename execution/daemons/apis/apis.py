@@ -2782,13 +2782,24 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
                       DAEMON_NAME, type(exc).__name__)
 
     if machines_known:
+        # Every provably dead waiter for a task is judged and settled together: a
+        # live run, or an unprovable machine, for any one of them keeps the task
+        # and all its waiters untouched.
+        by_task: dict[str, list[tuple[str, dict]]] = {}
+        for run_id, row in dead:
+            by_task.setdefault(row["task_id"], []).append((run_id, row))
+        settled_tasks: set[str] = set()
         for run_id, row in dead:
             task_id = row["task_id"]
-            if (fly_machine_status._run_id_view(run_id) is None
-                    or fly_machine_status._safe_id(task_id) is None
-                    or run_id in active or run_id in doc["in_flight"]
-                    or (machines is not None
-                        and _provider_has_unattributed_machine(machines, row["provider"]))):
+            if task_id in settled_tasks:
+                continue
+            siblings = by_task[task_id]
+            if any(fly_machine_status._run_id_view(sibling_run) is None
+                   or fly_machine_status._safe_id(task_id) is None
+                   or sibling_run in active or sibling_run in doc["in_flight"]
+                   or (machines is not None
+                       and _provider_has_unattributed_machine(machines, sibling["provider"]))
+                   for sibling_run, sibling in siblings):
                 continue
             try:
                 current = await asyncio.to_thread(ledger.snapshot)
@@ -2816,7 +2827,9 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
                 marker = f"Fly run {run_id} orphaned after dispatcher restart"
                 status = normalize_status(fresh.get("status"))
                 if status == TaskStatus.FAILED.value and marker in previous:
-                    await asyncio.to_thread(ledger.queue_leave, run_id)
+                    for sibling_run, _ in siblings:
+                        await asyncio.to_thread(ledger.queue_leave, sibling_run)
+                    settled_tasks.add(task_id)
                     log.info("[%s] Fly startup settlement: cleared settled waiter %s for task %s",
                              DAEMON_NAME, run_id, task_id)
                     continue
@@ -2839,9 +2852,11 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
                                 DAEMON_NAME, task_id, outcome.stage)
                     continue
                 counts["tasks"] += 1
+                settled_tasks.add(task_id)
                 log.info("[%s] Fly startup settlement: task %s failed (run %s)",
                          DAEMON_NAME, task_id, run_id)
-                await asyncio.to_thread(ledger.queue_leave, run_id)
+                for sibling_run, _ in siblings:
+                    await asyncio.to_thread(ledger.queue_leave, sibling_run)
             except Exception as exc:  # noqa: BLE001 — one task cannot stop the pass
                 log.error("[%s] Fly startup settlement: task %s unknown (%s)",
                           DAEMON_NAME, task_id, type(exc).__name__)

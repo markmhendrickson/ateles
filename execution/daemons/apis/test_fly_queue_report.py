@@ -428,10 +428,19 @@ def test_startup_leaves_executing_task_with_live_machine(monkeypatch, tmp_path):
     assert state["status"] == "executing" and state["notes"] == ""
 
 
-def _startup_task_world(monkeypatch, tmp_path, machines, *, extra_waiter=False):
+SECOND_RUN = "fly-" + "c" * 16
+
+
+def _startup_task_world(monkeypatch, tmp_path, machines, *, extra_waiter=False, dead_sibling=False):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
     _record_owner(ledger, stale=True)
+    if dead_sibling:
+        ledger.queue_enter(SECOND_RUN, "codex", TASK, "old2", 1)
+        with ledger._locked():
+            doc = ledger._load()
+            doc["owners"]["old2"] = {**doc["owners"]["old"], "id": "old2"}
+            ledger._save(doc)
     if extra_waiter:
         ledger.queue_enter("fly-" + "b" * 16, "codex", TASK, "live", 1)
         with ledger._locked():
@@ -484,6 +493,31 @@ def test_startup_still_fails_the_task_when_machines_are_idle_and_no_other_waiter
     state = _startup_task_world(monkeypatch, tmp_path, _machine_status())
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 1, "receipts": 0}
     assert state["status"] == "failed" and RUN in state["notes"]
+
+
+def _sibling_machines(run_id):
+    return {"complete": True, "machines": [{
+        "provider": "codex", "machine_state": "started", "run_marker_present": True,
+        "job_config_present": True, "run_id": run_id, "job_run_id": None}]}
+
+
+@pytest.mark.parametrize("live_run", [RUN, SECOND_RUN], ids=["first-waiter-live", "second-waiter-live"])
+def test_startup_leaves_task_and_every_waiter_when_any_dead_waiters_run_is_live(
+    monkeypatch, tmp_path, live_run
+):
+    state = _startup_task_world(monkeypatch, tmp_path, _sibling_machines(live_run), dead_sibling=True)
+    ledger = apis.build_delivery._delivery_ledger()
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing" and state["notes"] == ""
+    assert set(ledger.snapshot()["queue_waiters"]) == {RUN, SECOND_RUN}
+
+
+def test_startup_settles_all_dead_waiters_of_one_task_together(monkeypatch, tmp_path):
+    state = _startup_task_world(monkeypatch, tmp_path, _machine_status(), dead_sibling=True)
+    ledger = apis.build_delivery._delivery_ledger()
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 1, "receipts": 0}
+    assert state["status"] == "failed"
+    assert ledger.snapshot()["queue_waiters"] == {}
 
 
 def test_startup_clears_waiter_after_prior_task_status_write(monkeypatch, tmp_path):
