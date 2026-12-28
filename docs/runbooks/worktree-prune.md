@@ -60,12 +60,17 @@ The pieces are also available separately for ad-hoc use: `--require-merged`, `--
 
 ### Keep marks
 
-Two things keep a worktree out of every tier (removal, cache deletion):
+Three things keep a worktree out of every tier (removal, cache deletion):
 
 - `git worktree lock <path>` (already honored);
 - a file or directory named **`.ateles-keep`** at the worktree root (`touch <worktree>/.ateles-keep`). It need
   not be committed. A kept worktree is listed as kept on purpose (reason `keep-marked`), not as waiting for a
   decision.
+- a path in a launch setting under `~/Library/LaunchAgents` (override with
+  `ATELES_WORKTREE_PRUNE_LAUNCH_DIR`). Working directories, programs, arguments and environment values
+  protect any worktree containing or contained by the named path. Malformed files protect paths present in
+  their text. If the folder or any file cannot be read, every worktree is kept and the run log and low-space
+  alert say why. Protected worktrees appear on the approval list as kept on purpose.
 
 ### Approval list
 

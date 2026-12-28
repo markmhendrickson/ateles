@@ -61,6 +61,7 @@ variable or CLI flag (flag wins); the defaults are relative to the user's home d
   ATELES_WORKTREE_PRUNE_YIELD_TO_FILE  --apply yields while this file changed in the last 30 minutes (--yield-to-file)
   ATELES_WORKTREE_PRUNE_ALERT_GIB      free-space alert threshold in GiB, default 25; 0 disables  (--alert-gib)
   ATELES_WORKTREE_PRUNE_ALERT_REARM_GIB  GiB above the threshold the alert re-arms at, default 10  (--alert-rearm-gib)
+  ATELES_WORKTREE_PRUNE_LAUNCH_DIR      launch setting folder, default ~/Library/LaunchAgents
 """
 
 import argparse
@@ -69,7 +70,9 @@ import filecmp
 import fcntl
 import json
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -77,6 +80,7 @@ import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from xml.parsers.expat import ExpatError
 
 ENV_PREFIX = "ATELES_WORKTREE_PRUNE_"
 DEFAULT_FRESH_HOURS = 24
@@ -100,6 +104,7 @@ LOGDIR = ""
 RUNS = ""
 LOCK = ""
 MANUAL_PROGRESS = None
+LAUNCH_DIR = ""
 NEVER = []
 HOLD_PREFIXES = ()
 HOLD_UNTIL = None  # (y, m, d) or None. None with prefixes set means "hold indefinitely" (fails closed).
@@ -262,6 +267,7 @@ def configure(env=None, cli=None):
         RUNS, \
         LOCK, \
         MANUAL_PROGRESS, \
+        LAUNCH_DIR, \
         NEVER, \
         HOLD_PREFIXES, \
         HOLD_UNTIL, \
@@ -325,6 +331,10 @@ def configure(env=None, cli=None):
     MANUAL_PROGRESS = (
         os.path.abspath(os.path.expanduser(yield_file)) if yield_file else None
     )
+    launch_dir = env.get(ENV_PREFIX + "LAUNCH_DIR") or os.path.join(
+        H, "Library", "LaunchAgents"
+    )
+    LAUNCH_DIR = _path_list(launch_dir, ENV_PREFIX + "LAUNCH_DIR")[0]
     for name, flag, default in (
         ("ALERT_GIB", "alert_gib", DEFAULT_ALERT_GIB),
         ("ALERT_REARM_GIB", "alert_rearm_gib", DEFAULT_ALERT_REARM_GIB),
@@ -497,6 +507,75 @@ def path_open(path, open_paths):
 def in_use(wt, cwds):
     rw = os.path.realpath(wt)
     return any(c == w or c.startswith(w + "/") for c in cwds for w in (wt, rw))
+
+
+_PATH_IN_TEXT = re.compile(r"(?<![\w.-])(?:~/|/)[^\s\"'<>;|&:,)]+")
+
+
+def _named_paths(value):
+    """Absolute and home-relative paths in a launch setting value, including shell commands."""
+    if not isinstance(value, str):
+        return []
+    value = re.sub(r"\$(?:\{HOME\}|HOME)/", H + "/", value)
+    parts = _PATH_IN_TEXT.findall(value)
+    if value.startswith(("/", "~/")) and not any(c in value for c in "\n:;|&"):
+        parts.append(value)
+    try:
+        parts += [p for p in shlex.split(value) if p.startswith(("/", "~/"))]
+    except ValueError:
+        pass
+    return [os.path.realpath(os.path.expanduser(p.rstrip(".,)]}"))) for p in parts]
+
+
+def read_launch_settings():
+    """(readable, named paths, malformed text). Unreadable input cannot prove safety."""
+    named, malformed = set(), []
+    try:
+        files = [
+            os.path.join(LAUNCH_DIR, n)
+            for n in os.listdir(LAUNCH_DIR)
+            if n.endswith(".plist")
+        ]
+        for path in files:
+            with open(path, "rb") as f:
+                raw = f.read()
+            try:
+                setting = plistlib.loads(raw)
+            except (ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
+                malformed.append(raw.decode("utf-8", errors="replace"))
+                continue
+            if not isinstance(setting, dict):
+                malformed.append(raw.decode("utf-8", errors="replace"))
+                continue
+            values = [setting.get("WorkingDirectory"), setting.get("Program")]
+            args = setting.get("ProgramArguments", [])
+            values.extend(args if isinstance(args, list) else [args])
+            env = setting.get("EnvironmentVariables", {})
+            values.extend(env.values() if isinstance(env, dict) else [env])
+            for value in values:
+                named.update(_named_paths(value))
+    except OSError:
+        return False, set(), []
+    return True, named, malformed
+
+
+def launch_setting_reason(wt, settings=None):
+    readable, named, malformed = (
+        settings if settings is not None else read_launch_settings()
+    )
+    if not readable:
+        return "launch-settings-unreadable"
+    root = os.path.realpath(wt)
+    if any(os.path.commonpath((root, p)) in (root, p) for p in named):
+        return "named-by-launch-setting"
+    raw_roots = (
+        wt,
+        root,
+        "~" + root[len(H):] if root.startswith(H + os.sep) else root,
+    )
+    if any(any(r in text for r in raw_roots) for text in malformed):
+        return "named-by-launch-setting"
+    return ""
 
 
 def discover_mains():
@@ -811,6 +890,10 @@ def du_kb(wt):
 def analyze(e, want_size):
     """Cheap-to-expensive eligibility pass. Sets e['status'] (ELIGIBLE or a keep reason)."""
     wt = e["wt"]
+    launch_reason = launch_setting_reason(wt)
+    if launch_reason:
+        e["status"] = launch_reason
+        return e
     if "prunable" in e["flags"]:
         e["status"] = "prunable"
         return e
@@ -918,6 +1001,9 @@ def ignored_removable_strict(wt, entry, main=None):
 def final_check_and_remove(e, apply_, protect_ignored):
     """Fresh re-check of EVERY condition, then (if apply_) remove. Returns a status string."""
     wt = e["wt"]
+    launch_reason = launch_setting_reason(wt)
+    if launch_reason:
+        return launch_reason
     if never_touch(wt) or not os.path.isdir(wt) or not is_linked_worktree(e):
         return "recheck-never-touch"
     if is_kept(wt):
@@ -1128,6 +1214,9 @@ def strip_gate(e, hours, full):
     full=True adds the system-wide `lsof` cwd scan; it runs immediately before any deletion.
     """
     wt = e["wt"]
+    launch_reason = launch_setting_reason(wt)
+    if launch_reason:
+        return launch_reason
     if STATS.aborted:
         return "aborted-error-ratio"
     if never_touch(wt):
@@ -1223,6 +1312,10 @@ def strip_flow(e, apply_):
         return "WOULD-STRIP"
     freed, done, failed = 0, [], False
     for d, nbytes in plan:
+        launch_reason = launch_setting_reason(wt)
+        if launch_reason:
+            refused.append("%s:%s" % (os.path.relpath(d, wt), launch_reason))
+            break
         if not node_modules_contained(wt, d):
             refused.append("%s:not-contained" % os.path.relpath(d, wt))
             continue
@@ -1291,6 +1384,8 @@ def write_summary(d):
 # ----------------------------------------------------------------------------------------------
 # Plain-language reasons: no git flags, no HEAD/origin wording. The key is the reason code used everywhere else.
 REASON_TEXT = {
+    "named-by-launch-setting": "Kept because a launch setting names this folder or a path inside it.",
+    "launch-settings-unreadable": "Kept because launch settings could not be read, so this folder may be in use.",
     "keep-marked": "You marked this folder to keep (a %s file is inside it)."
     % KEEP_MARKER,
     "locked": "You locked this work folder, so it is kept.",
@@ -1329,7 +1424,12 @@ ONLY_HERE_REASONS = (
     "has-ignored-files",
 )
 # The operator already decided these: listed for completeness, not counted as waiting for a decision.
-KEPT_ON_PURPOSE = ("keep-marked", "locked")
+KEPT_ON_PURPOSE = (
+    "keep-marked",
+    "locked",
+    "named-by-launch-setting",
+    "launch-settings-unreadable",
+)
 # Statuses that are not approval candidates: not a usable linked worktree, off-limits by configuration, or
 # simply deferred to the next run by the per-run cap.
 APPROVAL_EXCLUDE = (
@@ -1575,6 +1675,8 @@ def build_alert_message(free_gb, severity, run=None):
         )
     else:
         left = "Nothing is waiting for your decision."
+    if run.get("launch_settings") == "unreadable":
+        left += " Launch settings could not be read, so every work folder was kept."
     if critical:
         step = (
             "Please free space today, or the Mac may start failing: open the list and remove what "
@@ -1707,6 +1809,8 @@ def evaluate_alert(free_gb, apply_, run=None):
 REMOVAL_RESULTS = ("REMOVED", "WOULD-REMOVE")
 # Statuses that put a worktree out of reach of every tier: do not even attempt the node_modules tier on them.
 STRIP_SKIP_STATUS = (
+    "named-by-launch-setting",
+    "launch-settings-unreadable",
     "never-touch",
     "prunable",
     "missing",
@@ -1976,6 +2080,10 @@ def _main(argv):
             "WARN gh not found on PATH; merged-PR check unavailable (origin-contained commits still eligible)"
         )
 
+    launch_settings = read_launch_settings()
+    if not launch_settings[0]:
+        log("WARN launch settings could not be read; keeping every worktree this run")
+
     mains = discover_mains()
     mainset = set(os.path.realpath(m) for m in mains)
     entries = []
@@ -2099,6 +2207,9 @@ def _main(argv):
             prunable = [
                 b.split("\n")[0][9:] for b in o.split("\n\n") if "\nprunable" in b
             ]
+            if any(launch_setting_reason(p) for p in prunable):
+                log("SKIP prune %s: launch setting protection applies" % m)
+                continue
             if not prunable:
                 continue
             if any(not p.startswith(H + "/") for p in prunable):
@@ -2139,6 +2250,7 @@ def _main(argv):
                     + sum(x.get("strip_bytes", 0) for x in stripped),
                     "waiting": waiting,
                     "waiting_kb": waiting_kb,
+                    "launch_settings": "readable" if launch_settings[0] else "unreadable",
                 },
             )
         except Exception as ex:  # an alert problem must not hide the run's own result
@@ -2148,6 +2260,7 @@ def _main(argv):
         "ts": ts,
         "mode": mode,
         "status": status,
+        "launch_settings": "readable" if launch_settings[0] else "unreadable",
         "discovered": len(entries),
         "removed": removed,
         "would_remove": len(eligible),
