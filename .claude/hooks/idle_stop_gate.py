@@ -344,7 +344,9 @@ def main() -> int:
             total, movable, unknown = _within_limit(
                 deadline, lambda: read_owned_state(owner, base, bearer))
             if total == 0:
-                return _block(f"No task is assigned to '{owner}'. Set task_owner in the role record.")
+                advice = ("That name is the task_owner in the role record: check it and correct it."
+                          if task_owner else "That name comes from the role: set task_owner in the role record.")
+                return _block(f"No task is assigned to '{owner}'. {advice}")
             # A turn is refused once, so the one refusal names everything that was found.
             reasons = []
             if unknown:

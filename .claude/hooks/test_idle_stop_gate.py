@@ -179,8 +179,14 @@ class TaskRules(GateCase):
 
     def test_owner_without_tasks_refuses_on_every_turn(self):
         for _ in range(2):
-            self.assertIn(OWNER, self.assert_refused(
-                "No task is assigned to", [task(assigned_to="Other lead session")]))
+            reason = self.assert_refused("No task is assigned to", [task(assigned_to="Other lead session")])
+            self.assertEqual(reason, f"No task is assigned to '{OWNER}'. That name comes from the role: "
+                                     "set task_owner in the role record.")
+        for owner in ("Paymnts lead session", OWNER):  # also when it is the name the role would give
+            self.role_record(task_owner=owner)
+            self.assertEqual(self.assert_refused("No task is assigned to"),
+                             f"No task is assigned to '{owner}'. That name is the task_owner in the role record: "
+                             "check it and correct it.")
 
 
 class OneRefusal(GateCase):
