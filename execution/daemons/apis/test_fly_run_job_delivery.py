@@ -119,6 +119,9 @@ def world(tmp_path, monkeypatch):
         if method in api["fail"]:
             return api["fail"][method], None
         if method == "GET":
+            if path == f"/repos/{REPO}/pulls/7" and api["created"]:
+                return 200, {**api["created"][-1],
+                             "draft": api.get("draft_readback", api["created"][-1]["draft"])}
             return 200, api["open"]
         number = 7 if method == "POST" else int(path.rsplit("/", 1)[1])
         made = _pr(number)
@@ -1242,6 +1245,15 @@ def test_draft_delivery_spec_opens_a_draft(world):
     assert rc == 0 and record["delivery_status"] == "opened"
     posts = [body for method, _, _, body in world["api"]["calls"] if method == "POST"]
     assert posts and posts[0]["draft"] is True
+    assert world["api"]["created"][0]["draft"] is True
+
+
+def test_draft_delivery_reports_ready_pr_as_failure(world):
+    world["api"]["draft_readback"] = False
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "pr_failed"
+    assert "ready for review despite the draft request" in record["delivery_reason"]
     assert world["api"]["created"][0]["draft"] is True
 
 

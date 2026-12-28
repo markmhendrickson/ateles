@@ -1368,6 +1368,16 @@ def open_or_update_pr(*, repository: str, branch: str, default_branch: str, toke
     created = _pr_from(made, repository, branch, default_branch) if status == 201 else None
     if created is None:
         raise RepoWorkError(PR_FAILED, "the pull request could not be opened", _status_word(status))
+    if draft:
+        # A successful create response does not prove that GitHub kept the
+        # requested review state. Read the created PR by its number.
+        read_status, read_payload = _api("GET", f"/repos/{repository}/pulls/{created.number}", token)
+        read_pr = (_pr_from(read_payload, repository, branch, default_branch)
+                   if read_status == 200 else None)
+        if read_pr is None or read_pr.number != created.number or not isinstance(read_payload.get("draft"), bool):
+            raise RepoWorkError(PR_FAILED, "the created pull request draft state could not be read back")
+        if read_payload["draft"] is not True:
+            raise RepoWorkError(PR_FAILED, "the created pull request is ready for review despite the draft request")
     return PullRequest(number=created.number, url=created.url, action="opened")
 
 

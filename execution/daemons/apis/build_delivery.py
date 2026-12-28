@@ -47,6 +47,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -73,9 +74,15 @@ DELIVERY_ACTION_TYPE = "open_or_merge_pr"
 BUILD_CLONES_ENV = "ATELES_BUILD_CLONES"
 # Comma-separated owner/name repositories whose merge deploys. Empty by default.
 MERGE_DEPLOYS_REPOS_ENV = "ATELES_MERGE_DEPLOYS_REPOS"
-_DRAFT_BRIEF_RE = re.compile(
-    r"\b(?:draft\s+(?:pr|pull\s+request)|open\s+(?:it\s+)?(?:as\s+)?a\s+draft|"
-    r"as\s+a\s+draft|do\s+not\s+open\s+it\s+ready)\b", re.IGNORECASE
+_DRAFT_REQUEST_RE = re.compile(
+    r"\b(?:draft\s+(?:pr|pull\s+request)|(?:pr|pull\s+request)\s+(?:in\s+)?draft|"
+    r"(?:open|keep|make|create|mark)\b[^.!?\n]{0,80}\bdraft|"
+    r"(?:as\s+(?:a\s+)?|in\s+)draft|do\s+not\s+open\s+it\s+ready)\b",
+    re.IGNORECASE,
+)
+_DRAFT_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|without|don't|do\s+not)\b(?:[ \t]+[A-Za-z]+){0,4}[ \t]+draft\b",
+    re.IGNORECASE,
 )
 
 _GIT_TIMEOUT_S = 120
@@ -858,8 +865,12 @@ def pr_draft_decision(snapshot: Mapping[str, object] | None,
         return (True, "field") if task["pr_draft"] is not False else (False, "")
     brief = " ".join(str(task.get(field) or "") for field in
                      ("title", "description", "body", "brief", "brief_text"))
-    if _DRAFT_BRIEF_RE.search(brief):
+    if _DRAFT_NEGATION_RE.search(brief):
+        return False, ""
+    if _DRAFT_REQUEST_RE.search(brief):
         return True, "brief text"
+    if re.search(r"\bdraft\b", brief, re.IGNORECASE):
+        return False, "draft mentioned without a clear request"
     return False, ""
 
 
@@ -1828,8 +1839,12 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
             reason = f"read-back error: {type(exc).__name__}"
         result.fly_delivery_readback = "failed" if reason else "passed"
         result.fly_delivery_readback_reason = reason or ""
-        if result.fly_delivery_status == "opened" and plan.pr_draft:
+        if reason:
+            result.ok = False
+        if result.fly_delivery_status == "opened" and plan.pr_draft and not reason:
             log.info("[apis] pull request opened as a draft (%s)", plan.draft_reason)
+        if not plan.pr_draft and plan.draft_reason:
+            result.fly_draft_notice = plan.draft_reason
     else:
         result.fly_delivery_readback = "not_applicable"
     try:
@@ -1868,11 +1883,37 @@ async def verify_fly_delivery(result, plan) -> str | None:
                         or result.fly_delivery_branch != plan.branch
                         or result.fly_delivery_commit == plan.target.head_sha):
         return "the existing PR correction did not report its admitted target and a new head"
-    return await asyncio.to_thread(
+    reason = await asyncio.to_thread(
         read_back_delivered_pr, repo=plan.repository, number=result.fly_pr_number,
         base=plan.base_branch, branch=result.fly_delivery_branch,
         commit=result.fly_delivery_commit, require_open=bool(plan.target),
         token_provider=lambda repo: github_app_token.identity_token("pr_opener", repo))  # fmt: skip
+    if reason or not plan.pr_draft or result.fly_delivery_status != "opened":
+        return reason
+    return await asyncio.to_thread(_verify_created_pr_draft, plan.repository, result.fly_pr_number)
+
+
+def _verify_created_pr_draft(repository: str, number: int) -> str | None:
+    """Check GitHub's current draft state with the designated PR-opener identity."""
+    from lib import github_app_token
+
+    try:
+        token = github_app_token.identity_token("pr_opener", repository)
+        if not isinstance(token, str) or not token:
+            return "draft state could not be read back: PR-opener credential unavailable"
+        done = subprocess.run(
+            ["gh", "api", f"repos/{repository}/pulls/{number}"],
+            capture_output=True, text=True, timeout=30, check=False,
+            env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token},
+        )
+        payload = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        payload = None
+    if not isinstance(payload, dict) or type(payload.get("draft")) is not bool:
+        return "created pull request draft state could not be read back from GitHub"
+    if payload["draft"] is not True:
+        return "created pull request is ready for review despite the draft request"
+    return None
 
 
 _FLY_STATUS_TEXT = {
@@ -1940,6 +1981,10 @@ def fly_delivery_summary(result, key: str = "") -> str:
         branch=result.fly_delivery_branch or "its branch",
         commit=(result.fly_delivery_commit or "")[:12] or "commit not reported",
         run=result.remote_run_id or "not known", status=status or "none")
+    if getattr(result, "fly_draft_notice", ""):
+        text += "; draft was mentioned without a clear request, so delivery did not request draft status"
+    if getattr(result, "fly_delivery_readback", "") == "failed":
+        text += f"; read-back failed: {result.fly_delivery_readback_reason or 'outcome unverified'}"
     existing = getattr(result, "fly_existing_pr_number", None)
     state = delivery_push_state(result)
     if existing and status in {"push_failed", "pr_failed", "no_time"}:

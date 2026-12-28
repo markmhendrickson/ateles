@@ -29,6 +29,7 @@ from test_swarm_dispatch import (
     _empty_spec_state,
     _issue_trigger,
 )
+from test_fly_repo_delivery import rd
 
 _REAL_SPAWN = apis._spawn_harness_skill
 
@@ -91,6 +92,7 @@ def github_pr(monkeypatch):
     monkeypatch.setattr(github_app_token, "identity_token", mint)
     monkeypatch.setattr(artifact_resolver, "_gh_pr_view", view)
     monkeypatch.setattr(artifact_resolver.time, "sleep", lambda s: None)
+    monkeypatch.setattr(delivery, "_verify_created_pr_draft", lambda repo, number: None)
     return box
 
 
@@ -194,6 +196,26 @@ def test_default_off_is_pinned_even_when_fly_itself_is_configured(monkeypatch):
     ({"pr_draft": True}, "", True, "field"),
     ({"description": "Please open a draft PR."}, "", True, "brief text"),
     ({"description": "Open a draft pull request."}, "", True, "brief text"),
+    ({"title": "Open a draft PR."}, "", True, "brief text"),
+    ({"brief": "Open a draft PR."}, "", True, "brief text"),
+    *[({"description": wording}, "", True, "brief text") for wording in (
+        "Make the pull request a draft", "open it as a draft PR",
+        "keep the PR in draft", "draft pull request please",
+        "Create the PR as a draft", "Mark this pull request as draft",
+        "Please make it a draft", "Open in draft", "Open a draft PR",
+        "The pull request should be in draft",
+    )],
+    *[({"description": wording}, "", False, "") for wording in (
+        "not a draft", "no draft", "ready for review, not draft",
+        "don't open a draft", "do not create a draft PR",
+        "Open a PR without draft status",
+    )],
+    *[({"description": wording}, "", False,
+        "draft mentioned without a clear request") for wording in (
+        "Draft is mentioned in planning notes",
+        "Could draft be supported?",
+        "Review the draft options",
+    )],
     ({"body": "Submit this as a draft."}, "", True, "brief text"),
     ({"brief_text": "Do not open it ready."}, "", True, "brief text"),
     ({}, "OWNER/REPO", True, "repository list"),
@@ -235,6 +257,133 @@ def test_opened_draft_logs_its_reason(caplog, monkeypatch):
     with caplog.at_level("INFO", logger="apis.build_delivery"):
         asyncio.run(delivery.run_fly_delivery(plan, launch, lambda reason: reason))
     assert caplog.messages.count("[apis] pull request opened as a draft (field)") == 1
+
+
+def test_ambiguous_draft_mention_is_visible_in_delivery_summary(monkeypatch):
+    plan = delivery.FlyDeliveryPlan(
+        REPO, BRANCH, "main", REPO + "#123", 123,
+        draft_reason="draft mentioned without a clear request")
+
+    async def launch():
+        return result()
+
+    got = asyncio.run(delivery.run_fly_delivery(plan, launch, lambda reason: reason))
+    assert plan.spec().get("pr_draft") is None
+    assert got.fly_delivery_readback == "passed"
+    assert "draft was mentioned without a clear request" in delivery.fly_delivery_summary(got)
+    assert "did not request draft status" in delivery.fly_delivery_summary(got)
+
+
+def test_draft_readback_mismatch_blocks_handoff_and_is_in_summary(monkeypatch, caplog):
+    plan = delivery.FlyDeliveryPlan(REPO, BRANCH, "main", REPO + "#123", 123,
+                                    pr_draft=True, draft_reason="brief text")
+    monkeypatch.setattr(delivery, "_verify_created_pr_draft", lambda repo, number:
+                        "created pull request is ready for review despite the draft request")
+
+    async def launch():
+        return result()
+
+    with caplog.at_level("INFO", logger="apis.build_delivery"):
+        got = asyncio.run(delivery.run_fly_delivery(plan, launch, lambda reason: reason))
+    summary = delivery.fly_delivery_summary(got)
+    assert got.fly_delivery_readback == "failed" and not got.ok
+    assert "ready for review despite the draft request" in summary
+    assert "opened as a draft" not in " ".join(caplog.messages)
+
+
+@pytest.mark.parametrize("entry", ["task", "pipeline"])
+def test_ready_pr_after_draft_request_is_not_handed_off(monkeypatch, entry):
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+    monkeypatch.setattr(delivery, "_verify_created_pr_draft", lambda repo, number:
+                        "created pull request is ready for review despite the draft request")
+
+    async def run(*args, **kwargs):
+        assert kwargs["fly_delivery"]["pr_draft"] is True
+        return result()
+
+    monkeypatch.setattr(apis, "run_skill", run)
+    monkeypatch.setattr("swarm_dispatch.run_skill", run)
+    if entry == "task":
+        snapshot = task_snapshot()
+        snapshot["title"] = "Open a draft PR"
+        got = asyncio.run(apis._spawn_harness_skill(
+            "cicada", "ent_task_example", snapshot, "created", _StubNotifier(), role="cicada"))
+        assert not got.ok
+        assert "ready for review despite the draft request" in got.error
+        assert "pull_request_link" not in got.stdout
+    else:
+        issue = dataclasses.replace(trigger(), body="Open a draft PR")
+        with pytest.raises(delivery.FlyDeliveryEnded, match="ready for review despite the draft request"):
+            asyncio.run(dispatcher()._open_implementation_pr(issue, _empty_spec_state()))
+
+
+@pytest.mark.parametrize("reported_draft", [True, False, None])
+def test_dispatcher_reads_created_pr_draft_from_github(monkeypatch, reported_draft):
+    import subprocess
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        payload = {} if reported_draft is None else {"draft": reported_draft}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(delivery.subprocess, "run", run)
+    got = delivery._verify_created_pr_draft(REPO, 99)
+    assert (got is None) is (reported_draft is True)
+    if reported_draft is not True:
+        assert "draft" in got
+    assert calls[0][0] == ["gh", "api", f"repos/{REPO}/pulls/99"]
+    assert calls[0][1]["env"]["GH_TOKEN"] == f"app-token-for-{REPO}"
+
+
+@pytest.mark.parametrize("entry,field", [
+    ("task", "title"), ("task", "brief"),
+    ("pipeline", "title"), ("pipeline", "body"),
+])
+def test_plain_language_draft_reaches_created_pr(monkeypatch, github_pr, entry, field):
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+    calls = []
+    created_branch = {"value": BRANCH}
+
+    def api(method, path, token, body=None):
+        calls.append((method, path, body))
+        if method == "POST":
+            return 201, {"number": 99, "html_url": f"https://github.com/{REPO}/pull/99",
+                         "head": {"ref": created_branch["value"], "repo": {"full_name": REPO}},
+                         "base": {"ref": "main"}, "draft": True}
+        if path.endswith("/pulls/99"):
+            return 200, {"number": 99, "html_url": f"https://github.com/{REPO}/pull/99",
+                         "head": {"ref": created_branch["value"], "repo": {"full_name": REPO}},
+                         "base": {"ref": "main"}, "draft": True}
+        return 200, []
+
+    monkeypatch.setattr(rd, "_api", api)
+
+    async def run(*args, **kw):
+        spec = kw["fly_delivery"]
+        created_branch["value"] = spec["branch"]
+        github_pr["answer"] = (0, json.dumps(pr_answer(headRefName=spec["branch"])), "")
+        created = rd.open_or_update_pr(repository=REPO, branch=spec["branch"],
+                                       default_branch=spec["base_branch"], token="placeholder",
+                                       title="T", body="B", draft=spec.get("pr_draft", False))
+        assert created.action == "opened"
+        return result(fly_delivery_branch=spec["branch"])
+
+    monkeypatch.setattr(apis, "run_skill", run)
+    monkeypatch.setattr("swarm_dispatch.run_skill", run)
+    if entry == "task":
+        snapshot = task_snapshot()
+        snapshot[field] = "Make the pull request a draft"
+        got = asyncio.run(apis._spawn_harness_skill(
+            "cicada", "ent_task_example", snapshot, "created", _StubNotifier(), role="cicada"))
+        assert got.ok
+    else:
+        issue = dataclasses.replace(trigger(), **{field: "Make the pull request a draft"})
+        got = asyncio.run(dispatcher()._open_implementation_pr(issue, _empty_spec_state()))
+        assert got == f"https://github.com/{REPO}/pull/99"
+    assert calls[1][2]["draft"] is True
+    assert calls[2][1] == f"/repos/{REPO}/pulls/99"
 
 
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
