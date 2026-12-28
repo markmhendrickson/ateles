@@ -51,13 +51,23 @@ the session, which is the "approval carries forward" failure this gate exists to
 close. Approval is per message, so the override is re-typed per command, and it
 covers one gated call: the one its own command makes.
 
-The gate checks the command line only. It does not read the files a command runs.
+A script can hold such a call too, so a command that names one needs the same prefix. Any word
+of the command that is the path of an existing script counts, whatever the command does with it:
+how a shell reaches a file is not followed. A script counts when its text mentions Gmail together
+with a send, or an update or deletion of a draft, or when it names the override. One prefix covers
+one script. A script that git tracks is reviewed code and does not count.
+
+Not seen: a path the command builds while it runs (a loop variable, a glob), a script that starts
+another one, a script the same command writes first, a file with another ending than a script's,
+and a file over 1 MB.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
 own bug).
 """
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -139,6 +149,23 @@ NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
+
+# The words of a command that can be a path, and what the command itself says about folders and names.
+PATH_WORD = re.compile(r"""(?:\$\{\w+\}|[^\s'"`;|&<>(){}=,])+""")
+QUOTED = re.compile(r""""([^"]+)"|'([^']+)'""")
+FOLDER = re.compile(r"""(?<![\w-])(?:cd|pushd|-C)\s+["']?([^\s"';|&)]+)""")
+ASSIGNED = re.compile(r"""(?<![\w$-])([A-Za-z_]\w*)=["']?([^\s"';|&()]+)""")
+NAME_USED = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+
+SCRIPT_ENDINGS = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
+SCRIPT_LIMIT = 1024 * 1024
+# A send, or an update or deletion of a draft, as a gws call, a REST route or a client library writes it.
+SCRIPT_CALL = re.compile(
+    r"\bdrafts?\b\W{0,12}(?:update|delete|send)\b|\bmessages?\b\W{0,12}send\b"
+    r"|\+(?:send|reply-all|reply|forward)\b"
+)
+DRAFT_ROUTE = re.compile(r"\bdrafts/")
+ROUTE_WRITE = re.compile(r"\b(?:DELETE|PUT)\b|\.(?:delete|put)\(")
 
 
 def log(msg: str) -> None:
@@ -222,7 +249,66 @@ def _runs_from(text: str, opened: bool) -> int:
     return -1
 
 
-def find_sending_call(command: str):
+def _tracked(path: str) -> bool:
+    """Whether git tracks the file. No answer counts as no."""
+    folder, name = os.path.split(os.path.realpath(path))
+    try:
+        return not subprocess.run(["git", "-C", folder, "ls-files", "--error-unmatch", "--", name],
+                                  capture_output=True, timeout=5).returncode
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_mail_script(path: str) -> bool:
+    """Whether this is a script git does not track whose text can send mail or change a draft."""
+    ending = path.endswith(SCRIPT_ENDINGS)
+    if not ending and "." in os.path.basename(path):
+        return False
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > SCRIPT_LIMIT:
+            return False
+        with open(path, errors="replace") as file:
+            if not ending and file.read(2) != "#!":
+                return False
+            text = file.read()
+    except OSError:
+        return False
+    call = "gmail" in text.lower() and (
+        SCRIPT_CALL.search(text) or DRAFT_ROUTE.search(text) and ROUTE_WRITE.search(text))
+    return bool(call or OVERRIDE_ENV in text) and not _tracked(path)
+
+
+class _Scripts:
+    """The mail scripts that parts of one command name."""
+
+    def __init__(self, command: str, cwd: str):
+        self.values = {**os.environ, **dict(ASSIGNED.findall(command))}
+        self.folders = [cwd]
+        for folder in FOLDER.findall(command):
+            folder = os.path.join(self.folders[-1], self._path(folder))
+            if folder not in self.folders:
+                self.folders.append(folder)
+        self.known = {}
+
+    def _path(self, word: str) -> str:
+        return os.path.expanduser(NAME_USED.sub(lambda m: self.values.get(m[1] or m[2], m[0]), word))
+
+    def named_in(self, segment: str) -> list:
+        found = set()
+        quoted = (one or other for one, other in QUOTED.findall(segment))  # a path with spaces
+        for word in {*PATH_WORD.findall(segment), *quoted}:
+            if "." not in word and "/" not in word:
+                continue
+            for folder in self.folders:
+                path = os.path.normpath(os.path.join(folder, self._path(word)))
+                if path not in self.known:
+                    self.known[path] = _is_mail_script(path)
+                if self.known[path]:
+                    found.add(path)
+        return sorted(found)
+
+
+def find_sending_call(command: str, cwd: str = "."):
     """Return (label, why) for the first unapproved gated segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
@@ -232,7 +318,9 @@ def find_sending_call(command: str):
     send past the gate.
     """
     bracket = False
-    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+    command = _join_line_continuations(command)
+    scripts = _Scripts(command, cwd)
+    for segment in SEGMENT_SPLIT.split(command):
         opened, bracket = bracket, bracket or "(" in segment
         normalized = " ".join(segment.split())
         if not normalized:
@@ -249,6 +337,13 @@ def find_sending_call(command: str):
                 continue
             normalized = normalized[start:]
         calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
+        named = scripts.named_in(normalized)
+        if named and (calls or len(named) > 1 or not OVERRIDE_PREFIX.match(normalized)):
+            name = os.path.basename(named[0])
+            return "mail script", (
+                f"`{name}` holds a call that can send mail, or update or delete a draft, or it names the approval "
+                "override. The override covers one script or one call: run each as a command of its own. "
+                "To only read the file, use the Read tool.")
         if not calls:
             continue
         if not OVERRIDE_PREFIX.match(normalized):
@@ -268,7 +363,7 @@ def main() -> int:
         return 0
 
     command = (payload.get("tool_input") or {}).get("command")
-    if not isinstance(command, str) or "gmail" not in command:
+    if not isinstance(command, str):
         return 0
 
     # The inline form (ATELES_ALLOW_GMAIL_SEND=1 gws ...) is the ONLY approval
@@ -280,7 +375,7 @@ def main() -> int:
     # the session — the exact "approval carries forward" failure this gate
     # exists to close (see ateles#387). Approval is per message; the override
     # must be re-typed per command.
-    hit = find_sending_call(command)
+    hit = find_sending_call(command, payload.get("cwd") or ".")
     if hit is None:
         return 0
 
