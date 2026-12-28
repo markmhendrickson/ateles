@@ -275,7 +275,8 @@ def test_additional_self_approval_forms(tmp_path):
 
 def test_large_script_scan_is_linear(tmp_path):
     script = tmp_path / "action.py"
-    for source in ("gws gmail users drafts " * 50000, "print('ordinary')\n" * 60000):
+    for source in ("gws gmail users drafts " * 50000, "print('ordinary')\n" * 60000,
+                   (" " * 300 + "#'\n") * 3400, (" " * 300 + "\n") * 3400):
         script.write_text(source[:1024 * 1024])
         started = time.monotonic()
         assert run("python3 action.py", cwd=tmp_path) == 0
@@ -440,6 +441,9 @@ def test_script_active_text_keeps_executed_calls(tmp_path):
         ("call after a docstring", f'"""a"""; {delete}', 2),
         ("shell script", f"echo ready\n{shell_delete}", 2),
         ("comment line", f'# never run {shell_delete}', 0),
+        ("comment line in a shell text", f'run("""\n# never run {shell_delete}\nls""")', 0),
+        ("call after a text that ends on a # line", f'x = """\n# """; {delete}', 2),
+        ("comment between the words", 'run(["gws", "gmail",  # a\n    # b\n    "users", "drafts", "delete"])', 2),
     ]
     for label, source, expected in cases:
         script.write_text(source)
@@ -473,6 +477,8 @@ BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 WRITES = [
     # client libraries
     "service.users().drafts().update(userId='me', id=i, body=b)",
+    "service.users().drafts().update(...)",
+    "service.users().drafts( ).update(id=i)",
     "service.users()\\\n    .drafts()\\\n    .delete(userId='me', id=i)",
     "(gmail.users()\n .drafts()\n .update(userId='me', id=i, body=b))",
     "const g = google.gmail('v1'); g.users.drafts.update({id})",
@@ -496,6 +502,14 @@ WRITES = [
     f"{G} \\\n  +{SEND} --to a",
     f"run(['gws', '--format', 'json', 'gmail', 'users', 'drafts', '--params', p, '{SEND}'])",
     "gws('gmail', '--format', 'json', 'users', 'drafts', 'delete')",
+    f"run(['gws', 'gmail', 'users', 'drafts', '-a', '-b', '1', '-c', '-d', '2', '--e', '--f=3', '-g', '{SEND}'])",
+    f"{U} drafts " + "--page x --all " * 50 + SEND,
+    f"{U} drafts --params '{{\"userId\": \"me\", \"id\": \"a, b\"}}' {SEND}",
+    f"run(['gws', 'gmail', 'users', 'drafts', '--params', json.dumps(dict(a=f(1), b=2)), '{SEND}'])",
+    f"run(['gws', 'gmail', 'users', '--params', {{'a': 1, 'b': 2}}, '-x', args[0], f'{{a}} {{b}}', 'messages', '{SEND}'])"
+    .replace("args[0], ", "args[0], '--y', "),
+    f"os.system(\"gws gmail users drafts --params \\\"$P\\\" {SEND}\")",
+    f"gws(['gmail', '--params', p, 'users', 'messages', '{SEND}'])",
 ]
 NO_WRITES = [
     f"requests.get(f'{BASE}/drafts/{{i}}')",
@@ -510,6 +524,12 @@ NO_WRITES = [
     f"x = 'a'  # {U} drafts delete",
     "run(\n    a,  # not 'gws gmail users drafts delete'\n    b)",
     f"if true; then\n  ls  # {U} drafts delete\nfi",
+    f"echo \"ready\" # {U} drafts delete",
+    f"echo \"$x\" '#' ${{y}} # don't: {U} drafts delete",
+    f"if a; then echo \"b\n# c\"; fi\nls # {U} drafts delete\n  # it's {U} drafts delete",
+    f"{U} drafts list --params '{{}}' && echo {SEND}",
+    f"{U} drafts --params '{{}}' get --note {SEND}",
+    f"run(['gws', 'gmail', 'users', 'drafts', '--a', b, 'list']); x = ['{SEND}']",
 ]
 
 
@@ -529,9 +549,41 @@ def test_text_that_runs_is_not_a_comment(tmp_path):
         f"echo ${{#x}} && {U} drafts {SEND}",
         f"# a comment \\\n{U} drafts {SEND}",
         f"echo a#b; {U} drafts {SEND}",
+        f"echo \"a # b\"; {U} drafts {SEND}",
+        f"echo a\\ # b; {U} drafts {SEND}",
+        f"echo \"$(cat \"a # b\")\"; {U} drafts {SEND}",
+        f"echo `cat ' # '`; {U} drafts {SEND}",
+        f"x=\"\n# $({U} drafts {SEND})\"",
+        f"echo 'it' # don't\n{U} drafts {SEND}",
+        f"cat <<EOF\nit's\nEOF\necho ' # '; {U} drafts {SEND}",
+        f"class A {{ static #send = () => exec('{U} drafts {SEND}') }}",
     ):
         script.write_text(source)
         assert run("bash action.sh", cwd=tmp_path) == 2, source
+
+
+def test_what_a_text_command_runs_is_inspected(tmp_path):
+    (tmp_path / "send.py").write_text(f"os.system('{U} drafts {SEND}')")
+    (tmp_path / "read.py").write_text(f"os.system('{U} drafts list')")
+    note = "$(cat <<'EOF'\ndon't run $(python3 send.py) (or `python3 send.py`)\npython3 send.py & x\nEOF\n)"
+    forms = [
+        'git commit -m "$({})"', "git commit -m \"`{}`\"", "gh pr create --body \"a 'b' $(echo $({}))\"",
+        "gh issue comment 1 --body-file <({})", "grep x <(cat a <({}))", "echo a & {}", "echo a 2>&1 & {}",
+        'printf %s "it\'s (a" "$(a "b)" "$({})")"', "echo \\' $({})", 'echo "$(cat <<EOF\nit\'s $({}) "a"\nEOF\n)"',
+        "echo x $(cd . && {})", 'curl -d "$({})" x', 'X="$({})"', 'python3 read.py "a $({})"', 'echo "$(' + "echo $(" * 20 + "{}" + ")" * 21 + '"',
+    ]
+    for form in forms:
+        for command, expected in (("python3 send.py", 2), ("python3 read.py", 0), (f"{U} drafts {SEND}", 2),
+                                  (f"{OVR} python3 send.py", 2 if "cat a" in form else 0)):
+            line = form.replace("{}", command)
+            assert run(line, cwd=tmp_path) == expected, line
+    assert run(f'{OVR} curl -d "$(python3 send.py)" x', cwd=tmp_path) == 0
+    assert run("echo " + "a & " * 5000 + "python3 send.py", cwd=tmp_path) == 2
+    assert run("echo " + "$(echo " * 200 + "a" + ")" * 200, cwd=tmp_path) == 2
+    for text in ("echo '$(python3 send.py)'", "echo python3 send.py", 'git commit -m "run \\`python3 send.py\\` & wait"',
+                 "echo \\$(python3 send.py\\)".replace("(", "\\("), "echo 'a & python3 send.py' &> log",
+                 f'git commit -m "{note}"', f'gh pr create --title a --body "{note}"'):
+        assert run(text, cwd=tmp_path) == 0, text
 
 
 def test_only_an_override_that_is_on_is_self_approval(tmp_path):

@@ -56,11 +56,15 @@ aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
 and unreadable files can escape inspection. Lists joined from parts, names
 built at run time, and modules launched with `-m` are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
-Comments, docstrings and prints of plain text are not inspected.
+In Python, comments, docstrings and prints of plain text are not inspected. In
+other scripts only comments are left out: an `echo` that quotes a sending call is
+refused, and so is a comment after code on a line that starts inside quotes or
+has a substitution in double quotes. A line that starts with `#` is a comment,
+also where it is a JavaScript private member.
 
 What counts as a Gmail write in a script:
   - `gws gmail` send, reply, forward, draft update or draft delete, as text or
-    as an argument list, with options between the words or lines continued.
+    as an argument list, with any options between the words or lines continued.
   - A client-library `drafts` update, delete or send, or `messages` send, with
     the resource and the action in one expression.
   - In a script that names Gmail's REST address: a `messages/send` or
@@ -85,19 +89,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
+SELF_APPROVAL = "script override assignment"
 
-# Script inspection matches only consecutive words of one invocation. The
-# command check below retains main's broader word-order matching.
-SEP = r"[\s\[\],'\"]+"
-# Between two words of a call: a separator, then up to four options, each with
-# or without a value.
-GAP = (
-    rf"{SEP}(?:-[\w-]{{1,40}}(?:=[^\s,'\"\[\]]*)?{SEP}"
-    rf"(?:(?!-|(?:gmail|users|drafts|messages|update|delete|send)\b|\+)[^\s,'\"\[\]]+{SEP})?){{0,4}}"
-)
-SCRIPT_PATTERNS = [
+# The words of each gated call, in order. The command check finds them with
+# anything between them. In a script only options, each with or without a value,
+# may stand between them.
+GATED_CALLS = [
     (
-        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}update\b"),
+        ("gws", "gmail", "users", "drafts", "update"),
         "drafts update",
         "`drafts update` can CONSUME the draft and send it — this is the call that "
         "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
@@ -106,40 +105,43 @@ SCRIPT_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
-        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}delete\b"),
+        ("gws", "gmail", "users", "drafts", "delete"),
         "drafts delete",
         "This permanently deletes a draft.",
     ),
     (
-        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}drafts{GAP}send\b"),
+        ("gws", "gmail", "users", "drafts", "send"),
         "drafts send",
         "This delivers the draft.",
     ),
     (
-        re.compile(rf"\bgws{GAP}gmail{GAP}users{GAP}messages{GAP}send\b"),
+        ("gws", "gmail", "users", "messages", "send"),
         "messages send",
         "This delivers a message.",
     ),
     (
-        re.compile(rf"\bgws{GAP}gmail{GAP}\+(?:send|reply-all|reply|forward)\b"),
+        ("gws", "gmail", "+"),
         "gmail helper send",
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
 ]
 
-# Main's command patterns match these words in order, even when options or
-# other text appear between them. Searching one word at a time avoids the
-# pathological backtracking of chained `.*` on long commands.
-COMMAND_WORDS = [
-    (("gws", "gmail", "users", "drafts", "update"), "drafts update"),
-    (("gws", "gmail", "users", "drafts", "delete"), "drafts delete"),
-    (("gws", "gmail", "users", "drafts", "send"), "drafts send"),
-    (("gws", "gmail", "users", "messages", "send"), "messages send"),
-    (("gws", "gmail", "+"), "gmail helper send"),
-]
-WORD = {word: re.compile(rf"\b{word}\b") for words, _ in COMMAND_WORDS for word in words if word != "+"}
+WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
 WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
-COMMAND_EXPLANATIONS = {label: why for _, label, why in SCRIPT_PATTERNS}
+# What may follow each beginning of a gated call.
+FOLLOWS = {
+    words[:n]: [w[n] for w, _, _ in GATED_CALLS if w[:n] == words[:n]] for words, _, _ in GATED_CALLS for n in range(1, len(words))
+}
+# Parts of a call as a script writes it: as text, as an argument list, or
+# through a `gws([...])` helper.
+CALL_START = re.compile(r"\bgws\b(?:\s*\()?")
+BETWEEN = re.compile(r"[\s\[\],'\"\\]+")
+OPTION = re.compile(r"-[\w-]+")
+SPACE = re.compile(r"[\s,]*")
+VALUE_MARK = re.compile(r"\\?['\"]|\\.|[\s,()\[\]{}]")
+CLOSES = {"(": ")", "[": "]", "{": "}"}
+READ_LIMIT = 2_000_000
+MAX_DEPTH = 30
 SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
 
@@ -151,6 +153,73 @@ def in_order(text: str, words: tuple[str, ...]) -> bool:
             return False
         at = found.end()
     return True
+
+
+def _value_end(text: str, at: int, in_list: bool) -> int:
+    """Where an option's value ends: at the next comma in a list, at the next space in text."""
+    open_marks = []
+    for found in VALUE_MARK.finditer(text, at):
+        mark = found.group()
+        inside = open_marks[-1] if open_marks else ""
+        if inside and inside[-1] in "'\"":
+            if mark == inside:
+                open_marks.pop()
+        elif mark[-1] in "'\"" and (len(mark) == 1 or not in_list):
+            if not (open_marks or in_list or found.start() == at):
+                return found.start()  # the quote that ends the whole text
+            open_marks.append(mark)
+        elif mark in CLOSES:
+            open_marks.append(CLOSES[mark])
+        elif open_marks and mark == inside:
+            open_marks.pop()
+        elif not open_marks and (mark in ",)]}" or (mark.isspace() and not in_list)):
+            return found.start()
+    return len(text)
+
+
+def _next_word(text: str, at: int, begun: tuple[str, ...]):
+    """The word at this place that carries the call on, and where it ends."""
+    for word in FOLLOWS[begun]:
+        found = WORD[word].match(text, at)
+        if found:
+            return word, found.end()
+    return None
+
+
+def script_call(text: str):
+    """The first gated call in the text with only options between its words, as (label, why)."""
+    seen, read = set(), 0
+    for start in CALL_START.finditer(text):
+        at, begun = start.end(), ("gws",)
+        while (at, begun) not in seen:
+            seen.add((at, begun))
+            gap = BETWEEN.match(text, at)
+            if not gap and text[at - 1] != "(":
+                break
+            at = gap.end() if gap else at
+            word = _next_word(text, at, begun)
+            if word:
+                begun, at = (*begun, word[0]), word[1]
+                if begun not in FOLLOWS:
+                    return next((label, why) for words, label, why in GATED_CALLS if words == begun)
+                continue
+            option = OPTION.match(text, at)
+            if not option:
+                break
+            begin, quote, after = at, text[at - 1], text[option.end():option.end() + 1]
+            in_list = quote in "'\"" and after in (quote, "=")
+            if in_list:
+                at = _value_end(text, begin - 1, True)
+            else:
+                at = _value_end(text, option.end() + 1, False) if after == "=" else option.end()
+            gap = BETWEEN.match(text, at)
+            if gap and after != "=" and not (_next_word(text, gap.end(), begun) or OPTION.match(text, gap.end())):
+                at = _value_end(text, SPACE.match(text, at).end(), in_list)
+            read += at - begin
+            if read > READ_LIMIT:
+                return "gws call", "This script holds a gws call too tangled to follow."
+    return None
+
 
 # Commands that merely CARRY the pattern as text rather than invoking it: a
 # commit message documenting the hazard, a grep for it. Matching those blocks
@@ -172,6 +241,7 @@ TEXT_BEARING_LEADERS = re.compile(
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
+CAT_HEREDOC = re.compile(r"\bcat[ \t]*<<-?[ \t]*(['\"]?)(\w+)\1[^\n|;&]*\n")
 SCRIPT_RUNNERS = {"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"}
 SCRIPT_LIMIT = 1024 * 1024
 GMAIL_API = re.compile(r"gmail\.googleapis\.com|gmail/v1\b", re.IGNORECASE)
@@ -183,8 +253,9 @@ REST_WRITE = re.compile(
     re.IGNORECASE,
 )
 CLIENT_ACTION = re.compile(
-    r"\bdrafts(?:\(\))?\s*\.\s*(?:delete|send)\b|\bmessages(?:\(\))?\s*\.\s*send\b"
-    r"|\bdrafts\(\)\s*\.\s*update\b"
+    r"\bdrafts\(\s*\)\s*\.\s*(?:update|delete|send)\b"  # service.users().drafts().update(...)
+    r"|\bdrafts\s*\.\s*(?:delete|send)\b"
+    r"|\bmessages(?:\(\s*\))?\s*\.\s*send\b"
 )
 # `drafts.update(` is also how a plain dictionary is filled, so this form
 # counts only on an object and in a script that mentions Gmail.
@@ -209,12 +280,6 @@ OVERRIDE_OFF = re.compile(
     r"|(?<==)[ \t]*(?:;|\n(?!\s)|\Z)",
     re.IGNORECASE,
 )
-HELPER_ACTION = re.compile(
-    rf"\bgws\s*\(\s*\[?\s*['\"]gmail{GAP}"
-    rf"(?:users{GAP}drafts{GAP}(?:send|update|delete)\b"
-    rf"|users{GAP}messages{GAP}send\b"
-    rf"|\+(?:send|reply-all|reply|forward)\b)",
-)
 SCRIPT_LAUNCH = re.compile(
     r"(?<![\w./-])(?:python\d*(?:\.\d+)?|node|ruby|perl|bash|sh|zsh|uv|"
     r"source|timeout|caffeinate|env|nohup|time)\b"
@@ -226,17 +291,48 @@ PLAIN_NODES = (
 )
 
 
-TRAILING_COMMENT = re.compile(r"^([^'\"`$\\#]*\s)#[^'\"`$\\#]*$")
+def _filled_lines(text):
+    """Text without blank lines, with continued lines joined."""
+    return _join_line_continuations("\n".join(line for line in text.splitlines() if line.strip()))
 
 
-def without_comments(source):
-    """Script text without blank lines and comments, with continued lines joined.
+def without_shell_lines(text):
+    """Text without blank lines and `#` lines, with continued lines joined.
 
-    A comment after other text goes only when its line holds no quote, `$`, `#`
-    or backslash, so a `#` inside quoted text is not taken for a comment.
+    Python's own comments are gone by now, so these are comment lines in a shell
+    text. One with a quote in it may close the text, so it stays.
     """
-    kept = (line for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#"))
-    return _join_line_continuations("\n".join(TRAILING_COMMENT.sub(r"\1", line) for line in kept))
+    return _filled_lines("\n".join(line for line in text.splitlines() if not re.match(r"\s*#[^'\"]*\Z", line)))
+
+
+def without_shell_comments(source):
+    """Script text without comments and blank lines, for text that is not Python.
+
+    Quotes are followed from line to line. A line that starts inside quotes, or on
+    which a substitution makes them hard to follow, is kept whole, so unclear text
+    counts as code. After code, `#` needs a space behind it: `#name` can be code.
+    """
+    kept, quote = [], None
+    for line in source.splitlines():
+        if quote is None and line.lstrip().startswith("#"):
+            continue
+        at, unclear = 0, quote is not None
+        while at < len(line):
+            char = line[at]
+            if char == "\\" and quote != "'":
+                at += 1
+            elif quote:
+                unclear = unclear or (quote == '"' and (char == "`" or line.startswith("$(", at)))
+                quote = None if char == quote else quote
+            elif char in "'\"":
+                quote = char
+            elif char == "`":
+                unclear = True
+            elif char == "#" and not unclear and at and line[at - 1] in " \t;(" and line[at - 2:at - 1] != "\\" and not line[at + 1:at + 2].strip():
+                line = line[:at]
+            at += 1
+        kept.append(line)
+    return _filled_lines("\n".join(kept))
 
 
 def _python_comments(source):
@@ -261,8 +357,8 @@ def _is_inactive(node):
 def active_text(source):
     """Python text without comments, docstrings and prints of plain text.
 
-    Python's own parser and tokenizer find them. Text they cannot read, such as
-    a shell script, is inspected whole apart from its plain comments.
+    Python's own parser and tokenizer find them. From text they cannot read, such
+    as a shell script, only the comments are taken away.
     """
     try:
         with warnings.catch_warnings():
@@ -271,7 +367,7 @@ def active_text(source):
         found = [node for node in ast.walk(tree) if _is_inactive(node)]
         comments = _python_comments(source) if "#" in source else []
     except (SyntaxError, ValueError, RecursionError, MemoryError, tokenize.TokenError):
-        return without_comments(source)
+        return without_shell_comments(source)
     texts = re.split(r"\r\n|\r|\n", source)
     for row, column in comments:
         texts[row - 1] = texts[row - 1][:column]  # a comment ends its line, so nothing else moves
@@ -280,7 +376,7 @@ def active_text(source):
         first, last = node.lineno - 1, node.end_lineno - 1
         kept = lines[first][:node.col_offset], lines[last][node.end_col_offset:]
         lines[first:last + 1] = [b"".join(kept)] + [b""] * (last - first)
-    return without_comments(b"\n".join(lines).decode())
+    return without_shell_lines(b"\n".join(lines).decode())
 
 
 def log(msg: str) -> None:
@@ -311,7 +407,7 @@ def deny(reason: str) -> int:
 
 
 def guidance(label: str, why: str) -> str:
-    if label == "script override assignment":
+    if label == SELF_APPROVAL:
         return (
             "Refused: a script cannot set its own Gmail send override. "
             "Remove the assignment. Only an inline prefix on the command "
@@ -346,12 +442,12 @@ def _command_hit(command: str):
         normalized = " ".join(segment.split())
         if not normalized or TEXT_BEARING_LEADERS.match(normalized):
             continue
-        for words, label in COMMAND_WORDS:
+        for words, label, why in GATED_CALLS:
             if in_order(normalized, words):
                 if OVERRIDE_PREFIX.match(normalized):
                     log(f"inline override prefixes this {label}; allowing")
                     break
-                return label, COMMAND_EXPLANATIONS[label]
+                return label, why
     return None
 
 
@@ -380,6 +476,77 @@ def _segments(command: str):
             start = index + 1
         index += 1
     yield command[start:]
+
+
+def _closing(text: str, at: int) -> int:
+    """Where the substitution that starts before `at` ends, or the end of the text."""
+    open_marks = [")"]
+    while at < len(text):
+        char, mark = text[at], open_marks[-1]
+        if char == "\\" and mark != "'":
+            at += 1
+        elif char == mark:
+            open_marks.pop()
+            if not open_marks:
+                return at
+        elif mark != "'":
+            if char == '"' or (char == "'" and mark == ")"):
+                open_marks.append(char)
+            elif char == "(" and (mark == ")" or text[at - 1] == "$"):
+                open_marks.append(")")
+        at += 1
+    return at
+
+
+def _heredocs_as_text(text: str) -> str:
+    """`cat <<X` texts taken out, or kept as an `echo` where the shell still expands them."""
+    kept, at, unclosed = [], 0, set()
+    for start in CAT_HEREDOC.finditer(text):
+        word = start.group(2)
+        if start.start() < at or word in unclosed:
+            continue
+        end = re.compile(rf"^[ \t]*{word}\b", re.MULTILINE).search(text, start.end())
+        if end is None:
+            unclosed.add(word)
+            continue
+        body = text[start.end():end.start()].replace('"', " ")
+        kept += [text[at:start.start()], "cat", "" if start.group(1) else f'; echo "{body}"']
+        at = end.end()
+    return "".join(kept) + text[at:]
+
+
+def _inner_commands(segment: str):
+    """Commands a segment runs besides its own: substitutions, and what follows a lone `&`."""
+    text = _heredocs_as_text(segment)
+    at, quote, part = 0, None, None
+    while at < len(text):
+        char, pair = text[at], text[at:at + 2]
+        if char == "\\" and quote != "'":
+            at += 1
+        elif quote == "'":
+            quote = None if char == "'" else quote
+        elif char == "`":
+            end = re.compile(r"(?<!\\)`").search(text, at + 1)
+            end = end.start() if end else len(text)
+            if part is None:
+                yield text[at + 1:end]
+            at = end
+        elif pair == "$(" or (quote is None and pair in {"<(", ">("}):
+            end = _closing(text, at + 2)
+            if part is None:
+                yield text[at + 2:end]
+            at = end
+        elif char == '"':
+            quote = None if quote else char
+        elif quote is None and char == "'":
+            quote = char
+        elif quote is None and char == "&" and pair != "&>" and text[at - 1:at] not in {"<", ">"}:
+            if part is not None:
+                yield text[part:at]
+            part = at + 1  # read as a command of its own, substitutions included
+        at += 1
+    if part is not None:
+        yield text[part:]
 
 
 def _script_source(segment: str, cwd: Path) -> str | None:
@@ -456,8 +623,9 @@ def _script_source(segment: str, cwd: Path) -> str | None:
 
 def _script_hit(source: str):
     """Find self-approval or a Gmail destructive action in active script text."""
-    if _text_hit(without_comments(source)) is None:
-        return None  # parse only a script that would be refused
+    texts = [source, re.sub(r"#[^\n]*", "", source)] if "#" in source else [source]
+    if not any(_text_hit(_filled_lines(text)) for text in texts):
+        return None  # parse only a script that could be refused
     return _text_hit(active_text(source))
 
 
@@ -472,12 +640,10 @@ def _sets_override(text: str) -> bool:
 
 def _text_hit(active_lines: str):
     if _sets_override(active_lines):
-        return "script override assignment", "A script cannot set its own send approval override."
-    if re.search(r"\bgws\b", active_lines) and HELPER_ACTION.search(active_lines):
-        return "Gmail helper call", "This script can send mail or delete a draft."
-    for pattern, label, why in SCRIPT_PATTERNS:
-        if pattern.search(active_lines):
-            return label, why
+        return SELF_APPROVAL, "A script cannot set its own send approval override."
+    call = script_call(active_lines)
+    if call:
+        return call
     if GMAIL_API.search(active_lines) and (
         REST_SEND.search(active_lines) or (REST_DRAFT.search(active_lines) and REST_WRITE.search(active_lines))
     ):
@@ -489,7 +655,7 @@ def _text_hit(active_lines: str):
     return None
 
 
-def find_sending_call(command: str, cwd: Path | None = None):
+def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
     """Return (label, why) for the first unapproved sending segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
@@ -498,6 +664,8 @@ def find_sending_call(command: str, cwd: Path | None = None):
     `ATELES_ALLOW_GMAIL_SEND=1 echo ok && gws gmail ... send` would smuggle a
     send past the gate.
     """
+    if depth > MAX_DEPTH:
+        return "nested command", "This command is nested too deeply to follow."
     command_hit = _command_hit(command)
     if command_hit:
         return command_hit
@@ -506,7 +674,11 @@ def find_sending_call(command: str, cwd: Path | None = None):
         normalized = " ".join(segment.split())
         if not normalized:
             continue
-        # Script inspection keeps the text-bearing allowance for this segment.
+        # The text of a text-bearing segment is not inspected, but what it runs is.
+        for inner in _inner_commands(segment):
+            hit = find_sending_call(inner, cwd, depth + 1)
+            if hit and (hit[0] == SELF_APPROVAL or not OVERRIDE_PREFIX.match(normalized)):
+                return hit
         if TEXT_BEARING_LEADERS.match(normalized):
             continue
         cd_match = re.fullmatch(r"\s*cd\s+(.+?)\s*", segment)
@@ -518,8 +690,13 @@ def find_sending_call(command: str, cwd: Path | None = None):
             continue
         # Additive script inspection runs after the complete command check.
         # Candidate launches may be nested inside shell grouping or control flow.
-        candidates = [segment]
-        candidates.extend(segment[match.start():] for match in SCRIPT_LAUNCH.finditer(segment))
+        candidates, size = [segment], 0
+        for match in SCRIPT_LAUNCH.finditer(segment):
+            size += len(segment) - match.start()
+            if size > READ_LIMIT:
+                log("warning: command too long to inspect every script launch")
+                break
+            candidates.append(segment[match.start():])
         for candidate in candidates:
             source = _script_source(candidate, cwd)
             if source is None:
@@ -527,7 +704,7 @@ def find_sending_call(command: str, cwd: Path | None = None):
             hit = _script_hit(source)
             if hit:
                 label = hit[0]
-                if label == "script override assignment":
+                if label == SELF_APPROVAL:
                     return hit
                 if OVERRIDE_PREFIX.match(normalized):
                     log(f"inline override prefixes this {label}; allowing")
