@@ -119,6 +119,7 @@ def job(monkeypatch, tmp_path):
     # is a network read, and not what these tests are about.
     monkeypatch.setattr(apis, "_release_lifecycle_proven", lambda *a, **k: True)
     monkeypatch.setattr(apis, "_RESOLVE_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(apis.github_app_token, "identity_token", lambda kind, repo: None)
 
     recording = _RecordingJob()
     monkeypatch.setattr(
@@ -1219,6 +1220,94 @@ def test_gh_success_with_the_real_resolver_is_done(writes, spawn, monkeypatch):
     _dispatch("ent_gh_3", _cicada_task())
     assert [w for w in writes if w.get("fn") == "complete_task_with_result"]
     assert calls[0][:3] == ["gh", "pr", "view"] and "--repo" in calls[0]
+
+
+def test_private_pr_resolve_uses_pr_opener_in_child_environment(monkeypatch):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    token = "FAKE-PR-OPENER-TOKEN-123456"
+    requested = []
+    monkeypatch.setattr(apis.github_app_token, "identity_token",
+                        lambda kind, repo: requested.append((kind, repo)) or token)
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    assert apis.resolve_artifact_ref(ref) == "exists"
+    assert requested == [("pr_opener", "private/repo")]
+    cmd, kwargs = calls[0]
+    assert kwargs["env"]["GH_TOKEN"] == token
+    assert kwargs["env"]["GITHUB_TOKEN"] == token
+    assert token not in " ".join(cmd)
+
+
+def test_resolve_falls_back_to_ambient_only_when_provider_returns_nothing(monkeypatch):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert apis.resolve_artifact_ref(ref, token_provider=lambda repo: None) == "exists"
+    assert "env" not in calls[0]
+
+
+def test_token_provider_failure_does_not_use_ambient_credentials(monkeypatch):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    calls = _fake_gh(monkeypatch, returncode=0)
+
+    def failed_provider(repo):
+        raise RuntimeError("token mint failed")
+
+    assert apis.resolve_artifact_ref(ref, token_provider=failed_provider) == "unavailable"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["token with space", "token\nnewline", "token\x1fcontrol", "x" * 256, 'token"quote'],
+    ids=["space", "newline", "control", "too-long", "quote"],
+)
+def test_malformed_provider_token_never_reaches_child_environment(monkeypatch, token):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    calls = _fake_gh(monkeypatch, returncode=0)
+
+    assert apis.resolve_artifact_ref(ref, token_provider=lambda repo: token) == "unavailable"
+    assert calls == []
+
+
+def test_private_repo_404_keeps_result_and_names_identity_without_token(
+    writes, spawn, monkeypatch, caplog
+):
+    token = "FAKE-PR-OPENER-TOKEN-123456"
+    monkeypatch.setattr(apis.github_app_token, "identity_token", lambda kind, repo: token)
+    _fake_gh(monkeypatch, returncode=1,
+             stderr="GraphQL: Could not resolve to a Repository. (HTTP 404)")
+    spawn.result = _SpawnResult(stdout=f"Final message\n{_PR_HEADER}\n")
+    _dispatch("ent_private_404", _cicada_task())
+    blocked = _with_status(writes, "blocked")[-1]
+    assert blocked["result"] == f"Final message\n{_PR_HEADER}"
+    assert "ref_check_unavailable" in blocked["reason"]
+    assert "not visible" in blocked["reason"]
+    assert "pr_opener" in blocked["reason"]
+    assert token not in blocked["reason"] + caplog.text
+    assert not _with_status(writes, "failed")
 
 
 def test_resolver_returns_the_tri_state_strings(monkeypatch):

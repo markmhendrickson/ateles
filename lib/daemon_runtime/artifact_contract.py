@@ -120,9 +120,9 @@ CAUSE_HINTS: dict[CauseCode, str] = {
         "accepted nor judged wrong. A PR or commit may already exist."
     ),
     "ref_check_unavailable": (
-        "GitHub could not be asked right now (rate limit, outage, timeout or network "
-        "error), so the reference is neither confirmed nor refuted. A PR or commit "
-        "very likely exists."
+        "GitHub could not confirm the reference (rate limit, outage, timeout, "
+        "network error or repository visibility), so it is neither confirmed "
+        "nor refuted. A PR or commit may already exist."
     ),
     "record_not_saved": (
         "The agent's deliverable was accepted, but the task record did not save "
@@ -200,8 +200,9 @@ CAUSE_NEXT_STEPS: dict[CauseCode, str] = {
         "offered reference by hand, then record it and mark the task done."
     ),
     "ref_check_unavailable": (
-        _BLOCKED_NOTE + " Do not re-dispatch. Once GitHub is reachable, check the "
-        "reference by hand, then record it and mark the task done."
+        _BLOCKED_NOTE + " Do not re-dispatch. Check repository access for the "
+        "identity named in the detail, if present; then check the reference by "
+        "hand, record it and mark the task done."
     ),
     "record_not_saved": (
         _BLOCKED_NOTE + " Do not re-dispatch (it would redo the agent's work). "
