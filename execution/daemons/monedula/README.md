@@ -56,6 +56,33 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
 
 ### Coordinator resolver contract
 
+The operator's current resolution script remains the route in use until a live
+run of `execution/scripts/payment_answer.py` on a zero-amount test approval
+has passed and the operator switches routes. The new signed answer script takes
+the approval entity id, the literal answer as one argument (in quotes when it
+has spaces), and `approved` or `rejected`:
+`python3 execution/scripts/payment_answer.py <entity id> 'yes <handler>' approved`, or
+`python3 execution/scripts/payment_answer.py <entity id> 'no, wrong session' rejected`.
+It requires `ATELES_PAYMENT_APPROVER_JWK_PATH`,
+`ATELES_PAYMENT_APPROVER_SUB`, `ATELES_PAYMENT_APPROVER_ISS`,
+`NEOTOMA_BASE_URL`, and `NEOTOMA_BEARER_TOKEN` in its environment. It writes
+the answer before the status and verifies both values and their observation
+signatures on read-back. It asks the server to refuse each correction if the
+record changed since the preceding read or correction. If the record changes
+before the answer, the operator sees a refusal with nothing written (exit 1).
+If it changes before the status, the operator sees that the answer was recorded
+and the status was not (exit 3), with an instruction to read the record. Nothing
+is retried automatically. A later run refuses a record that already has an
+answer and writes nothing; the repair is the operator's, with the current
+resolution script.
+A rejected answer is `no` alone, or `no` followed by a space or punctuation and a
+reason on the same line containing a letter or number (for example,
+`no, wrong session`). The literal answer is stored. Exit 3 also covers an
+unconfirmed write or read-back; read the record before doing anything else.
+Repairing a record already resolved is the operator's own action with the current
+method;
+`payment_answer.py` refuses resolved records by design.
+
 - **Entity and filter:** `entity_type: payment_approval`, `status == "awaiting_operator"`.
 - **Order of corrections:** `operator_answer` (the operator's literal text) first,
   then `status` (`approved` or `rejected`). Writing `status` first leaves an
@@ -74,7 +101,9 @@ ruling 2026-11-12). The default and only automatic channel is `payment_approval`
   else withdraws the approval.
 - **Recovery:** a record with `status` approved but no (or a wrong) answer is held and
   alerted per payment; correct `operator_answer` on the SAME record (as the
-  configured resolver), then it is re-read on the next tick.
+  configured resolver), then it is re-read on the next tick. Records already
+  resolved with a wrong answer or signer remain on the current repair method:
+  `payment_answer.py` accepts only records still awaiting an operator answer.
 - **Operator alerts (all deduped per payment key):** a blocker when a record is raised
   (handler, session date, amount, short key), a blocker when it has been
   `awaiting_operator` longer than `MONEDULA_APPROVAL_STALE_HOURS` (default 24), a
