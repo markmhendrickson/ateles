@@ -145,9 +145,114 @@ def test_scan_refusals_exit_one_without_a_pass(tmp_path, capsys, fault, expected
     assert expected in out and "GATE PASS" not in out
 
 
+@pytest.mark.parametrize("rows", [
+    [None], ["text"], [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "later"}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02"}],
+    [{"name": 5, "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"}],
+    [check(), check(conclusion="FAILURE")],  # two different results at the same instant
+], ids=["null-row", "text-row", "no-stamp", "bad-stamp", "date-only", "bad-name", "same-instant-conflict"])
+def test_malformed_or_unresolved_check_history_never_passes(rows):
+    state, _names = gate.check_state(rows)
+    assert state == "unreadable"
+    assert any(x.startswith("checks unreadable") for x in reasons(pr(rows)))
+
+
+def test_identical_duplicate_results_at_the_same_instant_are_fine():
+    assert reasons(pr([check(), check()])) == []
+
+
+def test_later_instant_wins_across_timezone_spellings():
+    old = check(conclusion="FAILURE", when="2026-01-02T01:00:00+01:00")  # 00:00Z
+    new = check(when="2026-01-02T00:30:00Z")
+    assert reasons(pr([old, new])) == []
+
+
+def test_null_check_row_in_the_api_reply_refuses_with_a_reason(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path)
+
+    def with_null_row(command, **kwargs):
+        if command[0] == "gh" and "check-runs" in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps([{"total_count": 1, "check_runs": [None]}]), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, with_null_row) == 1
+    out = capsys.readouterr().out
+    assert "checks unreadable" in out and "GATE PASS" not in out
+
+
+def test_a_failed_scan_and_red_checks_are_both_reported(tmp_path, capsys):
+    data = pr([check(conclusion="FAILURE")])
+    fake_run, _seen = _runner(tmp_path, scan_exit=1, data=data)
+
+    def red_checks(command, **kwargs):
+        if command[0] == "gh" and "check-runs" in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                [{"total_count": 1, "check_runs": [{"name": "unit", "status": "completed",
+                  "conclusion": "failure", "started_at": "2026-01-02T00:00:00Z"}]}]), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, red_checks) == 1
+    out = capsys.readouterr().out
+    assert "gitleaks failed" in out and "checks red: unit" in out and "GATE PASS" not in out
+
+
+def test_unreadable_checks_and_a_failed_scan_are_both_reported(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path, scan_exit=1)
+
+    def broken_checks(command, **kwargs):
+        if command[0] == "gh" and "check-runs" in command[2]:
+            return subprocess.CompletedProcess(command, 0, "not json", "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, broken_checks) == 1
+    out = capsys.readouterr().out
+    assert "checks unreadable" in out and "gitleaks failed" in out
+
+
 def test_incomplete_changed_line_counts_exit_one(tmp_path, capsys):
     data = pr()
     data.pop("additions")
     fake_run, _seen = _runner(tmp_path, data=data)
     assert _main(tmp_path, fake_run) == 1
     assert "counts unreadable" in capsys.readouterr().out
+
+
+def test_unset_token_exits_one_with_its_reason_and_no_pass(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path)
+    with patch.dict("os.environ", {}, clear=True), patch.object(gate.subprocess, "run", fake_run):
+        assert gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "ATELES_GH_TOKEN is unset" in out and "GATE PASS" not in out
+
+
+@pytest.mark.parametrize("which,value,expected", [
+    ("check-runs", [{"total_count": 1}], "checks unreadable: check-run pages unreadable"),
+    ("check-runs", [{"total_count": 2, "check_runs": [{"name": "unit", "status": "completed",
+                     "conclusion": "success", "started_at": "2026-01-02T00:00:00Z"}]}],
+     "checks unreadable: check-run pages incomplete"),
+    ("check-runs", {"check_runs": []}, "checks unreadable: check-run pages unreadable"),
+    ("statuses", {"state": "success"}, "checks unreadable: commit-status pages unreadable"),
+    ("statuses", [["not an object"]], "checks unreadable: commit-status rows unreadable"),
+])
+def test_malformed_github_check_pages_exit_one_with_their_reason(tmp_path, capsys, which, value, expected):
+    fake_run, _seen = _runner(tmp_path)
+
+    def broken(command, **kwargs):
+        if command[0] == "gh" and which in command[2]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, broken) == 1
+    out = capsys.readouterr().out
+    assert expected in out and "GATE PASS" not in out
+
+
+def test_a_scan_refusal_and_an_evaluation_failure_are_both_reported(tmp_path, capsys):
+    data = pr()
+    data.pop("additions")
+    fake_run, _seen = _runner(tmp_path, remote="https://example.test/owner/repo.git\n", data=data)
+    assert _main(tmp_path, fake_run) == 1
+    out = capsys.readouterr().out
+    assert "origin is not the configured repository" in out
+    assert "counts unreadable" in out and "GATE PASS" not in out

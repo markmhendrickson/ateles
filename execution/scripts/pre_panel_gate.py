@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis"))
@@ -29,14 +30,38 @@ PATH = re.compile(r"(?<![\w/])(?:docs/[\w./-]+|[\w.-]+/[\w./-]+\.[A-Za-z0-9]+)")
 BACKTICK_FILE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
 
 
+def _instant(stamp) -> datetime:
+    """A check timestamp as an aware datetime; anything else is unreadable."""
+    if not isinstance(stamp, str) or "T" not in stamp:
+        raise ValueError("check timestamp unreadable")
+    try:
+        value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("check timestamp unreadable") from None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 def latest_checks(checks: list[dict]) -> dict[str, dict]:
+    """The latest record per check name. A malformed row, an unreadable timestamp,
+    or two different results at the same instant makes the history unresolved."""
     latest: dict[str, dict] = {}
     for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError("check row unreadable")
         name = check.get("name") or check.get("context")
-        stamp = check.get("startedAt") or check.get("createdAt")
-        if not name or not stamp:
-            raise ValueError("check name or timestamp unreadable")
-        if name not in latest or stamp >= (latest[name].get("startedAt") or latest[name].get("createdAt")):
+        if not isinstance(name, str) or not name:
+            raise ValueError("check name unreadable")
+        when = _instant(check.get("startedAt") or check.get("createdAt"))
+        if name not in latest:
+            latest[name] = check
+            continue
+        earlier = _instant(latest[name].get("startedAt") or latest[name].get("createdAt"))
+        if when == earlier:
+            same = (check.get("status"), check.get("conclusion")) == (
+                latest[name].get("status"), latest[name].get("conclusion"))
+            if not same:
+                raise ValueError(f"check {name} has conflicting results at the same time")
+        elif when > earlier:
             latest[name] = check
     return latest
 
@@ -65,9 +90,10 @@ def evaluate(pr: dict, *, path_exists, scan_clean, size_limit: int = 1200) -> li
     head = pr.get("headRefOid") or ""
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         reasons.append("head unreadable")
-    state, names = check_state(pr.get("statusCheckRollup") or [])
-    if state != "green":
-        reasons.append(f"checks {state}: {', '.join(names)}")
+    if pr.get("statusCheckRollup") is not None:  # None: the read failed and is reported by the caller
+        state, names = check_state(pr["statusCheckRollup"])
+        if state != "green":
+            reasons.append(f"checks {state}: {', '.join(names)}")
     body = pr.get("body") or ""
     values = design.design_basis_lines(body)
     if not values:
@@ -80,7 +106,7 @@ def evaluate(pr: dict, *, path_exists, scan_clean, size_limit: int = 1200) -> li
     for value in values:
         for citation in design.check_design_basis(value).citations:
             named.add(citation.split("#", 1)[0])
-    missing = sorted(path for path in named if not path_exists(path))
+    missing = sorted(path for path in named if not path_exists(path)) if path_exists else []
     if missing:
         reasons.append("body paths missing on base: " + ", ".join(missing))
     additions, deletions = _count(pr, "additions"), _count(pr, "deletions")
@@ -118,11 +144,15 @@ def head_checks(repo: str, head: str) -> list[dict]:
                                              for page in pages):
         raise ValueError("check-run pages unreadable")
     runs = [row for page in pages for row in page["check_runs"]]
+    if not all(isinstance(row, dict) for row in runs):
+        raise ValueError("check-run rows unreadable")
     if pages and len(runs) != pages[0].get("total_count"):
         raise ValueError("check-run pages incomplete")
     status_pages = gh_json(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100", "--paginate", "--slurp"])
     if not isinstance(status_pages, list) or not all(isinstance(page, list) for page in status_pages):
         raise ValueError("commit-status pages unreadable")
+    if not all(isinstance(row, dict) for page in status_pages for row in page):
+        raise ValueError("commit-status rows unreadable")
     checks = [{"name": row.get("name"), "status": str(row.get("status") or "").upper(),
                "conclusion": str(row.get("conclusion") or "").upper(),
                "startedAt": row.get("started_at") or row.get("created_at")}
@@ -172,19 +202,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scan-tree", required=True, type=Path)
     parser.add_argument("--size-limit", type=int, default=1200)
     args = parser.parse_args(argv)
+    reasons: list[str] = []
     try:
         if args.pr < 1 or args.size_limit < 1:
             raise ValueError("PR number and size limit must be positive")
         data = gh_json(["pr", "view", str(args.pr), "--repo", args.repo, "--json",
                         "body,files,additions,deletions,headRefOid,baseRefName"])
-        data["statusCheckRollup"] = head_checks(args.repo, data["headRefOid"])
-        base_ref = f"refs/pre-panel/base/{args.pr}"
-        # Fetch before validating base paths. A failed fetch makes the gate fail closed.
-        scan_result = scan_commits(args.scan_tree, args.repo, args.pr, data["baseRefName"], data["headRefOid"])
-        reasons = evaluate(data, path_exists=lambda path: path_on_base(args.scan_tree, base_ref, path),
-                           scan_clean=lambda: scan_result, size_limit=args.size_limit)
+        head = data["headRefOid"]
+        base_name = data["baseRefName"]
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        reasons = [str(exc)]
+        print(str(exc))
+        return 1
+    # The remaining stages are independent: one failing must not hide another.
+    try:
+        data["statusCheckRollup"] = head_checks(args.repo, head)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        data["statusCheckRollup"] = None
+        reasons.append(f"checks unreadable: {exc}")
+    base_ref = f"refs/pre-panel/base/{args.pr}"
+    scan_result, scan_failed = False, False
+    try:
+        scan_result = scan_commits(args.scan_tree, args.repo, args.pr, base_name, head)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        scan_failed = True
+        reasons.append(f"scan refused: {exc}")
+    try:
+        reasons += evaluate(
+            data, path_exists=None if scan_failed else (lambda path: path_on_base(args.scan_tree, base_ref, path)),
+            scan_clean=lambda: scan_result or scan_failed, size_limit=args.size_limit)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        reasons.append(str(exc))
     if reasons:
         for reason in reasons:
             print(reason)
