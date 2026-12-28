@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -368,3 +369,165 @@ def test_gate_hold_cli_summary_counts_unreconstructable_skip_reasons(
 
 def test_gate_hold_recovery_has_one_cli_entry_point():
     assert not Path(apis.__file__).with_name("held_checkpoint_sweep.py").exists()
+
+
+def test_terminal_sweep_lists_only_finished_task_holds_and_writes_nothing(monkeypatch):
+    rows = [
+        {"entity_id": "ent_done_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_done"}},
+        {"entity_id": "ent_live_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_live"}},
+        {"entity_id": "ent_unknown_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_unknown"}},
+    ]
+    statuses = {"ent_done": "done", "ent_live": "executing", "ent_unknown": "awaiting_approval"}
+    retired = []
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": len(rows)})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
+        {"entity_id": task_id, "entity_type": "task", "snapshot": {"status": statuses[task_id]}}
+        if task_id in statuses else None
+    ))
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda checkpoint_id: next(
+        row for row in rows if row["entity_id"] == checkpoint_id
+    ))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda checkpoint_id, **kwargs: (
+        retired.append((checkpoint_id, kwargs)) or True
+    ))
+
+    counts, found = apis.sweep_terminal_task_checkpoints()
+    assert counts == {"scanned": 3, "would_close": 1, "unknown": 0}
+    assert found == [{"checkpoint_id": "ent_done_hold", "task_id": "ent_done", "task_status": "done"}]
+    assert retired == []  # the report never writes
+
+
+@pytest.mark.parametrize("unreadable", ["row", "task", "status"])
+def test_terminal_sweep_unreadable_middle_row_lists_nothing(monkeypatch, unreadable):
+    rows = [
+        {"entity_id": f"hold_{index}", "snapshot": {"status": "awaiting_operator", "task_entity_id": f"task_{index}"}}
+        for index in range(3)
+    ]
+    if unreadable == "row":
+        rows[1] = None
+    retired = []
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": 3})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
+        None if unreadable == "task" and task_id == "task_1" else
+        {"snapshot": {"status": "unrecognized" if unreadable == "status" and task_id == "task_1" else "done"}}
+    ))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda checkpoint_id, **_kw: retired.append(checkpoint_id) or True)
+
+    counts, candidates = apis.sweep_terminal_task_checkpoints()
+
+    assert counts["unknown"] == 1
+    assert counts["scanned"] == 3
+    assert candidates == []
+    assert retired == []
+
+
+def test_past_due_report_never_closes_a_hold(monkeypatch):
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": [{"entity_id": "ent_hold", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": "ent_task"}}],
+        "total": 1,
+    })
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {
+        "entity_id": "ent_task", "entity_type": "task",
+        "snapshot": {"status": "awaiting_approval", "title": "Review task", "due_date": "2026-01-01"},
+    })
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a checkpoint"))
+
+    counts, rows = apis.report_past_due_checkpoints(now=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+    assert counts == {"scanned": 1, "past_due": 1, "unknown": 0}
+    assert rows[0]["task_title"] == "Review task"
+
+
+def test_terminal_sweep_rejects_partial_page(monkeypatch):
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": [{"entity_id": "ent_hold", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": "ent_task"}}],
+        "total": 2,
+    })
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: pytest.fail("partial page was used"))
+
+    counts, candidates = apis.sweep_terminal_task_checkpoints()
+
+    assert counts["unknown"] == 1
+    assert candidates == []
+
+
+def test_past_due_cli_counts_unreadable_task_and_keeps_other_rows(monkeypatch, capsys):
+    rows = [
+        {"entity_id": f"hold_{index}", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": f"task_{index}"}}
+        for index in range(2)
+    ]
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": rows, "total": len(rows),
+    })
+
+    def fetch(task_id):
+        if task_id == "task_0":
+            raise RuntimeError("task read failed")
+        return {"snapshot": {"status": "awaiting_approval", "due_date": "2026-01-01"}}
+
+    monkeypatch.setattr(apis, "fetch_task_record", fetch)
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a hold"))
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+
+    assert cli.main() == 1
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert output[0]["checkpoint_id"] == "hold_1"
+    assert output[-1]["counts"] == {"scanned": 2, "past_due": 1, "unknown": 1}
+
+
+@pytest.mark.parametrize("mode", ["--terminal-holds", "--past-due-holds"])
+def test_hold_cli_listing_exception_is_unknown(monkeypatch, capsys, mode):
+    def unreadable(*_a, **_kw):
+        raise RuntimeError("listing read failed")
+
+    monkeypatch.setattr(apis, "query_entities", unreadable)
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", mode])
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["counts"]["unknown"] == 1
+
+
+def test_terminal_cli_lists_holds_and_rejects_apply(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "sweep_terminal_task_checkpoints", lambda *, offset: (
+        {"scanned": 1, "would_close": 1, "unknown": 0},
+        [{"checkpoint_id": "hold_0", "task_status": "done"}],
+    ) if offset == 0 else pytest.fail("unexpected sweep call"))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a hold"))
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--terminal-holds"])
+    assert cli.main() == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0]["checkpoint_id"] == "hold_0"
+    assert rows[-1] == {"applied": False, "counts": {"scanned": 1, "would_close": 1, "unknown": 0}}
+
+    for mode in ("--terminal-holds", "--past-due-holds"):
+        monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", mode, "--apply"])
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main()
+        assert exit_info.value.code == 2
+
+
+def test_daemon_sweep_never_retires_terminal_holds(monkeypatch):
+    calls = []
+    monkeypatch.setattr(apis.cloud_only, "skip_catch_up", lambda *_a: False)
+    monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", lambda *, apply, offset: (
+        calls.append(offset) or {"scanned": 0}, 0
+    ))
+    monkeypatch.setattr(apis, "sweep_terminal_task_checkpoints", lambda **_kw: pytest.fail("daemon ran the terminal sweep"))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("daemon retired a hold"))
+
+    class StopSweep(Exception):
+        pass
+
+    async def to_thread(func, **kwargs):
+        return func(**kwargs)
+
+    async def stop(_seconds):
+        raise StopSweep
+
+    monkeypatch.setattr(apis.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(apis.asyncio, "sleep", stop)
+    with pytest.raises(StopSweep):
+        asyncio.run(apis.held_checkpoint_sweep())
+    assert calls == [0]
