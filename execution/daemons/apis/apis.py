@@ -7226,7 +7226,11 @@ async def held_checkpoint_sweep() -> None:
 def report_past_due_checkpoints(
     *, offset: int = 0, now: datetime | None = None,
 ) -> tuple[dict[str, int], list[dict[str, str]]]:
-    """Read one page of pending briefs and list overdue tasks for review."""
+    """Read one page of pending briefs and list overdue tasks for review.
+
+    Read only. The report returns identifiers, due date and task status, never
+    titles. A page with any unreadable row or task is unknown and lists nothing.
+    """
     counts = {"scanned": 0, "past_due": 0, "unknown": 0}
     overdue: list[dict[str, str]] = []
     try:
@@ -7252,23 +7256,30 @@ def report_past_due_checkpoints(
         counts["unknown"] += 1
         return counts, overdue
     today = (now or datetime.now(timezone.utc)).date()
+    # Validate the whole page before anything is listed: one unreadable row or
+    # task makes the page unknown and nothing from it is reported.
+    counts["scanned"] = len(rows)
     for row in rows:
-        counts["scanned"] += 1
         brief = _record_snapshot(row)
         task_id = brief.get("task_entity_id") if isinstance(brief, dict) else None
         checkpoint_id = row.get("entity_id") if isinstance(row, dict) else None
-        if not isinstance(task_id, str) or not task_id or not isinstance(checkpoint_id, str):
+        if (
+            not isinstance(task_id, str) or not task_id
+            or not isinstance(checkpoint_id, str) or not checkpoint_id
+            or brief.get("status") != "awaiting_operator"
+        ):
             counts["unknown"] += 1
-            continue
+            break
         try:
             task_record = fetch_task_record(task_id)
-        except Exception:  # noqa: BLE001 — report other rows when one task is unreadable
+        except Exception:  # noqa: BLE001 — an unreadable task invalidates the page
             counts["unknown"] += 1
-            continue
+            break
         task_snapshot = _record_snapshot(task_record)
-        if not isinstance(task_snapshot, dict):
+        status = task_snapshot.get("status") if isinstance(task_snapshot, dict) else None
+        if not isinstance(status, str) or not status:
             counts["unknown"] += 1
-            continue
+            break
         due = task_snapshot.get("due_date")
         if not isinstance(due, str) or not due:
             continue
@@ -7276,14 +7287,15 @@ def report_past_due_checkpoints(
             due_date = datetime.fromisoformat(due.replace("Z", "+00:00")).date()
         except ValueError:
             counts["unknown"] += 1
-            continue
+            break
         if due_date < today:
             overdue.append({
                 "checkpoint_id": checkpoint_id, "task_id": task_id,
-                "task_title": str(task_snapshot.get("title") or ""),
-                "due_date": due, "task_status": str(task_snapshot.get("status") or ""),
+                "due_date": due, "task_status": status,
             })
-            counts["past_due"] += 1
+    if counts["unknown"]:
+        return counts, []
+    counts["past_due"] = len(overdue)
     return counts, overdue
 
 

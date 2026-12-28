@@ -436,7 +436,9 @@ def test_past_due_report_never_closes_a_hold(monkeypatch):
     counts, rows = apis.report_past_due_checkpoints(now=datetime(2026, 1, 2, tzinfo=timezone.utc))
 
     assert counts == {"scanned": 1, "past_due": 1, "unknown": 0}
-    assert rows[0]["task_title"] == "Review task"
+    assert rows == [{"checkpoint_id": "ent_hold", "task_id": "ent_task",
+                     "due_date": "2026-01-01", "task_status": "awaiting_approval"}]
+    assert "task_title" not in rows[0] and "Review task" not in json.dumps(rows)
 
 
 def test_terminal_sweep_rejects_partial_page(monkeypatch):
@@ -453,29 +455,76 @@ def test_terminal_sweep_rejects_partial_page(monkeypatch):
     assert candidates == []
 
 
-def test_past_due_cli_counts_unreadable_task_and_keeps_other_rows(monkeypatch, capsys):
-    rows = [
-        {"entity_id": f"hold_{index}", "snapshot": {
-            "status": "awaiting_operator", "task_entity_id": f"task_{index}"}}
-        for index in range(2)
-    ]
-    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
-        "entities": rows, "total": len(rows),
-    })
+def _brief(index, status="awaiting_operator"):
+    return {"entity_id": f"hold_{index}", "snapshot": {
+        "status": status, "task_entity_id": f"task_{index}"}}
+
+
+@pytest.mark.parametrize("fault", ["task_unreadable", "task_status_missing", "task_status_not_text",
+                                   "brief_status_missing", "brief_status_other", "due_date_malformed",
+                                   "row_not_a_mapping"])
+def test_past_due_report_lists_nothing_when_any_row_is_unknown(monkeypatch, fault):
+    rows = [_brief(0), _brief(1)]
+    if fault == "brief_status_missing":
+        rows[1]["snapshot"].pop("status")
+    elif fault == "brief_status_other":
+        rows[1]["snapshot"]["status"] = "resolved"
+    elif fault == "row_not_a_mapping":
+        rows[1] = None
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": len(rows)})
 
     def fetch(task_id):
-        if task_id == "task_0":
+        if fault == "task_unreadable" and task_id == "task_1":
             raise RuntimeError("task read failed")
-        return {"snapshot": {"status": "awaiting_approval", "due_date": "2026-01-01"}}
+        snapshot = {"status": "awaiting_approval", "due_date": "2026-01-01"}
+        if task_id == "task_1":
+            if fault == "task_status_missing":
+                snapshot.pop("status")
+            elif fault == "task_status_not_text":
+                snapshot["status"] = 7
+            elif fault == "due_date_malformed":
+                snapshot["due_date"] = "next week"
+        return {"snapshot": snapshot}
 
     monkeypatch.setattr(apis, "fetch_task_record", fetch)
-    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a hold"))
-    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+    counts, listed = apis.report_past_due_checkpoints(now=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    assert counts["unknown"] == 1 and counts["past_due"] == 0
+    assert listed == []
 
+
+@pytest.mark.parametrize("mode", ["--terminal-holds", "--past-due-holds"])
+def test_hold_cli_prints_nothing_from_earlier_pages_when_a_later_page_is_unknown(monkeypatch, capsys, mode):
+    page_size = cli.HELD_CHECKPOINT_SWEEP_PAGE_SIZE
+    first = [{"checkpoint_id": "hold_early", "task_status": "done"}]
+
+    def page(*, offset):
+        if offset == 0:
+            return {"scanned": page_size, "unknown": 0, "would_close": 1, "past_due": 1}, first
+        return {"scanned": 1, "unknown": 1, "would_close": 0, "past_due": 0}, []
+
+    monkeypatch.setattr(cli, "sweep_terminal_task_checkpoints", page)
+    monkeypatch.setattr(cli, "report_past_due_checkpoints", page)
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", mode])
     assert cli.main() == 1
-    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert output[0]["checkpoint_id"] == "hold_1"
-    assert output[-1]["counts"] == {"scanned": 2, "past_due": 1, "unknown": 1}
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(lines) == 1 and "counts" in lines[0] and lines[0]["counts"]["unknown"] == 1
+
+
+def test_past_due_cli_lists_every_page_when_all_are_known(monkeypatch, capsys):
+    page_size = cli.HELD_CHECKPOINT_SWEEP_PAGE_SIZE
+
+    def page(*, offset):
+        row = {"checkpoint_id": f"hold_{offset}", "task_id": "t", "due_date": "2026-01-01",
+               "task_status": "awaiting_approval"}
+        if offset == 0:
+            return {"scanned": page_size, "unknown": 0, "past_due": 1}, [row]
+        return {"scanned": 1, "unknown": 0, "past_due": 1}, [row]
+
+    monkeypatch.setattr(cli, "report_past_due_checkpoints", page)
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+    assert cli.main() == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line.get("checkpoint_id") for line in lines[:-1]] == ["hold_0", f"hold_{page_size}"]
 
 
 @pytest.mark.parametrize("mode", ["--terminal-holds", "--past-due-holds"])

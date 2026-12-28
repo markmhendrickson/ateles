@@ -113,17 +113,22 @@ def main() -> int:
             parser.error("hold reports are read only; do not combine with --apply")
         offset = 0
         totals: collections.Counter[str] = collections.Counter()
+        listed: list[dict[str, str]] = []
         while True:
             if args.terminal_holds:
                 counts, rows = sweep_terminal_task_checkpoints(offset=offset)
             else:
                 counts, rows = report_past_due_checkpoints(offset=offset)
             totals.update(counts)
-            for row in rows:
-                print(json.dumps(row, sort_keys=True))
+            listed.extend(rows)
             if counts["unknown"] or counts["scanned"] < HELD_CHECKPOINT_SWEEP_PAGE_SIZE:
                 break
             offset += counts["scanned"]
+        # Rows print only after the whole read is known: an unknown result on any
+        # page lists nothing, so a partial list is never mistaken for a full one.
+        if not totals["unknown"]:
+            for row in listed:
+                print(json.dumps(row, sort_keys=True))
         print(json.dumps({"counts": dict(totals), "applied": False}, sort_keys=True))
         return 1 if totals["unknown"] else 0
 
