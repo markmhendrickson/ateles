@@ -26,8 +26,9 @@ instruction-dependent. It blocks, at PreToolUse:
   - `gws gmail users messages send`  — likewise.
   - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
     that deliver.
-  - Interpreter and executable script files containing Gmail send/delete calls
-    or using the override name.
+  - Code run by an interpreter, or by its own path, that holds a Gmail send,
+    update or delete or uses the override name. The code may be a file, stand in
+    the command, or come through a heredoc, a pipe, a here-string or `<`.
 
 Explicitly NOT covered (allowed):
   - `gws gmail users drafts create` / `get` / `list` — staging and reads.
@@ -54,7 +55,8 @@ close. Approval is per message, so the override is re-typed per command.
 This is a tripwire, not a security boundary: dynamic command construction,
 aliases, sourced variables, unrecognized wrappers, files beyond the scan limit,
 and unreadable files can escape inspection. Lists joined from parts, names
-built at run time, and modules launched with `-m` are not inspected. Fail-open:
+built at run time, modules launched with `-m`, and code that another program
+hands over (`curl ... | bash`) are not inspected. Fail-open:
 any error or unparseable input → exit 0 (never block a session on our own bug).
 
 What is left out of a script before it is judged:
@@ -65,8 +67,8 @@ What is left out of a script before it is judged:
 So an `echo` that quotes a sending call is refused.
 
 The override's name anywhere else in a script counts as switching it on, except
-where it is read (`$NAME`, `get(`), cleared (`unset`, `pop(`, `env -u`) or given an off or
-empty value. A script that only mentions the name in a text is refused too.
+where it is read (`$NAME`, `get(`) or cleared (`unset`, `pop(`, `env -u`). Giving it
+an empty or off value, or only mentioning it in a text, is refused too.
 
 What counts as a Gmail write in a script:
   - `gws gmail` send, reply, forward, draft update or draft delete, as text or
@@ -248,8 +250,19 @@ TEXT_BEARING_LEADERS = re.compile(
 # on an unrelated earlier segment cannot vouch for a later send.
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
 CAT_HEREDOC = re.compile(r"\bcat[ \t]*<<-?[ \t]*(['\"]?)(\w+)\1[^\n|;&]*\n")
-SCRIPT_RUNNERS = {"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"}
+# Per interpreter: the option letters after which code stands, and those that take another value.
+SCRIPT_RUNNERS = {
+    "python": ("c", "WX"), "node": ("ep", "r"), "ruby": ("e", "rI"), "perl": ("eE", "MI"),
+    "bash": ("c", "oO"), "sh": ("c", "oO"), "zsh": ("c", "oO"),
+}
+PYTHON = re.compile(r"python\d*(?:\.\d+)?")
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)\\?([\w.-]+)\1")
+STDIN = {"-", "/dev/stdin", "/dev/fd/0"}
+UV_VALUE = {"--with", "--python", "-p", "--extra", "--group", "--env-file", "--project", "--directory"}
+REDIRECT = re.compile(r"(?:\d*(?:<<<|<<-?|<|>>?)|&>>?)(.*)", re.DOTALL)
 SCRIPT_LIMIT = 1024 * 1024
+CODE_LIMIT = 5 * SCRIPT_LIMIT
+LONG_COMMAND = "long command", "This command runs more code than can be inspected."
 GMAIL_API = re.compile(r"gmail\.googleapis\.com|gmail/v1\b", re.IGNORECASE)
 REST_SEND = re.compile(r"[/'\"`](?:messages|drafts)/send\b", re.IGNORECASE)
 REST_DRAFT = re.compile(r"[/'\"`]drafts/", re.IGNORECASE)
@@ -266,20 +279,11 @@ CLIENT_ACTION = re.compile(
 # `drafts.update(` is also how a plain dictionary is filled, so this form
 # counts only on an object and in a script that mentions Gmail.
 CLIENT_UPDATE = re.compile(r"\.\s*drafts\s*\.\s*update\b")
-# Every use of the name counts as switching the override on, unless one of these
-# stands right before it or an off value right after it.
+# Every use of the name counts as switching the override on, whatever value it gets,
+# unless it is read or cleared: then one of these stands right before it.
 OVERRIDE_NAME = re.compile(rf"{OVERRIDE_ENV}(?!\w)")
 OVERRIDE_READ = re.compile(
     r"(?:\$|\$\{|\b(?:get|getenv|pop)\(\s*['\"]|\bunset[ \t]+|\benv[ \t]+-u[ \t]+)\Z"
-)
-OVERRIDE_VALUE = re.compile(r"['\"]\s*(?:=>|[:,])|['\"]?\s*[\]}]?\s*=(?![=>])|\s*:")
-# A value that switches the override off or clears it, and nothing after it
-# that could change the value. Read from the end of OVERRIDE_VALUE.
-OVERRIDE_OFF = re.compile(
-    r"\s*(?:,\s*)?(?:(['\"])(?:0|false|no|off)?\1|0|false|None|null|undefined)"
-    r"[ \t]*(?:[,\)\]};#&|]|\n(?!\s*['\"])|\Z|[ \t](?!(?:if|or|and|else)\b)(?=[A-Za-z_./]))"
-    r"|(?<==)[ \t]*(?:;|\n(?!\s)|\Z)",
-    re.IGNORECASE,
 )
 SCRIPT_LAUNCH = re.compile(
     r"(?<![\w./-])(?:python\d*(?:\.\d+)?|node|ruby|perl|bash|sh|zsh|uv|"
@@ -461,11 +465,10 @@ def _command_hit(command: str):
 
 
 def _segments(command: str):
-    """Split shell separators to locate script launches."""
-    command = _join_line_continuations(command)
+    """Split at shell separators, as (start, text, whether a pipe leads into it)."""
     start = 0
     quote = None
-    escaped = False
+    escaped = piped = False
     index = 0
     while index < len(command):
         char = command[index]
@@ -479,12 +482,13 @@ def _segments(command: str):
             elif quote == char:
                 quote = None
         elif quote is None and (char in ";\n|" or command[index:index + 2] == "&&"):
-            yield command[start:index]
+            yield start, command[start:index], piped
             if command[index:index + 2] == "&&":
                 index += 1
-            start = index + 1
+            piped = char == "|" != command[index - 1:index]
+            start = index + (2 if command[index:index + 2] == "|&" else 1)
         index += 1
-    yield command[start:]
+    yield start, command[start:], piped
 
 
 def _closing(text: str, at: int) -> int:
@@ -558,9 +562,26 @@ def _inner_commands(segment: str):
         yield text[part:]
 
 
-def _language(runner: str, text: str) -> str:
+def _heredocs(command: str):
+    """The start, the line and the text of every heredoc."""
+    found, line_end, at = [], -1, 0
+    for start in HEREDOC.finditer(command):
+        if line_end < start.start() < at:
+            continue  # inside the text of the one before
+        line_end = command.find("\n", start.end())
+        if line_end < 0:
+            break
+        begin = max(line_end + 1, at)
+        end = re.compile(rf"^[ \t]*{re.escape(start.group(2))}[ \t]*$", re.MULTILINE).search(command, begin)
+        at = end.end() if end else len(command)
+        line = command[command.rfind("\n", 0, start.start()) + 1:line_end]
+        found.append((start.start(), line, command[begin:end.start() if end else at]))
+    return found
+
+
+def _language(runner: str, text: str = "") -> str:
     """The language a script runs in: python, shell, node, or other."""
-    if runner not in SCRIPT_RUNNERS | {"source", "."} and not re.match(r"python\d", runner):
+    if runner not in {*SCRIPT_RUNNERS, "source", "."} and not PYTHON.fullmatch(runner):
         shebang = re.match(r"#!.*?\b(python|uv|bash|zsh|dash|ksh|sh|node)(?![a-z])", text)
         runner = "python" if runner.endswith(".py") else shebang.group(1) if shebang else ""
     if runner == "uv" or runner.startswith("python"):
@@ -568,8 +589,12 @@ def _language(runner: str, text: str) -> str:
     return "shell" if runner in {"bash", "zsh", "dash", "ksh", "sh", "source", "."} else "node" if runner == "node" else "other"
 
 
-def _script_source(segment: str, cwd: Path) -> tuple[str, str] | None:
-    """Return inline code or a bounded script file for an interpreter segment, and its language."""
+def _launched(segment: str):
+    """What a segment starts, as (runner, inline code, script path).
+
+    Without code and path, the runner reads its code from a pipe, a heredoc or a
+    redirection, or the option that brings it is not known here.
+    """
     try:
         words = shlex.split(segment)
     except ValueError:
@@ -581,7 +606,7 @@ def _script_source(segment: str, cwd: Path) -> tuple[str, str] | None:
                 words = words[2:]
             while words and words[0] in {"-i", "-d", "-s", "-w"}:
                 words.pop(0)
-        elif re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+        elif re.fullmatch(r"[A-Za-z_]\w*=.*", words[0], re.DOTALL):
             words.pop(0)
         elif words[0] == "timeout" and len(words) > 1:
             words.pop(0)
@@ -590,54 +615,90 @@ def _script_source(segment: str, cwd: Path) -> tuple[str, str] | None:
             words = words[1:]
         elif words[:2] == ["uv", "run"]:
             words = words[2:]
+            while words and words[0].startswith("-") and words[0] != "-":
+                words = words[2 if words[0] in UV_VALUE else 1:]
+            words = ["python", *words] if words[:1] == ["-"] else words
         else:
             break
     if not words:
         return None
-    runner = words[0] if words[0] == "." else Path(words[0]).name
-    args = words[1:]
-    if runner in SCRIPT_RUNNERS or re.fullmatch(r"python\d+(?:\.\d+)?", runner):
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            if arg in {"-c", "-e"}:
-                return (args[index + 1], _language(runner, "")) if index + 1 < len(args) else None
-            if arg == "-m":
-                return None
-            if arg in {"-W", "-X"}:
-                index += 2
-                continue
-            if arg.startswith("-"):
-                index += 1
-                continue
-            if arg == "--":
-                index += 1
-                continue
-            path = cwd / arg.rstrip(")`};")
+    runner, args = words[0] if words[0] == "." else Path(words[0]).name, iter(words[1:])
+    known = SCRIPT_RUNNERS.get("python" if PYTHON.fullmatch(runner) else runner)
+    if known is None:
+        if runner in {"source", "."}:
+            path = next(args, "")
+            return runner, None, None if path in STDIN or path.startswith("<") else path
+        return (runner, None, words[0]) if "/" in words[0] or runner.endswith(".py") else None
+    brings_code, takes_value = known
+    for arg in args:
+        redirect = REDIRECT.fullmatch(arg)
+        if arg.startswith("<(") or arg in STDIN or (arg == "-s" and _language(runner) == "shell"):
             break
-        else:
+        if redirect:
+            if not redirect.group(1):
+                next(args, "")
+        elif arg in {"--eval", "--print"} or re.fullmatch(rf"-(?![{takes_value}])\w*[{brings_code}]", arg):
+            return runner, next(args, ""), None
+        elif joined := re.fullmatch(rf"(?:--(?:eval|print)=|-(?![{takes_value}])\w*?[{brings_code}])(.+)", arg, re.DOTALL):
+            return runner, joined.group(1), None
+        elif arg == "-m":
             return None
-    elif runner in {"source", "."} and args:
-        path = cwd / args[0].rstrip(")`};")
-    elif runner.endswith(".py") and len(words) > 0:
-        path = cwd / words[0].rstrip(")`};")
-    elif "/" in words[0]:
-        path = cwd / words[0].rstrip(")`};")
-    else:
-        return None
+        elif re.fullmatch(rf"[-+]\w*[{takes_value}]", arg):
+            next(args, "")
+        elif not arg.startswith("-"):
+            return runner, None, arg
+    return runner, None, None
+
+
+def _is_script(runner: str, text: str) -> bool:
+    """Whether the runner is a known one or the text names its own; else a path is a program or a plain file."""
+    return bool(runner in {*SCRIPT_RUNNERS, "source", "."} or PYTHON.fullmatch(runner) or runner.endswith(".py") or text.startswith("#!"))
+
+
+def _read_script(path: Path, runner: str) -> str | None:
+    """The first part of a script file, or None when it cannot be read or is a program."""
     try:
         with path.open("rb") as script:
             source = script.read(SCRIPT_LIMIT + 1)
-        if len(source) > SCRIPT_LIMIT:
-            log(f"warning: script exceeds 1 MB scan limit: {path}")
-            source = source[:SCRIPT_LIMIT]
-        text = source.decode("utf-8", errors="replace")
-        if runner not in SCRIPT_RUNNERS and not re.fullmatch(r"python\d+(?:\.\d+)?", runner) and runner not in {"source", "."} and not runner.endswith(".py") and not text.startswith("#!"):
-            return None
-        return text, _language(runner, text)
-    except OSError as exc:
-        log(f"warning: cannot read script {path}: {exc.strerror or exc}")
+    except (OSError, ValueError) as exc:
+        log(f"warning: cannot read script {path}: {getattr(exc, 'strerror', None) or exc}")
         return None
+    if len(source) > SCRIPT_LIMIT:
+        log(f"warning: script exceeds 1 MB scan limit: {path}")
+        source = source[:SCRIPT_LIMIT]
+    text = source.decode("utf-8", errors="replace")
+    return text if _is_script(runner, text) else None
+
+
+def _sources(launched, cwd: Path, stages: list[str], fed):
+    """The code a launch runs, as (text, language).
+
+    `stages` are the parts of its pipe up to the launch itself. `fed` holds the line
+    and the text of every heredoc, and whether it starts in this pipe, and the
+    earlier parts of the command that write to a file.
+    """
+    runner, code, path = launched
+    if code is not None:
+        yield code, _language(runner)
+        if "$(" not in code and "`" not in code:
+            return
+    if path is not None:
+        path = cwd / path.rstrip(")`};")
+        for line, text, here in fed:
+            if path.name in line and not here and _is_script(runner, text):  # the command writes this script itself
+                yield text, _language(runner, text)
+        text = _read_script(path, runner)
+        if text is not None:
+            yield text, _language(runner, text)
+        return
+    yield from ((text, _language(runner)) for _, text, here in fed if here and code is None)
+    # What stands before `<` in the launch itself are its arguments, which are data.
+    line = code or " | ".join([*stages[:-1], stages[-1].partition("<")[2]])
+    yield line, "other"
+    for word in re.findall(r"[^\s'\"<>|;&()`]+", line)[:200]:
+        file = cwd / word
+        if len(word) < 1000 and file.is_file():
+            yield _read_script(file, runner) or "", _language(runner)
 
 
 def _script_hit(source: str, language: str = "python"):
@@ -649,11 +710,8 @@ def _script_hit(source: str, language: str = "python"):
 
 
 def _sets_override(text: str) -> bool:
-    """Whether the script uses the override's name other than to read it, clear it or switch it off."""
+    """Whether the script uses the override's name other than to read or clear it."""
     for name in OVERRIDE_NAME.finditer(text):
-        given = OVERRIDE_VALUE.match(text, name.end())
-        if given and OVERRIDE_OFF.match(text, given.end()):
-            continue
         before = text[max(0, name.start() - 40):name.start()]
         if not OVERRIDE_READ.search(before) or before.endswith("${") and re.match(":?=", text[name.end():name.end() + 2]):
             return True
@@ -692,10 +750,16 @@ def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
     if command_hit:
         return command_hit
     cwd = cwd or Path.cwd()
-    for segment in _segments(command):
+    command = _join_line_continuations(command)
+    heredocs = _heredocs(command) if "<<" in command else []
+    stages, begin, wrote, judged = [], 0, [], {}
+    for start, segment, piped in _segments(command):
+        stages, begin = ([*stages, segment], begin) if piped else ([segment], start)
         normalized = " ".join(segment.split())
         if not normalized:
             continue
+        if ">" in segment or "tee " in segment:
+            wrote.append((segment, " | ".join(stages), False))
         # The text of a text-bearing segment is not inspected, but what it runs is.
         for inner in _inner_commands(segment):
             hit = find_sending_call(inner, cwd, depth + 1)
@@ -719,19 +783,23 @@ def find_sending_call(command: str, cwd: Path | None = None, depth: int = 0):
                 log("warning: command too long to inspect every script launch")
                 break
             candidates.append(segment[match.start():])
-        for candidate in candidates:
-            source = _script_source(candidate, cwd)
-            if source is None:
+        for launched in map(_launched, candidates):
+            if launched is None:
                 continue
-            hit = _script_hit(*source)
-            if hit:
-                label = hit[0]
-                if label == SELF_APPROVAL:
+            fed = [(line, text, begin <= at < start + len(segment)) for at, line, text in heredocs]
+            fed += [row for row in wrote if row[0] is not segment]
+            for source, language in _sources(launched, cwd, stages, fed):
+                if (source, language) not in judged:
+                    much = sum(len(text) for text, _ in judged) > CODE_LIMIT
+                    judged[source, language] = LONG_COMMAND if much else _script_hit(source, language)
+                hit = judged[source, language]
+                if not hit and launched[1] is not None and language == "shell":
+                    hit = find_sending_call(source, cwd, depth + 1)  # inline shell code may start scripts itself
+                if not hit:
+                    continue
+                if hit[0] == SELF_APPROVAL or not OVERRIDE_PREFIX.match(normalized):
                     return hit
-                if OVERRIDE_PREFIX.match(normalized):
-                    log(f"inline override prefixes this {label}; allowing")
-                    break
-                return hit
+                log(f"inline override prefixes this {hit[0]}; allowing")
     return None
 
 

@@ -132,35 +132,6 @@ def test_script_indicators_are_blocked(tmp_path):
             assert run(f"{OVR} {command}", cwd=tmp_path) == 0, (source, runner)
 
 
-def test_inline_code_is_checked():
-    for command in [
-        f"python3 -c \"{U} messages {SEND}\"",
-        "node -e \"client.drafts.delete({id: 'abc'})\"",
-    ]:
-        assert run(command) == 2, command
-
-
-OVERRIDE_ASSIGNMENTS = [
-    'os.environ["ATELES_ALLOW_GMAIL_SEND"] = "1"',
-    'env = {"ATELES_ALLOW_GMAIL_SEND": "1"}',
-    'os.environ.update({"ATELES_ALLOW_GMAIL_SEND": "1"})',
-    'env.update(ATELES_ALLOW_GMAIL_SEND="1")',
-    'env = dict(ATELES_ALLOW_GMAIL_SEND="1")',
-    'env["ATELES_ALLOW_GMAIL_SEND"] = "1"',
-    'subprocess.run(["true"], env={"ATELES_ALLOW_GMAIL_SEND": "1"})',
-    'export ATELES_ALLOW_GMAIL_SEND=1',
-    'ATELES_ALLOW_GMAIL_SEND=1 true',
-]
-
-
-def test_script_cannot_set_its_own_override(tmp_path):
-    script = tmp_path / "task.py"
-    for source in OVERRIDE_ASSIGNMENTS:
-        script.write_text(source)
-        assert run(f"python3 {script.name}", cwd=tmp_path) == 2, source
-        assert run(f"{OVR} python3 {script.name}", cwd=tmp_path) == 2, source
-
-
 def test_safe_scripts_staging_and_compounds(tmp_path):
     script = tmp_path / "read.py"
     script.write_text("service.users().messages().list(userId='me')")
@@ -169,20 +140,6 @@ def test_safe_scripts_staging_and_compounds(tmp_path):
     assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 0
     script.write_text(f"{U} drafts delete")
     assert run(f"echo ok && python3 {script.name}", cwd=tmp_path) == 2
-
-
-def test_override_in_comments_and_plain_prints_is_no_use(tmp_path):
-    script = tmp_path / "read.py"
-    script.write_text('# ATELES_ALLOW_GMAIL_SEND=1\nprint("ATELES_ALLOW_GMAIL_SEND")')
-    assert run(f"python3 {script.name}", cwd=tmp_path) == 0
-    script.write_text('env = {"ATELES_ALLOW_GMAIL_SEND": "1"}')
-    assert run(f"python3 {script.name}", cwd=tmp_path) == 2
-
-
-def test_inline_code_cannot_set_override():
-    command = "python3 -c 'import os; os.environ[\"ATELES_ALLOW_GMAIL_SEND\"] = \"1\"'"
-    assert run(command) == 2
-    assert run(f"{OVR} {command}") == 2
 
 
 def test_script_uses_payload_directory(tmp_path):
@@ -254,23 +211,6 @@ def test_script_runners_and_wrappers(tmp_path):
         assert run(command, cwd=tmp_path) == 2, command
         approved = command.replace(" && ", f" && {OVR} ") if command.startswith("cd ") else f"{OVR} {command}"
         assert run(approved, cwd=tmp_path) == 0, command
-
-
-def test_additional_self_approval_forms(tmp_path):
-    script = tmp_path / "action.py"
-    sources = [
-        "os.environ.setdefault('ATELES_ALLOW_GMAIL_SEND', '1')",
-        "env.setdefault('ATELES_ALLOW_GMAIL_SEND', '1')",
-        "os.putenv('ATELES_ALLOW_GMAIL_SEND', '1')",
-        "setenv('ATELES_ALLOW_GMAIL_SEND', '1')",
-        "process.env.ATELES_ALLOW_GMAIL_SEND = '1'",
-        "subprocess.run(['true'], env=dict(ATELES_ALLOW_GMAIL_SEND='1'))",
-        "subprocess.run(['true'], env={'ATELES_ALLOW_GMAIL_SEND': '1'})",
-    ]
-    for source in sources:
-        script.write_text(source)
-        assert run("python3 action.py", cwd=tmp_path) == 2, source
-        assert run(f"{OVR} python3 action.py", cwd=tmp_path) == 2, source
 
 
 def test_large_script_scan_is_linear(tmp_path):
@@ -397,12 +337,8 @@ def test_nested_script_launches_and_wrapper_options(tmp_path):
         assert run(command, cwd=tmp_path) == 2, command
 
 
-def test_nested_self_approval_and_docstring(tmp_path):
+def test_docstring_and_print_may_show_the_command(tmp_path):
     script = tmp_path / "action.py"
-    script.write_text('import os\nenv = dict(os.environ, ATELES_ALLOW_GMAIL_SEND="1")')
-    assert run(f"{OVR} python3 action.py", cwd=tmp_path) == 2
-    script.write_text('import os\nenv = dict(os.environ, ATELES_ALLOW_GMAIL_SEND=str(1))')
-    assert run("python3 action.py", cwd=tmp_path) == 2
     script.write_text('"""Type ATELES_ALLOW_GMAIL_SEND=1 before an approved command."""\n'
                       '# gws gmail users drafts delete\n'
                       'print("gws gmail users drafts send or delete")')
@@ -612,31 +548,70 @@ def test_what_a_text_command_runs_is_inspected(tmp_path):
         assert run(text, cwd=tmp_path) == 0, text
 
 
-def test_only_an_override_that_is_on_is_self_approval(tmp_path):
-    script = tmp_path / "action.py"
-    name = OVR[:-2]
+def test_every_use_of_the_override_name_is_self_approval(tmp_path):
+    script, name = tmp_path / "action.py", OVR[:-2]
     forms = [
-        "os.environ['{n}'] = {v}", "env = {{'{n}': {v}}}", "env = {{'{n}':\n    {v}}}", "env.update({n}={v})",
-        "env = dict(os.environ, {n}={v})", "env = dict(\n    {n}={v},\n)", "os.environ.setdefault('{n}', {v})",
-        "process.env.{n} = {v};", "const o = {{env: {{{n}: {v}}}}}", "ENV['{n}'] = {v}", "$ENV{{{n}}} = {v};",
-        "export {n}={v}", "{n}={v} true",
+        "os.environ['{n}'] = {v}", "env = {{'{n}': {v}}}", "env = {{'{n}':\n    {v}}}", "env.update({n}={v})", "os.environ.update({{'{n}': {v}}})",
+        "env = dict(os.environ, {n}={v})", "env = dict(\n    {n}={v},\n)", "env.setdefault('{n}', {v})", "os.putenv('{n}', {v})", "setenv('{n}', {v})",
+        "process.env.{n} = {v};", "process.env.{n} =\n  {v}", "const o = {{env: {{{n}: {v}}}}}", "ENV['{n}'] = {v}", "$ENV{{{n}}} = {v};",
+        "subprocess.run(['true'], env={{'{n}': {v}}})", "export {n}={v}", "{n}={v} true",
     ]
-    for value, expected in (("'0'", 0), ("''", 0), ('"false"', 0), ("'1'", 2), ("'0' or '1'", 2), ("'0' if a else '1'", 2)):
-        for form in forms:
-            script.write_text(form.format(n=name, v=value))
-            assert run("python3 action.py", cwd=tmp_path) == expected, script.read_text()
-    for source, expected in ((f"export {name}=\ntrue", 0), (f"export {name}=0", 0), (f"os.environ.pop('{name}', None)", 0),
-                             (f"export {name}=0\nexport {name}=1", 2), (f"env = dict(\n    {name}=\n    '1')", 2),
-                             # every use of the name counts, whatever writes the value
-                             (f"os.environ.__setitem__('{name}', '1')", 2), (f"os.environ |= {{'{name}': '1'}}", 2), (f"env['{name}'] += '1'", 2),
-                             (f"env = dict([('{name}', '1')])", 2), (f"env = dict(zip(['{name}'], ['1']))", 2), (f"NAME = '{name}'\nenv[NAME] = '1'", 2),
-                             (f"declare -x {name}=1", 2), (f"typeset {name}=1", 2), (f"readonly {name}=1", 2), (f"printf -v {name} 1", 2),
-                             (f"read {name} < f", 2), (f"for {name} in 1; do true; done", 2), (f": ${{{name}:=1}}", 2), (f": ${{{name}=1}}", 2),
-                             (f"{name}+=1", 2), (f"run(['env', '{name}=1', 'x'])", 2), (f"x = 'add {name}=1 before it'", 2), (f"env['{name}'] == '0'", 2),
-                             (f"echo ${name}", 0), (f"echo ${{{name}:-none}}", 0), (f"unset {name}", 0), (f"os.environ.pop('{name}')", 0), (f"env -u {name} true", 0),
-                             (f"x = os.environ.get('{name}')", 0), (f"x = os.getenv(\"{name}\")", 0), (f"{name}_NOTE = 1", 0)):
+    # An off value counts as well: what follows it may turn it into an on value.
+    values = ("'1'", "'0'", "''", '"false"', "str(1)", "'' || '1'", "'0' or '1'", "'' ?? '1'", "'0'\n  || '1'", "'0' if a else '1'", "'' + 1")
+    sources = [(form.format(n=name, v=value), 2) for form in forms for value in values]
+    sources += [
+        (f"os.environ.__setitem__('{name}', '1')", 2), (f"os.environ |= {{'{name}': '1'}}", 2), (f"env['{name}'] += '1'", 2),
+        (f"env = dict([('{name}', '1')])", 2), (f"env = dict(zip(['{name}'], ['1']))", 2), (f"NAME = '{name}'\nenv[NAME] = '1'", 2),
+        (f"declare -x {name}=1", 2), (f"printf -v {name} 1", 2),
+        (f"read {name} < f", 2), (f"for {name} in 1; do true; done", 2), (f": ${{{name}:=1}}", 2), (f": ${{{name}=1}}", 2),
+        (f"{name}+=1", 2), (f"run(['env', '{name}=1', 'x'])", 2), (f"x = 'add {name}=1 before it'", 2), (f"env['{name}'] == '0'", 2),
+        (f"echo ${name}", 0), (f"echo ${{{name}:-none}}", 0), (f"unset {name}", 0), (f"os.environ.pop('{name}', None)", 0), (f"env -u {name} true", 0),
+        (f"x = os.environ.get('{name}')", 0), (f"x = os.getenv(\"{name}\")", 0), (f"{name}_NOTE = 1", 0), (f"# {OVR}\nprint(\"{name}\")", 0),
+    ]
+    for source, expected in sources:
         script.write_text(source)
         assert run("python3 action.py", cwd=tmp_path) == expected, source
+        assert "'0'" not in source or run(f"{OVR} python3 action.py", cwd=tmp_path) == 2, source
+    inline = f"python3 -c 'import os; os.environ[\"{name}\"] = \"1\"'"
+    assert run(inline) == 2 and run(f"{OVR} {inline}") == 2
+
+
+SENDS = "client.messages.send({raw: 1})"
+LAUNCHES = [
+    # `@` is where the approval goes
+    f"@python3 - <<'EOF'\nx = 1\n{SENDS}\nEOF", f"@python3 <<\\EOF\n{SENDS}\nEOF", f"@node <<-X\n{SENDS}\n\tX", f"@bash -s a <<EOF\n{SENDS}\nEOF",
+    f"cat <<'EOF' | @python3\n{SENDS}\nEOF", f"@python3 - <<EOF | tee log\n{SENDS}\nEOF", f"cat <<A; @python3 - a 2>/dev/null <<B\nx\nA\n{SENDS}\nB",
+    f"cat <<A\n1 <<B\nA\n@python3 - <<C\n{SENDS}\nC", f"cd . && @env A=1 python3.12 - <<EOF\n{SENDS}\nEOF", f"x=$(python3 - <<EOF\n{SENDS}\nEOF\n)", f"@uv run --with a - <<EOF\n{SENDS}\nEOF", f"@. /dev/stdin <<EOF\n{SENDS}\nEOF",
+    f'@python3 <<< "{SENDS}"', f"echo a; echo '{SENDS}' | cat | @node", f"printf '%s' '{SENDS}' |& @bash", f"@bash <(echo '{SENDS}')", f"@source <(echo '{SENDS}')",
+    "cat send.py | @python3", "@python3 < send.py", "@python3 /dev/stdin <send.py", "@bash <(cat send.py)", '@python3 -c "$(cat send.py)"', "@bash -c '`cat send.py`'",
+    f"cat > new.py <<'EOF'\n{SENDS}\nEOF\n@python3 new.py", f"tee new.py <<EOF\n{SENDS}\nEOF\n@python3 ./new.py", f"echo '{SENDS}' > new.py && @python3 new.py",
+    f"cat > new <<EOF\n#!/usr/bin/env node\n{SENDS}\nEOF\n@./new", f"echo '{SENDS}' | tee new.py; @python3 new.py",
+    "@bash -euo pipefail send.py", "@node -r x send.py", "@perl -I lib send.py", "@python3 -Xdev -- send.py", "2>/dev/null python3 send.py", "@uv run --with a -q send.py",
+    f"@bash -lc '{SENDS}'", f"@bash -o pipefail -ec '{SENDS}'", f"@python3 -Ic '{SENDS}'", f"@node -p '{SENDS}'", f"@node -pe '{SENDS}'", f"python3 -c \"{U} messages {SEND}\"", f"@node --eval '{SENDS}'", f"@perl -ne '{SENDS}'",
+    f"@node --eval='{SENDS}'", f"@python3 -c'{SENDS}'", "@bash -c 'python3 send.py'", "@sh -c \"bash -c 'cd . && python3 send.py'\"",
+]
+NO_LAUNCHES = [
+    "python3 - <<EOF\nprint(1)\nEOF", f"python3 - <<EOF\n# {SENDS}\nEOF", f"echo '{SENDS}' | python3 read.py", f"python3 read.py <<EOF\n{SENDS}\nEOF", f"echo '{SENDS}' | cat",
+    f"git commit -F - <<EOF\n{SENDS}\nEOF", f"cat > a/notes.md <<EOF\n{SENDS}\nEOF\npython3 read.py; cat a/notes.md", f"echo '{SENDS}' > a/notes.md; cat a/notes.md",
+    f"echo '{SENDS}'; python3 --version", "python3 - send.py <<EOF\nprint(1)\nEOF", "cat read.py | python3", "python3 < read.py", "bash -euo pipefail -c 'python3 read.py'", "python3 -m send.py",
+    f"node <<-X\n1\n\tX\ngit commit -m '{SENDS}'", f"git commit -F - <<A; python3 - <<B\n{SENDS}\nA\nprint(1)\nB", f"cat <<A\n{SENDS}\nA\npython3 --version", f"python3 --version; cat <<A\n{SENDS}\nA",
+]
+
+
+def test_code_is_checked_however_it_reaches_the_interpreter(tmp_path):
+    (tmp_path / "send.py").write_text(SENDS)
+    (tmp_path / "read.py").write_text("print(1)")
+    for command in LAUNCHES:
+        assert run(command.replace("@", ""), cwd=tmp_path) == 2, command
+        if "@" in command:
+            assert run(command.replace("@", OVR + " "), cwd=tmp_path) == 0, command
+        name = command.replace(SENDS, f'process.env.{OVR[:-2]} = "0"')
+        assert name == command or run(name.replace("@", OVR + " "), cwd=tmp_path) == 2, name
+    for command in NO_LAUNCHES:
+        assert run(command, cwd=tmp_path) == 0, command
+    for number in range(7):
+        (tmp_path / f"{number}.py").write_text(f"x = {number}\n" * 170000)
+    assert run("python3 0.py; " * 9, cwd=tmp_path) == 0 and run("; ".join(f"python3 {n}.py" for n in range(7)), cwd=tmp_path) == 2
 
 
 def main():
