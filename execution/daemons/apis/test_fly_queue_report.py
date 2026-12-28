@@ -1,6 +1,7 @@
 """A dead Fly queue waiter is reported, never relaunched."""
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,12 @@ def _record_owner(ledger, *, stale=False):
         doc["owners"]["old"] = {**owner, "heartbeat": heartbeat}
         ledger._save(doc)
     assert ledger.snapshot()["owners"]["old"]["heartbeat"] == heartbeat
+
+
+def _present_empty_waiters(ledger):
+    document = json.loads(ledger.path.read_text(encoding="utf-8"))
+    document["queue_waiters"] = {}
+    ledger.path.write_text(json.dumps(document), encoding="utf-8")
 
 
 class Notices:
@@ -248,6 +255,7 @@ def test_startup_refuses_receipt_without_complete_clear_machine_read(
     entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
              "recorded_at": 1, "branch": "branch", "token": "t"}
     assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
 
     async def machine_read(_):
@@ -289,6 +297,7 @@ def test_ledger_refuses_receipt_without_complete_clear_machine_read(
     entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
              "recorded_at": 1, "branch": "branch", "token": "t"}
     assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
     machine_status = (None if machine_answer == "missing" else
                       {**_machine_status(), "complete": False} if machine_answer == "incomplete"
                       else _machine_status(job_config=True) if machine_answer == "job_config"
@@ -313,6 +322,59 @@ def test_ledger_settles_receipt_with_only_dead_waiter_and_clear_machine_read(
         key, entry, TASK, 3, machine_status=_machine_status(), before=lambda: None)
     settled = ledger.delivery_receipts()[key]
     assert settled["status"] == "not_delivered" and settled["orphaned_at"] == 3
+
+
+@pytest.mark.parametrize("waiter_state", ["missing", "null", "list"])
+def test_unknown_waiter_document_refuses_orphaned_receipt(
+        monkeypatch, tmp_path, waiter_state):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    path = ledger.path
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if waiter_state == "missing":
+        document.pop("queue_waiters", None)
+    else:
+        document["queue_waiters"] = None if waiter_state == "null" else []
+    path.write_text(json.dumps(document), encoding="utf-8")
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    _task_writes(monkeypatch, state)
+
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 0}
+    assert state["status"] == "executing"
+    assert json.loads(path.read_text(encoding="utf-8")) == document
+
+    assert not ledger.settle_orphaned_delivery(
+        key, entry, TASK, 3, machine_status=_machine_status(),
+        before=lambda: pytest.fail("audit called"))
+    assert json.loads(path.read_text(encoding="utf-8")) == document
+
+
+def test_present_empty_waiter_document_settles_after_absent_one_refuses(
+        monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    _record_owner(ledger, stale=True)
+    assert not ledger.settle_orphaned_delivery(
+        key, entry, TASK, 3, machine_status=_machine_status(),
+        before=lambda: pytest.fail("audit called"))
+    _present_empty_waiters(ledger)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    _task_writes(monkeypatch, state)
+
+    assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 1}
+    assert state["status"] == "executing"
+    assert ledger.delivery_receipts()[key]["status"] == "not_delivered"
 
 
 def test_startup_leaves_executing_task_with_live_machine(monkeypatch, tmp_path):
@@ -375,6 +437,7 @@ def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
     assert ledger.reserve_delivery("owner/repo#task:" + TASK, {
         "status": "launching", "run_id": "", "task_id": TASK, "recorded_at": 1,
         "branch": "branch", "token": "t"})
+    _present_empty_waiters(ledger)
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
     monkeypatch.setattr(apis, "run_skill", lambda *a, **k: pytest.fail("agent started"))
@@ -396,6 +459,7 @@ def test_settled_runless_correction_can_be_superseded_against_same_head(monkeypa
                "existing_pr": {"pr_number": 42, "branch": "branch",
                                "base_branch": "main", "head_sha": head}}
     assert ledger.reserve_delivery(key, receipt)
+    _present_empty_waiters(ledger)
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"tasks": 0, "receipts": 1}
@@ -421,6 +485,7 @@ def test_settlement_refuses_in_flight_task_and_failed_audit(tmp_path):
         doc["in_flight"][RUN] = {
             "run_id": RUN, "owner": "old", "started_at": 1, "deadline": 2,
             "max_cost_usd": 1, "login": False, "task_id": TASK}
+        doc["queue_waiters"] = {}
         ledger._save(doc)
     expected = ledger.delivery_receipts()[key]
     assert not ledger.settle_orphaned_delivery(
@@ -428,6 +493,7 @@ def test_settlement_refuses_in_flight_task_and_failed_audit(tmp_path):
     with ledger._locked():
         doc = ledger._load()
         del doc["in_flight"][RUN]
+        doc["queue_waiters"] = {}
         ledger._save(doc)
 
     def broken_audit():
@@ -444,6 +510,8 @@ def test_settlement_skips_absent_deliveries_without_audit(tmp_path, monkeypatch)
     key = "owner/repo#task:" + TASK
     document = ledger.snapshot()
     assert "deliveries" not in document
+    with ledger._locked():
+        ledger._save({**document, "queue_waiters": {}})
     monkeypatch.setattr(ledger, "_load", lambda: document)
 
     assert not ledger.settle_orphaned_delivery(
@@ -459,6 +527,7 @@ def test_settlement_refuses_malformed_deliveries_without_audit(tmp_path, monkeyp
     entry = {"status": "launching", "run_id": "", "task_id": TASK,
              "recorded_at": 1, "branch": "branch", "token": "t"}
     assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
     document = ledger.snapshot()
     document["deliveries"] = deliveries
     monkeypatch.setattr(ledger, "_load", lambda: document)

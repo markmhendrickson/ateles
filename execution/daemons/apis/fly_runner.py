@@ -1353,6 +1353,11 @@ class FlyLedger:
         run leaves the receipt untouched.
         """
         with self._locked():
+            _, raw = self._read_document()
+            if (not isinstance(raw, dict) or "queue_waiters" not in raw
+                    or not isinstance(raw["queue_waiters"], dict)):
+                log.warning("refusing orphaned delivery settlement: queue waiters unknown")
+                return False
             data = self._load()
             if "deliveries" not in data:
                 return False
@@ -1369,7 +1374,7 @@ class FlyLedger:
                     or any(row.get("task_id") == task_id
                            for row in data["in_flight"].values())):
                 return False
-            waiters = [row for row in data.get("queue_waiters", {}).values()
+            waiters = [row for row in raw["queue_waiters"].values()
                        if row["task_id"] == task_id]
             if any(not owner_provably_dead(data["owners"].get(row["owner"]))
                    for row in waiters):
