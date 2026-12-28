@@ -47,6 +47,7 @@ class VersionConflict(RequestFailure):
 
 
 VERSION_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+STATUSES = ("awaiting_operator", "approved", "rejected")
 REPAIR = (
     "Nothing is retried automatically, and this script will not send a second "
     "answer. Any repair is the operator's, with the current resolution script "
@@ -128,8 +129,15 @@ def _read_observations(
             row_id = row.get("id")
             if not isinstance(row_id, str) or not row_id or row_id in seen_ids:
                 raise PaymentAnswerError("observation read repeated or omitted an id")
-            if not isinstance(row.get("fields"), dict):
-                raise PaymentAnswerError("observation read returned invalid fields")
+            fields = row.get("fields")
+            if not isinstance(fields, dict) or row.get("entity_id") != entity_id:
+                raise PaymentAnswerError("observation read returned invalid fields or another record")
+            if (
+                fields.get("status", STATUSES[0]) not in STATUSES
+                or not isinstance(fields.get("operator_answer", ""), (str, type(None)))
+                or not isinstance(fields.get("handler", ""), str)
+            ):
+                raise PaymentAnswerError("observation read returned an invalid status, answer or handler")
             for name in ("observed_at", "created_at"):
                 _observation_time(row.get(name))
             if "provenance" not in row or (
@@ -248,6 +256,10 @@ def main(
             )
             return 1
 
+    if not config["NEOTOMA_BASE_URL"].startswith("https://"):
+        print("Refusing: NEOTOMA_BASE_URL must be an https address. Nothing was written.", file=sys.stderr)
+        return 1
+
     write_results = {"operator_answer": "not sent", "status": "not sent"}
     try:
         process_env = dict(config)
@@ -275,11 +287,12 @@ def main(
         )
         snapshot = record.get("snapshot")
         if (
-            record.get("entity_type") != "payment_approval"
+            record.get("entity_id") != args.entity_id
+            or record.get("entity_type") != "payment_approval"
             or not isinstance(snapshot, dict)
             or snapshot.get("status") != "awaiting_operator"
         ):
-            raise PaymentAnswerError("record must be a payment_approval awaiting_operator")
+            raise PaymentAnswerError("record must be this payment_approval, awaiting_operator")
         if snapshot.get("operator_answer") not in (None, ""):
             raise PaymentAnswerError(f"the record already has an answer. {REPAIR}")
         version = record.get("entity_version")
@@ -315,8 +328,9 @@ def main(
         before = _read_observations(runner, base_url, args.entity_id, process_env)
         if any(row["fields"].get("operator_answer") not in (None, "") for row in before):
             raise PaymentAnswerError(f"the record already has an answer. {REPAIR}")
-        if not before:
-            raise PaymentAnswerError("record has no observations")
+        newest = _latest(before, "status")
+        if newest is None or newest["fields"]["status"] != "awaiting_operator":
+            raise PaymentAnswerError("the observations do not show a record awaiting an answer")
         for field, value, prefix in (
             ("operator_answer", args.answer, "payment-answer"),
             ("status", args.status, "payment-status"),
