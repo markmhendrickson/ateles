@@ -119,13 +119,21 @@ SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 # executor here.
 TEXT_BEARING_LEADERS = re.compile(
     r"^(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg|"
-    r"gh\s+(?:pr|issue|release))\b"
+    r"gh\s+(?:pr|issue|release))(?=\s|$)"
 )
 
 # Where a command can start another one inside its segment. A text-bearing command runs what
 # stands there, also in double quotes, and an override does not reach past it. Single quotes
 # are not read, so a backtick in them counts too.
 NESTED = re.compile(r"`|[$<>]\(|(?<![<>])&(?!>)")
+# After a bracket was opened in an earlier segment, a closing one can end the text command.
+NESTED_OR_CLOSED = re.compile(NESTED.pattern + r"|\)")
+
+# A substitution of plain words, quoted or not, such as `$(date '+%F')`: it ends at its bracket,
+# and what follows is text again. A `case` has closing brackets of its own, so it is not plain.
+_PLAIN = r"\w\s.,:/%+=@~*?\-"
+PLAIN_SUBSTITUTION = re.compile(rf"""\$\((?:[{_PLAIN}]|\$(?=\w)|'[{_PLAIN}"]*'|"[{_PLAIN}']*")*\)""")
+NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 
 # An override must PREFIX the sending segment itself (optionally after `env`),
 # which is the documented usage. Anchored at the segment start so an override
@@ -203,6 +211,17 @@ def _end(text: str, words: tuple, at: int = 0) -> int:
     return at
 
 
+def _runs_from(text: str, opened: bool) -> int:
+    """Where a text-bearing command's segment can start another command, or -1 if nowhere."""
+    at = 0
+    while nested := (NESTED_OR_CLOSED if opened else NESTED).search(text, at):
+        plain = PLAIN_SUBSTITUTION.match(text, nested.start())
+        if not plain or NOT_PLAIN.search(plain[0]):
+            return nested.start()
+        at = plain.end()
+    return -1
+
+
 def find_sending_call(command: str):
     """Return (label, why) for the first unapproved gated segment, or None.
 
@@ -212,7 +231,9 @@ def find_sending_call(command: str):
     `ATELES_ALLOW_GMAIL_SEND=1 echo ok && gws gmail ... send` would smuggle a
     send past the gate.
     """
+    bracket = False
     for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+        opened, bracket = bracket, bracket or "(" in segment
         normalized = " ".join(segment.split())
         if not normalized:
             continue
@@ -223,10 +244,10 @@ def find_sending_call(command: str):
         # two segments and the sending one is still judged on its own. What
         # the segment itself can start, such as `$(...)`, is judged as well.
         if TEXT_BEARING_LEADERS.match(normalized):
-            nested = NESTED.search(normalized)
-            if not nested:
+            start = _runs_from(normalized, opened)
+            if start < 0:
                 continue
-            normalized = normalized[nested.start():]
+            normalized = normalized[start:]
         calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
         if not calls:
             continue
