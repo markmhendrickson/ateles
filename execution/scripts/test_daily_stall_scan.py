@@ -84,6 +84,27 @@ def test_receipts_report_outcomes_with_run_ids_and_validate_all_entries(scan):
         receipts_of(scan, {"bad": {"status": "opened", "recorded_at": "bad"}})
 
 
+@pytest.mark.parametrize("age", [7 * 3600, 9 * 86400])
+def test_a_launch_receipt_counts_until_its_task_is_closed(scan, age):
+    def findings(status, state):
+        receipts = receipts_of(scan, {"one": {"status": status, "task_id": "ent_t", "recorded_at": NOW.timestamp() - age}})
+        tasks = {} if state == "no task" else {"ent_t": tasks_of(scan, row("ent_t", status=state, owner="cicada"))[0]}
+        return scan.scan_receipts(receipts, tasks)
+
+    for state in (*scan.CLOSED, " Done "):
+        assert findings("launching", state) == [], state
+        assert len(findings("no_changes", state)) == 1, state  # a build that failed is reported all the same
+    for state in ("executing", "in_progress", "pending", "blocked", "failed", "verified", "held", "someday", None, "no task"):
+        assert len(findings("launching", state)) == 1, state
+
+
+def test_closed_words_are_those_of_the_task_lifecycle(scan):
+    from lib.daemon_runtime import task_lifecycle
+
+    assert scan.CLOSED == task_lifecycle.TERMINAL | {
+        word for word, state in task_lifecycle._STATUS_SYNONYMS.items() if state in task_lifecycle.TERMINAL}
+
+
 def test_old_receipts_have_one_summary_line(scan):
     receipts = {str(i): {"status": status, "recorded_at": NOW.timestamp() - 9 * 86400}
                 for i, status in enumerate(("not_delivered", "push_failed", "pr_failed", "clone_failed", "unknown"))}

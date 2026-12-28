@@ -43,6 +43,9 @@ HOLD_STATES = ("held", "awaiting_approval")
 APPROVED = frozenset({"approved", "approve", "accepted"})
 NOT_APPROVED = frozenset({"rejected", "reject", "declined", "denied", "awaiting_operator", "superseded",
                           "approved_no_release", "approved_requires_fresh_approval"})
+# Every spelling lib/daemon_runtime/task_lifecycle.py treats as closed; a test compares them too.
+CLOSED = frozenset({"done", "completed", "complete", "finished", "declined", "cancelled", "canceled",
+                    "rejected", "superseded", "replaced"})
 PRIORITIES = ("high", "urgent")
 DELIVERY_STATUSES = frozenset({"launching", "opened", "updated", "no_changes", "not_delivered",
                                "push_failed", "pr_failed", "clone_failed", "no_time", "unknown"})
@@ -206,9 +209,14 @@ def scan_approved_holds(tasks, approvals):
 def scan_receipts(receipts, tasks):
     findings, old = [], []
     for receipt in receipts:
-        if receipt.status not in FAILED_DELIVERIES and not (receipt.status == "launching" and receipt.age > 6 * 3600):
+        task = tasks.get(receipt.task_id)
+        if receipt.status == "launching":
+            # The receipt of a build whose task was closed meanwhile stays behind. Nothing waits for it.
+            if receipt.age <= 6 * 3600 or (task and (task.status or "").strip().lower() in CLOSED):
+                continue
+        elif receipt.status not in FAILED_DELIVERIES:
             continue
-        who = tasks[receipt.task_id].owner if receipt.task_id in tasks else "unknown"
+        who = task.owner if task else "unknown"
         if who == "unknown":
             who = FLY_OWNER
         if receipt.age <= 7 * 86400:

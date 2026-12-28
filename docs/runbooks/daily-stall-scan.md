@@ -51,7 +51,9 @@ High or urgent open tasks quiet for 48 hours through 7 days get one line each.
 Older tasks get one count and oldest ID per owner; unowned tasks get one count
 line. Pull requests are not in this report.
 
-The Fly ledger reports `launching` receipts older than six hours and receipts
+The Fly ledger reports `launching` receipts older than six hours whose task is not
+closed (done, declined, cancelled or superseded, in any spelling the task lifecycle
+knows; a receipt whose task is not in the list still counts), and receipts
 with `no_changes`, `not_delivered`, `push_failed`, `pr_failed`, `clone_failed`,
 `no_time`, or `unknown` outcomes. Recent receipts get one line each; those
 older than seven days get one count and oldest key per owner. The owner comes
