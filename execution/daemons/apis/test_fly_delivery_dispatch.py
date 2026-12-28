@@ -283,6 +283,35 @@ def test_draft_readback_mismatch_blocks_handoff_and_is_in_summary(monkeypatch, c
     assert "opened as a draft" not in " ".join(caplog.messages)
 
 
+@pytest.mark.parametrize("pr_draft, status, checked", [
+    (True, "opened", True),    # a created draft PR whose general read-back failed is still checked
+    (False, "opened", False),  # no draft requested: nothing to check
+    (True, "updated", False),  # an existing PR was updated, not created: never closed here
+])
+def test_failed_general_readback_still_checks_and_closes_a_created_draft_pr(
+    monkeypatch, github_pr, pr_draft, status, checked
+):
+    plan = delivery.FlyDeliveryPlan(REPO, BRANCH, "main", REPO + "#123", 123,
+                                    pr_draft=pr_draft, draft_reason="brief text")
+    github_pr["answer"] = (0, json.dumps(pr_answer(baseRefName="other")), "")  # general read-back fails
+    seen = []
+
+    def draft_check(repo, number):
+        seen.append((repo, number))
+        return "created pull request draft state could not be read back from GitHub, and it was closed"
+
+    monkeypatch.setattr(delivery, "_verify_created_pr_draft", draft_check)
+
+    async def launch():
+        return result(fly_delivery_status=status)
+
+    got = asyncio.run(delivery.run_fly_delivery(plan, launch, lambda reason: reason))
+    summary = delivery.fly_delivery_summary(got)
+    assert got.fly_delivery_readback == "failed" and not got.ok
+    assert (seen == [(REPO, 99)]) is checked and (len(seen) == 1) is checked
+    assert ("and it was closed" in summary) is checked
+
+
 @pytest.mark.parametrize("entry", ["task", "pipeline"])
 def test_ready_pr_after_draft_request_is_not_handed_off(monkeypatch, entry):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")

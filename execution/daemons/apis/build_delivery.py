@@ -1873,9 +1873,17 @@ async def verify_fly_delivery(result, plan) -> str | None:
         base=plan.base_branch, branch=result.fly_delivery_branch,
         commit=result.fly_delivery_commit, require_open=bool(plan.target),
         token_provider=lambda repo: github_app_token.identity_token("pr_opener", repo))  # fmt: skip
-    if reason or not plan.pr_draft or result.fly_delivery_status != "opened":
+    created_draft = plan.pr_draft and result.fly_delivery_status == "opened"
+    if not created_draft:
         return reason
-    return await asyncio.to_thread(_verify_created_pr_draft, plan.repository, result.fly_pr_number)
+    # A pull request this delivery just opened as a draft is checked and, if it is
+    # not provably a draft, closed even when the general read-back already failed:
+    # the delivery is reported failed either way, and the PR must not stay open
+    # with its draft state unknown.
+    draft_reason = await asyncio.to_thread(_verify_created_pr_draft, plan.repository, result.fly_pr_number)
+    if reason and draft_reason:
+        return f"{reason}; {draft_reason}"
+    return reason or draft_reason
 
 
 def _verify_created_pr_draft(repository: str, number: int) -> str | None:
