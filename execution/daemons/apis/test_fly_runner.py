@@ -1765,6 +1765,57 @@ def test_drain_arriving_after_queue_handoff_preserves_waiter(
     assert asyncio.run(go())[0] == 0
 
 
+def _advancing_sleep(clock):
+    """A sleep that moves the test clock forward, so a deadline passes without waiting."""
+    async def sleep(seconds):
+        clock.now += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+    return sleep
+
+
+def test_persistent_drain_before_login_admission_obeys_the_queue_wait_limit(fly_env, claude_login):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+    job = _job()
+    # refused inside the queue's own wait (the first admission loop), not left waiting
+    with pytest.raises(fly_runner.FlyRefusal, match=r"busy for longer than 1s.*waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # no leftover waiter
+
+
+def test_persistent_drain_after_queue_handoff_obeys_the_queue_wait_limit(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))  # and it is never cleared
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+    with pytest.raises(fly_runner.FlyRefusal, match="queue wait exceeded 1s while waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # the temporary row is removed
+
+
 def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     fake = FakeFly()
