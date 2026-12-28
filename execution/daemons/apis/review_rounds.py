@@ -1,4 +1,7 @@
-"""Count review rounds from ordered episodes of author-scoped lens verdicts.
+"""Count dispatch rounds by distinct head; retain legacy verdict-order checks.
+
+``dispatched_round_status`` is the approval cap, counted from posted verdicts.
+``round_status`` still checks verdict ordering, which the approval gate treats independently.
 
 Contiguous verdicts for one head form an episode; returning to that head after
 another head forms another episode because the poster keeps the return as a
@@ -26,6 +29,74 @@ ROUND_CAP = 3
 CAP_REACHED = "round cap reached: split or cut scope"
 OVERRIDE_COMMAND = "/override-round-cap"
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
+_REPLACES = re.compile(r"Replaces: #([1-9][0-9]*)\Z")
+
+
+def replaces_pr(body: str) -> int | None:
+    """The single explicit replacement PR; reject unreadable declarations."""
+    if not isinstance(body, str):
+        raise ValueError("PR body is unreadable")
+    numbers: list[int] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not re.match(r"Replaces\b", stripped, re.IGNORECASE):
+            continue
+        match = _REPLACES.fullmatch(stripped)
+        if match is None or numbers:
+            raise ValueError("ambiguous replacement link")
+        numbers.append(int(match.group(1)))
+    return numbers[0] if numbers else None
+
+
+@dataclass(frozen=True)
+class DispatchRoundStatus:
+    heads: tuple[str, ...]
+    round_number: int
+    cap: int = ROUND_CAP
+    candidate_head: str = ""
+
+    @property
+    def refused(self) -> bool:
+        return self.round_number > self.cap
+
+    def describe(self) -> str:
+        lines = [f"review rounds: round {self.round_number} of {self.cap}",
+                 "  heads counted: " + ", ".join(self.heads)]
+        if self.candidate_head:
+            lines.append(f"  candidate {self.candidate_head[:7]} awaiting lens verdicts")
+        if self.refused:
+            lines.append(f"{CAP_REACHED}. Split the unit or cut its scope before another panel.")
+        return "\n".join(lines)
+
+
+def dispatched_round_status(records_by_pr: dict[int, dict[str, list]],
+                            pr_order: list[int], current_head: str) -> DispatchRoundStatus:
+    """One round per distinct reviewed head across a replacement chain.
+
+    Only posted verdicts count: a panel that was dispatched but never posted a
+    verdict is not a round. The unreviewed current head is a candidate round, so
+    approval refuses round four.
+    """
+    heads: list[str] = []
+    posted_heads: set[str] = set()
+    for number in pr_order:
+        posted = {getattr(record, "head", "").lower()
+                  for records in records_by_pr.get(number, {}).values()
+                  for record in records}
+        posted_heads.update(posted)
+        for head in sorted(posted):
+            if not re.fullmatch(r"[0-9a-f]{40}", head):
+                raise ValueError(f"review head is malformed for PR #{number}")
+            if head not in heads:
+                heads.append(head)
+    current = current_head.lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", current):
+        raise ValueError("current review head is malformed")
+    candidate = current not in heads
+    if candidate:
+        heads.append(current)
+    return DispatchRoundStatus(tuple(heads), len(heads),
+                               candidate_head=current if current not in posted_heads else "")
 
 
 def _verdict_time(value: object, now: datetime) -> datetime | None:

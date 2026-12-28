@@ -139,15 +139,11 @@ conclusion always blocks. See `_unscheduled_non_required_reason`.
 
 Three-round cap (operator ruling 2026-10-27, `review_rounds`): a repair unit
 not merged after three build, review and correct rounds is split or cut in scope
-before another round runs. Contiguous verdicts on one head form a review
-episode; returning to an earlier head after another head forms another episode.
-An episode after a blocking or unreadable episode starts a round. Returning to
-a previously reviewed head after any earlier blocking episode starts a new
-round, even when the immediately previous episode cleared; otherwise an
-episode after an all-clear one stays in the same round. Verdicts are ordered by UTC creation
-time, integer comment id, then source order. Missing or malformed timestamps,
-or timestamp ties without usable comment ids, refuse approval because the
-round order is unknown. The cap uses the whole PR history. A
+before another round runs. The cap counts distinct reviewed heads across the PR
+and any declared ``Replaces: #N`` ancestry, from posted lens verdicts only. A
+dispatched panel that posted no verdict is not counted. Missing or
+malformed verdict timestamps, or timestamp ties without usable comment ids,
+still refuse approval because verdict order is unknown. A
 fourth round is refused unless the repository's human owner matches the default
 Neotoma operator_profile.github_login and posted an unedited,
 PR-specific `/override-round-cap` comment with a reason of at least 20
@@ -523,6 +519,35 @@ async def _fetch_pr(client: httpx.AsyncClient, repo: str, pr: int) -> dict:
     resp = await client.get(f"{GITHUB_API}/repos/{repo}/pulls/{pr}", headers=_github_headers(repo))
     resp.raise_for_status()
     return resp.json() or {}
+
+
+async def dispatched_rounds(client: httpx.AsyncClient, repo: str, pr: int,
+                            pr_data: dict, comments: list[dict],
+                            authors: frozenset[str], head: str) -> review_rounds.DispatchRoundStatus:
+    """Read the complete replacement chain and its posted lens verdicts."""
+    chain: list[int] = []
+    records: dict[int, dict[str, list]] = {}
+    seen: set[int] = set()
+    number, data, thread = pr, pr_data, comments
+    while True:
+        if number in seen or len(chain) >= 20:
+            raise ValueError("replacement PR chain cycles or exceeds 20 links")
+        seen.add(number)
+        chain.append(number)
+        records[number] = lens_records(lens_authors.scope_lens_comments(thread, authors))
+        body = data.get("body")
+        if not isinstance(body, str):
+            raise ValueError(f"PR #{number} body is unreadable")
+        try:
+            previous = review_rounds.replaces_pr(body)
+        except ValueError as exc:
+            raise ValueError(f"PR #{number} has an ambiguous replacement link") from exc
+        if previous is None:
+            break
+        number = previous
+        data = await _fetch_pr(client, repo, number)
+        thread = await _fetch_issue_comments(client, repo, number)
+    return review_rounds.dispatched_round_status(records, list(reversed(chain)), head)
 
 
 async def _repository_operator(client: httpx.AsyncClient, repo: str) -> tuple[str, str, str]:
@@ -2376,7 +2401,7 @@ async def submit_approvals(
     forbidden = frozenset({opener_login}) if opener_login else frozenset()
 
     print(
-        f"approving as: "
+        "approving as: "
         + (", ".join(f"{o.lens} as {login}" for o, _, login in minted) or "no lens App")
         + (
             f"; {', '.join(o.lens for o in plan.shared)} "
@@ -2739,18 +2764,23 @@ async def run(
         # The three-round cap (operator ruling 2026-10-27). Counted from the same
         # author-scoped lens records the gate reads, so an outside account's marker
         # is never a round.
-        rounds = review_rounds.round_status(
-            lens_records(lens_authors.scope_lens_comments(comments, authors)),
-            head_sha,
-        )
+        try:
+            rounds = await dispatched_rounds(client, repo, pr, pr_data, comments, authors, head_sha)
+        except (ValueError, httpx.HTTPError) as exc:
+            print(f"refusing: review round count unknown: {exc}")
+            return 1
         identity_gap = not resolution.complete or bool(getattr(resolution, "partial", False))
-        order_indeterminate = bool(rounds.indeterminate_head)
-        override_needed = rounds.round_number > rounds.cap or order_indeterminate
+        verdict_order = review_rounds.round_status(
+            lens_records(lens_authors.scope_lens_comments(comments, authors)), head_sha)
+        order_indeterminate = bool(verdict_order.indeterminate_head)
+        override_needed = rounds.refused or order_indeterminate
         owner_login, operator_login, owner_error = (await _repository_operator(client, repo)
                                     if override_needed else ("", "", ""))
         override = (review_rounds.operator_override(comments, owner_login, operator_login, repo, pr)
                     if owner_login and override_needed else None)
         print(rounds.describe())
+        if order_indeterminate:
+            print(verdict_order.describe())
         if identity_gap:
             print(_unresolved_lens_reason(resolution))
             print("unresolved lens identity independently refuses approval; an override cannot lift it")
@@ -2867,7 +2897,7 @@ async def run(
             "round cap: "
             + (f"OVERRIDDEN by the operator ({override['html_url']})" if override
                else "INDETERMINATE (refusing)" if order_indeterminate
-               else "REACHED (split or cut scope)" if rounds.round_number > rounds.cap else "OK")
+               else "REACHED (split or cut scope)" if rounds.refused else "OK")
         )
         print(f"gate: {'PASS (approval not yet posted)' if overall_pass else 'FAIL'}")
 
@@ -2904,6 +2934,18 @@ async def run(
         if not overall_pass:
             print()
             print("refusing to approve: gate is not clear. Submitting nothing.")
+            return 1
+
+        try:
+            fresh_pr_data = await _fetch_pr(client, repo, pr)
+            fresh_comments = await _fetch_issue_comments(client, repo, pr)
+            fresh_rounds = await dispatched_rounds(
+                client, repo, pr, fresh_pr_data, fresh_comments, authors, head_sha)
+        except (ValueError, httpx.HTTPError) as exc:
+            print(f"refusing to approve: review round count unknown: {exc}. Submitting nothing.")
+            return 1
+        if fresh_rounds.heads != rounds.heads:
+            print("refusing to approve: review dispatch history changed. Submitting nothing.")
             return 1
 
         if override:

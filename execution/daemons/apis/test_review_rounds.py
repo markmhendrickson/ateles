@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,6 +35,36 @@ def _status(comments, head):
 def test_cap_stays_three():
     assert rr.ROUND_CAP == 3
     assert rr.CAP_REACHED == "round cap reached: split or cut scope"
+
+
+def test_rounds_count_posted_heads_across_replacements():
+    posted = {7: {"pm": [SimpleNamespace(head=H1)], "qa": [SimpleNamespace(head=H2)]},
+              8: {"pm": [SimpleNamespace(head=H3)]}}
+    status = rr.dispatched_round_status(posted, [7, 8], H4)
+    assert status.round_number == 4 and status.refused
+    assert all(head[:7] in status.describe() for head in (H1, H2, H3, H4))
+
+
+def test_three_rounds_allowed_and_an_unposted_dispatch_is_not_counted():
+    posted = {7: {"pm": [SimpleNamespace(head=H1)], "qa": [SimpleNamespace(head=H2)]}}
+    assert not rr.dispatched_round_status(posted, [7], H3).refused
+    assert not hasattr(rr, "COUNT_EVERY_DISPATCHED_RUN")
+    assert rr.dispatched_round_status({}, [7], H4).round_number == 1
+
+
+def test_replacement_line_is_strict():
+    assert rr.replaces_pr("Closes #1\nReplaces: #7\n") == 7
+    assert rr.replaces_pr("quoted Replaces: #7") is None
+
+
+@pytest.mark.parametrize("body", [
+    "Replaces: #7\nReplaces: later",
+    "Replaces: #7\nReplaces: #8",
+    "Replaces: #7\nReplaces: #7",
+])
+def test_ambiguous_replacement_declaration_is_unknown(body):
+    with pytest.raises(ValueError, match="ambiguous replacement link"):
+        rr.replaces_pr(body)
 
 
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():
