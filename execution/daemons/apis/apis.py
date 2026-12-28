@@ -106,8 +106,9 @@ GitHub trigger layer (ateles#80 — see github_gateway.py / swarm_dispatch.py):
   APIS_CLOUD_ONLY             Cloud-only mode (cloud_only.py). Unset, "", "0"
                               or "false" is off; any other value is on. On: no
                               model, agent or release process starts on this
-                              host (Fly launches are unchanged), and no start-up
-                              or periodic catch-up or clean-up runs. Live events
+                              host (Fly launches are unchanged). Only Fly orphan
+                              settlement runs at start-up; other catch-up and
+                              clean-up stays off. Live events
                               are still handled. See docs/cloud_hosting.md
   GITHUB_TOKEN                Token for changed-files / issue-comment reads
 """
@@ -750,8 +751,10 @@ import github_gateway  # noqa: E402
 import audit_queue  # noqa: E402
 
 import build_delivery  # noqa: E402
+import fly_machine_status  # noqa: E402
 from lib.daemon_runtime.task_ownership import names_a_session  # noqa: E402
 import fly_queue_report  # noqa: E402
+import fly_runner  # noqa: E402
 import cloud_only  # noqa: E402
 import model_tiering  # noqa: E402
 import producer_confidence  # noqa: E402
@@ -2751,6 +2754,92 @@ _tasks_in_dispatch: dict[str, int] = {}
 # read with the expected status, so a task another worker moved meanwhile is
 # never overwritten, and a terminal task is never written at all.
 _RECOVERY_INTERVAL_S = 300
+
+
+async def settle_orphaned_fly_startup() -> dict[str, int]:
+    """Settle only a Fly launch receipt whose pre-start owner or launch is no longer live.
+
+    This runs once before the dispatcher accepts events, including in cloud-only
+    mode. It never dispatches, starts a local process, removes a receipt or writes
+    a task: a task left executing by a dead owner is not settled here.
+    """
+    import fly_delivery_receipt
+
+    counts = {"receipts": 0}
+    started_at = time.time()
+    try:
+        ledger = build_delivery._delivery_ledger()
+        if not ledger.path.exists():
+            raise fly_runner.FlyLedgerError("missing ledger")
+        doc = await asyncio.to_thread(ledger.snapshot)
+        waiters = doc.get("queue_waiters", {})
+        owners = doc["owners"]
+        if any(row["owner"] not in owners for row in waiters.values()):
+            raise fly_runner.FlyLedgerError("queue owner record missing")
+    except Exception as exc:  # noqa: BLE001 — no partial ledger read is proof
+        log.error("[%s] Fly startup settlement: ledger unknown (%s)",
+                  DAEMON_NAME, type(exc).__name__)
+        log.info("[%s] Fly startup settlement: receipts=0", DAEMON_NAME)
+        return counts
+
+    dead = [(run_id, row) for run_id, row in waiters.items()
+            if not row.get("review", False)
+            and fly_runner.owner_provably_dead(owners.get(row["owner"]))]
+    receipt_candidates = any(
+        entry.get("status") == "launching" and entry.get("run_id") == ""
+        for entry in doc.get("deliveries", {}).values())
+    machines = None
+    machines_known = not dead and not receipt_candidates
+    if dead or receipt_candidates:
+        try:
+            providers = (fly_machine_status.PROVIDERS if receipt_candidates else
+                         tuple(sorted({row["provider"] for _, row in dead})))
+            machines = await fly_machine_status.collect(providers)
+            fly_machine_status._check_envelope(machines)
+            if not machines["complete"]:
+                raise ValueError("incomplete Fly machine read")
+            machines_known = True
+        except Exception as exc:  # noqa: BLE001 — machine state is unknown
+            log.error("[%s] Fly startup settlement: machine state unknown (%s)",
+                      DAEMON_NAME, type(exc).__name__)
+
+    for key, entry in doc.get("deliveries", {}).items():
+        task_id = entry.get("task_id")
+        if (not _exact_text(task_id) or entry.get("status") != "launching"
+                or entry.get("run_id") != "" or entry.get("commit") not in (None, "")
+                or not isinstance(entry.get("branch"), str)
+                or not isinstance(entry.get("recorded_at"), (int, float))
+                or entry["recorded_at"] >= started_at
+                or any(row.get("task_id") == task_id
+                       for row in doc["in_flight"].values())):
+            continue
+        identity = {"by": "apis", "action": "settle_delivery_receipt", "key": key,
+                    "status": "launching", "run_id": "", "branch": entry.get("branch"),
+                    "commit": entry.get("commit"), "recorded_at": entry["recorded_at"],
+                    "source_task": task_id}
+        try:
+            def audit_intent() -> None:
+                fly_delivery_receipt._append_audit(
+                    ledger, {**identity, "stage": "settling", "at": datetime.now(timezone.utc).isoformat()})
+
+            changed = await asyncio.to_thread(
+                ledger.settle_orphaned_delivery, key, entry, task_id, started_at,
+                machine_status=machines if machines_known else None,
+                before=audit_intent)
+            if not changed:
+                log.info("[%s] Fly startup settlement: receipt %s left unchanged; "
+                         "live or unknown work or changed evidence", DAEMON_NAME, key)
+                continue
+            counts["receipts"] += 1
+            log.info("[%s] Fly startup settlement: receipt %s not_delivered (task %s)",
+                     DAEMON_NAME, key, task_id)
+            fly_delivery_receipt._append_audit(
+                ledger, {**identity, "stage": "settled", "at": datetime.now(timezone.utc).isoformat()})
+        except Exception as exc:  # noqa: BLE001 — uncertain writes stay visible for inspection
+            log.error("[%s] Fly startup settlement: receipt %s uncertain (%s)",
+                      DAEMON_NAME, key, type(exc).__name__)
+    log.info("[%s] Fly startup settlement: receipts=%d", DAEMON_NAME, counts["receipts"])
+    return counts
 # [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
 _RECOVERY_RECONCILE_NOTE = (
     "Fly run {run_id} settled without proof that the branch was delivered "
@@ -8279,7 +8368,7 @@ async def main() -> None:
     if cloud_only.enabled():
         started += (
             f"; cloud-only mode ({cloud_only.ENV_VAR}) is on: no model or agent "
-            "runs on this host and no catch-up runs"
+            "runs on this host; only Fly orphan settlement runs at start-up"
         )
     notifier.send(
         started,
@@ -8575,6 +8664,9 @@ async def main() -> None:
             except Exception as exc:  # noqa: BLE001 — never kill the daemon
                 log.warning(f"[{DAEMON_NAME}] unroutable flush failed: {exc}")
 
+    # One bounded settlement before the event loop accepts new work. This is
+    # read/write housekeeping, so it also runs when catch-up is off.
+    await settle_orphaned_fly_startup()
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),

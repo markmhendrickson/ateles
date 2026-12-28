@@ -15,7 +15,8 @@ receipt's identity to the same audit file as a ``superseding`` event
 replaced. A settled ``not_delivered`` or ``no_changes`` correction that
 recorded no commit and was admitted against the very head the further
 correction declares is replaced the same way, once its run holds no ledger
-entry still in flight. Every other receipt (a first delivery, an unsettled or
+entry still in flight, or startup settlement recorded that no run was named.
+Every other receipt (a first delivery, an unsettled or
 unknown one, one with another commit, and the rest) stays until it is cleared
 here.
 
