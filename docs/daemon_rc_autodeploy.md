@@ -99,14 +99,12 @@ best effort, for a holder killed from outside (at its own limit the holder ends 
 deploy first): the check and the kickstart are two operations, so a restart can
 still race a holder that dies between them. If the lock cannot be
 taken within 60 seconds (admission or the reaper is at work), the run logs
-`DEFERRED: Fly admission lock busy` and exits 0. The check fails open: if the
-holder cannot start or answer, the script logs one fixed warning and deploys, and a
-missing or unreadable ledger, or an entry with no readable deadline (including one
-too large to convert), never holds a deploy; a corrupt entry is skipped without
-hiding a live one. In the holder-unavailable branch, there is no held admission
-lock or in-flight check. The script proceeds so a failed helper cannot prevent a
-fix from deploying, but a Fly queue may still admit a job in that interval; this
-branch does not carry the normal protection against orphaning an in-flight job.
+`DEFERRED: Fly admission lock busy` and exits 0. An unreadable ledger, invalid
+reservation or waiter map, malformed waiter row, or unrecognized holder reply
+logs `DEFERRED` with an unknown queue state and leaves the checkout and daemons
+unchanged. A reservation with no readable deadline (including one too large to
+convert) is skipped without hiding a live one; an expired waiter beyond the
+30-minute bound does not defer a restart.
 
 Accepted limits of a deploy that is ended early:
 

@@ -55,9 +55,10 @@ def test_future_deadline_counts_as_in_flight(tmp_path):
 def test_queued_waiters_defer_redeploy_and_pre_restart_check(tmp_path):
     ledger = _ledger(tmp_path / "l.json")
     doc = json.loads(ledger.read_text())
+    now = time.time()
     doc["queue_waiters"] = {"fly-0123456789abcdef": {
-        "provider": "codex", "task_id": "ent_task", "entered_at": time.time(),
-        "lease_nonce": FIXTURE_NONCE}}
+        "provider": "codex", "task_id": "ent_task", "owner": "owner",
+        "entered_at": now, "updated_at": now}}
     ledger.write_text(json.dumps(doc))
     result = _run_helper(ledger)
     assert result.returncode == 0 and result.stdout == "1\n"
@@ -70,9 +71,10 @@ def test_queued_waiters_defer_redeploy_and_pre_restart_check(tmp_path):
 def test_expired_waiter_is_logged_before_redeploy(tmp_path):
     ledger = _ledger(tmp_path / "l.json")
     doc = json.loads(ledger.read_text())
+    entered_at = time.time() - 31 * 60
     doc["queue_waiters"] = {"fly-0123456789abcdef": {
-        "provider": "codex", "task_id": "ent_task",
-        "entered_at": time.time() - 31 * 60}}
+        "provider": "codex", "task_id": "ent_task", "owner": "owner",
+        "entered_at": entered_at, "updated_at": entered_at}}
     ledger.write_text(json.dumps(doc))
     assert helper.count_in_flight(ledger, time.time()) == 0
     result, calls = _run_redeploy(tmp_path, ledger)
@@ -99,12 +101,24 @@ def test_past_deadline_does_not_defer(tmp_path):
     "{not json",                            # corrupt
     "[]",                                   # wrong shape
     json.dumps({"in_flight": []}),
+])
+def test_unreadable_or_invalid_reservation_map_is_unknown(tmp_path, content):
+    ledger = tmp_path / "l.json"
+    if content is not None:
+        ledger.write_text(content)
+    with pytest.raises(helper.QueueStateUnknown):
+        helper.count_in_flight(ledger, time.time())
+    result = _run_helper(ledger)
+    assert result.returncode == 2 and result.stdout == "unknown\n"
+
+
+@pytest.mark.parametrize("content", [
     json.dumps({"in_flight": {"a": "x"}}),
     json.dumps({"in_flight": {"a": {}}}),  # no deadline
     json.dumps({"in_flight": {"a": {"deadline": "soon"}}}),
     json.dumps({"in_flight": {"a": {"deadline": True}}}),
 ])
-def test_missing_or_corrupt_ledger_does_not_defer(tmp_path, content):
+def test_unreadable_reservation_deadline_is_skipped(tmp_path, content):
     ledger = tmp_path / "l.json"
     if content is not None:
         ledger.write_text(content)
@@ -112,6 +126,57 @@ def test_missing_or_corrupt_ledger_does_not_defer(tmp_path, content):
     result = _run_helper(ledger)
     assert result.returncode == 1
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize("waiter", [
+    "bad", {"provider": None}, {"entered_at": None}, {"entered_at": True},
+    {"entered_at": float("inf")},
+    {"entered_at": time.time() + 3600},
+])
+def test_malformed_waiter_is_unknown(tmp_path, waiter):
+    ledger = _ledger(tmp_path / "l.json")
+    doc = json.loads(ledger.read_text())
+    row = {"provider": "codex", "task_id": "ent_task", "owner": "owner",
+           "entered_at": time.time(), "updated_at": time.time()}
+    doc["queue_waiters"] = {"waiter": {**row, **waiter} if isinstance(waiter, dict) else waiter}
+    ledger.write_text(json.dumps(doc))
+    with pytest.raises(helper.QueueStateUnknown):
+        helper.count_in_flight(ledger, time.time())
+
+
+def test_waiter_missing_timestamp_is_unknown(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    doc = json.loads(ledger.read_text())
+    doc["queue_waiters"] = {"waiter": {
+        "provider": "codex", "task_id": "ent_task", "owner": "owner",
+        "updated_at": time.time()}}
+    ledger.write_text(json.dumps(doc))
+    with pytest.raises(helper.QueueStateUnknown):
+        helper.count_in_flight(ledger, time.time())
+
+
+@pytest.mark.parametrize("state", ["unreadable", "invalid_reservations",
+                                   "invalid_waiters", "malformed_waiter"])
+def test_redeploy_defers_when_queue_state_is_unknown(tmp_path, state):
+    ledger = _ledger(tmp_path / "l.json")
+    if state == "unreadable":
+        ledger.unlink()
+    else:
+        doc = json.loads(ledger.read_text())
+        if state == "invalid_reservations":
+            doc["in_flight"] = []
+        elif state == "invalid_waiters":
+            doc["queue_waiters"] = []
+        else:
+            doc["queue_waiters"] = {"waiter": {
+                "provider": "codex", "task_id": "ent_task", "owner": "owner",
+                "entered_at": True, "updated_at": time.time()}}
+        ledger.write_text(json.dumps(doc))
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert result.returncode == 0
+    assert "DEFERRED: Fly queue state unknown" in result.stdout
+    assert "merge --ff-only" not in calls
+    assert "kickstart" not in calls
 
 
 def test_prints_only_the_count(tmp_path):
@@ -620,18 +685,25 @@ def test_hold_replaces_a_deeply_nested_marker_and_still_replies(tmp_path):
         proc.wait(timeout=30)
 
 
-def test_redeploy_fails_open_when_the_holder_cannot_start(tmp_path):
+def test_redeploy_defers_when_holder_reply_is_unrecognized(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
-    broken = ("python3", "#!/bin/sh\nexit 1\n")
+    broken = ("python3", "#!/bin/sh\nprintf 'ok 1junk\\n'\n")
     result, calls = _run_redeploy(tmp_path, ledger, extra_stubs=(broken,))
-    # the deploy goes ahead without the check; the same broken helper cannot clear
-    # the marker afterwards, and that is reported as an unsuccessful outcome
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "WARNING: Fly in-flight check unavailable; deploying without it." in result.stdout
-    assert "the Fly deploy drain marker could not be cleared" in result.stdout
-    assert "git merge --ff-only origin/main" in calls
-    assert calls.count("launchctl kickstart -k") == 3
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "DEFERRED: Fly queue state unknown" in result.stdout
+    assert "merge --ff-only" not in calls
+    assert "kickstart" not in calls
     assert FIXTURE_NONCE not in result.stdout + result.stderr
+
+
+def test_redeploy_defers_when_holder_cannot_start(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    result, calls = _run_redeploy(tmp_path, ledger,
+                                  extra_stubs=(("python3", "#!/bin/sh\nexit 1\n"),))
+    assert result.returncode == 0
+    assert "DEFERRED: Fly queue state unknown" in result.stdout
+    assert "merge --ff-only" not in calls
+    assert "kickstart" not in calls
 
 
 # --- the holder ends the deploy before it releases the lock ----------------

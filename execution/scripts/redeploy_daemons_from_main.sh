@@ -141,12 +141,10 @@ fi
 # operations, so a restart can still race a holder that dies between them.
 #   busy  -> the lock is held (admission or the reaper at work): defer.
 #   ok N  -> N live reservations or bounded waiters: defer if N > 0.
-#   anything else (the holder could not start or answer): fail OPEN and deploy,
-#   so a broken check still cannot stop fixes from deploying.
+#   anything else: queue state unknown; defer the restart.
 # Checked before the checkout is fast-forwarded, so a deferred run leaves the
 # checkout behind and the next scheduled run (StartInterval) retries.
 HOLDER_REPLY=""
-HOLDER_FAIL_OPEN=0
 if HOLDER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ateles-fly-hold.XXXXXX" 2>/dev/null)" \
    && mkfifo "$HOLDER_DIR/reply" 2>/dev/null; then
   python3 "$SCRIPT_DIR/fly_jobs_in_flight.py" --hold "$$" --target "$REMOTE" --ending-file "$HOLDER_DIR/ending" \
@@ -165,8 +163,12 @@ case "$HOLDER_REPLY" in
     if [ "${EXPIRED_WAITERS:-0}" -gt 0 ] 2>/dev/null; then
       log "WARNING: ${EXPIRED_WAITERS} queued Fly wait(s) passed the 30-minute deploy bound; proceeding with restart. Startup recovery must reset any task whose wait was lost."
     fi ;;  # keep the lock through the restarts
-  ok\ [1-9]*)
-    log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) running or queued; leaving deploy checkout and daemons unchanged until the next run."
+  ok\ *)
+    if [[ "$HOLDER_REPLY" =~ ^ok\ [1-9][0-9]*$ ]]; then
+      log "DEFERRED: ${HOLDER_REPLY#ok } Fly job(s) running or queued; leaving deploy checkout and daemons unchanged until the next run."
+    else
+      log "DEFERRED: Fly queue state unknown; leaving deploy checkout and daemons unchanged until the next run."
+    fi
     exit 0 ;;
   write-error)
     log "ERROR: could not write Fly deploy drain marker; leaving deploy checkout and daemons unchanged."
@@ -175,9 +177,8 @@ case "$HOLDER_REPLY" in
     log "ERROR: the Fly deploy drain marker cannot be read and so could not be cleared after a deploy; leaving deploy checkout and daemons unchanged."
     exit 1 ;;
   *)
-    log "WARNING: Fly in-flight check unavailable; deploying without it."
-    HOLDER_FAIL_OPEN=1
-    release_admission ;;
+    log "DEFERRED: Fly queue state unknown; leaving deploy checkout and daemons unchanged until the next run."
+    exit 0 ;;
 esac
 
 # Refuse to deploy if HEAD has diverged from origin/main (not a fast-forward).
@@ -227,9 +228,8 @@ fi
 # is what keeps Fly admission blocked; if it is gone (killed, or its lifetime
 # ended), a restart could orphan a job admitted since, so restart nothing more.
 # Best effort: the check and the kickstart are not atomic.
-# (Skipped in fail-open mode, where no holder ever started.)
 kickstart_in_domain() {
-  if [ "$HOLDER_FAIL_OPEN" -eq 0 ] && ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+  if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
     log "ERROR: Fly admission holder is gone; not restarting $2 or the rest."
     exit 1
   fi

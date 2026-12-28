@@ -2890,6 +2890,7 @@ async def recover_dropped_fly_waits(notifier: Notifier) -> None:
         if any(row["owner"] not in owners for row in waiters.values()):
             raise ValueError("queue owner record missing")
         candidates = []
+        uncertain = []
         for row in rows:
             task_id = row.get("entity_id") if isinstance(row, dict) else None
             snap = _record_snapshot(row)
@@ -2909,21 +2910,21 @@ async def recover_dropped_fly_waits(notifier: Notifier) -> None:
             if "\n" in tail and not notes.rsplit("\n", 1)[-1].endswith(_QUEUED_FLY_LOST_NOTE):
                 continue
             provider = queued[-1].group(1).lower()
+            if any(entry.get("task_id") == task_id for entry in doc["in_flight"].values()):
+                continue
             task_waiters = [(run_id, waiter) for run_id, waiter in waiters.items()
                             if waiter["task_id"] == task_id]
             if any(not fly_runner.owner_provably_dead(owners[waiter["owner"]])
                    for _, waiter in task_waiters):
-                continue
-            if any(entry.get("task_id") == task_id for entry in doc["in_flight"].values()):
+                uncertain.append(task_id)
                 continue
             candidates.append((task_id, snap, provider))
-        if not candidates:
-            return
-        machines = await fly_machine_status.collect(
-            tuple(sorted({provider for _, _, provider in candidates})))
-        fly_machine_status._check_envelope(machines)
-        if not machines["complete"]:
-            raise ValueError("incomplete Fly machine read")
+        if candidates:
+            machines = await fly_machine_status.collect(
+                tuple(sorted({provider for _, _, provider in candidates})))
+            fly_machine_status._check_envelope(machines)
+            if not machines["complete"]:
+                raise ValueError("incomplete Fly machine read")
     except Exception as exc:  # noqa: BLE001 — no partial read proves a lost wait
         log.error("[%s] Fly queued wait recovery unknown (%s)", DAEMON_NAME,
                   type(exc).__name__)
@@ -2934,7 +2935,6 @@ async def recover_dropped_fly_waits(notifier: Notifier) -> None:
         return
 
     recovered = []
-    uncertain = []
     for task_id, snap, provider in candidates:
         provider_machines = [row for row in machines["machines"]
                              if row["provider"] == provider]

@@ -7,12 +7,13 @@ job: nothing is left to read its result and the task stays ``executing``.
 
 Exit 0 and print the count when at least one ``in_flight`` reservation is live
 (its ``deadline`` plus ``SETTLE_GRACE_SECONDS`` is ahead) or a ``queue_waiters``
-entry is within its 30-minute deploy bound; exit 1 otherwise.
+entry is within its 30-minute deploy bound; exit 1 if none count, or exit 2
+and print ``unknown`` if the queue state cannot be read.
 
 ``--hold`` is the form the redeploy script uses. It takes the Fly runner's own
 admission lock (``<ledger>.admission.lock``, the exclusive ``flock`` that
 ``FlyExecutor._admission`` takes before any reservation), counts while holding
-it, prints ONE line (``ok <count>`` or ``busy``), and keeps the lock until it
+it, prints ONE line (``ok <count>``, ``busy``, or ``unknown``), and keeps the lock until it
 is sent SIGTERM, its parent dies, or ``HOLD_LIMIT_SECONDS`` passes. While it
 holds the lock no launch can reserve, so the count stays true from the check
 to the restart. The lock dies with the holder process.
@@ -30,10 +31,9 @@ only while that process is still its parent.
 
 Prints only the count, never ledger contents: entries hold internal tokens.
 
-Fails OPEN. A missing or unreadable ledger, or an entry with no readable
-deadline, does not defer: this check protects a running job, and a broken
-check must never stop fixes from deploying. An entry past its deadline plus
-the grace does not defer either, so a stuck entry cannot hold deploys forever.
+An unreadable ledger or malformed queue state reports unknown and defers the
+restart. An entry with no readable reservation deadline is skipped; an entry
+past its deadline plus the grace does not defer either.
 
 Standard library only, so the redeploy script can run it with any python3;
 the ledger path is resolved the same way as ``FlyConfig.from_env`` in
@@ -85,6 +85,10 @@ PARENT_TERM_WAIT_SECONDS = 30.0
 KICKSTART_SETTLE_SECONDS = 5.0
 
 _POLL_SECONDS = 0.05
+
+
+class QueueStateUnknown(Exception):
+    """The ledger cannot establish whether a restart is safe."""
 
 
 def ledger_path(env: dict | None = None) -> Path:
@@ -234,7 +238,7 @@ def _live(entry: object, now: float) -> bool:
 
 
 def count_in_flight(path: Path, now: float) -> int:
-    """Live reservations and queued waiters; 0 on an unreadable ledger.
+    """Live reservations and queued waiters; raise on unknown queue state.
 
     A queued waiter belongs to the dispatcher process too. The deploy must
     wait for it just as it waits for a running reservation. Old waiters cease
@@ -243,21 +247,46 @@ def count_in_flight(path: Path, now: float) -> int:
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        entries = data.get("in_flight")
-        waiters = data.get("queue_waiters", {})
-    except Exception:  # noqa: BLE001 - fail open: a broken check never blocks deploys
-        return 0
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise QueueStateUnknown("ledger unreadable") from exc
+    if not isinstance(data, dict):
+        raise QueueStateUnknown("ledger malformed")
+    entries = data.get("in_flight")
+    waiters = data.get("queue_waiters", {})
     if not isinstance(entries, dict):
-        return 0
+        raise QueueStateUnknown("reservation map malformed")
     running = sum(1 for entry in entries.values() if _live(entry, now))
     if not isinstance(waiters, dict):
-        return running
-    queued = sum(1 for row in waiters.values()
-                 if isinstance(row, dict)
-                 and isinstance(row.get("entered_at"), (int, float))
-                 and not isinstance(row["entered_at"], bool)
-                 and math.isfinite(row["entered_at"])
-                 and 0 <= now - row["entered_at"] < 30 * 60)
+        raise QueueStateUnknown("waiter map malformed")
+    queued = 0
+    for key, row in waiters.items():
+        if (not isinstance(key, str) or not key or not isinstance(row, dict)
+                or not {"provider", "task_id", "owner", "entered_at", "updated_at"} <= row.keys()
+                or row.keys() - {"provider", "task_id", "owner", "entered_at", "updated_at", "review"}
+                or row["provider"] not in ("claude", "codex", "cursor")
+                or not isinstance(row["task_id"], str)
+                or not isinstance(row["owner"], str)
+                or ("review" in row and not isinstance(row["review"], bool))):
+            raise QueueStateUnknown("waiter row malformed")
+        entered_at = row.get("entered_at")
+        if isinstance(entered_at, bool) or not isinstance(entered_at, (int, float)):
+            raise QueueStateUnknown("waiter timestamp malformed")
+        try:
+            value = float(entered_at)
+        except (OverflowError, ValueError) as exc:
+            raise QueueStateUnknown("waiter timestamp malformed") from exc
+        if not math.isfinite(value) or value > now:
+            raise QueueStateUnknown("waiter timestamp malformed")
+        updated_at = row["updated_at"]
+        if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+            raise QueueStateUnknown("waiter timestamp malformed")
+        try:
+            updated_value = float(updated_at)
+        except (OverflowError, ValueError) as exc:
+            raise QueueStateUnknown("waiter timestamp malformed") from exc
+        if not math.isfinite(updated_value) or not value <= updated_value <= now:
+            raise QueueStateUnknown("waiter timestamp malformed")
+        queued += now - value < 30 * 60
     return running + queued
 
 
@@ -362,7 +391,11 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
                 print("busy", flush=True)
                 return 0
             time.sleep(_POLL_SECONDS)
-    count = count_in_flight(ledger, time.time())
+    try:
+        count = count_in_flight(ledger, time.time())
+    except QueueStateUnknown:
+        print("unknown", flush=True)
+        return 1
     if count > 0 and target is not None:
         try:
             _write_drain_locked(ledger, target)
@@ -414,7 +447,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.hold is not None:
         return hold(args.hold, wait=args.wait, ending_file=args.ending_file,
                     target=args.target)
-    count = count_in_flight(ledger_path(), time.time())
+    try:
+        count = count_in_flight(ledger_path(), time.time())
+    except QueueStateUnknown:
+        print("unknown")
+        return 2
     if count > 0:
         print(count)
         return 0

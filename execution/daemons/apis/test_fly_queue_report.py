@@ -845,6 +845,120 @@ def test_restart_leaves_live_waiter_alone(monkeypatch, tmp_path):
     notices = Notices()
     asyncio.run(apis.recover_dropped_fly_waits(notices))
     assert state["status"] == "executing"
+    assert len(notices.messages) == 1
+    assert "could not confirm: " + TASK in notices.messages[0]
+
+
+def _recovery_case(monkeypatch, tmp_path, *, state=None, rows=None, document=None,
+                   complete=True, machine_rows=None, missing_ledger=False):
+    state = state or {"version": 1, "status": "executing", "run_id": "",
+                      "notes": "queued for codex: position 1; wait limit 17:15"}
+    before = dict(state)
+    writes = []
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "_conditional_recovery_write",
+                        lambda *a, **k: writes.append((a, k)))
+    monkeypatch.setattr(apis, "query_all_entities", lambda *a, **k: rows if rows is not None else [
+        {"entity_id": TASK, "snapshot": dict(state)}])
+    path = tmp_path / "ledger.json"
+    if not missing_ledger:
+        path.touch()
+
+    class Ledger:
+        def __init__(self, _):
+            self.path = path
+
+        def snapshot(self):
+            return document if document is not None else {
+                "owners": {}, "queue_waiters": {}, "in_flight": {}}
+
+    monkeypatch.setattr(apis.fly_runner, "FlyLedger", Ledger)
+    monkeypatch.setattr(apis.fly_runner.FlyConfig, "from_env",
+                        lambda: SimpleNamespace(ledger_path=path))
+
+    async def collect(_):
+        return apis.fly_machine_status._envelope(
+            machine_rows if machine_rows is not None else [
+                apis.fly_machine_status._placed(
+                    apis.fly_machine_status._with_queue(
+                        fly_runner.status_row("codex", "stopped", False, False)),
+                    "machine", None, 0, 1)], []) | {"complete": complete}
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", collect)
+    notices = Notices()
+    asyncio.run(apis.recover_dropped_fly_waits(notices))
+    assert state == before
+    assert writes == []
+    return notices
+
+
+@pytest.mark.parametrize("case", ["missing_ledger", "non_list_inventory",
+                                  "bad_task_id", "bad_notes", "missing_owner",
+                                  "incomplete_machines"])
+def test_recovery_read_failure_is_unknown_without_writes(monkeypatch, tmp_path, case):
+    state = {"version": 1, "status": "executing", "run_id": "",
+             "notes": "queued for codex: position 1"}
+    options = {"state": state}
+    if case == "missing_ledger":
+        options["missing_ledger"] = True
+    elif case == "non_list_inventory":
+        options["rows"] = "incomplete"
+    elif case == "bad_task_id":
+        options["rows"] = [{"entity_id": 123, "snapshot": dict(state)}]
+    elif case == "bad_notes":
+        state["notes"] = 123
+    elif case == "missing_owner":
+        options["document"] = {"owners": {}, "queue_waiters": {RUN: {
+            "owner": "missing", "task_id": TASK}}, "in_flight": {}}
+    else:
+        options["complete"] = False
+    notices = _recovery_case(monkeypatch, tmp_path, **options)
+    assert len(notices.messages) == 1
+    assert notices.send_kwargs[0]["priority"] == apis.Priority.BLOCKER
+    assert notices.send_kwargs[0]["dedupe_key"] == "fly-queue-recovery:unknown"
+
+
+@pytest.mark.parametrize("machine_state,marker,config,run_id,job_run_id", [
+    ("running", False, False, None, None),
+    ("stopped", True, False, None, None),
+    ("stopped", False, None, None, None),
+    ("stopped", False, False, RUN, None),
+    ("stopped", False, False, None, RUN),
+])
+def test_recovery_uncertain_machine_does_not_reset(monkeypatch, tmp_path,
+                                                   machine_state, marker, config,
+                                                   run_id, job_run_id):
+    machine = apis.fly_machine_status._placed(
+        apis.fly_machine_status._with_queue(
+            fly_runner.status_row("codex", machine_state, marker, config),
+            run_id), "machine", job_run_id, 0, 1)
+    notices = _recovery_case(monkeypatch, tmp_path, machine_rows=[machine])
+    assert len(notices.messages) == 1
+    assert "could not confirm: " + TASK in notices.messages[0]
+
+
+def test_recovery_no_machine_rows_is_uncertain(monkeypatch, tmp_path):
+    other_provider = apis.fly_machine_status._placed(
+        apis.fly_machine_status._with_queue(
+            fly_runner.status_row("claude", "stopped", False, False)),
+        "machine", None, 0, 1)
+    notices = _recovery_case(monkeypatch, tmp_path, machine_rows=[other_provider])
+    assert "could not confirm: " + TASK in notices.messages[0]
+
+
+@pytest.mark.parametrize("case", ["in_flight", "run_id", "trailing_note"])
+def test_recovery_skips_task_with_active_evidence(monkeypatch, tmp_path, case):
+    state = {"version": 1, "status": "executing", "run_id": "",
+             "notes": "queued for codex: position 1; wait limit 17:15"}
+    document = {"owners": {}, "queue_waiters": {}, "in_flight": {}}
+    if case == "in_flight":
+        document["in_flight"] = {RUN: {"task_id": TASK}}
+    elif case == "run_id":
+        state["run_id"] = RUN
+    else:
+        state["notes"] += "\nlater line"
+    notices = _recovery_case(monkeypatch, tmp_path, state=state, document=document)
     assert notices.messages == []
 
 
