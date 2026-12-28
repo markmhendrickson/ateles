@@ -1286,6 +1286,17 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
             if not isinstance(prior, dict) or not isinstance(prior.get("branch"), (str, type(None))):
                 return None
         if action == "settle_delivery_receipt":
+            # A settlement line is validated in full: a truncated or malformed
+            # one makes the whole file unknown, like any other bad line.
+            if (line.get("stage") not in ("settling", "settled")
+                    or not isinstance(line.get("status"), str)
+                    or not isinstance(line.get("run_id"), str)
+                    or not isinstance(line.get("branch"), str)
+                    or not isinstance(line.get("source_task"), str)
+                    or not isinstance(line.get("at"), str)
+                    or isinstance(line.get("recorded_at"), bool)
+                    or not isinstance(line.get("recorded_at"), (int, float))):
+                return None
             continue
         if line.get("kind") == "lens":
             continue

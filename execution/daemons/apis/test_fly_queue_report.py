@@ -158,6 +158,39 @@ def test_startup_settles_dead_waiter_task_and_empty_launching_receipt(monkeypatc
     assert "settle_delivery_receipt" in (tmp_path / "ledger.json.audit.jsonl").read_text()
 
 
+def test_startup_receipt_ledger_write_failure_keeps_launching_receipt_and_logs_uncertain(
+    monkeypatch, tmp_path, caplog
+):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
+    audit = tmp_path / "ledger.json.audit.jsonl"
+    real_save = ledger._save
+
+    def failing_replacement(data):
+        # the audit intent is already on disk when the replacement is saved
+        if audit.exists() and '"stage": "settling"' in audit.read_text():
+            raise OSError("ledger write failed")
+        return real_save(data)
+
+    monkeypatch.setattr(ledger, "_save", failing_replacement)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, {"status": "executing", "notes": "", "version": 1})
+    with caplog.at_level("ERROR"):
+        counts = asyncio.run(apis.settle_orphaned_fly_startup())
+    assert counts == {"tasks": 0, "receipts": 0}
+    assert ledger.delivery_receipts()[key]["status"] == "launching"
+    text = audit.read_text()
+    assert '"stage": "settling"' in text and '"stage": "settled"' not in text
+    assert any("receipt" in m and "uncertain (OSError)" in m for m in caplog.messages)
+
+
 def test_startup_leaves_live_owner_and_launched_receipt_untouched(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
