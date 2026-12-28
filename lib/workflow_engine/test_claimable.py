@@ -107,7 +107,7 @@ def test_unmet_peer_does_not_open_but_ready_peer_does():
         ("preconditions", "bad", ["qa"], [("legal", "precondition unreadable: legal")]),
         ("preconditions", {"legal": []}, ["qa"], [("legal", "precondition unreadable: legal")]),
         ("preconditions", {"legal": None}, ["qa"], [("legal", "precondition unreadable: legal")]),
-        ("gate_status", 7, [], []),
+        ("gate_status", 7, [], []),  # vocab-ok: live record field the daemons still read until the migration retires it
         ("owner_agent", 7, [], []),
         ("phase", "5", [], []),
         ("precondition", [], [], []),
@@ -124,7 +124,7 @@ def test_malformed_step_inputs_respect_parallel_peer_boundary(
     current_task = task(*done)
     if malformed_field == "preconditions":
         preconditions = malformed_value
-    elif malformed_field == "gate_status":
+    elif malformed_field == "gate_status":  # vocab-ok: live record field the daemons still read until the migration retires it
         current_task["gate_status"]["legal"] = malformed_value  # vocab-ok: live record field/type the daemons still read until the migration retires it
         preconditions = {"legal": True}
     else:
