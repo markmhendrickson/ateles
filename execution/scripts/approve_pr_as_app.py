@@ -139,9 +139,11 @@ conclusion always blocks. See `_unscheduled_non_required_reason`.
 
 Three-round cap (operator ruling 2026-10-27, `review_rounds`): a repair unit
 not merged after three build, review and correct rounds is split or cut in scope
-before another round runs. The cap counts distinct reviewed heads across the PR
-and any declared ``Replaces: #N`` ancestry, from posted lens verdicts only. A
-dispatched panel that posted no verdict is not counted. Missing or
+before another round runs. The cap counts review episodes the way ``round_status``
+does, across the PR and any ``Replaces #N`` ancestry, from posted lens verdicts
+only. A replacement whose body states its cut (a column-zero ``Cut:`` or ``Split:``
+line naming the smaller scope) starts its own count; one that does not inherits the
+replaced PR's rounds. A dispatched panel that posted no verdict is not counted. Missing or
 malformed verdict timestamps, or timestamp ties without usable comment ids,
 still refuse approval because verdict order is unknown. A
 fourth round is refused unless the repository's human owner matches the default
@@ -542,8 +544,12 @@ async def dispatched_rounds(client: httpx.AsyncClient, repo: str, pr: int,
             previous = review_rounds.replaces_pr(body)
         except ValueError as exc:
             raise ValueError(f"PR #{number} has an ambiguous replacement link") from exc
-        if previous is None:
-            break
+        try:
+            cut = review_rounds.states_cut(body)
+        except ValueError as exc:
+            raise ValueError(f"PR #{number} body is unreadable") from exc
+        if previous is None or cut:
+            break  # no replaced PR, or a stated cut: this PR starts its own count
         number = previous
         data = await _fetch_pr(client, repo, number)
         thread = await _fetch_issue_comments(client, repo, number)

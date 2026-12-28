@@ -29,11 +29,17 @@ ROUND_CAP = 3
 CAP_REACHED = "round cap reached: split or cut scope"
 OVERRIDE_COMMAND = "/override-round-cap"
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
-_REPLACES = re.compile(r"Replaces: #([1-9][0-9]*)\Z")
+_REPLACES = re.compile(r"Replaces:?\s+#([1-9][0-9]*)\b", re.IGNORECASE)
+_CUT = re.compile(r"(?:Cut|Split):[ \t]+(\S.{18,}\S)\Z", re.IGNORECASE)
 
 
 def replaces_pr(body: str) -> int | None:
-    """The single explicit replacement PR; reject unreadable declarations."""
+    """The single replaced PR a body names; reject unreadable declarations.
+
+    A line that starts with "Replaces" names the PR, with or without a colon
+    ("Replaces: #7" or "Replaces #7, which used its three review rounds"). Any
+    other line starting with "Replaces", or a second such line, is ambiguous.
+    """
     if not isinstance(body, str):
         raise ValueError("PR body is unreadable")
     numbers: list[int] = []
@@ -41,11 +47,23 @@ def replaces_pr(body: str) -> int | None:
         stripped = line.strip()
         if not re.match(r"Replaces\b", stripped, re.IGNORECASE):
             continue
-        match = _REPLACES.fullmatch(stripped)
+        match = _REPLACES.match(stripped)
         if match is None or numbers:
             raise ValueError("ambiguous replacement link")
         numbers.append(int(match.group(1)))
     return numbers[0] if numbers else None
+
+
+def states_cut(body: str) -> bool:
+    """Whether the body states the cut or split that lets another round run.
+
+    A line at column zero that starts "Cut:" or "Split:" and names the smaller
+    scope in at least 20 characters. A replacement that states its cut starts its
+    own count; one that does not inherits the replaced PR's rounds.
+    """
+    if not isinstance(body, str):
+        raise ValueError("PR body is unreadable")
+    return any(_CUT.fullmatch(line.rstrip()) for line in body.splitlines())
 
 
 @dataclass(frozen=True)
@@ -54,6 +72,7 @@ class DispatchRoundStatus:
     round_number: int
     cap: int = ROUND_CAP
     candidate_head: str = ""
+    per_pr: tuple[tuple[int, int], ...] = ()
 
     @property
     def refused(self) -> bool:
@@ -61,7 +80,9 @@ class DispatchRoundStatus:
 
     def describe(self) -> str:
         lines = [f"review rounds: round {self.round_number} of {self.cap}",
-                 "  heads counted: " + ", ".join(self.heads)]
+                 "  heads reviewed: " + ", ".join(self.heads)]
+        if len(self.per_pr) > 1:
+            lines.append("  rounds by PR: " + ", ".join(f"#{n}: {c}" for n, c in self.per_pr))
         if self.candidate_head:
             lines.append(f"  candidate {self.candidate_head[:7]} awaiting lens verdicts")
         if self.refused:
@@ -69,34 +90,59 @@ class DispatchRoundStatus:
         return "\n".join(lines)
 
 
+def _last_posted_head(records: dict[str, list]) -> str:
+    ordered, _ = order_lens_records(rec for recs in records.values() for rec in recs)
+    heads = [(getattr(rec, "head", "") or "").lower() for rec in ordered]
+    heads = [head for head in heads if head]
+    return heads[-1] if heads else ""
+
+
 def dispatched_round_status(records_by_pr: dict[int, dict[str, list]],
                             pr_order: list[int], current_head: str) -> DispatchRoundStatus:
-    """One round per distinct reviewed head across a replacement chain.
+    """Review rounds for a PR and the PRs whose rounds it inherits.
 
-    Only posted verdicts count: a panel that was dispatched but never posted a
-    verdict is not a round. The unreviewed current head is a candidate round, so
-    approval refuses round four.
+    ``pr_order`` runs from the oldest inherited PR to the current one; the caller
+    stops the walk at a PR that states its cut. Each PR counts its own episodes the
+    way ``round_status`` does, so the same history gives the same number here and
+    there. Only posted verdicts count: a panel that was dispatched but never
+    posted one is not a round. The unreviewed current head is a candidate round,
+    so approval refuses round four. An order that cannot be established fails
+    closed.
     """
-    heads: list[str] = []
-    posted_heads: set[str] = set()
-    for number in pr_order:
-        posted = {getattr(record, "head", "").lower()
-                  for records in records_by_pr.get(number, {}).values()
-                  for record in records}
-        posted_heads.update(posted)
-        for head in sorted(posted):
-            if not re.fullmatch(r"[0-9a-f]{40}", head):
-                raise ValueError(f"review head is malformed for PR #{number}")
-            if head not in heads:
-                heads.append(head)
     current = current_head.lower()
     if not re.fullmatch(r"[0-9a-f]{40}", current):
         raise ValueError("current review head is malformed")
+    heads: list[str] = []
+    posted_heads: set[str] = set()
+    per_pr: list[tuple[int, int]] = []
+    for position, number in enumerate(pr_order):
+        records = records_by_pr.get(number, {})
+        for recs in records.values():
+            for record in recs:
+                head = (getattr(record, "head", "") or "").lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", head):
+                    raise ValueError(f"review head is malformed for PR #{number}")
+                posted_heads.add(head)
+                if head not in heads:
+                    heads.append(head)
+        is_current = position == len(pr_order) - 1
+        if is_current:
+            status = round_status(records, current)
+        else:
+            last = _last_posted_head(records)
+            status = round_status(records, last) if last else None
+        # The current PR's unknown order is reported and overridable by the caller
+        # through its own round_status; an inherited PR's cannot be, so it refuses.
+        if status is not None and status.indeterminate_head and not is_current:
+            raise ValueError(f"review order of PR #{number} cannot be established")
+        per_pr.append((number, status.round_number if status is not None and
+                       (status.rounds or is_current) else 0))
     candidate = current not in heads
     if candidate:
         heads.append(current)
-    return DispatchRoundStatus(tuple(heads), len(heads),
-                               candidate_head=current if current not in posted_heads else "")
+    return DispatchRoundStatus(tuple(heads), sum(count for _, count in per_pr),
+                               candidate_head=current if current not in posted_heads else "",
+                               per_pr=tuple(per_pr))
 
 
 def _verdict_time(value: object, now: datetime) -> datetime | None:

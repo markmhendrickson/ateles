@@ -5021,6 +5021,28 @@ class TestRoundCap:
             object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset({SWARM_LOGIN}), HEAD)
         assert status.refused and status.round_number == 4
 
+    @pytest.mark.parametrize("body,counted", [
+        ("Replaces: #7", True),
+        ("Replaces #7, which used its three review rounds.", True),
+        ("Replaces #7, which used its three review rounds.\nCut: dropped the write half of the sweep", False),
+        ("Replaces: #7\nSplit: the payment half moves to its own pull request", False),
+    ])
+    async def test_a_stated_cut_starts_its_own_count(self, monkeypatch, body, counted):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return _cap_round_comments(ROUND_HEADS[:3])
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": body}, [], frozenset({SWARM_LOGIN}), HEAD)
+        assert status.refused is counted
+        assert status.round_number == (4 if counted else 1)
+
     @pytest.mark.parametrize("body", [
         "Replaces: #7\nReplaces: later",
         "Replaces: #7\nReplaces: #8",
@@ -5045,6 +5067,41 @@ class TestRoundCap:
         with pytest.raises(ValueError, match="body is unreadable|ambiguous replacement link"):
             await target.dispatched_rounds(
                 object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
+
+    async def test_a_replacement_cycle_is_refused(self, monkeypatch):
+        async def former_pr(client, repo, number):
+            return {"body": f"Replaces: #{PR}"}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset(), HEAD)
+
+    async def test_a_chain_of_twenty_one_replacements_is_refused(self, monkeypatch):
+        async def former_pr(client, repo, number):
+            return {"body": f"Replaces: #{number + 1}"}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": "Replaces: #7000"}, [], frozenset(), HEAD)
+
+    async def test_run_refuses_when_the_replacement_chain_is_unreadable(self, monkeypatch, capsys):
+        async def broken(*args, **kwargs):
+            raise ValueError("replacement PR chain cycles or exceeds 20 links")
+
+        monkeypatch.setattr(target, "dispatched_rounds", broken)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert "review round count unknown: replacement PR chain cycles" in capsys.readouterr().out
 
     async def test_new_verdict_changes_pre_submission_round_count(self, monkeypatch, capsys):
         async def inline(call, *args):
@@ -5122,7 +5179,7 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         assert code == 0
 
-    async def test_many_clear_reviewed_heads_reach_cap_by_distinct_head(self, monkeypatch, capsys):
+    async def test_many_clear_reviewed_heads_stay_in_one_round_as_on_main(self, monkeypatch, capsys):
         heads = [f"{i:040x}" for i in range(1, 21)]
         comments = _cap_round_comments(heads[:1])
         for i, head in enumerate(heads[1:], 1):
@@ -5131,8 +5188,8 @@ class TestRoundCap:
                     _lens_comment_body(lens, target.LENS_AGENTS[lens], head=head)))
         comments += _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
-        assert code == 1 and client.posted == []
-        assert "round 21 of 3" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "round 2 of 3" in out and "round cap reached" not in out
 
     @pytest.mark.parametrize("bad_time", [
         "", None, "   ", "not ISO", "2026-11-17T00:00:00", "2026-02-30T00:00:00Z", 123,
@@ -5170,14 +5227,15 @@ class TestRoundCap:
         assert "round 4 of 3" in out
         assert all(head[:7] in out for head in (*ROUND_HEADS, HEAD))
 
-    async def test_all_clear_history_still_counts_distinct_heads(self, monkeypatch):
+    async def test_all_clear_heads_are_one_round_not_one_per_head(self, monkeypatch, capsys):
         comments = _all_clear_comments(ALL_FOUR)
         for i, head in enumerate(ROUND_HEADS):
             comments.append(_comment(1100 + i, _lens_comment_body("pm", target.LENS_AGENTS["pm"], head=head)))
         code, client = await self._run(monkeypatch, comments)
-        assert code == 1 and client.posted == []
+        assert code == 0 and len(client.posted) == 1
+        assert "round 1 of 3" in capsys.readouterr().out
 
-    async def test_revisited_blocking_head_counts_once_per_distinct_head(self, monkeypatch, capsys):
+    async def test_revisited_blocking_head_starts_a_new_round_each_time(self, monkeypatch, capsys):
         h1, h2, h3 = ROUND_HEADS
         sequence = [(h1, "REQUEST_CHANGES"), (h2, "SIGNED_OFF"),
                     (h1, "REQUEST_CHANGES"), (h3, "REQUEST_CHANGES")]
@@ -5188,7 +5246,7 @@ class TestRoundCap:
         ] + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
         assert code == 1 and client.posted == []
-        assert "round 4 of 3" in capsys.readouterr().out
+        assert "round 5 of 3" in capsys.readouterr().out
 
     async def test_equal_timestamp_missing_comment_id_refuses_even_with_clear_current_head(
         self, monkeypatch, capsys
