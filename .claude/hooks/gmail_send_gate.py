@@ -55,10 +55,11 @@ A script can hold such a call too, so a command that names one needs the same pr
 of the command that is the path of an existing script counts, whatever the command does with it:
 how a shell reaches a file is not followed. A script counts when its text mentions Gmail together
 with a send, or an update or deletion of a draft, or when it names the override. One prefix covers
-one script. A script that git tracks is reviewed code and does not count.
+one script. A script that is the same as on the repository's main branch is reviewed code and does not
+count. One that was changed or only added since does.
 
-Not seen: a path the command builds while it runs (a loop variable, a glob), a script that starts
-another one, a script the same command writes first, a file with another ending than a script's,
+Not seen: a path the command builds while it runs (a loop variable, a glob), a script found by its
+name alone through PATH, a script that starts another one, a script the same command writes first, a file with another ending than a script's,
 and a file over 1 MB.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
@@ -128,7 +129,7 @@ SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 # adversarial pass caught it (see test_gmail_send_gate.py). Do not add an
 # executor here.
 TEXT_BEARING_LEADERS = re.compile(
-    r"^(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg|"
+    r"^(?:git\s+(?:commit|tag|notes|add|status|diff|show|log|blame)|echo|printf|grep|rg|"
     r"gh\s+(?:pr|issue|release))(?=\s|$)"
 )
 
@@ -151,10 +152,13 @@ NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
 
 # The words of a command that can be a path, and what the command itself says about folders and names.
-PATH_WORD = re.compile(r"""(?:\$\{\w+\}|[^\s'"`;|&<>(){}=,])+""")
-QUOTED = re.compile(r""""([^"]+)"|'([^']+)'""")
-FOLDER = re.compile(r"""(?<![\w-])(?:cd|pushd|-C)\s+["']?([^\s"';|&)]+)""")
-ASSIGNED = re.compile(r"""(?<![\w$-])([A-Za-z_]\w*)=["']?([^\s"';|&()]+)""")
+PLAIN = r"""\\.|\$\{\w+\}|[^\s'"`;|&<>(){}=,\\]"""
+QUOTED = r""""(?:\\.|[^"\\])*"|'[^']*'"""
+SHELL_WORD = rf"(?:{QUOTED}|{PLAIN})+"  # with its quotes, as in "in out"/mail.py
+WORD_FORMS = [re.compile(form) for form in (SHELL_WORD, rf"(?:{PLAIN})+", r'"[^"]*"', "'[^']*'")]
+FOLDER = re.compile(rf"(?<![\w-])(?:cd|pushd|-C)\s+({SHELL_WORD})")
+ASSIGNED = re.compile(rf"(?<![\w$-])([A-Za-z_]\w*)=({SHELL_WORD})")
+QUOTE_OR_ESCAPE = re.compile(r"""\\(.)|["']""")
 NAME_USED = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
 SCRIPT_ENDINGS = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
@@ -249,18 +253,28 @@ def _runs_from(text: str, opened: bool) -> int:
     return -1
 
 
-def _tracked(path: str) -> bool:
-    """Whether git tracks the file. No answer counts as no."""
+def _reviewed(path: str) -> bool:
+    """Whether the file is the same as on main, where this branch left it. No answer counts as no."""
     folder, name = os.path.split(os.path.realpath(path))
+
+    def git(*words):
+        return subprocess.run(["git", "-C", folder, *words], capture_output=True, text=True, timeout=5,
+                              check=True).stdout.strip()
+
     try:
-        return not subprocess.run(["git", "-C", folder, "ls-files", "--error-unmatch", "--", name],
-                                  capture_output=True, timeout=5).returncode
+        base = git("merge-base", "HEAD", "origin/main")
+        return git("rev-parse", f"{base}:./{name}") == git("hash-object", "--", name)
     except (OSError, subprocess.SubprocessError):
         return False
 
 
+def _bare(word: str) -> str:
+    """The word as the shell passes it on, without its quotes and escapes."""
+    return QUOTE_OR_ESCAPE.sub(lambda m: m[1] or "", word)
+
+
 def _is_mail_script(path: str) -> bool:
-    """Whether this is a script git does not track whose text can send mail or change a draft."""
+    """Whether this is a script, other than a reviewed one, whose text can send mail or change a draft."""
     ending = path.endswith(SCRIPT_ENDINGS)
     if not ending and "." in os.path.basename(path):
         return False
@@ -275,19 +289,20 @@ def _is_mail_script(path: str) -> bool:
         return False
     call = "gmail" in text.lower() and (
         SCRIPT_CALL.search(text) or DRAFT_ROUTE.search(text) and ROUTE_WRITE.search(text))
-    return bool(call or OVERRIDE_ENV in text) and not _tracked(path)
+    return bool(call or OVERRIDE_ENV in text) and not _reviewed(path)
 
 
 class _Scripts:
     """The mail scripts that parts of one command name."""
 
     def __init__(self, command: str, cwd: str):
-        self.values = {**os.environ, **dict(ASSIGNED.findall(command))}
+        self.values = {**os.environ, **{name: _bare(word) for name, word in ASSIGNED.findall(command)}}
         self.folders = [cwd]
         for folder in FOLDER.findall(command):
-            folder = os.path.join(self.folders[-1], self._path(folder))
+            folder = os.path.normpath(os.path.join(self.folders[-1], self._path(_bare(folder))))
             if folder not in self.folders:
                 self.folders.append(folder)
+        self.real = {folder for folder in self.folders if os.path.isdir(folder)}
         self.known = {}
 
     def _path(self, word: str) -> str:
@@ -295,11 +310,10 @@ class _Scripts:
 
     def named_in(self, segment: str) -> list:
         found = set()
-        quoted = (one or other for one, other in QUOTED.findall(segment))  # a path with spaces
-        for word in {*PATH_WORD.findall(segment), *quoted}:
-            if "." not in word and "/" not in word:
-                continue
+        for word in {_bare(word) for form in WORD_FORMS for word in form.findall(segment)}:
             for folder in self.folders:
+                if folder not in self.real and ".." not in word:
+                    continue
                 path = os.path.normpath(os.path.join(folder, self._path(word)))
                 if path not in self.known:
                     self.known[path] = _is_mail_script(path)

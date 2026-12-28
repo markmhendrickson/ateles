@@ -296,10 +296,15 @@ def test_every_way_to_name_the_script_counts(box):
                     "cat other.sh | sh", "timeout 60 nohup python3 mail.py &", "echo ok && python3 mail.py", "x=$(python3 mail.py)",
                     'python3 "in out/mail.py"', "python3 'in out/mail.py'", f"cd / && cd {box} && python3 mail.py",
                     f"T={box}; python3 $T/mail.py", f"T={box}\npython3 ${{T}}/mail.py", f'T="{box}"; python3 "$T/mail.py"',
-                    "python3 \\\n  mail.py", "python3 old.py", "echo `python3 mail.py`", "exec(open('mail.py').read())"):
+                    "python3 \\\n  mail.py", "python3 old.py", "echo `python3 mail.py`", "exec(open('mail.py').read())",
+                    "bash runs", "cat runs | sh", "python3 in\\ out/mail.py", f"python3 {box}/in\\ out/mail.py", "python3 ma\\il.py", 'python3 "in out"/mail.py',
+                    "python3 in' 'out/mail.py", 'python3 ma"il".py', f'T="{box}/in out"; python3 "$T/mail.py"', f"T='{box}/in out'; python3 \"$T\"/mail.py",
+                    f"T={box}/in\\ out; python3 \"$T/mail.py\"", 'bash -c "python3 mail.py"', "bash -c 'python3 \"in out/mail.py\"'", 'bash -c "python3 \'in out/mail.py\'"', "mkdir new && cd new && python3 ../mail.py"):
         assert _label(command, box) == "mail script", command
     for folder in (box, "/"):
-        for command in (f"cd {box}/reads.d/.. && python3 mail.py", f"cd {box.parent} && cd {box.name} && python3 mail.py", f"git -C {box} log mail.py"):
+        for command in (f"cd {box}/reads.d/.. && python3 mail.py", f"cd {box.parent} && cd {box.name} && python3 mail.py", f"git -C {box} bisect run mail.py",
+                        f'cd "{box}/in out"; python3 mail.py', f"cd '{box}/in out' && python3 mail.py", f"cd {box}/in\\ out && python3 mail.py",
+                        f'cd "{box}"/"in out" && python3 mail.py'):
             assert _label(command, folder) == "mail script", command
 
 
@@ -311,21 +316,41 @@ def test_the_home_folder_is_known(box, monkeypatch):
 
 def test_other_files_and_texts_are_left_alone(box):
     for command in ("python3 reads.py", "python3 queue.py", "cat notes.md", "cat ./plain", "python3 cache.py", "python3 missing.py", "python3 big.py",
-                    'echo "see mail.py"', "grep -n def mail.py", 'git commit -m "mail.py"', "python3 $UNKNOWN_NAME/mail.py",
+                    'echo "see mail.py"', "grep -n def mail.py", 'git commit -m "mail.py"', "git add mail.py", "git diff -- mail.py | head", "git status --short mail.py", "python3 $UNKNOWN_NAME/mail.py",
                     "ls", "", "python3 " + "a" * 5000 + ".py", "cat \0mail.py"):
         assert _label(command, box) is None, command
 
 
-def test_a_tracked_script_is_reviewed_code(box):
+def _git(box, *words):
+    subprocess.run(["git", "-C", str(box), "-c", "user.name=t", "-c", "user.email=t@t", *words], check=True, capture_output=True)
+
+
+def test_only_a_script_as_on_main_is_reviewed_code(box):
     assert _label("python3 mail.py", box)
-    subprocess.run(["git", "init", "-q", str(box)], check=True)
-    assert _label("python3 mail.py", box) == "mail script"  # in a checkout, but not tracked
-    subprocess.run(["git", "-C", str(box), "add", "mail.py"], check=True)
+    _git(box, "init", "-q")
+    _git(box, "add", "mail.py")
+    assert _label("python3 mail.py", box) == "mail script"  # added, not reviewed
+    _git(box, "commit", "-qm", "one", "--no-gpg-sign")
+    assert _label("python3 mail.py", box) == "mail script"  # committed, and there is no main to compare with
+    _git(box, "update-ref", "refs/remotes/origin/main", "HEAD")
     assert _label("python3 mail.py", box) is None
     assert _label("python3 other.sh", box) == "mail script"
     os.symlink(box / "other.sh", box / "mail2.py")
-    subprocess.run(["git", "-C", str(box), "add", "mail2.py"], check=True)
-    assert _label("python3 mail2.py", box) == "mail script"  # the link is tracked, what it runs is not
+    _git(box, "add", "mail2.py", "other.sh")
+    _git(box, "commit", "-qm", "two", "--no-gpg-sign")
+    for command in ("python3 mail2.py", "bash other.sh"):
+        assert _label(command, box) == "mail script", command  # on the branch only
+    (box / "mail.py").write_text(CALL_IN["client"])
+    _git(box, "commit", "-qam", "three", "--no-gpg-sign")
+    _git(box, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(box, "checkout", "-q", "--detach", "HEAD~1")
+    link = box.parent / f"{box.name}.py"
+    os.symlink(box / "mail.py", link)
+    for command in ("python3 mail.py", f"python3 {link}"):
+        assert _label(command, box) is None, command  # an older branch, and a link to a reviewed script
+    with open(box / "mail.py", "a") as file:
+        file.write("# changed\n")
+    assert _label("python3 mail.py", box) == "mail script"  # changed since the review
 
 
 def test_without_an_answer_from_git_a_script_counts(box, monkeypatch):
