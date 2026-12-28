@@ -11,7 +11,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +39,7 @@ _MAX_ROWS = 200
 _MAX_BYTES = 4_000_000
 _HOOK_SECONDS = 20
 _REPEAT_SECONDS = 4 * 60 * 60
+_DAYS_AHEAD = 3 * 365
 
 
 def visible(value: str) -> str:
@@ -133,6 +134,22 @@ def count_owned_tasks(owner: str, base: str, bearer: str, deadline: float,
     return _query(owner, base, bearer, deadline, filters, 1, 0)[1]
 
 
+def count_unreadable_later_dates(owner: str, base: str, bearer: str, deadline: float,
+                                 today: str) -> int:
+    """READY tasks whose due date sorts after today as text but is no calendar day ahead.
+
+    The server compares text, so "soon" or "2026-9-1" would pass as a later date.
+    """
+    first = date.fromisoformat(today)
+    days = [(first + timedelta(days=n)).isoformat() for n in range(1, _DAYS_AHEAD + 1)]
+    after, readable = (
+        _query(owner, base, bearer, deadline,
+               {"status": {"op": "in", "value": list(READY)}, "due_date": rule}, 1, 0)[1]
+        for rule in ({"op": "gt", "value": today}, {"op": "in", "value": days})
+    )
+    return after - readable
+
+
 def query_owned_tasks(owner: str, base: str, bearer: str, states: tuple[str, ...],
                       deadline: float, today: str | None = None) -> list[dict]:
     """Read bounded pages; a task changing between pages can be missed until the next stop."""
@@ -174,9 +191,14 @@ def _movable(row: dict, owner: str, states: tuple[str, ...], today: str) -> tupl
     why = "in progress"
     if states == READY:
         due = snapshot.get("due_date")
-        if (not isinstance(due, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due)
-                or due > today):
-            raise ValueError("task due date unreadable or differs from the filter")
+        try:
+            readable = date.fromisoformat(due).isoformat() == due
+        except (TypeError, ValueError):
+            readable = False
+        if not readable:
+            raise ValueError(f"the due date of {row['entity_id']} is not a day like {today}")
+        if due > today:
+            raise ValueError("task differs from the filter")
         why = f"due {due}"
     blocker = snapshot.get("blocked_reason")
     if blocker is not None and not isinstance(blocker, str):
@@ -329,10 +351,17 @@ def main() -> int:
                     f"{listed} of them have a status this gate knows. "
                     "Give the others a usual status, such as open, in_progress or done."
                 )
+            unreadable = count_unreadable_later_dates(owner, base, bearer, deadline, today)
+            if unreadable:
+                return _block(
+                    f"Owned task state is unknown: {abs(unreadable)} tasks of '{owner}' have a "
+                    f"due date that is not a day like {today}, or is over three years away. "
+                    "Correct the date or remove it."
+                )
             return 0
         except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
             detail = str(exc)
-            limit = detail if "limit" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
+            limit = detail if "limit" in detail or "due date" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
             return _block(
                 "Owned task state is unknown: task read could not be made "
                 "because " + limit + "."

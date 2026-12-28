@@ -36,7 +36,9 @@ def matches(row, filters):
         elif rule["op"] == "in":
             keep = value in rule["value"]
         elif rule["op"] == "lte":
-            keep = isinstance(value, str) and value <= rule["value"]
+            keep = value is not None and str(value) <= rule["value"]
+        elif rule["op"] == "gt":
+            keep = value is not None and str(value) > rule["value"]
         else:
             raise AssertionError(rule["op"])
         if not keep:
@@ -116,6 +118,28 @@ class TaskRules(GateCase):
                     else:
                         self.assert_allowed(rows)
             self.assert_allowed([task(status=status)])
+
+    def test_a_due_date_that_is_no_calendar_day_refuses_on_every_turn(self):
+        year = TODAY.year
+        for due in ("2026-02-30", "2025-13-01", "2026-1-5", f"{year - 1}1231", "01/01/2020", "", 7, "2026-01-05T09:00",
+                    "soon", "31/12/2020", f"{year}-9-1", f"{year}/01/01", f"{year}-99-99", f"{year + 1}-02-30",
+                    "\uff12\uff10\uff12\uff16-01-01", {"day": 1}, "9999-12-31"):
+            with self.subTest(due=due):
+                rows = [task("ent_held", blocked_reason="held"), task(status="open", due_date=due)]
+                for _ in range(2):
+                    self.assertIn("due date", self.assert_refused(UNKNOWN, rows))
+                self.assert_allowed([task(status="done", due_date=due)])
+
+    def test_a_recent_refusal_does_not_hide_an_unreadable_due_date(self):
+        self.assert_refused(MOVE, [task()])
+        self.assert_refused(UNKNOWN, [task(), task("ent_odd", status="open", due_date="soon")])
+
+    def test_later_days_up_to_the_horizon_allow(self):
+        for days in (1, 2, 366, gate._DAYS_AHEAD):
+            with self.subTest(days=days):
+                self.assert_allowed([task(status="open", due_date=(TODAY + timedelta(days=days)).isoformat())])
+        self.assert_refused(UNKNOWN, [task(status="open", due_date=(
+            TODAY + timedelta(days=gate._DAYS_AHEAD + 1)).isoformat())])
 
     def test_work_in_progress_refuses_whatever_its_due_date(self):
         for due in (None, "2099-01-01", "later"):
