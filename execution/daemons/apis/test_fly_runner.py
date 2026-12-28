@@ -1604,6 +1604,218 @@ def test_settle_by_run_id_settles_only_when_every_machine_is_gone(fly_env, monke
 # ── Login machines (Codex, Cursor) ────────────────────────────────────────────
 
 
+def test_deploy_drain_keeps_login_waiters_queued_until_cleared(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    jobs = [_job(), _job()]
+    jobs[1].role = sorted(fly_runner.LENS_REVIEW_ROLES)[0]
+    notes = []
+    for job in jobs:
+        job.queue_note = lambda line, version: notes.append(line) or "v2"
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+
+    async def go():
+        tasks = [asyncio.create_task(executor.run(job)) for job in jobs]
+        for _ in range(50):
+            if len(executor.ledger.queue_snapshot("claude", executor._clock())[0]) == 2:
+                break
+            await asyncio.sleep(0.05)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        order = [row["run_id"] for row in rows]
+        assert set(order) == {job.run_id for job in jobs}
+        await asyncio.sleep(0.1)
+        assert [row["run_id"] for row in executor.ledger.queue_snapshot(
+            "claude", executor._clock())[0]] == order
+        assert all(not task.done() for task in tasks)  # waiting, not refused
+        assert not fake.calls("POST", "/start")
+        assert any("waiting for a deploy to drain" in line for line in notes)
+        marker.unlink()
+        return await asyncio.wait_for(asyncio.gather(*tasks), 20)
+
+    assert all(result[0] == 0 for result in asyncio.run(go()))
+
+
+def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock() - 5401,
+                                  "target": "new-head"}))
+    assert asyncio.run(executor.run(_job()))[0] == 0
+    assert fake.calls("POST", "/start")
+
+
+def test_clear_drain_can_take_admission_lock_while_launch_waits(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    ledger = executor.config.ledger_path
+    marker = fly_runner.deploy_drain.drain_path(ledger)
+    first_free_login = fly_runner._first_free_login
+
+    async def activate_drain_after_login_handoff(*args, **kwargs):
+        login = await first_free_login(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        return login
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", activate_drain_after_login_handoff)
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep_while_drain_active(_seconds):
+        waiting.set()
+        await resume.wait()
+
+    executor._sleep = sleep_while_drain_active
+
+    async def go():
+        launch = asyncio.create_task(executor.run(_job()))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "active"
+            assert not launch.done() and not fake.calls("POST", "/start")
+            await asyncio.wait_for(
+                asyncio.to_thread(fly_runner.deploy_drain.clear_drain, ledger), 2)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "absent"
+        finally:
+            resume.set()
+        return await asyncio.wait_for(launch, 10)
+
+    assert asyncio.run(go())[0] == 0
+    assert fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("contents", ["{broken", "[]", '{"written_at": true, "target": "x"}', "[" * 200000])
+def test_unknown_deploy_drain_refuses_launch(fly_env, claude_login, contents):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(contents)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_future_dated_deploy_drain_refuses_launch(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock() + 1, "target": "new-head"}))
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_unreadable_deploy_drain_refuses_launch(fly_env, claude_login, monkeypatch):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text("{}")
+    original = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == marker:
+            raise OSError("read failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(fly_runner.FlyRefusal, match="drain state unknown; nothing was run"):
+        asyncio.run(executor.run(_job()))
+    assert not fake.calls("POST", "/start")
+
+
+def test_drain_arriving_after_queue_handoff_preserves_waiter(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+    handed_off = asyncio.Event()
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        handed_off.set()
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+
+    async def go():
+        task = asyncio.create_task(executor.run(job))
+        await asyncio.wait_for(handed_off.wait(), 5)
+        await asyncio.sleep(0.1)
+        rows = executor.ledger.queue_snapshot("claude", executor._clock())[0]
+        assert [row["run_id"] for row in rows] == [job.run_id]
+        assert not task.done() and not fake.calls("POST", "/start")
+        marker.unlink()
+        return await asyncio.wait_for(task, 10)
+
+    assert asyncio.run(go())[0] == 0
+
+
+def _advancing_sleep(clock):
+    """A sleep that moves the test clock forward, so a deadline passes without waiting."""
+    async def sleep(seconds):
+        clock.now += max(float(seconds), 0.01)
+        await asyncio.sleep(0)
+    return sleep
+
+
+def test_persistent_drain_before_login_admission_obeys_the_queue_wait_limit(fly_env, claude_login):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": executor._clock(), "target": "new-head"}))
+    job = _job()
+    # refused inside the queue's own wait (the first admission loop), not left waiting
+    with pytest.raises(fly_runner.FlyRefusal, match=r"busy for longer than 1s.*waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # no leftover waiter
+
+
+def test_persistent_drain_after_queue_handoff_obeys_the_queue_wait_limit(
+    fly_env, claude_login, monkeypatch,
+):
+    fake = _claude_fake()
+    clock = Clock()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"},
+                                   clock=clock, queue_max_wait_seconds=1)
+    executor._sleep = _advancing_sleep(clock)
+    job = _job()
+    marker = executor.config.ledger_path.with_name(
+        executor.config.ledger_path.name + ".deploy-drain.json")
+    original = fly_runner._first_free_login
+
+    async def mark_after_handoff(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))  # and it is never cleared
+        return result
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", mark_after_handoff)
+    with pytest.raises(fly_runner.FlyRefusal, match="queue wait exceeded 1s while waiting for a deploy to drain"):
+        asyncio.run(executor.run(job))
+    assert not fake.calls("POST", "/start")
+    assert executor.ledger.queue_snapshot("claude", executor._clock())[0] == []  # the temporary row is removed
+
+
 def test_codex_login_machine_is_updated_started_and_scrubbed(fly_env, monkeypatch):
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     fake = FakeFly()
@@ -3311,6 +3523,79 @@ def _fair_queue_setup(monkeypatch):
     monkeypatch.setattr(fly_runner, "LOGIN_LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(fly_runner, "LOGIN_REVIEW_POLL_SECONDS", 0.01)
     return held, attempts
+
+
+def test_login_admission_without_ledger_path_and_with_real_drain_marker(
+    monkeypatch, tmp_path,
+):
+    held, attempts = _fair_queue_setup(monkeypatch)
+    held["caller"] = "pathless"
+    pathless = _FairQueueLedger([_fair_row("pathless", 950)])
+    real = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: 1000,
+                                 owner=fly_runner.this_process_owner("owner"))
+    real.queue_enter("real", "codex", "ent_real", "owner", 950)
+    marker = real.path.with_name(real.path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+    reports = []
+
+    async def report(line):
+        reports.append(line)
+
+    async def go():
+        _, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path / "pathless", 0.2,
+            review=False, ledger=pathless, run_id="pathless", clock=lambda: 1000)
+        assert attempts == ["pathless"]
+        lock.release()
+
+        held["caller"] = "real"
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path / "real", 0.03,
+                review=False, ledger=real, run_id="real", clock=lambda: 1000,
+                wait_report=report)
+
+    asyncio.run(go())
+    assert attempts == ["pathless"]
+    assert reports == ["waiting for a deploy to drain"]
+
+
+@pytest.mark.parametrize("setting,expected_cap,invalid", [
+    (None, fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("17", 17, False),
+    (str(float(fly_runner.DEPLOY_DRAIN_MAX_SECONDS)),
+     fly_runner.DEPLOY_DRAIN_MAX_SECONDS, False),
+    ("", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("-1", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("0", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("not-a-number", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("inf", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+    ("nan", fly_runner.DEPLOY_DRAIN_MAX_SECONDS, True),
+])
+def test_deploy_drain_cap_setting_is_bounded_and_invalid_value_is_logged_once(
+    monkeypatch, tmp_path, caplog, setting, expected_cap, invalid,
+):
+    fly_runner._deploy_drain_maximum.cache_clear()
+    name = "APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS"
+    if setting is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, setting)
+    ledger_path = tmp_path / "queue.json"
+    marker = ledger_path.with_name(ledger_path.name + ".deploy-drain.json")
+    marker.write_text(json.dumps({"written_at": 1000, "target": "new-head"}))
+
+    assert math.isfinite(expected_cap) and expected_cap > 0
+    with caplog.at_level(logging.WARNING, logger="apis.fly_runner"):
+        assert fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap - 1)
+    assert not fly_runner._deploy_drain_active(ledger_path, 1000 + expected_cap)
+    warnings = [record.getMessage() for record in caplog.records
+                if name in record.getMessage()]
+    if invalid:
+        assert len(warnings) == 1
+        assert repr(setting) in warnings[0]
+    else:
+        assert warnings == []
 
 
 @pytest.mark.parametrize("waiters,expected", [
