@@ -17,6 +17,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apis
 import build_delivery as delivery
+
+# The autouse ``github_pr`` fixture replaces the readback on the module for every
+# test; the readback tests below call the real function captured at import time.
+_REAL_VERIFY_PR_DRAFT = delivery._verify_created_pr_draft
 import fly_runner
 import skill_runner
 from lib import github_app_token
@@ -338,7 +342,7 @@ def test_dispatcher_reads_created_pr_draft_from_github(monkeypatch, reported_dra
 
     monkeypatch.setattr(github_app_token, "identity_token", mint)
     monkeypatch.setattr(delivery.subprocess, "run", run)
-    got = delivery._verify_created_pr_draft(REPO, 99)
+    got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
     assert (got is None) is (reported_draft is True)
     if reported_draft is not True:
         assert "draft" in got
@@ -360,7 +364,7 @@ def test_created_pr_draft_readback_requires_pr_opener_credential(monkeypatch):
     monkeypatch.setattr(github_app_token, "identity_token", mint)
     monkeypatch.setattr(delivery.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
 
-    got = delivery._verify_created_pr_draft(REPO, 99)
+    got = _REAL_VERIFY_PR_DRAFT(REPO, 99)
 
     assert got == "draft state could not be read back: PR-opener credential unavailable"
     assert calls == []
