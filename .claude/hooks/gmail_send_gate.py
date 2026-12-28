@@ -58,9 +58,13 @@ with a send, or an update or deletion of a draft, or when it names the override.
 one script. A script that is the same as on the repository's main branch is reviewed code and does not
 count. One that was changed or only added since does.
 
-Not seen: a path the command builds while it runs (a loop variable, a glob), a script found by its
-name alone through PATH, a script that starts another one, a script the same command writes first, a file with another ending than a script's,
-and a file over 1 MB.
+Names and folders count with every value the command gives them, whichever holds when the script
+starts. So a script of the same name in another folder of the command can count too.
+
+Not seen: a path the command builds while it runs (a glob, what a substitution prints), a path with
+`;`, `|` or `&&` in it, a script found by its name alone through PATH, a script that starts another
+one or puts its call together from parts, a script the same command writes first, a file with another
+ending than a script's, and a file over 1 MB.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
 own bug).
@@ -117,6 +121,11 @@ WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
 
 SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
+# One word of a command: without quotes, and with them as in "in out"/mail.py.
+PLAIN = r"""\\.|\$\{\w+\}|[^\s'"`;|&<>(){}=,\\]"""
+QUOTED = r""""(?:\\.|[^"\\])*"|'[^']*'"""
+SHELL_WORD = rf"(?:{QUOTED}|{PLAIN})+"
+
 # Commands that merely CARRY the pattern as text rather than invoking it: a
 # commit message documenting the hazard, a grep for it. Matching those blocks
 # work that sends nothing — the first casualty was this hook's own commit.
@@ -129,7 +138,7 @@ SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 # adversarial pass caught it (see test_gmail_send_gate.py). Do not add an
 # executor here.
 TEXT_BEARING_LEADERS = re.compile(
-    r"^(?:git\s+(?:commit|tag|notes|add|status|diff|show|log|blame)|echo|printf|grep|rg|"
+    rf"^(?:git(?:\s+(?:-C\s+{SHELL_WORD}|-P|--no-pager))*\s+(?:commit|tag|notes|add|status|diff|show|log|blame)|echo|printf|grep|rg|"
     r"gh\s+(?:pr|issue|release))(?=\s|$)"
 )
 
@@ -152,13 +161,14 @@ NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
 
 # The words of a command that can be a path, and what the command itself says about folders and names.
-PLAIN = r"""\\.|\$\{\w+\}|[^\s'"`;|&<>(){}=,\\]"""
-QUOTED = r""""(?:\\.|[^"\\])*"|'[^']*'"""
-SHELL_WORD = rf"(?:{QUOTED}|{PLAIN})+"  # with its quotes, as in "in out"/mail.py
-WORD_FORMS = [re.compile(form) for form in (SHELL_WORD, rf"(?:{PLAIN})+", r'"[^"]*"', "'[^']*'")]
+WORD_FORMS = [re.compile(form) for form in (
+    SHELL_WORD, rf"(?:{QUOTED}|{PLAIN}|[=,])+", rf"(?:{PLAIN})+", r'"[^"]*"', "'[^']*'")]
 FOLDER = re.compile(rf"(?<![\w-])(?:cd|pushd|-C)\s+({SHELL_WORD})")
+FIRST_MOVE = re.compile(rf"\s*cd\s+({SHELL_WORD})\s*(?:&&|;|\n)")
+MOVE = re.compile(r"(?<![\w-])(?:cd|pushd|popd)\b")
 ASSIGNED = re.compile(rf"(?<![\w$-])([A-Za-z_]\w*)=({SHELL_WORD})")
-QUOTE_OR_ESCAPE = re.compile(r"""\\(.)|["']""")
+QUOTE_OR_ESCAPE = re.compile(r""""((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)""")
+ESCAPE_IN_QUOTES = re.compile(r"""\\([$`"\\])""")
 NAME_USED = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
 SCRIPT_ENDINGS = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
@@ -168,6 +178,7 @@ SCRIPT_CALL = re.compile(
     r"\bdrafts?\b\W{0,12}(?:update|delete|send)\b|\bmessages?\b\W{0,12}send\b"
     r"|\+(?:send|reply-all|reply|forward)\b"
 )
+LINE_COMMENT = re.compile(r"(?:#|//).*")
 DRAFT_ROUTE = re.compile(r"\bdrafts/")
 ROUTE_WRITE = re.compile(r"\b(?:DELETE|PUT)\b|\.(?:delete|put)\(")
 
@@ -270,7 +281,14 @@ def _reviewed(path: str) -> bool:
 
 def _bare(word: str) -> str:
     """The word as the shell passes it on, without its quotes and escapes."""
-    return QUOTE_OR_ESCAPE.sub(lambda m: m[1] or "", word)
+    return QUOTE_OR_ESCAPE.sub(lambda m: ESCAPE_IN_QUOTES.sub(r"\1", m[1] or "") or m[2] or m[3] or "", word)
+
+
+def _without_comments(text: str) -> str:
+    """The text on one line and without its comments: one can stand in the middle of a call."""
+    first, *rest = text.split("/*")
+    text = first + "".join(part.split("*/", 1)[-1] for part in rest)
+    return " ".join(LINE_COMMENT.sub("", text).split())
 
 
 def _is_mail_script(path: str) -> bool:
@@ -288,7 +306,8 @@ def _is_mail_script(path: str) -> bool:
     except OSError:
         return False
     call = "gmail" in text.lower() and (
-        SCRIPT_CALL.search(text) or DRAFT_ROUTE.search(text) and ROUTE_WRITE.search(text))
+        SCRIPT_CALL.search(text) or SCRIPT_CALL.search(_without_comments(text))
+        or DRAFT_ROUTE.search(text) and ROUTE_WRITE.search(text))
     return bool(call or OVERRIDE_ENV in text) and not _reviewed(path)
 
 
@@ -296,29 +315,51 @@ class _Scripts:
     """The mail scripts that parts of one command name."""
 
     def __init__(self, command: str, cwd: str):
-        self.values = {**os.environ, **{name: _bare(word) for name, word in ASSIGNED.findall(command)}}
+        self.values = {**{name: [value] for name, value in os.environ.items()}, "PWD": [cwd], "OLDPWD": [cwd]}
+        for name, word in ASSIGNED.findall(command):
+            self.values.setdefault(name, []).append(_bare(word))
         self.folders = [cwd]
-        for folder in FOLDER.findall(command):
-            folder = os.path.normpath(os.path.join(self.folders[-1], self._path(_bare(folder))))
-            if folder not in self.folders:
-                self.folders.append(folder)
-        self.real = {folder for folder in self.folders if os.path.isdir(folder)}
+        self.real = {cwd}
+        first = FIRST_MOVE.match(command)
+        if first and len(MOVE.findall(command)) == 1:  # the rest of the command runs there
+            only = [os.path.normpath(os.path.join(cwd, path)) for path in self._paths(_bare(first[1]))]
+            if len(only) == 1 and os.path.isdir(only[0]):
+                self.folders, self.real = only, set(only)
+        for word in FOLDER.findall(command):
+            last = self.folders[-1]
+            for path in self._paths(_bare(word)):
+                for base in [*self.real, last]:
+                    folder = os.path.normpath(os.path.join(base, path))
+                    if folder not in self.folders:
+                        self.folders.append(folder)
+                        if os.path.isdir(folder):
+                            self.real.add(folder)
+        self.values["PWD"] = self.values["OLDPWD"] = [cwd, *self.folders]
         self.known = {}
 
-    def _path(self, word: str) -> str:
-        return os.path.expanduser(NAME_USED.sub(lambda m: self.values.get(m[1] or m[2], m[0]), word))
+    def _paths(self, word: str) -> list:
+        """The word with each value its names have, also where one is set from another. It stops at 200."""
+        todo, done = [word], []
+        for one in todo:
+            name = next((m for m in NAME_USED.finditer(one) if (m[1] or m[2]) in self.values), None)
+            if name is None:
+                done.append(os.path.expanduser(one))
+            elif len(todo) < 200:
+                todo += [one[:name.start()] + value + one[name.end():] for value in self.values[name[1] or name[2]][:200]]
+        return done
 
     def named_in(self, segment: str) -> list:
         found = set()
         for word in {_bare(word) for form in WORD_FORMS for word in form.findall(segment)}:
-            for folder in self.folders:
-                if folder not in self.real and ".." not in word:
-                    continue
-                path = os.path.normpath(os.path.join(folder, self._path(word)))
-                if path not in self.known:
-                    self.known[path] = _is_mail_script(path)
-                if self.known[path]:
-                    found.add(path)
+            for path in self._paths(word):
+                for folder in self.folders:
+                    if folder not in self.real and ".." not in path:
+                        continue
+                    whole = os.path.normpath(os.path.join(folder, path))
+                    if whole not in self.known:
+                        self.known[whole] = _is_mail_script(whole)
+                    if self.known[whole]:
+                        found.add(whole)
         return sorted(found)
 
 
@@ -336,8 +377,9 @@ def find_sending_call(command: str, cwd: str = "."):
     scripts = _Scripts(command, cwd)
     for segment in SEGMENT_SPLIT.split(command):
         opened, bracket = bracket, bracket or "(" in segment
-        normalized = " ".join(segment.split())
-        if not normalized:
+        started = ""  # what a text-bearing command runs in plain substitutions
+        segment = segment.strip()
+        if not segment:
             continue
         # A segment led by git-commit/echo/grep/etc. carries the pattern as
         # TEXT (a commit message, a search, a heredoc) and invokes nothing.
@@ -345,19 +387,21 @@ def find_sending_call(command: str, cwd: str = "."):
         # invocation cannot hide behind it — `echo x && gws ... ` splits into
         # two segments and the sending one is still judged on its own. What
         # the segment itself can start, such as `$(...)`, is judged as well.
-        if TEXT_BEARING_LEADERS.match(normalized):
-            start = _runs_from(normalized, opened)
-            if start < 0:
+        if TEXT_BEARING_LEADERS.match(segment):
+            start = _runs_from(segment, opened)
+            text, segment = (segment[:start], segment[start:]) if start >= 0 else (segment, "")
+            started = " ".join(plain[0][2:-1] for plain in PLAIN_SUBSTITUTION.finditer(text))
+            if not segment and not started:
                 continue
-            normalized = normalized[start:]
+        normalized = " ".join((segment or started).split())
         calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
-        named = scripts.named_in(normalized)
+        named = scripts.named_in(f"{started} {segment}")
         if named and (calls or len(named) > 1 or not OVERRIDE_PREFIX.match(normalized)):
             name = os.path.basename(named[0])
             return "mail script", (
                 f"`{name}` holds a call that can send mail, or update or delete a draft, or it names the approval "
                 "override. The override covers one script or one call: run each as a command of its own. "
-                "To only read the file, use the Read tool.")
+                "To only read the file, use the Read tool. For the tests of a script you changed, name their folder.")
         if not calls:
             continue
         if not OVERRIDE_PREFIX.match(normalized):

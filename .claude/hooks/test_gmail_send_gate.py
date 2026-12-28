@@ -262,6 +262,8 @@ CALL_IN = {
     "client": f"gmail.users().drafts().{SEND}(userId='me', body=b).execute()\n",
     "route": f'post(GMAIL + "/users/me/messages/{SEND}", data)\n',
     "route with a verb": 'requests.delete(f"{GMAIL}/users/me/drafts/{one}")\n',
+    "with a comment inside": 'run(["gws", "gmail", "users", "messages",  # the last word is what matters\n                     "%s"])\n' % SEND,
+    "with a block comment inside": "gmail.users.messages /* one of the batch */ .%s(x)\n" % SEND,
     "names the override": f'env = dict(os.environ, {OVR[:-2]}="1")\n',
 }
 READS_ONLY = 'subprocess.run(["gws", "gmail", "users", "messages", "list"])\nsubprocess.run(["gws", "gmail", "users", "drafts", "create"])\n'
@@ -270,9 +272,12 @@ READS_ONLY = 'subprocess.run(["gws", "gmail", "users", "messages", "list"])\nsub
 @pytest.fixture
 def box(tmp_path):
     (tmp_path / "in out").mkdir()
+    (tmp_path / "in  two").mkdir()
+    (tmp_path / "it's").mkdir()
+    (tmp_path / "a,b=c").mkdir()
     (tmp_path / "old.py").write_bytes(b"# caf\xe9\n" + CALL_IN["list"].encode())
     for name, text in {"mail.py": CALL_IN["list"], "other.sh": CALL_IN["text"], "runs": CALL_IN["text"],
-                       "in out/mail.py": CALL_IN["list"], "reads.py": READS_ONLY, "notes.md": CALL_IN["text"],
+                       "in out/mail.py": CALL_IN["list"], "in  two/mail2.py": CALL_IN["list"], "it's/mail4.py": CALL_IN["list"], "it's/x$y5.py": CALL_IN["list"], "a,b=c/mail3.py": CALL_IN["list"], "reads.py": READS_ONLY, "notes.md": CALL_IN["text"],
                        "plain": CALL_IN["text"].split("\n", 1)[1], "cache.py": "gmail = 1\ncache.delete(key)\n", "queue.py": f'queue.messages.{SEND}(x)\n',
                        "big.py": CALL_IN["list"] + "#" * gate.SCRIPT_LIMIT}.items():
         (tmp_path / name).write_text(text)
@@ -299,7 +304,13 @@ def test_every_way_to_name_the_script_counts(box):
                     "python3 \\\n  mail.py", "python3 old.py", "echo `python3 mail.py`", "exec(open('mail.py').read())",
                     "bash runs", "cat runs | sh", "python3 in\\ out/mail.py", f"python3 {box}/in\\ out/mail.py", "python3 ma\\il.py", 'python3 "in out"/mail.py',
                     "python3 in' 'out/mail.py", 'python3 ma"il".py', f'T="{box}/in out"; python3 "$T/mail.py"', f"T='{box}/in out'; python3 \"$T\"/mail.py",
-                    f"T={box}/in\\ out; python3 \"$T/mail.py\"", 'bash -c "python3 mail.py"', "bash -c 'python3 \"in out/mail.py\"'", 'bash -c "python3 \'in out/mail.py\'"', "mkdir new && cd new && python3 ../mail.py"):
+                    f"T={box}/in\\ out; python3 \"$T/mail.py\"", 'bash -c "python3 mail.py"', "bash -c 'python3 \"in out/mail.py\"'", 'bash -c "python3 \'in out/mail.py\'"', "mkdir new && cd new && python3 ../mail.py",
+                    'python3 "in  two/mail2.py"', "python3 in\\ \\ two/mail2.py", 'cd "in  two" && python3 mail2.py', "python3 a,b=c/mail3.py", 'python3 "it\'s/mail4.py"', "python3 it\\'s/mail4.py", "echo $(python3 mail.py)", 'echo "$(python3 ./mail.py)" done',
+                    "echo $(python3 mail.py) $(ls | wc)", "git log $(python3 mail.py)", "python3 --file=mail.py",
+                    f"T={box}; python3 $T/mail.py; T=/", f"T=/; T={box}; python3 $T/mail.py", f"A={box}; T=$A/reads.d; python3 $T/../mail.py", f"T={box}; T=$T/in\\ out; python3 \"$T/mail.py\"",
+                    f"[ -d / ] && T={box} || T=/; python3 $T/mail.py", "python3 $PWD/mail.py", "cd $PWD; python3 mail.py", 'python3 "it\'s/x\\$y5.py"', "cd / | python3 mail.py", "cd / || python3 mail.py",
+                    'git -C / status; cd "it\'s"; python3 mail4.py', 'cd "it\'s"; python3 "$PWD/mail4.py"', "cd / ; python3 $OLDPWD/mail.py", "cd /; cd -; python3 mail.py",
+                    "(cd /; ls); python3 mail.py", "cd missing; python3 mail.py", "git -C / status; cd 'in out'; python3 mail.py", f"cd {box.parent}; (cd /; ls); cd {box.name}; python3 mail.py"):
         assert _label(command, box) == "mail script", command
     for folder in (box, "/"):
         for command in (f"cd {box}/reads.d/.. && python3 mail.py", f"cd {box.parent} && cd {box.name} && python3 mail.py", f"git -C {box} bisect run mail.py",
@@ -316,7 +327,8 @@ def test_the_home_folder_is_known(box, monkeypatch):
 
 def test_other_files_and_texts_are_left_alone(box):
     for command in ("python3 reads.py", "python3 queue.py", "cat notes.md", "cat ./plain", "python3 cache.py", "python3 missing.py", "python3 big.py",
-                    'echo "see mail.py"', "grep -n def mail.py", 'git commit -m "mail.py"', "git add mail.py", "git diff -- mail.py | head", "git status --short mail.py", "python3 $UNKNOWN_NAME/mail.py",
+                    'echo "see mail.py"', 'echo "$(date) see mail.py"', "grep -n def mail.py", 'git commit -m "mail.py"', "git add mail.py", "git diff -- mail.py | head", "git status --short mail.py", "git -C . diff -- mail.py", "git -C 'in out' add mail.py", "git --no-pager show HEAD -- mail.py", "git -C . -P log mail.py",
+                    "cd / && python3 mail.py", "cd /; python3 mail.py", "cd /\npython3 mail.py", "python3 $UNKNOWN_NAME/mail.py",
                     "ls", "", "python3 " + "a" * 5000 + ".py", "cat \0mail.py"):
         assert _label(command, box) is None, command
 
@@ -338,6 +350,15 @@ def test_only_a_script_as_on_main_is_reviewed_code(box):
     os.symlink(box / "other.sh", box / "mail2.py")
     _git(box, "add", "mail2.py", "other.sh")
     _git(box, "commit", "-qm", "two", "--no-gpg-sign")
+    (box / "sub").mkdir()
+    (box / "sub/below.py").write_text(CALL_IN["list"])
+    _git(box, "add", "sub")
+    _git(box, "commit", "-qm", "below", "--no-gpg-sign")
+    assert _label("python3 sub/below.py", box) == "mail script"
+    before = subprocess.run(["git", "-C", str(box), "rev-parse", "origin/main"], capture_output=True, text=True).stdout.strip()
+    _git(box, "update-ref", "refs/remotes/origin/main", "HEAD")
+    assert _label("python3 sub/below.py", box) is None and _label("cd sub && python3 below.py", box) is None
+    _git(box, "update-ref", "refs/remotes/origin/main", before)
     for command in ("python3 mail2.py", "bash other.sh"):
         assert _label(command, box) == "mail script", command  # on the branch only
     (box / "mail.py").write_text(CALL_IN["client"])
@@ -381,7 +402,8 @@ def test_the_refusal_names_the_script_and_the_way_on(box):
 
 def test_many_words_and_folders_are_checked_quickly(box):
     for command in (" ".join(f"x{i}.py" for i in range(20000)), "; ".join(f"cd d{i}" for i in range(2000)) + "; python3 no.py",
-                    "a.b/" * 50000, "${a" * 50000, "'" * 50000, 'x="' * 30000):
+                    "a.b/" * 50000, "${a" * 50000, "; ".join(f"T={i}; U=$T$T" for i in range(500)) + " python3 $U$U/no.py" * 500, "T=$T/x; python3 $T/no.py", "cd ..; " * 2000,
+                    "'" * 50000, 'x="' * 30000):
         started = time.monotonic()
         assert _label(command, box) is None
         assert time.monotonic() - started < 5
