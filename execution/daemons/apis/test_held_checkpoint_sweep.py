@@ -397,6 +397,32 @@ def test_terminal_sweep_lists_only_finished_task_holds_and_writes_nothing(monkey
     assert retired == []  # the report never writes
 
 
+@pytest.mark.parametrize("finished", ["superseded", "declined"])
+def test_terminal_sweep_reports_superseded_and_declined_with_their_own_status(monkeypatch, finished):
+    rows = [
+        {"entity_id": "ent_fin_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_fin"}},
+        {"entity_id": "ent_live_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_live"}},
+    ]
+    statuses = {"ent_fin": finished, "ent_live": "executing"}
+    retired = []
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": len(rows)})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
+        {"entity_id": task_id, "entity_type": "task", "snapshot": {"status": statuses[task_id]}}
+        if task_id in statuses else None
+    ))
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda checkpoint_id: next(
+        row for row in rows if row["entity_id"] == checkpoint_id
+    ))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda checkpoint_id, **kwargs: (
+        retired.append((checkpoint_id, kwargs)) or True
+    ))
+
+    counts, found = apis.sweep_terminal_task_checkpoints()
+    assert counts == {"scanned": 2, "would_close": 1, "unknown": 0}
+    assert found == [{"checkpoint_id": "ent_fin_hold", "task_id": "ent_fin", "task_status": finished}]
+    assert retired == []  # the report never writes
+
+
 @pytest.mark.parametrize("unreadable", ["row", "task", "status"])
 def test_terminal_sweep_unreadable_middle_row_lists_nothing(monkeypatch, unreadable):
     rows = [
