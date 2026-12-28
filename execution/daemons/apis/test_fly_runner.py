@@ -1646,6 +1646,36 @@ def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
     assert fake.calls("POST", "/start")
 
 
+def test_clear_drain_can_take_admission_lock_while_launch_waits(fly_env, claude_login):
+    fake = _claude_fake()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
+    ledger = executor.config.ledger_path
+    fly_runner.deploy_drain.write_drain(ledger, "new-head")
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep_while_drain_active(_seconds):
+        waiting.set()
+        await resume.wait()
+
+    executor._sleep = sleep_while_drain_active
+
+    async def go():
+        launch = asyncio.create_task(executor.run(_job()))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert not launch.done() and not fake.calls("POST", "/start")
+            await asyncio.wait_for(
+                asyncio.to_thread(fly_runner.deploy_drain.clear_drain, ledger), 2)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "absent"
+        finally:
+            resume.set()
+        return await asyncio.wait_for(launch, 10)
+
+    assert asyncio.run(go())[0] == 0
+    assert fake.calls("POST", "/start")
+
+
 @pytest.mark.parametrize("contents", ["{broken", "[]", '{"written_at": true, "target": "x"}'])
 def test_unknown_deploy_drain_refuses_launch(fly_env, claude_login, contents):
     fake = _claude_fake()

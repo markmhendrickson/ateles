@@ -139,10 +139,10 @@ def marker_state(row: object, now: float, maximum: float,
             return "unknown"
     except (OverflowError, TypeError, ValueError):
         return "unknown"
-    if age >= maximum:
-        return "expired"
     if target is not None and saved_target != target:
         return "other_target"
+    if age >= maximum:
+        return "expired"
     return "active"
 
 
@@ -187,7 +187,7 @@ def _marker_lock(ledger: Path):
 def _write_drain_locked(ledger: Path, target: str) -> None:
     path = drain_path(ledger)
     try:
-        if read_drain(ledger, time.time(), target=target) == "active":
+        if read_drain(ledger, time.time(), target=target) in ("active", "expired"):
             return
     except DrainUnreadable:
         raise

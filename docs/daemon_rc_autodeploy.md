@@ -54,8 +54,19 @@ Running jobs are unaffected. `APIS_FLY_DEPLOY_DRAIN_MAX_SECONDS` sets the marker
 maximum age (default 90 minutes). Repeated deferrals for the same target do not
 renew it, so admission resumes after expiry even if a job is stuck. The marker
 is removed after all daemons restart successfully, or when the checkout is
-already current. An unreadable or malformed marker does not hold admission.
-The Fly pause switch remains separate.
+already current. An absent or expired marker does not hold admission. An active,
+valid marker holds admission. A malformed, unreadable or future-dated marker
+refuses new Fly launches with a visible `Fly deploy drain state unknown` refusal;
+it must be repaired or, for a future timestamp that becomes valid, age out.
+To recover, read the deploy log and inspect the marker at
+`<ledger>.deploy-drain.json` for its `written_at` and `target`. After checking
+that no deploy is relying on that marker, clear it with
+`python3 execution/scripts/fly_jobs_in_flight.py --clear-drain` using the same
+`APIS_FLY_LEDGER_FILE` as Apis. The next deploy poll that defers for a live job
+rewrites a malformed or future-dated marker under the admission lock; an
+unreadable marker instead makes that poll report a write error until its file
+access is repaired or the marker can be cleared. The Fly pause switch remains
+separate.
 
 If no jobs are live, the script keeps holding
 the lock through the fast-forward, any venv refresh and the restarts, so no new job
@@ -87,7 +98,10 @@ taken within 60 seconds (admission or the reaper is at work), the run logs
 holder cannot start or answer, the script logs one fixed warning and deploys, and a
 missing or unreadable ledger, or an entry with no readable deadline (including one
 too large to convert), never holds a deploy; a corrupt entry is skipped without
-hiding a live one.
+hiding a live one. In the holder-unavailable branch, there is no held admission
+lock or in-flight check. The script proceeds so a failed helper cannot prevent a
+fix from deploying, but a Fly queue may still admit a job in that interval; this
+branch does not carry the normal protection against orphaning an in-flight job.
 
 Accepted limits of a deploy that is ended early:
 

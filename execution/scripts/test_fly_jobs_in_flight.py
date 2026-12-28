@@ -445,15 +445,32 @@ def test_current_checkout_clears_old_drain_without_restart(tmp_path):
     assert not helper.drain_path(ledger).exists()
 
 
-def test_expired_drain_is_replaced(tmp_path):
+def test_expired_same_target_drain_keeps_its_original_bound(tmp_path):
     ledger = _ledger(tmp_path / "l.json", time.time() + 600)
     marker = helper.drain_path(ledger)
-    marker.write_text(json.dumps({"written_at": time.time() - 5401,
+    original = time.time() - 5401
+    marker.write_text(json.dumps({"written_at": original,
                                   "target": "bbbbbbb"}))
-    result, _ = _run_redeploy(tmp_path, ledger)
-    assert "DEFERRED" in result.stdout
-    assert helper.drain_active(ledger, time.time())
-    assert json.loads(marker.read_text())["written_at"] > time.time() - 60
+    for _ in range(2):
+        result, _ = _run_redeploy(tmp_path, ledger)
+        assert "DEFERRED" in result.stdout
+        assert helper.read_drain(ledger, time.time()) == "expired"
+        assert json.loads(marker.read_text())["written_at"] == original
+        assert not helper.drain_active(ledger, time.time())
+
+
+def test_expired_drain_for_new_target_starts_new_window(tmp_path):
+    ledger = _ledger(tmp_path / "l.json")
+    marker = helper.drain_path(ledger)
+    original = time.time() - 5401
+    marker.write_text(json.dumps({"written_at": original, "target": "old-head"}))
+    helper.write_drain(ledger, "old-head")
+    assert json.loads(marker.read_text())["written_at"] == original
+    helper.write_drain(ledger, "new-head")
+    row = json.loads(marker.read_text())
+    assert row["target"] == "new-head"
+    assert row["written_at"] > original
+    assert helper.read_drain(ledger, time.time(), target="new-head") == "active"
 
 
 @pytest.mark.parametrize("written", [True, float("nan"), float("inf"),
