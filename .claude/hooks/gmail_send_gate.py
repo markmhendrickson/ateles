@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook — block Gmail writes that can SEND without operator approval.
+"""PreToolUse hook — block Gmail calls that send mail or delete a draft without operator approval.
 
 The hazard (observed 2026-07-08, recurred 2026-07-31): `gws gmail users drafts
 update` is NOT a safe staging operation. Re-supplying `raw` + `threadId` on an
@@ -25,6 +25,7 @@ instruction-dependent. It blocks, at PreToolUse:
   - `gws gmail users messages send`  — likewise.
   - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
     that deliver.
+  - `gws gmail users drafts delete`  — removes the draft for good.
 
 Explicitly NOT covered (allowed):
   - `gws gmail users drafts create` / `get` / `list` — staging and reads.
@@ -49,6 +50,8 @@ honouring it would let one `export` silently approve every send for the rest of
 the session, which is the "approval carries forward" failure this gate exists to
 close. Approval is per message, so the override is re-typed per command.
 
+The gate checks the command line only. It does not read the files a command runs.
+
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
 own bug).
 """
@@ -62,11 +65,12 @@ from _session_integrity import read_hook_input  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
-# Each pattern matches a Gmail invocation that can deliver mail.
-# Matched against a whitespace-normalized segment.
-SENDING_PATTERNS = [
+# The words of each gated call, in order, with anything between them. They are searched
+# one after the other in a whitespace-normalized segment: one pattern joined with `.*`
+# takes minutes on a long command that repeats the first words.
+GATED_CALLS = [
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bupdate\b"),
+        ("gws", "gmail", "users", "drafts", "update"),
         "drafts update",
         "`drafts update` can CONSUME the draft and send it — this is the call that "
         "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
@@ -75,21 +79,29 @@ SENDING_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bsend\b"),
+        ("gws", "gmail", "users", "drafts", "send"),
         "drafts send",
         "This delivers the draft.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bmessages\b.*\bsend\b"),
+        ("gws", "gmail", "users", "drafts", "delete"),
+        "drafts delete",
+        "The draft does not go to the trash and cannot be restored.",
+    ),
+    (
+        ("gws", "gmail", "users", "messages", "send"),
         "messages send",
         "This delivers a message.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\+(send|reply-all|reply|forward)\b"),
+        ("gws", "gmail", "+"),
         "gmail helper send",
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
 ]
+
+WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
+WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
 
 SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
@@ -143,6 +155,15 @@ def deny(reason: str) -> int:
 
 
 def guidance(label: str, why: str) -> str:
+    if label == "drafts delete":
+        return (
+            f"Refused: `{label}` removes a draft for good, without an explicit approval."
+            f"\n\n{why}\n\n"
+            f"Deleting a draft requires a yes from the operator in chat for THIS draft — "
+            f"approval for one draft never carries to the next. Once the operator has "
+            f"approved this deletion, re-run the command with the override prefixed:\n"
+            f"  {OVERRIDE_ENV}=1 <the same command>"
+        )
     return (
         f"Refused: `{label}` can send mail on the operator's behalf without an "
         f"explicit approval.\n\n{why}\n\n"
@@ -166,8 +187,19 @@ def _join_line_continuations(command: str) -> str:
     return re.sub(r"\\[ \t]*\n", " ", command)
 
 
+def _in_order(text: str, words: tuple) -> bool:
+    """Whether the words stand in the text in this order, with anything between them."""
+    at = 0
+    for word in words:
+        found = WORD[word].search(text, at)
+        if not found:
+            return False
+        at = found.end()
+    return True
+
+
 def find_sending_call(command: str):
-    """Return (label, why) for the first unapproved sending segment, or None.
+    """Return (label, why) for the first unapproved gated segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
     itself. An override prefixing some earlier, unrelated segment does not
@@ -186,8 +218,8 @@ def find_sending_call(command: str):
         # two segments and the sending one is still judged on its own.
         if TEXT_BEARING_LEADERS.match(normalized):
             continue
-        for pattern, label, why in SENDING_PATTERNS:
-            if pattern.search(normalized):
+        for words, label, why in GATED_CALLS:
+            if _in_order(normalized, words):
                 if OVERRIDE_PREFIX.match(normalized):
                     log(f"inline override prefixes this {label}; allowing")
                     break
