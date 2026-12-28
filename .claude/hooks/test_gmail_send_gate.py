@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HOOK = str(Path(__file__).with_name("gmail_send_gate.py"))
@@ -20,9 +21,43 @@ OVR = "ATELES_ALLOW_GMAIL_SEND=1"
 BLOCK = [
     ("drafts update", f"{U} drafts update --params x --json y"),
     ("drafts send", f"{U} drafts {SEND} --params x"),
+    ("drafts delete", f"{U} drafts delete --params x"),
+    ("drafts delete after a safe segment", f"echo ok && {U} drafts delete --params x"),
+    ("drafts delete, override on another segment", f"{OVR} echo ok && {U} drafts delete --params x"),
+    ("options between the words", "gws --a gmail -b users --c drafts --d e delete"),
     ("messages send", f"{U} messages {SEND} --params x"),
     ("+reply helper", f"{G} +reply --id 1 --body hi"),
     ("+send helper", f"{G} +{SEND} --to a@b.c"),
+    ("+reply-all helper", f"{G} +reply-all --id 1"),
+    ("+forward helper", f"{G} +forward --id 1"),
+    # A text command runs what stands in `$(...)`, backticks or `<(...)`, and what follows a single `&`.
+    ("echo of a substitution", f"echo $({U} drafts delete --params x)"),
+    ("echo of a quoted substitution", f'echo "done: $({U} messages {SEND} --params x)"'),
+    ("commit message with backticks", f'git commit -m "`{U} drafts delete`"'),
+    ("grep in a process substitution", f"grep x <({U} drafts {SEND})"),
+    ("printf into a process substitution", f"printf x > >({G} +{SEND})"),
+    ("in the background after echo", f"echo x & {U} drafts delete"),
+    ("echo of a second substitution", f"echo $(date) $({U} drafts delete)"),
+    ("echo of two without a space", f"echo $(date)`{U} drafts delete`"),
+    ("a substitution inside another", "echo $(gws $(echo gmail) users drafts delete)"),
+    ("a call in a string inside", f"echo $(bash -c '{U} drafts delete')"),
+    ("a quoted bracket inside", f"echo $(printf ')' {U} drafts delete)"),
+    ("a double-quoted bracket inside", f'echo $(printf ")" {U} drafts delete)'),
+    ("an escaped bracket inside", f"echo $(printf \\) {U} drafts delete)"),
+    ("a case inside", f"echo $(case x in x) {U} drafts delete)"),
+    ("a substitution without an end", f"echo $(date {U} drafts delete"),
+    ("backticks closed and opened again", f"echo `date` `{U} drafts delete`"),
+    ("after a substitution that ends in echo", f"X=$(date; echo a) {U} drafts delete"),
+    ("the same with a plain one before", f"X=$(true; echo $(date) a) {U} drafts delete"),
+    ("the same two segments later", f"X=$(true; date; echo a) {U} drafts delete"),
+    ("after a condition that ends in echo", f"if (true; echo a) then {U} drafts delete; fi"),
+    ("a case branch named echo", f"case $x in a) true;; echo) {U} drafts delete;; esac"),
+    # One override covers one call, made by the command it prefixes.
+    ("one override, two in the background", f"{OVR} {U} drafts delete --params a & {U} drafts delete --params b"),
+    ("one override, a second call inside", f"{OVR} {U} drafts delete --params $({U} messages {SEND})"),
+    ("one override, two in a shell string", f"{OVR} bash -c '{U} drafts delete & {G} +{SEND}'"),
+    ("override on another background command", f"{OVR} true & {U} drafts delete"),
+    ("override on a command that starts the call", f"{OVR} echo $({U} drafts delete)"),
     ("hidden in compound", f"echo ok && {U} messages {SEND} --params x"),
     ("SMUGGLED override (was a leak)", f"{OVR} echo ok && {U} messages {SEND} --params x"),
     ("override on seg2, send on seg3", f"echo a ; {OVR} echo b ; {U} drafts update --params x"),
@@ -65,6 +100,14 @@ ALLOW = [
     ("messages get", f"{U} messages get --params x"),
     ("+read", f"{G} +read --id 1"),
     ("calendar (other service)", "gws calendar events list --params x"),
+    ("calendar delete (other service)", "gws calendar events delete --params gmail"),
+    ("label delete (other resource)", f"{U} labels delete --params x"),
+    ("words in another order", "delete drafts users gmail gws"),
+    ("no gws", "gmail users drafts delete"),
+    ("another program", f"my{U} drafts delete"),
+    ("no users", f"{G} drafts delete"),
+    ("longer words", f"{U} drafts2 delete; {U} drafts deleted"),
+    ("override PREFIXES the draft delete", f"{OVR} {U} drafts delete --params x"),
     ("override PREFIXES the send", f"{OVR} {U} messages {SEND} --params x"),
     ("env-form override", f"env {OVR} {U} drafts update --params x"),
     ("override after a safe segment", f"echo ok && {OVR} {U} messages {SEND} --params x"),
@@ -73,6 +116,16 @@ ALLOW = [
     # commit, whose message documents the very command it gates.
     ("git commit documenting the command", f'git commit -m "fix: block {U} messages {SEND}"'),
     ("echo of the command", f"echo '{U} messages {SEND}'"),
+    ("echo of the draft delete", f"echo '{U} drafts delete'"),
+    ("echo of the command before a substitution", f"echo '{U} drafts delete' $(date) `date` > log 2>&1"),
+    ("echo of the command after a substitution", f"echo $(date) '{U} drafts delete'"),
+    ("echo of the command after several", f"echo $(date '+%F %T') \"$(basename $PWD)\" $(date \"+it's\") '{U} drafts delete'"),
+    ("commit message after a substitution", f'git commit -m "$(date): (x) block {U} drafts delete"'),
+    ("a bracket in the text, none opened before", f"echo ok; echo 'a) {U} drafts delete'"),
+    ("echo with both streams in a file", f"echo x &> log '{U} drafts delete'"),
+    ("override with a substitution as argument", f'{OVR} {U} drafts update --json "$(cat body.json)" 2>&1'),
+    ("override with an ampersand in the text", f"{OVR} {G} +{SEND} --body 'a & b'"),
+    ("override, output joined before the call ends", f"{OVR} gws 2>&1 gmail users drafts delete"),
     ("grep for the pattern", f"grep -rn '{U} drafts update' docs/"),
     ("gh pr create describing it", f'gh pr create --body "blocks {U} drafts update"'),
 ]
@@ -123,6 +176,7 @@ def main():
         ("exported override + messages send", f"{U} messages {SEND} --params x"),
         ("exported override + drafts update", f"{U} drafts update --params x"),
         ("exported override + +reply", f"{G} +reply --id 1"),
+        ("exported override + drafts delete", f"{U} drafts delete --params x"),
     ]:
         rc = run(cmd, env=exported)
         ok = rc == 2
@@ -148,12 +202,49 @@ def main():
         if not ok:
             failures.append(label)
 
-    total = len(BLOCK) + len(ALLOW) + len(edges) + 3  # +3 exported-override cases
+    total = len(BLOCK) + len(ALLOW) + len(edges) + 4  # +4 exported-override cases
     print(f"\n{total - len(failures)}/{total} passed")
     if failures:
         print("FAILURES: " + ", ".join(failures))
         return 1
     return 0
+
+
+def test_every_case():
+    assert main() == 0
+
+
+def _refusal(command):
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    out = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True).stdout
+    return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_a_refusal_says_what_needs_the_yes():
+    delete, sent = _refusal(f"{U} drafts delete"), _refusal(f"{U} drafts {SEND}")
+    assert "`drafts delete` removes a draft for good" in delete and "yes from the operator in chat for THIS draft" in delete
+    assert "can send mail" not in delete and "can send mail" in sent
+    for text in (delete, sent):
+        assert f"{OVR} <the same command>" in text
+
+
+def test_an_override_on_two_calls_is_told_to_split_them():
+    twice = _refusal(f"{OVR} {U} drafts {SEND} --params a & {U} drafts delete")
+    assert "`drafts send`" in twice and "run each call as a command of its own" in twice
+    neither = _refusal(f"{U} drafts delete & {U} drafts {SEND}")
+    assert "`drafts send`" in neither and "of its own" not in neither
+
+
+def test_a_long_command_is_checked_quickly():
+    # Under a second each. Patterns joined with `.*` take half a minute on the first.
+    for repeats in (105, 40000):
+        started = time.monotonic()
+        assert run(f"{U} drafts " * repeats) == 0
+        assert time.monotonic() - started < 5
+    for command, code in ((f"{OVR} " + f"{U} drafts delete " * 30000, 2), ("echo `" + f"{U} drafts " * 40000, 0)):
+        started = time.monotonic()
+        assert run(command) == code
+        assert time.monotonic() - started < 5
 
 
 if __name__ == "__main__":

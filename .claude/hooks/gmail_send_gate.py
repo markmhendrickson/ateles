@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook — block Gmail writes that can SEND without operator approval.
+"""PreToolUse hook — block Gmail calls that send mail or delete a draft without operator approval.
 
 The hazard (observed 2026-07-08, recurred 2026-07-31): `gws gmail users drafts
 update` is NOT a safe staging operation. Re-supplying `raw` + `threadId` on an
@@ -25,6 +25,7 @@ instruction-dependent. It blocks, at PreToolUse:
   - `gws gmail users messages send`  — likewise.
   - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
     that deliver.
+  - `gws gmail users drafts delete`  — removes the draft for good.
 
 Explicitly NOT covered (allowed):
   - `gws gmail users drafts create` / `get` / `list` — staging and reads.
@@ -47,7 +48,10 @@ The override is recognised ONLY as an inline prefix on the gated segment
 itself. An exported/ambient ATELES_ALLOW_GMAIL_SEND is deliberately ignored:
 honouring it would let one `export` silently approve every send for the rest of
 the session, which is the "approval carries forward" failure this gate exists to
-close. Approval is per message, so the override is re-typed per command.
+close. Approval is per message, so the override is re-typed per command, and it
+covers one gated call: the one its own command makes.
+
+The gate checks the command line only. It does not read the files a command runs.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
 own bug).
@@ -62,11 +66,12 @@ from _session_integrity import read_hook_input  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
-# Each pattern matches a Gmail invocation that can deliver mail.
-# Matched against a whitespace-normalized segment.
-SENDING_PATTERNS = [
+# The words of each gated call, in order, with anything between them. They are searched
+# one after the other in a whitespace-normalized segment: one pattern joined with `.*`
+# takes minutes on a long command that repeats the first words.
+GATED_CALLS = [
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bupdate\b"),
+        ("gws", "gmail", "users", "drafts", "update"),
         "drafts update",
         "`drafts update` can CONSUME the draft and send it — this is the call that "
         "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
@@ -75,21 +80,29 @@ SENDING_PATTERNS = [
         "below. An exported/ambient override does not count.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bdrafts\b.*\bsend\b"),
+        ("gws", "gmail", "users", "drafts", "send"),
         "drafts send",
         "This delivers the draft.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\busers\b.*\bmessages\b.*\bsend\b"),
+        ("gws", "gmail", "users", "drafts", "delete"),
+        "drafts delete",
+        "The draft does not go to the trash and cannot be restored.",
+    ),
+    (
+        ("gws", "gmail", "users", "messages", "send"),
         "messages send",
         "This delivers a message.",
     ),
     (
-        re.compile(r"\bgws\b.*\bgmail\b.*\+(send|reply-all|reply|forward)\b"),
+        ("gws", "gmail", "+"),
         "gmail helper send",
         "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
     ),
 ]
+
+WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
+WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
 
 SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
@@ -106,8 +119,21 @@ SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 # executor here.
 TEXT_BEARING_LEADERS = re.compile(
     r"^(?:git\s+(?:commit|tag|notes)|echo|printf|grep|rg|"
-    r"gh\s+(?:pr|issue|release))\b"
+    r"gh\s+(?:pr|issue|release))(?=\s|$)"
 )
+
+# Where a command can start another one inside its segment. A text-bearing command runs what
+# stands there, also in double quotes, and an override does not reach past it. Single quotes
+# are not read, so a backtick in them counts too.
+NESTED = re.compile(r"`|[$<>]\(|(?<![<>])&(?!>)")
+# After a bracket was opened in an earlier segment, a closing one can end the text command.
+NESTED_OR_CLOSED = re.compile(NESTED.pattern + r"|\)")
+
+# A substitution of plain words, quoted or not, such as `$(date '+%F')`: it ends at its bracket,
+# and what follows is text again. A `case` has closing brackets of its own, so it is not plain.
+_PLAIN = r"\w\s.,:/%+=@~*?\-"
+PLAIN_SUBSTITUTION = re.compile(rf"""\$\((?:[{_PLAIN}]|\$(?=\w)|'[{_PLAIN}"]*'|"[{_PLAIN}']*")*\)""")
+NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 
 # An override must PREFIX the sending segment itself (optionally after `env`),
 # which is the documented usage. Anchored at the segment start so an override
@@ -143,6 +169,15 @@ def deny(reason: str) -> int:
 
 
 def guidance(label: str, why: str) -> str:
+    if label == "drafts delete":
+        return (
+            f"Refused: `{label}` removes a draft for good, without an explicit approval."
+            f"\n\n{why}\n\n"
+            f"Deleting a draft requires a yes from the operator in chat for THIS draft — "
+            f"approval for one draft never carries to the next. Once the operator has "
+            f"approved this deletion, re-run the command with the override prefixed:\n"
+            f"  {OVERRIDE_ENV}=1 <the same command>"
+        )
     return (
         f"Refused: `{label}` can send mail on the operator's behalf without an "
         f"explicit approval.\n\n{why}\n\n"
@@ -166,8 +201,29 @@ def _join_line_continuations(command: str) -> str:
     return re.sub(r"\\[ \t]*\n", " ", command)
 
 
+def _end(text: str, words: tuple, at: int = 0) -> int:
+    """Where the words end that stand in the text in this order, with anything between them, or 0."""
+    for word in words:
+        found = WORD[word].search(text, at)
+        if not found:
+            return 0
+        at = found.end()
+    return at
+
+
+def _runs_from(text: str, opened: bool) -> int:
+    """Where a text-bearing command's segment can start another command, or -1 if nowhere."""
+    at = 0
+    while nested := (NESTED_OR_CLOSED if opened else NESTED).search(text, at):
+        plain = PLAIN_SUBSTITUTION.match(text, nested.start())
+        if not plain or NOT_PLAIN.search(plain[0]):
+            return nested.start()
+        at = plain.end()
+    return -1
+
+
 def find_sending_call(command: str):
-    """Return (label, why) for the first unapproved sending segment, or None.
+    """Return (label, why) for the first unapproved gated segment, or None.
 
     The override is evaluated PER SEGMENT: it must prefix the sending segment
     itself. An override prefixing some earlier, unrelated segment does not
@@ -175,7 +231,9 @@ def find_sending_call(command: str):
     `ATELES_ALLOW_GMAIL_SEND=1 echo ok && gws gmail ... send` would smuggle a
     send past the gate.
     """
+    bracket = False
     for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+        opened, bracket = bracket, bracket or "(" in segment
         normalized = " ".join(segment.split())
         if not normalized:
             continue
@@ -183,15 +241,23 @@ def find_sending_call(command: str):
         # TEXT (a commit message, a search, a heredoc) and invokes nothing.
         # This is not a bypass: the leader must be the first token, so a real
         # invocation cannot hide behind it — `echo x && gws ... ` splits into
-        # two segments and the sending one is still judged on its own.
+        # two segments and the sending one is still judged on its own. What
+        # the segment itself can start, such as `$(...)`, is judged as well.
         if TEXT_BEARING_LEADERS.match(normalized):
+            start = _runs_from(normalized, opened)
+            if start < 0:
+                continue
+            normalized = normalized[start:]
+        calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
+        if not calls:
             continue
-        for pattern, label, why in SENDING_PATTERNS:
-            if pattern.search(normalized):
-                if OVERRIDE_PREFIX.match(normalized):
-                    log(f"inline override prefixes this {label}; allowing")
-                    break
-                return label, why
+        if not OVERRIDE_PREFIX.match(normalized):
+            return calls[0][1:]
+        end, label, why = min(calls)
+        if NESTED.search(normalized, 0, end) or any(_end(normalized, words, end) for words, _, _ in GATED_CALLS):
+            return label, why + (" The override covers one call, made by the command it prefixes. This part of the "
+                                 "command makes another one or starts it inside: run each call as a command of its own.")
+        log(f"inline override prefixes this {label}; allowing")
     return None
 
 
