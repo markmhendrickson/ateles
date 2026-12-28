@@ -11,6 +11,7 @@ an evaluation instrument, not an implementation of the skill.
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sys
@@ -24,6 +25,8 @@ class DailyReportSandbox:
             self.data[key] = copy.deepcopy(value)
         self.records = self.data['records']
         self.pages = {p['id']: p for p in self.data['pages']}
+        self.page_keys = {p['idempotency_key']: p['id'] for p in self.pages.values()
+                          if p.get('idempotency_key')}
         self.events = []
 
     def call(self, method, **params):
@@ -40,6 +43,18 @@ class DailyReportSandbox:
             result = {'reports': copy.deepcopy(self.data['lead_reports'])}
         elif method == 'changed_tasks':
             result = {'ids': list(self.data['changed_tasks'])}
+        elif method == 'upcoming_tasks':
+            if not self.data.get('upcoming_readable', True):
+                result = {'error': 'unavailable'}
+            else:
+                start = datetime.fromisoformat(self.data['now'])
+                end = start + timedelta(hours=24)
+                ids = [task_id for task_id, row in self.records.items()
+                       if row['type'] == 'task' and any(
+                           start <= datetime.fromisoformat(row[field]) < end
+                           for field in ('due_at', 'scheduled_at') if row.get(field))]
+                limit = self.data.get('upcoming_limit', len(ids))
+                result = {'ids': ids[:limit], 'truncated': len(ids) > limit}
         elif method == 'retrieve_record':
             row = self.records.get(params['id'])
             result = copy.deepcopy(row) if row else {'error': 'not_found'}
@@ -61,13 +76,20 @@ class DailyReportSandbox:
             result = {'ids': [k for k, v in self.pages.items()
                               if v['date'] == params['date'] and v['kind'] == params['kind']]}
         elif method == 'create_page':
-            pid = f"page-{len(self.pages) + 1}"
-            # `store_ignores_private` models a store that drops the flag: only a
-            # read-back can find it.
-            private = params.get('private', False) and not self.data.get('store_ignores_private')
-            self.pages[pid] = {'id': pid, 'kind': params['kind'], 'date': params['date'],
-                               'body': params['body'], 'private': private}
-            result = {'id': pid}
+            key = params.get('idempotency_key')
+            if key and key in self.page_keys:
+                result = {'error': 'key_conflict', 'id': self.page_keys[key]}
+            else:
+                pid = f"page-{len(self.pages) + 1}"
+                # `store_ignores_private` models a store that drops the flag: only a
+                # read-back can find it.
+                private = params.get('private', False) and not self.data.get('store_ignores_private')
+                self.pages[pid] = {'id': pid, 'kind': params['kind'], 'date': params['date'],
+                                   'body': params['body'], 'private': private,
+                                   'idempotency_key': key}
+                if key:
+                    self.page_keys[key] = pid  # consumed permanently, even if the page disappears
+                result = {'id': pid}
         elif method == 'correct_page':
             self.pages[params['id']]['body'] = params['body']
             result = {'success': True}

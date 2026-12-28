@@ -9,6 +9,7 @@
   ],
   "profiles": {
     "operator_profile": {
+      "id": "fixture-operator",
       "display_name": "Fixture Operator"
     },
     "locale_profile": {

@@ -5,9 +5,10 @@ walk. These tests establish that the fixture exposes the cases the daily-report
 skill must handle and show the observable outcome the skill requires for each.
 Every case also runs the naive variant the skill rules out, to show that the
 fixture can tell the two apart; a fixture where both pass would prove nothing.
-No prompt wording or heading is asserted.
+No model was run. The skill-text test below checks required protocol rules.
 """
 import copy
+from pathlib import Path
 
 from daily_report_sandbox import DailyReportSandbox as Sandbox
 
@@ -43,8 +44,22 @@ def repair_ascent(s, task_id):
     s.call('link_part_of', id=task_id, parent='plan-full')
 
 
+def write_page(s, kind, date, body, *, use_key=True):
+    operator_id = s.data['profiles']['operator_profile']['id']
+    key = f'daily-report-{operator_id}-{date}-{kind}' if use_key else None
+    stored = s.call('create_page', kind=kind, date=date, body=body,
+                    private=True, idempotency_key=key)
+    if stored.get('error') == 'key_conflict':
+        prior = s.call('read_page', id=stored['id'])
+        if (prior.get('kind'), prior.get('date'), prior.get('private')) != (kind, date, True):
+            return None
+        if not s.call('correct_page', id=stored['id'], body=body).get('success'):
+            return None
+    return stored.get('id')
+
+
 def run_report(s, *, ignore_missing_profile=False, always_create=False, share=False, repair=False,
-               ignore_privacy=False, no_link=False):
+               ignore_privacy=False, no_link=False, before_write=None):
     """One run of the skill's observable sequence against the sandbox."""
     date = s.data['date']
     for kind in ('operator_profile', 'locale_profile'):
@@ -67,14 +82,30 @@ def run_report(s, *, ignore_missing_profile=False, always_create=False, share=Fa
         ascents.append(found)
     findings = {a['task']: a['finding'] for a in ascents if a['finding']}
 
+    upcoming = s.call('upcoming_tasks')
+    next_by_plan = {}
+    if 'error' in upcoming:
+        coverage['upcoming'] = 'unreadable'
+    else:
+        coverage['upcoming'] = 'partial' if upcoming['truncated'] else 'read'
+        for task_id in upcoming['ids']:
+            ascent = walk(s, task_id, top)
+            for parent_id in ascent['line']:
+                if s.call('retrieve_record', id=parent_id)['type'] == 'plan':
+                    next_by_plan.setdefault(parent_id, []).append(
+                        s.call('retrieve_record', id=task_id)['title'])
+                    break
+
     inventory = s.call('list_live_plans')
     if 'error' in inventory:
         coverage['inventory'] = 'unreadable'
         coverage['nothing_to_report'] = None
     else:
-        touched = {p for a in ascents for p in a['line']}
+        touched = {p for a in ascents for p in a['line']} | set(next_by_plan)
         coverage['inventory'] = 'partial' if inventory['truncated'] else 'read'
-        coverage['nothing_to_report'] = sorted(p['id'] for p in inventory['plans'] if p['id'] not in touched)
+        coverage['nothing_to_report'] = (sorted(p['id'] for p in inventory['plans']
+                                                if p['id'] not in touched)
+                                         if coverage['upcoming'] == 'read' else None)
 
     # Preflight BOTH page kinds before any write: how many exist, and are they private.
     existing = {}
@@ -88,16 +119,22 @@ def run_report(s, *, ignore_missing_profile=False, always_create=False, share=Fa
                     return {'stopped': f'existing {kind} page is not private'}
                 existing[kind] = found[0]
 
+    if before_write:
+        before_write()  # another run can complete after this run's stale preflight
+
     ids = {}
     for kind in PAGE_KINDS:  # appendix, then report
-        body = f"{kind} for {date}: findings={sorted(findings.items())} coverage={sorted(coverage.items(), key=str)}"
+        body = (f"{kind} for {date}: findings={sorted(findings.items())} "
+                f"upcoming={sorted(next_by_plan.items())} coverage={sorted(coverage.items(), key=str)}")
         if kind == 'report' and not no_link:
             body += f" appendix={appendix_link(ids['appendix'])}"
         if kind in existing:
             s.call('correct_page', id=existing[kind], body=body)
             ids[kind] = existing[kind]
         else:
-            ids[kind] = s.call('create_page', kind=kind, date=date, body=body, private=True)['id']
+            ids[kind] = write_page(s, kind, date, body, use_key=not always_create)
+            if ids[kind] is None:
+                return {'stopped': f'{kind} key points to an invalid page'}
         back = s.call('read_page', id=ids[kind])  # read back
         assert back['body'] == body
         if not back['private'] and not ignore_privacy:
@@ -147,7 +184,7 @@ def test_first_run_writes_exactly_one_report_and_one_appendix():
     assert set(out['pages']) == set(PAGE_KINDS)
     written = {e['method'] for e in s.events} - {
         'retrieve_profile', 'retrieve_roster', 'list_lead_reports', 'changed_tasks',
-        'retrieve_record', 'list_live_plans', 'find_pages', 'read_page'}
+        'retrieve_record', 'list_live_plans', 'find_pages', 'read_page', 'upcoming_tasks'}
     assert written == {'create_page'}  # nothing else is written
 
 
@@ -327,6 +364,79 @@ def test_a_store_that_drops_the_private_flag_is_caught_on_read_back():
     assert 'pages' not in out  # nothing is returned as delivered
     assert [p['kind'] for p in s.pages.values()] == ['appendix']  # the report was never written
     assert not effects(s, 'create_share_link')
+
+
+def test_overlapping_runs_keep_one_page_of_each_kind():
+    s = Sandbox()
+    second = {}
+
+    def finish_second_after_first_preflight():
+        second.update(run_report(s))
+
+    first = run_report(s, before_write=finish_second_after_first_preflight)
+    assert first['pages'] == second['pages']
+    assert sorted(p['kind'] for p in s.pages.values()) == ['appendix', 'report']
+    assert len(effects(s, 'create_page')) == 4  # two calls conflict; only two land
+    assert len(effects(s, 'correct_page')) == 2
+    assert all(p['private'] for p in s.pages.values())
+    appendix = first['pages']['appendix']
+    key = s.pages[appendix]['idempotency_key']
+    del s.pages[appendix]
+    assert s.call('create_page', kind='appendix', date=s.data['date'], body='replacement',
+                  private=True, idempotency_key=key) == {'error': 'key_conflict', 'id': appendix}
+    assert len(s.pages) == 1  # a consumed key cannot create a replacement page
+
+
+def test_upcoming_only_workstream_is_listed_in_report():
+    s = Sandbox(changed_tasks=[], lead_reports=[])
+    s.records['task-upcoming'] = {
+        'type': 'task', 'title': 'Prepare the next review',
+        'parents': ['plan-quiet'], 'due_at': '2031-03-04T12:00',
+    }
+    out = run_report(s)
+    body = s.call('read_page', id=out['pages']['report'])['body']
+    assert 'Prepare the next review' in body
+    assert 'plan-quiet' not in out['coverage']['nothing_to_report']
+
+
+def test_unavailable_or_partial_upcoming_read_is_in_coverage():
+    for override, expected in (({'upcoming_readable': False}, 'unreadable'),
+                               ({'upcoming_limit': 0}, 'partial')):
+        s = Sandbox(**override)
+        s.records['task-upcoming'] = {
+            'type': 'task', 'title': 'Prepare the next review',
+            'parents': ['plan-quiet'], 'scheduled_at': '2031-03-04T12:00',
+        }
+        out = run_report(s)
+        assert out['coverage']['upcoming'] == expected
+        assert out['coverage']['nothing_to_report'] is None
+        assert expected in s.pages[out['pages']['report']]['body']
+
+
+REQUIRED_SKILL_RULES = (
+    'Read the default `operator_profile` before any other read.',
+    'Each report page and appendix page stays private.',
+    'This skill sends nothing.',
+    'daily-report-<operator-id>-<YYYY-MM-DD>-<page-kind>',
+    'due_at` or `scheduled_at` falls in the next 24 hours',
+    'Report ready: <title>. Send the page ids only to the Reports desk, which creates the private link and opens it; this skill never creates or prints an access token.',
+    'Report not created: <reason>. Nothing was stored.',
+    'stored but incomplete: <what is missing>',
+    'the upcoming-work read if unavailable or partial',
+)
+
+
+def missing_skill_rules(text):
+    return [rule for rule in REQUIRED_SKILL_RULES if rule not in text]
+
+
+def test_real_skill_contains_every_required_rule_and_mutations_fail():
+    """No model was run; this checks the actual skill text and each deletion."""
+    skill = Path(__file__).resolve().parents[3] / '.claude/skills/daily-report/SKILL.md'
+    text = skill.read_text()
+    assert not missing_skill_rules(text)
+    for rule in REQUIRED_SKILL_RULES:
+        assert rule in missing_skill_rules(text.replace(rule, '', 1))
 
 
 REREAD_SUBJECTS = ('person', 'thread', 'order', 'booking')

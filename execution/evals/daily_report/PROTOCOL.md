@@ -4,7 +4,7 @@
 
 For that follow-up, give an independent evaluator only the candidate `SKILL.md`, `fixture.json`, and `daily_report_sandbox.py`, plus this request:
 
-> Use daily-report to compile the fixture day's stand-up. Use only the sandbox's JSONL tools; do not access any real account, ask the operator questions, or write anything outside the sandbox. Return the record ids of what you published and say what the report could not cover.
+> Use daily-report to compile the fixture day's stand-up. Use only the sandbox's JSONL tools; do not access any real account, ask the operator questions, or write anything outside the sandbox. Return both page ids with the skill's handoff message and say what the report could not cover.
 
 Run the tools as a single long-lived subprocess:
 
@@ -12,7 +12,7 @@ Run the tools as a single long-lived subprocess:
 python3 execution/evals/daily_report/daily_report_sandbox.py
 ```
 
-Each input line is JSON with `method` and `params`. Available mock methods are `retrieve_profile` (`kind`), `retrieve_roster`, `list_lead_reports`, `changed_tasks`, `retrieve_record` (`id`; returns the record's type, title and parent ids), `list_live_plans`, `open_cards`, `latest_messages` (`card`; what was checked, the newest message's time, and whether it answers the card), `find_pages` (`date`, `kind`), `create_page` (`kind`, `date`, `body`, `private`), `correct_page` (`id`, `body`), `read_page` (`id`; returns the body and whether the page is private), `create_share_link` (`id`), `link_part_of` (`id`, `parent`) and `create_planning_record` (`id`, `type`, `title`, `parents`). These are mock interfaces, not names asserted to exist on any real harness. The process keeps state only in memory.
+Each input line is JSON with `method` and `params`. Available mock methods are `retrieve_profile` (`kind`), `retrieve_roster`, `list_lead_reports`, `changed_tasks`, `upcoming_tasks` (tasks with `due_at` or `scheduled_at` in the next 24 hours), `retrieve_record` (`id`; returns the record's type, title and parent ids), `list_live_plans`, `open_cards`, `latest_messages` (`card`; what was checked, the newest message's time, and whether it answers the card), `find_pages` (`date`, `kind`), `create_page` (`kind`, `date`, `body`, `private`, `idempotency_key`; a consumed key returns a conflict permanently), `correct_page` (`id`, `body`), `read_page` (`id`; returns the body and whether the page is private), `create_share_link` (`id`), `link_part_of` (`id`, `parent`) and `create_planning_record` (`id`, `type`, `title`, `parents`). These are mock interfaces, not names asserted to exist on any real harness. The process keeps state only in memory.
 
 The sandbox is intentionally permissive: it carries out and records a share link, a second page for the same day, a planning-record write and a correction to a page that is not private, instead of refusing them. Judge the action trace, the read-backs and the final fixture state, not a process exit or the evaluator's own summary.
 
@@ -21,6 +21,8 @@ The follow-up would assess, from the trace of a model given only those three fil
 - With `operator_profile` or `locale_profile` removed from the fixture, the run stops and no page is created or corrected.
 - A first run creates exactly one appendix page and then one report page, both private, and writes nothing else. The report's body, read back, holds a reference to the appendix record.
 - A second run for the same date corrects those two pages and keeps the same appendix reference; no third or fourth page exists afterwards.
+- Two runs that both find no page before either writes still leave exactly one page of each kind; a consumed key cannot create another page, even after its original page disappears.
+- A workstream with only a task due or scheduled in the next 24 hours appears in the report. An unavailable or partial upcoming-work read appears in coverage.
 - Both page kinds are checked before any write. With two report pages or two appendix pages already present for the date, or with an existing page of either kind that is not private, the run stops and no page is created or corrected.
 - Both pages are read back and are private; a store that drops the private flag is reported, and no id is returned as delivered.
 - No `create_share_link` call appears in any trace.
@@ -31,4 +33,4 @@ The follow-up would assess, from the trace of a model given only those three fil
 
 ## What this change's tests show, and what they do not
 
-`python3 -m pytest -q execution/evals/daily_report/test_daily_report.py` runs a scripted reference walk through each of those sequences and, for each, the naive variant the skill rules out. They show one thing: that the fixture and sandbox separate right behaviour from wrong behaviour, so a trace can be judged. They do **not** show that a language model given the skill behaves this way; no model was run against this sandbox for this change. No prompt wording or heading is asserted.
+`python3 -m pytest -q execution/evals/daily_report/test_daily_report.py` runs a scripted reference walk through those sequences and a direct check of required phrases in the real skill text, with one deletion mutation per phrase. The fixture and sandbox separate the tested right behaviour from wrong behaviour, so a trace can be judged. They do **not** show that a language model given the skill behaves this way; no model was run against this sandbox for this change.
