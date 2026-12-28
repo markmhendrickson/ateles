@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -193,6 +194,68 @@ def test_startup_receipt_ledger_write_failure_keeps_launching_receipt_and_logs_u
     text = audit.read_text()
     assert '"stage": "settling"' in text and '"stage": "settled"' not in text
     assert any("receipt" in m and "uncertain (OSError)" in m for m in caplog.messages)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("malformed", "its evidence is incomplete or malformed"),
+    ("launched", "a run was already launched"),
+    ("recent", "it was recorded after this daemon started"),
+])
+def test_startup_names_each_launching_receipt_it_leaves_alone_and_why(monkeypatch, tmp_path, caplog, fault, reason):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    if fault == "malformed":
+        entry["branch"] = 5
+    elif fault == "launched":
+        entry["run_id"] = "fly-1"
+    else:
+        entry["recorded_at"] = time.time() + 3600
+    assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, {"status": "executing", "notes": "", "version": 1})
+    with caplog.at_level("INFO"):
+        counts = asyncio.run(apis.settle_orphaned_fly_startup())
+    assert counts == {"receipts": 0}
+    assert any(key in m and reason in m and "fly_delivery_receipt.py list" in m for m in caplog.messages)
+
+
+def test_startup_reports_a_lost_closing_audit_line_without_calling_the_write_uncertain(
+    monkeypatch, tmp_path, caplog
+):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    key = "owner/repo#task:" + TASK
+    entry = {"status": "launching", "run_id": "", "commit": "", "task_id": TASK,
+             "recorded_at": 1, "branch": "branch", "token": "t"}
+    assert ledger.reserve_delivery(key, entry)
+    _present_empty_waiters(ledger)
+    import fly_delivery_receipt
+
+    real_append = fly_delivery_receipt._append_audit
+
+    def append(ledger_, line):
+        if line.get("stage") == "settled":
+            raise OSError("disk full")
+        return real_append(ledger_, line)
+
+    monkeypatch.setattr(fly_delivery_receipt, "_append_audit", append)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, {"status": "executing", "notes": "", "version": 1})
+    with caplog.at_level("INFO"):
+        counts = asyncio.run(apis.settle_orphaned_fly_startup())
+    assert counts == {"receipts": 1}
+    assert ledger.delivery_receipts()[key]["status"] == "not_delivered"
+    assert any("settled in the ledger" in m and "audit line was not written (OSError)" in m
+               for m in caplog.messages)
+    assert not any("uncertain" in m for m in caplog.messages)
 
 
 def test_startup_leaves_live_owner_and_launched_receipt_untouched(monkeypatch, tmp_path):

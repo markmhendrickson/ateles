@@ -2756,6 +2756,16 @@ _tasks_in_dispatch: dict[str, int] = {}
 _RECOVERY_INTERVAL_S = 300
 
 
+# [COPY: startup settlement left a launching receipt alone; says why and where to look]
+_STARTUP_RECEIPT_SKIPPED = (
+    "[%s] Fly startup settlement: receipt %s left unchanged because %s. "
+    "Inspect it with `fly_delivery_receipt.py list`; do not clear it unless its task is closed.")
+# [COPY: the receipt was settled but the closing audit line could not be written]
+_STARTUP_RECEIPT_AUDIT_LOST = (
+    "[%s] Fly startup settlement: receipt %s is settled in the ledger but its closing "
+    "audit line was not written (%s). Check that the receipt and the audit file agree.")
+
+
 async def settle_orphaned_fly_startup() -> dict[str, int]:
     """Settle only a Fly launch receipt whose pre-start owner or launch is no longer live.
 
@@ -2804,14 +2814,22 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
                       DAEMON_NAME, type(exc).__name__)
 
     for key, entry in doc.get("deliveries", {}).items():
+        if entry.get("status") != "launching":
+            continue  # only a launching receipt is this function's business
         task_id = entry.get("task_id")
-        if (not _exact_text(task_id) or entry.get("status") != "launching"
-                or entry.get("run_id") != "" or entry.get("commit") not in (None, "")
-                or not isinstance(entry.get("branch"), str)
-                or not isinstance(entry.get("recorded_at"), (int, float))
-                or entry["recorded_at"] >= started_at
-                or any(row.get("task_id") == task_id
-                       for row in doc["in_flight"].values())):
+        if (not _exact_text(task_id) or not isinstance(entry.get("branch"), str)
+                or not isinstance(entry.get("recorded_at"), (int, float))):
+            skipped = "its evidence is incomplete or malformed"
+        elif entry.get("run_id") != "" or entry.get("commit") not in (None, ""):
+            skipped = "a run was already launched, so the run's own settlement owns it"
+        elif entry["recorded_at"] >= started_at:
+            skipped = "it was recorded after this daemon started"
+        elif any(row.get("task_id") == task_id for row in doc["in_flight"].values()):
+            skipped = "its task is still in flight"
+        else:
+            skipped = ""
+        if skipped:
+            log.info(_STARTUP_RECEIPT_SKIPPED, DAEMON_NAME, key, skipped)
             continue
         identity = {"by": "apis", "action": "settle_delivery_receipt", "key": key,
                     "status": "launching", "run_id": "", "branch": entry.get("branch"),
@@ -2833,8 +2851,11 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
             counts["receipts"] += 1
             log.info("[%s] Fly startup settlement: receipt %s not_delivered (task %s)",
                      DAEMON_NAME, key, task_id)
-            fly_delivery_receipt._append_audit(
-                ledger, {**identity, "stage": "settled", "at": datetime.now(timezone.utc).isoformat()})
+            try:
+                fly_delivery_receipt._append_audit(
+                    ledger, {**identity, "stage": "settled", "at": datetime.now(timezone.utc).isoformat()})
+            except Exception as exc:  # noqa: BLE001 — the receipt is already settled
+                log.error(_STARTUP_RECEIPT_AUDIT_LOST, DAEMON_NAME, key, type(exc).__name__)
         except Exception as exc:  # noqa: BLE001 — uncertain writes stay visible for inspection
             log.error("[%s] Fly startup settlement: receipt %s uncertain (%s)",
                       DAEMON_NAME, key, type(exc).__name__)
