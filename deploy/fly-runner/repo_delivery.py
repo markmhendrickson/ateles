@@ -1335,7 +1335,7 @@ def require_existing_pr(*, repository: str, number: int, branch: str,
 
 @_boundary(PR_FAILED)
 def open_or_update_pr(*, repository: str, branch: str, default_branch: str, token: str,
-                      title: str, body: str) -> PullRequest:  # fmt: skip
+                      title: str, body: str, draft: bool = False) -> PullRequest:  # fmt: skip
     """The open pull request whose head is *branch* (updated with the agent's
     text when it gave one), or a new one against the default branch."""
     check_repository(repository)
@@ -1360,12 +1360,40 @@ def open_or_update_pr(*, repository: str, branch: str, default_branch: str, toke
                 raise RepoWorkError(PR_FAILED, "the pull request could not be updated",
                                     _status_word(status))  # fmt: skip
         return PullRequest(number=existing.number, url=existing.url, action="updated")
-    status, made = _api("POST", f"/repos/{repository}/pulls", token,
-                        {"title": title or f"Changes on {branch}", "head": branch,
-                         "base": default_branch, "body": body})  # fmt: skip
+    payload = {"title": title or f"Changes on {branch}", "head": branch,
+               "base": default_branch, "body": body}
+    if draft:
+        payload["draft"] = True
+    status, made = _api("POST", f"/repos/{repository}/pulls", token, payload)
     created = _pr_from(made, repository, branch, default_branch) if status == 201 else None
     if created is None:
         raise RepoWorkError(PR_FAILED, "the pull request could not be opened", _status_word(status))
+    if draft:
+        # A successful create response does not prove that GitHub kept the
+        # requested review state. Read the created PR by its number.
+        read_status, read_payload = _api("GET", f"/repos/{repository}/pulls/{created.number}", token)
+        read_pr = (_pr_from(read_payload, repository, branch, default_branch)
+                   if read_status == 200 else None)
+        if (read_pr is None or read_pr.number != created.number
+                or not isinstance(read_payload, dict)
+                or not isinstance(read_payload.get("draft"), bool)
+                or read_payload["draft"] is not True):
+            # The pull request this call just created may be ready for review, or
+            # its state is unknown. Close it so a ready one cannot stay open, and
+            # say whether that worked.
+            closed, closed_payload = _api(
+                "PATCH", f"/repos/{repository}/pulls/{created.number}", token,
+                {"state": "closed"})  # fmt: skip
+            # A 200 alone is not proof: the answer must itself say the PR is closed.
+            shut = (closed == 200 and isinstance(closed_payload, dict)
+                    and closed_payload.get("state") == "closed")
+            outcome = "and was closed" if shut else "and could not be closed; close it by hand"
+            if read_pr is None or not isinstance(read_payload, dict) \
+                    or not isinstance(read_payload.get("draft"), bool):
+                raise RepoWorkError(
+                    PR_FAILED, f"the created pull request draft state could not be read back, {outcome}")
+            raise RepoWorkError(
+                PR_FAILED, f"the created pull request is ready for review despite the draft request, {outcome}")
     return PullRequest(number=created.number, url=created.url, action="opened")
 
 

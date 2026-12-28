@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import errno
+import inspect
 import json
 import os
 import stat
@@ -86,7 +87,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(run_job, "probe_paths_default",
                         lambda: (str(tmp_path / "operator.env"),))
     monkeypatch.setenv(run_job.DEADLINE_ENV, _deadline_in(900))
-    api = {"calls": [], "open": [], "fail": {}, "disk": []}
+    api = {"calls": [], "open": [], "fail": {}, "disk": [], "created": []}
     cleanup_errors = []
     real_clear, real_remove = rd._clear, rd.remove_work
 
@@ -118,9 +119,18 @@ def world(tmp_path, monkeypatch):
         if method in api["fail"]:
             return api["fail"][method], None
         if method == "GET":
+            if path == f"/repos/{REPO}/pulls/7" and api["created"]:
+                return 200, {**api["created"][-1],
+                             "draft": api.get("draft_readback", api["created"][-1]["draft"])}
             return 200, api["open"]
         number = 7 if method == "POST" else int(path.rsplit("/", 1)[1])
-        return (201 if method == "POST" else 200), _pr(number)
+        made = _pr(number)
+        if method == "POST":
+            made["draft"] = bool(body.get("draft", False))
+            api["created"].append(made)
+        if method == "PATCH" and isinstance(body, dict) and "state" in body:
+            made["state"] = api.get("close_answer", body["state"])
+        return (201 if method == "POST" else 200), made
 
     monkeypatch.setattr(rd, "_api", fake_api)
     return {"home": home, "remote": remote, "work_root": work_root, "api": api, "tmp": tmp_path, "cleanup_errors": cleanup_errors}
@@ -449,6 +459,7 @@ def test_a_delivery_pushes_the_branch_and_opens_the_pull_request(world):
     assert methods == ["GET", "POST"]
     post = world["api"]["calls"][1][3]
     assert post == {"title": "Fix the gate", "head": BRANCH, "base": "main", "body": "What changed."}
+    assert world["api"]["created"][0]["draft"] is False
     # The CLI ran in its checkout, was told it, and never held the token.
     assert seen["cwd"].endswith("/checkout") and seen["argv"][3] == seen["cwd"]
     assert b"@@ATELES_JOB_PR_FILE@@" not in seen["stdin"]
@@ -1067,7 +1078,8 @@ def existing_correction(world, monkeypatch, request):
 
 def test_existing_correction_preserves_wip_and_updates_only_the_admitted_pr(world, existing_correction):
     spec, calls, _ = existing_correction
-    rc, record = _run(_job(world["tmp"], delivery=spec), _agent(world))
+    # Even a draft request on a correction cannot alter the PR's state.
+    rc, record = _run(_job(world["tmp"], delivery={**spec, "pr_draft": True}), _agent(world))
     assert rc == 0 and record["delivery_status"] == "updated"
     assert record["pr_number"] == 12
     assert record["delivery_branch"] == spec["branch"]
@@ -1227,6 +1239,56 @@ def test_optional_exact_head_is_only_absent_for_legacy_new_delivery(target):
     spec = run_job._load_delivery(raw, REPO, secrets, ())
     assert spec.pr_number == (12 if target else None)
     assert spec.head_sha == ("a" * 40 if target else "")
+
+
+def test_draft_delivery_spec_opens_a_draft(world):
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "opened"
+    posts = [body for method, _, _, body in world["api"]["calls"] if method == "POST"]
+    assert posts and posts[0]["draft"] is True
+    assert world["api"]["created"][0]["draft"] is True
+
+
+def test_draft_delivery_reports_ready_pr_as_failure(world):
+    world["api"]["draft_readback"] = False
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "pr_failed"
+    assert "ready for review despite the draft request, and was closed" in record["delivery_reason"]
+    assert world["api"]["created"][0]["draft"] is True
+    patches = [(path, body) for method, path, _, body in world["api"]["calls"] if method == "PATCH"]
+    assert patches == [(f"/repos/{REPO}/pulls/7", {"state": "closed"})]
+
+
+def test_draft_delivery_does_not_claim_closed_when_github_still_shows_it_open(world):
+    world["api"]["draft_readback"] = False
+    world["api"]["close_answer"] = "open"
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "pr_failed"
+    assert "and could not be closed; close it by hand" in record["delivery_reason"]
+    assert "and was closed" not in record["delivery_reason"]
+
+
+def test_draft_delivery_says_when_the_ready_pr_could_not_be_closed(world):
+    world["api"]["draft_readback"] = False
+    world["api"]["fail"]["PATCH"] = 500
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": True})
+    rc, record = _run(job_dir, _agent(world))
+    assert rc == 0 and record["delivery_status"] == "pr_failed"
+    assert "and could not be closed; close it by hand" in record["delivery_reason"]
+
+
+@pytest.mark.parametrize("flag", ["true", 1, None])
+def test_malformed_draft_flag_refuses_before_push_or_pr(world, capsys, flag):
+    job_dir = _job(world["tmp"], delivery={**DELIVERY, "pr_draft": flag})
+    rc, record = _run(job_dir, lambda *a, **k: pytest.fail("the CLI must not run"))
+    assert rc == run_job.EXIT_JOB_INVALID and record is None
+    assert "delivery pr_draft must be a boolean" in capsys.readouterr().out
+    assert _remote_ref(world) is None
+    assert world["api"]["calls"] == []
+    assert 'raw.get("pr_draft", False)' not in inspect.getsource(run_job._load_delivery)
 
 
 # ── A correction's change summary is a comment, never a description ──────────

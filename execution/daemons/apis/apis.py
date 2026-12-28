@@ -1715,7 +1715,7 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
         plan = build_delivery.plan_fly_delivery(
             repository, f"task-{entity_id[-8:]}", key=receipt_key,
             issue_number=key[1] if key else None, target=target, source_key=source_key,
-            task_id=entity_id,
+            task_id=entity_id, task_snapshot=task_snapshot,
         )
     except build_delivery.BuildWorktreeError as exc:
         if target:

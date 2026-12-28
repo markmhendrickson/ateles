@@ -8898,6 +8898,7 @@ class SwarmDispatcher:
         plan = build_delivery.plan_fly_delivery(
             trigger.repository, f"issue-{trigger.number}", key=key,
             issue_number=trigger.number,
+            task_snapshot={"title": trigger.title, "body": trigger.body},
         )
         if plan is not None:
             with contextlib.ExitStack() as claims:

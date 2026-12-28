@@ -48,6 +48,7 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -73,6 +74,8 @@ DELIVERY_ACTION_TYPE = "open_or_merge_pr"
 # Where each repository's clone lives, as "owner/name=/path" pairs separated by
 # commas. Unlisted repositories fall back to ~/repos/<name>.
 BUILD_CLONES_ENV = "ATELES_BUILD_CLONES"
+# Comma-separated owner/name repositories whose merge deploys. Empty by default.
+MERGE_DEPLOYS_REPOS_ENV = "ATELES_MERGE_DEPLOYS_REPOS"
 
 _GIT_TIMEOUT_S = 120
 
@@ -840,6 +843,32 @@ FLY_DELIVERY_REGISTRY_ENV = "APIS_FLY_LEDGER_FILE"
 # No receipt status is retryable: see the note above (and its one exception).
 
 
+def pr_draft_decision(snapshot: Mapping[str, object] | None,
+                      repository: str) -> tuple[bool, str]:
+    """Whether a new PR must be a draft, and the reason to report after opening."""
+    repo = validate_repository(repository).lower()
+    raw = os.environ.get(MERGE_DEPLOYS_REPOS_ENV, "")
+    if raw != "":
+        # The list is a safety setting. When it is set, every entry must be a strict
+        # owner/name; a blank or malformed entry means the list cannot be trusted to
+        # name this repository, so the pull request is opened as a draft.
+        entries = [name.strip() for name in raw.split(",")]
+        try:
+            listed = {validate_repository(name).lower() for name in entries}
+        except BuildWorktreeError:
+            return True, "repository list unreadable"
+        if repo in listed:
+            return True, "repository list"
+    task = snapshot or {}
+    if "pr_draft" in task:
+        # A present field that is anything but False (null and malformed values
+        # included) must never produce a ready PR.
+        return (True, "field") if task["pr_draft"] is not False else (False, "")
+    # The brief text is never read: a task asks for a draft with ``pr_draft: true``
+    # and for a ready PR by leaving the field out or setting it to false.
+    return False, ""
+
+
 @dataclass(frozen=True)
 class FlyDeliveryPlan:
     repository: str
@@ -853,6 +882,8 @@ class FlyDeliveryPlan:
     # findable by task when its key no longer derives from the task (the
     # task's repository changed mid-run). Empty for a non-task delivery.
     task_id: str = ""
+    pr_draft: bool = False
+    draft_reason: str = ""
 
     def spec(self) -> dict:
         """The job.json delivery spec the Fly job runner accepts."""
@@ -860,6 +891,8 @@ class FlyDeliveryPlan:
                 "author_name": FLY_DELIVERY_AUTHOR[0], "author_email": FLY_DELIVERY_AUTHOR[1]}
         if self.target:
             spec.update(pr_number=str(self.target.number), head_sha=self.target.head_sha)
+        elif self.pr_draft:
+            spec["pr_draft"] = True
         return spec
 
 
@@ -874,7 +907,8 @@ class FlyDeliveryEnded(RuntimeError):
 
 def plan_fly_delivery(repository: str, label: str, *, key: str,
                       issue_number: int | None, target: ExistingPRTarget | None = None,
-                      source_key: str = "", task_id: str = "") -> FlyDeliveryPlan | None:  # fmt: skip
+                      source_key: str = "", task_id: str = "",
+                      task_snapshot: Mapping[str, object] | None = None) -> FlyDeliveryPlan | None:  # fmt: skip
     """A Fly delivery plan when the operator opted deliveries onto Fly, else
     None (the builder runs locally, exactly as before)."""
     import fly_runner
@@ -885,10 +919,12 @@ def plan_fly_delivery(repository: str, label: str, *, key: str,
         return None
     validate_repository(repository)
     branch, _, _ = _new_branch(label) if target is None else (target.branch, "", "")
+    draft, reason = pr_draft_decision(task_snapshot, repository) if target is None else (False, "")
     return FlyDeliveryPlan(repository=repository, branch=branch,
                            base_branch=target.base_branch if target else FLY_DELIVERY_BASE_BRANCH, key=key,
                            issue_number=issue_number, target=target, source_key=source_key,
-                           task_id=str(task_id or "").strip())  # fmt: skip
+                           task_id=str(task_id or "").strip(), pr_draft=draft,
+                           draft_reason=reason)  # fmt: skip
 
 
 
@@ -1833,6 +1869,12 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
             reason = f"read-back error: {type(exc).__name__}"
         result.fly_delivery_readback = "failed" if reason else "passed"
         result.fly_delivery_readback_reason = reason or ""
+        if reason:
+            result.ok = False
+        if result.fly_delivery_status == "opened" and plan.pr_draft and not reason:
+            log.info("[apis] pull request opened as a draft (%s)", plan.draft_reason)
+        if not plan.pr_draft and plan.draft_reason:
+            result.fly_draft_notice = plan.draft_reason
     else:
         result.fly_delivery_readback = "not_applicable"
     try:
@@ -1871,11 +1913,69 @@ async def verify_fly_delivery(result, plan) -> str | None:
                         or result.fly_delivery_branch != plan.branch
                         or result.fly_delivery_commit == plan.target.head_sha):
         return "the existing PR correction did not report its admitted target and a new head"
-    return await asyncio.to_thread(
+    reason = await asyncio.to_thread(
         read_back_delivered_pr, repo=plan.repository, number=result.fly_pr_number,
         base=plan.base_branch, branch=result.fly_delivery_branch,
         commit=result.fly_delivery_commit, require_open=bool(plan.target),
         token_provider=lambda repo: github_app_token.identity_token("pr_opener", repo))  # fmt: skip
+    created_draft = plan.pr_draft and result.fly_delivery_status == "opened"
+    if not created_draft:
+        return reason
+    # A pull request this delivery just opened as a draft is checked and, if it is
+    # not provably a draft, closed even when the general read-back already failed:
+    # the delivery is reported failed either way, and the PR must not stay open
+    # with its draft state unknown.
+    draft_reason = await asyncio.to_thread(_verify_created_pr_draft, plan.repository, result.fly_pr_number)
+    if reason and draft_reason:
+        return f"{reason}; {draft_reason}"
+    return reason or draft_reason
+
+
+def _verify_created_pr_draft(repository: str, number: int) -> str | None:
+    """Check GitHub's current draft state with the designated PR-opener identity."""
+    from lib import github_app_token
+
+    try:
+        token = github_app_token.identity_token("pr_opener", repository)
+    except (OSError, ValueError):
+        token = ""
+    if not isinstance(token, str) or not token:
+        return ("draft state could not be read back: PR-opener credential unavailable, "
+                "and the pull request could not be closed; close it by hand")
+    try:
+        done = subprocess.run(
+            ["gh", "api", f"repos/{repository}/pulls/{number}"],
+            capture_output=True, text=True, timeout=30, check=False,
+            env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token},
+        )
+        payload = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        payload = None
+    if not isinstance(payload, dict) or type(payload.get("draft")) is not bool:
+        return ("created pull request draft state could not be read back from GitHub, "
+                + _close_created_pr(repository, number, token))
+    if payload["draft"] is not True:
+        return ("created pull request is ready for review despite the draft request, "
+                + _close_created_pr(repository, number, token))
+    return None
+
+
+def _close_created_pr(repository: str, number: int, token: str) -> str:
+    """Close the pull request this delivery just created, and say whether GitHub's
+    own answer shows it closed: a ready one must not stay open after a failed
+    draft check."""
+    try:
+        done = subprocess.run(
+            ["gh", "api", "-X", "PATCH", f"repos/{repository}/pulls/{number}", "-f", "state=closed"],
+            capture_output=True, text=True, timeout=30, check=False,
+            env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token},
+        )
+        payload = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        payload = None
+    if isinstance(payload, dict) and payload.get("state") == "closed":
+        return "and it was closed"
+    return "and it could not be closed; close it by hand"
 
 
 _FLY_STATUS_TEXT = {
@@ -1943,6 +2043,10 @@ def fly_delivery_summary(result, key: str = "") -> str:
         branch=result.fly_delivery_branch or "its branch",
         commit=(result.fly_delivery_commit or "")[:12] or "commit not reported",
         run=result.remote_run_id or "not known", status=status or "none")
+    if getattr(result, "fly_draft_notice", ""):
+        text += "; draft was mentioned without a clear request, so delivery did not request draft status"
+    if getattr(result, "fly_delivery_readback", "") == "failed":
+        text += f"; read-back failed: {result.fly_delivery_readback_reason or 'outcome unverified'}"
     existing = getattr(result, "fly_existing_pr_number", None)
     state = delivery_push_state(result)
     if existing and status in {"push_failed", "pr_failed", "no_time"}:

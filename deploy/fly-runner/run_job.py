@@ -250,6 +250,7 @@ class DeliverySpec:
     author_email: str
     pr_number: int | None = None
     head_sha: str = ""
+    pr_draft: bool = False
 
 
 @dataclass
@@ -296,10 +297,20 @@ def _load_delivery(raw: Any, repository: str, secrets: dict[str, str],
                    child_names: tuple[str, ...]) -> DeliverySpec:  # fmt: skip
     """The job's delivery spec, or ``JobError`` naming what is wrong."""
     rd = _repo_delivery()
-    if not isinstance(raw, dict) or set(raw) not in (DELIVERY_KEYS, DELIVERY_KEYS | {"pr_number", "head_sha"}):
+    if not isinstance(raw, dict):
+        raise JobError("delivery must be an object")
+    keys = set(raw)
+    optional_draft = {"pr_draft"} if "pr_draft" in keys else set()
+    if keys - optional_draft not in (DELIVERY_KEYS, DELIVERY_KEYS | {"pr_number", "head_sha"}):
         raise JobError("delivery must be an object with exactly "
                        + ", ".join(sorted(DELIVERY_KEYS)))  # fmt: skip
-    if not all(isinstance(raw[k], str) and raw[k] for k in raw):
+    if "pr_draft" in raw:
+        if type(raw["pr_draft"]) is not bool:
+            raise JobError("delivery pr_draft must be a boolean")
+        pr_draft = raw["pr_draft"]
+    else:
+        pr_draft = False  # An omitted flag requests a ready pull request.
+    if not all(isinstance(raw[k], str) and raw[k] for k in keys - optional_draft):
         raise JobError("every delivery field must be a non-empty string")
     if DELIVERY_TOKEN_NAME not in secrets:
         raise JobError("a delivery needs its GitHub token")
@@ -321,7 +332,8 @@ def _load_delivery(raw: Any, repository: str, secrets: dict[str, str],
     return DeliverySpec(branch=raw["branch"], base_branch=raw["base_branch"],
                         author_name=raw["author_name"], author_email=raw["author_email"],
                         pr_number=int(raw["pr_number"]) if "pr_number" in raw else None,
-                        head_sha=raw.get("head_sha", ""))  # fmt: skip
+                        head_sha=raw.get("head_sha", ""),
+                        pr_draft=pr_draft)  # fmt: skip
 
 
 def load_job(job_dir: Path) -> Job:
@@ -1669,7 +1681,7 @@ def _deliver(job: Job, delivery: DeliveryRun, rc: int, timed_out: bool,
                 title, body = _pr_text(rd, work, job.secrets)
                 pr = rd.open_or_update_pr(repository=job.repository, branch=spec.branch,
                                           default_branch=spec.base_branch, token=token,
-                                          title=title, body=body)  # fmt: skip
+                                          title=title, body=body, draft=spec.pr_draft)  # fmt: skip
         except rd.RepoWorkError as exc:
             failure, failed_category = str(exc), exc.category
             # These guard/deadline outcomes explicitly precede send-pack.
