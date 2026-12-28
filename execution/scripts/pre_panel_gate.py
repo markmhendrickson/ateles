@@ -2,9 +2,12 @@
 """Read-only pre-panel checks for one pull request head.
 
 Configure with --repo, --scan-tree, --size-limit (default 1200), and
-ATELES_GH_TOKEN. The scan tree must be a dedicated checkout with origin set to
-the configured repository. A full panel is gated once per head; --lens permits
-an individual lens to re-review that head. No credential lookup occurs here.
+ATELES_GH_TOKEN. The scan tree must be a dedicated checkout whose origin is
+exactly the configured repository on github.com. Exit 0 and "GATE PASS" mean
+every check passed; any other exit is a refusal with its reasons on stdout. This
+command only reports: a launcher that starts a review panel must itself treat a
+non-zero exit as a refusal. It does not count or limit panels. No credential
+lookup occurs here.
 """
 
 from __future__ import annotations
@@ -15,12 +18,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis"))
 import check_pr_design_basis as design  # noqa: E402
 
-LENSES = frozenset({"pm", "arch", "qa", "security", "ux"})
 GOOD = frozenset({"SUCCESS"})
 PATH = re.compile(r"(?<![\w/])(?:docs/[\w./-]+|[\w.-]+/[\w./-]+\.[A-Za-z0-9]+)")
 BACKTICK_FILE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
@@ -51,8 +54,12 @@ def check_state(checks: list[dict]) -> tuple[str, list[str]]:
     return ("red" if red else "pending" if pending else "green"), red + pending
 
 
-def evaluate(pr: dict, *, path_exists, scan_clean, panel_exists, size_limit: int = 1200,
-             lens: str | None = None) -> list[str]:
+def _count(pr: dict, key: str) -> int | None:
+    value = pr.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+def evaluate(pr: dict, *, path_exists, scan_clean, size_limit: int = 1200) -> list[str]:
     """Return every reason this head cannot start the requested review."""
     reasons: list[str] = []
     head = pr.get("headRefOid") or ""
@@ -76,13 +83,13 @@ def evaluate(pr: dict, *, path_exists, scan_clean, panel_exists, size_limit: int
     missing = sorted(path for path in named if not path_exists(path))
     if missing:
         reasons.append("body paths missing on base: " + ", ".join(missing))
-    size = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
-    if size > size_limit:
-        reasons.append(f"size {size} exceeds {size_limit} changed lines")
+    additions, deletions = _count(pr, "additions"), _count(pr, "deletions")
+    if additions is None or deletions is None:
+        reasons.append("changed-line counts unreadable")
+    elif additions + deletions > size_limit:
+        reasons.append(f"size {additions + deletions} exceeds {size_limit} changed lines")
     if not scan_clean():
         reasons.append("secret and personal-data scan failed or unreadable")
-    if lens is None and head and panel_exists(head):
-        reasons.append("full panel already exists on this head")
     return reasons
 
 
@@ -102,13 +109,6 @@ def github_env() -> dict:
 
 def gh_json(args: list[str]):
     return json.loads(run(["gh", *args], env=github_env()))
-
-
-def comments(repo: str, number: int) -> list[dict]:
-    pages = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100", "--paginate", "--slurp"])
-    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
-        raise ValueError("comment pages unreadable")
-    return [comment for page in pages for comment in page]
 
 
 def head_checks(repo: str, head: str) -> list[dict]:
@@ -133,23 +133,14 @@ def head_checks(repo: str, head: str) -> list[dict]:
     return checks
 
 
-def panel_on_head(rows: list[dict], head: str) -> bool:
-    from lens_authors import scope_lens_comments
-    from swarm_dispatch import lens_records
-
-    authors = frozenset(x.lower() for x in re.split(r"[,\s]+", os.environ.get("ATELES_LENS_COMMENT_AUTHORS", "")) if x)
-    if not authors:
-        raise ValueError("ATELES_LENS_COMMENT_AUTHORS is unset")
-    records = lens_records(scope_lens_comments(rows, authors))
-    return LENSES <= {lens for lens, items in records.items() if any(item.head == head for item in items)}
-
-
 def scan_commits(tree: Path, repo: str, number: int, base: str, head: str) -> bool:
     if not re.fullmatch(r"[A-Za-z0-9._/-]+", base):
         raise ValueError("base branch invalid")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+        raise ValueError("repository name invalid")
     remote = run(["git", "remote", "get-url", "origin"], cwd=tree).strip().removesuffix(".git")
-    if not remote.endswith("/" + repo) and not remote.endswith(":" + repo):
-        raise ValueError("scan tree origin does not match --repo")
+    if remote not in (f"https://github.com/{repo}", f"git@github.com:{repo}", f"ssh://git@github.com/{repo}"):
+        raise ValueError("scan tree origin is not the configured repository on github.com")
     base_ref = f"refs/pre-panel/base/{number}"
     head_ref = f"refs/pre-panel/head/{number}"
     run(["git", "fetch", "--quiet", "origin", f"refs/heads/{base}:{base_ref}",
@@ -158,11 +149,19 @@ def scan_commits(tree: Path, repo: str, number: int, base: str, head: str) -> bo
     if fetched != head:
         raise ValueError("PR head moved during scan")
     common = run(["git", "merge-base", base_ref, head_ref], cwd=tree).strip()
-    config = tree / ".gitleaks.toml"
-    if not config.is_file():
-        raise ValueError("gitleaks configuration missing")
-    run(["gitleaks", "git", str(tree), "--config", str(config),
-         f"--log-opts={common}..{head_ref}", "--no-banner", "--redact"])
+    # The scan configuration comes from the base revision, never from the tree's
+    # checked-out files: a pull request cannot change the rules that scan its own commits.
+    try:
+        configuration = run(["git", "show", f"{base_ref}:.gitleaks.toml"], cwd=tree)
+    except RuntimeError:
+        raise ValueError("gitleaks configuration missing on base") from None
+    if not configuration.strip():
+        raise ValueError("gitleaks configuration empty on base")
+    with tempfile.TemporaryDirectory() as scratch:
+        config = Path(scratch) / "gitleaks.toml"
+        config.write_text(configuration)
+        run(["gitleaks", "git", str(tree), "--config", str(config),
+             f"--log-opts={common}..{head_ref}", "--no-banner", "--redact"])
     return True
 
 
@@ -172,7 +171,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--scan-tree", required=True, type=Path)
     parser.add_argument("--size-limit", type=int, default=1200)
-    parser.add_argument("--lens", choices=sorted(LENSES))
     args = parser.parse_args(argv)
     try:
         if args.pr < 1 or args.size_limit < 1:
@@ -183,11 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         base_ref = f"refs/pre-panel/base/{args.pr}"
         # Fetch before validating base paths. A failed fetch makes the gate fail closed.
         scan_result = scan_commits(args.scan_tree, args.repo, args.pr, data["baseRefName"], data["headRefOid"])
-        rows = comments(args.repo, args.pr) if args.lens is None else []
         reasons = evaluate(data, path_exists=lambda path: path_on_base(args.scan_tree, base_ref, path),
-                           scan_clean=lambda: scan_result,
-                           panel_exists=lambda head: panel_on_head(rows, head),
-                           size_limit=args.size_limit, lens=args.lens)
+                           scan_clean=lambda: scan_result, size_limit=args.size_limit)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         reasons = [str(exc)]
     if reasons:

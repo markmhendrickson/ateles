@@ -3,6 +3,8 @@
 import sys
 import json
 import subprocess
+
+import pytest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,11 +27,10 @@ def check(status="COMPLETED", conclusion="SUCCESS", when="2026-01-02T00:00:00Z")
     return {"name": "unit", "status": status, "conclusion": conclusion, "startedAt": when}
 
 
-def reasons(data, *, paths=None, panel=False, scan=True, limit=1200, lens=None):
+def reasons(data, *, paths=None, scan=True, limit=1200):
     paths = paths or {"docs/foundation/principles.md", "execution/scripts/a.py"}
     return gate.evaluate(data, path_exists=lambda p: p in paths,
-                         scan_clean=lambda: scan, panel_exists=lambda h: panel,
-                         size_limit=limit, lens=lens)
+                         scan_clean=lambda: scan, size_limit=limit)
 
 
 def test_superseded_failure_and_clean_pass():
@@ -56,21 +57,27 @@ def test_size_and_scan_fail_closed():
     assert any("scan" in x for x in reasons(pr(), scan=False))
 
 
-def test_full_panel_once_per_head_but_lens_retry_allowed():
-    assert any("panel" in x for x in reasons(pr(), panel=True))
-    assert reasons(pr(), panel=True, lens="qa") == []
+@pytest.mark.parametrize("field", ["additions", "deletions"])
+@pytest.mark.parametrize("bad", [None, "missing", "12", -1, True, 1.5])
+def test_unreadable_changed_line_counts_refuse(field, bad):
+    data = pr()
+    if bad == "missing":
+        data.pop(field)
+    else:
+        data[field] = bad
+    assert any("counts unreadable" in x for x in reasons(data))
 
 
-def test_cli_uses_stubbed_gh_and_fake_token(tmp_path):
-    (tmp_path / ".gitleaks.toml").write_text("title = 'synthetic'\n")
-    seen = []
+def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=HEAD + "\n",
+            config="title = 'synthetic'\n", config_missing=False, scan_exit=0, seen=None, data=None):
+    seen = seen if seen is not None else []
 
     def fake_run(command, **kwargs):
         seen.append(command)
         if command[0] == "gh":
             assert kwargs["env"]["GH_TOKEN"] == "synthetic-test-value"
             if command[1:3] == ["pr", "view"]:
-                value = pr()
+                value = data if data is not None else pr()
             elif "check-runs" in command[2]:
                 value = [{"total_count": 1, "check_runs": [{"name": "unit", "status": "completed",
                           "conclusion": "success", "started_at": "2026-01-02T00:00:00Z"}]}]
@@ -80,17 +87,67 @@ def test_cli_uses_stubbed_gh_and_fake_token(tmp_path):
                 raise AssertionError(command)
             return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
         if command[:3] == ["git", "remote", "get-url"]:
-            out = "https://example.test/owner/repo.git\n"
+            out = remote
         elif command[:2] == ["git", "rev-parse"]:
-            out = HEAD + "\n"
+            out = fetched
         elif command[:2] == ["git", "merge-base"]:
             out = BASE + "\n"
+        elif command[:2] == ["git", "show"]:
+            if config_missing:
+                return subprocess.CompletedProcess(command, 128, "", "")
+            out = config
+        elif command[0] == "gitleaks":
+            return subprocess.CompletedProcess(command, scan_exit, "", "")
         else:
             out = ""
         return subprocess.CompletedProcess(command, 0, out, "")
 
+    return fake_run, seen
+
+
+def _main(tmp_path, fake_run, capsys=None):
     with patch.dict("os.environ", {"ATELES_GH_TOKEN": "synthetic-test-value"}), \
          patch.object(gate.subprocess, "run", fake_run):
-        assert gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path), "--lens", "qa"]) == 0
-    assert any(command[0] == "gitleaks" for command in seen)
+        return gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path)])
+
+
+def test_cli_uses_stubbed_gh_and_fake_token(tmp_path, capsys):
+    fake_run, seen = _runner(tmp_path)
+    assert _main(tmp_path, fake_run) == 0
+    assert "GATE PASS" in capsys.readouterr().out
+    scan = next(command for command in seen if command[0] == "gitleaks")
+    # the scan configuration is a file written from the base revision, not the tree's own file
+    assert scan[scan.index("--config") + 1] != str(tmp_path / ".gitleaks.toml")
+    assert ["git", "show", "refs/pre-panel/base/4:.gitleaks.toml"] in seen
     assert not any(command[:3] == ["gh", "auth", "token"] for command in seen)
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("remote_other_host", "origin is not the configured repository"),
+    ("remote_suffix_only", "origin is not the configured repository"),
+    ("head_moved", "PR head moved"),
+    ("config_missing", "gitleaks configuration missing on base"),
+    ("config_empty", "gitleaks configuration empty on base"),
+    ("scan_fails", "gitleaks failed"),
+])
+def test_scan_refusals_exit_one_without_a_pass(tmp_path, capsys, fault, expected):
+    options = {
+        "remote_other_host": {"remote": "https://example.test/owner/repo.git\n"},
+        "remote_suffix_only": {"remote": "https://github.com/someone-else/owner/repo.git\n"},
+        "head_moved": {"fetched": "c" * 40 + "\n"},
+        "config_missing": {"config_missing": True},
+        "config_empty": {"config": "   \n"},
+        "scan_fails": {"scan_exit": 1},
+    }[fault]
+    fake_run, _seen = _runner(tmp_path, **options)
+    assert _main(tmp_path, fake_run) == 1
+    out = capsys.readouterr().out
+    assert expected in out and "GATE PASS" not in out
+
+
+def test_incomplete_changed_line_counts_exit_one(tmp_path, capsys):
+    data = pr()
+    data.pop("additions")
+    fake_run, _seen = _runner(tmp_path, data=data)
+    assert _main(tmp_path, fake_run) == 1
+    assert "counts unreadable" in capsys.readouterr().out
