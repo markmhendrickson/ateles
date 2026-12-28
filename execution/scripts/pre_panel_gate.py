@@ -137,7 +137,7 @@ def panel_on_head(rows: list[dict], head: str) -> bool:
     from lens_authors import scope_lens_comments
     from swarm_dispatch import lens_records
 
-    authors = frozenset(x.strip().lower() for x in os.environ.get("ATELES_LENS_COMMENT_AUTHORS", "").split(",") if x.strip())
+    authors = frozenset(x.lower() for x in re.split(r"[,\s]+", os.environ.get("ATELES_LENS_COMMENT_AUTHORS", "")) if x)
     if not authors:
         raise ValueError("ATELES_LENS_COMMENT_AUTHORS is unset")
     records = lens_records(scope_lens_comments(rows, authors))

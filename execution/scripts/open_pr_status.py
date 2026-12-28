@@ -42,7 +42,7 @@ def snapshot(repo: str, *, delivery_log: Path | None = None, now: float | None =
     from swarm_dispatch import lens_records
     import review_rounds
 
-    authors = frozenset(x.strip().lower() for x in os.environ.get("ATELES_LENS_COMMENT_AUTHORS", "").split(",") if x.strip())
+    authors = frozenset(x.lower() for x in re.split(r"[,\s]+", os.environ.get("ATELES_LENS_COMMENT_AUTHORS", "")) if x)
     if not authors:
         raise ValueError("ATELES_LENS_COMMENT_AUTHORS is unset")
     now = time.time() if now is None else now

@@ -39,6 +39,7 @@ def test_superseded_failure_and_clean_pass():
 def test_pending_and_no_checks_refuse():
     assert any("pending" in x for x in reasons(pr([check(status="IN_PROGRESS", conclusion="")])))
     assert any("checks" in x for x in reasons(pr([])))
+    assert any("red" in x for x in reasons(pr([check(conclusion="SKIPPED")])))
 
 
 def test_missing_and_invalid_design_basis():
