@@ -1646,11 +1646,22 @@ def test_expired_deploy_drain_does_not_hold_admission(fly_env, claude_login):
     assert fake.calls("POST", "/start")
 
 
-def test_clear_drain_can_take_admission_lock_while_launch_waits(fly_env, claude_login):
+def test_clear_drain_can_take_admission_lock_while_launch_waits(
+    fly_env, claude_login, monkeypatch,
+):
     fake = _claude_fake()
     executor, _, _ = make_executor(fake, record={"exit_code": 0, "stdout": "done"})
     ledger = executor.config.ledger_path
-    fly_runner.deploy_drain.write_drain(ledger, "new-head")
+    marker = fly_runner.deploy_drain.drain_path(ledger)
+    first_free_login = fly_runner._first_free_login
+
+    async def activate_drain_after_login_handoff(*args, **kwargs):
+        login = await first_free_login(*args, **kwargs)
+        marker.write_text(json.dumps({"written_at": executor._clock(),
+                                      "target": "new-head"}))
+        return login
+
+    monkeypatch.setattr(fly_runner, "_first_free_login", activate_drain_after_login_handoff)
     waiting = asyncio.Event()
     resume = asyncio.Event()
 
@@ -1664,6 +1675,7 @@ def test_clear_drain_can_take_admission_lock_while_launch_waits(fly_env, claude_
         launch = asyncio.create_task(executor.run(_job()))
         try:
             await asyncio.wait_for(waiting.wait(), 5)
+            assert fly_runner.deploy_drain.read_drain(ledger, executor._clock()) == "active"
             assert not launch.done() and not fake.calls("POST", "/start")
             await asyncio.wait_for(
                 asyncio.to_thread(fly_runner.deploy_drain.clear_drain, ledger), 2)
