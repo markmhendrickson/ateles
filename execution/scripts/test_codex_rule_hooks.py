@@ -988,7 +988,7 @@ class TestCodexGuardEffect(unittest.TestCase):
                 "tool_name": "Bash",
                 "tool_use_id": "call-5",
                 "tool_input": {
-                    "command": 'GH_TOKEN="" gh pr create --title x --body y'
+                    "command": 'GH_TOKEN="" gh pr review 4 --approve'
                 },
                 "cwd": str(REPO_ROOT),
             },
@@ -999,6 +999,7 @@ class TestCodexGuardEffect(unittest.TestCase):
         output = payload["hookSpecificOutput"]
         self.assertEqual(output["hookEventName"], "PreToolUse")
         self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("gh pr review", output["permissionDecisionReason"])
 
     def test_configured_sibling_guard_blocks_apply_patch_to_shared_clone(self) -> None:
         data = json.loads(HOOKS_FILE.read_text(encoding="utf-8"))
