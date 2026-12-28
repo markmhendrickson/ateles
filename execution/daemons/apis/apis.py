@@ -7125,13 +7125,17 @@ def sweep_terminal_task_checkpoints(
     The dry run returns identifiers and task statuses, never task titles. A failed
     or partial read is unknown, not evidence that a hold can be closed.
     """
-    counts = {"scanned": 0, "would_close": 0, "closed": 0, "unknown": 0}
+    counts = {"scanned": 0, "would_close": 0, "closed": 0, "changed": 0, "unknown": 0}
     candidates: list[dict[str, str]] = []
-    page = query_entities(
-        "checkpoint_brief",
-        snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
-        offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
-    )
+    try:
+        page = query_entities(
+            "checkpoint_brief",
+            snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
+            offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
+        )
+    except Exception:  # noqa: BLE001 — unreadable listing is unknown
+        counts["unknown"] += 1
+        return counts, candidates
     if not isinstance(page, dict) or not isinstance(page.get("entities"), list):
         counts["unknown"] += 1
         return counts, candidates
@@ -7212,16 +7216,41 @@ def sweep_terminal_task_checkpoints(
             return counts, []
     for candidate in candidates:
         checkpoint_id = candidate["checkpoint_id"]
+        task_id = candidate["task_id"]
         status = candidate["task_status"]
-        if supersede_checkpoint(
-            checkpoint_id, handler=DAEMON_NAME,
-            reason=f"task is terminal with status {status}",
-            record_reason=True,
-        ):
+        # A task may have changed after the page-wide validation. Check at the
+        # retirement boundary so an active task keeps its pending hold.
+        try:
+            write_task = fetch_task_record(task_id)
+        except Exception:  # noqa: BLE001 — no retirement on an unreadable task
+            counts["unknown"] += 1
+            continue
+        write_snapshot = _record_snapshot(write_task)
+        if not isinstance(write_snapshot, dict):
+            counts["unknown"] += 1
+            continue
+        write_status = write_snapshot.get("status")
+        if not isinstance(write_status, str) or normalize_status(write_status) not in {
+            item.value for item in TaskStatus
+        }:
+            counts["unknown"] += 1
+            continue
+        if write_status != status:
+            counts["changed"] += 1
+            continue
+        try:
+            retired = supersede_checkpoint(
+                checkpoint_id, handler=DAEMON_NAME,
+                reason=f"task is terminal with status {status}",
+                record_reason=True,
+            )
+        except Exception:  # noqa: BLE001 — checkpoint read may fail inside retirement
+            counts["unknown"] += 1
+            continue
+        if retired:
             counts["closed"] += 1
         else:
             counts["unknown"] += 1
-            break
     return counts, candidates
 
 
@@ -7257,11 +7286,15 @@ def report_past_due_checkpoints(
     """Read one page of pending briefs and list overdue tasks for review."""
     counts = {"scanned": 0, "past_due": 0, "unknown": 0}
     overdue: list[dict[str, str]] = []
-    page = query_entities(
-        "checkpoint_brief",
-        snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
-        offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
-    )
+    try:
+        page = query_entities(
+            "checkpoint_brief",
+            snapshot_filters={"status": {"op": "eq", "value": "awaiting_operator"}},
+            offset=offset, limit=HELD_CHECKPOINT_SWEEP_PAGE_SIZE,
+        )
+    except Exception:  # noqa: BLE001 — unreadable listing is unknown
+        counts["unknown"] += 1
+        return counts, overdue
     if not isinstance(page, dict) or not isinstance(page.get("entities"), list):
         counts["unknown"] += 1
         return counts, overdue
@@ -7284,7 +7317,11 @@ def report_past_due_checkpoints(
         if not isinstance(task_id, str) or not task_id or not isinstance(checkpoint_id, str):
             counts["unknown"] += 1
             continue
-        task_record = fetch_task_record(task_id)
+        try:
+            task_record = fetch_task_record(task_id)
+        except Exception:  # noqa: BLE001 — report other rows when one task is unreadable
+            counts["unknown"] += 1
+            continue
         task_snapshot = _record_snapshot(task_record)
         if not isinstance(task_snapshot, dict):
             counts["unknown"] += 1

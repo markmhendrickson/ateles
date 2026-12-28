@@ -602,3 +602,176 @@ def test_terminal_sweep_rejects_partial_page(monkeypatch):
 
     assert counts["unknown"] == 1
     assert candidates == []
+
+
+def test_past_due_cli_counts_unreadable_task_and_keeps_other_rows(monkeypatch, capsys):
+    rows = [
+        {"entity_id": f"hold_{index}", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": f"task_{index}"}}
+        for index in range(2)
+    ]
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {
+        "entities": rows, "total": len(rows),
+    })
+
+    def fetch(task_id):
+        if task_id == "task_0":
+            raise RuntimeError("task read failed")
+        return {"snapshot": {"status": "awaiting_approval", "due_date": "2026-01-01"}}
+
+    monkeypatch.setattr(apis, "fetch_task_record", fetch)
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("report wrote a hold"))
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+
+    assert cli.main() == 1
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert output[0]["checkpoint_id"] == "hold_1"
+    assert output[-1]["counts"] == {"scanned": 2, "past_due": 1, "unknown": 1}
+
+
+@pytest.mark.parametrize("mode", ["--terminal-holds", "--past-due-holds"])
+def test_hold_cli_listing_exception_is_unknown(monkeypatch, capsys, mode):
+    def unreadable(*_a, **_kw):
+        raise RuntimeError("listing read failed")
+
+    monkeypatch.setattr(apis, "query_entities", unreadable)
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", mode])
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["counts"]["unknown"] == 1
+
+
+@pytest.mark.parametrize("failed_read", [1, 2])
+def test_terminal_cli_checkpoint_read_failure_is_unknown(monkeypatch, failed_read, capsys):
+    row = {"entity_id": "hold", "entity_version": "v1", "snapshot": {
+        "status": "awaiting_operator", "task_entity_id": "task", "reason": "held"}}
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": [row], "total": 1})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda _id: {"snapshot": {"status": "done"}})
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda _id: row)
+    monkeypatch.setattr(gating, "NEOTOMA_BEARER_TOKEN", True)
+    reads = 0
+
+    def read(_id):
+        nonlocal reads
+        reads += 1
+        if reads == failed_read:
+            raise RuntimeError("checkpoint read failed")
+        return row
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    def correct(_url, *, json, **_kwargs):
+        row["snapshot"]["reason"] = json["value"]
+        row["entity_version"] = "v2"
+        return Response()
+
+    monkeypatch.setattr(gating, "fetch_checkpoint_record", read)
+    monkeypatch.setattr(gating.httpx, "post", correct)
+    monkeypatch.setattr(gating, "_transition_checkpoint_status", lambda *_a, **_kw: pytest.fail("status changed"))
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--terminal-holds", "--apply"])
+
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["counts"]["unknown"] == 1
+    assert row["snapshot"]["status"] == "awaiting_operator"
+
+
+@pytest.mark.parametrize("new_status,expected", [("executing", "changed"), (None, "unknown")])
+def test_terminal_task_changes_at_write_boundary(monkeypatch, new_status, expected):
+    row = {"entity_id": "hold", "snapshot": {
+        "status": "awaiting_operator", "task_entity_id": "task"}}
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": [row], "total": 1})
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda _id: row)
+    reads = 0
+
+    def fetch(_id):
+        nonlocal reads
+        reads += 1
+        if reads > 2 and new_status is None:
+            raise RuntimeError("task read failed")
+        return {"snapshot": {"status": "done" if reads <= 2 else new_status}}
+
+    monkeypatch.setattr(apis, "fetch_task_record", fetch)
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("changed task retired"))
+
+    counts, _ = apis.sweep_terminal_task_checkpoints(apply=True)
+    assert counts[expected] == 1
+    assert counts["closed"] == 0
+
+
+@pytest.mark.parametrize("surface", ["cli", "dispatcher"])
+@pytest.mark.parametrize("status", ["done", "superseded", "declined"])
+def test_terminal_retirement_effect_on_each_surface(monkeypatch, capsys, surface, status):
+    rows = {
+        task_id: {"entity_id": f"hold_{task_id}", "entity_version": "v1", "snapshot": {
+            "status": "awaiting_operator", "task_entity_id": task_id, "reason": "held"}}
+        for task_id in ("terminal", "active", "changed")
+    }
+    task_statuses = {"terminal": status, "active": "executing", "changed": "done"}
+    task_reads = {task_id: 0 for task_id in task_statuses}
+
+    def query(*_args, **_kwargs):
+        pending = [row for row in rows.values() if row["snapshot"]["status"] == "awaiting_operator"]
+        return {"entities": pending, "total": len(pending)}
+
+    monkeypatch.setattr(apis, "query_entities", query)
+    def fetch(task_id):
+        task_reads[task_id] += 1
+        current = "executing" if task_id == "changed" and task_reads[task_id] > 2 else task_statuses[task_id]
+        return {"snapshot": {"status": current}}
+
+    monkeypatch.setattr(apis, "fetch_task_record", fetch)
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda checkpoint_id: next(
+        row for row in rows.values() if row["entity_id"] == checkpoint_id))
+    monkeypatch.setattr(gating, "fetch_checkpoint_record", apis.fetch_checkpoint_record)
+    monkeypatch.setattr(gating, "NEOTOMA_BEARER_TOKEN", True)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    def correct(_url, *, json, **_kwargs):
+        row = rows["terminal"]
+        assert row["snapshot"]["status"] == "awaiting_operator"
+        assert json["expected_version"] == "v1"
+        row["snapshot"]["reason"] = json["value"]
+        row["entity_version"] = "v2"
+        return Response()
+
+    def transition(checkpoint_id, **kwargs):
+        row = rows["terminal"]
+        assert checkpoint_id == row["entity_id"]
+        assert kwargs["expected_version"] == "v2"
+        assert status in row["snapshot"]["reason"]
+        row["snapshot"]["status"] = kwargs["status"]
+        return True
+
+    monkeypatch.setattr(gating.httpx, "post", correct)
+    monkeypatch.setattr(gating, "_transition_checkpoint_status", transition)
+    if surface == "cli":
+        monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--terminal-holds", "--apply"])
+        assert cli.main() == 0
+        assert json.loads(capsys.readouterr().out.splitlines()[-1])["counts"]["closed"] == 1
+    else:
+        monkeypatch.setattr(apis.cloud_only, "skip_catch_up", lambda *_a: False)
+        monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", lambda **_kw: ({"scanned": 0}, 0))
+
+        async def to_thread(func, **kwargs):
+            return func(**kwargs)
+
+        async def stop(_seconds):
+            raise StopSweep
+
+        class StopSweep(Exception):
+            pass
+
+        monkeypatch.setattr(apis.asyncio, "to_thread", to_thread)
+        monkeypatch.setattr(apis.asyncio, "sleep", stop)
+        with pytest.raises(StopSweep):
+            asyncio.run(apis.held_checkpoint_sweep())
+    assert rows["terminal"]["snapshot"]["status"] == "superseded"
+    assert status in rows["terminal"]["snapshot"]["reason"]
+    assert rows["active"]["snapshot"] == {
+        "status": "awaiting_operator", "task_entity_id": "active", "reason": "held"}
+    assert rows["changed"]["snapshot"] == {
+        "status": "awaiting_operator", "task_entity_id": "changed", "reason": "held"}
