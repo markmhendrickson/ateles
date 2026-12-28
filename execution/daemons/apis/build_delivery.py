@@ -1089,7 +1089,8 @@ def supersedable_correction(plan: "FlyDeliveryPlan", stored: str, entry: dict) -
 def _undelivered_correction_settled(target: "ExistingPRTarget", entry: dict, admitted: dict) -> bool:
     """True only when a ``not_delivered`` or ``no_changes`` correction of the same PR recorded
     no commit, was admitted against exactly the head the new correction
-    declares, and its run holds no reservation still in flight.
+    declares, and its run holds no reservation still in flight. A runless
+    receipt qualifies only when startup settlement recorded ``orphaned_at``.
 
     Admission has already required ``target.head_sha`` to be the PR's live
     head, so an equal admitted head proves nothing landed from that run: the
@@ -1106,8 +1107,14 @@ def _undelivered_correction_settled(target: "ExistingPRTarget", entry: dict, adm
             and admitted.get("base_branch") == target.base_branch):
         return False
     run_id = entry.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
-        return False  # the run cannot be shown to have settled
+    if not isinstance(run_id, str):
+        return False
+    if not run_id:
+        recorded, orphaned = entry.get("recorded_at"), entry.get("orphaned_at")
+        if (not fly_runner._finite_number(recorded, 0, fly_runner.MAX_RECORD_NUMBER)
+                or not fly_runner._finite_number(orphaned, recorded, fly_runner.MAX_RECORD_NUMBER)
+                or orphaned <= recorded):
+            return False  # a runless receipt needs the startup settlement proof
     try:
         return _delivery_ledger().entry(run_id) is None
     except (OSError, fly_runner.FlyLedgerError, AttributeError, TypeError, ValueError):
@@ -1228,6 +1235,7 @@ def receipt_source_task(stored: object, entry: object) -> str:
 
 
 _RECEIPT_REMOVAL_ACTIONS = frozenset({"clear_delivery_receipt", "supersede_delivery_receipt"})
+_RECEIPT_AUDIT_ACTIONS = _RECEIPT_REMOVAL_ACTIONS | {"settle_delivery_receipt"}
 
 
 def _removal_audit_lines(ledger) -> list[dict] | None:
@@ -1237,8 +1245,8 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
     An empty list when the file does not exist (no receipt was ever cleared or
     superseded). None when the file exists but cannot be read or decoded, when
     any line is not a JSON object, when any line's ``action`` is missing or is
-    not one of ``_RECEIPT_REMOVAL_ACTIONS`` (the only actions this file's
-    writers emit, so any other line is one this reader cannot interpret), or
+    not one of ``_RECEIPT_AUDIT_ACTIONS`` (settlement lines are validated but
+    do not count as removals), or
     when a removal line carries a field this reader uses in a shape it cannot
     read (a non-string key, branch or ``source_task``, a non-object
     ``existing_pr`` or a non-string branch inside it): one bad line makes the
@@ -1263,7 +1271,7 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
         if not isinstance(line, dict):
             return None
         action = line.get("action")
-        if not isinstance(action, str) or action not in _RECEIPT_REMOVAL_ACTIONS:
+        if not isinstance(action, str) or action not in _RECEIPT_AUDIT_ACTIONS:
             return None
         if not isinstance(line.get("key"), str):
             return None
@@ -1277,6 +1285,19 @@ def _removal_audit_lines(ledger) -> list[dict] | None:
         if prior is not None:
             if not isinstance(prior, dict) or not isinstance(prior.get("branch"), (str, type(None))):
                 return None
+        if action == "settle_delivery_receipt":
+            # A settlement line is validated in full: a truncated or malformed
+            # one makes the whole file unknown, like any other bad line.
+            if (line.get("stage") not in ("settling", "settled")
+                    or not isinstance(line.get("status"), str)
+                    or not isinstance(line.get("run_id"), str)
+                    or not isinstance(line.get("branch"), str)
+                    or not isinstance(line.get("source_task"), str)
+                    or not isinstance(line.get("at"), str)
+                    or isinstance(line.get("recorded_at"), bool)
+                    or not isinstance(line.get("recorded_at"), (int, float))):
+                return None
+            continue
         if line.get("kind") == "lens":
             continue
         removals.append(line)
