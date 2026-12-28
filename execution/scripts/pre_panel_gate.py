@@ -97,7 +97,7 @@ def github_env() -> dict:
     token = os.environ.get("ATELES_GH_TOKEN", "")
     if not token:
         raise RuntimeError("ATELES_GH_TOKEN is unset")
-    return {**os.environ, "GH_TOKEN": token}
+    return {"GH_TOKEN": token, "PATH": os.environ.get("PATH", "")}
 
 
 def gh_json(args: list[str]):
