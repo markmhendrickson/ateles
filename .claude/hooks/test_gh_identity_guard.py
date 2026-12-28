@@ -248,10 +248,26 @@ def test_full_table_allows(command, fake_gh):
     'gh api repos/a/b/issues/1/comments -f body=x',
     "gh api graphql -f query='mutation { x }'",
     'gh api graphql -f query=@missing.graphql',
-    'gh api -X PATCH "$URL"',
+    'N=4; gh api -X PATCH repos/a/b/issues/$N',
 ))
 def test_api_write_allows_agent_login(command, fake_gh):
     assert run(command, fake_gh, token="tok-swarm-bot")[0] == 0
+
+
+@pytest.mark.parametrize("command", (
+    'gh api -X PATCH "$URL"',
+    'gh api -X DELETE "$URL"',
+    "gh api -X PATCH \"$URL\" -f query='{ viewer { login } }'",
+    "gh api -X PUT $U -f query='query { x }'",
+    'gh api "$(printf %s "$URL")" -X PATCH',
+))
+def test_api_write_to_an_address_that_cannot_be_read_is_refused_even_for_the_agent_login(command, fake_gh):
+    code, output = run(command, fake_gh, token="tok-swarm-bot")
+    assert code == 2 and "cannot be resolved to a host" in output
+
+
+def test_api_write_to_an_address_with_an_explicit_host_option_is_still_checked_normally(fake_gh):
+    assert run('gh api -X PATCH "$URL" --hostname github.com', fake_gh, token="tok-swarm-bot")[0] == 0
 
 
 @pytest.mark.parametrize("options", ({"operator": ""}, {"token": "unknown-token"}))

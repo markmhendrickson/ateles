@@ -189,7 +189,10 @@ def _api_write(args: list[str]) -> bool:
     query = next((value for option, value in options
                   if option in {"-f", "-F", "--field", "--raw-field"} and value.startswith("query=")), None)
     unknown_address = not address or any(mark in address for mark in ("$", "\ue000", "__GH_SUB_"))
-    if graphql or (unknown_address and query is not None):
+    named_method = any(option in {"-X", "--method"} for option, _ in options)
+    # An address nobody can read with a named method is a REST call whatever fields it
+    # carries: a harmless-looking query field must not decide for a PATCH or DELETE.
+    if graphql or (unknown_address and query is not None and not named_method):
         if any(option == "--input" for option, _ in options):
             return True
         return _may_mutate(query or "")
@@ -216,6 +219,17 @@ def _gh_action(words: list[str]) -> str | None:
         return None
     action = names[2] if len(names) > 2 else "command"
     return None if action in READS[names[1]] else f"gh {names[1]} {action}"
+
+
+def _api_host_unreadable(words: list[str]) -> bool:
+    """True for a gh api call whose address may be a full URL on another host: it
+    starts with something the guard cannot read (a variable or a substitution) and
+    no --hostname names the host."""
+    names, options = _parse(words)
+    if len(names) < 2 or names[1] != "api" or options.get("--hostname"):
+        return False
+    address = _api_address(words[words.index("api") + 1:])
+    return not address or address.startswith(("$", "\ue000", "__GH_SUB_"))
 
 
 def _host(words: list[str], default_repo: str) -> str | None:
@@ -691,6 +705,8 @@ def _find_calls(command: str, shell: Shell | None = None, found: Substitutions |
 def _identity(words: list[str], exported: dict[str, str | None] | None, found: Substitutions) -> tuple[str, str]:
     if exported is None or found.account_changed:
         return "", SETTINGS_CHANGED
+    if _api_host_unreadable(words):
+        return "", "the API address cannot be resolved to a host, so the login cannot be checked against it"
     host = _host(words, exported.get("GH_REPO", os.environ.get("GH_REPO")) or "")
     env = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
