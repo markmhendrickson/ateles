@@ -71,7 +71,8 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 - **Read each lead's own list of what must happen before a stated absence.** Carry every operator action on it, with the lead's timing, even when it is not a decision.
 - **Keep the unit of every count.** Approvals granted are not tasks released; records that left the open state are not all answered. Print the categories the source gives.
 - **Prepared, reviewed, added to the main code, live and checked in use are different states.** Say which one a change has reached, and keep any limit the lead stated (covers few sessions so far, not yet confirmed in the live service, not deployed). An estimate stays labelled an estimate, and a readiness claim keeps the limits its source gives.
-- **An item with several deadlines prints each one.**
+- **An item with several deadlines prints each one.** A deadline already past when the page is compiled is marked as passed, with what is known of the outcome and what happens next; it is not printed as still ahead. Print the time the page was compiled.
+- **Each card keeps its own default.** Two cards on one line each state what silence does. A card whose silence leaves something wrong in public, or leaves a harm in place, is never folded into a group of routine approvals.
 - **Text copied from a record is said to be copied.** A stored default or reason is the record's own wording at the time it was written. Where a later report changes the position, print the later position beside it and say which is which. Never cut a copied text in the middle of a word or a condition; give it whole, or summarise it and say the rest is in the record.
 
 ## Step 4. Order and map
@@ -84,8 +85,8 @@ Each session compiles its own data; this skill collects and checks it. Make at m
 
 A short section, at most 250 words, answering whether the last 24 hours went to what the records say matters most, and what should change in the next 24.
 
-- **Measure.** Tally the changed tasks, and separately the completed ones, by the strategy-level record each ascent reaches. Give each share and the share that reaches no strategy. Say what the measure is (record changes, not hours) so it is not read as more.
-- **Judge against the records.** Use the goals, dates, rulings, rankings and filters the planning records themselves state, and link the record behind each judgement. Do not infer what matters from which lead wrote the most. One aim outranks another only where a record says so.
+- **Measure.** Tally the changed tasks, and separately the completed ones, by the strategy-level record each ascent reaches. Give each share and the share that reaches no strategy. Say what the measure is (record changes, cancellations included; a stored status, not checked completion; not hours or effort) and do not call a share of records a share of effort.
+- **Judge against the records.** Use the goals, dates, rulings, rankings and filters the planning records themselves state, and link the record behind each judgement. State a goal with every condition its record gives; do not shorten it to a slogan. Do not infer what matters from which lead wrote the most. One aim outranks another only where a record says so.
 - **Name what is under-served**: a recorded goal with little or no work in the window, a goal whose work waits on one party, or two records whose dates cannot both hold.
 - **Propose adjustments for the next 24 hours**, few and concrete, each tied to a record and to who would act. They are proposals; this skill reorders nothing. Mark any link between a piece of work and a goal that is this run's reading and not a record.
 - **Say what is unclear.** A missing goal, a record that ranks something other than work, a ranking its keeper calls out of date and a strategy with no stated aim are reported in the section.
