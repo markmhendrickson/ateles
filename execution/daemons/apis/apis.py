@@ -343,6 +343,7 @@ from lib.daemon_runtime.artifact_contract import (  # noqa: E402
     stdout_tail_for_reason,
     without_automatic_retry,
 )
+from lib import github_app_token  # noqa: E402
 from lib.notify import Notifier, Priority  # noqa: E402
 from lib.activity import ActivityLogger  # noqa: E402
 from lib.daemon_runtime.neotoma_transient import RETRY_PAUSES_SECONDS  # noqa: E402
@@ -862,7 +863,18 @@ def _text_identity(text: str) -> str:
     return "text-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def resolve_artifact_ref(parsed: ParsedRef, *, repo: str | None = None) -> str:
+class RefCheckVerdict(str):
+    """Tri-state verdict with the identity kind for a visibility failure."""
+
+    def __new__(cls, value: str, *, identity_kind: str):
+        verdict = super().__new__(cls, value)
+        verdict.identity_kind = identity_kind
+        return verdict
+
+
+def resolve_artifact_ref(
+    parsed: ParsedRef, *, repo: str | None = None, token_provider=None
+) -> str:
     """Ask GitHub whether a parsed PR/commit exists, via argv ``gh``.
 
     Never ``shell=True`` and never an HTTP probe. Returns a TRI-STATE string:
@@ -897,12 +909,28 @@ def resolve_artifact_ref(parsed: ParsedRef, *, repo: str | None = None) -> str:
         ]
     else:
         return "unavailable"
+    repository = f"{owner}/{name}"
+    provider = token_provider or (
+        lambda target: github_app_token.identity_token("pr_opener", target)
+    )
+    try:
+        token = provider(repository)
+    except Exception:  # noqa: BLE001 - token mint failure is unknown, never ambient fallback
+        return "unavailable"
+    if token is not None and not isinstance(token, str):
+        return "unavailable"
+    identity_kind = "pr_opener" if token else "ambient"
+    child_env = (
+        {**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token}
+        if token else None
+    )
     verdict = "unavailable"
     for attempt in range(_RESOLVE_ATTEMPTS):
         stderr = ""
         try:
+            kwargs = {"env": child_env} if child_env is not None else {}
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=30, check=False
+                cmd, capture_output=True, text=True, timeout=30, check=False, **kwargs
             )
             stderr = proc.stderr or ""
             verdict = classify_gh_ref_failure(proc.returncode, stderr)
@@ -912,7 +940,12 @@ def resolve_artifact_ref(parsed: ParsedRef, *, repo: str | None = None) -> str:
             break
         # A 404 means the repository is missing or not visible to this identity;
         # asking again a second later cannot change that.
-        if "http 404" in stderr.lower():
+        invisible = (
+            "http 404" in stderr.lower()
+            or "could not resolve to a repository" in stderr.lower()
+        )
+        if invisible:
+            verdict = RefCheckVerdict("unavailable", identity_kind=identity_kind)
             break
         if attempt + 1 < _RESOLVE_ATTEMPTS:
             time.sleep(_RESOLVE_RETRY_DELAY_SECONDS)
@@ -5395,12 +5428,23 @@ async def _dispatch_task(
             """
             if cloud_only.enabled():
                 reason = without_automatic_retry(reason, cloud_only.NO_RESUME_NOTE)
+            result_text = None
+            if alert == "held":
+                final_text = (
+                    getattr(result, "stdout", "")
+                    or getattr(result, "stderr", "")
+                    or ""
+                )
+                result_text = sanitize_text(
+                    _redact_output_text(final_text), keep_newlines=True
+                ).strip()
             _run_stage("assistant", reason, stage=stage)
             if run_session and fail_session:
                 update_run_session_status(run_session, status="failed")
             set_task_status(
                 entity_id, status, handler=DAEMON_NAME,
                 from_status=from_status, reason=reason,
+                result=result_text,
                 key_suffix=run_key,
             )
             heads = {
@@ -5672,6 +5716,11 @@ async def _dispatch_task(
                         offered=parsed.canonical or offered,
                         expected_repo=dispatch_repo,
                         record_value=pr_url(parsed),
+                        extra=(
+                            f"repository not visible to {check.identity_kind} identity "
+                            "(or repository missing)"
+                            if isinstance(check, RefCheckVerdict) else None
+                        ),
                     ),
                     stage="blocked",
                     alert="held",
