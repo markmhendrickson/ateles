@@ -123,7 +123,11 @@ def main() -> int:
                 print(json.dumps(row, sort_keys=True))
             if counts["unknown"] or counts["scanned"] < HELD_CHECKPOINT_SWEEP_PAGE_SIZE:
                 break
-            offset += counts["scanned"]
+            if args.terminal_holds and args.apply and counts["closed"]:
+                # Retired rows disappear from the filtered listing.
+                offset = 0
+            else:
+                offset += counts["scanned"]
         print(json.dumps({"counts": dict(totals), "applied": args.apply}, sort_keys=True))
         return 1 if totals["unknown"] else 0
 

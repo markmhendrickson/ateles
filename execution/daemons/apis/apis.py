@@ -708,7 +708,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -7146,11 +7145,13 @@ def sweep_terminal_task_checkpoints(
     ):
         counts["unknown"] += 1
         return counts, candidates
+    # Validate the entire page before any retirement. An unreadable record makes
+    # the page unknown; an earlier valid row must not be written first.
+    counts["scanned"] = len(rows)
     for row in rows:
-        counts["scanned"] += 1
         if not isinstance(row, dict):
             counts["unknown"] += 1
-            continue
+            break
         checkpoint_id = row.get("entity_id")
         brief = _record_snapshot(row)
         task_id = brief.get("task_entity_id") if isinstance(brief, dict) else None
@@ -7160,24 +7161,44 @@ def sweep_terminal_task_checkpoints(
             or brief.get("status") != "awaiting_operator"
         ):
             counts["unknown"] += 1
-            continue
-        task_record = fetch_task_record(task_id)
+            break
+        try:
+            task_record = fetch_task_record(task_id)
+        except Exception:  # noqa: BLE001 — unreadable task invalidates the page
+            counts["unknown"] += 1
+            break
         task_snapshot = _record_snapshot(task_record)
         status = task_snapshot.get("status") if isinstance(task_snapshot, dict) else None
         if not isinstance(status, str) or not status:
             counts["unknown"] += 1
-            continue
+            break
         canonical = normalize_status(status)
+        if canonical not in {item.value for item in TaskStatus}:
+            counts["unknown"] += 1
+            break
         if canonical not in {TaskStatus.DONE.value, TaskStatus.SUPERSEDED.value, TaskStatus.DECLINED.value}:
             continue
         candidate = {"checkpoint_id": checkpoint_id, "task_id": task_id, "task_status": status}
         candidates.append(candidate)
-        if not apply:
-            counts["would_close"] += 1
-            continue
+    if counts["unknown"]:
+        return counts, []
+    if not apply:
+        counts["would_close"] = len(candidates)
+        return counts, candidates
+
+    # Revalidate every candidate before the first write. The initial listing
+    # and task read can become stale while the page is being inspected.
+    for candidate in candidates:
+        checkpoint_id = candidate["checkpoint_id"]
+        task_id = candidate["task_id"]
+        status = candidate["task_status"]
         # A concurrent answer or task update must not be retired on stale data.
-        fresh_brief = fetch_checkpoint_record(checkpoint_id)
-        fresh_task = fetch_task_record(task_id)
+        try:
+            fresh_brief = fetch_checkpoint_record(checkpoint_id)
+            fresh_task = fetch_task_record(task_id)
+        except Exception:  # noqa: BLE001 — unreadable approval invalidates the page
+            counts["unknown"] += 1
+            return counts, []
         fresh_snapshot = _record_snapshot(fresh_brief)
         fresh_task_snapshot = _record_snapshot(fresh_task)
         if (
@@ -7188,7 +7209,10 @@ def sweep_terminal_task_checkpoints(
             or fresh_task_snapshot.get("status") != status
         ):
             counts["unknown"] += 1
-            continue
+            return counts, []
+    for candidate in candidates:
+        checkpoint_id = candidate["checkpoint_id"]
+        status = candidate["task_status"]
         if supersede_checkpoint(
             checkpoint_id, handler=DAEMON_NAME,
             reason=f"task is terminal with status {status}",
@@ -7197,7 +7221,34 @@ def sweep_terminal_task_checkpoints(
             counts["closed"] += 1
         else:
             counts["unknown"] += 1
+            break
     return counts, candidates
+
+
+async def held_checkpoint_sweep() -> None:
+    """Periodically recover held tasks and retire proven terminal task holds."""
+    if cloud_only.skip_catch_up("held-checkpoint sweep", log):
+        return
+    offset = 0
+    terminal_offset = 0
+    while True:
+        try:
+            counts, offset = await asyncio.to_thread(
+                sweep_missing_gate_checkpoints, apply=True, offset=offset
+            )
+            log.info("[%s] held-checkpoint sweep counts=%s", DAEMON_NAME, counts)
+            terminal_counts, _ = await asyncio.to_thread(
+                sweep_terminal_task_checkpoints, apply=True, offset=terminal_offset
+            )
+            terminal_offset = (
+                0 if terminal_counts["unknown"] or terminal_counts["closed"]
+                or terminal_counts["scanned"] < HELD_CHECKPOINT_SWEEP_PAGE_SIZE
+                else terminal_offset + terminal_counts["scanned"]
+            )
+            log.info("[%s] terminal-checkpoint sweep counts=%s", DAEMON_NAME, terminal_counts)
+        except Exception as exc:  # noqa: BLE001 — the SSE loop stays live
+            log.warning("[%s] held-checkpoint sweep failed: %s", DAEMON_NAME, type(exc).__name__)
+        await asyncio.sleep(HELD_CHECKPOINT_SWEEP_INTERVAL_SECONDS)
 
 
 def report_past_due_checkpoints(
@@ -8577,30 +8628,6 @@ async def main() -> None:
         while True:
             await deferred_review_sweep_pass(dispatcher)
             await asyncio.sleep(deferred_interval)
-
-    async def held_checkpoint_sweep() -> None:
-        if cloud_only.skip_catch_up("held-checkpoint sweep", log):
-            return
-        offset = 0
-        terminal_offset = 0
-        while True:
-            try:
-                counts, offset = await asyncio.to_thread(
-                    sweep_missing_gate_checkpoints, apply=True, offset=offset
-                )
-                log.info("[%s] held-checkpoint sweep counts=%s", DAEMON_NAME, counts)
-                terminal_counts, _ = await asyncio.to_thread(
-                    sweep_terminal_task_checkpoints, apply=True, offset=terminal_offset
-                )
-                terminal_offset = (
-                    terminal_offset + terminal_counts["scanned"]
-                    if terminal_counts["scanned"] >= HELD_CHECKPOINT_SWEEP_PAGE_SIZE
-                    else 0
-                )
-                log.info("[%s] terminal-checkpoint sweep counts=%s", DAEMON_NAME, terminal_counts)
-            except Exception as exc:  # noqa: BLE001 — the SSE loop stays live
-                log.warning("[%s] held-checkpoint sweep failed: %s", DAEMON_NAME, type(exc).__name__)
-            await asyncio.sleep(HELD_CHECKPOINT_SWEEP_INTERVAL_SECONDS)
 
     # Keep the App installation token minted so GitHub writes never fall back to
     # the PAT (ateles#1381).

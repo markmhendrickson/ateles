@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -377,7 +378,7 @@ def test_terminal_sweep_closes_only_finished_task_holds(monkeypatch):
         {"entity_id": "ent_live_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_live"}},
         {"entity_id": "ent_unknown_hold", "snapshot": {"status": "awaiting_operator", "task_entity_id": "ent_unknown"}},
     ]
-    statuses = {"ent_done": "done", "ent_live": "in_progress"}
+    statuses = {"ent_done": "done", "ent_live": "executing", "ent_unknown": "awaiting_approval"}
     retired = []
     monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": len(rows)})
     monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
@@ -398,9 +399,116 @@ def test_terminal_sweep_closes_only_finished_task_holds(monkeypatch):
 
     counts, _ = apis.sweep_terminal_task_checkpoints(apply=True)
     assert counts["closed"] == 1
-    assert counts["unknown"] == 1
+    assert counts["unknown"] == 0
     assert retired[0][0] == "ent_done_hold"
     assert "done" in retired[0][1]["reason"]
+
+
+@pytest.mark.parametrize("unreadable", ["row", "task", "fresh", "status"])
+def test_terminal_sweep_unreadable_middle_row_retires_nothing(monkeypatch, unreadable):
+    rows = [
+        {"entity_id": f"hold_{index}", "snapshot": {"status": "awaiting_operator", "task_entity_id": f"task_{index}"}}
+        for index in range(3)
+    ]
+    if unreadable == "row":
+        rows[1] = None
+    retired = []
+    monkeypatch.setattr(apis, "query_entities", lambda *_a, **_kw: {"entities": rows, "total": 3})
+    monkeypatch.setattr(apis, "fetch_task_record", lambda task_id: (
+        None if unreadable == "task" and task_id == "task_1" else
+        {"snapshot": {"status": "unrecognized" if unreadable == "status" and task_id == "task_1" else "done"}}
+    ))
+    monkeypatch.setattr(apis, "fetch_checkpoint_record", lambda checkpoint_id: (
+        None if unreadable == "fresh" and checkpoint_id == "hold_1"
+        else next(row for row in rows if isinstance(row, dict) and row["entity_id"] == checkpoint_id)
+    ))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda checkpoint_id, **_kw: retired.append(checkpoint_id) or True)
+
+    counts, candidates = apis.sweep_terminal_task_checkpoints(apply=True)
+
+    assert counts["unknown"] == 1
+    assert counts["closed"] == 0
+    assert counts["scanned"] == 3
+    assert candidates == []
+    assert retired == []
+
+
+def test_hold_cli_surfaces_and_rescan_after_full_page_writes(monkeypatch, capsys):
+    holds = [f"hold_{index}" for index in range(apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE + 2)]
+    offsets = []
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--terminal-holds", "--apply"])
+
+    def sweep(*, apply, offset):
+        assert apply is True
+        offsets.append(offset)
+        page = holds[offset:offset + apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE]
+        del holds[offset:offset + len(page)]
+        return {"scanned": len(page), "would_close": 0, "closed": len(page), "unknown": 0}, [
+            {"checkpoint_id": item} for item in page
+        ]
+
+    monkeypatch.setattr(cli, "sweep_terminal_task_checkpoints", sweep)
+    assert cli.main() == 0
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert offsets == [0, 0]
+    assert output[-1]["counts"]["closed"] == apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE + 2
+    assert {row["checkpoint_id"] for row in output[:-1]} == {f"hold_{index}" for index in range(apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE + 2)}
+
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--terminal-holds"])
+    monkeypatch.setattr(cli, "sweep_terminal_task_checkpoints", lambda *, apply, offset: (
+        {"scanned": 1, "would_close": 1, "closed": 0, "unknown": 0},
+        [{"checkpoint_id": "hold_0", "task_status": "done"}],
+    ) if apply is False and offset == 0 else pytest.fail("unexpected sweep call"))
+    assert cli.main() == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0]["checkpoint_id"] == "hold_0"
+    assert rows[-1] == {"applied": False, "counts": {"scanned": 1, "would_close": 1, "closed": 0, "unknown": 0}}
+
+    monkeypatch.setattr(sys, "argv", ["reissue_held_checkpoints.py", "--past-due-holds"])
+    monkeypatch.setattr(cli, "sweep_terminal_task_checkpoints", lambda **_kw: pytest.fail("terminal write path called"))
+    monkeypatch.setattr(apis, "supersede_checkpoint", lambda *_a, **_kw: pytest.fail("past-due report wrote a hold"))
+    monkeypatch.setattr(cli, "report_past_due_checkpoints", lambda *, offset: (
+        {"scanned": 1, "past_due": 1, "unknown": 0}, [{"checkpoint_id": "hold_0"}]
+    ) if offset == 0 else pytest.fail("unexpected offset"))
+    assert cli.main() == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows == [{"checkpoint_id": "hold_0"}, {"applied": False, "counts": {"scanned": 1, "past_due": 1, "unknown": 0}}]
+
+
+def test_daemon_terminal_sweep_offset_resets_after_write_short_or_unknown(monkeypatch):
+    offsets = []
+    outcomes = [
+        {"scanned": apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE, "closed": 0, "unknown": 0},
+        {"scanned": apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE, "closed": 1, "unknown": 0},
+        {"scanned": 1, "closed": 0, "unknown": 0},
+        {"scanned": apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE, "closed": 0, "unknown": 1},
+    ]
+    monkeypatch.setattr(apis.cloud_only, "skip_catch_up", lambda *_a: False)
+    monkeypatch.setattr(apis, "sweep_missing_gate_checkpoints", lambda *, apply, offset: (
+        {"scanned": 0}, 0
+    ))
+
+    def terminal(*, apply, offset):
+        assert apply is True
+        offsets.append(offset)
+        return outcomes[len(offsets) - 1], []
+
+    async def to_thread(func, **kwargs):
+        return func(**kwargs)
+
+    async def stop_after_iteration(_seconds):
+        if len(offsets) == len(outcomes):
+            raise StopSweep
+
+    class StopSweep(Exception):
+        pass
+
+    monkeypatch.setattr(apis, "sweep_terminal_task_checkpoints", terminal)
+    monkeypatch.setattr(apis.asyncio, "to_thread", to_thread)
+    monkeypatch.setattr(apis.asyncio, "sleep", stop_after_iteration)
+    with pytest.raises(StopSweep):
+        asyncio.run(apis.held_checkpoint_sweep())
+    assert offsets == [0, apis.HELD_CHECKPOINT_SWEEP_PAGE_SIZE, 0, 0]
 
 
 def test_past_due_report_never_closes_a_hold(monkeypatch):
