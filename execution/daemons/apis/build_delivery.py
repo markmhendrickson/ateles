@@ -85,7 +85,7 @@ def is_delivery_dispatch(skill: str | None, action_class: str | None) -> bool:
     )
 
 
-_WORKFLOW_MENTION_RE = re.compile(r"\.github[/\.\s]+workflows")
+_WORKFLOW_PATH_RE = re.compile(r"\.github(?:\s*/\s*[^/\s,;:()]*)*")
 _ESCAPED_PATH_CHAR_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 
 
@@ -96,9 +96,23 @@ def _mentions_workflow_path(value: str) -> bool:
         and char != "\u034f"
         and not "\ufe00" <= char <= "\ufe0f"
     ).replace("\\", "/")
-    normalized = re.sub(r"/+", "/", normalized)
-    normalized = re.sub(r"(?:/\.)+/", "/", normalized)
-    return bool(_WORKFLOW_MENTION_RE.search(normalized))
+    for match in _WORKFLOW_PATH_RE.finditer(normalized):
+        parts: list[str] = []
+        for part in re.split(r"\s*/\s*", match.group()):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                if parts and parts[-1] != "..":
+                    parts.pop()
+                else:
+                    parts.append(part)
+            else:
+                parts.append(part)
+        for index in range(len(parts) - 1):
+            if parts[index:index + 2] == [".github", "workflows"]:
+                if index + 2 < len(parts) or match.group().endswith("/"):
+                    return True
+    return False
 
 
 def brief_changes_workflow_file(brief: str) -> bool:

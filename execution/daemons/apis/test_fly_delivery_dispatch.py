@@ -226,6 +226,20 @@ def test_workflow_guard_fixed_point_and_partial_mentions(brief, refused):
     assert delivery.brief_changes_workflow_file(brief) is refused
 
 
+@pytest.mark.parametrize("path, refused", [
+    (".github/tmp/../workflows/check.yml", True),
+    (".github/./workflows/x.yml", True),
+    (".github//workflows/x.yml", True),
+    ("./.github/workflows/x.yml", True),
+    (".github/workflows-old/check.yml", False),
+    (".github.workflows/check.yml", False),
+    (".github/workflows", False),
+    (".github/../../workflows/check.yml", False),
+])
+def test_workflow_guard_normalized_path_components(path, refused):
+    assert delivery.brief_changes_workflow_file(f"Edit {path}") is refused
+
+
 @pytest.mark.parametrize("brief, refused", [
     ("Edit .github/workflows/check.yml", True),
     ("Edit .github/workflows/check.yaml", True),
@@ -259,6 +273,11 @@ def test_workflow_guard_fixed_point_and_partial_mentions(brief, refused):
     ("Edit prefix+.github/workflows/check.yml", True),
     ("Edit .github/workflows/ directory", True),
     ("Edit .github/workflows/check.yml.backup", True),
+    ("Edit .github/tmp/../workflows/check.yml", True),
+    ("Edit .github/workflows-old/check.yml", False),
+    ("Edit .github.workflows/check.yml", False),
+    ("Edit .github/workflows", False),
+    ("Edit .github/../../workflows/check.yml", False),
 ])
 def test_workflow_path_in_body_refused_before_build(monkeypatch, brief, refused):
     calls = []
@@ -305,7 +324,7 @@ def test_workflow_path_in_correction_refused_before_build(monkeypatch):
     monkeypatch.setattr(apis, "_run_fly_delivery_task", never)
     snapshot = task_snapshot()
     snapshot.update(task_type="existing_pr_correction", pr_number=2042,
-                    head_sha=COMMIT, description="Read .github/workflows/check.yml for context")
+                    head_sha=COMMIT, description="Read .github/tmp/../workflows/check.yml for context")
     got = asyncio.run(apis._spawn_harness_skill(
         "cicada", "ent_task_example", snapshot, "approved", _StubNotifier(), role="cicada"))
     assert not got.ok
