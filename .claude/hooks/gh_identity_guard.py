@@ -29,9 +29,13 @@ from _session_integrity import neotoma_credentials, read_hook_input, state_dir  
 
 READS = {"pr": {"view", "list", "status", "checks", "diff", "checkout"},
          "issue": {"list", "view", "status"}}
-VALUE_OPTIONS = {"-R", "--repo", "--hostname", "-H", "--header", "--jq", "-q",
-                 "--raw-field", "-f", "--field", "-F", "--input", "-t", "--template",
-                 "--cache", "--preview", "-p", "-X", "--method"}
+# The options that take no value; every other one takes the next word, whatever it looks like.
+API_FLAGS = {"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose", "--help"}
+FLAGS = set("""-d -e -f -h -s -w --admin --approve --auto --checkout --create-if-none
+    --delete-branch --delete-last --disable-auto --draft --dry-run --edit-last --editor --fill --fill-first
+    --fill-verbose --help --list --merge --no-maintainer-edit --rebase --remove-milestone --remove-parent
+    --remove-type --request-changes --squash --undo --web --yes""".split())
+ACTION_FLAGS = {"review": {"-a", "-c", "-r", "--comment"}, "merge": {"-m", "-r"}, "develop": {"-c", "-l"}}
 FIELD_OPTIONS = {"-f", "-F", "--field", "--raw-field", "--input"}
 # What else decides whose login gh uses. The check runs outside the command, so it
 # cannot follow a command that changes one of these.
@@ -61,9 +65,7 @@ def _deny(reason: str, action: str) -> int:
 
 
 def _token_for_user(user: str, host: str | None) -> str:
-    args = ["gh", "auth", "token", "--user", user]
-    if host:
-        args += ["--hostname", host]
+    args = ["gh", "auth", "token", "--user", user, *(["--hostname", host] if host else [])]
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=5)
         return result.stdout.strip() if result.returncode == 0 else ""
@@ -128,64 +130,58 @@ def _operator_profile_login() -> str:
         return ""
 
 
+def _options(words: list[str], flags: set[str]):
+    """Yield each option with its value as gh reads them, and every other word under the name ""."""
+    rest, closed = iter(words), False
+    for word in rest:
+        if closed or word == "-" or not word.startswith("-"):
+            yield "", word
+        elif word == "--":
+            closed = True
+        else:
+            option, joined, value = word.partition("=")
+            if not word.startswith("--"):  # flags may share the dash; the first option with a value ends them
+                at = next((i for i in range(1, len(word)) if "-" + word[i] not in flags), len(word) - 1)
+                option, joined, value = "-" + word[at], word[at + 1:], word[at + 1:].removeprefix("=")
+            yield option, value if joined or option in flags else next(rest, "")
+
+
 def _api_method(args: list[str]) -> str:
     """The method of a gh api call; a field or a body makes it POST."""
     method, body = "", False
-    words = iter(args)
-    for word in words:
-        if word.startswith("--"):
-            option, joined, value = word.partition("=")
-        else:
-            word = re.sub(r"\A-i+(?=.)", "-", word)  # -i takes no value, so another option may follow it
-            option, joined, value = word[:2], word[2:], word[2:].removeprefix("=")
-        if option in VALUE_OPTIONS:
-            value = value if joined else next(words, "")
-            body = body or option in FIELD_OPTIONS
-            if option in {"-X", "--method"}:
-                method = value.upper()
+    for option, value in _options(args, API_FLAGS):
+        body = body or option in FIELD_OPTIONS
+        if option in {"-X", "--method"}:
+            method = value.upper()
     return method or ("POST" if body else "GET")
+
+
+def _parse(words: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The words of a gh pr or issue call that are no options, and its options."""
+    names = [word for option, word in _options(words, FLAGS) if not option]
+    given = list(_options(words, FLAGS | ACTION_FLAGS.get("".join(names[2:3]), set())))
+    return ([word for option, word in given if not option],
+            {"--repo" if option == "-R" else option: value for option, value in given if option})
 
 
 def _gh_action(words: list[str]) -> str | None:
     if not words or Path(words[0]).name != "gh":
         return None
-    args = words[1:]
-    while args:
-        if args[0] in {"-R", "--repo", "--hostname"}:
-            args = args[2:]
-        elif args[0].startswith(("-R", "--repo=", "--hostname=")):
-            args = args[1:]
-        else:
-            break
-    if not args or args[0] not in READS:
+    names, options = _parse(words)
+    if len(names) < 2 or names[1] not in READS or "--help" in options:
         return None
-    if any(word == "--help" and not args[i - 1].startswith("-") for i, word in enumerate(args) if i):
-        return None  # not when it is the value of an option such as -b
-    action = args[1] if len(args) > 1 else "command"
-    return None if action in READS[args[0]] else f"gh {args[0]} {action}"
+    action = names[2] if len(names) > 2 else "command"
+    return None if action in READS[names[1]] else f"gh {names[1]} {action}"
 
 
 def _host(words: list[str], default_repo: str) -> str | None:
     """The host a gh pr or issue call names: an option, a repository, or the address of the item."""
-    host = repo = None
-    for i, word in enumerate(words):
-        after = words[i + 1] if i + 1 < len(words) else ""
-        if word in {"--hostname", "-R", "--repo"}:
-            option, value = word, after
-        elif word.startswith(("--hostname=", "--repo=")):
-            option, _, value = word.partition("=")
-        elif word.startswith("-R"):
-            option, value = "-R", word[2:].removeprefix("=")
-        elif re.match(r"https?://[^/]+/[^/]+/[^/]+/(?:pull|issues)/\d", word) and not words[i - 1].startswith("-"):
-            option, value = "--hostname", word.split("/")[2]
-        else:
-            continue
-        if option == "--hostname":
-            host = value
-        else:
-            repo = value
-    parts = re.sub(r"\A\w+://", "", repo or default_repo).split("/")
-    return host or (parts[0] if len(parts) > 2 else None)
+    names, options = _parse(words)
+    item = next((name for name in names if re.match(r"https?://[^/]+/[^/]+/[^/]+/(?:pull|issues)/\d", name)), "")
+    # an address, or [host/]owner/name, or git@host:owner/name
+    repo = re.sub(r"\A(?:\w+://)?(?:[^/@]*@)?", "", item or options.get("--repo") or default_repo)
+    parts = repo.replace(":", "/", 1).split("/")
+    return options.get("--hostname") or (parts[0] if len(parts) > 2 else None)
 
 
 def _empty_token_action(words: list[str], assignments: dict[str, str]) -> str | None:
@@ -660,10 +656,7 @@ def _identity(words: list[str], exported: dict[str, str | None] | None, found: S
     selected = env.get("GH_TOKEN") if "GH_TOKEN" in env else env.get("GITHUB_TOKEN")
     if selected == "":
         return "", "the token is empty"
-    args = ["gh", "api"]
-    if host:
-        args += ["--hostname", host]
-    args += ["user", "--jq", ".login"]
+    args = ["gh", "api", *(["--hostname", host] if host else []), "user", "--jq", ".login"]
     try:
         result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5)
         login = result.stdout.strip() if result.returncode == 0 else ""

@@ -90,7 +90,7 @@ REFUSE_CASES = (
     'bash <<EOF\ngh pr merge 1\nEOF', 'bash -s <<EOF\ngh pr merge 1\nEOF', 'cat <<EOF | bash\ngh pr merge 1\nEOF', "gh pr comment 1 -F - <<'EOF'\nit's fine\nEOF",
     "# don't\ngh pr merge 1", 'GH_TOKEN="{OP}" gh pr merge 1', "gh pr comment 1 -b 'GH_TOKEN=tok-operator'",
     'GITHUB_TOKEN=tok-swarm-bot GH_TOKEN=tok-operator gh pr merge 1', 'GH_TOKEN="" gh pr create -t a', 'GH_TOKEN="" gh release create v1',
-    'GH_TOKEN=tok-operator GITHUB_TOKEN=tok-swarm-bot gh pr merge 1', 'export GH_TOKEN=tok-operator; gh pr merge 1', 'echo ok | gh pr comment 1',
+    'GH_TOKEN=tok-operator GITHUB_TOKEN=tok-swarm-bot gh pr merge 1', 'export GH_TOKEN=tok-operator; gh pr merge 1', 'echo ok | gh pr comment 1', 'gh pr edit 1 -t view -b --help',
     "sh -c 'gh issue close 1'", "bash -c 'gh\tpr\tmerge\t1'", '/usr/bin/gh -R o/r pr update-branch 4', 'gh -Ro/r issue unknown-action 4', 'gh --repo=o/r pr merge 4',
     'gh --hostname=example.test issue delete 4', 'gh --hostname example.test --repo o/r pr review 4', 'export GH_TOKEN="{OP}"; URL=$(gh pr create -t a)',
     'export GH_TOKEN="{OP}"; x=$(T="{BOT}"; gh pr merge 1)', 'GH_TOKEN="{OP}" bash -c \'gh pr merge 1\'', 'GH_TOKEN="{OP}" bash -c \'T={BOT}; gh pr merge 1\'',
@@ -98,7 +98,7 @@ REFUSE_CASES = (
     'export GH_TOKEN="{BOT}"; export GH_TOKEN="{OP}"; gh pr merge 1', 'GH_TOKEN="{BOT}"; unset GH_TOKEN; gh pr merge 1',
     'export GH_TOKEN="{BOT}"; env -u GH_TOKEN gh pr merge 1', 'GH_TOKEN=__GH_TOKEN_SUB_0__ gh pr merge 1', 'cat <(gh pr close 1)', 'cat > f <<EOF\n$(gh pr close 1)\nEOF',
     'f() { gh pr merge 1; }; f', 'case x in x) gh pr merge 1;; esac', 'echo ok && gh pr merge 1', 'gh pr view 1 || gh pr merge 1', "'gh' pr merge 1",
-    'command gh pr merge 1', 'find . -name x -exec gh pr close {} \\;', 'gh pr comment 1 -b --help', 'gh pr create -t a --body "$(cat <<\'EOF\'\nIt\'s 1) one\nEOF\n)"',
+    'command gh pr merge 1', 'find . -name x -exec gh pr close {} \\;', 'gh pr comment 1 -b --help', 'gh pr -R o/r close 1', 'gh pr create -t a --body "$(cat <<\'EOF\'\nIt\'s 1) one\nEOF\n)"',
     'git commit -m "$(cat <<\'EOF\'\nIt\'s 1) one\nEOF\n)" && gh pr merge 1', "bash <<'EOF'\nexport GH_TOKEN={BOT}\nEOF\ngh pr merge 1",
     'T="{OP}"; export GH_TOKEN="$T"; T="{BOT}"; gh pr merge 1', 'GH_TOKEN="{BOT}"; gh pr merge 1', 'x=$(gh pr create -t a); export GH_TOKEN="{BOT}"',
     'x=$(echo $(echo $(gh pr merge 1)))', 'x=$(echo $(echo $(echo $(echo $(gh pr merge 1)))))', 'echo "$((1 + 2))"; gh pr merge 1',
@@ -114,7 +114,6 @@ REFUSE_CASES = (
     "bash <<< 'gh pr merge 1'", "echo 'gh pr merge 1' | (bash)", "(echo 'gh pr merge 1') | sh", "env -S 'gh pr merge 1'", "dash -c 'gh pr merge 1'",
     'GH_TOKEN="$(gh auth token --user operator --hostname github.example)" gh pr merge 1', 'GH_TOKEN="$(gh auth token --hostname github.com)" gh pr merge 1',
     'GH_TOKEN="$(gh auth token --user swarm-bot || echo x)" gh pr merge 1',
-    # found in review round three
     'set -a; GH_TOKEN="{BOT}"; GH_TOKEN="{OP}"; gh pr merge 1', 'set -a; set +a; GH_TOKEN="{BOT}"; gh pr merge 1',
     'set -o allexport; set +o allexport; GH_TOKEN="{BOT}"; gh pr merge 1',
     # on h.example the login is the operator's
@@ -143,7 +142,7 @@ ALLOW_CASES = (
     'GH_TOKEN="{BOT}" gh pr comment 1 -b "it\'s done"', 'GH_TOKEN="{BOT}" gh pr comment 1 -F - <<\'EOF\'\nit\'s "fine\nEOF', 'gh pr view 1',
     'for p in 1 2; do gh pr view $p; done', "# don't\ngh pr view 1", 'gh pr list --json number --jq \'.[]|"(\\(.number))"\'', 'gh pr merge --help',
     'git commit -m "never run gh pr merge 1"', "grep -rn 'gh pr merge' .", "cat > n.md <<'EOF'\ngh pr merge 1\nEOF", "echo bash <<'EOF'\ngh pr merge 1\nEOF",
-    "git status # don't", 'gh run list', "gh pr view 1 --body 'gh pr merge 1'", "echo 'gh issue close 1'", 'gh pr diff 1', 'gh pr checks 1', 'gh pr status',
+    "git status # don't", 'gh run list', "gh pr view 1 --body 'gh pr merge 1'", "echo 'gh issue close 1'", 'gh pr diff 1', 'gh pr checks 1', 'gh pr status', 'gh pr -R o/r view 1', 'gh pr merge -s --help',
     'gh issue view 1', 'gh issue list', 'gh issue status', "git commit -m 'one\ngh pr merge 1'", 'export GH_TOKEN="{BOT}"; URL=$(gh pr create -t a -b b); echo $URL',
     'export GH_TOKEN="{BOT}"; URL=`gh pr create -t a -b b`', 'export GH_TOKEN="{BOT}"; echo "$(gh pr create -t a -b b)"',
     'URL=$(GH_TOKEN="{BOT}" gh pr create -t a -b b)', 'T="{BOT}"; URL=$(GH_TOKEN="$T" gh pr create -t a -b b)', 'GH_TOKEN="{BOT}" bash -c \'gh pr merge 1\'',
@@ -209,8 +208,7 @@ def test_the_command_overrides_the_agent_token_around_it(command, fake_gh):
 
 
 @pytest.mark.parametrize("command", (
-    "GH_TOKEN= gh pr merge 4", "GH_TOKEN='' gh issue close 4",
-    "GH_TOKEN=unknown-token gh pr merge 4", "gh pr merge 4",
+    "GH_TOKEN= gh pr merge 4", "GH_TOKEN='' gh issue close 4", "GH_TOKEN=unknown-token gh pr merge 4", "gh pr merge 4",
 ))
 def test_unresolved_identity_refused(command, fake_gh):
     code, output = run(command, fake_gh, token="unknown-token" if command == "gh pr merge 4" else None)
@@ -254,9 +252,8 @@ def _load_guard():
 
 
 @pytest.mark.parametrize("command", (
-    'GH_TOKEN="" gh release create v1',
-    'GH_TOKEN="" gh api repos/o/r/releases -X POST',
-    'GH_TOKEN="" gh api repos/o/r/labels -f name=x',
+    'GH_TOKEN="" gh release create v1', 'GH_TOKEN="" gh api repos/o/r/releases -X POST', 'GH_TOKEN="" gh api repos/o/r/labels -f name=x',
+    'GH_TOKEN="" gh api repos/o/r/labels/x -iXDELETE', 'GH_TOKEN="" gh api --method=DELETE repos/o/r/labels/x',
 ))
 def test_empty_inline_token_refuses_other_mutations(command, fake_gh):
     code, output = run(command, fake_gh)
@@ -289,6 +286,18 @@ def test_an_internal_error_refuses_only_a_covered_call(command, refused, monkeyp
     ("gh pr merge 4", "h.example/o/r", "h.example"), ("gh pr merge 4 -R o/r", "h.example/o/r", None),
     ("gh pr merge https://h.example/o/r/pull/4", "", "h.example"), ("gh pr comment 4 -b https://h.example/o/r/pull/4", "", None),
     ("gh --hostname h.example issue close 4", "", "h.example"), ("gh --hostname=h.example issue close 4", "", "h.example"),
+    # a value is no option, whatever it looks like, and a flag takes no value
+    ("gh pr comment 4 -b --repo=h.example/o/r", "", None), ("gh pr create -t --hostname=h.example -b x", "", None),
+    ("gh pr create --title -Rh.example/o/r", "", None), ("gh pr edit 4 --add-label --repo -b h.example/o/r", "", None),
+    ("gh pr comment 4 -R h.example/o/r -b --repo=o/r", "", "h.example"), ("gh issue close 4 -c -Ro/r -Rh.example/o/r", "", "h.example"),
+    ("gh pr comment 4 -wb --repo=h.example/o/r", "", None), ("gh pr close 4 --comment --repo=h.example/o/r", "", None),
+    ("gh issue create -m -Rh.example/o/r", "", None), ("gh pr create -t review -a -Rh.example/o/r", "", None),
+    ("gh pr merge 4 -sR h.example/o/r", "", "h.example"), ("gh pr merge 4 -dsRh.example/o/r", "", "h.example"),
+    ("gh pr merge -s https://h.example/o/r/pull/4", "", "h.example"), ("gh pr merge -m -R h.example/o/r 4", "", "h.example"),
+    ("gh pr review 4 -a -R h.example/o/r", "", "h.example"), ("gh pr review --comment --repo h.example/o/r 4", "", "h.example"),
+    ("gh issue develop 4 -c -R=h.example/o/r", "", "h.example"), ("gh pr close -- https://h.example/o/r/pull/4", "", "h.example"),
+    ("gh pr close 4 -- -Rh.example/o/r", "", None), ("gh pr comment - -R h.example/o/r -F -", "", "h.example"),
+    ("gh pr merge 4 -R git@h.example:o/r", "", "h.example"), ("gh pr merge 4 -R ssh://git@h.example/o/r", "", "h.example"),
 ))
 def test_the_login_is_checked_on_the_host_the_write_goes_to(words, default, host, monkeypatch):
     guard = _load_guard()
