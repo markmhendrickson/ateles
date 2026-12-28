@@ -55,6 +55,7 @@ def test_watch_prints_once_across_polls_and_recovers_after_store_error(monkeypat
     with pytest.raises(KeyboardInterrupt):
         inbox.watch("warn", 1)
     out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("alert inbox watch started (minimum level warn)")
     assert out.count("ent_a") == 2  # once in title, once as id
     assert out.count("ent_b") == 2
     assert "alert inbox error (RuntimeError); retrying" in out
@@ -94,7 +95,8 @@ def _paged(monkeypatch, pages):
 
 
 @pytest.mark.parametrize("fault", ["duplicate_across_pages", "total_changes", "malformed_row",
-                                   "malformed_level", "offset_limit"])
+                                   "malformed_level", "offset_limit", "missing_status",
+                                   "non_open_status", "snapshot_other_type", "row_other_type"])
 def test_list_fails_closed_without_printing_any_alert(monkeypatch, capsys, fault):
     if fault == "duplicate_across_pages":
         _paged(monkeypatch, [([row("ent_a")], 2), ([row("ent_a")], 2)])
@@ -107,6 +109,18 @@ def test_list_fails_closed_without_printing_any_alert(monkeypatch, capsys, fault
     elif fault == "malformed_level":
         bad = row("ent_b")
         bad["snapshot"]["tags"] = ["notify", "level:unknown"]
+        _paged(monkeypatch, [([row("ent_a"), bad], 2)])
+    elif fault in ("missing_status", "non_open_status", "snapshot_other_type", "row_other_type"):
+        bad = row("ent_b")
+        if fault == "missing_status":
+            del bad["snapshot"]["status"]
+        elif fault == "non_open_status":
+            bad["snapshot"]["status"] = "resolved"
+        elif fault == "snapshot_other_type":
+            bad["snapshot"]["entity_type"] = "task"
+        else:
+            bad["entity_type"] = "task"
+            del bad["snapshot"]["entity_type"]
         _paged(monkeypatch, [([row("ent_a"), bad], 2)])
     else:
         _paged(monkeypatch, [([row("ent_a")], 5)])
@@ -212,3 +226,15 @@ def test_credentials_never_appear_in_output(monkeypatch, capsys):
     assert inbox.main(["list"]) == 1
     captured = capsys.readouterr()
     assert leak_marker not in captured.out + captured.err
+
+
+def test_watch_says_it_started_even_when_the_inbox_is_empty(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
+    monkeypatch.setattr(inbox, "_open_alerts", lambda _minimum: [])
+    def sleep(_interval):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(inbox.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        inbox.watch("blocker", 1)
+    assert capsys.readouterr().out.splitlines() == [
+        "alert inbox watch started (minimum level blocker); new alerts print here"]

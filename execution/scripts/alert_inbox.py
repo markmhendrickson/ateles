@@ -90,6 +90,19 @@ def _request(method: str, path: str, payload: dict[str, Any] | None = None) -> d
         raise RuntimeError(f"Neotoma {method} failed ({type(exc).__name__})") from None
 
 
+def _check_listed(row: dict[str, Any]) -> None:
+    """Refuse a listed row that contradicts the query (open escalations only).
+
+    A row with no status, a status other than open, or a different type would
+    otherwise be dropped silently and the inbox would look complete."""
+    snap = _snapshot(row)
+    if snap.get("status") != "open":
+        raise RuntimeError("listed escalation is not open or has no status")
+    entity_type = snap.get("entity_type", row.get("entity_type"))
+    if entity_type is not None and entity_type != "escalation":
+        raise RuntimeError("listed row is not an escalation")
+
+
 def _open_alerts(min_level: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     offset = 0
@@ -117,6 +130,7 @@ def _open_alerts(min_level: str) -> list[dict[str, Any]]:
             if not isinstance(entity_id, str) or not entity_id or entity_id in seen:
                 raise RuntimeError("missing or duplicate escalation id")
             seen.add(entity_id)
+            _check_listed(row)
             if _notify(row) and sink.LEVEL_RANK[_level(_snapshot(row))] >= sink.LEVEL_RANK[min_level]:
                 rows.append(row)
         offset += len(batch)
@@ -205,6 +219,8 @@ def watch_once(min_level: str) -> None:
 
 
 def watch(min_level: str, interval: float) -> None:
+    # One line at start, so an empty inbox is not mistaken for a stalled watcher.
+    print(f"alert inbox watch started (minimum level {min_level}); new alerts print here", flush=True)
     while True:
         try:
             watch_once(min_level)

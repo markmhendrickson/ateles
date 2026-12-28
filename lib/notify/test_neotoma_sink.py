@@ -62,6 +62,19 @@ def test_minimum_level_in_on_mode_creates_neither_state_nor_spool_below_it(
     assert bool(list(tmp_path.glob("state-*"))) is stored
 
 
+@pytest.mark.parametrize("minimum", [None, "unexpected", ""])
+def test_the_fallback_minimum_is_warn_not_a_higher_level(monkeypatch, tmp_path, minimum):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="routine", level="info", handler="apis", dedupe_key="routine")
+    sink.record(message="needs a look", level="warn", handler="apis", dedupe_key="needs-a-look")
+    assert [r["key"] for r in _read("shadow")] == ["needs-a-look"]
+
+
 def test_minimum_level_is_read_on_every_call(monkeypatch, tmp_path):
     monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
     monkeypatch.setenv(sink.MODE_ENV, "shadow")
