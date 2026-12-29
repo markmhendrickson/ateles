@@ -48,8 +48,9 @@ list cannot be read, `all` also runs legal.
 - Retries once on a mechanical failure (unknown outcome, "no result recorded
   for run", a missing or malformed public verdict block). A refusal, a queue wait
   over the limit, or an account-level `model_not_found` refusal is not retried.
-  A generic 400 without the model refusal remains retryable. The model refusal
-  takes the existing deterministic fallback path; the runner does not switch models.
+  A generic 400 without the model refusal remains retryable. A model refusal
+  marks that lens not run; the runner does not switch models.
+  The operator chooses any backup model in configuration, not the runner or the person running it.
 - Requires exactly one `<<<PUBLIC-VERDICT>>>` line followed by exactly one
   `<<<END-PUBLIC-VERDICT>>>` line. Only the unchanged text between them is
   eligible for posting, including its attribution header and bold verdict.
@@ -103,7 +104,7 @@ original path with status `head_unverified`; it is not posted.
 | 3 | At least one `FALL BACK TO LOCAL LENS: <lens> (<reason>)` line | Run exactly those lenses locally and post as usual; delivered lenses keep their verdicts |
 | 7 | A post-review head re-read failed after three attempts | Check the head, then re-run; the unposted verdict is kept for the head recorded at startup, and remaining lenses show `not run: PR head unreadable` |
 | 4 | Verdicts delivered but a `--post` failed (`POST FAILED: <lens> (...)` line) | The verdict is NOT on the PR; post it by hand (below) or re-run if the head moved |
-| 6 | At least one lens was not run (`NOT RUN: <lens> (...)` line): its role is blocked on Fly, or its prompt could not be read from the swarm's `main` (the line says which) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the role block is cleared, or once the prompt is readable (a `gh` failure is usually temporary; check `gh auth status`). Nothing was dispatched, stored or posted for them |
+| 6 | At least one lens was not run (`NOT RUN: <lens> (...)` line): its model was refused by the account, its role is blocked on Fly, or its prompt could not be read from the swarm's `main` (the line says which) | Do NOT run those lenses locally. Run any lens a `FALL BACK` line names. Re-run the held lenses after the role block is cleared, the prompt is readable (a `gh` failure is usually temporary; check `gh auth status`), or the operator has configured a supported model. A refused-model lens keeps one failed attempt but no verdict was stored or posted for it |
 | 5 | Fly is paused on this host (`execution/scripts/fly_pause.py`); the log line starts `Fly paused` | Wait for the pause to end, then re-run. Do NOT run the lenses locally instead; lenses stopped by the pause show `not_run` in `summary.json` |
 
 When both 3 and 4 apply, the exit is 3; 6 wins over 3 and 4; 5 wins over all;

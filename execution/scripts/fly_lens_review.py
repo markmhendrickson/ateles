@@ -24,7 +24,9 @@ ent_161873dfe2a269554d60187f). For each requested lens it:
   6. when Fly cannot deliver (refused, failed twice, queue wait over the
      limit) prints ``FALL BACK TO LOCAL LENS: <lens> (<reason>)`` and exits 3.
 
-A lens whose role is blocked on Fly (``fly_role_block.py``), checked before it is
+A lens whose model is refused by the account is also not run and exits 6;
+choosing a backup model is an operator configuration decision. A lens whose
+role is blocked on Fly (``fly_role_block.py``), checked before it is
 dispatched and again after a failure, is not run: it prints ``NOT RUN: <lens>
 (...); do not run this lens locally``, never the fallback line, is recorded as
 ``not_run``, and the other lenses still run. So is a lens whose prompt could not be
@@ -50,7 +52,7 @@ initial head unresolvable; 7 a post-review head re-read failed after retries:
 the verdict is kept but not posted, and the remaining lenses are not run;
 5 Fly is paused on this host (``fly_pause.py``): nothing,
 or nothing further, was dispatched, and the lenses are NOT to be run locally
-instead; 6 at least one lens was not run, either because its role is blocked on Fly
+instead; 6 at least one lens was not run, because its model was refused, its role is blocked on Fly,
 (``fly_role_block.py``) or because its prompt could not be read from the swarm's
 `main` (a temporary ``gh`` failure, say): do NOT run those lenses locally; clear the
 block, or re-run once the prompt is readable. 3 wins when both 3
@@ -128,7 +130,8 @@ PUBLIC_VERDICT_FORMAT_REMINDER = (
 REFUSAL_HINTS = ("refus", "not eligible", "not pinnable", "no provider", "headroom")
 QUEUE_HINTS = ("queue", "waited", "wait ")
 # Failures a second Fly job cannot cure: the result-write 403 grant gap and a
-# model refused by the account. A generic 400 remains mechanical.
+# model refused by the account. A generic 400 remains mechanical. A model
+# refusal is classified separately as not run after its failure is recorded.
 MODEL_REFUSAL_HINTS = ("model_not_found", "is not supported when using codex")
 DETERMINISTIC_HINTS = ("403", "exit 95", "exit code 95", "exit=95", "rc=95") + MODEL_REFUSAL_HINTS
 MODEL_REFUSAL_NAME_RE = re.compile(
@@ -662,7 +665,8 @@ def run_lens(*, lens: str, repo: str, pr: int, head: str, task_entity_id: str,
         kind = classify_failure(env)
         # A failed envelope can carry arbitrary remote text in reason/error.
         # Keep the diagnostic category, never echo that text into public sinks.
-        last_reason = model_refusal_reason(env) or f"dispatch {kind}"
+        model_refusal = model_refusal_reason(env)
+        last_reason = model_refusal or f"dispatch {kind}"
         att["problem"] = last_reason
         log(f"{lens}: attempt {attempt} failed ({kind})")
         note = out_dir / f"{lens}.attempt{attempt}.failure.private.txt"
@@ -672,6 +676,12 @@ def run_lens(*, lens: str, repo: str, pr: int, head: str, task_entity_id: str,
         except OSError:
             # Diagnosis only: the fallback decision does not depend on it.
             log(f"{lens}: attempt {attempt}: the private failure note was not written")
+        if model_refusal:
+            model = model_refusal.removeprefix("model refusal: ")
+            record.update(status="not_run",
+                          reason=f"model {model} was refused by the account",
+                          duration_s=round(clock() - t_lens, 1))
+            raise FallBack(f"model refused: {model}", record)
         if kind in ("refusal", "queue", "deterministic"):
             label = "queue wait" if kind == "queue" else kind
             record.update(status="fallback", reason=f"{label}: {last_reason}",
@@ -892,6 +902,15 @@ def main(argv: list[str] | None = None, *,
                         "not to be run locally instead.")
                     save()
                     break
+                if exc.record.get("status") == "not_run":
+                    blocked += 1
+                    record = exc.record
+                    model = str(exc).removeprefix("model refused: ")
+                    print(f"NOT RUN: {lens} (model refused: {model}; "
+                          "do not run this lens locally)", flush=True)
+                    summary["lenses"].append(record)
+                    save()
+                    continue
                 fallbacks += 1
                 record = {"lens": lens, "role": LENS_ROLES[lens], "reviewed_head": head,
                           "status": "fallback", "reason": str(exc), **exc.record}

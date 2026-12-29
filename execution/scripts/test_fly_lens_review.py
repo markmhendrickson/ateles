@@ -616,17 +616,33 @@ def test_deterministic_403_not_retried(tmp_path, capsys):
     "400: The 'gpt-test-model' model IS NOT SUPPORTED WHEN USING CODEX with a ChatGPT account",
     '400 model_not_found: {"model": "gpt-test-model"}',
 ])
-def test_model_refusal_falls_back_after_one_attempt_with_model(tmp_path, capsys, message):
+def test_model_refusal_is_not_run_after_one_attempt_with_model(tmp_path, capsys, message):
     d = Script({"ok": False, "returncode": 1, "stderr": message + " " + CANARY})
     rc, posts = run(tmp_path, d, "--post")
     record = json.loads((tmp_path / "summary.json").read_text())["lenses"][0]
-    assert rc == 3 and posts == [] and len(d.calls) == 1
-    assert record["status"] == "fallback" and len(record["attempts"]) == 1
-    assert "model refusal" in record["reason"] and "gpt-test-model" in record["reason"]
+    assert rc == 6 and posts == [] and len(d.calls) == 1
+    assert record["status"] == "not_run" and len(record["attempts"]) == 1
+    assert "gpt-test-model" in record["reason"] and "refused by the account" in record["reason"]
     assert failure_note(tmp_path)[0]["kind"] == "deterministic"
     output = capsys.readouterr()
-    assert "FALL BACK TO LOCAL LENS: pm (deterministic: model refusal: gpt-test-model)" in output.out
+    assert "NOT RUN: pm (model refused: gpt-test-model; do not run this lens locally)" in output.out
+    assert "FALL BACK TO LOCAL LENS: pm" not in output.out
     assert CANARY not in output.out + output.err
+
+
+def test_model_refusal_does_not_stop_other_lenses(tmp_path, capsys):
+    refused = {"ok": False, "returncode": 1,
+               "stderr": "400 model_not_found: The 'gpt-test-model' model is not supported when using Codex"}
+    d = Script(refused, fail_env(stderr="result write 403, exit 95"),
+               *[ok_env() for _ in range(3)])
+    rc, _ = run(tmp_path, d, lens="all")
+    records = json.loads((tmp_path / "summary.json").read_text())["lenses"]
+    assert rc == 6 and len(d.calls) == 5
+    assert [row["status"] for row in records] == ["not_run", "fallback", *["delivered"] * 3]
+    out = capsys.readouterr().out
+    assert "NOT RUN: pm (model refused: gpt-test-model; do not run this lens locally)" in out
+    assert "FALL BACK TO LOCAL LENS: pm" not in out
+    assert "FALL BACK TO LOCAL LENS: arch (deterministic: dispatch deterministic)" in out
 
 
 def test_generic_400_still_retries(tmp_path):
