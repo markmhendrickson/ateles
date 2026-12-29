@@ -219,8 +219,8 @@ def test_every_case():
     assert main() == 0
 
 
-def _refusal(command):
-    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+def _refusal(command, cwd=None):
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd) if cwd else None})
     out = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True).stdout
     return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
 
@@ -333,6 +333,19 @@ def test_only_the_folders_a_command_can_mean_are_places(box, monkeypatch):
     assert gate._Scripts("echo $((6 / 2)) 'in out'", str(box)).places == [str(box), str(box / "in out")]
 
 
+def test_named_script_on_mountpoint_needs_override(box, monkeypatch):
+    monkeypatch.setattr(gate.os.path, "ismount", lambda path: path == str(box))
+    for command in (f"T={box}; python3 $T/mail.py", f"python3 {box}/mail.py"):
+        assert _label(command, box.parent) == "mail script", command
+
+
+def test_name_at_disk_start_finds_script(box):
+    suffix = str(box).lstrip("/")
+    for command in (f"T=/; python3 $T/{suffix}/mail.py",
+                    f"T=/; U=$T; python3 $U/{suffix}/mail.py"):
+        assert _label(command, box.parent) == "mail script", command
+
+
 def test_other_files_and_texts_are_left_alone(box):
     for command in ("python3 reads.py", "python3 queue.py", "cat notes.md", "cat ./plain", "python3 cache.py", "python3 missing.py", "python3 big.py",
                     'echo "see mail.py"', 'echo "$(date) see mail.py"', "grep -n def mail.py", 'git commit -m "mail.py"', "git add mail.py", "git diff -- mail.py | head", "git status --short mail.py", "git -C . diff -- mail.py", "git -C 'in out' add mail.py", "git --no-pager show HEAD -- mail.py", "git -C . -P log mail.py",
@@ -406,13 +419,40 @@ def test_the_refusal_names_the_script_and_the_way_on(box):
     out = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True)
     reason = json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
     assert out.returncode == 2 and json.loads(out.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    for text in ("`mail.py` holds a call", "one script or one call", "use the Read tool", f"{OVR} <the same command>"):
+    for text in (str(box / "mail.py"), "one script or one call", "use the Read tool", f"{OVR} <the same command>"):
         assert text in reason
+
+
+def test_the_refusal_names_each_matching_path(box):
+    other = box / "in out" / "mail.py"
+    reason = _refusal(f'python3 {box}/mail.py "{other}"', box.parent)
+    assert str(box / "mail.py") in reason
+    assert str(other) in reason
+    assert "Each needs a command of its own" in reason
+    assert "a file you did not mean can be listed" in reason
+    assert "holds a call" not in reason
+    with_call = _refusal(f"python3 {box}/mail.py {U} drafts delete", box.parent)
+    assert "Each needs a command of its own" in with_call
+
+
+def test_the_refusal_counts_matches_after_five(box):
+    paths = []
+    for index in range(6):
+        folder = box / f"match{index}"
+        folder.mkdir()
+        path = folder / "mail.py"
+        path.write_text(CALL_IN["list"])
+        paths.append(path)
+    reason = _refusal("python3 " + " ".join(map(str, paths)), box.parent)
+    for path in paths[:5]:
+        assert str(path) in reason
+    assert str(paths[5]) not in reason
+    assert "1 more" in reason
 
 
 def test_many_words_and_folders_are_checked_quickly(box):
     for command in (" ".join(f"x{i}.py" for i in range(20000)), "; ".join(f"cd d{i}" for i in range(2000)) + "; python3 no.py",
-                    "a.b/" * 50000, "${a" * 50000, "; ".join(f"T={i}; U=$T$T" for i in range(500)) + " python3 $U$U/no.py" * 500, "T=$T/x; python3 $T/no.py", "cd ..; " * 2000,
+                    "a.b/" * 50000, "${a" * 50000, " ".join(f"home/x{i}" for i in range(3000)) + " / ", "; ".join(f"T={i}; U=$T$T" for i in range(500)) + " python3 $U$U/no.py" * 500, "T=$T/x; python3 $T/no.py", "cd ..; " * 2000,
                     "'" * 50000, 'x="' * 30000):
         started = time.monotonic()
         assert _label(command, box) is None

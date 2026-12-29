@@ -59,12 +59,14 @@ one script. A script that is the same as on the repository's main branch is revi
 count. One that was changed or only added since does.
 
 Shell names are not followed. Every existing folder that the command mentions is a place where a
-script it names can be, and behind a name or a substitution only the rest of the path is looked up.
-So a script of the same name in another folder of the command can count too.
+script it names can be, including the start of a disk or share. The word `/` alone is excluded,
+because it is often a division sign. Behind a name or a substitution only the rest of the path is
+looked up; when a word starts with a shell name, that rest is also looked up from `/`. So a script
+of the same name in another folder of the command can count too.
 
 Not seen: a path that holds a glob, or a name inside the file name; a path written from the start
-of a disk without that start; a folder that only a substitution or an earlier command knows; a path
-with `;`, `|` or `&&` in it; a script found by its name alone through PATH; a script that starts
+of a disk without that start or a leading shell name; a folder that only a substitution or an
+earlier command knows; a path with `;`, `|` or `&&` in it; a script found by its name alone through PATH; a script that starts
 another one or puts its call together from parts; a script the same command writes first; a file with
 another ending than a script's, and a file over 1 MB.
 
@@ -170,6 +172,7 @@ MOVE = re.compile(r"(?<![\w-])(?:cd|pushd|popd)\b")
 QUOTE_OR_ESCAPE = re.compile(r""""((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)""")
 ESCAPE_IN_QUOTES = re.compile(r"""\\([$`"\\])""")
 UNKNOWN_START = re.compile(r"^(?:.*\$(?:\{\w+\}|\w+))?(?:\.{0,2}/)*", re.DOTALL)
+START_NAME = re.compile(r"^\$(?:\{\w+\}|\w+)(?=/)")
 
 SCRIPT_ENDINGS = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
 SCRIPT_LIMIT = 1024 * 1024
@@ -312,10 +315,12 @@ def _is_mail_script(path: str) -> bool:
 
 def _candidates(text: str) -> set:
     """What the words of a text can mean as a path: as written, with the names of the environment filled in,
-    and only the part behind the last name, `/` or `../` it starts with, because the folder before it is not known."""
+    the part behind an unknown name, and the part after a leading name rooted at `/`."""
     words = {_bare(word) for form in WORD_FORMS for word in form.findall(text)}
+    words.discard("/")
     words |= {os.path.expandvars(word) for word in words if "$" in word}
-    return {os.path.expanduser(word) for word in words} | {UNKNOWN_START.sub("", word) for word in words}
+    rooted = {word[match.end():] for word in words if (match := START_NAME.match(word))}
+    return {os.path.expanduser(word) for word in words} | {UNKNOWN_START.sub("", word) for word in words} | rooted
 
 
 class _Scripts:
@@ -327,15 +332,14 @@ class _Scripts:
             # the rest of the command runs there
             folder = os.path.join(cwd, os.path.expanduser(_bare(first[1])))
             cwd = folder if os.path.isdir(folder) else cwd
-        self.places, seen = [os.path.normpath(cwd)], {os.path.realpath(cwd)}
+        self.places, seen = [os.path.abspath(cwd)], {os.path.realpath(cwd)}
         words = _candidates(command)
         for place in self.places:  # grows on the way: a folder can be named from another one
             for word in words:
                 folder = os.path.normpath(os.path.join(place, word))
                 if os.path.isdir(folder) and (real := os.path.realpath(folder)) not in seen:
                     seen.add(real)
-                    if not os.path.ismount(real):  # `/` is often a division sign, and lookups on a share are slow
-                        self.places.append(folder)
+                    self.places.append(folder)
         self.known = {}
 
     def named_in(self, segment: str) -> list:
@@ -384,10 +388,13 @@ def find_sending_call(command: str, cwd: str = "."):
         calls = [(end, label, why) for words, label, why in GATED_CALLS if (end := _end(normalized, words))]
         named = scripts.named_in(f"{started} {segment}")
         if named and (calls or len(named) > 1 or not OVERRIDE_PREFIX.match(normalized)):
-            name = os.path.basename(named[0])
+            listed = ", ".join(f"`{path}`" for path in named[:5])
+            further = f", and {len(named) - 5} more" if len(named) > 5 else ""
+            split = " Each needs a command of its own." if len(named) > 1 or calls else ""
             return "mail script", (
-                f"`{name}` holds a call that can send mail, or update or delete a draft, or it names the approval "
-                "override. The override covers one script or one call: run each as a command of its own. "
+                f"Scripts this command may name: {listed}{further}. They were found by looking in every folder "
+                "the command mentions, so a file you did not mean can be listed. "
+                f"The override covers one script or one call.{split} "
                 "To only read the file, use the Read tool. For the tests of a script you changed, name their folder.")
         if not calls:
             continue
