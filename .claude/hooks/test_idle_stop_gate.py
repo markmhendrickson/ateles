@@ -1,6 +1,7 @@
 """Behavioral tests for the assigned-role Stop gate. The fake server applies the real filters."""
 
 import contextlib
+from datetime import timedelta
 import io
 import json
 import os
@@ -152,6 +153,27 @@ class TaskRules(GateCase):
         self.assertEqual(code, 2, reason)
         self.assertIn("local failure log could not be written", self.output["systemMessage"])
 
+    def test_failure_log_keeps_only_last_200_lines(self):
+        path = si.state_path("idle-stop-read-failures")
+        path.write_text("".join(f"old-{index}\n" for index in range(200)))
+        gate._read_failure_notice("Payments lead", TimeoutError("slow read"))
+        lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), 200)
+        self.assertEqual(lines[0], "old-1")
+        self.assertIn("Payments lead", lines[-1])
+
+    def test_startable_urgent_task_with_executor_still_counts(self):
+        reason = self.assert_refused(IDLE, [task(status="ready", priority="urgent",
+                                                executor="ent_worker")])
+        self.assertIn("ent_task1", reason)
+        self.assertIn("in progress", reason)
+
+    def test_low_priority_task_due_tomorrow_does_not_count(self):
+        due = (gate.datetime.now(gate.timezone.utc).date() + timedelta(days=1)).isoformat()
+        self.assert_allowed([task(status="ready", priority="low", due_date=due)])
+        self.assertEqual(len([body for body in self.bodies if "priority" in body["snapshot_filters"]]), 1)
+        self.assertFalse(any("due_date" in body["snapshot_filters"] for body in self.bodies))
+
     def test_large_startable_owner_uses_filtered_pages(self):
         rows = [task(f"ent_task{i:04}", status="ready", priority="low",
                      due_date="2099-01-01") for i in range(1500)]
@@ -160,9 +182,8 @@ class TaskRules(GateCase):
         self.assertEqual(code, 2, reason)
         self.assertTrue(reason.startswith(IDLE), reason)
         self.assertIn("ent_urgent", reason)
-        idle_reads = [body for body in self.bodies if "priority" in body["snapshot_filters"]
-                      or "due_date" in body["snapshot_filters"]]
-        self.assertEqual(len(idle_reads), 2)
+        idle_reads = [body for body in self.bodies if "priority" in body["snapshot_filters"]]
+        self.assertEqual(len(idle_reads), 1)
         self.assertTrue(all(body["offset"] == 0 for body in idle_reads))
         self.assertFalse(any(body["snapshot_filters"].get("status", {}).get("value") == list(gate.STARTABLE)
                              and len(body["snapshot_filters"]) == 2 for body in self.bodies))
@@ -185,17 +206,6 @@ class TaskRules(GateCase):
         self.assertIn(MOVE, reason)
         self.assertIn("timed out twice", self.output["systemMessage"])
 
-    def test_found_runnable_work_still_refuses_if_due_read_times_out(self):
-        def late_timeout(body, reply):
-            if "due_date" in body["snapshot_filters"]:
-                raise TimeoutError("slow read")
-            return reply
-
-        code, reason = self.stop([task(status="ready", priority="urgent")], change=late_timeout)
-        self.assertEqual(code, 2, reason)
-        self.assertIn(IDLE, reason)
-        self.assertIn("timed out twice", self.output["systemMessage"])
-
     def test_eligible_candidate_on_second_page_refuses(self):
         with patch.object(gate, "_LIMIT", 2):
             rows = [task(f"ent_{i}", status="ready", priority="high", blocked_reason="held")
@@ -213,25 +223,6 @@ class TaskRules(GateCase):
                     for i in range(11)]
             reason = self.assert_refused(UNKNOWN, rows)
         self.assertIn("incomplete", reason)
-
-    def test_candidate_filters_share_deadline_and_run_concurrently(self):
-        entered = threading.Event()
-        released = threading.Event()
-        overlapped = []
-
-        def delayed(body, reply):
-            if "priority" in body["snapshot_filters"]:
-                entered.set()
-                overlapped.append(released.wait(1))
-            elif "due_date" in body["snapshot_filters"]:
-                released.set()
-            return reply
-
-        with patch.object(gate, "_HOOK_SECONDS", 3):
-            self.assert_allowed([task(status="done")], change=delayed)
-        self.assertTrue(entered.is_set())
-        self.assertTrue(released.is_set())
-        self.assertEqual(overlapped, [True])
 
     def test_partial_candidate_page_keeps_found_work_when_next_page_fails(self):
         with patch.object(gate, "_LIMIT", 1):
@@ -261,15 +252,15 @@ class TaskRules(GateCase):
         self.assertIn("timed out", reason)
         self.assertLess(time.monotonic() - began, 1)
 
-    def test_both_failed_candidate_filters_leave_failure_lines(self):
+    def test_failed_candidate_filter_leaves_one_failure_line(self):
         def broken(body, reply):
-            if "priority" in body["snapshot_filters"] or "due_date" in body["snapshot_filters"]:
+            if "priority" in body["snapshot_filters"]:
                 raise TimeoutError("slow read")
             return reply
 
         self.assert_refused(UNKNOWN, [task(status="done")], change=broken)
         lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 1)
         self.assertTrue(all("timeout" in line for line in lines))
 
     def test_refusal_instruction_sets_the_field_used_for_eligibility(self):
@@ -295,34 +286,21 @@ class TaskRules(GateCase):
         self.assert_allowed(rows)
 
     def test_non_runnable_tasks_allow(self):
-        far = "2099-01-01"
         rows = [task("ent_blocked", status="open", priority="urgent", blocked_reason="waiting"),
                 task("ent_held", status="awaiting_approval", priority="urgent"),
                 task("ent_executing", status="executing", priority="urgent"),
                 task("ent_routed", status="routed", priority="urgent"),
-                task("ent_executor", status="queued", priority="urgent", executor_id="ent_worker"),
-                task("ent_low", status="ready", priority="low", due_date=far)]
+                task("ent_low", status="ready", priority="low")]
         self.assert_allowed(rows)
         self.assertEqual(self.audit, [])
 
-    def test_due_soon_qualifies_and_four_hour_window_expires(self):
-        # Goes red if due-soon low-priority work is missed or the repeat window never expires.
-        due = (gate.datetime.now(gate.timezone.utc).date() + gate.timedelta(days=7)).isoformat()
-        row = task(status="queued", priority="low", due_date=due)
+    def test_idle_four_hour_window_expires(self):
+        row = task(status="queued", priority="high")
         self.assert_refused(IDLE, [row])
         self.assert_allowed([row])
         state = json.loads(self.receipt.read_text())
         self.receipt.write_text(json.dumps({**state, "idle_at": gate.time.time() - gate._REPEAT_SECONDS - 1}))
         self.assert_refused(IDLE, [row])
-
-    def test_due_day_timestamp_is_in_the_server_filtered_read(self):
-        due = (gate.datetime.now(gate.timezone.utc).date() + gate.timedelta(days=7)).isoformat() + "T12:00:00Z"
-        code, reason = self.stop([task(status="queued", priority="low", due_date=due)])
-        self.assertEqual(code, 2, reason)
-        self.assertIn(IDLE, reason)
-        due_reads = [body for body in self.bodies if "due_date" in body["snapshot_filters"]]
-        self.assertEqual(len(due_reads), 1)
-        self.assertGreaterEqual(due_reads[0]["snapshot_filters"]["due_date"]["value"], due)
 
     def test_non_lead_allows_but_idle_read_error_refuses(self):
         self.role_record("builder")
@@ -331,17 +309,6 @@ class TaskRules(GateCase):
         # Goes red if an idle-task read error is treated as evidence of runnable work.
         with patch.object(gate, "query_runnable_tasks", side_effect=OSError("offline")):
             self.assert_refused(UNKNOWN, [task(status="ready", priority="urgent")])
-
-    def test_work_in_progress_refuses_whatever_its_due_date(self):
-        for due in (None, "2099-01-01", "later", 7):
-            with self.subTest(due=due):
-                self.receipt.unlink(missing_ok=True)
-                self.assertIn("ent_task1", self.assert_refused(MOVE, [task(due_date=due)]))
-
-    def test_non_startable_states_allow_whatever_their_due_date(self):
-        for due in (None, "2020-01-01", "soon"):
-            self.assert_allowed([task(f"ent_{state}", status=state, due_date=due)
-                                 for state in gate.OTHER if state not in gate.STARTABLE])
 
     def test_a_state_outside_the_lists_refuses_on_every_turn(self):
         resting = task("ent_done", status="done")
@@ -491,7 +458,7 @@ class Reads(GateCase):
         rows.append(task("ent_last"))
         self.assertIn(MOVE + " ent_last.", self.stop(rows)[1])
         self.assertEqual([(b["limit"], b["offset"]) for b in self.bodies],
-                         [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0), (25, 0), (25, 0)])
+                         [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0), (25, 0)])
         for body in self.bodies:
             self.assertEqual(body["sort_by"], "entity_id")
             self.assertEqual(body["snapshot_filters"]["assigned_to"], {"op": "eq", "value": OWNER})

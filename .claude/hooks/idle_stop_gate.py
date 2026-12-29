@@ -2,7 +2,7 @@
 """Stop an assigned lead or desk once when owned work needs movement or dispatch."""
 
 import json
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 import os
 import re
 import sys
@@ -38,6 +38,7 @@ _RECORD_ID = re.compile(r"ent_[0-9a-f]{24}\Z")
 _LIMIT = 100
 _MAX_ROWS = 200
 _MAX_BYTES = 4_000_000
+# Claude Code command hooks default to 600 seconds (code.claude.com/docs/en/hooks); settings.json sets no shorter timeout here.
 _HOOK_SECONDS = 45
 _READ_SECONDS = 12
 _NOTICE_SECONDS = 2
@@ -227,63 +228,29 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
 
 
 def query_runnable_tasks(owner: str, base: str, bearer: str) -> list[dict]:
-    """Read complete bounded, server-filtered high-priority and due-soon work."""
-    soon = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat() + "T23:59:59.999999Z"
-    filters = ({"priority": {"op": "in", "value": ["urgent", "high"]}},
-               {"due_date": {"op": "lte", "value": soon}})
-    results: list[list[dict] | None] = [None] * len(filters)
-    errors: list[TaskReadError | None] = [None] * len(filters)
-
-    def read_filter(index: int, extra: dict) -> None:
-        rows: dict[str, dict] = {}
-        expected_total = None
-        try:
-            for _ in range(_CANDIDATE_PAGES):
-                page, total = _query(owner, base, bearer, STARTABLE, _LIMIT, len(rows), extra)
-                if expected_total is not None and total != expected_total:
-                    raise ValueError("task read incomplete: candidate total changed")
-                expected_total = total
-                for row in page:
-                    if row["entity_id"] in rows:
-                        raise ValueError("task read incomplete: repeated candidate row")
-                    rows[row["entity_id"]] = row
-                if len(rows) == total:
-                    results[index] = list(rows.values())
-                    return
-            raise ValueError("task read incomplete: candidate page cap reached")
-        except Exception as exc:
-            errors[index] = TaskReadError(
-                exc.cause if isinstance(exc, TaskReadError) else "timeout" if isinstance(exc, TimeoutError) else "incomplete",
-                str(exc) if isinstance(exc, (TaskReadError, TimeoutError)) else "the task read is incomplete",
-                rows=list(rows.values()),
-            )
-
-    workers = [threading.Thread(target=read_filter, args=(index, extra), daemon=True)
-               for index, extra in enumerate(filters)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-    combined = {row["entity_id"]: row for result in results if result for row in result}
-    partial = {row["entity_id"]: row for error in errors if error is not None
-               for row in error.rows}
-    failures = [error for error in errors if error is not None]
-    if failures:
-        error = failures[0]
-        error.rows = list({**combined, **partial}.values())
-        error.failures = failures
-        raise error
-    return list(combined.values())
-
-
-def _due_soon(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
+    """Read complete bounded, server-filtered high-priority work."""
+    extra = {"priority": {"op": "in", "value": ["urgent", "high"]}}
+    rows: dict[str, dict] = {}
+    expected_total = None
     try:
-        due = date.fromisoformat(value[:10])
-        return due <= datetime.now(timezone.utc).date() + timedelta(days=7)
-    except ValueError:
-        return False
+        for _ in range(_CANDIDATE_PAGES):
+            page, total = _query(owner, base, bearer, STARTABLE, _LIMIT, len(rows), extra)
+            if expected_total is not None and total != expected_total:
+                raise ValueError("task read incomplete: candidate total changed")
+            expected_total = total
+            for row in page:
+                if row["entity_id"] in rows:
+                    raise ValueError("task read incomplete: repeated candidate row")
+                rows[row["entity_id"]] = row
+            if len(rows) == total:
+                return list(rows.values())
+        raise ValueError("task read incomplete: candidate page cap reached")
+    except Exception as exc:
+        raise TaskReadError(
+            exc.cause if isinstance(exc, TaskReadError) else "timeout" if isinstance(exc, TimeoutError) else "incomplete",
+            str(exc) if isinstance(exc, (TaskReadError, TimeoutError)) else "the task read is incomplete",
+            rows=list(rows.values()),
+        ) from exc
 
 
 def _idle_candidates(rows: list[dict], owner: str) -> list[tuple[str, str, int]]:
@@ -295,12 +262,9 @@ def _idle_candidates(rows: list[dict], owner: str) -> list[tuple[str, str, int]]
             raise ValueError("unreadable task blocker")
         if blocker and _has_blocker(blocker):
             continue
-        # A startable task with an assigned live executor is already moving.
-        if fields.get("executor") or fields.get("executor_id"):
-            continue
         priority = fields.get("priority")
         rank = {"urgent": 0, "high": 1}.get(priority, 2) if isinstance(priority, str) else 2
-        if rank == 2 and not _due_soon(fields.get("due_date")):
+        if rank == 2:
             continue
         title = fields.get("title")
         if not isinstance(title, str):
@@ -379,9 +343,18 @@ def _read_failure_notice(role: str, error: Exception) -> str:
     line = f"{datetime.now(timezone.utc).isoformat()}\t{role}\t{cause}\n"
     try:
         path = si.state_path("idle-stop-read-failures")
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
-            handle.write(line)
+        # Local append-only failed-read log: the gate never reads it; retain only the last 200 lines on each write.
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "r+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.write(line.encode("utf-8"))
+            handle.flush()
+            handle.seek(0)
+            lines = handle.readlines()
+            if len(lines) > 200:
+                handle.seek(0)
+                handle.writelines(lines[-200:])
+                handle.truncate()
     except (OSError, ValueError):
         detail += "; the local failure log could not be written"
     return "Idle stop gate: " + detail + "; task state is unknown."
@@ -564,6 +537,7 @@ def main() -> int:
                     reasons.append("Runnable high-priority work needs dispatch: " + named
                                    + ". Dispatch the first one now (file or route a build or task for it) "
                                    "or set blocked_reason on the task to the one thing blocking it. "
+                                   "Set status to in progress when work is already moving. "
                                    "The gate reads status and blocked_reason; then stop.")
                     si.emit_harness_event_raw(f"idle-stop-{session_id}", {
                         "event_type": "idle_stop_refusal", "session_id": session_id,
