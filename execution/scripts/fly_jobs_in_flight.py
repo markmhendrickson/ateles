@@ -5,14 +5,15 @@ A Fly job started by Apis is awaited by that Apis process, so restarting Apis
 (``redeploy_daemons_from_main.sh`` runs ``launchctl kickstart -k``) orphans the
 job: nothing is left to read its result and the task stays ``executing``.
 
-Exit 0 and print the count when at least one ``in_flight`` reservation in the
-Fly runner ledger is still live (its ``deadline`` plus ``SETTLE_GRACE_SECONDS``
-is ahead); exit 1 otherwise.
+Exit 0 and print the count when at least one ``in_flight`` reservation is live
+(its ``deadline`` plus ``SETTLE_GRACE_SECONDS`` is ahead) or a ``queue_waiters``
+entry is within its 30-minute deploy bound; exit 1 if none count, or exit 2
+and print ``unknown`` if the queue state cannot be read.
 
 ``--hold`` is the form the redeploy script uses. It takes the Fly runner's own
 admission lock (``<ledger>.admission.lock``, the exclusive ``flock`` that
 ``FlyExecutor._admission`` takes before any reservation), counts while holding
-it, prints ONE line (``ok <count>`` or ``busy``), and keeps the lock until it
+it, prints ONE line (``ok <count>``, ``busy``, or ``unknown``), and keeps the lock until it
 is sent SIGTERM, its parent dies, or ``HOLD_LIMIT_SECONDS`` passes. While it
 holds the lock no launch can reserve, so the count stays true from the check
 to the restart. The lock dies with the holder process.
@@ -30,10 +31,12 @@ only while that process is still its parent.
 
 Prints only the count, never ledger contents: entries hold internal tokens.
 
-Fails OPEN. A missing or unreadable ledger, or an entry with no readable
-deadline, does not defer: this check protects a running job, and a broken
-check must never stop fixes from deploying. An entry past its deadline plus
-the grace does not defer either, so a stuck entry cannot hold deploys forever.
+An absent or unreadable ledger or malformed queue state reports unknown and defers the
+restart. An entry with no readable reservation deadline is skipped; an entry
+past its deadline plus the grace does not defer either.
+
+``init-empty-ledger`` explicitly creates a complete empty dispatcher ledger
+for a host that has never used Fly; it refuses to replace any existing path.
 
 Standard library only, so the redeploy script can run it with any python3;
 the ledger path is resolved the same way as ``FlyConfig.from_env`` in
@@ -52,6 +55,7 @@ import signal
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 LEDGER_ENV = "APIS_FLY_LEDGER_FILE"
@@ -85,6 +89,10 @@ PARENT_TERM_WAIT_SECONDS = 30.0
 KICKSTART_SETTLE_SECONDS = 5.0
 
 _POLL_SECONDS = 0.05
+
+
+class QueueStateUnknown(Exception):
+    """The ledger cannot establish whether a restart is safe."""
 
 
 def ledger_path(env: dict | None = None) -> Path:
@@ -217,6 +225,43 @@ def clear_drain(ledger: Path) -> None:
         drain_path(ledger).unlink(missing_ok=True)
 
 
+def init_empty_ledger(ledger: Path) -> None:
+    """Publish a new, empty dispatcher ledger; refuse any existing path."""
+    ledger = Path(ledger)
+    with _marker_lock(ledger):
+        # The dispatcher takes this lock for ledger writes. Keep the same lock
+        # order as admission: admission first, ledger second.
+        with open(ledger.with_name(ledger.name + ".lock"), "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            now = datetime.now(timezone.utc)
+            data = {"month": now.strftime("%Y-%m"), "day": now.strftime("%Y-%m-%d"),
+                    "spend_usd": 0.0, "launches_today": 0, "local_fallbacks": 0,
+                    "in_flight": {}, "owners": {}, "queue_waiters": {}}
+            name = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                                 dir=ledger.parent, prefix=ledger.name + ".",
+                                                 delete=False) as file:
+                    name = file.name
+                    os.chmod(name, 0o600)
+                    json.dump(data, file, sort_keys=True, indent=1, allow_nan=False)
+                    file.flush()
+                    os.fsync(file.fileno())
+                # link is an atomic no-replace publish on the same filesystem.
+                # os.rename/os.replace could overwrite a ledger created meanwhile.
+                os.link(name, ledger)
+                directory = os.open(ledger.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                if count_in_flight(ledger, time.time()) != 0:
+                    raise QueueStateUnknown("initialized ledger readback was not empty")
+            finally:
+                if name is not None:
+                    os.unlink(name)
+
+
 def _live(entry: object, now: float) -> bool:
     """One reservation still counts. Any unusable deadline is skipped, never
     raised: one corrupt entry must not stop a live one from counting."""
@@ -234,16 +279,78 @@ def _live(entry: object, now: float) -> bool:
 
 
 def count_in_flight(path: Path, now: float) -> int:
-    """Reservations still live (deadline + grace ahead), ``unconfirmed`` ones
-    included on the same rule; 0 on anything unreadable."""
+    """Live reservations and queued waiters; raise on unknown queue state.
+
+    A queued waiter belongs to the dispatcher process too. The deploy must
+    wait for it just as it waits for a running reservation. Old waiters cease
+    holding the deploy after the bounded queue wait.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        entries = data.get("in_flight")
-    except Exception:  # noqa: BLE001 - fail open: a broken check never blocks deploys
-        return 0
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise QueueStateUnknown("ledger unreadable") from exc
+    if not isinstance(data, dict):
+        raise QueueStateUnknown("ledger malformed")
+    entries = data.get("in_flight")
+    # The runner's ledger writer omits an empty `queue_waiters` map (see
+    # `document()` in fly_runner.py), so an absent key is the normal idle state;
+    # `in_flight` and `owners` are always written and are required below.
+    waiters = data["queue_waiters"] if "queue_waiters" in data else {}
+    owners = data.get("owners")
     if not isinstance(entries, dict):
+        raise QueueStateUnknown("reservation map malformed")
+    running = sum(1 for entry in entries.values() if _live(entry, now))
+    if not isinstance(waiters, dict):
+        raise QueueStateUnknown("waiter map malformed")
+    if not isinstance(owners, dict):
+        raise QueueStateUnknown("owner map malformed")
+    queued = 0
+    for key, row in waiters.items():
+        if (not isinstance(key, str) or not key or not isinstance(row, dict)
+                or not {"provider", "task_id", "owner", "entered_at", "updated_at"} <= row.keys()
+                or row.keys() - {"provider", "task_id", "owner", "entered_at", "updated_at", "review"}
+                or row["provider"] not in ("claude", "codex", "cursor")
+                or not isinstance(row["task_id"], str)
+                or not isinstance(row["owner"], str)
+                or row["owner"] not in owners
+                or ("review" in row and not isinstance(row["review"], bool))):
+            raise QueueStateUnknown("waiter row malformed")
+        entered_at = row.get("entered_at")
+        if isinstance(entered_at, bool) or not isinstance(entered_at, (int, float)):
+            raise QueueStateUnknown("waiter timestamp malformed")
+        try:
+            value = float(entered_at)
+        except (OverflowError, ValueError) as exc:
+            raise QueueStateUnknown("waiter timestamp malformed") from exc
+        if not math.isfinite(value) or value > now:
+            raise QueueStateUnknown("waiter timestamp malformed")
+        updated_at = row["updated_at"]
+        if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+            raise QueueStateUnknown("waiter timestamp malformed")
+        try:
+            updated_value = float(updated_at)
+        except (OverflowError, ValueError) as exc:
+            raise QueueStateUnknown("waiter timestamp malformed") from exc
+        if not math.isfinite(updated_value) or not value <= updated_value <= now:
+            raise QueueStateUnknown("waiter timestamp malformed")
+        queued += now - value < 30 * 60
+    return running + queued
+
+
+def count_expired_waiters(path: Path, now: float) -> int:
+    """Queue records past the deploy's 30-minute bound, for deploy logging."""
+    try:
+        waiters = json.loads(Path(path).read_text(encoding="utf-8")).get("queue_waiters", {})
+        if not isinstance(waiters, dict):
+            return 0
+        return sum(1 for row in waiters.values()
+                   if isinstance(row, dict)
+                   and isinstance(row.get("entered_at"), (int, float))
+                   and not isinstance(row["entered_at"], bool)
+                   and math.isfinite(row["entered_at"])
+                   and now - row["entered_at"] >= 30 * 60)
+    except Exception:  # noqa: BLE001 — logging cannot block deploy
         return 0
-    return sum(1 for entry in entries.values() if _live(entry, now))
 
 
 def _parent_alive(parent: int) -> bool:
@@ -331,7 +438,11 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
                 print("busy", flush=True)
                 return 0
             time.sleep(_POLL_SECONDS)
-    count = count_in_flight(ledger, time.time())
+    try:
+        count = count_in_flight(ledger, time.time())
+    except QueueStateUnknown:
+        print("unknown", flush=True)
+        return 1
     if count > 0 and target is not None:
         try:
             _write_drain_locked(ledger, target)
@@ -361,6 +472,7 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", nargs="?", choices=("init-empty-ledger",))
     parser.add_argument("--hold", type=int, metavar="PARENT_PID",
                         help="take and keep the admission lock for PARENT_PID")
     parser.add_argument("--wait", type=float, default=LOCK_WAIT_SECONDS)
@@ -369,17 +481,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-drain", metavar="TARGET_COMMIT")
     parser.add_argument("--target", metavar="TARGET_COMMIT")
     parser.add_argument("--clear-drain", action="store_true")
+    parser.add_argument("--expired-waiters", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "init-empty-ledger":
+        try:
+            init_empty_ledger(ledger_path())
+        except FileExistsError:
+            print("Ledger already exists; refused to overwrite it.", file=sys.stderr)
+            return 1
+        except (OSError, QueueStateUnknown):
+            print("Could not verify an empty ledger; restart remains deferred.", file=sys.stderr)
+            return 1
+        print("Created and verified an empty Fly ledger.")
+        return 0
     if args.write_drain:
         write_drain(ledger_path(), args.write_drain)
         return 0
     if args.clear_drain:
         clear_drain(ledger_path())
         return 0
+    if args.expired_waiters:
+        print(count_expired_waiters(ledger_path(), time.time()))
+        return 0
     if args.hold is not None:
         return hold(args.hold, wait=args.wait, ending_file=args.ending_file,
                     target=args.target)
-    count = count_in_flight(ledger_path(), time.time())
+    try:
+        count = count_in_flight(ledger_path(), time.time())
+    except QueueStateUnknown:
+        print("unknown")
+        return 2
     if count > 0:
         print(count)
         return 0

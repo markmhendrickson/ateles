@@ -44,8 +44,19 @@ reservations (`APIS_FLY_LEDGER_FILE`, default
 `~/.config/ateles/fly-runner-ledger.json`) that are still live. A reservation is
 live until 300 seconds after its `deadline`, because a run past its deadline may
 still be collecting its last answer and settling its result; `unconfirmed`
-reservations count on the same rule. If any are live, the script logs
-`DEFERRED: <n> Fly job(s) in flight`, writes a drain marker next to the ledger,
+reservations count on the same rule. `queue_waiters` entered within the last
+30 minutes also count, because their owning dispatcher would lose the wait on
+restart.
+If the ledger is absent, unreadable, or malformed, or lacks either the
+`queue_waiters` or `owners` map, the queue state is unknown and the deploy
+defers without restarting daemons. A queued wait must name an owner present in
+`owners`. For a host with no Fly ledger
+yet, run `python3 execution/scripts/fly_jobs_in_flight.py init-empty-ledger`
+with the same `APIS_FLY_LEDGER_FILE` as Apis. This creates and verifies a
+complete empty ledger only when no file exists; an existing file is never
+replaced. The next deploy poll can then proceed if the ledger remains empty.
+If any reservation or bounded waiter is present, the script logs
+`DEFERRED: <n> Fly job(s) running or queued`, writes a drain marker next to the ledger,
 and exits 0 with the checkout unchanged; the next 120s run retries. The marker
 contains its creation time and the target commit. A valid marker keeps queued
 Fly builds and lens reviews waiting in their existing queue positions, with their
@@ -94,14 +105,12 @@ best effort, for a holder killed from outside (at its own limit the holder ends 
 deploy first): the check and the kickstart are two operations, so a restart can
 still race a holder that dies between them. If the lock cannot be
 taken within 60 seconds (admission or the reaper is at work), the run logs
-`DEFERRED: Fly admission lock busy` and exits 0. The check fails open: if the
-holder cannot start or answer, the script logs one fixed warning and deploys, and a
-missing or unreadable ledger, or an entry with no readable deadline (including one
-too large to convert), never holds a deploy; a corrupt entry is skipped without
-hiding a live one. In the holder-unavailable branch, there is no held admission
-lock or in-flight check. The script proceeds so a failed helper cannot prevent a
-fix from deploying, but a Fly queue may still admit a job in that interval; this
-branch does not carry the normal protection against orphaning an in-flight job.
+`DEFERRED: Fly admission lock busy` and exits 0. An unreadable ledger, invalid
+reservation or waiter map, malformed waiter row, or unrecognized holder reply
+logs `DEFERRED` with an unknown queue state and leaves the checkout and daemons
+unchanged. A reservation with no readable deadline (including one too large to
+convert) is skipped without hiding a live one; an expired waiter beyond the
+30-minute bound does not defer a restart.
 
 Accepted limits of a deploy that is ended early:
 
