@@ -3717,6 +3717,106 @@ def test_held_review_marker_without_live_row_does_not_block_free_build(tmp_path)
         os.close(marker_fd)
 
 
+def test_review_arriving_after_build_queue_read_wins_machine(monkeypatch, tmp_path):
+    now = 1000
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: now,
+                                  owner=fly_runner.this_process_owner("owner"))
+    ledger.queue_enter("build", "codex", "ent_build", "owner", 990)
+    machine_lock = fly_runner._login_lock("codex", tmp_path, "machine", legacy=True)
+    original_try_acquire = machine_lock.try_acquire
+    marker_fd = None
+    queue_reads = 0
+    original_snapshot = ledger.queue_snapshot
+
+    def snapshot(*args):
+        nonlocal queue_reads
+        queue_reads += 1
+        return original_snapshot(*args)
+
+    async def review_arrives(*, review=False, respect_review_marker=True):
+        nonlocal marker_fd
+        if marker_fd is None:
+            assert queue_reads == 1
+            ledger.queue_enter("review", "codex", "ent_review", "owner", 995,
+                               review=True)
+            marker_fd = os.open(machine_lock.review_path,
+                                os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(marker_fd, fcntl.LOCK_SH)
+        return await original_try_acquire(
+            review=review, respect_review_marker=respect_review_marker)
+
+    monkeypatch.setattr(ledger, "queue_snapshot", snapshot)
+    monkeypatch.setattr(machine_lock, "try_acquire", review_arrives)
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path, 0.05, review=False,
+                ledger=ledger, run_id="build", clock=lambda: now)
+        assert not machine_lock.locked()
+        machine, lock = await fly_runner._first_free_login(
+            "codex", ("machine",), tmp_path, 0.1, review=True,
+            ledger=ledger, run_id="review", clock=lambda: now)
+        assert machine == "machine"
+        lock.release()
+
+    try:
+        asyncio.run(go())
+    finally:
+        if marker_fd is not None:
+            os.close(marker_fd)
+
+
+def test_direct_lock_try_acquire_respects_review_marker(tmp_path):
+    lock = fly_runner._CrossProcessLoginLock("codex", tmp_path, "machine")
+    marker_fd = os.open(lock.review_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(marker_fd, fcntl.LOCK_SH)
+    try:
+        assert asyncio.run(lock.try_acquire()) is False
+        assert not lock.locked()
+    finally:
+        os.close(marker_fd)
+    assert asyncio.run(lock.try_acquire()) is True
+    lock.release()
+
+
+def test_admission_queue_read_failure_releases_machine(monkeypatch, tmp_path):
+    now = 1000
+    ledger = fly_runner.FlyLedger(tmp_path / "queue.json", clock=lambda: now,
+                                  owner=fly_runner.this_process_owner("owner"))
+    ledger.queue_enter("build", "codex", "ent_build", "owner", 990)
+    original_snapshot = ledger.queue_snapshot
+    reads = 0
+    reports = []
+
+    def snapshot(*args):
+        nonlocal reads
+        reads += 1
+        if reads >= 2:
+            raise OSError("queue unavailable")
+        return original_snapshot(*args)
+
+    async def report(message):
+        reports.append(message)
+
+    monkeypatch.setattr(ledger, "queue_snapshot", snapshot)
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await fly_runner._first_free_login(
+                "codex", ("machine",), tmp_path, 0.05, review=False,
+                ledger=ledger, run_id="build", clock=lambda: now,
+                wait_report=report)
+        lock = fly_runner._login_lock("codex", tmp_path, "machine", legacy=True)
+        assert not lock.locked()
+        assert not lock.held_elsewhere()
+
+    asyncio.run(go())
+    assert reads >= 2
+    assert len(reports) == 1
+    assert "ledger read failed (OSError)" in reports[0]
+
+
 @pytest.mark.parametrize("missing", ["silent", "removed"])
 def test_review_with_missing_row_reenters_queue(tmp_path, caplog, missing):
     now = 2000
@@ -3727,18 +3827,24 @@ def test_review_with_missing_row_reenters_queue(tmp_path, caplog, missing):
         ledger.queue_leave("review")
     assert ledger.queue_snapshot("codex", now)[0] == []
 
+    reports = []
+
+    async def report(message):
+        reports.append(message)
+
     async def go():
         machine, lock = await fly_runner._first_free_login(
             "codex", ("machine",), tmp_path, 0.1, review=True,
             ledger=ledger, run_id="review", clock=lambda: now,
-            task_id="ent_review", owner="owner")
+            task_id="ent_review", owner="owner", wait_report=report)
         assert machine == "machine"
         assert [row["run_id"] for row in ledger.queue_snapshot("codex", now)[0]] == ["review"]
         lock.release()
 
     with caplog.at_level(logging.WARNING, logger="apis.fly_runner"):
         asyncio.run(go())
-    assert caplog.text.count("caller waiter row is absent") == 1
+    assert "caller waiter row is absent" not in caplog.text
+    assert reports == []
 
 
 def test_timed_out_review_releases_marker_and_build_can_run(tmp_path):

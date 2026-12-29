@@ -4020,6 +4020,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                         mine = next((row for row in rows
                                                      if row["run_id"] == run_id), None)
                                         if mine is not None:
+                                            unknown_reason = None
                                             eligible = mine is _queue_head(rows)
                             except Exception as exc:
                                 unknown_reason = f"ledger read failed ({type(exc).__name__})"
@@ -4047,7 +4048,41 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     if await lock.try_acquire(
                                             review=review,
                                             respect_review_marker=ledger is None):
-                                        return mid, lock
+                                        admitted = False
+                                        try:
+                                            if ledger is None:
+                                                admitted = True
+                                            else:
+                                                # The queue can change after the first
+                                                # read and before the machine lock is
+                                                # taken. Recheck while holding it so a
+                                                # newly waiting review gets its turn.
+                                                try:
+                                                    rows, _ = await asyncio.to_thread(
+                                                        ledger.queue_snapshot,
+                                                        provider, clock())
+                                                    mine = next((row for row in rows
+                                                                 if row["run_id"] == run_id), None)
+                                                    if mine is None:
+                                                        unknown_reason = "caller waiter row is absent"
+                                                    else:
+                                                        unknown_reason = None
+                                                        admitted = mine is _queue_head(rows)
+                                                except Exception as exc:
+                                                    unknown_reason = (
+                                                        f"ledger read failed ({type(exc).__name__})")
+                                                if unknown_reason is not None and not reported_unknown:
+                                                    message = ("login queue state unknown: "
+                                                               f"{unknown_reason}; waiting to retry")
+                                                    log.warning("[fly] run=%s: %s", run_id, message)
+                                                    if wait_report is not None:
+                                                        await wait_report(message)
+                                                    reported_unknown = True
+                                            if admitted:
+                                                return mid, lock
+                                        finally:
+                                            if not admitted:
+                                                lock.release()
             await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
                                     LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
     finally:
