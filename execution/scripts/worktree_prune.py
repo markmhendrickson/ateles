@@ -2131,7 +2131,7 @@ def _main(argv):
             "WARN gh not found on PATH; merged-PR check unavailable (origin-contained commits still eligible)"
         )
 
-    launch_settings = read_launch_settings()
+    read_launch_settings()
 
     mains = discover_mains()
     mainset = set(os.path.realpath(m) for m in mains)
