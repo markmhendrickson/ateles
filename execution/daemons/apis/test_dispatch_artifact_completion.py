@@ -1278,7 +1278,7 @@ def test_token_provider_failure_does_not_use_ambient_credentials(monkeypatch):
 
 @pytest.mark.parametrize(
     "token",
-    ["token with space", "token\nnewline", "token\x1fcontrol", "x" * 256, 'token"quote'],
+    ["token with space", "token\nnewline", "token\x1fcontrol", "x" * 1025, 'token"quote'],
     ids=["space", "newline", "control", "too-long", "quote"],
 )
 def test_malformed_provider_token_never_reaches_child_environment(monkeypatch, token):
@@ -1290,6 +1290,28 @@ def test_malformed_provider_token_never_reaches_child_environment(monkeypatch, t
 
     assert apis.resolve_artifact_ref(ref, token_provider=lambda repo: token) == "unavailable"
     assert calls == []
+
+
+def test_383_character_provider_token_reaches_child_environment(monkeypatch):
+    from lib.daemon_runtime.artifact_contract import ParsedRef
+
+    token = "ghs_" + "a" * 379
+    ref = ParsedRef(kind="pr", owner="private", repo="repo", number=3,
+                    canonical="private/repo#3")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert apis.resolve_artifact_ref(ref, token_provider=lambda repo: token) == "exists"
+    cmd, kwargs = calls[0]
+    assert kwargs["env"]["GH_TOKEN"] == token
+    assert kwargs["env"]["GITHUB_TOKEN"] == token
+    assert token not in " ".join(cmd)
+    assert apis.os.environ.get("GH_TOKEN") != token
+    assert apis.os.environ.get("GITHUB_TOKEN") != token
 
 
 def test_private_repo_404_keeps_result_and_names_identity_without_token(
