@@ -46,13 +46,15 @@ def _words(args):
     result = []
     unknown_option = False
     preview = False
+    options_end = False
     index = 0
     while index < len(args):
         value = args[index]
-        if value == "--":
+        if value == "--" and not options_end:
+            options_end = True
             index += 1
             continue
-        if value.startswith("-"):
+        if value.startswith("-") and not options_end:
             if value in VALUE_OPTIONS:
                 index += 2
                 unknown_option = False
@@ -115,14 +117,17 @@ def write_pass(session_id=None, background=False, args=None, folder=None, tool_u
         record["tool_use_id"] = tool_use_id
     if args is not None:
         record["digest"] = argument_digest(args)
-    name = folder / ("pass-" + secrets.token_hex(16))
-    descriptor = os.open(str(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    token = secrets.token_hex(16)
+    name = folder / ("pass-" + token)
+    temporary = folder / ("new-" + token)
+    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(record, stream, separators=(",", ":"))
+        os.rename(temporary, name)
         return name
     except Exception:
-        name.unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
         raise
 
 
@@ -153,26 +158,18 @@ def consume_pass(args, session_id=None, folder=None):
     for candidate in candidates:
         claimed = folder / ("claimed-" + secrets.token_hex(16))
         try:
+            try:
+                record = _read_pass(candidate)
+            except (ValueError, UnicodeError, TypeError):
+                record = None
+            if _belongs_elsewhere(record, session_id, args):
+                continue
             os.rename(candidate, claimed)
         except OSError:
             continue
         try:
-            mode = claimed.lstat().st_mode
-            if not stat.S_ISREG(mode) or mode & 0o077 or mode & 0o600 != 0o600:
-                continue
-            with claimed.open(encoding="utf-8") as stream:
-                record = json.load(stream)
-            if (isinstance(record, dict) and isinstance(record.get("session_id"), str)
-                    and record["session_id"] and session_id and record["session_id"] != session_id):
-                os.rename(claimed, candidate)
-                continue
-            digest = record.get("digest") if isinstance(record, dict) else None
-            if (isinstance(digest, str) and len(digest) == 64
-                    and all(char in "0123456789abcdef" for char in digest)
-                    and digest != argument_digest(args)):
-                os.rename(claimed, candidate)
-                continue
-            if _valid(record, session_id, args):
+            record = _read_pass(claimed)
+            if not _belongs_elsewhere(record, session_id, args) and _valid(record, session_id, args):
                 return True
         except (OSError, ValueError, UnicodeError, TypeError):
             pass
@@ -184,11 +181,36 @@ def consume_pass(args, session_id=None, folder=None):
     return False
 
 
+def _read_pass(path):
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode) or mode & 0o077 or mode & 0o600 != 0o600:
+        return None
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def _belongs_elsewhere(record, session_id, args):
+    if not isinstance(record, dict):
+        return False
+    owner = record.get("session_id")
+    digest = record.get("digest")
+    return (isinstance(owner, str) and owner and session_id and owner != session_id or
+            isinstance(digest, str) and len(digest) == 64 and
+            all(char in "0123456789abcdef" for char in digest) and digest != argument_digest(args))
+
+
 def cleanup_session(session_id, folder=None, tool_use_id=None):
     """Remove unused foreground passes belonging to a completed command."""
     if not session_id and not tool_use_id:
         return
     folder = Path(folder) if folder is not None else state_dir()
+    for pattern in ("new-*", "claimed-*"):
+        for temporary in folder.glob(pattern):
+            try:
+                if time.time() - temporary.lstat().st_mtime > MAX_AGE:
+                    temporary.unlink()
+            except OSError:
+                pass
     try:
         candidates = list(folder.glob("pass-*"))
     except OSError:

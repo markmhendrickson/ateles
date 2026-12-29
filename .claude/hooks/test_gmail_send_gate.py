@@ -234,6 +234,17 @@ def test_an_override_on_two_calls_is_told_to_split_them():
     assert "`drafts send`" in neither and "of its own" not in neither
 
 
+def test_text_leaders_do_not_hide_later_calls():
+    prefixes = ("# don't\n", "echo done # it's fine\n",
+                "git commit -F - <<EOF\ndon't\nEOF\n", "echo $'it\\'s' ; ")
+    for prefix in prefixes:
+        for _, command in BLOCK:
+            assert run(prefix + command) == 2, (prefix, command)
+        assert run(prefix + f"{OVR} {U} messages {SEND} --params x") == 0
+    assert run(f'{OVR} echo "x\n{U} messages {SEND}') == 2
+    assert "command of its own" in _refusal(f'echo "x\n{OVR} {U} messages {SEND}"')
+
+
 def test_a_long_command_is_checked_quickly():
     # Under a second each. Patterns joined with `.*` take half a minute on the first.
     for repeats in (105, 40000):

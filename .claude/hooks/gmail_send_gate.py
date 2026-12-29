@@ -57,6 +57,7 @@ Malformed hook input and pass-recording errors remain fail-open; if the
 classifier helper cannot load, relevant commands are refused.
 """
 import json
+from collections import Counter
 import re
 import sys
 from pathlib import Path
@@ -117,22 +118,63 @@ OVERRIDE_PREFIX = re.compile(
 
 
 def _segments(command: str):
-    """Split shell separators outside quotes; quoted newlines remain arguments."""
+    """Split parts for pass counting, ignoring comments and heredoc bodies."""
     command = _join_line_continuations(command)
+    lines = command.splitlines(keepends=True)
+    visible = []
+    delimiter = None
+    quote = None
+    ansi = False
+    escaped = False
+    for line in lines:
+        if delimiter is not None:
+            if line.rstrip("\n") == delimiter:
+                delimiter = None
+            visible.append("\n")
+            continue
+        cut = len(line)
+        heredoc = None
+        for at, char in enumerate(line):
+            if escaped:
+                escaped = False
+            elif char == "\\" and (quote != "'" or ansi):
+                escaped = True
+            elif char == quote:
+                quote = None
+                ansi = False
+            elif quote is None and char in "'\"":
+                quote = char
+                ansi = char == "'" and at > 0 and line[at - 1] == "$"
+            elif char == "#" and quote is None and (at == 0 or line[at - 1].isspace()
+                                                       or line[at - 1] in ";|&()"):
+                cut = at
+                break
+            elif char == "<" and quote is None:
+                marker = re.match(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1", line[at:])
+                if marker:
+                    heredoc = marker.group(2)
+        head = line[:cut]
+        if heredoc:
+            delimiter = heredoc
+        visible.append(head + ("\n" if cut < len(line) and line.endswith("\n") else ""))
+    command = "".join(visible)
     start = 0
     quote = None
+    ansi = False
     escaped = False
     index = 0
     while index < len(command):
         char = command[index]
         if escaped:
             escaped = False
-        elif char == "\\" and quote != "'":
+        elif char == "\\" and (quote != "'" or ansi):
             escaped = True
         elif char == quote:
             quote = None
+            ansi = False
         elif char in "'\"" and quote is None:
             quote = char
+            ansi = char == "'" and index > 0 and command[index - 1] == "$"
         elif quote is None and char in ";\n|":
             yield command[start:index]
             if char == "|" and index + 1 < len(command) and command[index + 1] == "|":
@@ -257,7 +299,7 @@ def find_sending_call(command: str):
     send past the gate.
     """
     bracket = False
-    for segment in _segments(command):
+    for segment in re.split(r"&&|[;\n|]", _join_line_continuations(command)):
         opened, bracket = bracket, bracket or "(" in segment
         normalized = " ".join(segment.split())
         if not normalized:
@@ -313,9 +355,18 @@ def main() -> int:
         log(f"blocking {label}")
         return deny(guidance(label, why))
 
+    parts = list(_segments(command))
+    counted = Counter(" ".join(part.split()) for part in parts if OVERRIDE_PREFIX.match(" ".join(part.split())))
+    for raw in re.split(r"&&|[;\n|]", _join_line_continuations(command)):
+        normalized = " ".join(raw.split())
+        if OVERRIDE_PREFIX.match(normalized) and any(_end(normalized, words) for words, _, _ in GATED_CALLS):
+            if not counted[normalized]:
+                return deny("Refused: put the approved call in a command of its own.")
+            counted[normalized] -= 1
+
     # Validate the whole command before writing any pass. A denied later part
     # must not leave approval behind for an earlier part.
-    for segment in _segments(command):
+    for segment in parts:
         normalized = " ".join(segment.split())
         if OVERRIDE_PREFIX.match(normalized):
             try:

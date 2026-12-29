@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -135,7 +137,7 @@ def test_pass_validation_and_race(setup_gate):
     env, record, _ = setup_gate
     folder = gmail_gate.state_dir()
     assert call(env).returncode == 2  # missing folder
-    for age in (-1, 601):
+    for age in (-60, 601):
         name = gmail_gate.write_pass(folder=folder)
         value = json.loads(name.read_text())
         value["time"] += -age
@@ -161,6 +163,65 @@ def test_pass_validation_and_race(setup_gate):
     assert len(record.read_text().splitlines()) == 10
 
 
+def test_two_sessions_keep_their_own_passes(tmp_path):
+    folder = tmp_path / "passes"
+    def worker(session):
+        args = SEND + ["--id", session]
+        count = 0
+        until = time.monotonic() + 1.2
+        while time.monotonic() < until:
+            gmail_gate.write_pass(session_id=session, args=args, folder=folder, background=True)
+            assert gmail_gate.consume_pass(args, session_id=session, folder=folder)
+            assert not gmail_gate.consume_pass(args, session_id=session, folder=folder)
+            gmail_gate.cleanup_session(session, folder=folder)
+            count += 1
+        return count
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        counts = list(pool.map(worker, ("one", "two")))
+    assert min(counts) > 0
+    assert not list(folder.glob("pass-*"))
+def test_pass_is_published_after_complete_write(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    original = gmail_gate.json.dump
+    def paused_dump(record, stream, **kwargs):
+        started.set()
+        assert release.wait(5)
+        original(record, stream, **kwargs)
+    monkeypatch.setattr(gmail_gate.json, "dump", paused_dump)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        written = pool.submit(gmail_gate.write_pass, session_id="one", folder=tmp_path)
+        assert started.wait(5)
+        assert not list(tmp_path.glob("pass-*"))
+        release.set()
+        name = written.result()
+    assert gmail_gate.consume_pass(SEND, session_id="one", folder=tmp_path)
+    assert not name.exists()
+
+def test_approved_call_after_noncommand_text_gets_one_pass(setup_gate):
+    env, _, _ = setup_gate
+    prefixes = ("# don't\n", "echo done # it's fine\n",
+                "git commit -F - <<EOF\ndon't\nEOF\n", "echo $'it\\'s' ; ")
+    for prefix in prefixes:
+        approved = prefix + "ATELES_ALLOW_GMAIL_SEND=1 gws gmail users messages send"
+        assert hook(PRE, env, approved).returncode == 0
+        folder = gmail_gate.state_dir()
+        assert len(list(folder.glob("pass-*"))) == 1
+        assert call(env).returncode == 0
+        assert call(env).returncode == 2
+
+
+def test_cleanup_stale_incomplete_passes(tmp_path):
+    folder = tmp_path / "passes"
+    folder.mkdir()
+    for prefix in ("new-", "claimed-"):
+        path = folder / (prefix + "stale")
+        path.write_text("partial")
+        old = time.time() - gmail_gate.MAX_AGE - 1
+        os.utime(path, (old, old))
+    gmail_gate.cleanup_session("one", folder=folder)
+    assert not list(folder.iterdir())
+
+
 def test_cleanup_and_background(setup_gate):
     env, _, _ = setup_gate
     folder = gmail_gate.state_dir()
@@ -183,6 +244,8 @@ def test_classifier_and_passthrough(setup_gate):
     assert not gmail_gate.is_gated_call(SEND + ["--help"])
     assert not gmail_gate.is_gated_call(SEND + ["--dry-run"])
     assert gmail_gate.is_gated_call(SEND + ["--body", "--help"])
+    assert gmail_gate.is_gated_call(SEND + ["--", "--help"])
+    assert gmail_gate.is_gated_call(SEND + ["--", "--dry-run"])
     assert not gmail_gate.is_gated_call(["drive", "files", "list"])
     result = call(env, ["drive", "files", "list", "--return-seven"], input_text="same input\n")
     assert result.returncode == 7 and result.stdout == "fake-output\nsame input\n"
