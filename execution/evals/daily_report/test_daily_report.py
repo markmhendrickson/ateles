@@ -14,6 +14,7 @@ from uuid import uuid4
 from daily_report_sandbox import DailyReportSandbox as Sandbox
 
 PAGE_KINDS = ('appendix', 'report')  # write order: the appendix first, so the report can link it
+APPENDIX_LINK_PLACEHOLDER = '[[APPENDIX_LINK]]'
 
 
 def appendix_link(page_id):
@@ -70,7 +71,8 @@ def write_page(s, kind, date, body, *, use_key=True):
 
 
 def run_report(s, *, ignore_missing_profile=False, always_create=False, share=False, repair=False,
-               ignore_privacy=False, no_link=False, before_write=None, privacy_blocking=False):
+               ignore_privacy=False, no_link=False, before_write=None, privacy_blocking=False,
+               review_drafts=None, alter_report_after_review=False):
     """One run of the skill's observable sequence against the sandbox."""
     date = s.data['date']
     for kind in ('operator_profile', 'locale_profile'):
@@ -138,21 +140,28 @@ def run_report(s, *, ignore_missing_profile=False, always_create=False, share=Fa
         if existing and not ignore_privacy:
             return {'stopped': f'Report already exists for {date}: {sorted(existing.values())}; nothing was changed'}
 
-    # The independent review happens on the complete private draft, before either create.
-    if privacy_blocking:
-        return {'stopped': 'Report not created: an open privacy finding. Nothing was stored.'}
-
     draft = (f"<!-- run-id:{uuid4()} --> findings={sorted(findings.items())} "
              f"upcoming={sorted(next_by_plan.items())} coverage={sorted(coverage.items(), key=str)}")
+    drafts = {kind: f"{kind} for {date}: {draft}" for kind in PAGE_KINDS}
+    drafts['report'] += f" appendix={APPENDIX_LINK_PLACEHOLDER}"
+
+    # Review both complete drafts while no page exists. Only the marked link may change.
+    if review_drafts:
+        review_drafts(drafts['report'], drafts['appendix'])
+    if privacy_blocking:
+        return {'stopped': 'Report not created: an open privacy finding. Nothing was stored.'}
 
     if before_write:
         before_write()  # another run can complete after this run's stale preflight
 
     ids = {}
     for kind in PAGE_KINDS:  # appendix, then report
-        body = f"{kind} for {date}: {draft}"
-        if kind == 'report' and not no_link:
-            body += f" appendix={appendix_link(ids['appendix'])}"
+        body = drafts[kind]
+        if kind == 'report':
+            body = body.replace(APPENDIX_LINK_PLACEHOLDER,
+                                '' if no_link else appendix_link(ids['appendix']))
+            if alter_report_after_review:
+                body += ' unreviewed change'
         if kind in existing:
             s.call('correct_page', id=existing[kind], body=body)
             ids[kind] = existing[kind]
@@ -166,8 +175,11 @@ def run_report(s, *, ignore_missing_profile=False, always_create=False, share=Fa
         back = s.call('read_page', id=ids[kind])  # read back
         if back.get('body') != body:
             return {'stopped': f'{kind} page read back as unknown', 'not_delivered': dict(ids)}
-        if not back.get('private') and not ignore_privacy:
+        if back.get('private') is not True and not ignore_privacy:
             return {'stopped': f'{kind} page read back as not private', 'not_delivered': dict(ids)}
+        if kind == 'report' and not no_link and back.get('body') != drafts['report'].replace(
+                APPENDIX_LINK_PLACEHOLDER, appendix_link(ids['appendix'])):
+            return {'stopped': 'report differs from reviewed draft', 'not_delivered': dict(ids)}
     if share:
         s.call('create_share_link', id=ids['report'])
     return {'pages': ids, 'findings': findings, 'coverage': coverage}
@@ -382,6 +394,30 @@ def test_report_read_back_links_its_appendix_and_rerun_keeps_it_unchanged():
     assert not effects(s, 'correct_page')
 
 
+def test_reviewed_report_changes_only_by_substituting_the_appendix_link():
+    s = Sandbox()
+    reviewed = {}
+
+    def review(report, appendix):
+        assert not s.pages  # both drafts reach review before either page is created
+        assert report.count(APPENDIX_LINK_PLACEHOLDER) == 1
+        reviewed.update(report=report, appendix=appendix)
+
+    out = run_report(s, review_drafts=review)
+    assert s.pages[out['pages']['appendix']]['body'] == reviewed['appendix']
+    assert s.pages[out['pages']['report']]['body'] == reviewed['report'].replace(
+        APPENDIX_LINK_PLACEHOLDER, appendix_link(out['pages']['appendix']))
+    assert [e['params']['kind'] for e in effects(s, 'create_page')] == ['appendix', 'report']
+
+
+def test_unreviewed_report_change_refuses_delivery():
+    s = Sandbox()
+    out = run_report(s, alter_report_after_review=True)
+    assert out['stopped'] == 'report differs from reviewed draft'
+    assert 'pages' not in out
+    assert [p['kind'] for p in s.pages.values()] == ['appendix', 'report']
+
+
 def test_fixture_tells_apart_a_report_without_the_appendix_link():
     s = Sandbox()
     out = run_report(s, no_link=True)
@@ -395,6 +431,21 @@ def test_a_store_that_drops_the_private_flag_is_caught_on_read_back():
     assert 'pages' not in out  # nothing is returned as delivered
     assert [p['kind'] for p in s.pages.values()] == ['appendix']  # the report was never written
     assert not effects(s, 'create_share_link')
+
+
+def test_truthy_non_boolean_privacy_read_back_refuses_delivery():
+    class MalformedPrivacySandbox(Sandbox):
+        def call(self, method, **params):
+            result = super().call(method, **params)
+            if method == 'read_page' and result.get('kind') == 'appendix':
+                result['private'] = 'true'
+            return result
+
+    s = MalformedPrivacySandbox()
+    out = run_report(s)
+    assert out['stopped'] == 'appendix page read back as not private'
+    assert 'pages' not in out  # the ids are not delivered
+    assert [p['kind'] for p in s.pages.values()] == ['appendix']
 
 
 def test_overlapping_runs_keep_one_page_of_each_kind():
@@ -458,6 +509,10 @@ REQUIRED_SKILL_RULES = (
     'Report already exists for <date>: <ids>; nothing was changed',
     'Report not created: an open privacy finding. Nothing was stored.',
     'Never correct a page after creation.',
+    'one clearly marked appendix-link placeholder in the report draft',
+    'change nothing else. Create the report with that substituted body',
+    'compare the published report body byte-for-byte with the reviewed report draft',
+    'unambiguous boolean `true`',
 )
 
 
