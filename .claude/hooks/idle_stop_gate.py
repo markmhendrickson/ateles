@@ -40,6 +40,8 @@ _MAX_ROWS = 200
 _MAX_BYTES = 4_000_000
 _HOOK_SECONDS = 45
 _READ_SECONDS = 12
+_NOTICE_SECONDS = 2
+_CANDIDATE_PAGES = 10
 _REPEAT_SECONDS = 4 * 60 * 60
 
 
@@ -107,7 +109,7 @@ def _within_limit(deadline: float, read):
     worker.start()
     worker.join(max(0, deadline - time.monotonic()))
     if not outcome:
-        raise TimeoutError(f"{_HOOK_SECONDS}-second hook limit exceeded")
+        raise TimeoutError("task read timed out at the shared hook deadline")
     value, error = outcome[0]
     if error is not None:
         raise error
@@ -161,7 +163,9 @@ def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, l
             data = _ask(base, bearer, body)
             break
         except urllib.error.HTTPError as exc:
-            raise TaskReadError("http", f"the task read returned HTTP {exc.code}") from exc
+            if attempt == 0:
+                continue
+            raise TaskReadError("http", f"the task read returned HTTP {exc.code} twice") from exc
         except OSError as exc:
             if attempt == 0:
                 continue
@@ -190,12 +194,14 @@ def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, l
 
 class TaskReadError(Exception):
     def __init__(self, cause: str, message: str, total: int | None = None,
-                 movable: list[str] | None = None, rows: list[dict] | None = None):
+                 movable: list[str] | None = None, rows: list[dict] | None = None,
+                 failures: list[Exception] | None = None):
         super().__init__(message)
         self.cause = cause
         self.total = total
         self.movable = movable or []
         self.rows = rows or []
+        self.failures = failures or []
 
 
 def count_owned_tasks(owner: str, base: str, bearer: str,
@@ -221,22 +227,53 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
 
 
 def query_runnable_tasks(owner: str, base: str, bearer: str) -> list[dict]:
-    """Read first pages of server-filtered high-priority and due-soon work."""
+    """Read complete bounded, server-filtered high-priority and due-soon work."""
     soon = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat() + "T23:59:59.999999Z"
     filters = ({"priority": {"op": "in", "value": ["urgent", "high"]}},
                {"due_date": {"op": "lte", "value": soon}})
-    rows: dict[str, dict] = {}
-    for extra in filters:
+    results: list[list[dict] | None] = [None] * len(filters)
+    errors: list[TaskReadError | None] = [None] * len(filters)
+
+    def read_filter(index: int, extra: dict) -> None:
+        rows: dict[str, dict] = {}
+        expected_total = None
         try:
-            page, _ = _query(owner, base, bearer, STARTABLE, _LIMIT, 0, extra)
+            for _ in range(_CANDIDATE_PAGES):
+                page, total = _query(owner, base, bearer, STARTABLE, _LIMIT, len(rows), extra)
+                if expected_total is not None and total != expected_total:
+                    raise ValueError("task read incomplete: candidate total changed")
+                expected_total = total
+                for row in page:
+                    if row["entity_id"] in rows:
+                        raise ValueError("task read incomplete: repeated candidate row")
+                    rows[row["entity_id"]] = row
+                if len(rows) == total:
+                    results[index] = list(rows.values())
+                    return
+            raise ValueError("task read incomplete: candidate page cap reached")
         except Exception as exc:
-            cause = exc.cause if isinstance(exc, TaskReadError) else "timeout" if isinstance(exc, TimeoutError) else "unreadable"
-            detail = str(exc) if isinstance(exc, (TaskReadError, TimeoutError)) else "the task response is unreadable or incomplete"
-            raise TaskReadError(cause, detail, rows=list(rows.values())) from exc
-        if len({row["entity_id"] for row in page}) != len(page):
-            raise ValueError("idle task read contains a repeated row")
-        rows.update((row["entity_id"], row) for row in page)
-    return list(rows.values())
+            errors[index] = TaskReadError(
+                exc.cause if isinstance(exc, TaskReadError) else "timeout" if isinstance(exc, TimeoutError) else "incomplete",
+                str(exc) if isinstance(exc, (TaskReadError, TimeoutError)) else "the task read is incomplete",
+                rows=list(rows.values()),
+            )
+
+    workers = [threading.Thread(target=read_filter, args=(index, extra), daemon=True)
+               for index, extra in enumerate(filters)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    combined = {row["entity_id"]: row for result in results if result for row in result}
+    partial = {row["entity_id"]: row for error in errors if error is not None
+               for row in error.rows}
+    failures = [error for error in errors if error is not None]
+    if failures:
+        error = failures[0]
+        error.rows = list({**combined, **partial}.values())
+        error.failures = failures
+        raise error
+    return list(combined.values())
 
 
 def _due_soon(value: object) -> bool:
@@ -347,7 +384,7 @@ def _read_failure_notice(role: str, error: Exception) -> str:
             handle.write(line)
     except (OSError, ValueError):
         detail += "; the local failure log could not be written"
-    return "Idle stop gate: " + detail + ". Stop allowed because the task read failed."
+    return "Idle stop gate: " + detail + "; task state is unknown."
 
 
 def _already_refused(session_id: str, role: str, owner: str, identifiers: list[str]) -> bool:
@@ -377,7 +414,7 @@ def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[st
             if idle and previous.get("role") == role and previous.get("owner") == owner:
                 payload["task_ids"] = previous.get("task_ids", [])
                 payload["at"] = previous.get("at", 0)
-            if "idle_at" in previous:
+            if previous.get("role") == role and previous.get("owner") == owner and "idle_at" in previous:
                 payload["idle_at"] = previous["idle_at"]
     except (OSError, ValueError, TypeError):
         pass
@@ -438,7 +475,7 @@ def _unknown_event() -> int:
 
 
 def main() -> int:
-    deadline = time.monotonic() + _HOOK_SECONDS
+    deadline = time.monotonic() + max(0, _HOOK_SECONDS - min(_NOTICE_SECONDS, _HOOK_SECONDS / 4))
     try:
         event = read_hook_input()
     except Exception:  # noqa: BLE001 — event cannot identify the session
@@ -483,8 +520,8 @@ def main() -> int:
                 movable = exc.movable if isinstance(exc, TaskReadError) else []
                 unknown = ""
             if read_error and total is None:
-                print(json.dumps({"systemMessage": _read_failure_notice(role, read_error)}))
-                return 0
+                notice = _read_failure_notice(role, read_error)
+                return _block("Owned task state is unknown: " + notice, notice)
             if total == 0:
                 advice = ("That name is the task_owner in the role record: check it and correct it."
                           if task_owner else "That name comes from the role: set task_owner in the role record.")
@@ -505,7 +542,10 @@ def main() -> int:
                 idle = _within_limit(deadline, lambda: _idle_candidates(
                     query_runnable_tasks(owner, base, bearer), owner))
             except Exception as exc:  # noqa: BLE001 — preserve work found before a failed read
-                notice = _read_failure_notice(role, exc)
+                failures = exc.failures if isinstance(exc, TaskReadError) and exc.failures else [exc]
+                notices = [_read_failure_notice(role, failure) for failure in failures]
+                notice = " ".join(notices)
+                reasons.append("Owned task state is unknown: " + notices[0])
                 try:
                     idle = _idle_candidates(exc.rows, owner) if isinstance(exc, TaskReadError) else []
                 except ValueError:
@@ -515,6 +555,7 @@ def main() -> int:
                 previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not path.is_symlink() else {}
                 idle_at = previous.get("idle_at") if isinstance(previous, dict) else None
                 recently_refused = (previous.get("session_id") == session_id
+                                    and previous.get("role") == role and previous.get("owner") == owner
                                     and type(idle_at) in (int, float)
                                     and 0 <= time.time() - idle_at < _REPEAT_SECONDS)
                 if idle and not recently_refused:
@@ -522,7 +563,8 @@ def main() -> int:
                     named = ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3])
                     reasons.append("Runnable high-priority work needs dispatch: " + named
                                    + ". Dispatch the first one now (file or route a build or task for it) "
-                                   "or record in its notes why it cannot move (the one thing blocking it), then stop.")
+                                   "or set blocked_reason on the task to the one thing blocking it. "
+                                   "The gate reads status and blocked_reason; then stop.")
                     si.emit_harness_event_raw(f"idle-stop-{session_id}", {
                         "event_type": "idle_stop_refusal", "session_id": session_id,
                         "qualifying_tasks_count": len(idle),

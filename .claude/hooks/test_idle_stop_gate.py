@@ -113,9 +113,9 @@ class GateCase(unittest.TestCase):
 
     def assert_read_failed(self, rows=(), **kwargs):
         code, reason = self.stop(rows, **kwargs)
-        self.assertEqual((code, reason), (0, ""))
+        self.assertEqual(code, 2, reason)
+        self.assertIn("task state is unknown", reason)
         self.assertIn("systemMessage", self.output)
-        self.assertIn("task read failed", self.output["systemMessage"])
         self.assertTrue(si.state_path("idle-stop-read-failures").read_text().splitlines())
 
 
@@ -133,23 +133,26 @@ class TaskRules(GateCase):
         self.assertIn("ent_task1", self.assert_refused(MOVE, [task()], change=delayed))
         self.assertGreaterEqual(attempts, 2)
 
-    def test_two_timeouts_allow_with_visible_notice_and_failure_line(self):
+    def test_two_timeouts_refuse_with_visible_notice_and_failure_line(self):
         code, reason = self.stop(TimeoutError("slow read"))
-        self.assertEqual((code, reason), (0, ""))
+        self.assertEqual(code, 2, reason)
+        self.assertIn("timed out", reason)
+        self.assertIn("task state is unknown", reason)
         self.assertIn("timed out twice", self.output["systemMessage"])
         self.assertIn("slow, not down", self.output["systemMessage"])
         lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertIn("Payments lead", lines[0])
         self.assertIn("timeout", lines[0])
+        self.assert_allowed(TimeoutError("slow read"), event={"stop_hook_active": True})
 
     def test_log_write_failure_remains_visible(self):
         with patch.object(gate.os, "open", side_effect=OSError("full")):
             code, reason = self.stop(TimeoutError("slow read"))
-        self.assertEqual((code, reason), (0, ""))
+        self.assertEqual(code, 2, reason)
         self.assertIn("local failure log could not be written", self.output["systemMessage"])
 
-    def test_large_startable_owner_uses_filtered_first_pages(self):
+    def test_large_startable_owner_uses_filtered_pages(self):
         rows = [task(f"ent_task{i:04}", status="ready", priority="low",
                      due_date="2099-01-01") for i in range(1500)]
         rows.append(task("ent_urgent", status="proposed", priority="urgent"))
@@ -192,6 +195,90 @@ class TaskRules(GateCase):
         self.assertEqual(code, 2, reason)
         self.assertIn(IDLE, reason)
         self.assertIn("timed out twice", self.output["systemMessage"])
+
+    def test_eligible_candidate_on_second_page_refuses(self):
+        with patch.object(gate, "_LIMIT", 2):
+            rows = [task(f"ent_{i}", status="ready", priority="high", blocked_reason="held")
+                    for i in range(2)]
+            rows.append(task("ent_eligible", status="ready", priority="high"))
+            code, reason = self.stop(rows)
+            self.assertEqual(code, 2, reason)
+            offsets = [body["offset"] for body in self.bodies if "priority" in body["snapshot_filters"]]
+        self.assertIn("ent_eligible", reason)
+        self.assertIn(2, offsets)
+
+    def test_candidate_page_cap_refuses_as_incomplete(self):
+        with patch.object(gate, "_LIMIT", 1):
+            rows = [task(f"ent_{i:02}", status="ready", priority="high", blocked_reason="held")
+                    for i in range(11)]
+            reason = self.assert_refused(UNKNOWN, rows)
+        self.assertIn("incomplete", reason)
+
+    def test_candidate_filters_share_deadline_and_run_concurrently(self):
+        entered = threading.Event()
+        released = threading.Event()
+        overlapped = []
+
+        def delayed(body, reply):
+            if "priority" in body["snapshot_filters"]:
+                entered.set()
+                overlapped.append(released.wait(1))
+            elif "due_date" in body["snapshot_filters"]:
+                released.set()
+            return reply
+
+        with patch.object(gate, "_HOOK_SECONDS", 3):
+            self.assert_allowed([task(status="done")], change=delayed)
+        self.assertTrue(entered.is_set())
+        self.assertTrue(released.is_set())
+        self.assertEqual(overlapped, [True])
+
+    def test_partial_candidate_page_keeps_found_work_when_next_page_fails(self):
+        with patch.object(gate, "_LIMIT", 1):
+            rows = [task("ent_first", status="ready", priority="urgent"),
+                    task("ent_second", status="ready", priority="urgent")]
+
+            def later(body, reply):
+                if "priority" in body["snapshot_filters"] and body["offset"] == 1:
+                    raise TimeoutError("slow read")
+                return reply
+
+            code, reason = self.stop(rows, change=later)
+        self.assertEqual(code, 2, reason)
+        self.assertIn("task state is unknown", reason)
+        self.assertIn("ent_first", reason)
+
+    def test_candidate_deadline_refuses_with_timeout_notice(self):
+        def delayed(body, reply):
+            if "priority" in body["snapshot_filters"]:
+                threading.Event().wait(1)
+            return reply
+
+        began = time.monotonic()
+        with patch.object(gate, "_HOOK_SECONDS", 0.4):
+            code, reason = self.stop([task(status="done")], change=delayed)
+        self.assertEqual(code, 2, reason)
+        self.assertIn("timed out", reason)
+        self.assertLess(time.monotonic() - began, 1)
+
+    def test_both_failed_candidate_filters_leave_failure_lines(self):
+        def broken(body, reply):
+            if "priority" in body["snapshot_filters"] or "due_date" in body["snapshot_filters"]:
+                raise TimeoutError("slow read")
+            return reply
+
+        self.assert_refused(UNKNOWN, [task(status="done")], change=broken)
+        lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("timeout" in line for line in lines))
+
+    def test_refusal_instruction_sets_the_field_used_for_eligibility(self):
+        row = task(status="ready", priority="urgent")
+        reason = self.assert_refused(IDLE, [row])
+        self.assertIn("blocked_reason", reason)
+        self.assertIn("status", reason)
+        row["snapshot"]["blocked_reason"] = "Waiting for input"
+        self.assert_allowed([row])
 
     def test_runnable_high_priority_refuses_once_and_audits_count(self):
         # Goes red if a ready high-priority task can end the turn or the audit count is absent.
@@ -237,13 +324,13 @@ class TaskRules(GateCase):
         self.assertEqual(len(due_reads), 1)
         self.assertGreaterEqual(due_reads[0]["snapshot_filters"]["due_date"]["value"], due)
 
-    def test_non_lead_and_read_error_do_not_trigger_idle_refusal(self):
+    def test_non_lead_allows_but_idle_read_error_refuses(self):
         self.role_record("builder")
         self.assert_allowed([task(status="ready", priority="urgent")])
         self.role_record()
         # Goes red if an idle-task read error is treated as evidence of runnable work.
         with patch.object(gate, "query_runnable_tasks", side_effect=OSError("offline")):
-            self.assert_allowed([task(status="ready", priority="urgent")])
+            self.assert_refused(UNKNOWN, [task(status="ready", priority="urgent")])
 
     def test_work_in_progress_refuses_whatever_its_due_date(self):
         for due in (None, "2099-01-01", "later", 7):
@@ -384,8 +471,8 @@ class TimeLimit(unittest.TestCase):
                         capture_output=True, timeout=15)
                 finally:
                     done.set()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("1-second hook limit exceeded", json.loads(result.stdout)["systemMessage"])
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("timed out", json.loads(result.stdout)["reason"])
                 self.assertLess(time.monotonic() - began, 4.5)
         self.assertEqual(gate._HOOK_SECONDS, 45)
 
@@ -490,7 +577,7 @@ class Reads(GateCase):
                                     (other[1], True, False), (other[1], False, True)):
             with self.subTest(status=row["snapshot"]["status"], all_tasks=among):
                 code, reason = self.stop([done], change=answer(row, among))
-                self.assertEqual(code, 0, reason)
+                self.assertEqual(code, 2 if refused else 0, reason)
                 if refused:
                     self.assertIn("systemMessage", self.output)
 
@@ -615,6 +702,16 @@ class Receipts(GateCase):
         with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
             for _ in range(2):
                 self.assert_refused(MOVE, [task()])
+
+    def test_idle_receipt_is_bound_to_role_and_owner(self):
+        row = task(status="ready", priority="urgent")
+        self.assert_refused(IDLE, [row])
+        other_owner = "Other lead session"
+        other_row = task(status="ready", priority="urgent", assigned_to=other_owner)
+        self.role_record(task_owner=other_owner)
+        self.assert_refused(IDLE, [other_row])
+        self.role_record("Payments desk", task_owner=other_owner)
+        self.assert_refused(IDLE, [other_row])
 
 
 class Roles(GateCase):
