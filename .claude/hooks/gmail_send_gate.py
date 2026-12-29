@@ -63,44 +63,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from gmail_gate import GATED_CALLS, write_pass  # noqa: E402
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
 # The words of each gated call, in order, with anything between them. They are searched
 # one after the other in a whitespace-normalized segment: one pattern joined with `.*`
 # takes minutes on a long command that repeats the first words.
-GATED_CALLS = [
-    (
-        ("gws", "gmail", "users", "drafts", "update"),
-        "drafts update",
-        "`drafts update` can CONSUME the draft and send it — this is the call that "
-        "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
-        "updating a staged draft in place (same id) is allowed once the operator has "
-        "approved THIS message — re-run with the override prefixed inline, exactly as "
-        "below. An exported/ambient override does not count.",
-    ),
-    (
-        ("gws", "gmail", "users", "drafts", "send"),
-        "drafts send",
-        "This delivers the draft.",
-    ),
-    (
-        ("gws", "gmail", "users", "drafts", "delete"),
-        "drafts delete",
-        "The draft does not go to the trash and cannot be restored.",
-    ),
-    (
-        ("gws", "gmail", "users", "messages", "send"),
-        "messages send",
-        "This delivers a message.",
-    ),
-    (
-        ("gws", "gmail", "+"),
-        "gmail helper send",
-        "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
-    ),
-]
-
 WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
 WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
 
@@ -268,7 +238,7 @@ def main() -> int:
         return 0
 
     command = (payload.get("tool_input") or {}).get("command")
-    if not isinstance(command, str) or "gmail" not in command:
+    if not isinstance(command, str) or ("gmail" not in command and OVERRIDE_ENV not in command):
         return 0
 
     # The inline form (ATELES_ALLOW_GMAIL_SEND=1 gws ...) is the ONLY approval
@@ -281,12 +251,21 @@ def main() -> int:
     # exists to close (see ateles#387). Approval is per message; the override
     # must be re-typed per command.
     hit = find_sending_call(command)
-    if hit is None:
-        return 0
+    if hit is not None:
+        label, why = hit
+        log(f"blocking {label}")
+        return deny(guidance(label, why))
 
-    label, why = hit
-    log(f"blocking {label}")
-    return deny(guidance(label, why))
+    # Validate the whole command before writing any pass. A denied later part
+    # must not leave approval behind for an earlier part.
+    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+        normalized = " ".join(segment.split())
+        if OVERRIDE_PREFIX.match(normalized):
+            try:
+                write_pass(payload.get("session_id"), background=segment.rstrip().endswith("&"))
+            except Exception as exc:  # noqa: BLE001 — PreToolUse remains fail-open
+                log(f"approval could not be recorded: {exc}")
+    return 0
 
 
 if __name__ == "__main__":

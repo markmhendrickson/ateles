@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""PostToolUse Bash hook: remove unused foreground Gmail approval passes."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _session_integrity import read_hook_input  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from gmail_gate import cleanup_session  # noqa: E402
+
+
+def main():
+    payload = read_hook_input()
+    if payload.get("tool_name") == "Bash":
+        cleanup_session(payload.get("session_id"))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001 — cleanup must not interrupt a tool
+        print(f"[gmail_pass_cleanup] cleanup failed: {exc}", file=sys.stderr)
+        sys.exit(0)

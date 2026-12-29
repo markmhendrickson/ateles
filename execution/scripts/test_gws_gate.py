@@ -1,0 +1,233 @@
+"""Behavioral tests for the installed Gmail launcher and approval lifecycle."""
+import importlib.util
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "lib"))
+import gmail_gate  # noqa: E402
+
+INSTALLER = ROOT / "execution/scripts/install_gws_gate.py"
+PRE = ROOT / ".claude/hooks/gmail_send_gate.py"
+POST = ROOT / ".claude/hooks/gmail_pass_cleanup.py"
+SEND = ["gmail", "users", "messages", "send"]
+
+
+@pytest.fixture
+def setup_gate(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    package = tmp_path / "node_modules" / "gws-package"
+    package.mkdir(parents=True)
+    real = package / "real-gws"
+    real.write_text("#!/usr/bin/env python3\nimport json,os,sys\n"
+                    "from pathlib import Path\n"
+                    "with Path(os.environ['FAKE_RECORD']).open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
+                    "print('fake-output')\n"
+                    "if '--return-seven' in sys.argv: print(sys.stdin.read(), end='')\n"
+                    "sys.exit(7 if '--return-seven' in sys.argv else 0)\n")
+    real.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "gws").symlink_to(real)
+    record = tmp_path / "record"
+    env = dict(os.environ, HOME=str(home), PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+               FAKE_RECORD=str(record))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", env["PATH"])
+    assert subprocess.run([sys.executable, str(INSTALLER)], env=env, capture_output=True).returncode == 0
+    return env, record, bindir
+
+
+def call(env, args=SEND, input_text=""):
+    return subprocess.run(["gws"] + list(args), env=env, input=input_text, capture_output=True, text=True)
+
+
+def hook(path, env, command, session="session-a"):
+    payload = {"tool_name": "Bash", "session_id": session, "tool_input": {"command": command}}
+    return subprocess.run([sys.executable, str(path)], input=json.dumps(payload), env=env,
+                          capture_output=True, text=True)
+
+
+def test_refusal_and_one_use(setup_gate):
+    env, record, _ = setup_gate
+    refused = call(env)
+    assert refused.returncode == 2 and "one call" in refused.stderr
+    assert not record.exists()
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py").returncode == 0
+    assert call(env).returncode == 0
+    assert call(env).returncode == 2
+    assert len(record.read_text().splitlines()) == 1
+    for approval in (None, "1"):
+        altered = dict(env)
+        if approval:
+            altered["ATELES_ALLOW_GMAIL_SEND"] = approval
+        assert call(altered).returncode == 2
+
+
+def test_written_script_and_attached_interpreter_option(setup_gate, tmp_path):
+    env, record, _ = setup_gate
+    source = "import subprocess\nsubprocess.run(['gws','gmail','users','messages','send'])\n"
+    encoded = base64.b64encode(source.encode()).decode()
+    script = tmp_path / "new_worker.py"
+    bootstrap = ("import base64,pathlib,subprocess; "
+                 f"pathlib.Path({str(script)!r}).write_bytes(base64.b64decode({encoded!r})); "
+                 f"subprocess.run(['python3','-Wignore',{str(script)!r}])")
+    command = "python3 -c" + repr(bootstrap)
+    assert hook(PRE, env, command).returncode == 0
+    subprocess.run(["python3", "-c" + bootstrap], env=env, cwd=tmp_path, check=True)
+    assert not record.exists()
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 " + command).returncode == 0
+    subprocess.run(["python3", "-c" + bootstrap], env=env, cwd=tmp_path, check=True)
+    assert len(record.read_text().splitlines()) == 1
+
+
+def test_denied_part_never_writes_pass(setup_gate):
+    env, _, _ = setup_gate
+    command = "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py && gws gmail users drafts delete"
+    assert hook(PRE, env, command).returncode == 2
+    assert not gmail_gate.state_dir().exists()
+
+
+@pytest.mark.parametrize("launcher", ["python", "bash", "node"])
+def test_script_wrappers_use_same_gate(setup_gate, tmp_path, launcher):
+    if launcher == "node" and not shutil.which("node"):
+        pytest.skip("node is unavailable")
+    env, record, _ = setup_gate
+    if launcher == "node":
+        script = tmp_path / "worker.js"
+        script.write_text("require('child_process').spawnSync('gws', ['gmail','users','messages','send'], {stdio:'inherit'});")
+        command = ["node", str(script)]
+    else:
+        script = tmp_path / "worker.py"
+        script.write_text("import subprocess\nsubprocess.run(['gws','gmail','users','messages','send'])\n")
+        command = ["python3", str(script)] if launcher == "python" else ["bash", "-c", "python3 " + str(script)]
+    subprocess.run(command, env=env, cwd=tmp_path, check=True)
+    assert not record.exists()
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 " + " ".join(command)).returncode == 0
+    subprocess.run(command, env=env, cwd=tmp_path, check=True)
+    assert len(record.read_text().splitlines()) == 1
+
+
+def test_pass_validation_and_race(setup_gate):
+    env, record, _ = setup_gate
+    folder = gmail_gate.state_dir()
+    assert call(env).returncode == 2  # missing folder
+    for age in (-1, 601):
+        name = gmail_gate.write_pass(folder=folder)
+        value = json.loads(name.read_text())
+        value["time"] += -age
+        name.write_text(json.dumps(value))
+        assert call(env).returncode == 2
+    for content in ("broken", "{}"):
+        name = gmail_gate.write_pass(folder=folder)
+        name.write_text(content)
+        assert call(env).returncode == 2
+    unreadable = gmail_gate.write_pass(folder=folder)
+    unreadable.chmod(0)
+    assert call(env).returncode == 2
+    assert not unreadable.exists()
+    name = gmail_gate.write_pass(session_id="another", args=["different"], folder=folder)
+    assert call(env).returncode == 2
+    assert name.exists()  # a nonmatching pass remains for its intended call
+    name.unlink()
+    for _ in range(10):
+        gmail_gate.write_pass(folder=folder)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: call(env).returncode, range(2)))
+        assert sorted(results) == [0, 2]
+    assert len(record.read_text().splitlines()) == 10
+
+
+def test_cleanup_and_background(setup_gate):
+    env, _, _ = setup_gate
+    folder = gmail_gate.state_dir()
+    hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 echo done")
+    assert list(folder.glob("pass-*"))
+    hook(POST, env, "ATELES_ALLOW_GMAIL_SEND=1 echo done")
+    assert not list(folder.glob("pass-*"))
+    hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py &")
+    hook(POST, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py &")
+    assert len(list(folder.glob("pass-*"))) == 1
+    assert call(env).returncode == 0
+
+
+def test_classifier_and_passthrough(setup_gate):
+    env, record, _ = setup_gate
+    assert gmail_gate.is_gated_call(["--verbose", "gmail", "users", "--format", "x", "drafts", "delete"])
+    assert gmail_gate.is_gated_call(["gmail", "--unknown", "users", "drafts", "create"])
+    assert gmail_gate.is_gated_call(["--unknown", "value", "gmail", "users", "drafts", "send"])
+    assert not gmail_gate.is_gated_call(["gmail", "users", "drafts", "create", "--body", "+send"])
+    assert not gmail_gate.is_gated_call(SEND + ["--help"])
+    assert not gmail_gate.is_gated_call(SEND + ["--dry-run"])
+    assert not gmail_gate.is_gated_call(["drive", "files", "list"])
+    result = call(env, ["drive", "files", "list", "--return-seven"], input_text="same input\n")
+    assert result.returncode == 7 and result.stdout == "fake-output\nsame input\n"
+    assert json.loads(record.read_text().splitlines()[0]) == ["drive", "files", "list", "--return-seven"]
+
+
+def test_non_gated_when_state_unwritable(setup_gate):
+    env, record, _ = setup_gate
+    gate_path = gmail_gate.state_dir()
+    gate_path.parent.mkdir(parents=True)
+    gate_path.write_text("not a directory")
+    assert call(env, ["drive", "files", "list"]).returncode == 0
+    assert call(env).returncode == 2
+    assert len(record.read_text().splitlines()) == 1
+
+
+def test_missing_helper_fails_closed_only_for_gmail(setup_gate):
+    env, record, bindir = setup_gate
+    (bindir / "gmail_gate.py").unlink()
+    assert call(env).returncode == 2
+    assert call(env, ["drive", "files", "list"]).returncode == 0
+    assert len(record.read_text().splitlines()) == 1
+
+
+def test_installer_lifecycle(setup_gate, tmp_path):
+    env, _, bindir = setup_gate
+    def install(*args):
+        return subprocess.run([sys.executable, str(INSTALLER), *args], env=env, capture_output=True, text=True)
+    assert install("--check").returncode == 0
+    assert install().returncode == 0
+    assert install("--uninstall").returncode == 0
+    assert install("--check").returncode == 1
+    assert install().returncode == 0
+    # Simulate npm replacing the command symlink with the package original.
+    (bindir / "gws").unlink()
+    (bindir / "gws").symlink_to(tmp_path / "node_modules/gws-package/real-gws")
+    assert install("--check").returncode == 1
+    assert install().returncode == 0
+    assert install("--check").returncode == 0
+
+
+def test_unknown_and_missing_installer(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    env = dict(os.environ, PATH=str(bindir))
+    assert subprocess.run([sys.executable, str(INSTALLER)], env=env).returncode == 1
+    target = bindir / "gws"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    target.chmod(0o755)
+    assert subprocess.run([sys.executable, str(INSTALLER)], env=env).returncode == 1
+    assert target.read_text().endswith("exit 0\n")
+
+
+def test_end_to_end(setup_gate, tmp_path):
+    env, record, _ = setup_gate
+    script = tmp_path / "sent_from_script.py"
+    script.write_text("import subprocess\nsubprocess.run(['gws','gmail','users','messages','send'])\n")
+    command = "ATELES_ALLOW_GMAIL_SEND=1 python3 " + str(script)
+    assert hook(PRE, env, command).returncode == 0
+    assert subprocess.run(["python3", str(script)], env=env).returncode == 0
+    assert hook(POST, env, command).returncode == 0
+    assert len(record.read_text().splitlines()) == 1
+    assert not list(gmail_gate.state_dir().glob("pass-*"))

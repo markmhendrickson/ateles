@@ -55,6 +55,34 @@ take these operations (`workflows.md`), the gate's decision function (`gates_and
 adapter is granted (`authority_model.md#grants`), and the per-instance binding of a mailbox to an operator,
 which is a `vendor_binding` context entity resolved at runtime and never named here.
 
+## Local command approval boundary
+
+The `gws` launcher is a local guard for calls that can send mail or change or
+delete a draft. The PreToolUse Bash hook records one small approval pass for
+each command part prefixed inline with `ATELES_ALLOW_GMAIL_SEND=1`, including a
+part that starts a script. It records a timestamp, session id when available,
+background status, and optionally an exact-argument digest; it never records
+command text. Each gated `gws` invocation atomically consumes one pass before
+starting the original program. A second invocation needs another approval.
+The PostToolUse Bash hook removes unused foreground passes for its session.
+Background passes remain available until used or until their ten-minute limit.
+
+The text-checking hook remains fail-open if its own recording fails, with a
+visible diagnostic. The launcher fails closed for a gated call when a pass is
+missing, expired, malformed, unreadable, or already used. Other calls exec the
+original program, preserving its arguments, streams, signals, and exit status.
+Installation copies the launcher and its standard-library helper beside the
+real `gws` program, so changing checkout branches cannot change the active
+gate. The installer preserves an npm symlink under `gws.ateles-original` and
+atomically replaces the `gws` command name. `--check` detects an npm update
+that restores the original; another install repairs it.
+
+This boundary prevents accidental sends. A caller intentionally invoking the
+original name, writing a pass directly, or calling the Gmail API directly can
+bypass it. A harness without the PreToolUse hook creates no pass and its gated
+calls are refused. Do not install the launcher until the scheduled-mail path
+uses approval passes in the separate follow-up build.
+
 ## What artifacts this system holds
 
 | Kind | Identified by | What it is | Notes |

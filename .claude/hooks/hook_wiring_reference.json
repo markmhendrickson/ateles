@@ -3,6 +3,11 @@
   "wirings": [
     [
       "PostToolUse",
+      "gmail_pass_cleanup.py",
+      "Bash"
+    ],
+    [
+      "PostToolUse",
       "spawn_task_neotoma_pairing.py",
       "^mcp__ccd_session__spawn_task$"
     ],

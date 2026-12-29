@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 HOOK = str(Path(__file__).with_name("gmail_send_gate.py"))
@@ -132,19 +133,15 @@ ALLOW = [
 
 
 def run(command, tool="Bash", env=None):
-    payload = json.dumps({"tool_name": tool, "tool_input": {"command": command}})
-    child_env = None
-    if env:
-        child_env = dict(os.environ)
-        child_env.update(env)
-    p = subprocess.run(
-        [sys.executable, HOOK],
-        input=payload,
-        capture_output=True,
-        text=True,
-        env=child_env,
-    )
-    return p.returncode
+    payload = json.dumps({"tool_name": tool, "session_id": "test", "tool_input": {"command": command}})
+    with tempfile.TemporaryDirectory() as home:
+        child_env = dict(os.environ, HOME=home)
+        child_env.update(env or {})
+        p = subprocess.run(
+            [sys.executable, HOOK], input=payload, capture_output=True,
+            text=True, env=child_env,
+        )
+        return p.returncode
 
 
 def main():
@@ -216,7 +213,9 @@ def test_every_case():
 
 def _refusal(command):
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-    out = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True, text=True).stdout
+    with tempfile.TemporaryDirectory() as home:
+        out = subprocess.run([sys.executable, HOOK], input=payload, capture_output=True,
+                             text=True, env=dict(os.environ, HOME=home)).stdout
     return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
 
 
