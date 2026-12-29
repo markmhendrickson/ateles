@@ -38,6 +38,8 @@ def matches(row, filters):
             keep = value == rule["value"]
         elif rule["op"] == "in":
             keep = value in rule["value"]
+        elif rule["op"] == "lte":
+            keep = isinstance(value, str) and value <= rule["value"]
         else:
             raise AssertionError(rule["op"])
         if not keep:
@@ -91,8 +93,9 @@ class GateCase(unittest.TestCase):
              patch.object(gate, "_ask", side_effect=server), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(self.err):
             code = gate.main()
+        self.output = json.loads(out.getvalue()) if out.getvalue() else {}
         self.assertLessEqual(asked, {credentials})  # checked here: the gate would swallow a failure inside the server
-        return code, json.loads(out.getvalue())["reason"] if out.getvalue() else ""
+        return code, self.output.get("reason", "")
 
     def assert_refused(self, start, rows=(), **kwargs):
         code, reason = self.stop(rows, **kwargs)
@@ -108,8 +111,88 @@ class GateCase(unittest.TestCase):
     def assert_allowed(self, rows=(), **kwargs):
         self.assertEqual(self.stop(rows, **kwargs), (0, ""))
 
+    def assert_read_failed(self, rows=(), **kwargs):
+        code, reason = self.stop(rows, **kwargs)
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("systemMessage", self.output)
+        self.assertIn("task read failed", self.output["systemMessage"])
+        self.assertTrue(si.state_path("idle-stop-read-failures").read_text().splitlines())
+
 
 class TaskRules(GateCase):
+    def test_one_timeout_then_success_uses_the_normal_decision(self):
+        attempts = 0
+
+        def delayed(body, reply):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("slow read")
+            return reply
+
+        self.assertIn("ent_task1", self.assert_refused(MOVE, [task()], change=delayed))
+        self.assertGreaterEqual(attempts, 2)
+
+    def test_two_timeouts_allow_with_visible_notice_and_failure_line(self):
+        code, reason = self.stop(TimeoutError("slow read"))
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("timed out twice", self.output["systemMessage"])
+        self.assertIn("slow, not down", self.output["systemMessage"])
+        lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Payments lead", lines[0])
+        self.assertIn("timeout", lines[0])
+
+    def test_log_write_failure_remains_visible(self):
+        with patch.object(gate.os, "open", side_effect=OSError("full")):
+            code, reason = self.stop(TimeoutError("slow read"))
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("local failure log could not be written", self.output["systemMessage"])
+
+    def test_large_startable_owner_uses_filtered_first_pages(self):
+        rows = [task(f"ent_task{i:04}", status="ready", priority="low",
+                     due_date="2099-01-01") for i in range(1500)]
+        rows.append(task("ent_urgent", status="proposed", priority="urgent"))
+        code, reason = self.stop(rows)
+        self.assertEqual(code, 2, reason)
+        self.assertTrue(reason.startswith(IDLE), reason)
+        self.assertIn("ent_urgent", reason)
+        idle_reads = [body for body in self.bodies if "priority" in body["snapshot_filters"]
+                      or "due_date" in body["snapshot_filters"]]
+        self.assertEqual(len(idle_reads), 2)
+        self.assertTrue(all(body["offset"] == 0 for body in idle_reads))
+        self.assertFalse(any(body["snapshot_filters"].get("status", {}).get("value") == list(gate.STARTABLE)
+                             and len(body["snapshot_filters"]) == 2 for body in self.bodies))
+
+    def test_proposed_requested_and_scheduled_work_remains_startable(self):
+        for state in ("proposed", "requested", "scheduled"):
+            with self.subTest(state=state):
+                self.receipt.unlink(missing_ok=True)
+                self.assertIn(state, self.assert_refused(IDLE, [task(f"ent_{state}", status=state,
+                                                                      priority="urgent")]))
+
+    def test_found_work_still_refuses_if_a_later_read_times_out(self):
+        def late_timeout(body, reply):
+            if body["snapshot_filters"].get("status", {}).get("value") == list(gate.WORKING + gate.OTHER):
+                raise TimeoutError("slow read")
+            return reply
+
+        code, reason = self.stop([task()], change=late_timeout)
+        self.assertEqual(code, 2, reason)
+        self.assertIn(MOVE, reason)
+        self.assertIn("timed out twice", self.output["systemMessage"])
+
+    def test_found_runnable_work_still_refuses_if_due_read_times_out(self):
+        def late_timeout(body, reply):
+            if "due_date" in body["snapshot_filters"]:
+                raise TimeoutError("slow read")
+            return reply
+
+        code, reason = self.stop([task(status="ready", priority="urgent")], change=late_timeout)
+        self.assertEqual(code, 2, reason)
+        self.assertIn(IDLE, reason)
+        self.assertIn("timed out twice", self.output["systemMessage"])
+
     def test_runnable_high_priority_refuses_once_and_audits_count(self):
         # Goes red if a ready high-priority task can end the turn or the audit count is absent.
         rows = [task("ent_task2", title="Second", status="ready", priority="high"),
@@ -292,10 +375,10 @@ class TimeLimit(unittest.TestCase):
                         capture_output=True, timeout=15)
                 finally:
                     done.set()
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("1-second hook limit exceeded", json.loads(result.stdout)["reason"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("1-second hook limit exceeded", json.loads(result.stdout)["systemMessage"])
                 self.assertLess(time.monotonic() - began, 4.5)
-        self.assertEqual(gate._HOOK_SECONDS, 20)
+        self.assertEqual(gate._HOOK_SECONDS, 45)
 
 
 class Reads(GateCase):
@@ -312,7 +395,7 @@ class Reads(GateCase):
         rows.append(task("ent_last"))
         self.assertIn(MOVE + " ent_last.", self.stop(rows)[1])
         self.assertEqual([(b["limit"], b["offset"]) for b in self.bodies],
-                         [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0), (25, 0), (25, 25)])
+                         [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0), (25, 0), (25, 0)])
         for body in self.bodies:
             self.assertEqual(body["sort_by"], "entity_id")
             self.assertEqual(body["snapshot_filters"]["assigned_to"], {"op": "eq", "value": OWNER})
@@ -350,12 +433,13 @@ class Reads(GateCase):
         for name, change in cases.items():
             with self.subTest(name=name):
                 for _ in range(2):
-                    self.assert_refused(UNKNOWN, held, change=change)
+                    self.assert_read_failed(held, change=change)
         self.assert_allowed(held)
 
-    def test_more_than_200_rows_are_unknown(self):
+    def test_more_than_200_rows_report_a_read_failure(self):
         held = [task(f"ent_task{i:03}", blocked_reason="held") for i in range(201)]
-        self.assertIn("200-row query limit", self.assert_refused(UNKNOWN, held))
+        self.assert_read_failed(held)
+        self.assertIn("200-row query limit", self.output["systemMessage"])
         self.assert_allowed(held[:200])
 
     def test_a_row_that_does_not_fit_the_filter_is_unknown(self):
@@ -371,7 +455,7 @@ class Reads(GateCase):
             "nested list": {"entity_id": "ent_task1", "snapshot": {"snapshot": []}},
         }.items():
             with self.subTest(name=name):
-                self.assert_refused(UNKNOWN, [task(status="done")], change=answer(row))
+                self.assert_read_failed([task(status="done")], change=answer(row))
 
     def test_the_row_beside_a_count_is_checked_too(self):
         done, other = task(status="done"), [task(status="open"), task(status="on hold")]
@@ -392,16 +476,18 @@ class Reads(GateCase):
         }.items():
             for among in (True, False):
                 with self.subTest(name=name, all_tasks=among):
-                    self.assert_refused(UNKNOWN, [done], change=answer(row, among))
+                    self.assert_read_failed([done], change=answer(row, among))
         for row, among, refused in ((other[0], True, False), (other[0], False, False),
                                     (other[1], True, False), (other[1], False, True)):
             with self.subTest(status=row["snapshot"]["status"], all_tasks=among):
                 code, reason = self.stop([done], change=answer(row, among))
-                self.assertEqual(code, 2 if refused else 0, reason)
+                self.assertEqual(code, 0, reason)
+                if refused:
+                    self.assertIn("systemMessage", self.output)
 
-    def test_a_failed_read_refuses_on_every_turn(self):
+    def test_a_failed_read_reports_on_every_turn(self):
         for _ in range(3):
-            self.assert_refused(UNKNOWN, OSError("offline"))
+            self.assert_read_failed(OSError("offline"))
 
     def test_missing_or_malformed_credentials_refuse_on_every_turn(self):
         for credentials in (("", ""), ("https://example.test", "\n"),
@@ -465,7 +551,7 @@ class Reads(GateCase):
                     with self.assertRaisesRegex(ValueError, "4 MB response limit"):
                         gate._ask("https://example.test:8443/base/", "opaque", {"limit": 1})
                 build.assert_called_with(si._NoRedirectHandler)
-                self.assertLessEqual(opener.open.call_args.kwargs["timeout"], 5)
+                self.assertEqual(opener.open.call_args.kwargs["timeout"], 12)
                 sent = opener.open.call_args.args[0]
                 self.assertEqual((sent.type, sent.host, sent.full_url, sent.get_method(), sent.data, sent.headers), (
                     "https", "example.test:8443", "https://example.test:8443/base/entities/query", "POST", b'{"limit": 1}',

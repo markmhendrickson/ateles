@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -23,7 +24,7 @@ neotoma_credentials = si.neotoma_credentials
 GATED_LAST_WORDS = {"lead", "desk"}
 EXEMPT_ROLE_WORDS = {("decisions", "desk"), ("swarm", "coordinator")}
 WORKING = ("in_progress",)
-STARTABLE = ("open", "pending", "todo", "ready", "queued")
+STARTABLE = ("open", "pending", "todo", "ready", "queued", "proposed", "requested", "scheduled")
 # Every other state in use: startable, held, waiting on someone, or finished. A test keeps
 # this in step with TaskStatus. A state in neither list refuses as unknown.
 OTHER = (
@@ -34,10 +35,11 @@ OTHER = (
     "routed", "scheduled", "superseded", "todo", "verified", "waiting",
 )
 _RECORD_ID = re.compile(r"ent_[0-9a-f]{24}\Z")
-_LIMIT = 100  # A read takes about 1.5 seconds whatever its size: four at most fit the limit well.
+_LIMIT = 100
 _MAX_ROWS = 200
 _MAX_BYTES = 4_000_000
-_HOOK_SECONDS = 20
+_HOOK_SECONDS = 45
+_READ_SECONDS = 12
 _REPEAT_SECONDS = 4 * 60 * 60
 
 
@@ -105,7 +107,7 @@ def _within_limit(deadline: float, read):
     worker.start()
     worker.join(max(0, deadline - time.monotonic()))
     if not outcome:
-        raise ValueError(f"{_HOOK_SECONDS}-second hook limit exceeded")
+        raise TimeoutError(f"{_HOOK_SECONDS}-second hook limit exceeded")
     value, error = outcome[0]
     if error is not None:
         raise error
@@ -121,7 +123,7 @@ def _ask(base: str, bearer: str, body: dict) -> dict:
         headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
     )
     opener = urllib.request.build_opener(si._NoRedirectHandler)
-    with opener.open(request, timeout=5) as response:
+    with opener.open(request, timeout=_READ_SECONDS) as response:
         raw = response.read(_MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES:
         raise ValueError("4 MB response limit exceeded")
@@ -146,15 +148,27 @@ def _fields(row: object, owner: str, states: tuple[str, ...] | None) -> dict:
 
 
 def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, limit: int,
-           offset: int) -> tuple[list, int]:
+           offset: int, extra: dict | None = None) -> tuple[list, int]:
     """One page of the owner's tasks and the total, or an error if either is unclear."""
     filters = {} if states is None else {"status": {"op": "in", "value": list(states)}}
     body = {
         "entity_type": "task", "include_snapshots": True,
         "limit": limit, "offset": offset, "sort_by": "entity_id",
-        "snapshot_filters": {"assigned_to": {"op": "eq", "value": owner}, **filters},
+        "snapshot_filters": {"assigned_to": {"op": "eq", "value": owner}, **filters, **(extra or {})},
     }
-    data = _ask(base, bearer, body)
+    for attempt in range(2):
+        try:
+            data = _ask(base, bearer, body)
+            break
+        except urllib.error.HTTPError as exc:
+            raise TaskReadError("http", f"the task read returned HTTP {exc.code}") from exc
+        except OSError as exc:
+            if attempt == 0:
+                continue
+            timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+            raise TaskReadError("timeout" if timed_out else "connection",
+                                "the task read timed out twice; the store is slow, not down" if timed_out
+                                else "the task read failed twice due to a connection error") from exc
     page, total, at = data.get("entities"), data.get("total"), data.get("offset")
     if (not isinstance(page, list) or type(total) is not int or total < 0
             or type(at) is not int or at != offset
@@ -162,7 +176,26 @@ def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, l
         raise ValueError("task read incomplete")
     for row in page:
         _fields(row, owner, states)
+        fields = row["snapshot"]
+        if isinstance(fields, dict) and "snapshot" in fields:
+            fields = fields["snapshot"]
+        for key, rule in (extra or {}).items():
+            value = fields.get(key)
+            if rule["op"] == "in" and value not in rule["value"]:
+                raise ValueError("task differs from the filter")
+            if rule["op"] == "lte" and (not isinstance(value, str) or value > rule["value"]):
+                raise ValueError("task differs from the filter")
     return page, total
+
+
+class TaskReadError(Exception):
+    def __init__(self, cause: str, message: str, total: int | None = None,
+                 movable: list[str] | None = None, rows: list[dict] | None = None):
+        super().__init__(message)
+        self.cause = cause
+        self.total = total
+        self.movable = movable or []
+        self.rows = rows or []
 
 
 def count_owned_tasks(owner: str, base: str, bearer: str,
@@ -188,20 +221,22 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
 
 
 def query_runnable_tasks(owner: str, base: str, bearer: str) -> list[dict]:
-    """Read all startable tasks; an incomplete read contributes no idle refusal."""
-    rows: list[dict] = []
-    expected_total = None
-    while True:
-        page, total = _query(owner, base, bearer, STARTABLE, _LIMIT, len(rows))
-        if total > 1000 or (expected_total is not None and total != expected_total):
-            raise ValueError("idle task read incomplete")
-        identifiers = {row["entity_id"] for row in page}
-        if len(identifiers) != len(page) or identifiers.intersection(row["entity_id"] for row in rows):
+    """Read first pages of server-filtered high-priority and due-soon work."""
+    soon = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat()
+    filters = ({"priority": {"op": "in", "value": ["urgent", "high"]}},
+               {"due_date": {"op": "lte", "value": soon}})
+    rows: dict[str, dict] = {}
+    for extra in filters:
+        try:
+            page, _ = _query(owner, base, bearer, STARTABLE, _LIMIT, 0, extra)
+        except Exception as exc:
+            cause = exc.cause if isinstance(exc, TaskReadError) else "timeout" if isinstance(exc, TimeoutError) else "unreadable"
+            detail = str(exc) if isinstance(exc, (TaskReadError, TimeoutError)) else "the task response is unreadable or incomplete"
+            raise TaskReadError(cause, detail, rows=list(rows.values())) from exc
+        if len({row["entity_id"] for row in page}) != len(page):
             raise ValueError("idle task read contains a repeated row")
-        rows.extend(page)
-        expected_total = total
-        if len(rows) == total:
-            return rows
+        rows.update((row["entity_id"], row) for row in page)
+    return list(rows.values())
 
 
 def _due_soon(value: object) -> bool:
@@ -252,17 +287,34 @@ def _movable(row: dict, owner: str) -> bool:
     return not (blocker and _has_blocker(blocker))
 
 
-def read_owned_state(owner: str, base: str, bearer: str) -> tuple[int, list[str], str]:
+def read_owned_state(owner: str, base: str, bearer: str,
+                     deadline: float | None = None) -> tuple[int, list[str], str]:
     """Everything the decision needs: all tasks, the movable ones, and what stays unknown.
 
     The reads share no snapshot: a task that changes state between two of them can be
     missed until the next stop.
     """
-    total = count_owned_tasks(owner, base, bearer)
-    if total == 0:
-        return total, [], ""
-    movable = [row["entity_id"] for row in query_owned_tasks(owner, base, bearer) if _movable(row, owner)]
-    listed = count_owned_tasks(owner, base, bearer, WORKING + OTHER)
+    if not _credentials_valid(base, bearer):
+        raise ValueError("address not allowed")
+    total = None
+    movable = []
+    def limited(read):
+        return _within_limit(deadline, read) if deadline is not None else read()
+
+    try:
+        total = limited(lambda: count_owned_tasks(owner, base, bearer))
+        if total == 0:
+            return total, [], ""
+        movable = [row["entity_id"] for row in limited(lambda: query_owned_tasks(owner, base, bearer))
+                   if _movable(row, owner)]
+        listed = limited(lambda: count_owned_tasks(owner, base, bearer, WORKING + OTHER))
+    except Exception as exc:
+        if isinstance(exc, TaskReadError):
+            raise TaskReadError(exc.cause, str(exc), total, movable) from exc
+        if isinstance(exc, TimeoutError):
+            raise TaskReadError("timeout", str(exc), total, movable) from exc
+        detail = str(exc) if "limit" in str(exc) else "the task response is unreadable or incomplete"
+        raise TaskReadError("unreadable", detail, total, movable) from exc
     unknown = "" if listed == total else (
         f"'{owner}' owns {total} tasks and {listed} of them have a status this gate knows; "
         "give the others a usual status, such as open, in_progress or done")
@@ -274,11 +326,28 @@ def _first_three(items: list[str]) -> str:
     return ", ".join(items[:3]) + (f" and {others} others" if others > 0 else "")
 
 
-def _block(reason: str) -> int:
+def _block(reason: str, notice: str | None = None) -> int:
     reason = "".join(c if c.isprintable() else " " for c in reason)  # an owner or a task ID can hold terminal codes
-    print(json.dumps({"decision": "block", "reason": reason}))
+    payload = {"decision": "block", "reason": reason}
+    if notice:
+        payload["systemMessage"] = notice
+    print(json.dumps(payload))
     sys.stderr.write(reason + "\n")
     return 2
+
+
+def _read_failure_notice(role: str, error: Exception) -> str:
+    cause = error.cause if isinstance(error, TaskReadError) else "timeout" if isinstance(error, TimeoutError) else "unreadable"
+    detail = str(error) if isinstance(error, (TaskReadError, TimeoutError)) else "the task response is unreadable or incomplete"
+    line = f"{datetime.now(timezone.utc).isoformat()}\t{role}\t{cause}\n"
+    try:
+        path = si.state_path("idle-stop-read-failures")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except (OSError, ValueError):
+        detail += "; the local failure log could not be written"
+    return "Idle stop gate: " + detail + ". Stop allowed because the task read failed."
 
 
 def _already_refused(session_id: str, role: str, owner: str, identifiers: list[str]) -> bool:
@@ -405,8 +474,17 @@ def main() -> int:
                     "Owned task state is unknown: task read could not be made "
                     "because Neotoma credentials are missing or malformed, or the address is not https."
                 )
-            total, movable, unknown = _within_limit(
-                deadline, lambda: read_owned_state(owner, base, bearer))
+            read_error = None
+            try:
+                total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
+            except (TaskReadError, TimeoutError) as exc:
+                read_error = exc
+                total = exc.total if isinstance(exc, TaskReadError) else None
+                movable = exc.movable if isinstance(exc, TaskReadError) else []
+                unknown = ""
+            if read_error and total is None:
+                print(json.dumps({"systemMessage": _read_failure_notice(role, read_error)}))
+                return 0
             if total == 0:
                 advice = ("That name is the task_owner in the role record: check it and correct it."
                           if task_owner else "That name comes from the role: set task_owner in the role record.")
@@ -420,9 +498,19 @@ def main() -> int:
                 _record_refusal(session_id, role, owner, identifiers)
                 reasons.append("Owned tasks in progress still need movement: " + _first_three(identifiers)
                                + ". Move them or record a blocker on each task before ending the turn.")
+            notice = None
             try:
+                if read_error:
+                    raise read_error
                 idle = _within_limit(deadline, lambda: _idle_candidates(
                     query_runnable_tasks(owner, base, bearer), owner))
+            except Exception as exc:  # noqa: BLE001 — preserve work found before a failed read
+                notice = _read_failure_notice(role, exc)
+                try:
+                    idle = _idle_candidates(exc.rows, owner) if isinstance(exc, TaskReadError) else []
+                except ValueError:
+                    idle = []
+            try:
                 path = si.state_path(session_id + "-idle-stop")
                 previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not path.is_symlink() else {}
                 idle_at = previous.get("idle_at") if isinstance(previous, dict) else None
@@ -439,12 +527,18 @@ def main() -> int:
                         "event_type": "idle_stop_refusal", "session_id": session_id,
                         "qualifying_tasks_count": len(idle),
                     }, log_tag="idle-stop", session_id=session_id)
-            except Exception:  # noqa: BLE001 — idle read and audit failures allow the stop
-                pass
-            return _block(" ".join(reasons)) if reasons else 0
+            except Exception:  # noqa: BLE001 — audit or receipt errors cannot hide found work
+                if idle:
+                    reasons.append("Runnable high-priority work needs dispatch: "
+                                   + ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3]))
+            if reasons:
+                return _block(" ".join(reasons), notice)
+            if notice:
+                print(json.dumps({"systemMessage": notice}))
+            return 0
         except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
             detail = str(exc)
-            limit = detail if "limit" in detail else "Neotoma is unreachable or the task response is unreadable or incomplete"
+            limit = detail if "limit" in detail else "the stop gate encountered an unexpected error"
             return _block(
                 "Owned task state is unknown: task read could not be made "
                 "because " + limit + "."
@@ -452,7 +546,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001 — role was found, so unknown stays closed
         return _block(
             "Owned task state is unknown: task read could not be made "
-            "because Neotoma is unreachable or the task response is unreadable or incomplete."
+            "because the stop gate encountered an unexpected error."
         )
 
 
