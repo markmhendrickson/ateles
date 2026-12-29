@@ -15,6 +15,15 @@ MADRID = ZoneInfo("Europe/Madrid")
 STATE_SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
 
 
+class RelativeStateFolder(ValueError):
+    """The configured state folder did not expand to an absolute path."""
+
+
+def _unix_ns(value: datetime) -> int:
+    delta = value.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
+
+
 def check(environ, now: datetime, notify) -> bool:
     day = now.astimezone(MADRID).date().isoformat()
     state = environ.get(STATE_SETTING, "").strip()
@@ -23,7 +32,10 @@ def check(environ, now: datetime, notify) -> bool:
         failure = f"run record unavailable: {STATE_SETTING} is missing"
     else:
         try:
-            directory = Path(state).expanduser().resolve()
+            directory = Path(state).expanduser()
+            if not directory.is_absolute():
+                raise RelativeStateFolder
+            directory = directory.resolve()
             record_path = directory / f"run-{day}.json"
             expected_marker = directory / f"delivery-{day}.marker"
             if not stat.S_ISREG(record_path.lstat().st_mode):
@@ -75,10 +87,12 @@ def check(environ, now: datetime, notify) -> bool:
                 else:
                     if not stat.S_ISREG(marker_stat.st_mode):
                         failure = "delivery marker is not a regular file"
-                    elif int(marker_stat.st_mtime) < int(started.timestamp()):
+                    elif marker_stat.st_mtime_ns < _unix_ns(started):
                         failure = "delivery marker is older than the run"
-                    elif int(marker_stat.st_mtime) > int(now.timestamp()):
+                    elif marker_stat.st_mtime_ns > _unix_ns(now):
                         failure = "delivery marker is from the future"
+        except RelativeStateFolder:
+            failure = f"run record unavailable: {STATE_SETTING} is not an absolute path"
         except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
             failure = "run record is missing or unreadable"
     if failure is None:

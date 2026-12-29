@@ -18,6 +18,10 @@ STATE_SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
 TIMEOUT_SECONDS = 480
 
 
+class RelativeStateFolder(ValueError):
+    """The configured state folder did not expand to an absolute path."""
+
+
 def _alert(notify, day: str, message: str, environ) -> None:
     state = environ.get(STATE_SETTING, "").strip()
     home = environ.get("HOME", os.environ.get("HOME", ""))
@@ -50,7 +54,10 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         _alert(notify, day, f"Daily report refused: {STATE_SETTING} is missing", environ)
         return False
     try:
-        directory = Path(state).expanduser().resolve()
+        directory = Path(state).expanduser()
+        if not directory.is_absolute():
+            raise RelativeStateFolder
+        directory = directory.resolve()
         marker = directory / f"delivery-{day}.marker"
         record_path = directory / f"run-{day}.json"
         directory.mkdir(parents=True, exist_ok=True)
@@ -61,6 +68,9 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
             json.dump(record, handle)
             handle.flush()
             os.fsync(handle.fileno())
+    except RelativeStateFolder:
+        _alert(notify, day, f"Daily report refused: {STATE_SETTING} is not an absolute path", environ)
+        return False
     except FileExistsError:
         _alert(notify, day, "Daily report refused: today's run record already exists", environ)
         return False

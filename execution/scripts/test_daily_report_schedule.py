@@ -136,7 +136,6 @@ def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
     (NOW, NOW, 0),
     (NOW.astimezone(timezone.utc), NOW.astimezone(timezone.utc), 0),
     (NOW - timedelta(microseconds=500000), NOW, -0.5),
-    (NOW.replace(microsecond=800000), NOW.replace(microsecond=800000), 0.2),
 ])
 def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset):
     marker = tmp_path / "delivery-2026-12-28.marker"
@@ -147,6 +146,61 @@ def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset)
         "exit_code": 0, "delivery_marker": str(marker)}))
     assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, NOW + timedelta(seconds=1),
                        lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
+
+
+@pytest.mark.parametrize("marker_offset, reason", [
+    (-600_000, "older than the run"), (-1, "older than the run"), (0, None),
+    (1_000_000, None), (1_000_001, "from the future"),
+])
+def test_delivery_marker_microsecond_boundaries(tmp_path, marker_offset, reason):
+    start = NOW.replace(microsecond=800000)
+    checked = start + timedelta(seconds=1)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    delta = start.astimezone(timezone.utc) - epoch
+    start_ns = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
+    marker = tmp_path / "delivery-2026-12-28.marker"
+    marker.touch()
+    marker_ns = start_ns + marker_offset * 1000
+    os.utime(marker, ns=(marker_ns, marker_ns))
+    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
+        "started_at": start.isoformat(), "ended_at": start.isoformat(),
+        "exit_code": 0, "delivery_marker": str(marker)}))
+    notices = []
+    result = check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, checked,
+                         lambda *args, **kwargs: notices.append(args[0]) or True)
+    assert result is (reason is None)
+    assert (notices == [] if reason is None else len(notices) == 1 and reason in notices[0])
+
+
+@pytest.mark.parametrize("state", ["state", "./state", "../state"])
+@pytest.mark.parametrize("job", [trigger, check])
+def test_relative_state_folder_refused_before_io(job, state, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    notices = []
+    calls = []
+    env = {"ATELES_DAILY_REPORT_STATE_DIR": state, "ATELES_DAILY_REPORT_COMMAND": "report"}
+    notify = lambda *args, **kwargs: notices.append((args[0], kwargs)) or True
+    result = (trigger.trigger(env, NOW, lambda *_args, **_kwargs: calls.append(1), notify)
+              if job is trigger else check.check(env, NOW, notify))
+    assert result is False and calls == [] and len(notices) == 1
+    assert "ATELES_DAILY_REPORT_STATE_DIR is not an absolute path" in notices[0][0]
+    assert notices[0][1]["dedupe_key"] == f"daily-report:{'trigger' if job is trigger else 'delivery'}:2026-12-28"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("job", [trigger, check])
+def test_home_state_folder_expands_to_absolute(job, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {"ATELES_DAILY_REPORT_STATE_DIR": "~/state", "ATELES_DAILY_REPORT_COMMAND": "report"}
+    notices = []
+    notify = lambda *args, **_kwargs: notices.append(args[0]) or True
+    if job is trigger:
+        assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+                               notify, end_clock=lambda: NOW) is True
+        assert (tmp_path / "state/run-2026-12-28.json").is_file()
+    else:
+        assert check.check(env, NOW, notify) is False
+        assert "run record unavailable: ATELES_DAILY_REPORT_STATE_DIR is not an absolute path" not in notices[0]
 
 
 def test_delivery_uses_madrid_day_at_utc_midnight(tmp_path):
