@@ -47,18 +47,18 @@ def _calendar_event(event_id: str, calendar_id: str | None = None) -> tuple[dict
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise OffSeriesError(f"calendar read failed: {type(exc).__name__}") from exc
         if result.returncode:
-            not_found = False
+            errors = []
             for output in (result.stdout, result.stderr):
                 try:
                     payload = json.loads(output)
                 except (TypeError, ValueError):
                     continue
-                error = payload.get("error") if isinstance(payload, dict) else None
-                if (isinstance(error, dict) and type(error.get("code")) is int
-                        and error["code"] == 404
-                        and error.get("status") == "NOT_FOUND"):
-                    not_found = True
-            if not_found:
+                if isinstance(payload, dict) and "error" in payload:
+                    errors.append(payload["error"])
+            if (len(errors) == 1 and isinstance(errors[0], dict)
+                    and type(errors[0].get("code")) is int
+                    and errors[0]["code"] == 404
+                    and errors[0].get("status") == "NOT_FOUND"):
                 continue
             raise OffSeriesError("calendar event read failed")
         try:

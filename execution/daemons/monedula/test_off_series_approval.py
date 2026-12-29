@@ -325,6 +325,36 @@ def test_unknown_calendar_read_refuses_before_approval(route, monkeypatch):
         assert neo.writes == 0
 
 
+@pytest.mark.parametrize("stdout, stderr", [
+    (json.dumps({"error": {"code": 404, "status": "NOT_FOUND"}}),
+     json.dumps({"error": {"code": 503, "status": "UNAVAILABLE"}})),
+    (json.dumps({"error": {"code": 503, "status": "UNAVAILABLE"}}),
+     json.dumps({"error": {"code": 404, "status": "NOT_FOUND"}})),
+])
+def test_conflicting_calendar_errors_refuse_before_approval(
+        route, monkeypatch, stdout, stderr):
+    _handler, neo = route
+    monkeypatch.setattr(off_series.shutil, "which", lambda name: "/bin/gws")
+    monkeypatch.setattr(monedula, "_gws_pages", lambda *a, **k: [
+        {"id": "first"}, {"id": "second"}
+    ])
+    monkeypatch.setattr(off_series, "_calendar_event", REAL_CALENDAR_EVENT)
+    reads = []
+
+    def get(cmd, **kwargs):
+        calendar_id = json.loads(cmd[-1])["calendarId"]
+        reads.append(calendar_id)
+        if calendar_id == "first":
+            return subprocess.CompletedProcess(cmd, 1, stdout, stderr)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(EVENT), "")
+
+    monkeypatch.setattr(off_series.subprocess, "run", get)
+    with pytest.raises(off_series.OffSeriesError, match="calendar event read failed"):
+        off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    assert reads == ["first"]
+    assert neo.writes == 0
+
+
 def test_same_event_on_two_calendars_is_ambiguous(route, monkeypatch):
     _handler, neo = route
     monkeypatch.setattr(off_series.shutil, "which", lambda name: "/bin/gws")
