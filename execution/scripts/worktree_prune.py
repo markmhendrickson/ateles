@@ -105,6 +105,7 @@ RUNS = ""
 LOCK = ""
 MANUAL_PROGRESS = None
 LAUNCH_DIR = ""
+LAUNCH_SCAN_UNREADABLE = False
 NEVER = []
 HOLD_PREFIXES = ()
 HOLD_UNTIL = None  # (y, m, d) or None. None with prefixes set means "hold indefinitely" (fails closed).
@@ -268,6 +269,7 @@ def configure(env=None, cli=None):
         LOCK, \
         MANUAL_PROGRESS, \
         LAUNCH_DIR, \
+        LAUNCH_SCAN_UNREADABLE, \
         NEVER, \
         HOLD_PREFIXES, \
         HOLD_UNTIL, \
@@ -335,6 +337,7 @@ def configure(env=None, cli=None):
         H, "Library", "LaunchAgents"
     )
     LAUNCH_DIR = _path_list(launch_dir, ENV_PREFIX + "LAUNCH_DIR")[0]
+    LAUNCH_SCAN_UNREADABLE = False
     for name, flag, default in (
         ("ALERT_GIB", "alert_gib", DEFAULT_ALERT_GIB),
         ("ALERT_REARM_GIB", "alert_rearm_gib", DEFAULT_ALERT_REARM_GIB),
@@ -521,7 +524,10 @@ def _named_paths(value):
     if value.startswith(("/", "~/")) and not any(c in value for c in "\n:;|&"):
         parts.append(value)
     try:
-        parts += [p for p in shlex.split(value) if p.startswith(("/", "~/"))]
+        for token in shlex.split(value):
+            path = token.split("=", 1)[-1] if "=" in token else token
+            if path.startswith(("/", "~/")):
+                parts.append(path)
     except ValueError:
         pass
     return [os.path.realpath(os.path.expanduser(p.rstrip(".,)]}"))) for p in parts]
@@ -529,7 +535,9 @@ def _named_paths(value):
 
 def read_launch_settings():
     """(readable, named paths, malformed text). Unreadable input cannot prove safety."""
+    global LAUNCH_SCAN_UNREADABLE
     named, malformed = set(), []
+    scan_unreadable = False
     try:
         files = [
             os.path.join(LAUNCH_DIR, n)
@@ -542,21 +550,61 @@ def read_launch_settings():
             try:
                 setting = plistlib.loads(raw)
             except (ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
-                malformed.append(raw.decode("utf-8", errors="replace"))
+                text = raw.decode("utf-8", errors="replace")
+                malformed.append(text)
+                named.update(_named_paths(text))
                 continue
             if not isinstance(setting, dict):
-                malformed.append(raw.decode("utf-8", errors="replace"))
+                text = raw.decode("utf-8", errors="replace")
+                malformed.append(text)
+                named.update(_named_paths(text))
                 continue
-            values = [setting.get("WorkingDirectory"), setting.get("Program")]
-            args = setting.get("ProgramArguments", [])
-            values.extend(args if isinstance(args, list) else [args])
-            env = setting.get("EnvironmentVariables", {})
-            values.extend(env.values() if isinstance(env, dict) else [env])
+            values = []
+            invalid = False
+            for field in ("WorkingDirectory", "Program", "StandardOutPath", "StandardErrorPath"):
+                if field in setting:
+                    value = setting[field]
+                    invalid |= not isinstance(value, str)
+                    values.append(value)
+
+            def collect_args(args):
+                nonlocal invalid
+                for arg in args:
+                    if isinstance(arg, str):
+                        values.append(arg)
+                    elif isinstance(arg, list):
+                        collect_args(arg)
+                    else:
+                        invalid = True
+
+            if "ProgramArguments" in setting:
+                args = setting["ProgramArguments"]
+                if isinstance(args, list):
+                    collect_args(args)
+                else:
+                    invalid = True
+            if "EnvironmentVariables" in setting:
+                env = setting["EnvironmentVariables"]
+                if isinstance(env, dict):
+                    for key, value in env.items():
+                        invalid |= not isinstance(key, str) or not isinstance(value, str)
+                        values.append(value)
+                else:
+                    invalid = True
             for value in values:
                 named.update(_named_paths(value))
+            if invalid:
+                scan_unreadable = True
+                text = raw.decode("utf-8", errors="replace")
+                malformed.append(text)
+                named.update(_named_paths(text))
     except OSError:
-        return False, set(), []
-    return True, named, malformed
+        scan_unreadable = True
+    was_unreadable = LAUNCH_SCAN_UNREADABLE
+    LAUNCH_SCAN_UNREADABLE |= scan_unreadable
+    if LAUNCH_SCAN_UNREADABLE and not was_unreadable and LOGF and not LOGF.closed:
+        log("WARN launch settings could not be read; keeping remaining worktrees and caches")
+    return not LAUNCH_SCAN_UNREADABLE, named, malformed
 
 
 def launch_setting_reason(wt, settings=None):
@@ -1676,7 +1724,10 @@ def build_alert_message(free_gb, severity, run=None):
     else:
         left = "Nothing is waiting for your decision."
     if run.get("launch_settings") == "unreadable":
-        left += " Every work folder was kept because launch settings could not be read."
+        left += (
+            " Pruning stopped when launch settings could not be read; remaining work folders "
+            "and caches were kept."
+        )
     if critical:
         step = (
             "Please free space today, or the Mac may start failing: open the list and remove what "
@@ -2081,8 +2132,6 @@ def _main(argv):
         )
 
     launch_settings = read_launch_settings()
-    if not launch_settings[0]:
-        log("WARN launch settings could not be read; keeping every worktree this run")
 
     mains = discover_mains()
     mainset = set(os.path.realpath(m) for m in mains)
@@ -2250,7 +2299,7 @@ def _main(argv):
                     + sum(x.get("strip_bytes", 0) for x in stripped),
                     "waiting": waiting,
                     "waiting_kb": waiting_kb,
-                    "launch_settings": "readable" if launch_settings[0] else "unreadable",
+                    "launch_settings": "unreadable" if LAUNCH_SCAN_UNREADABLE else "readable",
                 },
             )
         except Exception as ex:  # an alert problem must not hide the run's own result
@@ -2260,7 +2309,7 @@ def _main(argv):
         "ts": ts,
         "mode": mode,
         "status": status,
-        "launch_settings": "readable" if launch_settings[0] else "unreadable",
+        "launch_settings": "unreadable" if LAUNCH_SCAN_UNREADABLE else "readable",
         "discovered": len(entries),
         "removed": removed,
         "would_remove": len(eligible),
