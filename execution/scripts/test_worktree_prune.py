@@ -20,6 +20,7 @@ import inspect
 import io
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -59,6 +60,7 @@ CONFIG_NAMES = (
     "ALERT_REARM_GIB",
     "GIT_ENV",
     "LOGF",
+    "LAUNCH_DIR",
 )
 
 
@@ -101,6 +103,7 @@ def repo(tmp_path, monkeypatch):
     """A temp HOME holding a bare origin, a main clone with one pushed commit, and helpers."""
     home = tmp_path.resolve() / "home"
     home.mkdir()
+    (home / "Library" / "LaunchAgents").mkdir(parents=True)
     saved = {k: getattr(wp, k) for k in CONFIG_NAMES}
     saved_strip = dict(wp.STRIP)
     saved_daily = dict(wp.DAILY)
@@ -1496,6 +1499,270 @@ def test_daily_removes_a_merged_clean_worktree_and_nothing_else(repo):
     assert summ["removed"] == 1 and not os.path.exists(w)
     # the branch survives the worktree
     assert "b-merged" in sh("git", "branch", "--list", "b-merged", cwd=repo.main)
+
+
+def test_daily_keeps_a_detached_merged_worktree_named_by_launch_setting(repo):
+    named = repo.add_wt("launch-named")
+    sh("git", "checkout", "-q", "--detach", cwd=named)
+    age(named)
+    other = repo.add_wt("launch-other", node_modules=False)
+    setting = Path(repo.home) / "Library" / "LaunchAgents" / "watch.plist"
+    setting.write_text(
+        '<?xml version="1.0"?><plist version="1.0"><dict>'
+        '<key>ProgramArguments</key><array><string>/bin/sh</string>'
+        '<string>-c</string><string>python "' + named + '/job.py"</string>'
+        '</array></dict></plist>'
+    )
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 1
+    assert Path(named, "node_modules", "pkg").is_dir()
+    assert not os.path.exists(other)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
+
+
+def test_daily_unparseable_launch_setting_keeps_path_in_its_text(repo):
+    named = repo.add_wt("launch-malformed", node_modules=False)
+    other = repo.add_wt("launch-malformed-other", node_modules=False)
+    setting = Path(repo.home) / "Library" / "LaunchAgents" / "bad.plist"
+    setting.write_text("<broken>" + named + "/job.py")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 1
+    assert os.path.isdir(named) and not os.path.exists(other)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
+
+
+def test_launch_setting_bytes_cover_working_directory_program_and_environment(repo):
+    root = repo.add_wt("launch-fields", node_modules=False)
+    setting = Path(repo.home) / "Library" / "LaunchAgents" / "fields.plist"
+    setting.write_text(
+        '<?xml version="1.0"?><plist version="1.0"><dict>'
+        '<key>WorkingDirectory</key><string>' + root + '/work</string>'
+        '<key>Program</key><string>' + root + '/bin/run</string>'
+        '<key>EnvironmentVariables</key><dict><key>DATA</key>'
+        '<string>~/wt-launch-fields/data</string></dict></dict></plist>'
+    )
+    assert wp.launch_setting_reason(root) == "named-by-launch-setting"
+    assert wp.launch_setting_reason(root + "/work/child") == ""
+    assert wp.launch_setting_reason(repo.home + "/unrelated") == ""
+
+
+@pytest.mark.parametrize("suffix", [")", "."])
+def test_launch_setting_keeps_worktree_with_trailing_path_character(repo, suffix):
+    original = repo.add_wt("trailing-path-character", node_modules=False)
+    named = original + suffix
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    setting = Path(wp.LAUNCH_DIR) / "trailing.plist"
+    setting.write_bytes(plistlib.dumps({"WorkingDirectory": named}))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
+def test_launch_setting_keeps_both_path_and_comma_suffixed_worktree(repo):
+    named = repo.add_wt("prose-comma", node_modules=False)
+    comma_named = repo.add_wt("prose-comma,", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "prose.plist"
+    setting.write_bytes(plistlib.dumps({"ProgramArguments": ["See " + named + ", for details"]}))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+    assert wp.launch_setting_reason(comma_named) == "named-by-launch-setting"
+
+
+def test_launch_setting_does_not_name_unrelated_worktree(repo):
+    named = repo.add_wt("prose-named", node_modules=False)
+    unrelated = repo.add_wt("prose-unrelated", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "prose.plist"
+    setting.write_bytes(plistlib.dumps({"ProgramArguments": ["See " + named + ", for details"]}))
+
+    assert wp.launch_setting_reason(unrelated) == ""
+
+
+@pytest.mark.parametrize("form", ["text", "plist", "punctuation", "utf-16-le", "utf-16-be"])
+def test_launch_setting_contains_checkout_in_each_text_form(repo, form):
+    named = repo.add_wt("text-form", node_modules=False)
+    unrelated = repo.add_wt("text-form-unrelated", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "form.plist"
+    if form == "text":
+        setting.write_bytes(("Run " + named + "/job.py").encode("utf-8"))
+    elif form == "plist":
+        setting.write_bytes(plistlib.dumps({"ProgramArguments": [named + "/job.py"]}))
+    elif form in ("utf-16-le", "utf-16-be"):
+        setting.write_bytes(("Run " + named + "/job.py").encode(form))
+    else:
+        setting.write_bytes(("See " + named + ", for details.").encode("utf-8"))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+    assert wp.launch_setting_reason(unrelated) == ""
+
+
+def test_launch_setting_contains_path_inside_nested_quoted_command(repo):
+    original = repo.add_wt("nested-quoted", node_modules=False)
+    named = original + " with space"
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    setting = Path(wp.LAUNCH_DIR) / "quoted.plist"
+    setting.write_bytes(plistlib.dumps({
+        "ProgramArguments": ["/bin/sh", "-c", "sh -c 'run \"" + named + "/job.py\"'"],
+    }))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
+def test_launch_setting_contains_path_in_malformed_utf16(repo):
+    named = repo.add_wt("utf16-malformed", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "malformed.plist"
+    setting.write_bytes(("<broken>" + named + "/job.py").encode("utf-16-le") + b"\x00")
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
+def test_launch_setting_added_after_analysis_blocks_removal(repo):
+    root = repo.add_wt("launch-late", node_modules=False)
+    entry = wp.analyze(repo.entry(root), False)
+    assert entry["status"] == "ELIGIBLE"
+    setting = Path(repo.home) / "Library" / "LaunchAgents" / "late.plist"
+    setting.write_text(
+        '<?xml version="1.0"?><plist version="1.0"><dict>'
+        '<key>ProgramArguments</key><array><string>' + root + '/run.py</string>'
+        '</array></dict></plist>'
+    )
+    assert wp.final_check_and_remove(entry, True, True) == "named-by-launch-setting"
+    assert os.path.isdir(root)
+
+
+@pytest.mark.parametrize(
+    "argument,home_relative",
+    [
+        ('--file="{path}/job.py"', False),
+        ('--file="{path}/job.py"', True),
+        ('--file={path}/job.py', False),
+    ],
+)
+def test_daily_keeps_worktree_named_in_option_value(repo, argument, home_relative):
+    original = repo.add_wt("option", node_modules=False)
+    named = original + " with space"
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    repo.wts["option"] = named
+    age(named)
+    setting = Path(wp.LAUNCH_DIR) / "option.plist"
+    path = "~" + named[len(repo.home):] if home_relative else named
+    setting.write_bytes(
+        plistlib.dumps({"ProgramArguments": ["/bin/sh", "-c", argument.format(path=path)]})
+    )
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 0
+    assert os.path.isdir(named)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
+
+
+def test_daily_keeps_worktree_named_in_nested_option_argument(repo):
+    original = repo.add_wt("nested-option", node_modules=False)
+    named = original + " with space"
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    repo.wts["nested-option"] = named
+    age(named)
+    setting = Path(wp.LAUNCH_DIR) / "nested.plist"
+    setting.write_bytes(
+        plistlib.dumps({
+            "ProgramArguments": ["/bin/sh", ["-c", '--file="' + named + '/job.py"']],
+        })
+    )
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 0
+    assert os.path.isdir(named)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
+
+
+@pytest.mark.parametrize("field", [
+    "ProgramArguments", "WorkingDirectory", "Program", "StandardOutPath",
+    "StandardErrorPath", "EnvironmentVariables",
+])
+def test_launch_setting_contains_path_regardless_of_field_type(repo, field):
+    named = repo.add_wt("wrong-type-named", node_modules=False)
+    other = repo.add_wt("wrong-type-other", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "wrong-type.plist"
+    setting.write_bytes(plistlib.dumps({field: [7, named + "/job.py"]}))
+    readable, settings = wp.read_launch_settings()
+    assert readable and setting.read_bytes() in settings
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["launch_settings"] == "readable"
+    assert summ["removed"] == 1
+    assert os.path.isdir(named) and not os.path.isdir(other)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
+
+
+@pytest.mark.parametrize("failed_scan", [1, 2])
+def test_unreadable_launch_scan_latches_for_run_and_alert(repo, monkeypatch, failed_scan):
+    root = repo.add_wt("scan-latch")
+    original = wp.os.listdir
+    scans = 0
+
+    def fail_one_scan(path):
+        nonlocal scans
+        if os.fspath(path) == wp.LAUNCH_DIR:
+            scans += 1
+            if scans == failed_scan:
+                raise PermissionError("launch folder denied")
+        return original(path)
+
+    monkeypatch.setattr(wp.os, "listdir", fail_one_scan)
+    summ, sent = _alert_run(repo, monkeypatch, 10.0)
+    assert scans > 1
+    assert summ["removed"] == 0 and summ["stripped_worktrees"] == 0
+    assert summ["launch_settings"] == "unreadable"
+    assert os.path.isdir(root) and Path(root, "node_modules", "pkg").is_dir()
+    assert approval_by_path(repo)[root]["reason"] == "launch-settings-unreadable"
+    assert len(sent) == 1 and "launch settings could not be read" in sent[0][0]
+    if failed_scan == 2:
+        log_path = Path(wp.LOGDIR, datetime.date.today().isoformat() + ".log")
+        assert "launch settings could not be read" in log_path.read_text()
+
+
+def test_daily_unreadable_launch_folder_keeps_everything_and_reports_it(repo, monkeypatch):
+    first = repo.add_wt("launch-unreadable")
+    second = repo.add_wt("launch-unreadable-other", node_modules=False)
+    original_listdir = wp.os.listdir
+
+    def unreadable(path):
+        if os.fspath(path) == wp.LAUNCH_DIR:
+            raise PermissionError("launch folder denied")
+        return original_listdir(path)
+
+    monkeypatch.setattr(wp.os, "listdir", unreadable)
+    summ, sent = _alert_run(repo, monkeypatch, 10.0)
+    assert summ["status"] == "ok" and summ["removed"] == 0
+    assert summ["launch_settings"] == "unreadable"
+    assert os.path.isdir(first) and Path(first, "node_modules", "pkg").is_dir()
+    assert os.path.isdir(second)
+    assert all(
+        approval_by_path(repo)[w]["reason"] == "launch-settings-unreadable"
+        for w in (first, second)
+    )
+    log_path = Path(wp.LOGDIR, datetime.date.today().isoformat() + ".log")
+    assert "launch settings could not be read" in log_path.read_text()
+    assert len(sent) == 1 and "launch settings could not be read" in sent[0][0]
+
+
+def test_daily_unreadable_launch_file_keeps_everything_and_reports_it(repo, monkeypatch):
+    first = repo.add_wt("launch-file-unreadable")
+    second = repo.add_wt("launch-file-unreadable-other", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "unreadable.plist"
+    setting.write_text("setting")
+    original_open = open
+
+    def unreadable(path, *args, **kwargs):
+        if os.fspath(path) == str(setting):
+            raise PermissionError("launch file denied")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", unreadable)
+    summ, sent = _alert_run(repo, monkeypatch, 10.0)
+    assert summ["removed"] == 0 and summ["launch_settings"] == "unreadable"
+    assert os.path.isdir(first) and Path(first, "node_modules", "pkg").is_dir()
+    assert os.path.isdir(second)
+    assert all(
+        approval_by_path(repo)[w]["reason"] == "launch-settings-unreadable"
+        for w in (first, second)
+    )
+    assert len(sent) == 1 and "launch settings could not be read" in sent[0][0]
 
 
 def test_daily_dry_run_flag_deletes_nothing(repo):
