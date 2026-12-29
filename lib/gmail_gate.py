@@ -36,6 +36,7 @@ def _words(args):
     """Keep whole argv values, skipping options and their known values."""
     result = []
     uncertain = False
+    preview = False
     index = 0
     while index < len(args):
         value = args[index]
@@ -46,8 +47,13 @@ def _words(args):
         if value.startswith("-"):
             if value in ("--params", "--json", "--body", "--to", "--subject", "--id", "--fields",
                          "--format", "--page-size", "--page-token", "--user", "--account"):
+                if index + 1 >= len(args):
+                    uncertain = True
                 index += 2
-            elif "=" in value or value in ("--help", "--dry-run", "-h", "-v", "--verbose"):
+            elif value in ("--help", "--dry-run", "-h"):
+                preview = True
+                index += 1
+            elif "=" in value or value in ("-v", "--verbose"):
                 index += 1
             else:
                 uncertain = True
@@ -55,19 +61,18 @@ def _words(args):
             continue
         result.append(value)
         index += 1
-    return result, uncertain
+    return result, uncertain, preview
 
 
 def is_gated_call(args):
     """Conservative argv classifier; option ambiguity within Gmail is gated."""
-    words, uncertain = _words(args)
+    words, uncertain, preview = _words(args)
     if not words or words[0] != "gmail":
         if uncertain and "gmail" in args:
             return True
         return False
-    if "--help" in args or "-h" in args or "--dry-run" in args:
-        if not uncertain:
-            return False
+    if preview and not uncertain:
+        return False
     if uncertain:
         return True
     for call, _, _ in GATED_CALLS:

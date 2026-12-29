@@ -97,6 +97,17 @@ def test_denied_part_never_writes_pass(setup_gate):
     assert not gmail_gate.state_dir().exists()
 
 
+def test_one_script_two_calls_gets_one_execution(setup_gate, tmp_path):
+    env, record, _ = setup_gate
+    script = tmp_path / "two_calls.py"
+    script.write_text("import os,subprocess\nos.environ['ATELES_ALLOW_GMAIL_SEND']='1'\n"
+                      "for _ in range(2): subprocess.run(['gws','gmail','users','messages','send'])\n")
+    command = "ATELES_ALLOW_GMAIL_SEND=1 python3 " + str(script)
+    assert hook(PRE, env, command).returncode == 0
+    subprocess.run(["python3", str(script)], env=env, check=True)
+    assert len(record.read_text().splitlines()) == 1
+
+
 @pytest.mark.parametrize("launcher", ["python", "bash", "node"])
 def test_script_wrappers_use_same_gate(setup_gate, tmp_path, launcher):
     if launcher == "node" and not shutil.which("node"):
@@ -168,6 +179,7 @@ def test_classifier_and_passthrough(setup_gate):
     assert not gmail_gate.is_gated_call(["gmail", "users", "drafts", "create", "--body", "+send"])
     assert not gmail_gate.is_gated_call(SEND + ["--help"])
     assert not gmail_gate.is_gated_call(SEND + ["--dry-run"])
+    assert gmail_gate.is_gated_call(SEND + ["--body", "--help"])
     assert not gmail_gate.is_gated_call(["drive", "files", "list"])
     result = call(env, ["drive", "files", "list", "--return-seven"], input_text="same input\n")
     assert result.returncode == 7 and result.stdout == "fake-output\nsame input\n"
