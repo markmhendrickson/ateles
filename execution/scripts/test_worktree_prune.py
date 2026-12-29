@@ -1531,7 +1531,7 @@ def test_daily_unparseable_launch_setting_keeps_path_in_its_text(repo):
     assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
 
 
-def test_launch_setting_paths_cover_working_directory_program_and_environment(repo):
+def test_launch_setting_bytes_cover_working_directory_program_and_environment(repo):
     root = repo.add_wt("launch-fields", node_modules=False)
     setting = Path(repo.home) / "Library" / "LaunchAgents" / "fields.plist"
     setting.write_text(
@@ -1542,7 +1542,7 @@ def test_launch_setting_paths_cover_working_directory_program_and_environment(re
         '<string>~/wt-launch-fields/data</string></dict></dict></plist>'
     )
     assert wp.launch_setting_reason(root) == "named-by-launch-setting"
-    assert wp.launch_setting_reason(root + "/work/child") == "named-by-launch-setting"
+    assert wp.launch_setting_reason(root + "/work/child") == ""
     assert wp.launch_setting_reason(repo.home + "/unrelated") == ""
 
 
@@ -1576,6 +1576,44 @@ def test_launch_setting_does_not_name_unrelated_worktree(repo):
     assert wp.launch_setting_reason(unrelated) == ""
 
 
+@pytest.mark.parametrize("form", ["text", "plist", "punctuation", "utf16-le", "utf16-be"])
+def test_launch_setting_contains_checkout_in_each_text_form(repo, form):
+    named = repo.add_wt("text-form", node_modules=False)
+    unrelated = repo.add_wt("text-form-unrelated", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "form.plist"
+    if form == "text":
+        setting.write_bytes(("Run " + named + "/job.py").encode("utf-8"))
+    elif form == "plist":
+        setting.write_bytes(plistlib.dumps({"ProgramArguments": [named + "/job.py"]}))
+    elif form in ("utf16-le", "utf16-be"):
+        setting.write_bytes(("Run " + named + "/job.py").encode(form))
+    else:
+        setting.write_bytes(("See " + named + ", for details.").encode("utf-8"))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+    assert wp.launch_setting_reason(unrelated) == ""
+
+
+def test_launch_setting_contains_path_inside_nested_quoted_command(repo):
+    original = repo.add_wt("nested-quoted", node_modules=False)
+    named = original + " with space"
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    setting = Path(wp.LAUNCH_DIR) / "quoted.plist"
+    setting.write_bytes(plistlib.dumps({
+        "ProgramArguments": ["/bin/sh", "-c", "sh -c 'run \"" + named + "/job.py\"'"],
+    }))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
+def test_launch_setting_contains_path_in_malformed_utf16(repo):
+    named = repo.add_wt("utf16-malformed", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "malformed.plist"
+    setting.write_bytes(("<broken>" + named + "/job.py").encode("utf-16-le") + b"\x00")
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
 def test_launch_setting_added_after_analysis_blocks_removal(repo):
     root = repo.add_wt("launch-late", node_modules=False)
     entry = wp.analyze(repo.entry(root), False)
@@ -1606,8 +1644,6 @@ def test_daily_keeps_worktree_named_in_option_value(repo, argument, home_relativ
     age(named)
     setting = Path(wp.LAUNCH_DIR) / "option.plist"
     path = "~" + named[len(repo.home):] if home_relative else named
-    if argument == '--file={path}/job.py':
-        path = path.replace(" ", "\\ ")
     setting.write_bytes(
         plistlib.dumps({"ProgramArguments": ["/bin/sh", "-c", argument.format(path=path)]})
     )
@@ -1635,33 +1671,22 @@ def test_daily_keeps_worktree_named_in_nested_option_argument(repo):
     assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
 
 
-@pytest.mark.parametrize(
-    "field,bad",
-    [
-        ("ProgramArguments", ["/bin/sh", 7]),
-        ("WorkingDirectory", 7),
-        ("Program", 7),
-        ("StandardOutPath", 7),
-        ("StandardErrorPath", 7),
-        ("EnvironmentVariables", {"DATA": 7}),
-    ],
-)
-def test_wrong_typed_launch_field_keeps_every_worktree(repo, field, bad):
+@pytest.mark.parametrize("field", [
+    "ProgramArguments", "WorkingDirectory", "Program", "StandardOutPath",
+    "StandardErrorPath", "EnvironmentVariables",
+])
+def test_launch_setting_contains_path_regardless_of_field_type(repo, field):
     named = repo.add_wt("wrong-type-named", node_modules=False)
     other = repo.add_wt("wrong-type-other", node_modules=False)
     setting = Path(wp.LAUNCH_DIR) / "wrong-type.plist"
-    valid_field = "StandardErrorPath" if field == "StandardOutPath" else "StandardOutPath"
-    setting.write_bytes(plistlib.dumps({field: bad, valid_field: named + "/job.py"}))
-    readable, paths, raw = wp.read_launch_settings()
-    assert not readable and os.path.realpath(named + "/job.py") in paths and raw
+    setting.write_bytes(plistlib.dumps({field: [7, named + "/job.py"]}))
+    readable, settings = wp.read_launch_settings()
+    assert readable and setting.read_bytes() in settings
     code, summ = run_main(repo, "--daily", "--apply")
-    assert code == 0 and summ["launch_settings"] == "unreadable"
-    assert summ["removed"] == 0
-    assert os.path.isdir(named) and os.path.isdir(other)
-    assert all(
-        approval_by_path(repo)[w]["reason"] == "launch-settings-unreadable"
-        for w in (named, other)
-    )
+    assert code == 0 and summ["launch_settings"] == "readable"
+    assert summ["removed"] == 1
+    assert os.path.isdir(named) and not os.path.isdir(other)
+    assert approval_by_path(repo)[named]["reason"] == "named-by-launch-setting"
 
 
 @pytest.mark.parametrize("failed_scan", [1, 2])
@@ -1713,6 +1738,30 @@ def test_daily_unreadable_launch_folder_keeps_everything_and_reports_it(repo, mo
     )
     log_path = Path(wp.LOGDIR, datetime.date.today().isoformat() + ".log")
     assert "launch settings could not be read" in log_path.read_text()
+    assert len(sent) == 1 and "launch settings could not be read" in sent[0][0]
+
+
+def test_daily_unreadable_launch_file_keeps_everything_and_reports_it(repo, monkeypatch):
+    first = repo.add_wt("launch-file-unreadable")
+    second = repo.add_wt("launch-file-unreadable-other", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "unreadable.plist"
+    setting.write_text("setting")
+    original_open = open
+
+    def unreadable(path, *args, **kwargs):
+        if os.fspath(path) == str(setting):
+            raise PermissionError("launch file denied")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", unreadable)
+    summ, sent = _alert_run(repo, monkeypatch, 10.0)
+    assert summ["removed"] == 0 and summ["launch_settings"] == "unreadable"
+    assert os.path.isdir(first) and Path(first, "node_modules", "pkg").is_dir()
+    assert os.path.isdir(second)
+    assert all(
+        approval_by_path(repo)[w]["reason"] == "launch-settings-unreadable"
+        for w in (first, second)
+    )
     assert len(sent) == 1 and "launch settings could not be read" in sent[0][0]
 
 

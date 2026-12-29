@@ -70,9 +70,7 @@ import filecmp
 import fcntl
 import json
 import os
-import plistlib
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -80,7 +78,6 @@ import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from xml.parsers.expat import ExpatError
 
 ENV_PREFIX = "ATELES_WORKTREE_PRUNE_"
 DEFAULT_FRESH_HOURS = 24
@@ -512,37 +509,10 @@ def in_use(wt, cwds):
     return any(c == w or c.startswith(w + "/") for c in cwds for w in (wt, rw))
 
 
-_PATH_IN_TEXT = re.compile(r"(?<![\w.-])(?:~/|/)[^\s\"'<>;|&:]+")
-
-
-def _named_paths(value):
-    """Absolute and home-relative paths in a launch setting value, including shell commands."""
-    if not isinstance(value, str):
-        return []
-    value = re.sub(r"\$(?:\{HOME\}|HOME)/", H + "/", value)
-    parts = _PATH_IN_TEXT.findall(value)
-    if value.startswith(("/", "~/")) and not any(c in value for c in "\n:;|&"):
-        parts.append(value)
-    try:
-        for token in shlex.split(value):
-            path = token.split("=", 1)[-1] if "=" in token else token
-            if path.startswith(("/", "~/")):
-                parts.append(path)
-    except ValueError:
-        pass
-    named = []
-    for path in parts:
-        named.append(os.path.realpath(os.path.expanduser(path)))
-        trimmed = path.rstrip(".,)]}")
-        if trimmed != path:
-            named.append(os.path.realpath(os.path.expanduser(trimmed)))
-    return named
-
-
 def read_launch_settings():
-    """(readable, named paths, malformed text). Unreadable input cannot prove safety."""
+    """(readable, setting bytes). Unreadable input cannot prove safety."""
     global LAUNCH_SCAN_UNREADABLE
-    named, malformed = set(), []
+    settings = []
     scan_unreadable = False
     try:
         files = [
@@ -552,83 +522,32 @@ def read_launch_settings():
         ]
         for path in files:
             with open(path, "rb") as f:
-                raw = f.read()
-            try:
-                setting = plistlib.loads(raw)
-            except (ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
-                text = raw.decode("utf-8", errors="replace")
-                malformed.append(text)
-                named.update(_named_paths(text))
-                continue
-            if not isinstance(setting, dict):
-                text = raw.decode("utf-8", errors="replace")
-                malformed.append(text)
-                named.update(_named_paths(text))
-                continue
-            values = []
-            invalid = False
-            for field in ("WorkingDirectory", "Program", "StandardOutPath", "StandardErrorPath"):
-                if field in setting:
-                    value = setting[field]
-                    invalid |= not isinstance(value, str)
-                    values.append(value)
-
-            def collect_args(args):
-                nonlocal invalid
-                for arg in args:
-                    if isinstance(arg, str):
-                        values.append(arg)
-                    elif isinstance(arg, list):
-                        collect_args(arg)
-                    else:
-                        invalid = True
-
-            if "ProgramArguments" in setting:
-                args = setting["ProgramArguments"]
-                if isinstance(args, list):
-                    collect_args(args)
-                else:
-                    invalid = True
-            if "EnvironmentVariables" in setting:
-                env = setting["EnvironmentVariables"]
-                if isinstance(env, dict):
-                    for key, value in env.items():
-                        invalid |= not isinstance(key, str) or not isinstance(value, str)
-                        values.append(value)
-                else:
-                    invalid = True
-            for value in values:
-                named.update(_named_paths(value))
-            if invalid:
-                scan_unreadable = True
-                text = raw.decode("utf-8", errors="replace")
-                malformed.append(text)
-                named.update(_named_paths(text))
+                settings.append(f.read())
     except OSError:
         scan_unreadable = True
     was_unreadable = LAUNCH_SCAN_UNREADABLE
     LAUNCH_SCAN_UNREADABLE |= scan_unreadable
     if LAUNCH_SCAN_UNREADABLE and not was_unreadable and LOGF and not LOGF.closed:
         log("WARN launch settings could not be read; keeping remaining worktrees and caches")
-    return not LAUNCH_SCAN_UNREADABLE, named, malformed
+    return not LAUNCH_SCAN_UNREADABLE, settings
 
 
 def launch_setting_reason(wt, settings=None):
-    readable, named, malformed = (
+    readable, setting_bytes = (
         settings if settings is not None else read_launch_settings()
     )
     if not readable:
         return "launch-settings-unreadable"
-    root = os.path.realpath(wt)
-    if any(os.path.commonpath((root, p)) in (root, p) for p in named):
-        return "named-by-launch-setting"
-    raw_roots = (
-        wt,
-        root,
-        "~" + root[len(H):] if root.startswith(H + os.sep) else root,
-    )
-    if any(any(r in text for r in raw_roots) for text in malformed):
-        return "named-by-launch-setting"
+    absolute = os.path.abspath(wt)
+    real = os.path.realpath(wt)
+    paths = {absolute, real}
+    paths.update("~" + path[len(H):] for path in (absolute, real) if path.startswith(H + os.sep))
+    encodings = ("utf-8", "utf-16-le", "utf-16-be")
+    for raw in setting_bytes:
+        if any(path.encode(encoding) in raw for path in paths for encoding in encodings):
+            return "named-by-launch-setting"
+        if any(path in raw.decode(encoding, errors="replace") for path in paths for encoding in encodings):
+            return "named-by-launch-setting"
     return ""
 
 
