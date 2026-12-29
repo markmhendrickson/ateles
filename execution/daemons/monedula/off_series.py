@@ -137,25 +137,21 @@ def raise_named_approval(profile_id: str, event_id: str) -> tuple[str, str]:
             raise OffSeriesError(f"approval {blocked} already blocks this payee and date")
         # A paid session remains paid even if somebody later edits its
         # approval status. The existing journal is the effect record.
-        from zoneinfo import ZoneInfo
         for prior_key, prior in payment_journal.load(path)["sessions"].items():
             if (not prior_key.startswith(f"{handler.name}:")
                     or not isinstance(prior, dict)
                     or prior.get("state") != payment_journal.SESSION_SETTLED):
                 continue
-            ended = prior.get("ended_at")
-            if not isinstance(ended, (int, float)) or isinstance(ended, bool):
-                raise OffSeriesError("settled session has an unknown date")
             try:
-                prior_date = datetime.fromtimestamp(
-                    ended, ZoneInfo(monedula.MADRID_TZ)
-                ).date()
-            except (OverflowError, OSError, ValueError) as exc:
+                prior_date = payment_journal.off_series_session_date(prior)
+            except payment_journal.JournalError as exc:
                 raise OffSeriesError("settled session has an unknown date") from exc
-            if prior_date.isoformat() == session_date:
+            if prior_date == session_date:
                 raise OffSeriesError(f"paid session {prior_key} already blocks this date")
         key = payment_journal.session_key(handler.name, event_id)
-        payment_journal.note_off_series(path, key, calendar_id, ended_at=ended_at)
+        payment_journal.note_off_series(
+            path, key, calendar_id, ended_at=ended_at, session_date=session_date
+        )
         payment_approval.raise_request(item)
         entity = payment_approval.find_entity(item.obligation)
         if entity is None:

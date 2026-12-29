@@ -170,6 +170,75 @@ def test_paid_journal_still_blocks_if_approval_was_later_rejected(route, monkeyp
     assert neo.writes == 1
 
 
+@pytest.mark.parametrize("status, message", [
+    ("rejected", "paid session synthetic"),
+    ("awaiting_operator", "approval ent_0 already blocks"),
+    ("approved", "approval ent_0 already blocks"),
+])
+def test_overnight_session_blocks_second_approval(route, monkeypatch, status, message):
+    handler, neo = route
+    overnight = {**EVENT,
+                 "start": {"dateTime": "2026-12-27T23:30:00+01:00"},
+                 "end": {"dateTime": "2026-12-28T00:30:00+01:00"}}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (overnight, "primary"))
+    off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    path = consent_email.journal_path()
+    key = payment_journal.session_key(handler.name, EVENT["id"])
+    assert payment_journal.load(path)["sessions"][key]["session_date"] == "2026-12-27"
+    payment_journal.set_session_state(path, key, payment_journal.SESSION_SETTLED)
+    neo.only["status"] = status
+    second = {**overnight, "id": "synthetic-second-event"}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (second, "primary"))
+    with pytest.raises(off_series.OffSeriesError, match=message):
+        off_series.raise_named_approval("ent_synthetic_profile", second["id"])
+    assert neo.writes == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"end": {"dateTime": "2026-12-28T11:30:00+01:00"}},
+    {"start": {"dateTime": "2026-12-27T23:30:00+01:00"}},
+])
+def test_changed_event_refuses_repeat_without_altering_journal(route, monkeypatch, change):
+    _handler, neo = route
+    off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    path = consent_email.journal_path()
+    before = payment_journal.load(path)["sessions"].copy()
+    changed = {**EVENT, **change}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (changed, "primary"))
+    neo.only["status"] = "rejected"
+    with pytest.raises(payment_journal.JournalError, match="off-series session conflicts"):
+        off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    assert payment_journal.load(path)["sessions"] == before
+    assert neo.writes == 1
+
+
+def test_legacy_settled_session_uses_derived_end_date(route, monkeypatch):
+    handler, neo = route
+    overnight = {**EVENT,
+                 "start": {"dateTime": "2026-12-27T23:30:00+01:00"},
+                 "end": {"dateTime": "2026-12-28T00:30:00+01:00"}}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (overnight, "primary"))
+    off_series.raise_named_approval("ent_synthetic_profile", EVENT["id"])
+    path = consent_email.journal_path()
+    key = payment_journal.session_key(handler.name, EVENT["id"])
+    data = payment_journal.load(path)
+    del data["sessions"][key]["session_date"]
+    payment_journal._write(path, data)
+    assert payment_journal.off_series_session_date(data["sessions"][key]) == "2026-12-28"
+    payment_journal.set_session_state(path, key, payment_journal.SESSION_SETTLED)
+    neo.only["status"] = "rejected"
+    second = {**EVENT, "id": "synthetic-second-event"}
+    monkeypatch.setattr(off_series, "_calendar_event",
+                        lambda eid, calendar_id=None: (second, "primary"))
+    with pytest.raises(off_series.OffSeriesError, match="paid session synthetic"):
+        off_series.raise_named_approval("ent_synthetic_profile", second["id"])
+    assert neo.writes == 1
+
+
 @pytest.mark.parametrize("change, message", [
     ({"summary": "Different lesson"}, "does not match"),
     ({"status": "cancelled"}, "not confirmed"),

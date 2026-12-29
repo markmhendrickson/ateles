@@ -48,7 +48,7 @@ import stat
 import tempfile
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -913,8 +913,9 @@ def record_outcome(path: Path, obligation: str, status: str) -> None:
 # The entry persists until the session is resolved, so a tick that cannot see
 # the session (Neotoma timeout, event out of the lookback window, restart,
 # midnight) neither loses it nor raises it a second time. Only the handler
-# name, event id and the event's end time (epoch seconds, used to size the
-# next calendar lookback) are stored: no titles, payees or amounts.
+# name, event id, approval session date and the event's end time (epoch
+# seconds, used to size the next calendar lookback) are stored: no titles,
+# payees or amounts.
 
 SESSION_PENDING = "pending"
 # Terminal states: the session is never raised again.
@@ -992,20 +993,51 @@ def note_pending(path: Path, key: str, *, ended_at: float | None = None) -> None
         raise JournalError("pending session did not persist")
 
 
-def note_off_series(path: Path, key: str, calendar_id: str, *, ended_at: float) -> None:
+def off_series_session_date(entry: dict[str, Any]) -> str:
+    """Return the recorded approval date, deriving it for legacy entries."""
+    stored = entry.get("session_date")
+    if "session_date" in entry:
+        if not isinstance(stored, str):
+            raise JournalError("off-series session has an unknown date")
+        try:
+            if date.fromisoformat(stored).isoformat() != stored:
+                raise ValueError("noncanonical date")
+        except ValueError as exc:
+            raise JournalError("off-series session has an unknown date") from exc
+        return stored
+    ended = entry.get("ended_at")
+    if not isinstance(ended, (int, float)) or isinstance(ended, bool):
+        raise JournalError("off-series session has an unknown date")
+    try:
+        from consent_email import event_session_date
+
+        end_time = datetime.fromtimestamp(ended, timezone.utc).isoformat()
+        derived = event_session_date({"event": {"start": {"dateTime": end_time}}})
+    except (OverflowError, OSError, ValueError) as exc:
+        raise JournalError("off-series session has an unknown date") from exc
+    if not derived:
+        raise JournalError("off-series session has an unknown date")
+    return derived
+
+
+def note_off_series(path: Path, key: str, calendar_id: str, *,
+                    ended_at: float, session_date: str) -> None:
     """Keep a named event visible to ticks after its normal calendar window."""
     data = load(path)
     existing = data["sessions"].get(key)
     if existing is not None:
         if (not isinstance(existing, dict)
                 or existing.get("state") != SESSION_PENDING
-                or existing.get("off_series_calendar_id") != calendar_id):
+                or existing.get("off_series_calendar_id") != calendar_id
+                or existing.get("ended_at") != ended_at
+                or off_series_session_date(existing) != session_date):
             raise JournalError("off-series session conflicts with existing journal state")
         return
     data["sessions"][key] = {
         "state": SESSION_PENDING,
         "first_seen": time.time(),
         "ended_at": ended_at,
+        "session_date": session_date,
         "off_series_calendar_id": calendar_id,
     }
     _write(path, data)
