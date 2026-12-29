@@ -323,6 +323,63 @@ def find_record(payment_key: str) -> dict | None:
     return None if entity is None else _snapshot(entity)
 
 
+def blocking_same_payee_day(handler: str, session_date: str) -> str | None:
+    """Return a blocker for this profile's payee after a complete paged read.
+
+    A handler names one payment profile. Treat an old display-name change as
+    the same payee rather than risk a second payment under a renamed profile.
+    """
+    page_size = 100
+    offset = 0
+    total = None
+    seen: set[str] = set()
+    blocker: str | None = None
+    while True:
+        data = _request("POST", "/entities/query", {
+            "entity_type": ENTITY_TYPE,
+            "snapshot_filters": {
+                "handler": {"op": "eq", "value": handler},
+                "session_date": {"op": "eq", "value": session_date},
+            },
+            "limit": page_size,
+            "offset": offset,
+            "include_snapshots": True,
+        })
+        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+            raise ApprovalError("same-payee approval listing is unreadable")
+        count = data.get("total")
+        rows = data["entities"]
+        if (type(count) is not int or count < 0 or
+                (total is not None and count != total) or
+                offset + len(rows) > count):
+            raise ApprovalError("same-payee approval listing is incomplete")
+        total = count
+        if "has_more" in data and data["has_more"] is not (offset + len(rows) < total):
+            raise ApprovalError("same-payee approval listing has inconsistent paging")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ApprovalError("same-payee approval listing has a malformed row")
+            entity_id = row.get("entity_id")
+            snap = _snapshot(row)
+            if (not isinstance(entity_id, str) or not entity_id or
+                    entity_id in seen or snap.get("handler") != handler or
+                    snap.get("session_date") != session_date or
+                    not isinstance(snap.get("payee_display_name"), str) or
+                    snap.get("status") not in {
+                        STATUS_AWAITING, STATUS_APPROVED, STATUS_REJECTED, "paid"
+                    }):
+                raise ApprovalError("same-payee approval listing has a malformed row")
+            seen.add(entity_id)
+            if blocker is None and snap["status"] in {
+                    STATUS_AWAITING, STATUS_APPROVED, "paid"}:
+                blocker = entity_id
+        offset += len(rows)
+        if offset == total:
+            return blocker
+        if not rows or offset > 10000:
+            raise ApprovalError("same-payee approval listing is incomplete")
+
+
 def approver_identity() -> tuple[str, str] | None:
     """The configured resolver (sub, JKT), or None when either is unset or the
     thumbprint is not an RFC 7638 SHA-256 value."""
