@@ -20,6 +20,9 @@ SEND = "s" + "end"  # avoid a literal `send` token adjacent to a gws invocation
 OVR = "ATELES_ALLOW_GMAIL_SEND=1"
 
 BLOCK = [
+    ("override decimal", f"ATELES_ALLOW_GMAIL_SEND=1.5 {U} messages {SEND}"),
+    ("override suffix", f"ATELES_ALLOW_GMAIL_SEND=1-x {U} messages {SEND}"),
+    ("override slash", f"ATELES_ALLOW_GMAIL_SEND=1/x {U} messages {SEND}"),
     ("drafts update", f"{U} drafts update --params x --json y"),
     ("drafts send", f"{U} drafts {SEND} --params x"),
     ("drafts delete", f"{U} drafts delete --params x"),

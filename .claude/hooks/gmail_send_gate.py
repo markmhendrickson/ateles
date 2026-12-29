@@ -112,7 +112,7 @@ NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
 OVERRIDE_PREFIX = re.compile(
-    rf"^(?:(?:\(|then\b|time\b|[A-Za-z_]\w*=\S+)\s*)*(?:env\s+)?{OVERRIDE_ENV}=1\b"
+    rf"^(?:(?:\(|then\b|time\b|[A-Za-z_]\w*=\S+)\s*)*(?:env\s+)?{OVERRIDE_ENV}=1(?=\s|$)"
 )
 
 
@@ -367,9 +367,11 @@ def main() -> int:
         normalized = " ".join(segment.split())
         if OVERRIDE_PREFIX.match(normalized):
             try:
+                actions = [label for words, label, _ in GATED_CALLS if _end(normalized, words)]
                 write_pass(payload.get("session_id"),
                            background=bool((payload.get("tool_input") or {}).get("run_in_background"))
-                           or _is_background(segment), tool_use_id=payload.get("tool_use_id"))
+                           or _is_background(segment), tool_use_id=payload.get("tool_use_id"),
+                           actions=actions)
             except Exception as exc:  # noqa: BLE001 — PreToolUse remains fail-open
                 log(f"approval could not be recorded: {exc}")
     return 0
