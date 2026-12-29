@@ -59,20 +59,19 @@ one script. A script that is the same as on the repository's main branch is revi
 count. One that was changed or only added since does.
 
 Shell names are not followed. Every existing folder that the command mentions is a place where a
-script it names can be, including the start of a disk or share. The word `/` alone is excluded,
-because it is often a division sign. Behind a name or a substitution only the rest of the path is
-looked up; when a word starts with a shell name, that rest is also looked up from `/`. So a script
-of the same name in another folder of the command can count too.
+script it names can be, and so is the start of the disk. Behind a name or a substitution only the
+rest of the path is looked up. So a script of the same name in another folder of the command can
+count too.
 
-Not seen: a path that holds a glob, or a name inside the file name; a path written from the start
-of a disk without that start or a leading shell name; a folder that only a substitution or an
-earlier command knows; a path with `;`, `|` or `&&` in it; a script found by its name alone through PATH; a script that starts
+Not seen: a path that holds a glob, or a name inside the file name; a folder that only a substitution
+or an earlier command knows; a path with `;`, `|` or `&&` in it; a script found by its name alone through PATH; a script that starts
 another one or puts its call together from parts; a script the same command writes first; a file with
 another ending than a script's, and a file over 1 MB.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
 own bug).
 """
+import functools
 import json
 import os
 import re
@@ -172,7 +171,6 @@ MOVE = re.compile(r"(?<![\w-])(?:cd|pushd|popd)\b")
 QUOTE_OR_ESCAPE = re.compile(r""""((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)""")
 ESCAPE_IN_QUOTES = re.compile(r"""\\([$`"\\])""")
 UNKNOWN_START = re.compile(r"^(?:.*\$(?:\{\w+\}|\w+))?(?:\.{0,2}/)*", re.DOTALL)
-START_NAME = re.compile(r"^\$(?:\{\w+\}|\w+)(?=/)")
 
 SCRIPT_ENDINGS = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl")
 SCRIPT_LIMIT = 1024 * 1024
@@ -315,12 +313,24 @@ def _is_mail_script(path: str) -> bool:
 
 def _candidates(text: str) -> set:
     """What the words of a text can mean as a path: as written, with the names of the environment filled in,
-    the part behind an unknown name, and the part after a leading name rooted at `/`."""
+    and only the part behind the last name, `/` or `../` it starts with, because the folder before it is not known."""
     words = {_bare(word) for form in WORD_FORMS for word in form.findall(text)}
-    words.discard("/")
     words |= {os.path.expandvars(word) for word in words if "$" in word}
-    rooted = {word[match.end():] for word in words if (match := START_NAME.match(word))}
-    return {os.path.expanduser(word) for word in words} | {UNKNOWN_START.sub("", word) for word in words} | rooted
+    return {os.path.expanduser(word) for word in words} | {UNKNOWN_START.sub("", word) for word in words}
+
+
+@functools.lru_cache(maxsize=None)
+def _is_empty(folder: str) -> bool:
+    try:
+        return not os.listdir(folder)
+    except OSError:
+        return False
+
+
+def _can_exist(path: str) -> bool:
+    """Not below a top folder that holds nothing: a lookup there can be slow, as under `/home` on a Mac."""
+    top, _, rest = path.lstrip("/").partition("/")
+    return not rest or not _is_empty(f"/{top}")
 
 
 class _Scripts:
@@ -331,13 +341,16 @@ class _Scripts:
         if first and "OLDPWD" not in command and len(MOVE.findall(command)) == 1:
             # the rest of the command runs there
             folder = os.path.join(cwd, os.path.expanduser(_bare(first[1])))
-            cwd = folder if os.path.isdir(folder) else cwd
+            cwd = folder if _can_exist(folder) and os.path.isdir(folder) else cwd
         self.places, seen = [os.path.abspath(cwd)], {os.path.realpath(cwd)}
+        if os.path.realpath("/") not in seen:
+            self.places.append("/")
+            seen.add(os.path.realpath("/"))
         words = _candidates(command)
         for place in self.places:  # grows on the way: a folder can be named from another one
             for word in words:
                 folder = os.path.normpath(os.path.join(place, word))
-                if os.path.isdir(folder) and (real := os.path.realpath(folder)) not in seen:
+                if _can_exist(folder) and os.path.isdir(folder) and (real := os.path.realpath(folder)) not in seen:
                     seen.add(real)
                     self.places.append(folder)
         self.known = {}
@@ -348,7 +361,7 @@ class _Scripts:
             for place in self.places:
                 path = os.path.normpath(os.path.join(place, word))
                 if path not in self.known:
-                    self.known[path] = _is_mail_script(path)
+                    self.known[path] = _can_exist(path) and _is_mail_script(path)
                 if self.known[path]:
                     found.add(path)
         return sorted(found)

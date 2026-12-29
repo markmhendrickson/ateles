@@ -330,7 +330,7 @@ def test_the_home_folder_is_known(box, monkeypatch):
 def test_only_the_folders_a_command_can_mean_are_places(box, monkeypatch):
     monkeypatch.setenv("HOME", str(box))
     assert _label("cd ~/it\\'s && python3 mail.py", box) is None  # there is none, and the command is not here any more
-    assert gate._Scripts("echo $((6 / 2)) 'in out'", str(box)).places == [str(box), str(box / "in out")]
+    assert gate._Scripts("echo $((6 / 2)) 'in out'", str(box)).places == [str(box), "/", str(box / "in out")]
 
 
 def test_named_script_on_mountpoint_needs_override(box, monkeypatch):
@@ -342,8 +342,51 @@ def test_named_script_on_mountpoint_needs_override(box, monkeypatch):
 def test_name_at_disk_start_finds_script(box):
     suffix = str(box).lstrip("/")
     for command in (f"T=/; python3 $T/{suffix}/mail.py",
-                    f"T=/; U=$T; python3 $U/{suffix}/mail.py"):
+                    f"T=/; U=$T; python3 $U/{suffix}/mail.py",
+                    f"echo x; cd / && python3 {suffix}/mail.py",
+                    f"echo x; pushd / && python3 {suffix}/mail.py",
+                    f'echo x; cd "/" && python3 {suffix}/mail.py',
+                    f"echo x; [ -d / ] && python3 {suffix}/mail.py",
+                    f"echo x; env -C / python3 {suffix}/mail.py",
+                    f"T=/; cd $T; python3 {suffix}/mail.py",
+                    f"T=/; python3 ${{T}}{suffix}/mail.py",
+                    f"T=/; U=${{T}}{suffix}; python3 $U/mail.py",
+                    f"python3 $NOPE$NOPE/{suffix}/mail.py"):
         assert _label(command, box.parent) == "mail script", command
+
+
+def test_nothing_is_looked_up_below_an_empty_top_folder(monkeypatch):
+    checked = {"file": [], "dir": []}
+    isfile = gate.os.path.isfile
+    isdir = gate.os.path.isdir
+    original_listdir = os.listdir
+
+    def record_file(path):
+        checked["file"].append(path)
+        return isfile(path)
+
+    def record_dir(path):
+        checked["dir"].append(path)
+        return isdir(path)
+
+    def listdir(path):
+        if path == "/home":
+            return []
+        if path == "/tmp":
+            return ["something"]
+        return original_listdir(path)
+
+    monkeypatch.setattr(gate.os, "listdir", listdir)
+    monkeypatch.setattr(gate.os.path, "isfile", record_file)
+    monkeypatch.setattr(gate.os.path, "isdir", record_dir)
+    gate._is_empty.cache_clear()
+    try:
+        _label("python3 /home/x1 /home/x2.py /tmp/x2.py", "/")
+    finally:
+        gate._is_empty.cache_clear()
+    paths = checked["file"] + checked["dir"]
+    assert not any(path.startswith("/home/") for path in paths)
+    assert "/tmp/x2.py" in checked["file"]
 
 
 def test_other_files_and_texts_are_left_alone(box):
