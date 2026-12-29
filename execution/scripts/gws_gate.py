@@ -12,10 +12,11 @@ def main():
         from gmail_gate import consume_pass, is_gated_call
         gated = is_gated_call(args)
     except Exception:
-        gated = True if "gmail" in args else False
+        gated = any(arg == "gmail" or arg.startswith("gmail:") for arg in args)
     if gated:
         try:
-            approved = consume_pass(args)
+            approved = consume_pass(args, session_id=(os.environ.get("CLAUDE_CODE_SESSION_ID")
+                                                      or os.environ.get("CODEX_THREAD_ID")))
         except Exception:
             approved = False
         if not approved:

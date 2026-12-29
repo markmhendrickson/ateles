@@ -60,15 +60,16 @@ which is a `vendor_binding` context entity resolved at runtime and never named h
 The `gws` launcher is a local guard for calls that can send mail or change or
 delete a draft. The PreToolUse Bash hook records one small approval pass for
 each command part prefixed inline with `ATELES_ALLOW_GMAIL_SEND=1`, including a
-part that starts a script. It records a timestamp, session id when available,
+part that starts a script. It records a timestamp, session and tool-use ids when available,
 background status, and optionally an exact-argument digest; it never records
 command text. Each gated `gws` invocation atomically consumes one pass before
 starting the original program. A second invocation needs another approval.
-The PostToolUse Bash hook removes unused foreground passes for its session.
-Background passes remain available until used or until their ten-minute limit.
+PostToolUse and PostToolUseFailure remove unused foreground passes for the completed
+tool use (falling back to session id when either side lacks a tool-use id).
+Tool-reported or shell-background commands keep their passes until used or ten minutes pass.
 
-The text-checking hook remains fail-open if its own recording fails, with a
-visible diagnostic. The launcher fails closed for a gated call when a pass is
+The text-checking hook refuses relevant commands if its classifier helper cannot load;
+recording failures still emit a visible diagnostic. The launcher fails closed for a gated call when a pass is
 missing, expired, malformed, unreadable, or already used. Other calls exec the
 original program, preserving its arguments, streams, signals, and exit status.
 Installation copies the launcher and its standard-library helper beside the

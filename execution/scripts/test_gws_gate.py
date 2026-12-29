@@ -41,6 +41,8 @@ def setup_gate(tmp_path, monkeypatch):
     record = tmp_path / "record"
     env = dict(os.environ, HOME=str(home), PATH=str(bindir) + os.pathsep + os.environ["PATH"],
                FAKE_RECORD=str(record))
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    env.pop("CODEX_THREAD_ID", None)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", env["PATH"])
     assert subprocess.run([sys.executable, str(INSTALLER)], env=env, capture_output=True).returncode == 0
@@ -51,8 +53,9 @@ def call(env, args=SEND, input_text=""):
     return subprocess.run(["gws"] + list(args), env=env, input=input_text, capture_output=True, text=True)
 
 
-def hook(path, env, command, session="session-a"):
-    payload = {"tool_name": "Bash", "session_id": session, "tool_input": {"command": command}}
+def hook(path, env, command, session="session-a", tool_id=None, background=False):
+    payload = {"tool_name": "Bash", "session_id": session, "tool_use_id": tool_id,
+               "tool_input": {"command": command, "run_in_background": background}}
     return subprocess.run([sys.executable, str(path)], input=json.dumps(payload), env=env,
                           capture_output=True, text=True)
 
@@ -174,7 +177,7 @@ def test_cleanup_and_background(setup_gate):
 def test_classifier_and_passthrough(setup_gate):
     env, record, _ = setup_gate
     assert gmail_gate.is_gated_call(["--verbose", "gmail", "users", "--format", "x", "drafts", "delete"])
-    assert gmail_gate.is_gated_call(["gmail", "--unknown", "users", "drafts", "create"])
+    assert not gmail_gate.is_gated_call(["gmail", "--unknown", "users", "drafts", "create"])
     assert gmail_gate.is_gated_call(["--unknown", "value", "gmail", "users", "drafts", "send"])
     assert not gmail_gate.is_gated_call(["gmail", "users", "drafts", "create", "--body", "+send"])
     assert not gmail_gate.is_gated_call(SEND + ["--help"])
@@ -184,6 +187,123 @@ def test_classifier_and_passthrough(setup_gate):
     result = call(env, ["drive", "files", "list", "--return-seven"], input_text="same input\n")
     assert result.returncode == 7 and result.stdout == "fake-output\nsame input\n"
     assert json.loads(record.read_text().splitlines()[0]) == ["drive", "files", "list", "--return-seven"]
+
+
+@pytest.mark.parametrize("args", [
+    ["gmail", "users", "messages", "list", "--page-all"],
+    ["gmail", "users", "messages", "list", "--page-limit", "3"],
+    ["gmail", "+triage", "--max", "5", "--query", "x", "--labels"],
+    ["gmail", "+read", "--id", "1", "--headers", "--html"],
+    ["gmail", "users", "messages", "attachments", "get", "--output", "f"],
+    ["gmail", "users", "messages", "attachments", "get", "-o", "f"],
+    ["gmail", "users", "drafts", "create", "--upload", "f"],
+    ["gmail", "users", "drafts", "create", "--raw", "f"],
+    ["gmail", "+watch", "--project", "p"],
+    ["gmail", "+send", "--html", "--dry-run"],
+    ["gmail:v1", "users", "messages", "list", "--page-all"],
+    ["gmail", "users", "drafts", "create", "--mystery", "value"],
+])
+def test_read_table(setup_gate, args):
+    env, _, _ = setup_gate
+    assert not gmail_gate.is_gated_call(args)
+    assert call(env, args).returncode == 0
+
+
+@pytest.mark.parametrize("args", [
+    ["gmail:v1", "users", "messages", "send"],
+    ["gmail", "users", "messages", "send", "--body", "--dry-run"],
+    ["gmail", "users", "messages", "send", "--body", "--help"],
+    ["gmail", "users", "messages", "send", "--unknown", "--dry-run"],
+    ["gmail", "users", "messages", "send", "--unknown", "--help"],
+    ["gmail", "users", "messages", "send", "--mystery", "value"],
+    ["gmail", "users", "drafts", "delete", "--format", "json"],
+])
+def test_gated_table(setup_gate, args):
+    env, _, _ = setup_gate
+    assert gmail_gate.is_gated_call(args)
+    assert call(env, args).returncode == 2
+
+
+def test_session_match_through_launcher(setup_gate):
+    env, _, _ = setup_gate
+    name = gmail_gate.write_pass(session_id="session-a")
+    assert call(dict(env, CLAUDE_CODE_SESSION_ID="session-b")).returncode == 2
+    assert name.exists()
+    assert call(dict(env, CLAUDE_CODE_SESSION_ID="session-a")).returncode == 0
+    name = gmail_gate.write_pass(session_id="session-c")
+    assert call(dict(env, CODEX_THREAD_ID="session-c")).returncode == 0
+    assert call(dict(env, CLAUDE_CODE_SESSION_ID="wrong", CODEX_THREAD_ID="session-c")).returncode == 2
+    name.unlink(missing_ok=True)
+
+
+def test_pass_lifetime_and_tool_identity(setup_gate):
+    env, _, _ = setup_gate
+    folder = gmail_gate.state_dir()
+    prefix = "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py"
+    for command, background in ((prefix, True), (prefix + " & echo x", False)):
+        assert hook(PRE, env, command, tool_id="slow", background=background).returncode == 0
+        assert hook(POST, env, command, tool_id="slow").returncode == 0
+        assert len(list(folder.glob("pass-*"))) == 1
+        assert call(env).returncode == 0
+    for suffix in (" 2>&1", " &> log", " && echo x"):
+        assert hook(PRE, env, prefix + suffix, tool_id="slow").returncode == 0
+        assert hook(POST, env, prefix + suffix, tool_id="slow").returncode == 0
+        assert not list(folder.glob("pass-*"))
+    hook(PRE, env, prefix, tool_id="slow")
+    hook(PRE, env, prefix, tool_id="quick")
+    malformed = folder / "pass-malformed"
+    malformed.write_text("[]")
+    hook(POST, env, prefix, tool_id="quick")
+    assert len(list(folder.glob("pass-*"))) == 1
+    assert call(env).returncode == 0
+    hook(PRE, env, prefix, tool_id="old")
+    hook(POST, env, prefix)  # a missing id falls back to the session
+    assert not list(folder.glob("pass-*"))
+    hook(PRE, env, prefix)
+    hook(POST, env, prefix, tool_id="new")  # likewise when only PostToolUse has an id
+    assert not list(folder.glob("pass-*"))
+
+
+def test_failure_cleanup_is_wired_and_removes_pass(setup_gate):
+    env, _, _ = setup_gate
+    settings = json.loads((ROOT / ".claude/settings.json").read_text())
+    failures = settings["hooks"]["PostToolUseFailure"]
+    assert any("Bash" in row["matcher"] and any("gmail_pass_cleanup.py" in hook["command"]
+               for hook in row["hooks"]) for row in failures)
+    command = "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py"
+    hook(PRE, env, command, tool_id="failed")
+    assert list(gmail_gate.state_dir().glob("pass-*"))
+    hook(POST, env, command, tool_id="failed")
+    assert not list(gmail_gate.state_dir().glob("pass-*"))
+
+
+@pytest.mark.parametrize("command", [
+    "(ATELES_ALLOW_GMAIL_SEND=1 python3 w.py)",
+    "if true; then ATELES_ALLOW_GMAIL_SEND=1 python3 w.py; fi",
+    "X=1 ATELES_ALLOW_GMAIL_SEND=1 python3 w.py",
+    "time ATELES_ALLOW_GMAIL_SEND=1 python3 w.py",
+    "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py --body 'hello\nATELES_ALLOW_GMAIL_SEND=1 here'",
+])
+def test_one_pass_for_approved_command(setup_gate, command):
+    env, _, _ = setup_gate
+    assert hook(PRE, env, command).returncode == 0
+    assert len(list(gmail_gate.state_dir().glob("pass-*"))) == 1
+    assert call(env).returncode == 0
+    assert call(env).returncode == 2
+
+
+def test_missing_hook_helper_refuses(setup_gate, tmp_path):
+    env, _, _ = setup_gate
+    source = PRE.read_text()
+    isolated = tmp_path / ".claude" / "hooks"
+    isolated.mkdir(parents=True)
+    (isolated / "gmail_send_gate.py").write_text(source)
+    (isolated / "_session_integrity.py").write_bytes((PRE.parent / "_session_integrity.py").read_bytes())
+    path = isolated / "gmail_send_gate.py"
+    for command in ("gws gmail:v1 users messages send", "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py"):
+        result = hook(path, env, command)
+        assert result.returncode == 2
+        assert "gmail_gate.py" in result.stdout
 
 
 def test_non_gated_when_state_unwritable(setup_gate):
@@ -200,6 +320,7 @@ def test_missing_helper_fails_closed_only_for_gmail(setup_gate):
     env, record, bindir = setup_gate
     (bindir / "gmail_gate.py").unlink()
     assert call(env).returncode == 2
+    assert call(env, ["gmail:v1", "users", "messages", "send"]).returncode == 2
     assert call(env, ["drive", "files", "list"]).returncode == 0
     assert len(record.read_text().splitlines()) == 1
 

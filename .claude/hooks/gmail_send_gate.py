@@ -53,8 +53,8 @@ covers one gated call: the one its own command makes.
 
 The gate checks the command line only. It does not read the files a command runs.
 
-Fail-open: any error or unparseable input → exit 0 (never block a session on our
-own bug).
+Malformed hook input and pass-recording errors remain fail-open; if the
+classifier helper cannot load, relevant commands are refused.
 """
 import json
 import re
@@ -64,7 +64,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from gmail_gate import GATED_CALLS, write_pass  # noqa: E402
+try:
+    from gmail_gate import GATED_CALLS, write_pass  # noqa: E402
+    HELPER_ERROR = None
+except Exception as exc:  # noqa: BLE001 — missing helper must refuse relevant commands
+    GATED_CALLS = ()
+    HELPER_ERROR = exc
 
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
@@ -73,8 +78,6 @@ OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 # takes minutes on a long command that repeats the first words.
 WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
 WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
-
-SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
 # Commands that merely CARRY the pattern as text rather than invoking it: a
 # commit message documenting the hazard, a grep for it. Matching those blocks
@@ -108,7 +111,59 @@ NOT_PLAIN = re.compile(r"\b(?:gws|case)\b")
 # An override must PREFIX the sending segment itself (optionally after `env`),
 # which is the documented usage. Anchored at the segment start so an override
 # on an unrelated earlier segment cannot vouch for a later send.
-OVERRIDE_PREFIX = re.compile(rf"^(?:env\s+)?{OVERRIDE_ENV}=1\b")
+OVERRIDE_PREFIX = re.compile(
+    rf"^(?:(?:\(|then\b|time\b|[A-Za-z_]\w*=\S+)\s*)*(?:env\s+)?{OVERRIDE_ENV}=1\b"
+)
+
+
+def _segments(command: str):
+    """Split shell separators outside quotes; quoted newlines remain arguments."""
+    command = _join_line_continuations(command)
+    start = 0
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char == quote:
+            quote = None
+        elif char in "'\"" and quote is None:
+            quote = char
+        elif quote is None and char in ";\n|":
+            yield command[start:index]
+            if char == "|" and index + 1 < len(command) and command[index + 1] == "|":
+                index += 1
+            start = index + 1
+        elif quote is None and command[index:index + 2] == "&&":
+            yield command[start:index]
+            index += 1
+            start = index + 1
+        index += 1
+    yield command[start:]
+
+
+def _is_background(segment: str) -> bool:
+    """A bare shell ampersand backgrounds a command, including before another command."""
+    quote = None
+    escaped = False
+    for index, char in enumerate(segment):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char == quote:
+            quote = None
+        elif char in "'\"" and quote is None:
+            quote = char
+        elif (char == "&" and quote is None and
+              (index == 0 or segment[index - 1] not in "&<>") and
+              (index + 1 == len(segment) or segment[index + 1] not in "&>")):
+            return True
+    return False
 
 
 def log(msg: str) -> None:
@@ -202,7 +257,7 @@ def find_sending_call(command: str):
     send past the gate.
     """
     bracket = False
-    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+    for segment in _segments(command):
         opened, bracket = bracket, bracket or "(" in segment
         normalized = " ".join(segment.split())
         if not normalized:
@@ -250,6 +305,8 @@ def main() -> int:
     # the session — the exact "approval carries forward" failure this gate
     # exists to close (see ateles#387). Approval is per message; the override
     # must be re-typed per command.
+    if HELPER_ERROR is not None and (("gws" in command and "gmail" in command) or OVERRIDE_ENV in command):
+        return deny("Refused: lib/gmail_gate.py is missing or cannot be loaded; Gmail approval cannot be checked.")
     hit = find_sending_call(command)
     if hit is not None:
         label, why = hit
@@ -258,11 +315,13 @@ def main() -> int:
 
     # Validate the whole command before writing any pass. A denied later part
     # must not leave approval behind for an earlier part.
-    for segment in SEGMENT_SPLIT.split(_join_line_continuations(command)):
+    for segment in _segments(command):
         normalized = " ".join(segment.split())
         if OVERRIDE_PREFIX.match(normalized):
             try:
-                write_pass(payload.get("session_id"), background=segment.rstrip().endswith("&"))
+                write_pass(payload.get("session_id"),
+                           background=bool((payload.get("tool_input") or {}).get("run_in_background"))
+                           or _is_background(segment), tool_use_id=payload.get("tool_use_id"))
             except Exception as exc:  # noqa: BLE001 — PreToolUse remains fail-open
                 log(f"approval could not be recorded: {exc}")
     return 0

@@ -12,7 +12,7 @@ from gmail_gate import cleanup_session  # noqa: E402
 def main():
     payload = read_hook_input()
     if payload.get("tool_name") == "Bash":
-        cleanup_session(payload.get("session_id"))
+        cleanup_session(payload.get("session_id"), tool_use_id=payload.get("tool_use_id"))
     return 0
 
 

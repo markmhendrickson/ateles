@@ -130,6 +130,17 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/gmail_pass_cleanup.py\""
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

@@ -21,6 +21,15 @@ GATED_CALLS = (
 )
 HELPERS = frozenset(("+send", "+reply", "+reply-all", "+forward"))
 MAX_AGE = 600
+VALUE_OPTIONS = frozenset((
+    "--params --json --sanitize --format --output -o --upload --api-version "
+    "--page-limit --page-delay --page-size --page-token --max --query --id "
+    "--to --cc --bcc --subject --body --from --attach --message-id --fields "
+    "--user --account --project --upload-content-type --raw"
+).split())
+SWITCH_OPTIONS = frozenset((
+    "--page-all --dry-run --help -h --html --headers --labels --verbose -v"
+).split())
 
 
 def state_dir():
@@ -35,54 +44,59 @@ def argument_digest(args):
 def _words(args):
     """Keep whole argv values, skipping options and their known values."""
     result = []
-    uncertain = False
+    unknown_option = False
     preview = False
     index = 0
     while index < len(args):
         value = args[index]
         if value == "--":
-            uncertain = True
             index += 1
             continue
         if value.startswith("-"):
-            if value in ("--params", "--json", "--body", "--to", "--subject", "--id", "--fields",
-                         "--format", "--page-size", "--page-token", "--user", "--account"):
-                if index + 1 >= len(args):
-                    uncertain = True
+            if value in VALUE_OPTIONS:
                 index += 2
-            elif value in ("--help", "--dry-run", "-h"):
-                preview = True
+                unknown_option = False
+            elif value in SWITCH_OPTIONS:
+                if value in ("--help", "--dry-run", "-h") and not unknown_option:
+                    preview = True
+                unknown_option = False
                 index += 1
-            elif "=" in value or value in ("-v", "--verbose"):
+            elif "=" in value:
+                unknown_option = False
                 index += 1
             else:
-                uncertain = True
+                unknown_option = True
                 index += 1
             continue
         result.append(value)
+        unknown_option = False
         index += 1
-    return result, uncertain, preview
+    return result, preview
 
 
 def is_gated_call(args):
-    """Conservative argv classifier; option ambiguity within Gmail is gated."""
-    words, uncertain, preview = _words(args)
-    if not words or words[0] != "gmail":
-        if uncertain and "gmail" in args:
-            return True
+    """Gate only ordered Gmail action words, excluding known option values."""
+    words, preview = _words(args)
+    service = next((index for index, word in enumerate(words)
+                    if word == "gmail" or word.startswith("gmail:")), None)
+    if service is None:
         return False
-    if preview and not uncertain:
+    if preview:
         return False
-    if uncertain:
-        return True
+    words = words[service:]
     for call, _, _ in GATED_CALLS:
         target = call[1:]
         if target[-1] == "+":
-            if len(words) >= 2 and words[1] in HELPERS:
+            if any(word in HELPERS for word in words[1:]):
                 return True
-        elif words[:len(target)] == list(target):
+        elif _ordered(words[1:], target[1:]):
             return True
     return False
+
+
+def _ordered(words, target):
+    remaining = iter(words)
+    return all(any(word == expected for word in remaining) for expected in target)
 
 
 def _secure_dir(folder):
@@ -92,11 +106,13 @@ def _secure_dir(folder):
     os.chmod(folder, 0o700)
 
 
-def write_pass(session_id=None, background=False, args=None, folder=None):
+def write_pass(session_id=None, background=False, args=None, folder=None, tool_use_id=None):
     """Write a random, private pass without retaining command text."""
     folder = Path(folder) if folder is not None else state_dir()
     _secure_dir(folder)
     record = {"time": time.time(), "session_id": session_id, "background": bool(background)}
+    if tool_use_id is not None:
+        record["tool_use_id"] = tool_use_id
     if args is not None:
         record["digest"] = argument_digest(args)
     name = folder / ("pass-" + secrets.token_hex(16))
@@ -168,9 +184,9 @@ def consume_pass(args, session_id=None, folder=None):
     return False
 
 
-def cleanup_session(session_id, folder=None):
+def cleanup_session(session_id, folder=None, tool_use_id=None):
     """Remove unused foreground passes belonging to a completed command."""
-    if not session_id:
+    if not session_id and not tool_use_id:
         return
     folder = Path(folder) if folder is not None else state_dir()
     try:
@@ -186,8 +202,14 @@ def cleanup_session(session_id, folder=None):
                 record = json.load(stream)
             timestamp = record.get("time") if isinstance(record, dict) else None
             age = time.time() - timestamp if type(timestamp) in (int, float) else -1
-            invalid = (age < 0 or age > MAX_AGE or not isinstance(record.get("background"), bool))
-            if invalid or (record.get("session_id") == session_id and not record["background"]):
+            invalid = (not isinstance(record, dict) or age < 0 or age > MAX_AGE
+                       or not isinstance(record.get("background"), bool))
+            if invalid:
+                candidate.unlink()
+                continue
+            same_command = (record.get("tool_use_id") == tool_use_id if tool_use_id and
+                            record.get("tool_use_id") else record.get("session_id") == session_id)
+            if same_command and not record["background"]:
                 candidate.unlink()
         except (OSError, ValueError, UnicodeError, TypeError):
             candidate.unlink(missing_ok=True)

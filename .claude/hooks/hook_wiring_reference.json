@@ -12,6 +12,11 @@
       "^mcp__ccd_session__spawn_task$"
     ],
     [
+      "PostToolUseFailure",
+      "gmail_pass_cleanup.py",
+      "Bash"
+    ],
+    [
       "PreToolUse",
       "credential_read_guard.py",
       "Bash|Read|Grep|Glob"
