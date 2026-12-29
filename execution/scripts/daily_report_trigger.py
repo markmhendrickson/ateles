@@ -30,7 +30,7 @@ def _alert(notify, day: str, message: str, environ) -> None:
         raise RuntimeError(f"daily report alert not confirmed: {message}")
 
 
-def trigger(environ, now: datetime, run_command, notify) -> bool:
+def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool:
     """Reserve today's run before invoking the command; an incomplete run stays visible."""
     day = now.astimezone(MADRID).date().isoformat()
     command = environ.get(COMMAND_SETTING, "").strip()
@@ -77,7 +77,7 @@ def trigger(environ, now: datetime, run_command, notify) -> bool:
         exit_code = 124
     except OSError:
         exit_code = 127
-    record["ended_at"] = datetime.now(MADRID).isoformat()
+    record["ended_at"] = (end_clock() if end_clock else datetime.now(MADRID)).isoformat()
     record["exit_code"] = exit_code
     temporary = record_path.with_suffix(".json.tmp")
     try:

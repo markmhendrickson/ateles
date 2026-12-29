@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -25,11 +26,37 @@ def check(environ, now: datetime, notify) -> bool:
             directory = Path(state).expanduser().resolve()
             record_path = directory / f"run-{day}.json"
             expected_marker = directory / f"delivery-{day}.marker"
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-            if not isinstance(record, dict) or not record.get("started_at"):
+            if not stat.S_ISREG(record_path.lstat().st_mode):
+                failure = "run record is not a regular file"
+            else:
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+            if failure is not None:
+                pass
+            elif not isinstance(record, dict) or record.get("started_at") is None:
                 failure = "run record is invalid"
-            elif not record.get("ended_at"):
+            elif record.get("ended_at") is None:
                 failure = "run did not finish"
+            else:
+                start_text, end_text = record["started_at"], record["ended_at"]
+                if not isinstance(start_text, str) or not isinstance(end_text, str):
+                    failure = "run record has an unreadable time"
+                else:
+                    try:
+                        started = datetime.fromisoformat(start_text)
+                        ended = datetime.fromisoformat(end_text)
+                    except ValueError:
+                        failure = "run record has an unreadable time"
+                    else:
+                        if started.utcoffset() is None or ended.utcoffset() is None:
+                            failure = "run record has an unreadable time"
+            if failure is not None:
+                pass
+            elif started.astimezone(MADRID).date().isoformat() != day or ended.astimezone(MADRID).date().isoformat() != day:
+                failure = "run record is from another day"
+            elif started.astimezone(timezone.utc) > ended.astimezone(timezone.utc):
+                failure = "run record times are out of order"
+            elif ended.astimezone(timezone.utc) > now.astimezone(timezone.utc):
+                failure = "run record ends after the check"
             elif type(record.get("exit_code")) is not int:
                 failure = "run record has an invalid exit code"
             elif record["exit_code"] == 124:
@@ -40,9 +67,19 @@ def check(environ, now: datetime, notify) -> bool:
                 failure = f"run ended with exit code {record['exit_code']}"
             elif record.get("delivery_marker") != str(expected_marker):
                 failure = "run record has an invalid delivery marker path"
-            elif not expected_marker.is_file():
-                failure = "delivery marker is missing"
-        except (OSError, RuntimeError, ValueError, UnicodeError):
+            else:
+                try:
+                    marker_stat = expected_marker.lstat()
+                except FileNotFoundError:
+                    failure = "delivery marker is missing"
+                else:
+                    if not stat.S_ISREG(marker_stat.st_mode):
+                        failure = "delivery marker is not a regular file"
+                    elif int(marker_stat.st_mtime) < int(started.timestamp()):
+                        failure = "delivery marker is older than the run"
+                    elif int(marker_stat.st_mtime) > int(now.timestamp()):
+                        failure = "delivery marker is from the future"
+        except (OSError, RuntimeError, ValueError, TypeError, OverflowError):
             failure = "run record is missing or unreadable"
     if failure is None:
         return True

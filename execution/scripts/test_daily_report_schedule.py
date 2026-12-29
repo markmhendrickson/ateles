@@ -1,8 +1,9 @@
 """Daily report schedule contract, with no live launchd or notifier."""
 
 import json
+import os
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -39,12 +40,12 @@ def test_delivery_marker_stat_error_alerts(monkeypatch, tmp_path):
     (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
         "started_at": NOW.isoformat(), "ended_at": NOW.isoformat(),
         "exit_code": 0, "delivery_marker": str(marker)}))
-    original = Path.is_file
-    def broken_is_file(path):
+    original = Path.lstat
+    def broken_lstat(path):
         if path == marker:
             raise PermissionError("marker denied")
         return original(path)
-    monkeypatch.setattr(Path, "is_file", broken_is_file)
+    monkeypatch.setattr(Path, "lstat", broken_lstat)
     notices = []
     assert check.check(env, NOW, lambda *args, **kwargs: notices.append((args, kwargs)) or True) is False
     assert "unreadable" in notices[0][0][0]
@@ -58,10 +59,13 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
 
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
-        Path(kwargs["env"]["ATELES_DAILY_REPORT_DELIVERY_MARKER"]).touch()
+        marker = Path(kwargs["env"]["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
+        marker.touch()
+        os.utime(marker, (NOW.timestamp(), NOW.timestamp()))
         return SimpleNamespace(returncode=0)
 
-    trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True)
+    trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True,
+                    end_clock=lambda: NOW)
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
     assert calls[0][0] == ["python3", "report.py"]
     assert calls[0][1]["timeout"] == trigger.TIMEOUT_SECONDS
@@ -69,6 +73,89 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     assert record["started_at"] and record["ended_at"]
     assert Path(record["delivery_marker"]).exists()
     assert check.check(env, NOW, lambda *_args, **_kwargs: True) is True
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("not_time", "unreadable time"), ("number", "unreadable time"),
+    ("naive", "unreadable time"), ("yesterday", "another day"),
+    ("tomorrow", "another day"), ("reversed", "out of order"),
+    ("future_end", "ends after the check"), ("record_link", "not a regular file"),
+    ("marker_link", "not a regular file"), ("marker_folder", "not a regular file"),
+    ("old_marker", "older than the run"), ("future_marker", "future"),
+])
+def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
+    marker = tmp_path / "delivery-2026-12-28.marker"
+    record_path = tmp_path / "run-2026-12-28.json"
+    record = {"started_at": NOW.isoformat(), "ended_at": NOW.isoformat(),
+              "exit_code": 0, "delivery_marker": str(marker)}
+    if case == "not_time":
+        record["started_at"] = "not a time"
+    elif case == "number":
+        record["started_at"] = 42
+    elif case == "naive":
+        record["started_at"] = NOW.replace(tzinfo=None).isoformat()
+    elif case == "yesterday":
+        record["started_at"] = (NOW - timedelta(days=1)).isoformat()
+    elif case == "tomorrow":
+        record["ended_at"] = (NOW + timedelta(days=1)).isoformat()
+    elif case == "reversed":
+        record["ended_at"] = (NOW - timedelta(seconds=1)).isoformat()
+    elif case == "future_end":
+        record["ended_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    record_path.write_text(json.dumps(record))
+    if case == "record_link":
+        target = tmp_path / "target.json"
+        record_path.rename(target)
+        record_path.symlink_to(target)
+        marker.touch()
+    elif case == "marker_link":
+        target = tmp_path / "target.marker"
+        target.touch()
+        marker.symlink_to(target)
+    elif case == "marker_folder":
+        marker.mkdir()
+    else:
+        marker.touch()
+    marker_time = NOW.timestamp()
+    if case == "old_marker":
+        marker_time -= 1
+    elif case == "future_marker":
+        marker_time += 1
+    if case not in {"marker_link", "marker_folder"}:
+        os.utime(marker, (marker_time, marker_time))
+    notices = []
+    env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    assert check.check(env, NOW, lambda *args, **kwargs: notices.append((args, kwargs)) or True) is False
+    assert reason in notices[0][0][0]
+    assert len(notices) == 1
+
+
+@pytest.mark.parametrize("start, end, marker_offset", [
+    (NOW, NOW, 0),
+    (NOW.astimezone(timezone.utc), NOW.astimezone(timezone.utc), 0),
+    (NOW - timedelta(microseconds=500000), NOW, -0.5),
+])
+def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset):
+    marker = tmp_path / "delivery-2026-12-28.marker"
+    marker.touch()
+    os.utime(marker, (NOW.timestamp() + marker_offset,) * 2)
+    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
+        "started_at": start.isoformat(), "ended_at": end.isoformat(),
+        "exit_code": 0, "delivery_marker": str(marker)}))
+    assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, NOW,
+                       lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
+
+
+def test_delivery_uses_madrid_day_at_utc_midnight(tmp_path):
+    now = datetime(2026, 12, 28, 0, 5, tzinfo=ZoneInfo("Europe/Madrid"))
+    marker = tmp_path / "delivery-2026-12-28.marker"
+    marker.touch()
+    os.utime(marker, (now.timestamp(), now.timestamp()))
+    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
+        "started_at": now.astimezone(timezone.utc).isoformat(),
+        "ended_at": now.isoformat(), "exit_code": 0, "delivery_marker": str(marker)}))
+    assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, now,
+                       lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
 
 
 def test_missing_command_refuses_and_alerts(tmp_path):
