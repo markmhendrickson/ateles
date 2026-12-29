@@ -1,62 +1,19 @@
 #!/usr/bin/env python3
-"""PreToolUse hook — block Gmail calls that send mail or delete a draft without operator approval.
+"""PreToolUse gate for Gmail calls that can send mail or delete drafts.
 
-The hazard (observed 2026-07-08, recurred 2026-07-31): `gws gmail users drafts
-update` is NOT a safe staging operation. Re-supplying `raw` + `threadId` on an
-update can consume the draft and deliver it — the message leaves without any
-explicit send command. On 2026-07-31 a reply to an external contact was created
-as a draft, reported to the operator as staged and unsent, and then sent by a
-later `drafts update` when the operator asked for edits. The operator had given
-no send approval.
+A drafts update can deliver mail as a side effect. Sending or deleting needs a
+per-message operator approval in chat and an inline ATELES_ALLOW_GMAIL_SEND=1
+prefix on the command that starts the call. Reads and draft creation are free.
+The hook checks command text, not files that a command runs. One approved
+foreground command opens one session window and its launcher pass allows one
+Gmail call. PostToolUse and PostToolUseFailure close the window.
 
-The standing rule is that sending on the operator's behalf requires an explicit
-per-message yes in chat. Instructions alone did not hold that line: the guidance
-existed in memory (feedback_gws_draft_update_can_send) and was skipped anyway,
-because the send is a side effect of an operation that reads as safe.
-
-This hook makes the failure structurally impossible rather than
-instruction-dependent. It blocks, at PreToolUse:
-
-  - `gws gmail users drafts update`  — the misfiring call. Operator ruling
-    2026-09-25: updating a staged draft in place (same id) is allowed, gated
-    on this same per-message override below — that per-command approval is
-    what makes the in-place edit safe, not rebuilding a new draft.
-  - `gws gmail users drafts send`    — an explicit send, still operator-gated.
-  - `gws gmail users messages send`  — likewise.
-  - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
-    that deliver.
-  - `gws gmail users drafts delete`  — removes the draft for good.
-
-Explicitly NOT covered (allowed):
-  - `gws gmail users drafts create` / `get` / `list` — staging and reads.
-  - All Gmail reads (`+read`, `messages list`, `messages get`, `threads get`).
-  - Every non-Gmail `gws` service (calendar, drive, sheets, ...).
-
-Compound commands (`&&`, `;`, `|`, newlines) are split into segments and
-evaluated independently, so a send hidden after an innocuous first segment is
-still caught.
-
-Approval flow: when the operator HAS approved this specific message in chat,
-prefix ATELES_ALLOW_GMAIL_SEND=1 to that one invocation, e.g.
-
-    ATELES_ALLOW_GMAIL_SEND=1 gws gmail users messages send --params ... --json ...
-
-That keeps the gate on by default while leaving an explicit, auditable path for
-an approved send.
-
-The override is recognised ONLY as an inline prefix on the gated segment
-itself. An exported/ambient ATELES_ALLOW_GMAIL_SEND is deliberately ignored:
-honouring it would let one `export` silently approve every send for the rest of
-the session, which is the "approval carries forward" failure this gate exists to
-close. Approval is per message, so the override is re-typed per command, and it
-covers one gated call: the one its own command makes.
-
-The gate checks the command line only. It does not read the files a command runs.
-
-Malformed hook input and pass-recording errors remain fail-open; if the
-classifier helper cannot load, relevant commands are refused.
+Malformed hook input and pass-recording errors remain fail-open; the launcher
+refuses gated calls without a pass. A missing classifier refuses relevant calls.
 """
 import json
+import os
+from datetime import datetime
 import re
 import sys
 from pathlib import Path
@@ -65,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 try:
-    from gmail_gate import GATED_CALLS, write_pass  # noqa: E402
+    from gmail_gate import GATED_CALLS, ApprovalOpen, open_approval  # noqa: E402
     HELPER_ERROR = None
 except Exception as exc:  # noqa: BLE001 — missing helper must refuse relevant commands
     GATED_CALLS = ()
@@ -361,19 +318,30 @@ def main() -> int:
     if approved and not any(OVERRIDE_PREFIX.match(" ".join(part.split())) for part in parts):
         return deny("Refused: put the approved call in a command of its own.")
 
-    # Validate the whole command before writing any pass. A denied later part
-    # must not leave approval behind for an earlier part.
-    for segment in parts:
-        normalized = " ".join(segment.split())
-        if OVERRIDE_PREFIX.match(normalized):
-            try:
-                actions = [label for words, label, _ in GATED_CALLS if _end(normalized, words)]
-                write_pass(payload.get("session_id"),
-                           background=bool((payload.get("tool_input") or {}).get("run_in_background"))
-                           or _is_background(segment), tool_use_id=payload.get("tool_use_id"),
-                           actions=actions)
-            except Exception as exc:  # noqa: BLE001 — PreToolUse remains fail-open
-                log(f"approval could not be recorded: {exc}")
+    # All restrictions apply only when an approved part appears. Check the
+    # whole command before opening the single window.
+    approved_parts = [part for part in parts if OVERRIDE_PREFIX.match(" ".join(part.split()))]
+    if not approved_parts and any(_is_background(part) for part in parts) and re.search(
+            rf"(?<![&<>])&\s*{OVERRIDE_ENV}=1(?=\s|$)", command):
+        return deny("Refused: run an approved call in the foreground.")
+    if approved_parts:
+        if command.count(OVERRIDE_ENV) > 1:
+            return deny("Refused: one approval per command: run each approved call as a command of its own, and put a text that names the variable into a file.")
+        if (payload.get("tool_input") or {}).get("run_in_background") or any(
+                _is_background(part) for part in parts):
+            return deny("Refused: run an approved call in the foreground.")
+        if OVERRIDE_ENV in os.environ:
+            return deny("Refused: remove the exported variable before an approved call.")
+        actions = [label for words, label, _ in GATED_CALLS
+                   if _end(" ".join(approved_parts[0].split()), words)]
+        try:
+            open_approval(payload.get("session_id"), payload.get("tool_use_id"), actions)
+        except ApprovalOpen as exc:
+            until = datetime.fromtimestamp(exc.ends_at).strftime("%H:%M")
+            return deny("Refused: another approved command of this session is still running; "
+                        f"try again when it has ended, at the latest at {until}.")
+        except Exception as exc:  # noqa: BLE001 — launcher refuses without a recorded pass
+            log(f"approval could not be recorded: {exc}")
     return 0
 
 

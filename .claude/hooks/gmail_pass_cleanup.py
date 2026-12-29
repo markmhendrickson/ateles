@@ -6,13 +6,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from gmail_gate import cleanup_session  # noqa: E402
+from gmail_gate import close_approval  # noqa: E402
 
 
 def main():
     payload = read_hook_input()
     if payload.get("tool_name") == "Bash":
-        cleanup_session(payload.get("session_id"), tool_use_id=payload.get("tool_use_id"))
+        close_approval(payload.get("session_id"), tool_use_id=payload.get("tool_use_id"))
     return 0
 
 

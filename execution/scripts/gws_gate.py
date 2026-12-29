@@ -14,13 +14,13 @@ def main():
     real = Path(__file__).resolve().with_name("gws.ateles-original")
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from gmail_gate import DamagedPassError, consume_pass, is_gated_call
+        from gmail_gate import DamagedPassError, use_approval, is_gated_call
         gated = is_gated_call(args)
     except Exception:
         gated = any(arg == "gmail" or arg.startswith("gmail:") for arg in args)
     if gated:
         try:
-            approved = consume_pass(args, session_id=(os.environ.get("CLAUDE_CODE_SESSION_ID")
+            approved = use_approval(args, session_id=(os.environ.get("CLAUDE_CODE_SESSION_ID")
                                                       or os.environ.get("CODEX_THREAD_ID")),
                                     approval_value=os.environ.get("ATELES_ALLOW_GMAIL_SEND"))
         except Exception as exc:

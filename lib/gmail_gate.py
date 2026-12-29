@@ -2,14 +2,15 @@
 
 This module uses only the Python 3.9 standard library. The pass is deliberately
 not a secret: it prevents accidental reuse, not a deliberate local bypass.
-Two approved scripts running together in one session can use each other's passes
-if one starts more gated calls than approved. Deliberate bypass is not covered.
+One open approval per session gives one gated call until the command ends.
+Deliberate bypass and processes left running after their command ends are not covered.
 """
 import hashlib
 import json
 import os
 import secrets
 import shutil
+import re
 import stat
 import time
 from pathlib import Path
@@ -37,11 +38,6 @@ SWITCH_OPTIONS = frozenset((
 
 def state_dir():
     return Path.home() / ".local" / "state" / "ateles" / "gmail-gate"
-
-
-def argument_digest(args):
-    encoded = json.dumps(list(args), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _words(args):
@@ -115,124 +111,149 @@ def _secure_dir(folder):
     os.chmod(folder, 0o700)
 
 
-def write_pass(session_id=None, background=False, args=None, folder=None, tool_use_id=None,
-               actions=None):
-    """Write a random, private pass without retaining command text."""
-    if args is None and (not isinstance(session_id, str) or not session_id):
-        raise ValueError("a session id is required for a command approval")
-    folder = Path(folder) if folder is not None else state_dir()
-    _secure_dir(folder)
-    record = {"time": time.time(), "session_id": session_id, "background": bool(background),
-              "actions": list(actions or [])}
-    if tool_use_id is not None: record["tool_use_id"] = tool_use_id
-    if args is not None: record["digest"] = argument_digest(args)
-    token = secrets.token_hex(16)
-    name = folder / ("pass-" + token)
-    temporary = folder / ("new-" + token)
-    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(record, stream, separators=(",", ":"))
-        os.rename(temporary, name)
-        return name
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 class DamagedPassError(ValueError):
-    """An approval record is damaged; no approval may be claimed."""
+    """The session approval record cannot be trusted."""
 
 
-def _read_pass(path):
+class ApprovalOpen(ValueError):
+    """An approval for this session is already open."""
+
+    def __init__(self, ends_at):
+        self.ends_at = ends_at
+        super().__init__("another approved command of this session is still running")
+
+
+def _approval_path(folder, session_id):
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    return folder / ("approval-" + digest)
+
+
+def _remove(path):
+    try:
+        if stat.S_ISDIR(path.lstat().st_mode):
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _read_approval(path, session_id):
     try:
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
             raise DamagedPassError("wrong approval record type or mode")
         with path.open(encoding="utf-8") as stream:
             record = json.load(stream)
-    except FileNotFoundError: raise
+    except FileNotFoundError:
+        raise
     except (OSError, ValueError, UnicodeError, TypeError, RecursionError) as exc:
         raise DamagedPassError("unreadable approval record") from exc
     if (not isinstance(record, dict) or type(record.get("time")) not in (int, float)
             or not 0 <= record["time"] <= time.time() + 5
-            or type(record.get("background")) is not bool
-            or "session_id" not in record
-            or record["session_id"] is not None and not isinstance(record["session_id"], str)
+            or record.get("session_id") != session_id
+            or "tool_use_id" not in record
+            or not isinstance(record["tool_use_id"], (str, type(None)))
             or not isinstance(record.get("actions"), list)
             or any(not isinstance(action, str) for action in record["actions"])
-            or "tool_use_id" in record and not isinstance(record["tool_use_id"], str)
-            or "digest" in record and (not isinstance(record["digest"], str)
-                or len(record["digest"]) != 64
-                or any(char not in "0123456789abcdef" for char in record["digest"]))
-            or "digest" not in record and not record["session_id"]):
+            or not isinstance(record.get("token"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", record["token"]) is None):
         raise DamagedPassError("invalid approval record")
     return record
 
 
-def consume_pass(args, session_id=None, folder=None, approval_value=None):
-    """Claim by atomic rename; exactly one concurrent caller can win."""
+def open_approval(session_id, tool_use_id, actions, folder=None):
+    """Publish a complete record atomically; only one opener wins per session."""
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("a session id is required for a command approval")
     folder = Path(folder) if folder is not None else state_dir()
-    try:
-        candidates = sorted(folder.glob("pass-*"))
-    except OSError:
+    _secure_dir(folder)
+    approval = _approval_path(folder, session_id)
+    for attempt in range(2):
+        token = secrets.token_hex(16)
+        passed = folder / ("pass-" + token)
+        temporary = folder / ("new-" + token)
+        descriptor = os.open(str(passed), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
+        published = False
+        try:
+            descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump({"time": time.time(), "session_id": session_id,
+                           "tool_use_id": tool_use_id, "actions": list(actions),
+                           "token": token}, stream, separators=(",", ":"))
+            try:
+                os.link(temporary, approval)
+                published = True
+                return approval
+            except FileExistsError:
+                try:
+                    existing = _read_approval(approval, session_id)
+                except FileNotFoundError:
+                    if attempt == 0:
+                        continue
+                    raise ApprovalOpen(time.time() + MAX_AGE)
+                except DamagedPassError:
+                    raise ApprovalOpen(time.time() + MAX_AGE)
+                ends_at = existing["time"] + MAX_AGE
+                if ends_at >= time.time() or attempt:
+                    raise ApprovalOpen(ends_at)
+                old = folder / ("claimed-" + secrets.token_hex(16))
+                os.rename(approval, old)
+                _remove(folder / ("pass-" + existing["token"]))
+                _remove(old)
+        finally:
+            _remove(temporary)
+            if not published:
+                _remove(passed)
+    raise ApprovalOpen(time.time() + MAX_AGE)
+
+
+def use_approval(args, session_id, approval_value, folder=None):
+    """Claim only this session's pass, exactly once."""
+    if approval_value != "1" or not session_id:
         return False
-    records = []
-    for candidate in candidates:
-        try:
-            records.append((candidate, _read_pass(candidate)))
-        except FileNotFoundError:
-            continue
-    for candidate, record in records:
-        digest = record.get("digest")
-        owner = record["session_id"]
-        if time.time() - record["time"] > MAX_AGE:
-            continue
-        matches = (digest == argument_digest(args) and not (owner and session_id and owner != session_id)
-                   if digest is not None else approval_value == "1" and session_id and owner == session_id
-                   and (not record["actions"] or gated_action(args) in record["actions"]))
-        if not matches:
-            continue
-        claimed = folder / ("claimed-" + secrets.token_hex(16))
-        try:
-            os.rename(candidate, claimed)
-        except FileNotFoundError:
-            continue
-        claimed.unlink(missing_ok=True)
-        return True
-    return False
+    folder = Path(folder) if folder is not None else state_dir()
+    try:
+        record = _read_approval(_approval_path(folder, session_id), session_id)
+    except FileNotFoundError:
+        return False
+    if time.time() - record["time"] > MAX_AGE:
+        return False
+    if record["actions"] and gated_action(args) not in record["actions"]:
+        return False
+    claimed = folder / ("claimed-" + secrets.token_hex(16))
+    try:
+        os.rename(folder / ("pass-" + record["token"]), claimed)
+    except FileNotFoundError:
+        return False
+    _remove(claimed)
+    return True
 
 
-def cleanup_session(session_id, folder=None, tool_use_id=None):
-    """Remove unused foreground passes belonging to a completed command."""
-    if not session_id and not tool_use_id:
+def close_approval(session_id, tool_use_id, folder=None):
+    """Close this command's window and collect old temporary files."""
+    if not session_id:
         return
     folder = Path(folder) if folder is not None else state_dir()
-    for pattern in ("new-*", "claimed-*"):
-        for temporary in folder.glob(pattern):
-            try:
-                if time.time() - temporary.lstat().st_mtime > MAX_AGE:
-                    temporary.unlink()
-            except OSError:
-                pass
+    approval = _approval_path(folder, session_id)
     try:
-        candidates = list(folder.glob("pass-*"))
-    except OSError:
-        return
-    for candidate in candidates:
-        try:
-            record = _read_pass(candidate)
-            if time.time() - record["time"] > MAX_AGE:
-                candidate.unlink()
-                continue
-            same_command = (record.get("tool_use_id") == tool_use_id if tool_use_id and
-                            record.get("tool_use_id") else record.get("session_id") == session_id)
-            if same_command and not record["background"]:
-                candidate.unlink()
-        except FileNotFoundError:
-            continue
-        except DamagedPassError:
+        record = _read_approval(approval, session_id)
+    except FileNotFoundError:
+        record = None
+    except DamagedPassError:
+        record = None
+        _remove(approval)
+    if record is not None and not (
+            record["tool_use_id"] and tool_use_id
+            and record["tool_use_id"] != tool_use_id
+            and time.time() - record["time"] <= MAX_AGE):
+        _remove(folder / ("pass-" + record["token"]))
+        _remove(approval)
+    for prefix in ("approval-", "pass-", "new-", "claimed-"):
+        for path in folder.glob(prefix + "*"):
             try:
-                shutil.rmtree(candidate) if stat.S_ISDIR(candidate.lstat().st_mode) else candidate.unlink()
+                if time.time() - path.lstat().st_mtime > MAX_AGE:
+                    _remove(path)
             except OSError:
                 pass

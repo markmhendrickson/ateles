@@ -119,7 +119,8 @@ def test_one_script_two_calls_gets_one_execution(setup_gate, tmp_path):
                       "for action in ('send','delete'): subprocess.run(['gws','gmail','users',"
                       "'messages' if action == 'send' else 'drafts',action])\n")
     command = "ATELES_ALLOW_GMAIL_SEND=1 python3 " + str(script)
-    assert hook(PRE, env, command).returncode == 0
+    assert hook(PRE, env, command, tool_id="first").returncode == 0
+    assert hook(PRE, env, command, tool_id="second").returncode == 2
     subprocess.run(["python3", str(script)], env=approved(env), check=True)
     assert len(record.read_text().splitlines()) == 1
 
@@ -144,157 +145,161 @@ def test_script_wrappers_use_same_gate(setup_gate, tmp_path, launcher):
     assert len(record.read_text().splitlines()) == 1
 
 
-def test_pass_validation_and_race(setup_gate):
-    env, record, _ = setup_gate
-    folder = gmail_gate.state_dir()
-    assert call(env).returncode == 2  # missing folder
-    for age in (-60, 601):
-        name = gmail_gate.write_pass(session_id="session-a", folder=folder)
-        value = json.loads(name.read_text())
-        value["time"] -= age; name.write_text(json.dumps(value))
-        assert call(approved(env)).returncode == 2
-        gmail_gate.cleanup_session("other", folder=folder)
-    name = gmail_gate.write_pass(session_id="another", args=["different"], folder=folder)
-    assert call(approved(env)).returncode == 2
-    assert name.exists()  # a nonmatching pass remains for its intended call
-    name.unlink()
-    for _ in range(10):
-        gmail_gate.write_pass(session_id="session-a", folder=folder)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: call(approved(env)).returncode, range(2)))
-        assert sorted(results) == [0, 2]
-    assert len(record.read_text().splitlines()) == 10
-def test_action_session_digest_and_lifetime(setup_gate):
+def test_actions_lifetime_values_and_sessions(setup_gate):
     env, record, _ = setup_gate
     folder = gmail_gate.state_dir()
     drafts = ["gmail", "users", "drafts", "delete"]
-    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 gws gmail +send", background=True).returncode == 0
-    assert call(approved(env), drafts).returncode == call(env, ["gmail", "+send"]).returncode == 2
-    assert len(list(folder.glob("pass-*"))) == 1 and not record.exists()
-    assert (call(approved(env), ["gmail", "+send"]).returncode,
-            call(approved(env), ["gmail", "+send"]).returncode) == (0, 2)
-    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 echo done", session=None).returncode == 0
-    assert not list(folder.glob("pass-*"))
-    name = gmail_gate.write_pass(session_id="session-a", folder=folder)
-    for session in ("", "other"):
-        assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID=session))).returncode == 2
-    assert name.exists()
-    gmail_gate.write_pass(args=SEND, folder=folder)
-    assert call(env, SEND + ["--id", "other"]).returncode == 2
-    assert call(dict(env, CLAUDE_CODE_SESSION_ID=""), SEND).returncode == 0
-    assert name.exists()
-    named = gmail_gate.write_pass(session_id="session-a", args=SEND, folder=folder)
-    assert call(dict(env, CLAUDE_CODE_SESSION_ID="other"), SEND).returncode == 2
-    assert named.exists()
-@pytest.mark.parametrize("damage", ["json", "array", "object", "mode", "unreadable", "directory", "time", "nan", "negative_infinity", "nested", "field", "actions", "digest"])
-def test_damaged_pass_blocks_valid_pass(setup_gate, damage):
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 gws gmail +send").returncode == 0
+    assert call(approved(env), drafts).returncode == 2
+    for value in ("", "0", "true", "1 "):
+        assert call(dict(env, ATELES_ALLOW_GMAIL_SEND=value), ["gmail", "+send"]).returncode == 2
+    assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID="other")), ["gmail", "+send"]).returncode == 2
+    assert call(approved(env), ["gmail", "+send"]).returncode == 0
+    assert call(approved(env), ["gmail", "+send"]).returncode == 2
+    assert len(record.read_text().splitlines()) == 1
+    assert hook(POST, env, "done").returncode == 0
+    assert not list(folder.glob("approval-*"))
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py", session=None).returncode == 0
+    assert not list(folder.glob("approval-*"))
+
+
+def test_open_race_and_independent_sessions(tmp_path):
+    folder = tmp_path / "passes"
+    for _ in range(20):
+        gmail_gate.close_approval("one", None, folder)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: _try_open("one", folder), range(2)))
+        assert sorted(outcomes) == [False, True]
+        record = gmail_gate._read_approval(gmail_gate._approval_path(folder, "one"), "one")
+        assert (folder / ("pass-" + record["token"])).exists()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert all(pool.map(lambda session: _try_open(session, folder), ("two", "three")))
+    assert gmail_gate.use_approval(SEND, "two", "1", folder)
+    assert gmail_gate.use_approval(SEND, "three", "1", folder)
+
+
+def _try_open(session, folder):
+    try:
+        gmail_gate.open_approval(session, None, ["messages send"], folder)
+        return True
+    except gmail_gate.ApprovalOpen:
+        return False
+
+
+def test_record_published_only_after_write(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    original = gmail_gate.json.dump
+    def paused(record, stream, **kwargs):
+        started.set()
+        assert release.wait(5)
+        original(record, stream, **kwargs)
+    monkeypatch.setattr(gmail_gate.json, "dump", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        written = pool.submit(gmail_gate.open_approval, "one", None, ["messages send"], tmp_path)
+        assert started.wait(5)
+        assert not list(tmp_path.glob("approval-*"))
+        release.set()
+        approval = written.result()
+    assert approval.exists()
+    assert gmail_gate.use_approval(SEND, "one", "1", tmp_path)
+
+
+def test_reopened_window_does_not_lose_its_pass(tmp_path, monkeypatch):
+    gmail_gate.open_approval("s", None, ["messages send"], tmp_path)
+    original = gmail_gate._read_approval
+    def replaced(path, session):
+        old = original(path, session)
+        monkeypatch.setattr(gmail_gate, "_read_approval", original)
+        gmail_gate.close_approval("s", None, tmp_path)
+        gmail_gate.open_approval("s", None, ["messages send"], tmp_path)
+        return old
+    monkeypatch.setattr(gmail_gate, "_read_approval", replaced)
+    assert not gmail_gate.use_approval(SEND, "s", "1", tmp_path)
+    monkeypatch.setattr(gmail_gate, "_read_approval", original)
+    assert gmail_gate.use_approval(SEND, "s", "1", tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["json", "array", "object", "mode", "directory", "time", "nan",
+                                      "negative", "nested", "field", "actions", "token", "session",
+                                      "missing_time", "missing_actions", "missing_token", "missing_tool_id"])
+def test_damaged_record_refuses_only_its_session(setup_gate, damage):
     env, record, _ = setup_gate
     folder = gmail_gate.state_dir()
-    valid = gmail_gate.write_pass(session_id="session-a", folder=folder)
-    bad = gmail_gate.write_pass(session_id="session-a", folder=folder)
-    edits = {"time": ("time", time.time() + 6), "nan": ("time", float("nan")),
-             "negative_infinity": ("time", -float("inf")), "field": ("session_id", 7),
-             "actions": ("actions", [7]), "digest": ("digest", "broken")}
+    bad = gmail_gate.open_approval("session-a", "bad", ["messages send"], folder)
+    gmail_gate.open_approval("other", "good", ["messages send"], folder)
+    edits = {"time": ("time", time.time() + 60), "nan": ("time", float("nan")),
+             "negative": ("time", -1), "field": ("tool_use_id", 7),
+             "actions": ("actions", [7]), "token": ("token", "../bad"),
+             "session": ("session_id", "other")}
     if damage in edits:
         value = json.loads(bad.read_text()); key, replacement = edits[damage]
         value[key] = replacement; bad.write_text(json.dumps(value))
+    elif damage.startswith("missing_"):
+        value = json.loads(bad.read_text())
+        value.pop(damage.removeprefix("missing_").replace("tool_id", "tool_use_id"))
+        bad.write_text(json.dumps(value))
     elif damage == "directory":
         bad.unlink(); bad.mkdir(); (bad / "partial").write_text("unreadable")
-    elif damage in ("mode", "unreadable"):
-        bad.chmod(0o644 if damage == "mode" else 0)
+    elif damage == "mode":
+        bad.chmod(0o644)
     elif damage == "nested":
         bad.write_text("[" * 200000)
     else:
         bad.write_text({"json": "{", "array": "[]", "object": "{}"}[damage])
     refused = call(approved(env))
     assert refused.returncode == 2 and "damaged" in refused.stderr
-    assert valid.exists() and not record.exists()
-    gmail_gate.cleanup_session("other", folder=folder)
-    if damage == "nested": assert not bad.exists()
+    assert not record.exists()
+    assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID="other"))).returncode == 0
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py").returncode == 2
+    assert hook(POST, env, "done", tool_id="bad").returncode == 0
+    assert not bad.exists()
+
+
+def test_unreadable_record_fails_closed_and_closes(tmp_path, monkeypatch):
+    approval = gmail_gate.open_approval("s", None, ["messages send"], tmp_path)
+    original = Path.open
+    def unreadable(path, *args, **kwargs):
+        if path == approval:
+            raise PermissionError("synthetic read failure")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", unreadable)
+    with pytest.raises(gmail_gate.DamagedPassError):
+        gmail_gate.use_approval(SEND, "s", "1", tmp_path)
+    gmail_gate.close_approval("s", None, tmp_path)
+    assert not approval.exists()
+
+
+def test_old_approval_expires_and_is_replaced(setup_gate):
+    env, _, _ = setup_gate
+    folder = gmail_gate.state_dir()
+    approval = gmail_gate.open_approval("session-a", None, ["messages send"], folder)
+    value = json.loads(approval.read_text()); old_token = value["token"]
+    value["time"] -= gmail_gate.MAX_AGE + 1
+    approval.write_text(json.dumps(value))
+    assert not gmail_gate.use_approval(SEND, "session-a", "1", folder)
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py").returncode == 0
+    assert not (folder / ("pass-" + old_token)).exists()
     assert call(approved(env)).returncode == 0
 
-def test_vanished_pass_is_not_damage(tmp_path, monkeypatch):
-    valid = gmail_gate.write_pass(session_id="s", folder=tmp_path)
-    vanished = gmail_gate.write_pass(session_id="s", folder=tmp_path)
-    original = gmail_gate._read_pass
-    def disappear(path):
-        if path == vanished: path.unlink()
-        return original(path)
-    monkeypatch.setattr(gmail_gate, "_read_pass", disappear)
-    assert gmail_gate.consume_pass(SEND, session_id="s", folder=tmp_path, approval_value="1")
-    assert not valid.exists()
-
-
-def test_two_sessions_keep_their_own_passes(tmp_path):
-    folder = tmp_path / "passes"
-    def worker(session):
-        args = SEND + ["--id", session]
-        count = 0
-        until = time.monotonic() + 1.2
-        while time.monotonic() < until:
-            gmail_gate.write_pass(session_id=session, args=args, folder=folder, background=True)
-            assert gmail_gate.consume_pass(args, session_id=session, folder=folder)
-            assert not gmail_gate.consume_pass(args, session_id=session, folder=folder)
-            gmail_gate.cleanup_session(session, folder=folder)
-            count += 1
-        return count
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        counts = list(pool.map(worker, ("one", "two")))
-    assert min(counts) > 0
-    assert not list(folder.glob("pass-*"))
-def test_pass_is_published_after_complete_write(tmp_path, monkeypatch):
-    started, release = threading.Event(), threading.Event()
-    original = gmail_gate.json.dump
-    def paused_dump(record, stream, **kwargs):
-        started.set()
-        assert release.wait(5)
-        original(record, stream, **kwargs)
-    monkeypatch.setattr(gmail_gate.json, "dump", paused_dump)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        written = pool.submit(gmail_gate.write_pass, session_id="one", folder=tmp_path)
-        assert started.wait(5)
-        assert not list(tmp_path.glob("pass-*"))
-        release.set()
-        name = written.result()
-    assert gmail_gate.consume_pass(SEND, session_id="one", folder=tmp_path, approval_value="1")
-    assert not name.exists()
 
 def test_approved_call_after_noncommand_text_gets_one_pass(setup_gate):
     env, _, _ = setup_gate
-    prefixes = ("# don't\n", "echo done # it's fine\n",
-                "git commit -F - <<EOF\ndon't\nEOF\n", "echo $'it\\'s' ; ")
-    for prefix in prefixes:
+    for prefix in ("# don't\n", "echo done # it's fine\n",
+                   "git commit -F - <<EOF\ndon't\nEOF\n", "echo $'it\\'s' ; "):
         command = prefix + "ATELES_ALLOW_GMAIL_SEND=1 gws gmail users messages send"
         assert hook(PRE, env, command).returncode == 0
-        folder = gmail_gate.state_dir()
-        assert len(list(folder.glob("pass-*"))) == 1
         assert call(approved(env)).returncode == 0
-        assert call(env).returncode == 2
+        assert hook(POST, env, command).returncode == 0
 
 
-def test_cleanup_stale_incomplete_passes(tmp_path):
-    folder = tmp_path / "passes"
-    folder.mkdir()
-    for prefix in ("new-", "claimed-"):
-        path = folder / (prefix + "stale")
-        path.write_text("partial")
+def test_cleanup_stale_files(tmp_path):
+    folder = tmp_path / "passes"; folder.mkdir()
+    for prefix in ("approval-", "pass-", "new-", "claimed-"):
+        path = folder / (prefix + "stale"); path.write_text("partial")
         old = time.time() - gmail_gate.MAX_AGE - 1
         os.utime(path, (old, old))
-    gmail_gate.cleanup_session("one", folder=folder)
+    gmail_gate.close_approval("one", None, folder)
     assert not list(folder.iterdir())
-
-
-def test_cleanup_and_background(setup_gate):
-    env, _, _ = setup_gate
-    folder = gmail_gate.state_dir()
-    hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 echo done")
-    assert list(folder.glob("pass-*"))
-    hook(POST, env, "ATELES_ALLOW_GMAIL_SEND=1 echo done")
-    assert not list(folder.glob("pass-*"))
-    hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py &")
-    hook(POST, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py &")
-    assert len(list(folder.glob("pass-*"))) == 1
-    assert call(approved(env)).returncode == 0
 
 
 def test_classifier_and_passthrough(setup_gate):
@@ -351,55 +356,58 @@ def test_gated_table(setup_gate, args):
 
 def test_session_match_through_launcher(setup_gate):
     env, _, _ = setup_gate
-    name = gmail_gate.write_pass(session_id="session-a")
-    assert call(dict(env, CLAUDE_CODE_SESSION_ID="session-b")).returncode == 2
-    assert name.exists()
-    assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID="session-a"))).returncode == 0
-    name = gmail_gate.write_pass(session_id="session-c")
+    gmail_gate.open_approval("session-a", None, ["messages send"])
+    assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID="session-b"))).returncode == 2
+    assert call(approved(env)).returncode == 0
+    gmail_gate.close_approval("session-a", None)
+    gmail_gate.open_approval("session-c", None, ["messages send"])
     assert call(approved(dict(env, CODEX_THREAD_ID="session-c", CLAUDE_CODE_SESSION_ID=""))).returncode == 0
-    assert call(dict(env, CLAUDE_CODE_SESSION_ID="wrong", CODEX_THREAD_ID="session-c")).returncode == 2
-    name.unlink(missing_ok=True)
+    assert call(approved(dict(env, CLAUDE_CODE_SESSION_ID="wrong", CODEX_THREAD_ID="session-c"))).returncode == 2
 
 
-def test_pass_lifetime_and_tool_identity(setup_gate):
+def test_window_closes_on_success_failure_and_wrong_tool_id(setup_gate):
     env, _, _ = setup_gate
     folder = gmail_gate.state_dir()
-    prefix = "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py"
-    for command, background in ((prefix, True), (prefix + " & echo x", False)):
-        assert hook(PRE, env, command, tool_id="slow", background=background).returncode == 0
-        assert hook(POST, env, command, tool_id="slow").returncode == 0
-        assert len(list(folder.glob("pass-*"))) == 1
-        assert call(approved(env)).returncode == 0
-    for suffix in (" 2>&1", " &> log", " && echo x"):
-        assert hook(PRE, env, prefix + suffix, tool_id="slow").returncode == 0
-        assert hook(POST, env, prefix + suffix, tool_id="slow").returncode == 0
-        assert not list(folder.glob("pass-*"))
-    hook(PRE, env, prefix, tool_id="slow")
-    hook(PRE, env, prefix, tool_id="quick")
-    malformed = folder / "pass-malformed"
-    malformed.write_text("[]")
-    hook(POST, env, prefix, tool_id="quick")
-    assert len(list(folder.glob("pass-*"))) == 1
-    assert call(approved(env)).returncode == 0
-    hook(PRE, env, prefix, tool_id="old")
-    hook(POST, env, prefix)  # a missing id falls back to the session
-    assert not list(folder.glob("pass-*"))
-    hook(PRE, env, prefix)
-    hook(POST, env, prefix, tool_id="new")  # likewise when only PostToolUse has an id
-    assert not list(folder.glob("pass-*"))
-
-
-def test_failure_cleanup_is_wired_and_removes_pass(setup_gate):
-    env, _, _ = setup_gate
-    settings = json.loads((ROOT / ".claude/settings.json").read_text())
-    failures = settings["hooks"]["PostToolUseFailure"]
-    assert any("Bash" in row["matcher"] and any("gmail_pass_cleanup.py" in hook["command"]
-               for hook in row["hooks"]) for row in failures)
     command = "ATELES_ALLOW_GMAIL_SEND=1 python3 worker.py"
-    hook(PRE, env, command, tool_id="failed")
-    assert list(gmail_gate.state_dir().glob("pass-*"))
-    hook(POST, env, command, tool_id="failed")
-    assert not list(gmail_gate.state_dir().glob("pass-*"))
+    for ending in ("success", "failure"):
+        assert hook(PRE, env, command, tool_id=ending).returncode == 0
+        assert hook(PRE, env, command, tool_id="next").returncode == 2
+        assert hook(POST, env, command, tool_id="other").returncode == 0
+        assert list(folder.glob("approval-*"))
+        assert hook(POST, env, command, tool_id=ending).returncode == 0
+        assert not list(folder.glob("approval-*"))
+    assert hook(PRE, env, command, tool_id="old").returncode == 0
+    assert hook(POST, env, command).returncode == 0
+    assert not list(folder.glob("approval-*"))
+    settings = json.loads((ROOT / ".claude/settings.json").read_text())
+    assert any("gmail_pass_cleanup.py" in hook["command"] for row in settings["hooks"]["PostToolUseFailure"]
+               for hook in row["hooks"])
+
+
+@pytest.mark.parametrize("command, background, ambient, advice", [
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py && ATELES_ALLOW_GMAIL_SEND=1 python3 x.py", False, None, "one approval per command"),
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py && echo ATELES_ALLOW_GMAIL_SEND", False, None, "one approval per command"),
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py --body 'ATELES_ALLOW_GMAIL_SEND'", False, None, "one approval per command"),
+    ("export ATELES_ALLOW_GMAIL_SEND=1 && ATELES_ALLOW_GMAIL_SEND=1 python3 w.py", False, None, "one approval per command"),
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py", True, None, "foreground"),
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py & echo x", False, None, "foreground"),
+    ("python3 other.py & ATELES_ALLOW_GMAIL_SEND=1 python3 w.py", False, None, "foreground"),
+    ("ATELES_ALLOW_GMAIL_SEND=1 python3 w.py", False, "", "remove the exported variable"),
+])
+def test_approval_command_restrictions(setup_gate, command, background, ambient, advice):
+    env, _, _ = setup_gate
+    if ambient is not None:
+        env = dict(env, ATELES_ALLOW_GMAIL_SEND=ambient)
+    result = hook(PRE, env, command, background=background)
+    assert result.returncode == 2 and advice in result.stdout
+    assert not list(gmail_gate.state_dir().glob("approval-*"))
+
+
+@pytest.mark.parametrize("suffix", [" 2>&1", " && echo x", " &> log", " --body 'a & b'"])
+def test_foreground_shell_ampersands_are_allowed(setup_gate, suffix):
+    env, _, _ = setup_gate
+    assert hook(PRE, env, "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py" + suffix).returncode == 0
+    assert call(approved(env)).returncode == 0
 
 
 @pytest.mark.parametrize("command", [
@@ -407,7 +415,6 @@ def test_failure_cleanup_is_wired_and_removes_pass(setup_gate):
     "if true; then ATELES_ALLOW_GMAIL_SEND=1 python3 w.py; fi",
     "X=1 ATELES_ALLOW_GMAIL_SEND=1 python3 w.py",
     "time ATELES_ALLOW_GMAIL_SEND=1 python3 w.py",
-    "ATELES_ALLOW_GMAIL_SEND=1 python3 w.py --body 'hello\nATELES_ALLOW_GMAIL_SEND=1 here'",
 ])
 def test_one_pass_for_approved_command(setup_gate, command):
     env, _, _ = setup_gate
