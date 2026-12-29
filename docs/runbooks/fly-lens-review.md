@@ -46,8 +46,10 @@ list cannot be read, `all` also runs legal.
   --action-class lens_review:<lens>`, one Fly job at a time, with the 45 minute
   per-job limit.
 - Retries once on a mechanical failure (unknown outcome, "no result recorded
-  for run", a missing or malformed public verdict block). A refusal, or a queue wait
-  over the limit, is not retried.
+  for run", a missing or malformed public verdict block). A refusal, a queue wait
+  over the limit, or an account-level `model_not_found` refusal is not retried.
+  A generic 400 without the model refusal remains retryable. The model refusal
+  takes the existing deterministic fallback path; the runner does not switch models.
 - Requires exactly one `<<<PUBLIC-VERDICT>>>` line followed by exactly one
   `<<<END-PUBLIC-VERDICT>>>` line. Only the unchanged text between them is
   eligible for posting, including its attribution header and bold verdict.

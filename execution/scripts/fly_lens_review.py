@@ -127,10 +127,15 @@ PUBLIC_VERDICT_FORMAT_REMINDER = (
 # A deterministic refusal at the router: do not retry, fall back at once.
 REFUSAL_HINTS = ("refus", "not eligible", "not pinnable", "no provider", "headroom")
 QUEUE_HINTS = ("queue", "waited", "wait ")
-# A failure a second Fly job cannot cure: the qa/ux result-write 403 grant gap
-# (shows as "no result recorded", exit 95). Only recognised when the dispatch
-# output says so; otherwise it reads as mechanical (see the runbook).
-DETERMINISTIC_HINTS = ("403", "exit 95", "exit code 95", "exit=95", "rc=95")
+# Failures a second Fly job cannot cure: the result-write 403 grant gap and a
+# model refused by the account. A generic 400 remains mechanical.
+MODEL_REFUSAL_HINTS = ("model_not_found", "is not supported when using codex")
+DETERMINISTIC_HINTS = ("403", "exit 95", "exit code 95", "exit=95", "rc=95") + MODEL_REFUSAL_HINTS
+MODEL_REFUSAL_NAME_RE = re.compile(
+    r"\bthe ['\"]([a-z][a-z0-9._-]{0,63})['\"] model is not supported when using codex\b",
+    re.I,
+)
+MODEL_FIELD_RE = re.compile(r"['\"]model['\"]\s*:\s*['\"]([a-z][a-z0-9._-]{0,63})['\"]", re.I)
 
 # The private failure note: characters kept per field, and how much of a field
 # is scanned before it is cut (far more, so a cut never splits what is scanned).
@@ -556,6 +561,8 @@ def save_failure_note(path: Path, env: dict[str, Any], kind: str) -> None:
 
 def classify_failure(env: dict[str, Any]) -> str:
     """'deterministic', 'refusal', 'queue', or 'mechanical' (retry once)."""
+    if model_refusal_reason(env):
+        return "deterministic"
     text = " ".join(str(env.get(k, "")) for k in ("reason", "error", "stderr")).lower()
     if any(h in text for h in DETERMINISTIC_HINTS):
         return "deterministic"
@@ -568,6 +575,16 @@ def classify_failure(env: dict[str, Any]) -> str:
     if any(h in text for h in REFUSAL_HINTS) and not env.get("remote_run_id"):
         return "refusal"
     return "mechanical"
+
+
+def model_refusal_reason(env: dict[str, Any]) -> str | None:
+    """A bounded model name for an account-level refusal, never arbitrary error text."""
+    output = " ".join(str(env.get(k, "")) for k in ("reason", "error", "stderr", "stdout"))
+    if not any(h in output.lower() for h in MODEL_REFUSAL_HINTS):
+        return None
+    match = MODEL_REFUSAL_NAME_RE.search(output) or MODEL_FIELD_RE.search(output)
+    model = match.group(1) if match else "unknown model"
+    return f"model refusal: {model}"
 
 
 def read_extra_brief(path: Path) -> str:
@@ -645,7 +662,7 @@ def run_lens(*, lens: str, repo: str, pr: int, head: str, task_entity_id: str,
         kind = classify_failure(env)
         # A failed envelope can carry arbitrary remote text in reason/error.
         # Keep the diagnostic category, never echo that text into public sinks.
-        last_reason = f"dispatch {kind}"
+        last_reason = model_refusal_reason(env) or f"dispatch {kind}"
         att["problem"] = last_reason
         log(f"{lens}: attempt {attempt} failed ({kind})")
         note = out_dir / f"{lens}.attempt{attempt}.failure.private.txt"

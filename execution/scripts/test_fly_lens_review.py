@@ -611,6 +611,32 @@ def test_deterministic_403_not_retried(tmp_path, capsys):
     assert "FALL BACK TO LOCAL LENS: pm (deterministic" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("message", [
+    "400 model_not_found: The 'gpt-test-model' model is not supported when using Codex with a ChatGPT account",
+    "400: The 'gpt-test-model' model IS NOT SUPPORTED WHEN USING CODEX with a ChatGPT account",
+    '400 model_not_found: {"model": "gpt-test-model"}',
+])
+def test_model_refusal_falls_back_after_one_attempt_with_model(tmp_path, capsys, message):
+    d = Script({"ok": False, "returncode": 1, "stderr": message + " " + CANARY})
+    rc, posts = run(tmp_path, d, "--post")
+    record = json.loads((tmp_path / "summary.json").read_text())["lenses"][0]
+    assert rc == 3 and posts == [] and len(d.calls) == 1
+    assert record["status"] == "fallback" and len(record["attempts"]) == 1
+    assert "model refusal" in record["reason"] and "gpt-test-model" in record["reason"]
+    assert failure_note(tmp_path)[0]["kind"] == "deterministic"
+    output = capsys.readouterr()
+    assert "FALL BACK TO LOCAL LENS: pm (deterministic: model refusal: gpt-test-model)" in output.out
+    assert CANARY not in output.out + output.err
+
+
+def test_generic_400_still_retries(tmp_path):
+    d = Script({"ok": False, "returncode": 1, "stderr": "400 bad request"}, ok_env())
+    rc, _ = run(tmp_path, d)
+    assert rc == 0 and len(d.calls) == 2
+    record = json.loads((tmp_path / "summary.json").read_text())["lenses"][0]
+    assert record["status"] == "delivered" and len(record["attempts"]) == 2
+
+
 def test_queue_labelled_as_queue_wait(tmp_path, capsys):
     d = Script({"ok": False, "reason": "launch refused: queue wait exceeded", "returncode": 1,
                 "stderr": ""})
