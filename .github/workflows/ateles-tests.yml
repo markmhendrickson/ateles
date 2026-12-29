@@ -100,7 +100,43 @@ permissions:
   contents: read
 
 jobs:
-  pytest:
+  pytest-apis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      # Swarm daemon tests (qa #254 finding): test_swarm_dispatch.py and the
+      # rest of the Apis daemon suite never ran in CI — the package test step is
+      # scoped to ateles/**, so a daemon regression (e.g. a dangling call from a stale
+      # branch) shipped uncaught. Run them as their own step so a daemon-dep
+      # failure is attributable, and so the path trigger above actually gates
+      # execution/daemons/apis/** changes.
+      - name: Run swarm daemon (apis) tests
+        run: uv run --extra dev python -m pytest execution/daemons/apis/ -q
+
+  pytest-evals-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      # ateles#524 (qa lens, PR #527 round 2): execution/scripts/ has its own
+      # test_*.py files (SOPS token fallback, Loxia review, agent-doc render,
+      # transcription) but no lane ran them — this closes that gap. Also
+      # collects test_lint_sh_python3_invocations.py (ateles#944), the
+      # scripts/lint.sh bare-python regression eval.
+      - name: Run execution/scripts tests
+        run: uv run --extra dev python -m pytest execution/scripts/ -q
+      # Rule-delivery eval harness, offline half (no model calls): channel
+      # payloads, fixture Neotoma, sandbox guard, and that every outcome check
+      # can go red. The live matrix runs on demand (runner.py), not in CI.
+      - name: Run rule-delivery eval harness tests
+        run: uv run --extra dev python -m pytest execution/evals/ -q
+
+  pytest-package-and-daemons:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,14 +161,6 @@ jobs:
       # extra install is sufficient.
       - name: Run notifier lib tests
         run: uv run --extra dev python -m pytest lib/notify/ -q
-      # Swarm daemon tests (qa #254 finding): test_swarm_dispatch.py and the
-      # rest of the Apis daemon suite never ran in CI — the lane above is scoped
-      # to ateles/**, so a daemon regression (e.g. a dangling call from a stale
-      # branch) shipped uncaught. Run them as their own step so a daemon-dep
-      # failure is attributable, and so the path trigger above actually gates
-      # execution/daemons/apis/** changes.
-      - name: Run swarm daemon (apis) tests
-        run: uv run --extra dev python -m pytest execution/daemons/apis/ -q
       - name: Run Codex delivery check tests
         run: uv run --extra dev python -m pytest execution/daemons/codex-delivery-check/ -q
       - name: Run decision queue reading tests
@@ -235,18 +263,6 @@ jobs:
         run: uv run --extra dev python -m pytest lib/test_transcript_clarity.py -q
       - name: Run GitHub App token helper tests
         run: uv run --extra dev python -m pytest lib/test_github_app_token.py -q
-      # ateles#524 (qa lens, PR #527 round 2): execution/scripts/ has its own
-      # test_*.py files (SOPS token fallback, Loxia review, agent-doc render,
-      # transcription) but no lane ran them — this closes that gap. Also
-      # collects test_lint_sh_python3_invocations.py (ateles#944), the
-      # scripts/lint.sh bare-python regression eval.
-      - name: Run execution/scripts tests
-        run: uv run --extra dev python -m pytest execution/scripts/ -q
-      # Rule-delivery eval harness, offline half (no model calls): channel
-      # payloads, fixture Neotoma, sandbox guard, and that every outcome check
-      # can go red. The live matrix runs on demand (runner.py), not in CI.
-      - name: Run rule-delivery eval harness tests
-        run: uv run --extra dev python -m pytest execution/evals/ -q
       # ateles#727 / #731 (qa lens): CLAUDE.md Verification discipline effect
       # test was committed but collected by no lane — same defect class as
       # roster-in-lint.sh-only, anthus (#584/#596), execution/scripts (#524/#527).
@@ -282,3 +298,21 @@ jobs:
         run: |
           VIRTUAL_ENV=.mcp-venv uv pip install pytest
           .mcp-venv/bin/python -m pytest execution/mcp/ateles/ -q
+
+  # Keep the existing required check name while every test group runs in parallel.
+  pytest:
+    if: always()
+    needs: [pytest-apis, pytest-evals-scripts, pytest-package-and-daemons, mcp-server-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test job to succeed
+        env:
+          APIS_RESULT: ${{ needs['pytest-apis'].result }}
+          EVALS_SCRIPTS_RESULT: ${{ needs['pytest-evals-scripts'].result }}
+          PACKAGE_DAEMONS_RESULT: ${{ needs['pytest-package-and-daemons'].result }}
+          MCP_SERVER_RESULT: ${{ needs['mcp-server-tests'].result }}
+        run: |
+          test "$APIS_RESULT" = success
+          test "$EVALS_SCRIPTS_RESULT" = success
+          test "$PACKAGE_DAEMONS_RESULT" = success
+          test "$MCP_SERVER_RESULT" = success
