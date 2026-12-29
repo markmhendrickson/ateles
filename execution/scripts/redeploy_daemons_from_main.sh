@@ -177,7 +177,7 @@ case "$HOLDER_REPLY" in
     log "ERROR: the Fly deploy drain marker cannot be read and so could not be cleared after a deploy; leaving deploy checkout and daemons unchanged."
     exit 1 ;;
   *)
-    log "DEFERRED: Fly queue state unknown; leaving deploy checkout and daemons unchanged until the next run."
+    log "DEFERRED: Fly queue state unknown; leaving deploy checkout and daemons unchanged until the next run. For a host with no Fly ledger yet, run: python3 execution/scripts/fly_jobs_in_flight.py init-empty-ledger"
     exit 0 ;;
 esac
 

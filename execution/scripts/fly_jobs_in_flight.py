@@ -31,9 +31,12 @@ only while that process is still its parent.
 
 Prints only the count, never ledger contents: entries hold internal tokens.
 
-An unreadable ledger or malformed queue state reports unknown and defers the
+An absent or unreadable ledger or malformed queue state reports unknown and defers the
 restart. An entry with no readable reservation deadline is skipped; an entry
 past its deadline plus the grace does not defer either.
+
+``init-empty-ledger`` explicitly creates a complete empty dispatcher ledger
+for a host that has never used Fly; it refuses to replace any existing path.
 
 Standard library only, so the redeploy script can run it with any python3;
 the ledger path is resolved the same way as ``FlyConfig.from_env`` in
@@ -52,6 +55,7 @@ import signal
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 LEDGER_ENV = "APIS_FLY_LEDGER_FILE"
@@ -219,6 +223,43 @@ def write_drain(ledger: Path, target: str) -> None:
 def clear_drain(ledger: Path) -> None:
     with _marker_lock(ledger):
         drain_path(ledger).unlink(missing_ok=True)
+
+
+def init_empty_ledger(ledger: Path) -> None:
+    """Publish a new, empty dispatcher ledger; refuse any existing path."""
+    ledger = Path(ledger)
+    with _marker_lock(ledger):
+        # The dispatcher takes this lock for ledger writes. Keep the same lock
+        # order as admission: admission first, ledger second.
+        with open(ledger.with_name(ledger.name + ".lock"), "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            now = datetime.now(timezone.utc)
+            data = {"month": now.strftime("%Y-%m"), "day": now.strftime("%Y-%m-%d"),
+                    "spend_usd": 0.0, "launches_today": 0, "local_fallbacks": 0,
+                    "in_flight": {}, "owners": {}}
+            name = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                                 dir=ledger.parent, prefix=ledger.name + ".",
+                                                 delete=False) as file:
+                    name = file.name
+                    os.chmod(name, 0o600)
+                    json.dump(data, file, sort_keys=True, indent=1, allow_nan=False)
+                    file.flush()
+                    os.fsync(file.fileno())
+                # link is an atomic no-replace publish on the same filesystem.
+                # os.rename/os.replace could overwrite a ledger created meanwhile.
+                os.link(name, ledger)
+                directory = os.open(ledger.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                if count_in_flight(ledger, time.time()) != 0:
+                    raise QueueStateUnknown("initialized ledger readback was not empty")
+            finally:
+                if name is not None:
+                    os.unlink(name)
 
 
 def _live(entry: object, now: float) -> bool:
@@ -393,19 +434,9 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
             time.sleep(_POLL_SECONDS)
     try:
         count = count_in_flight(ledger, time.time())
-    except QueueStateUnknown as exc:
-        # A ledger that has never been created has no reservations. Confirm
-        # absence in a readable directory; a present or inaccessible record
-        # still leaves the queue state unknown.
-        try:
-            missing = (isinstance(exc.__cause__, FileNotFoundError)
-                       and ledger.name not in os.listdir(ledger.parent))
-        except OSError:
-            missing = False
-        if not missing:
-            print("unknown", flush=True)
-            return 1
-        count = 0
+    except QueueStateUnknown:
+        print("unknown", flush=True)
+        return 1
     if count > 0 and target is not None:
         try:
             _write_drain_locked(ledger, target)
@@ -435,6 +466,7 @@ def hold(parent: int, wait: float = LOCK_WAIT_SECONDS,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", nargs="?", choices=("init-empty-ledger",))
     parser.add_argument("--hold", type=int, metavar="PARENT_PID",
                         help="take and keep the admission lock for PARENT_PID")
     parser.add_argument("--wait", type=float, default=LOCK_WAIT_SECONDS)
@@ -445,6 +477,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clear-drain", action="store_true")
     parser.add_argument("--expired-waiters", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "init-empty-ledger":
+        try:
+            init_empty_ledger(ledger_path())
+        except FileExistsError:
+            print("Ledger already exists; refused to overwrite it.", file=sys.stderr)
+            return 1
+        except (OSError, QueueStateUnknown):
+            print("Could not verify an empty ledger; restart remains deferred.", file=sys.stderr)
+            return 1
+        print("Created and verified an empty Fly ledger.")
+        return 0
     if args.write_drain:
         write_drain(ledger_path(), args.write_drain)
         return 0

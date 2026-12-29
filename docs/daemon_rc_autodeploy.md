@@ -49,6 +49,12 @@ reservations count on the same rule. `queue_waiters` entered within the last
 restart. If a deploy proceeds after that bound, startup recovery checks the
 task and Fly state and returns a lost wait to the failed retry lane with a
 dated note and one aggregate notice.
+If the ledger is absent, unreadable, or malformed, the queue state is unknown
+and the deploy defers without restarting daemons. For a host with no Fly ledger
+yet, run `python3 execution/scripts/fly_jobs_in_flight.py init-empty-ledger`
+with the same `APIS_FLY_LEDGER_FILE` as Apis. This creates and verifies a
+complete empty ledger only when no file exists; an existing file is never
+replaced. The next deploy poll can then proceed if the ledger remains empty.
 If any reservation or bounded waiter is present, the script logs
 `DEFERRED: <n> Fly job(s) running or queued`, writes a drain marker next to the ledger,
 and exits 0 with the checkout unchanged; the next 120s run retries. The marker

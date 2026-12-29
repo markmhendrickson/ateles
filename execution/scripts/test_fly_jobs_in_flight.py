@@ -486,11 +486,54 @@ def test_redeploy_proceeds_when_no_fly_job_is_in_flight(tmp_path):
     assert calls.count("launchctl kickstart -k") == 3
 
 
-def test_redeploy_proceeds_when_the_ledger_is_missing(tmp_path):
-    result, calls = _run_redeploy(tmp_path, tmp_path / "absent.json")
+def test_redeploy_defers_when_the_ledger_is_missing(tmp_path):
+    ledger = tmp_path / "absent.json"
+    result, calls = _run_redeploy(tmp_path, ledger)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "DEFERRED: Fly queue state unknown" in result.stdout
+    assert "fly_jobs_in_flight.py init-empty-ledger" in result.stdout
+    assert "git merge --ff-only origin/main" not in calls
+    assert "launchctl kickstart -k" not in calls
+    held = subprocess.run([sys.executable, str(HELPER), "--hold", str(os.getpid())],
+                          env={**os.environ, "APIS_FLY_LEDGER_FILE": str(ledger)},
+                          capture_output=True, text=True, timeout=30)
+    assert held.returncode != 0 and held.stdout == "unknown\n"
+
+
+def test_init_empty_ledger_creates_once_and_allows_redeploy(tmp_path):
+    ledger = tmp_path / "absent.json"
+    env = {**os.environ, "APIS_FLY_LEDGER_FILE": str(ledger)}
+    command = [sys.executable, str(HELPER), "init-empty-ledger"]
+    first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+    assert first.returncode == 0, first.stderr
+    assert "Created and verified an empty Fly ledger" in first.stdout
+    document = json.loads(ledger.read_text())
+    assert set(document) == {"month", "day", "spend_usd", "launches_today",
+                             "local_fallbacks", "in_flight", "owners"}
+    assert document["in_flight"] == {} and document["owners"] == {}
+    assert document["spend_usd"] == 0.0
+    assert document["launches_today"] == document["local_fallbacks"] == 0
+    assert helper.count_in_flight(ledger, time.time()) == 0
+    second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+    assert second.returncode != 0
+    assert "refused to overwrite" in second.stderr
+    assert json.loads(ledger.read_text()) == document
+    redeploy, calls = _run_redeploy(tmp_path, ledger)
+    assert redeploy.returncode == 0, redeploy.stdout + redeploy.stderr
+    assert "DEFERRED" not in redeploy.stdout
     assert "git merge --ff-only origin/main" in calls
-    assert "launchctl kickstart -k" in calls
+    assert calls.count("launchctl kickstart -k") == 3
+
+
+def test_init_empty_ledger_refuses_existing_content(tmp_path):
+    ledger = tmp_path / "l.json"
+    original = _ledger(ledger, time.time() + 600).read_bytes()
+    env = {**os.environ, "APIS_FLY_LEDGER_FILE": str(ledger)}
+    result = subprocess.run([sys.executable, str(HELPER), "init-empty-ledger"],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert ledger.read_bytes() == original
+    assert helper.count_in_flight(ledger, time.time()) == 1
 
 
 def test_redeploy_prevents_new_fly_admission_after_empty_snapshot(tmp_path):
