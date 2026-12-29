@@ -292,7 +292,10 @@ def count_in_flight(path: Path, now: float) -> int:
     if not isinstance(data, dict):
         raise QueueStateUnknown("ledger malformed")
     entries = data.get("in_flight")
-    waiters = data.get("queue_waiters")
+    # The runner's ledger writer omits an empty `queue_waiters` map (see
+    # `document()` in fly_runner.py), so an absent key is the normal idle state;
+    # `in_flight` and `owners` are always written and are required below.
+    waiters = data["queue_waiters"] if "queue_waiters" in data else {}
     owners = data.get("owners")
     if not isinstance(entries, dict):
         raise QueueStateUnknown("reservation map malformed")
