@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+ZONE_READER = ROOT / "execution/daemons/daily-report/read_host_zone.sh"
 LABELS = ["com.ateles.daily-report-trigger", "com.ateles.daily-report-delivery-check"]
 OLD = b"previous installed file\n"
 
@@ -21,6 +22,9 @@ case "$1" in
   unload) sed -i "/$(basename "$2" .plist)$/d" "$STUB_DIR/loaded"; exit 0 ;;
   load)
     label="$(basename "$2" .plist)"
+    if [ -f "$STUB_DIR/refuse_second" ] && [ "$label" = "com.ateles.daily-report-delivery-check" ]; then
+      exit 1
+    fi
     printf -- '-\\t0\\t%s\\n' "$label" >> "$STUB_DIR/loaded"
     exit 0 ;;
 esac
@@ -41,6 +45,7 @@ def fixture(tmp_path):
         ROOT / "execution/scripts/render_daemon_plist.py"
     )
     shutil.copy(ROOT / "execution/daemons/daily-report/install.sh", daemons / "daily-report/install.sh")
+    shutil.copy(ZONE_READER, daemons / "daily-report/read_host_zone.sh")
     shutil.copy(ROOT / "execution/daemons/_install_plist.sh", daemons / "_install_plist.sh")
     for label in LABELS:
         shutil.copy(ROOT / "deploy/launchd" / f"{label}.plist.template", templates)
@@ -57,11 +62,16 @@ def fixture(tmp_path):
     (stub / "loaded").write_text("")
     zone = tmp_path / "localtime"
     zone.symlink_to("/usr/share/zoneinfo/Europe/Madrid")
+    (stub / "readlink").write_text("#!/usr/bin/env bash\ncat \"$STUB_DIR/zone_target\"\n")
+    (stub / "readlink").chmod(0o755)
     return scripts, templates, home, installed, stub, zone
 
 
 def run_install(fixture, command="echo report", zone=None):
     scripts, _, home, _, stub, default_zone = fixture
+    chosen_zone = zone or default_zone
+    (stub / "zone_target").write_text(
+        os.readlink(chosen_zone) if chosen_zone.is_symlink() else "")
     env = os.environ.copy()
     env.update(HOME=str(home), STUB_DIR=str(stub),
                PATH=f"{stub}:/usr/bin:/bin:{Path(os.sys.executable).parent}")
@@ -70,8 +80,7 @@ def run_install(fixture, command="echo report", zone=None):
     else:
         env["ATELES_DAILY_REPORT_COMMAND"] = command
     return subprocess.run(
-        ["bash", str(scripts / "install_report_schedule.sh"),
-         "--test-localtime", str(zone or default_zone)],
+        ["bash", str(scripts / "install_report_schedule.sh")],
         env=env, capture_output=True, text=True, timeout=30,
     )
 
@@ -95,6 +104,22 @@ def test_both_jobs_load(fixture):
     for label in LABELS:
         data = plistlib.loads((fixture[3] / f"{label}.plist").read_bytes())
         assert data["Label"] == label
+
+
+@pytest.mark.parametrize("target, expected", [
+    ("/usr/share/zoneinfo/Europe/Madrid", "Europe/Madrid"),
+    ("/usr/share/zoneinfo/Etc/UTC", "Etc/UTC"),
+    ("/missing/zoneinfo/Europe/Madrid", "unreadable"),
+    (None, "unreadable"),
+])
+def test_zone_reader_links(tmp_path, target, expected):
+    link = tmp_path / "localtime"
+    if target is not None:
+        link.symlink_to(target)
+    result = subprocess.run(["bash", str(ZONE_READER), str(link)],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0
+    assert expected in result.stdout
 
 
 def test_missing_command_refuses_without_changes(fixture):
@@ -137,3 +162,23 @@ def test_command_xml_characters_arrive_unchanged(fixture):
     assert result.returncode == 0, result.stderr
     data = plistlib.loads((fixture[3] / f"{LABELS[0]}.plist").read_bytes())
     assert data["EnvironmentVariables"]["ATELES_DAILY_REPORT_COMMAND"] == command
+
+
+def test_installer_refuses_arguments(fixture):
+    scripts, _, home, _, stub, _ = fixture
+    env = os.environ.copy()
+    env.update(HOME=str(home), STUB_DIR=str(stub), ATELES_DAILY_REPORT_COMMAND="report",
+               PATH=f"{stub}:/usr/bin:/bin:{Path(os.sys.executable).parent}")
+    result = subprocess.run(["bash", str(scripts / "install_report_schedule.sh"),
+                             "--test-localtime", "/usr/share/zoneinfo/Europe/Madrid"],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "Unknown installer arguments" in result.stderr
+    assert_unchanged(fixture)
+
+
+def test_second_job_load_failure_names_job_and_fails(fixture):
+    (fixture[4] / "refuse_second").touch()
+    result = run_install(fixture)
+    assert result.returncode != 0
+    assert "delivery-check" in result.stderr

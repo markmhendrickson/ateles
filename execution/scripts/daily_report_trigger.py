@@ -18,7 +18,13 @@ STATE_SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
 TIMEOUT_SECONDS = 480
 
 
-def _alert(notify, day: str, message: str) -> None:
+def _alert(notify, day: str, message: str, environ) -> None:
+    state = environ.get(STATE_SETTING, "").strip()
+    home = environ.get("HOME", os.environ.get("HOME", ""))
+    if home and state.startswith(home + os.sep):
+        state = "~" + state[len(home):]
+    message += (f". Run records: {state or '~/.local/state/ateles/daily-report'}; "
+                "logs: ~/Library/Logs/ateles")
     if notify(message, priority="critical", handler="daily-report",
               dedupe_key=f"daily-report:trigger:{day}", retryable=True) is not True:
         raise RuntimeError(f"daily report alert not confirmed: {message}")
@@ -29,24 +35,24 @@ def trigger(environ, now: datetime, run_command, notify) -> bool:
     day = now.astimezone(MADRID).date().isoformat()
     command = environ.get(COMMAND_SETTING, "").strip()
     if not command:
-        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is missing")
+        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is missing", environ)
         return False
     try:
         argv = shlex.split(command)
     except ValueError as exc:
-        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is invalid: {exc}")
+        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is invalid: {exc}", environ)
         return False
     if not argv:
-        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is empty")
+        _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is empty", environ)
         return False
     state = environ.get(STATE_SETTING, "").strip()
     if not state:
-        _alert(notify, day, f"Daily report refused: {STATE_SETTING} is missing")
+        _alert(notify, day, f"Daily report refused: {STATE_SETTING} is missing", environ)
         return False
-    directory = Path(state).expanduser().resolve()
-    marker = directory / f"delivery-{day}.marker"
-    record_path = directory / f"run-{day}.json"
     try:
+        directory = Path(state).expanduser().resolve()
+        marker = directory / f"delivery-{day}.marker"
+        record_path = directory / f"run-{day}.json"
         directory.mkdir(parents=True, exist_ok=True)
         record = {"started_at": now.astimezone(MADRID).isoformat(),
                   "ended_at": None, "exit_code": None,
@@ -56,10 +62,10 @@ def trigger(environ, now: datetime, run_command, notify) -> bool:
             handle.flush()
             os.fsync(handle.fileno())
     except FileExistsError:
-        _alert(notify, day, "Daily report refused: today's run record already exists")
+        _alert(notify, day, "Daily report refused: today's run record already exists", environ)
         return False
-    except OSError as exc:
-        _alert(notify, day, f"Daily report run record could not be written: {exc}")
+    except (OSError, RuntimeError, ValueError):
+        _alert(notify, day, "Daily report run record could not be written or located", environ)
         return False
 
     process_env = dict(environ)
@@ -80,8 +86,8 @@ def trigger(environ, now: datetime, run_command, notify) -> bool:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, record_path)
-    except OSError as exc:
-        _alert(notify, day, f"Daily report completion record could not be written: {exc}")
+    except (OSError, RuntimeError, ValueError):
+        _alert(notify, day, "Daily report completion record could not be written", environ)
         return False
     return exit_code == 0
 

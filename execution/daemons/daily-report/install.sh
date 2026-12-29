@@ -3,21 +3,17 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ne 0 ]]; then
+    echo "Unknown installer arguments" >&2
+    exit 1
+fi
+
 repo_dir="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 launch_agents="$HOME/Library/LaunchAgents"
 log_dir="$HOME/Library/Logs/ateles"
 state_dir="${ATELES_DAILY_REPORT_STATE_DIR:-$HOME/.local/state/ateles/daily-report}"
 python_bin="${ATELES_DAILY_REPORT_PYTHON:-$(command -v python3)}"
 command_config="${ATELES_DAILY_REPORT_COMMAND:-}"
-localtime_path=/etc/localtime
-
-# Only an explicit test invocation can replace the host's zone link.
-if [[ $# -eq 2 && "$1" == --test-localtime ]]; then
-    localtime_path="$2"
-elif [[ $# -ne 0 ]]; then
-    echo "Unknown installer arguments" >&2
-    exit 1
-fi
 
 if [[ -z "$command_config" ]]; then
     echo "ATELES_DAILY_REPORT_COMMAND is required" >&2
@@ -28,12 +24,7 @@ if [[ ! -x "$python_bin" ]]; then
     exit 1
 fi
 # launchd schedules in the host zone; a child's TZ cannot change them.
-zone_target="$(readlink "$localtime_path" 2>/dev/null)" || zone_target=""
-if [[ -r "$localtime_path" && "$zone_target" == */zoneinfo/* ]]; then
-    host_zone="${zone_target##*/zoneinfo/}"
-else
-    host_zone="unreadable ($localtime_path: ${zone_target:-no zoneinfo link})"
-fi
+host_zone="$(bash "$SCRIPT_DIR/read_host_zone.sh" /etc/localtime)"
 if [[ "$host_zone" != Europe/Madrid ]]; then
     echo "Host time zone must be Europe/Madrid; found: $host_zone" >&2
     exit 1

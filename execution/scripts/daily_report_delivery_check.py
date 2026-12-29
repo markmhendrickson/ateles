@@ -21,26 +21,37 @@ def check(environ, now: datetime, notify) -> bool:
     if not state:
         failure = f"run record unavailable: {STATE_SETTING} is missing"
     else:
-        directory = Path(state).expanduser().resolve()
-        record_path = directory / f"run-{day}.json"
-        expected_marker = directory / f"delivery-{day}.marker"
         try:
+            directory = Path(state).expanduser().resolve()
+            record_path = directory / f"run-{day}.json"
+            expected_marker = directory / f"delivery-{day}.marker"
             record = json.loads(record_path.read_text(encoding="utf-8"))
             if not isinstance(record, dict) or not record.get("started_at"):
                 failure = "run record is invalid"
-        except (OSError, ValueError, UnicodeError):
-            failure = "run record is missing or unreadable"
-        if failure is None:
-            if (not record.get("ended_at") or type(record.get("exit_code")) is not int
-                    or record["exit_code"] != 0):
-                failure = "exit code is nonzero or run did not end"
+            elif not record.get("ended_at"):
+                failure = "run did not finish"
+            elif type(record.get("exit_code")) is not int:
+                failure = "run record has an invalid exit code"
+            elif record["exit_code"] == 124:
+                failure = "run timed out (exit code 124)"
+            elif record["exit_code"] == 127:
+                failure = "command did not start (exit code 127)"
+            elif record["exit_code"] != 0:
+                failure = f"run ended with exit code {record['exit_code']}"
             elif record.get("delivery_marker") != str(expected_marker):
                 failure = "run record has an invalid delivery marker path"
             elif not expected_marker.is_file():
                 failure = "delivery marker is missing"
+        except (OSError, RuntimeError, ValueError, UnicodeError):
+            failure = "run record is missing or unreadable"
     if failure is None:
         return True
-    message = f"Daily report delivery check failed for {day}: {failure}"
+    home = environ.get("HOME", os.environ.get("HOME", ""))
+    if home and state.startswith(home + os.sep):
+        state = "~" + state[len(home):]
+    message = (f"Daily report delivery check failed for {day}: {failure}. "
+               f"Run records: {state or '~/.local/state/ateles/daily-report'}; "
+               "logs: ~/Library/Logs/ateles")
     if notify(message, priority="critical", handler="daily-report",
               dedupe_key=f"daily-report:delivery:{day}", retryable=True) is not True:
         raise RuntimeError(f"daily report alert not confirmed: {message}")
