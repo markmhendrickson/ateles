@@ -236,7 +236,7 @@ def init_empty_ledger(ledger: Path) -> None:
             now = datetime.now(timezone.utc)
             data = {"month": now.strftime("%Y-%m"), "day": now.strftime("%Y-%m-%d"),
                     "spend_usd": 0.0, "launches_today": 0, "local_fallbacks": 0,
-                    "in_flight": {}, "owners": {}}
+                    "in_flight": {}, "owners": {}, "queue_waiters": {}}
             name = None
             try:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
@@ -283,8 +283,7 @@ def count_in_flight(path: Path, now: float) -> int:
 
     A queued waiter belongs to the dispatcher process too. The deploy must
     wait for it just as it waits for a running reservation. Old waiters cease
-    holding the deploy after the bounded queue wait; startup recovery reports
-    and resets their tasks if the dispatcher has gone away.
+    holding the deploy after the bounded queue wait.
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -293,12 +292,15 @@ def count_in_flight(path: Path, now: float) -> int:
     if not isinstance(data, dict):
         raise QueueStateUnknown("ledger malformed")
     entries = data.get("in_flight")
-    waiters = data.get("queue_waiters", {})
+    waiters = data.get("queue_waiters")
+    owners = data.get("owners")
     if not isinstance(entries, dict):
         raise QueueStateUnknown("reservation map malformed")
     running = sum(1 for entry in entries.values() if _live(entry, now))
     if not isinstance(waiters, dict):
         raise QueueStateUnknown("waiter map malformed")
+    if not isinstance(owners, dict):
+        raise QueueStateUnknown("owner map malformed")
     queued = 0
     for key, row in waiters.items():
         if (not isinstance(key, str) or not key or not isinstance(row, dict)
@@ -307,6 +309,7 @@ def count_in_flight(path: Path, now: float) -> int:
                 or row["provider"] not in ("claude", "codex", "cursor")
                 or not isinstance(row["task_id"], str)
                 or not isinstance(row["owner"], str)
+                or row["owner"] not in owners
                 or ("review" in row and not isinstance(row["review"], bool))):
             raise QueueStateUnknown("waiter row malformed")
         entered_at = row.get("entered_at")

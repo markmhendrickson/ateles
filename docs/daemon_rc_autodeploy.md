@@ -46,11 +46,11 @@ live until 300 seconds after its `deadline`, because a run past its deadline may
 still be collecting its last answer and settling its result; `unconfirmed`
 reservations count on the same rule. `queue_waiters` entered within the last
 30 minutes also count, because their owning dispatcher would lose the wait on
-restart. If a deploy proceeds after that bound, startup recovery checks the
-task and Fly state and returns a lost wait to the failed retry lane with a
-dated note and one aggregate notice.
-If the ledger is absent, unreadable, or malformed, the queue state is unknown
-and the deploy defers without restarting daemons. For a host with no Fly ledger
+restart.
+If the ledger is absent, unreadable, or malformed, or lacks either the
+`queue_waiters` or `owners` map, the queue state is unknown and the deploy
+defers without restarting daemons. A queued wait must name an owner present in
+`owners`. For a host with no Fly ledger
 yet, run `python3 execution/scripts/fly_jobs_in_flight.py init-empty-ledger`
 with the same `APIS_FLY_LEDGER_FILE` as Apis. This creates and verifies a
 complete empty ledger only when no file exists; an existing file is never

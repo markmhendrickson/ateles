@@ -34,7 +34,8 @@ def _ledger(path: Path, *deadlines) -> Path:
                      "machine_id": "m", "lease_nonce": FIXTURE_NONCE}
         for i, d in enumerate(deadlines)
     }
-    path.write_text(json.dumps({"in_flight": in_flight, "owners": {}}))
+    path.write_text(json.dumps({"in_flight": in_flight, "owners": {"owner": {}, "o": {}},
+                                "queue_waiters": {}}))
     return path
 
 
@@ -112,11 +113,49 @@ def test_unreadable_or_invalid_reservation_map_is_unknown(tmp_path, content):
     assert result.returncode == 2 and result.stdout == "unknown\n"
 
 
+@pytest.mark.parametrize("incomplete", [
+    {"queue_waiters": None},
+    {"queue_waiters": []},
+    {"owners": None},
+    {"owners": []},
+    {"queue_waiters": {"waiter": {
+        "provider": "codex", "task_id": "ent_task", "owner": "absent",
+        "entered_at": 1, "updated_at": 1}}},
+])
+def test_incomplete_ledger_defers_redeploy(tmp_path, incomplete):
+    ledger = _ledger(tmp_path / "l.json")
+    doc = json.loads(ledger.read_text())
+    for key, value in incomplete.items():
+        if value is None:
+            doc.pop(key)
+        else:
+            doc[key] = value
+    ledger.write_text(json.dumps(doc))
+    with pytest.raises(helper.QueueStateUnknown):
+        helper.count_in_flight(ledger, time.time())
+    result = _run_helper(ledger)
+    assert result.returncode == 2 and result.stdout == "unknown\n"
+    redeploy, calls = _run_redeploy(tmp_path, ledger)
+    assert "DEFERRED: Fly queue state unknown" in redeploy.stdout
+    assert "merge --ff-only" not in calls
+    assert "kickstart" not in calls
+
+
+def test_complete_empty_ledger_allows_redeploy(tmp_path):
+    ledger = tmp_path / "l.json"
+    ledger.write_text(json.dumps({"in_flight": {}, "owners": {}, "queue_waiters": {}}))
+    assert helper.count_in_flight(ledger, time.time()) == 0
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert "DEFERRED" not in result.stdout
+    assert "git merge --ff-only origin/main" in calls
+    assert calls.count("launchctl kickstart -k") == 3
+
+
 @pytest.mark.parametrize("content", [
-    json.dumps({"in_flight": {"a": "x"}}),
-    json.dumps({"in_flight": {"a": {}}}),  # no deadline
-    json.dumps({"in_flight": {"a": {"deadline": "soon"}}}),
-    json.dumps({"in_flight": {"a": {"deadline": True}}}),
+    json.dumps({"in_flight": {"a": "x"}, "owners": {}, "queue_waiters": {}}),
+    json.dumps({"in_flight": {"a": {}}, "owners": {}, "queue_waiters": {}}),  # no deadline
+    json.dumps({"in_flight": {"a": {"deadline": "soon"}}, "owners": {}, "queue_waiters": {}}),
+    json.dumps({"in_flight": {"a": {"deadline": True}}, "owners": {}, "queue_waiters": {}}),
 ])
 def test_unreadable_reservation_deadline_is_skipped(tmp_path, content):
     ledger = tmp_path / "l.json"
@@ -207,7 +246,7 @@ def test_corrupt_numeric_deadline_preserves_live_reservation(tmp_path):
     # Written as raw JSON: 10**400 is a valid JSON integer that float() rejects.
     ledger.write_text(
         '{"in_flight": {"bad": {"deadline": 1' + "0" * 400 + ', "lease_nonce": "%s"},'
-        ' "live": {"deadline": %r, "lease_nonce": "%s"}}}'
+        ' "live": {"deadline": %r, "lease_nonce": "%s"}}, "owners": {}, "queue_waiters": {}}'
         % (FIXTURE_NONCE, time.time() + 600, FIXTURE_NONCE))
     assert helper.count_in_flight(ledger, time.time()) == 1
     result = _run_helper(ledger)
@@ -509,8 +548,9 @@ def test_init_empty_ledger_creates_once_and_allows_redeploy(tmp_path):
     assert "Created and verified an empty Fly ledger" in first.stdout
     document = json.loads(ledger.read_text())
     assert set(document) == {"month", "day", "spend_usd", "launches_today",
-                             "local_fallbacks", "in_flight", "owners"}
+                             "local_fallbacks", "in_flight", "owners", "queue_waiters"}
     assert document["in_flight"] == {} and document["owners"] == {}
+    assert document["queue_waiters"] == {}
     assert document["spend_usd"] == 0.0
     assert document["launches_today"] == document["local_fallbacks"] == 0
     assert helper.count_in_flight(ledger, time.time()) == 0

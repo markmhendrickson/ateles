@@ -2861,114 +2861,6 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
                       DAEMON_NAME, key, type(exc).__name__)
     log.info("[%s] Fly startup settlement: receipts=%d", DAEMON_NAME, counts["receipts"])
     return counts
-
-
-_QUEUED_FLY_NOTE = re.compile(r"(?:^|\n)[^\n]*queued for (claude|codex|cursor): position \d+", re.I)
-_QUEUED_FLY_LOST_NOTE = "the dispatcher restarted while this was queued; it did not run"
-
-
-async def recover_dropped_fly_waits(notifier: Notifier) -> None:
-    """At boot, return provably lost queue-only tasks to the failed/retry lane.
-
-    The task note is durable even when a queued waiter disappeared during a
-    process restart. An incomplete ledger, inventory, or Fly machine read is
-    unknown, never evidence that a task did not run.
-    """
-    try:
-        ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
-        if not ledger.path.exists():
-            raise fly_runner.FlyLedgerError("missing ledger")
-        doc = await asyncio.to_thread(ledger.snapshot)
-        rows = await asyncio.to_thread(
-            query_all_entities, "task",
-            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.EXECUTING.value}},
-            strict=True)
-        if not isinstance(rows, list):
-            raise ValueError("incomplete task inventory")
-        waiters = doc["queue_waiters"]
-        owners = doc["owners"]
-        if any(row["owner"] not in owners for row in waiters.values()):
-            raise ValueError("queue owner record missing")
-        candidates = []
-        uncertain = []
-        for row in rows:
-            task_id = row.get("entity_id") if isinstance(row, dict) else None
-            snap = _record_snapshot(row)
-            if not _exact_text(task_id) or not isinstance(snap, dict):
-                raise ValueError("malformed task inventory row")
-            notes = snap.get("notes")
-            if normalize_status(snap.get("status")) != TaskStatus.EXECUTING.value:
-                continue
-            if notes is None:
-                notes = ""
-            if not isinstance(notes, str):
-                raise ValueError("unreadable task notes")
-            queued = list(_QUEUED_FLY_NOTE.finditer(notes))
-            if not queued or snap.get("run_id") not in (None, ""):
-                continue
-            tail = notes[queued[-1].end():]
-            if "\n" in tail and not notes.rsplit("\n", 1)[-1].endswith(_QUEUED_FLY_LOST_NOTE):
-                continue
-            provider = queued[-1].group(1).lower()
-            if any(entry.get("task_id") == task_id for entry in doc["in_flight"].values()):
-                continue
-            task_waiters = [(run_id, waiter) for run_id, waiter in waiters.items()
-                            if waiter["task_id"] == task_id]
-            if any(not fly_runner.owner_provably_dead(owners[waiter["owner"]])
-                   for _, waiter in task_waiters):
-                uncertain.append(task_id)
-                continue
-            candidates.append((task_id, snap, provider))
-        if candidates:
-            machines = await fly_machine_status.collect(
-                tuple(sorted({provider for _, _, provider in candidates})))
-            fly_machine_status._check_envelope(machines)
-            if not machines["complete"]:
-                raise ValueError("incomplete Fly machine read")
-    except Exception as exc:  # noqa: BLE001 — no partial read proves a lost wait
-        log.error("[%s] Fly queued wait recovery unknown (%s)", DAEMON_NAME,
-                  type(exc).__name__)
-        notifier.send("Fly queued wait recovery could not confirm ledger, task, or machine "
-                      "state; no task was reset.", priority=Priority.BLOCKER,
-                      handler=DAEMON_NAME, dedupe_key="fly-queue-recovery:unknown",
-                      retryable=True)
-        return
-
-    recovered = []
-    for task_id, snap, provider in candidates:
-        provider_machines = [row for row in machines["machines"]
-                             if row["provider"] == provider]
-        if (not provider_machines or any(
-                row["machine_state"] not in ("absent", "stopped")
-                or (row["machine_state"] == "stopped" and
-                    (row["run_marker_present"] is not False or
-                     row["job_config_present"] is not False))
-                or row["run_id"] is not None or row["job_run_id"] is not None
-                for row in provider_machines)):
-            uncertain.append(task_id)
-            continue
-        note = _QUEUED_FLY_LOST_NOTE
-        dated = datetime.now(timezone.utc).isoformat(timespec="seconds") + ": " + note
-        old_notes = snap["notes"]
-        value = old_notes if note in old_notes else old_notes + ("\n" if old_notes else "") + dated
-        evidence = {**_recovery_evidence(snap), "run_id": snap.get("run_id")}
-        try:
-            outcome = await asyncio.to_thread(
-                _conditional_recovery_write, task_id, TaskStatus.EXECUTING.value,
-                [("notes", value), ("status", TaskStatus.FAILED.value)],
-                f"fly-queue-restart-{task_id}", evidence=evidence)
-        except Exception:  # noqa: BLE001 — leave uncertain for the next boot
-            outcome = None
-        (recovered if outcome and outcome.ok else uncertain).append(task_id)
-    if recovered or uncertain:
-        notifier.send(
-            "Fly queued waits after dispatcher restart: reset to failed/retry: "
-            + (", ".join(recovered) or "none")
-            + "; could not confirm: " + (", ".join(uncertain) or "none"),
-            priority=Priority.BLOCKER, handler=DAEMON_NAME,
-            dedupe_key=("fly-queue-recovery:reset:" + ",".join(recovered)
-                        + ":uncertain:" + ",".join(uncertain)),
-            retryable=True)
 # [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
 _RECOVERY_RECONCILE_NOTE = (
     "Fly run {run_id} settled without proof that the branch was delivered "
@@ -8497,7 +8389,7 @@ async def main() -> None:
     if cloud_only.enabled():
         started += (
             f"; cloud-only mode ({cloud_only.ENV_VAR}) is on: no model or agent "
-            "runs on this host; Fly orphan settlement and queued-wait recovery run at start-up"
+            "runs on this host; only Fly orphan settlement runs at start-up"
         )
     notifier.send(
         started,
@@ -8796,7 +8688,6 @@ async def main() -> None:
     # One bounded settlement before the event loop accepts new work. This is
     # read/write housekeeping, so it also runs when catch-up is off.
     await settle_orphaned_fly_startup()
-    await recover_dropped_fly_waits(notifier)
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),
