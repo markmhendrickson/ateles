@@ -448,6 +448,28 @@ def test_truthy_non_boolean_privacy_read_back_refuses_delivery():
     assert [p['kind'] for p in s.pages.values()] == ['appendix']
 
 
+def test_same_size_appendix_read_back_change_refuses_delivery():
+    class ChangedAppendixReadBackSandbox(Sandbox):
+        def call(self, method, **params):
+            result = super().call(method, **params)
+            if method == 'read_page' and result.get('kind') == 'appendix':
+                original = result['body']
+                result['body'] = original.replace('findings=', 'findings:', 1)
+                assert result['body'] != original
+                assert len(result['body']) == len(original)
+            return result
+
+    s = ChangedAppendixReadBackSandbox()
+    out = run_report(s)
+    assert out['stopped'] == 'appendix page read back as unknown'
+    assert 'pages' not in out
+    assert [p['kind'] for p in s.pages.values()] == ['appendix']
+    assert not effects(s, 'create_share_link')
+
+    skill = Path(__file__).resolve().parents[3] / '.claude/skills/daily-report/SKILL.md'
+    assert 'Compare the published appendix body byte-for-byte with the reviewed appendix draft.' in skill.read_text()
+
+
 def test_overlapping_runs_keep_one_page_of_each_kind():
     s = Sandbox()
     second = {}
@@ -511,7 +533,8 @@ REQUIRED_SKILL_RULES = (
     'Never correct a page after creation.',
     'one clearly marked appendix-link placeholder in the report draft',
     'change nothing else. Create the report with that substituted body',
-    'compare the published report body byte-for-byte with the reviewed report draft',
+    'Compare the published appendix body byte-for-byte with the reviewed appendix draft.',
+    'Compare the published report body byte-for-byte with the reviewed report draft',
     'unambiguous boolean `true`',
 )
 
