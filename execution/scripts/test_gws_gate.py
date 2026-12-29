@@ -355,6 +355,28 @@ def test_one_pass_for_approved_command(setup_gate, command):
     assert call(env).returncode == 2
 
 
+@pytest.mark.parametrize("body, before, after", [
+    ("'a; b && c'", "", ""),
+    ('"line one\nit\'s; line two | done"', "", ""),
+    ('"$(cat f.html)"', "", ""),
+    ("'<p>a &amp; b</p>\n<p>c</p>'", "", ""),
+    ('"5 o\'clock # not a comment\nnext"', "", ""),
+    (r"$'it\'s\nfine; ok'", "", ""),
+    ("\"$(cat <<'EOF'\nit's; fine\nEOF\n)\"", "", ""),
+    ('"it\'s; fine"', "cat > f.html <<'EOF'\n<p>it's; fine</p>\nEOF\n", ""),
+    ("'a; b'", "", " | jq .id"),
+    ("'a; b'", "", " 2>&1 && echo ok"),
+])
+def test_approved_mail_with_shell_text_gets_one_pass(setup_gate, body, before, after):
+    env, _, _ = setup_gate
+    command = before + "ATELES_ALLOW_GMAIL_SEND=1 gws gmail +send --subject 'S; t' --body " + body + after
+    result = hook(PRE, env, command)
+    assert result.returncode == 0, result.stdout
+    assert len(list(gmail_gate.state_dir().glob("pass-*"))) == 1
+    assert call(env, ["gmail", "+send"]).returncode == 0
+    assert call(env, ["gmail", "+send"]).returncode == 2
+
+
 def test_missing_hook_helper_refuses(setup_gate, tmp_path):
     env, _, _ = setup_gate
     source = PRE.read_text()

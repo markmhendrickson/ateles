@@ -57,7 +57,6 @@ Malformed hook input and pass-recording errors remain fail-open; if the
 classifier helper cannot load, relevant commands are refused.
 """
 import json
-from collections import Counter
 import re
 import sys
 from pathlib import Path
@@ -356,13 +355,11 @@ def main() -> int:
         return deny(guidance(label, why))
 
     parts = list(_segments(command))
-    counted = Counter(" ".join(part.split()) for part in parts if OVERRIDE_PREFIX.match(" ".join(part.split())))
-    for raw in re.split(r"&&|[;\n|]", _join_line_continuations(command)):
-        normalized = " ".join(raw.split())
-        if OVERRIDE_PREFIX.match(normalized) and any(_end(normalized, words) for words, _, _ in GATED_CALLS):
-            if not counted[normalized]:
-                return deny("Refused: put the approved call in a command of its own.")
-            counted[normalized] -= 1
+    approved = any(OVERRIDE_PREFIX.match(" ".join(raw.split()))
+                   and any(_end(" ".join(raw.split()), words) for words, _, _ in GATED_CALLS)
+                   for raw in re.split(r"&&|[;\n|]", _join_line_continuations(command)))
+    if approved and not any(OVERRIDE_PREFIX.match(" ".join(part.split())) for part in parts):
+        return deny("Refused: put the approved call in a command of its own.")
 
     # Validate the whole command before writing any pass. A denied later part
     # must not leave approval behind for an earlier part.
