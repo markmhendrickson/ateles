@@ -512,7 +512,7 @@ def in_use(wt, cwds):
     return any(c == w or c.startswith(w + "/") for c in cwds for w in (wt, rw))
 
 
-_PATH_IN_TEXT = re.compile(r"(?<![\w.-])(?:~/|/)[^\s\"'<>;|&:,)]+")
+_PATH_IN_TEXT = re.compile(r"(?<![\w.-])(?:~/|/)[^\s\"'<>;|&:]+")
 
 
 def _named_paths(value):
@@ -530,7 +530,13 @@ def _named_paths(value):
                 parts.append(path)
     except ValueError:
         pass
-    return [os.path.realpath(os.path.expanduser(p.rstrip(".,)]}"))) for p in parts]
+    named = []
+    for path in parts:
+        named.append(os.path.realpath(os.path.expanduser(path)))
+        trimmed = path.rstrip(".,)]}")
+        if trimmed != path:
+            named.append(os.path.realpath(os.path.expanduser(trimmed)))
+    return named
 
 
 def read_launch_settings():

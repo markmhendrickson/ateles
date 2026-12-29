@@ -1546,6 +1546,36 @@ def test_launch_setting_paths_cover_working_directory_program_and_environment(re
     assert wp.launch_setting_reason(repo.home + "/unrelated") == ""
 
 
+@pytest.mark.parametrize("suffix", [")", "."])
+def test_launch_setting_keeps_worktree_with_trailing_path_character(repo, suffix):
+    original = repo.add_wt("trailing-path-character", node_modules=False)
+    named = original + suffix
+    sh("git", "worktree", "move", original, named, cwd=repo.main)
+    setting = Path(wp.LAUNCH_DIR) / "trailing.plist"
+    setting.write_bytes(plistlib.dumps({"WorkingDirectory": named}))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+
+
+def test_launch_setting_keeps_both_path_and_comma_suffixed_worktree(repo):
+    named = repo.add_wt("prose-comma", node_modules=False)
+    comma_named = repo.add_wt("prose-comma,", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "prose.plist"
+    setting.write_bytes(plistlib.dumps({"ProgramArguments": ["See " + named + ", for details"]}))
+
+    assert wp.launch_setting_reason(named) == "named-by-launch-setting"
+    assert wp.launch_setting_reason(comma_named) == "named-by-launch-setting"
+
+
+def test_launch_setting_does_not_name_unrelated_worktree(repo):
+    named = repo.add_wt("prose-named", node_modules=False)
+    unrelated = repo.add_wt("prose-unrelated", node_modules=False)
+    setting = Path(wp.LAUNCH_DIR) / "prose.plist"
+    setting.write_bytes(plistlib.dumps({"ProgramArguments": ["See " + named + ", for details"]}))
+
+    assert wp.launch_setting_reason(unrelated) == ""
+
+
 def test_launch_setting_added_after_analysis_blocks_removal(repo):
     root = repo.add_wt("launch-late", node_modules=False)
     entry = wp.analyze(repo.entry(root), False)
