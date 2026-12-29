@@ -81,7 +81,8 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
     record["exit_code"] = exit_code
     temporary = record_path.with_suffix(".json.tmp")
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
+        temporary.unlink(missing_ok=True)
+        with temporary.open("x", encoding="utf-8") as handle:
             json.dump(record, handle)
             handle.flush()
             os.fsync(handle.fileno())

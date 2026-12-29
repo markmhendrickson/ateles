@@ -77,7 +77,8 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
 
 @pytest.mark.parametrize("case, reason", [
     ("not_time", "unreadable time"), ("number", "unreadable time"),
-    ("naive", "unreadable time"), ("yesterday", "another day"),
+    ("naive", "unreadable time"), ("naive_end", "unreadable time"),
+    ("yesterday", "another day"),
     ("tomorrow", "another day"), ("reversed", "out of order"),
     ("future_end", "ends after the check"), ("record_link", "not a regular file"),
     ("marker_link", "not a regular file"), ("marker_folder", "not a regular file"),
@@ -94,6 +95,8 @@ def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
         record["started_at"] = 42
     elif case == "naive":
         record["started_at"] = NOW.replace(tzinfo=None).isoformat()
+    elif case == "naive_end":
+        record["ended_at"] = NOW.replace(tzinfo=None).isoformat()
     elif case == "yesterday":
         record["started_at"] = (NOW - timedelta(days=1)).isoformat()
     elif case == "tomorrow":
@@ -134,6 +137,7 @@ def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
     (NOW, NOW, 0),
     (NOW.astimezone(timezone.utc), NOW.astimezone(timezone.utc), 0),
     (NOW - timedelta(microseconds=500000), NOW, -0.5),
+    (NOW.replace(microsecond=800000), NOW.replace(microsecond=800000), 0.2),
 ])
 def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset):
     marker = tmp_path / "delivery-2026-12-28.marker"
@@ -142,7 +146,7 @@ def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset)
     (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
         "started_at": start.isoformat(), "ended_at": end.isoformat(),
         "exit_code": 0, "delivery_marker": str(marker)}))
-    assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, NOW,
+    assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, NOW + timedelta(seconds=1),
                        lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
 
 
@@ -296,6 +300,45 @@ def test_completion_write_failure_alerts_and_keeps_unfinished_record(monkeypatch
     assert record["ended_at"] is None and record["exit_code"] is None
     assert "completion record" in notices[0][0][0]
     assert notices[0][1]["dedupe_key"] == "daily-report:trigger:2026-12-28"
+
+
+@pytest.mark.parametrize("existing", ["link", "file"])
+def test_completion_replaces_leftover_temporary_without_writing_through_it(tmp_path, existing):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    temporary = tmp_path / "run-2026-12-28.json.tmp"
+    target = tmp_path / "other.json"
+    target.write_text("untouched")
+    if existing == "link":
+        temporary.symlink_to(target)
+    else:
+        os.link(target, temporary)
+    assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+                           lambda *_args, **_kwargs: pytest.fail("unexpected alert"), end_clock=lambda: NOW)
+    record_path = tmp_path / "run-2026-12-28.json"
+    assert record_path.is_file() and not record_path.is_symlink()
+    assert json.loads(record_path.read_text())["exit_code"] == 0
+    assert target.read_text() == "untouched"
+
+
+def test_completion_temporary_folder_alerts_and_keeps_unfinished_record(monkeypatch, tmp_path):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    temporary = tmp_path / "run-2026-12-28.json.tmp"
+    temporary.mkdir()
+    original_unlink = Path.unlink
+    unlink_attempts = []
+    def track_unlink(path, *args, **kwargs):
+        if path == temporary:
+            unlink_attempts.append(kwargs.get("missing_ok"))
+        return original_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", track_unlink)
+    notices = []
+    assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+                           lambda *args, **kwargs: notices.append((args, kwargs)) or True) is False
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["ended_at"] is None and record["exit_code"] is None
+    assert len(notices) == 1
+    assert "completion record could not be written" in notices[0][0][0]
+    assert unlink_attempts == [True]
 
 
 def test_trigger_unconfirmed_alert_raises(tmp_path):
