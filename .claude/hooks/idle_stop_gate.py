@@ -222,7 +222,7 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
 
 def query_runnable_tasks(owner: str, base: str, bearer: str) -> list[dict]:
     """Read first pages of server-filtered high-priority and due-soon work."""
-    soon = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat()
+    soon = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat() + "T23:59:59.999999Z"
     filters = ({"priority": {"op": "in", "value": ["urgent", "high"]}},
                {"due_date": {"op": "lte", "value": soon}})
     rows: dict[str, dict] = {}

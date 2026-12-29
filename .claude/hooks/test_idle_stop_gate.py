@@ -228,6 +228,15 @@ class TaskRules(GateCase):
         self.receipt.write_text(json.dumps({**state, "idle_at": gate.time.time() - gate._REPEAT_SECONDS - 1}))
         self.assert_refused(IDLE, [row])
 
+    def test_due_day_timestamp_is_in_the_server_filtered_read(self):
+        due = (gate.datetime.now(gate.timezone.utc).date() + gate.timedelta(days=7)).isoformat() + "T12:00:00Z"
+        code, reason = self.stop([task(status="queued", priority="low", due_date=due)])
+        self.assertEqual(code, 2, reason)
+        self.assertIn(IDLE, reason)
+        due_reads = [body for body in self.bodies if "due_date" in body["snapshot_filters"]]
+        self.assertEqual(len(due_reads), 1)
+        self.assertGreaterEqual(due_reads[0]["snapshot_filters"]["due_date"]["value"], due)
+
     def test_non_lead_and_read_error_do_not_trigger_idle_refusal(self):
         self.role_record("builder")
         self.assert_allowed([task(status="ready", priority="urgent")])
