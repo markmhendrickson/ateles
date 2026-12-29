@@ -152,10 +152,10 @@ def _read_pass(path):
         with path.open(encoding="utf-8") as stream:
             record = json.load(stream)
     except FileNotFoundError: raise
-    except (OSError, ValueError, UnicodeError, TypeError) as exc:
+    except (OSError, ValueError, UnicodeError, TypeError, RecursionError) as exc:
         raise DamagedPassError("unreadable approval record") from exc
     if (not isinstance(record, dict) or type(record.get("time")) not in (int, float)
-            or record["time"] > time.time() + 5
+            or not 0 <= record["time"] <= time.time() + 5
             or type(record.get("background")) is not bool
             or "session_id" not in record
             or record["session_id"] is not None and not isinstance(record["session_id"], str)

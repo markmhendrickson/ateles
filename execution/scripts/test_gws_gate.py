@@ -186,13 +186,14 @@ def test_action_session_digest_and_lifetime(setup_gate):
     named = gmail_gate.write_pass(session_id="session-a", args=SEND, folder=folder)
     assert call(dict(env, CLAUDE_CODE_SESSION_ID="other"), SEND).returncode == 2
     assert named.exists()
-@pytest.mark.parametrize("damage", ["json", "array", "object", "mode", "unreadable", "directory", "time", "field", "actions", "digest"])
+@pytest.mark.parametrize("damage", ["json", "array", "object", "mode", "unreadable", "directory", "time", "nan", "negative_infinity", "nested", "field", "actions", "digest"])
 def test_damaged_pass_blocks_valid_pass(setup_gate, damage):
     env, record, _ = setup_gate
     folder = gmail_gate.state_dir()
     valid = gmail_gate.write_pass(session_id="session-a", folder=folder)
     bad = gmail_gate.write_pass(session_id="session-a", folder=folder)
-    edits = {"time": ("time", time.time() + 6), "field": ("session_id", 7),
+    edits = {"time": ("time", time.time() + 6), "nan": ("time", float("nan")),
+             "negative_infinity": ("time", -float("inf")), "field": ("session_id", 7),
              "actions": ("actions", [7]), "digest": ("digest", "broken")}
     if damage in edits:
         value = json.loads(bad.read_text()); key, replacement = edits[damage]
@@ -201,12 +202,15 @@ def test_damaged_pass_blocks_valid_pass(setup_gate, damage):
         bad.unlink(); bad.mkdir(); (bad / "partial").write_text("unreadable")
     elif damage in ("mode", "unreadable"):
         bad.chmod(0o644 if damage == "mode" else 0)
+    elif damage == "nested":
+        bad.write_text("[" * 200000)
     else:
         bad.write_text({"json": "{", "array": "[]", "object": "{}"}[damage])
     refused = call(approved(env))
     assert refused.returncode == 2 and "damaged" in refused.stderr
     assert valid.exists() and not record.exists()
     gmail_gate.cleanup_session("other", folder=folder)
+    if damage == "nested": assert not bad.exists()
     assert call(approved(env)).returncode == 0
 
 def test_vanished_pass_is_not_damage(tmp_path, monkeypatch):
