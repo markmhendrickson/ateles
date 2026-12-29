@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Stop an assigned lead or desk once when it still owns work in progress without a blocker."""
+"""Stop an assigned lead or desk once when owned work needs movement or dispatch."""
 
 import json
+from datetime import date, datetime, timedelta, timezone
 import os
 import re
 import sys
@@ -21,8 +22,8 @@ neotoma_credentials = si.neotoma_credentials
 
 GATED_LAST_WORDS = {"lead", "desk"}
 EXEMPT_ROLE_WORDS = {("decisions", "desk"), ("swarm", "coordinator")}
-# Only a task in WORKING counts. Startable work, due or not, is not judged by this gate.
 WORKING = ("in_progress",)
+STARTABLE = ("open", "pending", "todo", "ready", "queued")
 # Every other state in use: startable, held, waiting on someone, or finished. A test keeps
 # this in step with TaskStatus. A state in neither list refuses as unknown.
 OTHER = (
@@ -186,6 +187,57 @@ def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
             return rows
 
 
+def query_runnable_tasks(owner: str, base: str, bearer: str) -> list[dict]:
+    """Read all startable tasks; an incomplete read contributes no idle refusal."""
+    rows: list[dict] = []
+    expected_total = None
+    while True:
+        page, total = _query(owner, base, bearer, STARTABLE, _LIMIT, len(rows))
+        if total > 1000 or (expected_total is not None and total != expected_total):
+            raise ValueError("idle task read incomplete")
+        identifiers = {row["entity_id"] for row in page}
+        if len(identifiers) != len(page) or identifiers.intersection(row["entity_id"] for row in rows):
+            raise ValueError("idle task read contains a repeated row")
+        rows.extend(page)
+        expected_total = total
+        if len(rows) == total:
+            return rows
+
+
+def _due_soon(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        due = date.fromisoformat(value[:10])
+        return due <= datetime.now(timezone.utc).date() + timedelta(days=7)
+    except ValueError:
+        return False
+
+
+def _idle_candidates(rows: list[dict], owner: str) -> list[tuple[str, str, int]]:
+    candidates = []
+    for row in rows:
+        fields = _fields(row, owner, STARTABLE)
+        blocker = fields.get("blocked_reason")
+        if blocker is not None and not isinstance(blocker, str):
+            raise ValueError("unreadable task blocker")
+        if blocker and _has_blocker(blocker):
+            continue
+        # A startable task with an assigned live executor is already moving.
+        if fields.get("executor") or fields.get("executor_id"):
+            continue
+        priority = fields.get("priority")
+        rank = {"urgent": 0, "high": 1}.get(priority, 2) if isinstance(priority, str) else 2
+        if rank == 2 and not _due_soon(fields.get("due_date")):
+            continue
+        title = fields.get("title")
+        if not isinstance(title, str):
+            title = "Untitled task"
+        safe_title = "".join(c if c.isprintable() else " " for c in title).strip()[:160]
+        candidates.append((row["entity_id"], safe_title, rank))
+    return sorted(candidates, key=lambda item: (item[2], item[0]))
+
+
 def _has_blocker(value: str) -> bool:
     """Whether the text says something: a visible letter or digit. Marks and symbols alone do not."""
     blank_letters = {"\u115f", "\u1160", "\u3164", "\uffa0"}
@@ -246,10 +298,22 @@ def _already_refused(session_id: str, role: str, owner: str, identifiers: list[s
         return False  # An unreadable receipt proves nothing, so refuse again.
 
 
-def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[str]) -> None:
+def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[str], idle: bool = False) -> None:
     path = si.state_path(session_id + "-idle-stop")
     payload = {"session_id": session_id, "role": role, "owner": owner,
                "task_ids": identifiers, "at": time.time()}
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8")) if not path.is_symlink() else {}
+        if isinstance(previous, dict) and previous.get("session_id") == session_id:
+            if idle and previous.get("role") == role and previous.get("owner") == owner:
+                payload["task_ids"] = previous.get("task_ids", [])
+                payload["at"] = previous.get("at", 0)
+            if "idle_at" in previous:
+                payload["idle_at"] = previous["idle_at"]
+    except (OSError, ValueError, TypeError):
+        pass
+    if idle:
+        payload["idle_at"] = time.time()
     temp_path = None
     try:
         fd, name = tempfile.mkstemp(prefix="idle-stop-", dir=path.parent)
@@ -356,6 +420,27 @@ def main() -> int:
                 _record_refusal(session_id, role, owner, identifiers)
                 reasons.append("Owned tasks in progress still need movement: " + _first_three(identifiers)
                                + ". Move them or record a blocker on each task before ending the turn.")
+            try:
+                idle = _within_limit(deadline, lambda: _idle_candidates(
+                    query_runnable_tasks(owner, base, bearer), owner))
+                path = si.state_path(session_id + "-idle-stop")
+                previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not path.is_symlink() else {}
+                idle_at = previous.get("idle_at") if isinstance(previous, dict) else None
+                recently_refused = (previous.get("session_id") == session_id
+                                    and type(idle_at) in (int, float)
+                                    and 0 <= time.time() - idle_at < _REPEAT_SECONDS)
+                if idle and not recently_refused:
+                    _record_refusal(session_id, role, owner, identifiers, idle=True)
+                    named = ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3])
+                    reasons.append("Runnable high-priority work needs dispatch: " + named
+                                   + ". Dispatch the first one now (file or route a build or task for it) "
+                                   "or record in its notes why it cannot move (the one thing blocking it), then stop.")
+                    si.emit_harness_event_raw(f"idle-stop-{session_id}", {
+                        "event_type": "idle_stop_refusal", "session_id": session_id,
+                        "qualifying_tasks_count": len(idle),
+                    }, log_tag="idle-stop", session_id=session_id)
+            except Exception:  # noqa: BLE001 — idle read and audit failures allow the stop
+                pass
             return _block(" ".join(reasons)) if reasons else 0
         except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
             detail = str(exc)

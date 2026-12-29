@@ -20,6 +20,7 @@ import idle_stop_gate as gate  # noqa: E402
 
 OWNER = "Payments lead session"
 MOVE = "Owned tasks in progress still need movement:"
+IDLE = "Runnable high-priority work needs dispatch:"
 UNKNOWN = "Owned task state is unknown:"
 
 
@@ -53,6 +54,10 @@ class GateCase(unittest.TestCase):
         self.addCleanup(state.stop)
         self.role_path = si.state_path("session-one-role")
         self.receipt = si.state_path("session-one-idle-stop")
+        self.audit = []
+        audit = patch.object(si, "emit_harness_event_raw", side_effect=lambda *a, **k: self.audit.append((a, k)))
+        audit.start()
+        self.addCleanup(audit.stop)
         self.role_record()
 
     def role_record(self, role="Payments lead", **extra):
@@ -105,15 +110,59 @@ class GateCase(unittest.TestCase):
 
 
 class TaskRules(GateCase):
+    def test_runnable_high_priority_refuses_once_and_audits_count(self):
+        # Goes red if a ready high-priority task can end the turn or the audit count is absent.
+        rows = [task("ent_task2", title="Second", status="ready", priority="high"),
+                task("ent_task1", title="First", status="open", priority="urgent"),
+                task("ent_task3", title="Third", status="pending", priority="high"),
+                task("ent_task4", title="Fourth", status="todo", priority="high")]
+        reason = self.assert_refused(IDLE, rows)
+        self.assertIn("First (ent_task1)", reason)
+        self.assertLess(reason.index("First"), reason.index("Second"))
+        self.assertNotIn("Fourth", reason)
+        self.assertIn("Dispatch the first one now", reason)
+        self.assertEqual(self.audit[0][0][1]["qualifying_tasks_count"], 4)
+        self.assert_allowed(rows)
+
+    def test_non_runnable_tasks_allow(self):
+        far = "2099-01-01"
+        rows = [task("ent_blocked", status="open", priority="urgent", blocked_reason="waiting"),
+                task("ent_held", status="awaiting_approval", priority="urgent"),
+                task("ent_executing", status="executing", priority="urgent"),
+                task("ent_routed", status="routed", priority="urgent"),
+                task("ent_executor", status="queued", priority="urgent", executor_id="ent_worker"),
+                task("ent_low", status="ready", priority="low", due_date=far)]
+        self.assert_allowed(rows)
+        self.assertEqual(self.audit, [])
+
+    def test_due_soon_qualifies_and_four_hour_window_expires(self):
+        # Goes red if due-soon low-priority work is missed or the repeat window never expires.
+        due = (gate.datetime.now(gate.timezone.utc).date() + gate.timedelta(days=7)).isoformat()
+        row = task(status="queued", priority="low", due_date=due)
+        self.assert_refused(IDLE, [row])
+        self.assert_allowed([row])
+        state = json.loads(self.receipt.read_text())
+        self.receipt.write_text(json.dumps({**state, "idle_at": gate.time.time() - gate._REPEAT_SECONDS - 1}))
+        self.assert_refused(IDLE, [row])
+
+    def test_non_lead_and_read_error_do_not_trigger_idle_refusal(self):
+        self.role_record("builder")
+        self.assert_allowed([task(status="ready", priority="urgent")])
+        self.role_record()
+        # Goes red if an idle-task read error is treated as evidence of runnable work.
+        with patch.object(gate, "query_runnable_tasks", side_effect=OSError("offline")):
+            self.assert_allowed([task(status="ready", priority="urgent")])
+
     def test_work_in_progress_refuses_whatever_its_due_date(self):
         for due in (None, "2099-01-01", "later", 7):
             with self.subTest(due=due):
                 self.receipt.unlink(missing_ok=True)
                 self.assertIn("ent_task1", self.assert_refused(MOVE, [task(due_date=due)]))
 
-    def test_other_states_allow_whatever_their_due_date(self):
+    def test_non_startable_states_allow_whatever_their_due_date(self):
         for due in (None, "2020-01-01", "soon"):
-            self.assert_allowed([task(f"ent_{state}", status=state, due_date=due) for state in gate.OTHER])
+            self.assert_allowed([task(f"ent_{state}", status=state, due_date=due)
+                                 for state in gate.OTHER if state not in gate.STARTABLE])
 
     def test_a_state_outside_the_lists_refuses_on_every_turn(self):
         resting = task("ent_done", status="done")
@@ -262,7 +311,8 @@ class Reads(GateCase):
         rows += [task(f"ent_open{i:02}", status="open") for i in range(30)]
         rows.append(task("ent_last"))
         self.assertIn(MOVE + " ent_last.", self.stop(rows)[1])
-        self.assertEqual([(b["limit"], b["offset"]) for b in self.bodies], [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0)])
+        self.assertEqual([(b["limit"], b["offset"]) for b in self.bodies],
+                         [(1, 0), (25, 0), (25, 25), (25, 50), (1, 0), (25, 0), (25, 25)])
         for body in self.bodies:
             self.assertEqual(body["sort_by"], "entity_id")
             self.assertEqual(body["snapshot_filters"]["assigned_to"], {"op": "eq", "value": OWNER})
