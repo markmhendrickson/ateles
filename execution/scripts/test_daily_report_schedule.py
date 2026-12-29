@@ -25,7 +25,7 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True)
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
     assert calls[0][0] == ["python3", "report.py"]
-    assert calls[0][1]["timeout"] > 0
+    assert calls[0][1]["timeout"] == trigger.TIMEOUT_SECONDS
     assert record["exit_code"] == 0
     assert record["started_at"] and record["ended_at"]
     assert Path(record["delivery_marker"]).exists()
@@ -85,13 +85,26 @@ def test_launchd_templates_have_madrid_local_calendar_times():
         assert "{{" in path.read_text()
 
 
+def test_command_limit_ends_before_delivery_check():
+    import plistlib
+
+    launchd = Path("deploy/launchd")
+    trigger_plist = plistlib.loads((launchd / "com.ateles.daily-report-trigger.plist.template").read_bytes())
+    check_plist = plistlib.loads((launchd / "com.ateles.daily-report-delivery-check.plist.template").read_bytes())
+    start = trigger_plist["StartCalendarInterval"]
+    check_start = check_plist["StartCalendarInterval"]
+    interval = (check_start["Hour"] * 60 + check_start["Minute"] -
+                start["Hour"] * 60 - start["Minute"]) * 60
+    assert interval - trigger.TIMEOUT_SECONDS >= 60
+
+
 def test_timeout_leaves_completed_failure_record(tmp_path):
     import subprocess
 
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
 
     def timeout(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired("report", 600)
+        raise subprocess.TimeoutExpired("report", trigger.TIMEOUT_SECONDS)
 
     assert trigger.trigger(env, NOW, timeout, lambda *_args, **_kwargs: True) is False
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())

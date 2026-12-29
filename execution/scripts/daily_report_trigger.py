@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 MADRID = ZoneInfo("Europe/Madrid")
 COMMAND_SETTING = "ATELES_DAILY_REPORT_COMMAND"
 STATE_SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
-TIMEOUT_SECONDS = 600
+TIMEOUT_SECONDS = 480
 
 
 def _alert(notify, day: str, message: str) -> None:
