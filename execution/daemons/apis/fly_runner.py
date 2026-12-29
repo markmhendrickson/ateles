@@ -3619,12 +3619,11 @@ class _CrossProcessLoginLock:
     A waiting lens review is served before any waiting build, in any process.
     While it waits, a review holds a SHARED ``flock`` on
     ``fly-login-<provider>.review-waiting.lock``; a build that sees that file
-    held does not try for the machine (and, when the review waits in this
-    process, lets go of the in-process lock so the review can reach the lock
-    file). The kernel drops the marker when the waiter's descriptor closes,
-    so a cancelled or dead review waiter blocks nobody. Time a build spends
-    standing aside while the machine is free is not charged to its queue
-    wait, up to ``LOGIN_REVIEW_YIELD_MAX_SECONDS``.
+    held does not try for the machine when using the lock directly (and, when
+    the review waits in this process, lets go of the in-process lock so the
+    review can reach the lock file). Ledger-backed launches instead use live
+    review rows for priority: a marker with no live row cannot stall builds.
+    The kernel drops the marker when the waiter's descriptor closes.
     """
 
     def __init__(self, provider: str, lock_dir: Path, machine_id: str, *, legacy: bool = True):
@@ -3756,9 +3755,11 @@ class _CrossProcessLoginLock:
         self._fd = fd
         return True
 
-    async def try_acquire(self, *, review: bool = False) -> bool:
+    async def try_acquire(self, *, review: bool = False,
+                          respect_review_marker: bool = True) -> bool:
         """Take an idle machine immediately, leaving no lock on failure."""
-        if self._local.locked() or (not review and self.review_waiting()):
+        if self._local.locked() or (not review and respect_review_marker
+                                    and self.review_waiting()):
             return False
         await self._local.acquire()
         fds: list[int] = []
@@ -3956,7 +3957,8 @@ def _queue_head(rows: list[dict]) -> dict:
 
 async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_dir: Path,
                             timeout: float, *, review: bool, ledger: FlyLedger | None = None,
-                            run_id: str = "", clock: Callable[[], float] = time.time,
+                            run_id: str = "", task_id: str = "", owner: str = "",
+                            clock: Callable[[], float] = time.time,
                             wait_report: Callable[[str], Awaitable[None]] | None = None,
                             ) -> tuple[str, _CrossProcessLoginLock]:
     """Queue locally and take a free machine when the ledger gives us a turn."""
@@ -3979,26 +3981,11 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
     marker = None
     reported_unknown = False
     reported_drain = False
-    credited = 0.0
     try:
         if review:
             marker = await locks[0]._mark_review_waiting(loop, deadline)
             locks[0]._reviews_waiting += 1
         while True:
-            if (ledger is not None and len(locks) == 1 and not review
-                    and loop.time() < deadline
-                    and credited < LOGIN_REVIEW_YIELD_MAX_SECONDS
-                    and locks[0].review_waiting() and not locks[0].locked()
-                    and not locks[0].held_elsewhere()):
-                # Priority yielding stays inside the dispatch's queue limit.
-                started = loop.time()
-                await asyncio.sleep(min(LOGIN_LOCK_POLL_SECONDS,
-                                        LOGIN_REVIEW_YIELD_MAX_SECONDS - credited,
-                                        deadline - started))
-                credit = min(loop.time() - started,
-                             LOGIN_REVIEW_YIELD_MAX_SECONDS - credited)
-                credited += credit
-                continue
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError
@@ -4007,7 +3994,7 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                     turn = next((token for token, priority in waiters if priority),
                                 waiters[0][0])
                     if (ledger is not None or ticket is turn) and (
-                            review or not locks[0].review_waiting()):
+                            ledger is not None or review or not locks[0].review_waiting()):
                         # Direct callers without a ledger still race for the lock;
                         # only ledger-backed launches have a cross-process queue.
                         eligible = ledger is None
@@ -4021,6 +4008,20 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                                     eligible = mine is _queue_head(rows)
                                 else:
                                     unknown_reason = "caller waiter row is absent"
+                                    if review and task_id and owner:
+                                        await asyncio.to_thread(
+                                            ledger.queue_enter, run_id, provider,
+                                            task_id, owner, clock(), review=True)
+                                        # Recheck the live queue now. A short wait can
+                                        # expire during the next poll even though the
+                                        # re-entered review already has its turn.
+                                        rows, _ = await asyncio.to_thread(
+                                            ledger.queue_snapshot, provider, clock())
+                                        mine = next((row for row in rows
+                                                     if row["run_id"] == run_id), None)
+                                        if mine is not None:
+                                            unknown_reason = None
+                                            eligible = mine is _queue_head(rows)
                             except Exception as exc:
                                 unknown_reason = f"ledger read failed ({type(exc).__name__})"
                             if unknown_reason is not None and not reported_unknown:
@@ -4040,8 +4041,48 @@ async def _first_free_login(provider: str, machine_ids: tuple[str, ...], lock_di
                             else:
                                 reported_drain = False
                                 for mid, lock in zip(machine_ids, locks):
-                                    if await lock.try_acquire(review=review):
-                                        return mid, lock
+                                    if not review and ledger is not None:
+                                        # The ledger decides priority, but an unreadable
+                                        # marker still makes admission unsafe.
+                                        lock.review_waiting()
+                                    if await lock.try_acquire(
+                                            review=review,
+                                            respect_review_marker=ledger is None):
+                                        admitted = False
+                                        try:
+                                            if ledger is None:
+                                                admitted = True
+                                            else:
+                                                # The queue can change after the first
+                                                # read and before the machine lock is
+                                                # taken. Recheck while holding it so a
+                                                # newly waiting review gets its turn.
+                                                try:
+                                                    rows, _ = await asyncio.to_thread(
+                                                        ledger.queue_snapshot,
+                                                        provider, clock())
+                                                    mine = next((row for row in rows
+                                                                 if row["run_id"] == run_id), None)
+                                                    if mine is None:
+                                                        unknown_reason = "caller waiter row is absent"
+                                                    else:
+                                                        unknown_reason = None
+                                                        admitted = mine is _queue_head(rows)
+                                                except Exception as exc:
+                                                    unknown_reason = (
+                                                        f"ledger read failed ({type(exc).__name__})")
+                                                if unknown_reason is not None and not reported_unknown:
+                                                    message = ("login queue state unknown: "
+                                                               f"{unknown_reason}; waiting to retry")
+                                                    log.warning("[fly] run=%s: %s", run_id, message)
+                                                    if wait_report is not None:
+                                                        await wait_report(message)
+                                                    reported_unknown = True
+                                            if admitted:
+                                                return mid, lock
+                                        finally:
+                                            if not admitted:
+                                                lock.release()
             await asyncio.sleep(min(LOGIN_REVIEW_POLL_SECONDS if review else
                                     LOGIN_LOCK_POLL_SECONDS, max(0, deadline - loop.time())))
     finally:
@@ -4555,17 +4596,16 @@ class FlyExecutor:
                     entry_holder = holder.get("task_id") or holder["run_id"]
                 updater = asyncio.create_task(
                     self._queue_updates(job, lock, entered, queue_wait, stop_updates))
-                # The ledger orders waiters across processes; the review
-                # marker keeps builds behind waiting lens reviews.
+                # The ledger orders live waiters across processes.
                 # Queue time does not count against the dispatch timeout.
                 login_id, lock = await _first_free_login(
                     job.provider, machine_ids, self.config.ledger_path.parent,
                     max(0.0, queue_wait - (self._clock() - entered)),
                     review=review, ledger=self.ledger, run_id=job.run_id,
+                    task_id=job.task_id, owner=self.instance_id,
                     clock=self._clock,
                     wait_report=lambda line: self._queued_task_note(job, line))
-                # The inner queue may credit a build for yielding to a review.
-                # That priority credit cannot extend the outer queue limit.
+                # The outer queue limit also covers ledger reads and lock handoff.
                 if self._clock() - entered >= queue_wait:
                     lock.release()
                     raise asyncio.TimeoutError
