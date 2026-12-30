@@ -66,14 +66,15 @@ def test_approval_holds_for_its_session_and_action_only(tmp_path):
     assert _use(tmp_path)
 
 
-def test_approval_without_a_named_action_covers_one_call_of_any_kind(tmp_path):
-    _open(tmp_path, actions=())
+def test_approval_for_any_action_must_say_so_and_covers_one_call(tmp_path):
+    _open(tmp_path, actions=[approval.ANY_ACTION])
     assert _use(tmp_path, action="drafts delete")
     assert not _use(tmp_path)
 
 
 @pytest.mark.parametrize("wrong", [{"session": None}, {"session": ""}, {"session": 7}, {"tool_id": None},
-                                   {"tool_id": ""}, {"tool_id": 7}, {"actions": [None]}, {"actions": [""]}])
+                                   {"tool_id": ""}, {"tool_id": 7},
+                                   {"actions": []}, {"actions": [None]}, {"actions": [""]}])
 def test_approval_needs_its_ids_and_named_actions(tmp_path, wrong):
     with pytest.raises(ValueError):
         _open(tmp_path, **wrong)
@@ -124,6 +125,18 @@ def test_approval_that_expires_during_the_claim_gives_no_call(tmp_path, monkeypa
     assert _use(tmp_path) is False
     monkeypatch.undo()
     assert not _use(tmp_path)
+
+
+@pytest.mark.parametrize("back", [0.01, 1, approval.CLOCK_STEP - 1])
+def test_slightly_future_approval_gives_no_call(tmp_path, monkeypatch, back):
+    """The clock was corrected by some seconds. The approval waits until its date has come, and no second one opens."""
+    _open(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(approval.time, "time", lambda: json.loads(approval._path(tmp_path, "one").read_text())["time"] - back)
+    assert not _use(tmp_path)
+    assert not _opens(tmp_path)
+    monkeypatch.setattr(approval.time, "time", lambda: now)
+    assert _use(tmp_path), "the refused use did not take the call"
 
 
 def _close_by_hand(folder):
@@ -195,7 +208,7 @@ def test_of_two_at_once_one_opens_and_one_uses(tmp_path, expired):
 
 EDITS = {"future": {"time": time.time() + 86400}, "nan": {"time": float("nan")}, "negative": {"time": -1},
          "no time": {"time": None}, "owner": {"tool_use_id": 7}, "no owner": {"tool_use_id": None},
-         "empty owner": {"tool_use_id": ""}, "actions": {"actions": [7]}, "no actions": {"actions": None},
+         "empty owner": {"tool_use_id": ""}, "actions": {"actions": [7]}, "no actions": {"actions": None}, "empty actions": {"actions": []},
          "used": {"used": 0}, "not used": {"used": None}, "session": {"session_id": "other"}}
 TEXTS = {"json": "{", "array": "[]", "object": "{}", "nested": "[" * 200000, "empty": ""}
 
@@ -299,6 +312,10 @@ def test_linked_folder_is_refused(tmp_path):
     (tmp_path / "link").symlink_to(tmp_path / "real")
     with pytest.raises(OSError):
         _open(tmp_path / "link")
+    path = _open(tmp_path / "real")
+    assert not _use(tmp_path / "link")
+    _close_by_hand(tmp_path / "link")
+    assert path.exists()
 
 
 def test_close_removes_old_files_only(tmp_path):

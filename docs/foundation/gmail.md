@@ -70,7 +70,9 @@ the variable is exported. The record is one file per session. It holds the time,
 the session and tool-use ids, the kind of action the command shows and whether
 its call was used, never command text. It is read and changed only under a lock,
 so an approval that was closed or replaced gives no call. The launcher takes the
-call before it starts the original.
+call before it starts the original. A command that shows no kind of action, such
+as one that starts a script, gets an approval for one call of any kind, and the
+record says so in so many words.
 
 An approval names its command, and a command that ends closes only its own. No
 approval opens without the ids of the session and the command. A damaged record

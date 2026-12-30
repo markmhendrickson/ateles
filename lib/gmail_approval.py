@@ -20,7 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_AGE = 600
-CLOCK_STEP = 5  # seconds that a date may lie in the future
+CLOCK_STEP = 5  # a clock corrected by some seconds does not end or damage an approval
+ANY_ACTION = "any action"  # for a command that does not show which call it makes, such as a script
 
 
 class DamagedApprovalError(ValueError):
@@ -45,9 +46,18 @@ def _is_id(value):
     return isinstance(value, str) and bool(value)
 
 
-def _is_current(moment):
-    """Within the ten minutes. A moment in the future gives no age, so it does not count."""
+def _is_open(moment):
+    """Whether what was written at this moment still stands in the way of a new approval."""
     return -CLOCK_STEP <= time.time() - moment <= MAX_AGE
+
+
+def _gives_call(moment):
+    """Within the ten minutes. A moment in the future gives no age, so it gives no call."""
+    return 0 <= time.time() - moment <= MAX_AGE
+
+
+def _usable(folder):
+    return folder.is_dir() and not folder.is_symlink()
 
 
 def _path(folder, session_id):
@@ -77,7 +87,7 @@ def _read(path, session_id):
             or not 0 <= record["time"] <= time.time() + CLOCK_STEP
             or record.get("session_id") != session_id
             or not _is_id(record.get("tool_use_id"))
-            or not isinstance(record.get("actions"), list)
+            or not isinstance(record.get("actions"), list) or not record["actions"]
             or not all(_is_id(action) for action in record["actions"])
             or not isinstance(record.get("used"), bool)):
         raise DamagedApprovalError("invalid approval record")
@@ -106,16 +116,17 @@ def _remove(path):
 def open_approval(session_id, tool_use_id, actions, folder=None):
     """Open the one approval of this session for one command, or raise ApprovalOpen.
 
-    An empty list of actions covers one gated call of any kind.
+    The actions name the calls that the command shows. A command that shows none
+    needs ANY_ACTION in so many words; an empty list opens nothing.
     """
     if not _is_id(session_id) or not _is_id(tool_use_id):
         raise ValueError("an approval needs the ids of its session and its command")
     actions = list(actions)
-    if not all(_is_id(action) for action in actions):
+    if not actions or not all(_is_id(action) for action in actions):
         raise ValueError("an approval names its actions in words")
     folder = Path(folder) if folder is not None else state_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if folder.is_symlink() or not folder.is_dir():
+    if not _usable(folder):
         raise OSError("approval folder is not a directory")
     os.chmod(folder, 0o700)
     path = _path(folder, session_id)
@@ -127,7 +138,7 @@ def open_approval(session_id, tool_use_id, actions, folder=None):
         except DamagedApprovalError:
             started, damaged = path.lstat().st_mtime, True
         if started is not None:
-            if _is_current(started):
+            if _is_open(started):
                 raise ApprovalOpen(started + MAX_AGE, damaged)
             _remove(path)
         _write(path, {"time": time.time(), "session_id": session_id, "tool_use_id": tool_use_id,
@@ -138,7 +149,7 @@ def open_approval(session_id, tool_use_id, actions, folder=None):
 def use_approval(action, session_id, approval_value, folder=None):
     """Take this session's right to one call of this kind. True exactly once."""
     folder = Path(folder) if folder is not None else state_dir()
-    if approval_value != "1" or not _is_id(session_id) or not _is_id(action) or not folder.is_dir():
+    if approval_value != "1" or not _is_id(session_id) or not _is_id(action) or not _usable(folder):
         return False
     path = _path(folder, session_id)
     with _locked(folder):
@@ -146,11 +157,11 @@ def use_approval(action, session_id, approval_value, folder=None):
             record = _read(path, session_id)
         except FileNotFoundError:
             return False
-        if record["used"] or (record["actions"] and action not in record["actions"]):
+        if record["used"] or not _gives_call(record["time"]) or not {action, ANY_ACTION} & {*record["actions"]}:
             return False
         _write(path, {**record, "used": True})
-        # Last, so that no pause before it can stretch the limit.
-        return _is_current(record["time"])
+        # Again, and last, so that no pause before it can stretch the limit.
+        return _gives_call(record["time"])
 
 
 def close_approval(session_id, tool_use_id, folder=None):
@@ -161,7 +172,7 @@ def close_approval(session_id, tool_use_id, folder=None):
     a damaged record names no owner, so it stays until then or MAX_AGE.
     """
     folder = Path(folder) if folder is not None else state_dir()
-    if not _is_id(session_id) or not folder.is_dir():
+    if not _is_id(session_id) or not _usable(folder):
         return
     path = _path(folder, session_id)
     with _locked(folder):
@@ -173,7 +184,7 @@ def close_approval(session_id, tool_use_id, folder=None):
             _remove(path)
         for old in (*folder.glob("approval-*"), *folder.glob("new-*")):
             try:
-                if not _is_current(old.lstat().st_mtime):
+                if not _is_open(old.lstat().st_mtime):
                     _remove(old)
             except OSError:
                 pass
