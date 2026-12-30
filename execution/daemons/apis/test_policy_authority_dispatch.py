@@ -47,6 +47,9 @@ def admission(monkeypatch):
     monkeypatch.setattr(skill_runner, "_load_agent_def", lambda name: role)
     monkeypatch.setattr(al, "NEOTOMA_BEARER_TOKEN", "test-token")
     monkeypatch.setattr(al.ns, "via_cli_enabled", lambda: False)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", lambda seconds: None, raising=False)
+    monkeypatch.setattr(skill_runner, "_authority_read_jitter", lambda: 0.0)
+    skill_runner._authority_cache.clear()
 
     def transport(self, method, url, body=None, deadline=None):
         if url.endswith("/list_relationships"):
@@ -210,6 +213,82 @@ def test_policy_recovery_is_read_again_and_carries_the_rule(admission):
     admission["query"] = POLICIES
     prompt = skill_runner._load_active_policy_prompt("pavo")
     assert "Keep the required policy canary." in prompt
+
+
+def test_partial_policy_page_is_not_cached(admission):
+    admission["query"] = {"entities": POLICIES["entities"], "next_cursor": "more"}
+    with pytest.raises(al.AgentPolicyUnavailable):
+        skill_runner._load_active_policy_prompt("pavo", agent_definition_id="ent_role")
+    admission["query"] = POLICIES
+    assert "Keep the required policy canary." in skill_runner._load_active_policy_prompt(
+        "pavo", agent_definition_id="ent_role"
+    )
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("slow read"), httpx.ConnectError("connection lost")])
+def test_transient_failure_then_success_admits_policy_in_same_dispatch(admission, monkeypatch, failure):
+    calls = []
+    sleeps = []
+    original = al.AgentLoader._neotoma
+
+    def transport(self, method, url, body=None, deadline=None):
+        if body and body.get("entity_type") == "agent_policy":
+            calls.append((self._budget.resolved().total_s, deadline - al._monotonic()))
+            if len(calls) == 1:
+                raise failure
+        return original(self, method, url, body, deadline)
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", transport)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
+    result = once()
+    assert not result.policy_unavailable
+    assert admission["effects"] == ["provider"]
+    assert len(calls) == 2
+    assert all(budget == 8.0 and 0 < remaining <= 8.0 for budget, remaining in calls)
+    assert sleeps == [2.0]
+
+
+def test_three_policy_timeouts_refuse_with_attempt_count(admission, monkeypatch):
+    calls = []
+    sleeps = []
+
+    def timeout(*args, **kwargs):
+        calls.append(1)
+        raise httpx.ReadTimeout("private detail")
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", timeout)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
+    result = once()
+    assert result.policy_unavailable
+    assert "3 attempt(s)" in result.error
+    assert "private detail" not in result.error
+    assert admission["effects"] == []
+    assert len(calls) == 3
+    assert sleeps == [2.0, 4.0]
+
+
+@pytest.mark.parametrize("answer", [{"entities": ["malformed"]}, httpx.HTTPStatusError(
+    "auth failure", request=httpx.Request("POST", "https://example.invalid"),
+    response=httpx.Response(401, request=httpx.Request("POST", "https://example.invalid")),
+)])
+def test_invalid_or_auth_policy_read_is_not_retried(admission, monkeypatch, answer):
+    calls = []
+    sleeps = []
+    original = al.AgentLoader._neotoma
+
+    def transport(self, method, url, body=None, deadline=None):
+        if body and body.get("entity_type") == "agent_policy":
+            calls.append(1)
+        return original(self, method, url, body, deadline)
+
+    admission["query"] = answer
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", transport)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
+    result = once()
+    assert result.policy_unavailable
+    assert admission["effects"] == []
+    assert len(calls) == 1
+    assert sleeps == []
 
 
 @pytest.mark.parametrize("stage", ["query", "edges"])

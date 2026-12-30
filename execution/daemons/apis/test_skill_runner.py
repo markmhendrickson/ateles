@@ -159,6 +159,7 @@ class TestAgentDefCache:
     def setup_method(self) -> None:
         # Clear the module-level cache before each test
         skill_runner._agent_def_cache.clear()
+        skill_runner._authority_cache.clear()
 
     def test_cache_populated_on_first_load(self) -> None:
         fake_def = _make_def(name="monedula")
@@ -182,28 +183,80 @@ class TestAgentDefCache:
             skill_runner._load_agent_def("monedula")
             assert MockLoader.call_count == 1
 
-    def test_fresh_binding_ignores_and_preserves_process_cache(self) -> None:
+    def test_expired_definition_is_read_again(self) -> None:
+        now = [100.0]
+        fake_def = _make_def(name="monedula")
+        with patch.object(skill_runner, "_authority_now", lambda: now[0]):
+            with patch("skill_runner.AgentLoader") as loader:
+                loader.return_value.load.return_value = fake_def
+                skill_runner._load_agent_def("monedula")
+                now[0] += 61.0
+                skill_runner._load_agent_def("monedula")
+                assert loader.call_count == 2
+
+    def test_observed_fingerprint_change_replaces_cached_definition(self) -> None:
+        original = _make_def(name="pavo", prompt_markdown="old")
+        changed = _make_def(name="pavo", prompt_markdown="new")
+        with patch("skill_runner.AgentLoader") as loader:
+            loader.return_value.load.side_effect = [original, changed]
+            assert skill_runner._load_agent_def("pavo") is original
+            assert skill_runner._load_agent_def("pavo", fresh=True) is changed
+            assert skill_runner._load_agent_def("pavo") is changed
+            assert loader.call_count == 2
+
+    def test_changed_definition_invalidates_role_policy_rendering(self) -> None:
+        original = _make_def(name="pavo", prompt_markdown="old")
+        changed = _make_def(name="pavo", prompt_markdown="new")
+        with patch("skill_runner.AgentLoader") as loader:
+            loader.return_value.load.side_effect = [original, changed]
+            loader.return_value.render_policy_prompt.side_effect = ["old rule", "new rule"]
+            skill_runner._load_agent_def("pavo")
+            assert skill_runner._load_active_policy_prompt(
+                "pavo", agent_definition_id=original.entity_id
+            ) == "old rule"
+            skill_runner._load_agent_def("pavo", fresh=True)
+            assert skill_runner._load_active_policy_prompt(
+                "pavo", agent_definition_id=changed.entity_id
+            ) == "new rule"
+
+    def test_fresh_binding_replaces_observed_definition(self) -> None:
         stale = _make_def(name="pavo", prompt_markdown="stale")
         fresh = _make_def(name="pavo", prompt_markdown="fresh")
         skill_runner._agent_def_cache["pavo"] = stale
         with patch("skill_runner.AgentLoader") as loader:
             loader.return_value.load.return_value = fresh
             assert skill_runner._load_agent_def(" PAVO ", fresh=True) is fresh
-        assert skill_runner._agent_def_cache == {"pavo": stale}
+        assert skill_runner._agent_def_cache == {"pavo": fresh}
 
-    def test_concurrent_fresh_bindings_leave_cache_unchanged(self) -> None:
-        from concurrent.futures import ThreadPoolExecutor
+    def test_concurrent_fresh_bindings_share_read(self) -> None:
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from threading import Barrier, Event
         stale = _make_def(name="pavo", prompt_markdown="stale")
         fresh = _make_def(name="pavo", prompt_markdown="fresh")
         skill_runner._agent_def_cache["pavo"] = stale
-        with patch("skill_runner.AgentLoader") as loader:
-            loader.return_value.load.return_value = fresh
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                loaded = list(pool.map(
-                    lambda _: skill_runner._load_agent_def("pavo", fresh=True), range(2)
-                ))
+        start = Barrier(2)
+        follower_waiting = Event()
+
+        class TrackingFuture(Future):
+            def result(self, timeout=None):
+                follower_waiting.set()
+                return super().result(timeout)
+
+        def read():
+            assert follower_waiting.wait(3.0)
+            return fresh
+
+        with patch.object(skill_runner, "Future", TrackingFuture):
+            with patch("skill_runner.AgentLoader") as loader:
+                loader.return_value.load.side_effect = read
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    loaded = list(pool.map(
+                        lambda _: (start.wait(), skill_runner._load_agent_def("pavo", fresh=True))[1],
+                        range(2),
+                    ))
         assert loaded == [fresh, fresh]
-        assert skill_runner._agent_def_cache == {"pavo": stale}
+        assert skill_runner._agent_def_cache == {"pavo": fresh}
+        assert loader.call_count == 1
 
     @pytest.mark.parametrize("change", [
         {"name": "other"}, {"entity_id": ""}, {"status": "disabled"},
@@ -361,15 +414,80 @@ def _loader_with_no_policies():
 
 
 class TestActivePolicyCarrier:
-    def test_policy_is_rendered_fresh_for_every_dispatch(self) -> None:
+    def setup_method(self) -> None:
+        skill_runner._authority_cache.clear()
+
+    def test_concurrent_policy_dispatches_share_one_read(self) -> None:
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from threading import Barrier, Event, Lock
+
+        callers = 8
+        start = Barrier(callers)
+        all_waiting = Event()
+        waiter_lock = Lock()
+        waiters = [0]
+
+        class TrackingFuture(Future):
+            def result(self, timeout=None):
+                with waiter_lock:
+                    waiters[0] += 1
+                    if waiters[0] == callers - 1:
+                        all_waiting.set()
+                return super().result(timeout)
+
+        def render(**kwargs):
+            assert all_waiting.wait(3.0)
+            return "verified policy"
+
+        with patch.object(skill_runner, "Future", TrackingFuture):
+            with patch("skill_runner.AgentLoader") as loader:
+                loader.return_value.render_policy_prompt.side_effect = render
+
+                def dispatch(_):
+                    start.wait()
+                    return skill_runner._load_active_policy_prompt(
+                        "cicada", agent_definition_id="ent_role"
+                    )
+
+                with ThreadPoolExecutor(max_workers=callers) as pool:
+                    assert list(pool.map(dispatch, range(callers))) == ["verified policy"] * callers
+                assert loader.call_count == 1
+
+    def test_policy_is_reused_inside_window_and_read_after_expiry(self) -> None:
+        now = [100.0]
+        with patch.object(skill_runner, "_authority_now", lambda: now[0]):
+            with patch("skill_runner.AgentLoader") as MockLoader:
+                instance = _loader_with_no_policies()
+                instance.render_policy_prompt.side_effect = ["first", "second"]
+                MockLoader.return_value = instance
+
+                assert skill_runner._load_active_policy_prompt("cicada") == "first"
+                assert skill_runner._load_active_policy_prompt("cicada") == "first"
+                now[0] += 61.0
+                assert skill_runner._load_active_policy_prompt("cicada") == "second"
+
+            assert MockLoader.call_count == 2
+
+    def test_failure_after_expiry_refuses_without_stale_policy(self) -> None:
+        now = [100.0]
+        with patch.object(skill_runner, "_authority_now", lambda: now[0]):
+            with patch("skill_runner.AgentLoader") as MockLoader:
+                instance = _loader_with_no_policies()
+                instance.render_policy_prompt.side_effect = ["valid", RuntimeError("unavailable")]
+                MockLoader.return_value = instance
+                assert skill_runner._load_active_policy_prompt("cicada") == "valid"
+                now[0] += 61.0
+                with pytest.raises(skill_runner.AgentPolicyUnavailable):
+                    skill_runner._load_active_policy_prompt("cicada")
+
+    def test_failed_policy_read_is_not_cached(self) -> None:
         with patch("skill_runner.AgentLoader") as MockLoader:
             instance = _loader_with_no_policies()
-            instance.render_policy_prompt.side_effect = ["first", "second"]
+            instance.render_policy_prompt.side_effect = [RuntimeError("unavailable"), "valid"]
             MockLoader.return_value = instance
-
-            assert skill_runner._load_active_policy_prompt("cicada") == "first"
-            assert skill_runner._load_active_policy_prompt("cicada") == "second"
-
+            with pytest.raises(skill_runner.AgentPolicyUnavailable):
+                skill_runner._load_active_policy_prompt("cicada")
+            assert skill_runner._load_active_policy_prompt("cicada") == "valid"
         assert MockLoader.call_count == 2
 
     def test_policy_render_failure_refuses_dispatch(self) -> None:
