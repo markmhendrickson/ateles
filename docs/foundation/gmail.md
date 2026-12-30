@@ -58,31 +58,31 @@ which is a `vendor_binding` context entity resolved at runtime and never named h
 ## Local command approval boundary
 
 The `gws` launcher is a local guard for calls that can send mail or change or
-delete a draft. The PreToolUse Bash hook records one small approval pass for
-each command part prefixed inline with `ATELES_ALLOW_GMAIL_SEND=1`, including a
-part that starts a script. It records a timestamp, session and tool-use ids when available,
-background status, and optionally an exact-argument digest; it never records
-command text. Each gated `gws` invocation atomically consumes one pass before
-starting the original program. A second invocation needs another approval.
-PostToolUse and PostToolUseFailure remove unused foreground passes for the completed
-tool use (falling back to session id when either side lacks a tool-use id).
-Tool-reported or shell-background commands keep their passes until used or ten minutes pass.
+delete a draft. One approval, the prefix `ATELES_ALLOW_GMAIL_SEND=1` typed in
+front of one command, gives the right to one gated call, also when a script
+makes that call. The PreToolUse Bash hook opens the approval; PostToolUse and
+PostToolUseFailure close it when the command ends. Ten minutes is the limit.
 
-The text-checking hook refuses relevant commands if its classifier helper cannot load;
-recording failures still emit a visible diagnostic. The launcher fails closed for a gated call when a pass is
-missing, expired, malformed, unreadable, or already used. Other calls exec the
-original program, preserving its arguments, streams, signals, and exit status.
-Installation copies the launcher and its standard-library helper beside the
-real `gws` program, so changing checkout branches cannot change the active
-gate. The installer preserves an npm symlink under `gws.ateles-original` and
-atomically replaces the `gws` command name. `--check` detects an npm update
-that restores the original; another install repairs it.
+A session has one open approval at a time, so no command can use the approval
+of another. The hook refuses a second approval while one is open, two approvals
+in one command, an approved command in the background, and an approval while
+the variable is exported. The record holds the time, the session and tool-use
+ids and the kind of action the command shows, never command text. The launcher
+takes the right to the call in one atomic step before it starts the original.
+Closing by hand (`gmail_pass_cleanup.py --close`) only takes a right away.
 
-This boundary prevents accidental sends. A caller intentionally invoking the
-original name, writing a pass directly, or calling the Gmail API directly can
-bypass it. A harness without the PreToolUse hook creates no pass and its gated
-calls are refused. Do not install the launcher until the scheduled-mail path
-uses approval passes in the separate follow-up build.
+The hook refuses relevant commands if its classifier cannot load. If it cannot
+record an approval it says so, and the launcher refuses the gated call. The
+launcher refuses a gated call when the approval is missing, used, expired,
+damaged, or for another action or session. Other calls run the original with
+the same arguments, streams, signals and exit status. Installation copies the
+launcher and its helper beside the real program, so a change of branch does not
+change the active gate; `--check` detects an npm update that undid it.
+
+This prevents mistakes, not a deliberate bypass. A process left running after
+its approved command ended can use a later approval of the same session. A
+harness without the hook opens no approval, so its gated calls are refused. Do
+not install the launcher until the scheduled mail has passes of its own.
 
 ## What artifacts this system holds
 
