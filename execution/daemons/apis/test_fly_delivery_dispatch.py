@@ -21,6 +21,7 @@ import fly_runner
 import skill_runner
 from lib import github_app_token
 from lib.daemon_runtime import artifact_resolver
+from lib.notify import Priority
 from skill_runner import SkillResult
 from test_swarm_dispatch import (
     SwarmDispatcher,
@@ -832,6 +833,27 @@ def test_pipeline_notification_carries_the_recovery_steps(monkeypatch, status):
         )
     )
     assert_recovery_text(d.notifier.sent[-1], status)
+
+
+def test_prelaunch_connection_refusal_releases_receipt_and_alerts(monkeypatch):
+    monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
+
+    async def run(*a, **kw):
+        return SkillResult(
+            "cicada", False, None, "", "",
+            error="fly runner refused: Fly launch failed: connection never made",
+            fly_nothing_launched=True,
+        )
+
+    monkeypatch.setattr("swarm_dispatch.run_skill", run)
+    d = dispatcher()
+    asyncio.run(d._hand_off_to_build(
+        trigger(), _empty_spec_state(), completed=[], spec_action="review",
+        spec_ready_key="spec"))
+    assert KEY not in delivery._delivery_ledger().delivery_receipts()
+    assert any("Fly delivery needs operator reconciliation" in message
+               for message in d.notifier.sent)
+    assert d.notifier.priorities[-1] == Priority.OPERATOR_DECISION
 
 
 # ── A dispatch changes only the receipt it reserved ──
