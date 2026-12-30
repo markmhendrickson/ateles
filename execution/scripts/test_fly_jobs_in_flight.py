@@ -238,6 +238,9 @@ case "$1" in
     [ -n "${MERGE_DELAY:-}" ] && sleep "$MERGE_DELAY" >/dev/null 2>&1
     exit "${MERGE_RC:-0}" ;;
   diff)
+    if [ "$2" = "--name-status" ]; then
+      printf '%s\\0%s\\0' M "${CHANGED_PATH:-execution/daemons/apis/fly_runner.py}"
+    fi
     exit "${DIFF_RC:-0}" ;;
   merge-base)
     exit "${MERGE_BASE_RC:-0}" ;;
@@ -325,6 +328,30 @@ def test_redeploy_defers_while_a_fly_job_is_in_flight(tmp_path):
     marker = helper.drain_path(ledger)
     assert json.loads(marker.read_text())["target"] == "bbbbbbb"
     assert FIXTURE_NONCE not in result.stdout + result.stderr
+
+
+def test_docs_only_merge_skips_drain_and_restart_with_live_fly_job(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    env, calls = _setup_redeploy(tmp_path, ledger)
+    env["CHANGED_PATH"] = "docs/guide.md"
+    result, recorded = _invoke(env, calls)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no daemon-loaded paths changed; checkout updated, no restart, no drain" in result.stdout
+    assert "git merge --ff-only origin/main" in recorded
+    assert "launchctl kickstart" not in recorded
+    assert not helper.drain_path(ledger).exists()
+
+
+def test_failed_scope_diff_keeps_existing_deferral(tmp_path):
+    ledger = _ledger(tmp_path / "l.json", time.time() + 600)
+    env, calls = _setup_redeploy(tmp_path, ledger)
+    env.update(CHANGED_PATH="docs/guide.md", DIFF_RC="1")
+    result, recorded = _invoke(env, calls)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "DEFERRED: 1 Fly job(s) in flight" in result.stdout
+    assert "git diff --name-status" in recorded
+    assert "git merge --ff-only" not in recorded
+    assert helper.drain_path(ledger).exists()
 
 
 def test_redeploy_refuses_deferral_when_marker_write_fails(tmp_path):
