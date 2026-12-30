@@ -2,7 +2,6 @@
 
 import errno
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,14 +34,45 @@ def test_relative_folder_is_refused_and_not_created(value, monkeypatch, tmp_path
 def test_home_folder_expands_and_is_created_private(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     folder = disk.state_folder({SETTING: "~/new/state"}, create=True)
-    assert folder == (tmp_path / "new/state").resolve()
-    assert folder.stat().st_mode & 0o777 == 0o700
+    assert folder == tmp_path / "new/state"
+    assert [path.stat().st_mode & 0o777 for path in (folder, folder.parent)] == [0o700, 0o700]
 
 
 def test_missing_folder_is_created_only_on_request(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        disk.state_folder({SETTING: str(tmp_path / "state")})
+    assert _refusal(tmp_path / "state", create=False) == f"{SETTING} leads to a folder that does not exist"
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("kind", ["below a file", "links in a circle", "unknown home", "name too long"])
+def test_folder_that_cannot_be_made_or_read_is_refused_with_a_reason(tmp_path, kind, create):
+    place = tmp_path / "place"
+    if kind == "below a file":
+        place.write_text("untouched")
+        value, reason = place / "state", "is not a folder, or lies below something that is not one"
+    elif kind == "links in a circle":
+        place.symlink_to(place)
+        value, reason = place, "leads through a link; set the path that the link leads to"
+    elif kind == "name too long":
+        value, reason = tmp_path / ("x" * 300), "leads to a folder that cannot be made or read"
+    else:
+        value, reason = "~no-such-user-here/state", "starts with a home folder that is not known"
+    before = sorted(tmp_path.iterdir())
+    assert _refusal(value, create=create) == f"{SETTING} {reason}"
+    assert sorted(tmp_path.iterdir()) == before
+
+
+def test_folder_that_may_not_be_read_is_refused_with_a_reason(tmp_path, monkeypatch):
+    (tmp_path / "state").mkdir(mode=0o700)
+    original = os.lstat
+
+    def denied(path, **kwargs):
+        if path == tmp_path:
+            raise PermissionError("no")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(disk.os, "lstat", denied)
+    assert "cannot be made or read" in _refusal(tmp_path / "state", create=False)
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o750, 0o770, 0o777, 0o1777, 0o701])
@@ -70,42 +100,84 @@ def test_folder_above_that_others_can_change_is_refused(tmp_path, mode, accepted
     above.chmod(mode)
     folder = above / "state"
     if accepted:
-        assert disk.state_folder({SETTING: str(folder)}, create=True) == folder.resolve()
+        assert disk.state_folder({SETTING: str(folder)}, create=True) == folder
     else:
-        assert "lies in a folder that another user can change" in _refusal(folder)
+        assert "lies in a folder that another user can change" in _refusal(folder / "deeper")
+        assert list(above.iterdir()) == []  # nothing is made below it
 
 
 @pytest.mark.parametrize("whose", ["folder", "above"])
 def test_folder_of_another_user_is_refused(tmp_path, monkeypatch, whose):
-    folder = tmp_path / "above/state"
+    """Also in a shared folder with the sticky bit, where its owner could still move it."""
+    folder = tmp_path / "shared/above/state"
     folder.mkdir(parents=True)
+    folder.parent.parent.chmod(0o1777)
     folder.chmod(0o700)
     foreign = folder if whose == "folder" else folder.parent
-    original = Path.stat
+    original = os.lstat
 
-    def stat_of_another_user(path, **kwargs):
+    def lstat_of_another_user(path, **kwargs):
         info = original(path, **kwargs)
-        if path == foreign.resolve():
+        if path == foreign:
             return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1)
         return info
 
-    monkeypatch.setattr(Path, "stat", stat_of_another_user)
+    monkeypatch.setattr(disk.os, "lstat", lstat_of_another_user)
     assert ("is not private" if whose == "folder" else "another user can change") in _refusal(folder)
 
 
-def test_link_is_judged_by_the_folder_it_leads_to(tmp_path):
-    target = tmp_path / "shared"
-    target.mkdir()
-    target.chmod(0o777)
-    link = tmp_path / "state"
-    link.symlink_to(target)
-    assert "is not private" in _refusal(link)
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("place", ["the folder", "above it"])
+def test_link_is_refused_also_when_it_leads_to_a_private_folder(tmp_path, place, create):
+    """A link in a shared folder can be turned elsewhere after the check, so none is followed."""
+    private = disk.state_folder({SETTING: str(tmp_path / "private/state")}, create=True)
+    link = tmp_path / "link"
+    link.symlink_to(private if place == "the folder" else private.parent)
+    value = link if place == "the folder" else link / "state"
+    assert _refusal(value, create=create) == f"{SETTING} leads through a link; set the path that the link leads to"
+
+
+@pytest.mark.parametrize("by", ["folder", "link"])
+def test_folder_replaced_during_the_check_is_refused(tmp_path, monkeypatch, by):
+    folder, other = tmp_path / "state", tmp_path / "other"
+    for path in (folder, other):
+        path.mkdir(mode=0o700)
+    original = os.open
+
+    def after_a_swap(path, *args, **kwargs):
+        monkeypatch.setattr(disk.os, "open", original)
+        folder.rename(tmp_path / "moved")
+        if by == "folder":
+            other.rename(folder)
+        else:
+            folder.symlink_to(other)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(disk.os, "open", after_a_swap)
+    reason = "was replaced while it was checked" if by == "folder" else "cannot be made or read"
+    assert reason in _refusal(folder, create=False)
+
+
+def test_two_runs_that_make_the_folder_at_once_both_get_it(tmp_path, monkeypatch):
+    original = os.mkdir
+
+    def second(path, mode):
+        original(path, mode)
+        original(path, mode)
+
+    monkeypatch.setattr(disk.os, "mkdir", second)
+    assert disk.state_folder({SETTING: str(tmp_path / "state")}, create=True) == tmp_path / "state"
+
+
+def test_steps_back_in_the_path_are_taken_out(tmp_path):
+    assert disk.state_folder({SETTING: str(tmp_path / "a/../state")}, create=True) == tmp_path / "state"
+    assert [path.name for path in tmp_path.iterdir()] == ["state"]
 
 
 def test_file_in_place_of_the_folder_is_refused(tmp_path):
     place = tmp_path / "state"
     place.write_text("untouched")
-    assert _refusal(place) == f"{SETTING} is not a folder"
+    assert _refusal(place) == f"{SETTING} is not a folder, or lies below something that is not one"
     assert place.read_text() == "untouched"
 
 
@@ -137,7 +209,7 @@ def test_created_folders_are_written_through_also_on_a_later_run(tmp_path, synce
 
 def test_folder_is_not_written_through_when_only_read(tmp_path, synced):
     tmp_path.chmod(0o700)
-    assert disk.state_folder({SETTING: str(tmp_path)}) == tmp_path.resolve()
+    assert disk.state_folder({SETTING: str(tmp_path)}) == tmp_path
     assert synced == []
 
 

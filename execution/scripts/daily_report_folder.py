@@ -34,35 +34,76 @@ def write_folder_through(folder: Path) -> None:
         os.close(descriptor)
 
 
+def _entry(path: Path, create: bool):
+    """What stands at this path itself, never what a link leads to. Made private if missing and asked for."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass  # another run was first; what it made is checked like any other
+    return os.lstat(path)
+
+
+def _check(folder: Path, create: bool) -> None:
+    """Check every folder from the top down, so that no name already checked can be replaced later.
+
+    A folder of root or of this user, in a checked folder that others cannot
+    change, stays where it is. In a shared folder such as /tmp the sticky bit
+    keeps others from moving it. So nothing is followed, or made, below a name
+    that another user could replace.
+    """
+    for path in (*reversed(folder.parents), folder):
+        info = _entry(path, create)
+        if stat.S_ISLNK(info.st_mode):
+            raise UntrustedStateFolder(f"{STATE_SETTING} leads through a link; set the path that the link leads to")
+        if not stat.S_ISDIR(info.st_mode):
+            raise UntrustedStateFolder(f"{STATE_SETTING} is not a folder, or lies below something that is not one")
+        if path == folder:
+            if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
+                raise UntrustedStateFolder(
+                    f"{STATE_SETTING} is not private: it must belong to this user and have mode 700")
+        elif info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise UntrustedStateFolder(f"{STATE_SETTING} lies in a folder that another user can change")
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(info, os.fstat(descriptor)):
+            raise UntrustedStateFolder(f"{STATE_SETTING} was replaced while it was checked")
+    finally:
+        os.close(descriptor)
+
+
 def state_folder(environ, create: bool = False) -> Path:
     """Return the folder, or raise UntrustedStateFolder with the reason.
 
     It belongs to this user, who can read, write and enter it, it is closed to
     everybody else, and no folder above it can be renamed or replaced by another
-    user.
+    user. A path through a link, and a folder that is missing, cannot be made or
+    cannot be read, are refused in the same way. Only a failed write to the disk
+    is an OSError.
     """
     value = environ.get(STATE_SETTING, "").strip()
     if not value:
         raise UntrustedStateFolder(f"{STATE_SETTING} is missing")
-    folder = Path(value).expanduser()
+    try:
+        folder = Path(value).expanduser()
+    except RuntimeError as exc:
+        raise UntrustedStateFolder(f"{STATE_SETTING} starts with a home folder that is not known") from exc
     if not folder.is_absolute():
         raise UntrustedStateFolder(f"{STATE_SETTING} is not an absolute path")
-    folder = folder.resolve()
-    if create and not folder.exists():
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = folder.stat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise UntrustedStateFolder(f"{STATE_SETTING} is not a folder")
-    if info.st_uid != os.geteuid() or info.st_mode & 0o777 != 0o700:
-        raise UntrustedStateFolder(f"{STATE_SETTING} is not private: it must belong to this user and have mode 700")
-    for parent in folder.parents:
-        info = parent.stat()
-        open_to_others = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
-        if info.st_uid not in (0, os.geteuid()) or open_to_others:
-            raise UntrustedStateFolder(f"{STATE_SETTING} lies in a folder that another user can change")
+    folder = Path(os.path.normpath(folder))
+    try:
+        _check(folder, create)
+    except FileNotFoundError as exc:
+        raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that does not exist") from exc
+    except OSError as exc:
+        raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that cannot be made or read") from exc
     if create:
         # Every time, not only for a new folder: an earlier run may have made it and failed here.
         for path in (folder, *folder.parents):
-            if path.stat().st_uid == os.geteuid():
+            if os.lstat(path).st_uid == os.geteuid():
                 write_folder_through(path.parent)
     return folder
