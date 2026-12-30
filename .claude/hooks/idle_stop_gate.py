@@ -539,11 +539,7 @@ def main() -> int:
                                    "or set blocked_reason on the task to the one thing blocking it. "
                                    "Set status to in progress when work is already moving. "
                                    "The gate reads status and blocked_reason; then stop.")
-                    si.emit_harness_event_raw(f"idle-stop-{session_id}", {
-                        "event_type": "idle_stop_refusal", "session_id": session_id,
-                        "qualifying_tasks_count": len(idle),
-                    }, log_tag="idle-stop", session_id=session_id)
-            except Exception:  # noqa: BLE001 — audit or receipt errors cannot hide found work
+            except Exception:  # noqa: BLE001 — receipt errors cannot hide found work
                 if idle:
                     reasons.append("Runnable high-priority work needs dispatch: "
                                    + ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3]))

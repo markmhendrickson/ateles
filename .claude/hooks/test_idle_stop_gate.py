@@ -271,8 +271,18 @@ class TaskRules(GateCase):
         row["snapshot"]["blocked_reason"] = "Waiting for input"
         self.assert_allowed([row])
 
-    def test_runnable_high_priority_refuses_once_and_audits_count(self):
-        # Goes red if a ready high-priority task can end the turn or the audit count is absent.
+    def test_idle_refusal_writes_receipt_without_emitting_event(self):
+        code, reason = self.stop([task(status="ready", priority="urgent")])
+        self.assertEqual(code, 2, reason)
+        self.assertIn(IDLE, reason)
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt["session_id"], "session-one")
+        self.assertEqual(receipt["role"], "Payments lead")
+        self.assertIn("idle_at", receipt)
+        self.assertEqual(self.audit, [])
+
+    def test_runnable_high_priority_refuses_once(self):
+        # Goes red if a ready high-priority task can end the turn.
         rows = [task("ent_task2", title="Second", status="ready", priority="high"),
                 task("ent_task1", title="First", status="open", priority="urgent"),
                 task("ent_task3", title="Third", status="pending", priority="high"),
@@ -282,7 +292,6 @@ class TaskRules(GateCase):
         self.assertLess(reason.index("First"), reason.index("Second"))
         self.assertNotIn("Fourth", reason)
         self.assertIn("Dispatch the first one now", reason)
-        self.assertEqual(self.audit[0][0][1]["qualifying_tasks_count"], 4)
         self.assert_allowed(rows)
 
     def test_non_runnable_tasks_allow(self):
