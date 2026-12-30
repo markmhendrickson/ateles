@@ -177,11 +177,37 @@ def test_malformed_ledger_is_unknown(tmp_path, monkeypatch):
 
 
 def test_malformed_ledger_keeps_session_unknown(tmp_path, monkeypatch):
+    actual_check = check.cloud_job_live
     state = world(tmp_path, monkeypatch, tasks=[task()])
-    monkeypatch.setattr(check, 'cloud_job_live', lambda *_: None)
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text('{broken')
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
+    monkeypatch.setattr(check, 'cloud_job_live', actual_check)
     row = finding(state)
     assert row['unknown'] == ['Fly ledger unknown']
     assert row['would_wake'] is False
+
+
+def test_absent_ledger_keeps_session_unknown(tmp_path, monkeypatch):
+    actual_check = check.cloud_job_live
+    state = world(tmp_path, monkeypatch, tasks=[task()])
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: tmp_path / 'absent.json')
+    monkeypatch.setattr(check, 'cloud_job_live', actual_check)
+    row = finding(state)
+    assert row['unknown'] == ['Fly ledger unknown']
+    assert row['would_wake'] is False
+
+
+def test_readable_empty_ledger_and_claimable_task_would_wake(tmp_path, monkeypatch):
+    actual_check = check.cloud_job_live
+    state = world(tmp_path, monkeypatch, tasks=[task()])
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text(json.dumps({'in_flight': {}}))
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
+    monkeypatch.setattr(check, 'cloud_job_live', actual_check)
+    row = finding(state)
+    assert row['unknown'] == []
+    assert row['would_wake'] is True
 
 
 def test_absent_role_directory_is_collection_unknown(tmp_path, monkeypatch):
