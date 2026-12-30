@@ -88,6 +88,9 @@ def _relationships(entity_id: str, base: str, bearer: str) -> list[dict]:
     complete = (type(total) is int and total == len(rows)) or (
         all(isinstance(part, list) for part in arrays) and arrays[0] + arrays[1] == rows)
     if (not complete or data.get('next_cursor') is not None or data.get('has_more') is True
+            or ('total' in data and (type(total) is not int or total != len(rows)))
+            or (any(part is not None for part in arrays) and
+                not (all(isinstance(part, list) for part in arrays) and arrays[0] + arrays[1] == rows))
             or ('complete' in data and data['complete'] is not True)
             or ('offset' in data and data['offset'] != 0)
             or any(not isinstance(row, dict) or type(row.get('is_live')) not in (bool, int)
@@ -226,9 +229,9 @@ def activity_time(session_id: str, role: str) -> float | None:
 def cloud_job_live(owner: str, now: float, task_ids: set[str]) -> bool | None:
     """Use Fly ledger liveness, scoped to the task owner; unknown is restrictive."""
     path = fly_jobs.ledger_path()
-    if not path.exists():
-        return None
     try:
+        if not path.exists():
+            return None
         data = json.loads(path.read_text(encoding='utf-8'))
         entries = data['in_flight']
         if not isinstance(entries, dict):

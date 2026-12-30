@@ -234,3 +234,27 @@ def test_claim_evidence_reads_lease_and_unresolved_classify_finding(monkeypatch)
     assert check._claim_evidence(task_id, 'https://example.test', 'opaque', NOW) == {
         'held_lease': True, 'assembly_exclusion': True,
     }
+
+
+def test_claim_evidence_positive_when_graph_has_no_holds(monkeypatch):
+    task_id = task()['entity_id']
+    batch_id = 'ent_bbbbbbbbbbbbbbbbbbbbbbbb'
+    monkeypatch.setattr(check, '_relationships', lambda entity_id, *_: {
+        task_id: [{'relationship_type': 'ADDRESSED_BY', 'source_entity_id': task_id,
+                   'target_entity_id': batch_id}], batch_id: [],
+    }[entity_id])
+    assert check._claim_evidence(task_id, 'https://example.test', 'opaque', NOW) == {
+        'held_lease': False, 'assembly_exclusion': False,
+    }
+
+
+def test_partial_relationship_read_is_unknown(monkeypatch):
+    monkeypatch.setattr(check, '_record_get', lambda *_: {
+        'relationships': [], 'total': 1,
+    })
+    try:
+        check._relationships(task()['entity_id'], 'https://example.test', 'opaque')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('partial relationship read must be unknown')
