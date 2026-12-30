@@ -264,7 +264,7 @@ def _read_json_object(path: Path) -> dict[str, object]:
 
 _USAGE_ENTRY_FIELDS = frozenset({
     "observed_at", "windows", "probe", "last_probe_failure", "cooling",
-    "model_cooling", "exhausted_until",
+    "model_cooling", "exhausted_until", "fly_probe",
 })
 
 
@@ -282,7 +282,8 @@ def _usage_entry_problem(entry: object) -> bool:
         ))
         or ("model_cooling" in entry and not isinstance(entry["model_cooling"], dict))
         or any(field in entry and not isinstance(entry[field], dict)
-               for field in ("probe", "last_probe_failure", "cooling"))
+               for field in ("probe", "last_probe_failure", "cooling", "fly_probe"))
+        or ("fly_probe" in entry and _wall_from_iso(entry["fly_probe"].get("attempted_at")) is None)
         or ("observed_at" in entry and _wall_from_iso(entry["observed_at"]) is None)
         or ("exhausted_until" in entry and entry["exhausted_until"] is not None
             and not isinstance(entry["exhausted_until"], str))
@@ -854,7 +855,7 @@ def _write_usage_entry(
             merged = {**current, **dict(update)}
         else:
             merged = dict(entry or {})
-            for kept in ("cooling", "model_cooling"):
+            for kept in ("cooling", "model_cooling", "fly_probe"):
                 if kept in current:
                     merged.setdefault(kept, current[kept])
         for key, additions in (merge_maps or {}).items():
@@ -931,11 +932,47 @@ def record_usage(
             "source": probe_source,
             "detail": probe_detail,
         }
+    if provider_probe:
+        append_usage_history(normalized, rendered, at, probe_source)
     _write_usage_entry(
         normalized,
         entry,
         clear_keys=("cooling", "last_probe_failure") if provider_probe else (),
     )
+
+
+def usage_history_path() -> Path:
+    """The probe journal lives alongside the current snapshot."""
+    return _usage_path().with_name("harness-usage-history.jsonl")
+
+
+def append_usage_history(
+    provider: str, windows: Iterable[Mapping[str, object]], observed_at: float, source: str,
+) -> None:
+    """Append validated probe readings; keep one rotated segment at 10 MiB."""
+    rendered = [normalize_usage_window(window) for window in windows]
+    if not rendered or any(item is None for item in rendered):
+        raise ValueError("invalid history window")
+    if (isinstance(observed_at, bool) or not isinstance(observed_at, (int, float))
+            or not math.isfinite(observed_at) or not 946684800 <= observed_at <= 4102444800):
+        raise ValueError("invalid history observation time")
+    path = usage_history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(f".{path.name}.lock")
+    with open(lock, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        for item in rendered:
+            row = {
+                "provider": provider, "window_name": item["name"],
+                "used_percent": item["used_percent"],
+                "resets_at": item.get("resets_at"),
+                "observed_at": _iso_from_wall(observed_at), "source": source,
+            }
+            line = json.dumps(row, sort_keys=True) + "\n"
+            if path.exists() and path.stat().st_size + len(line.encode("utf-8")) > 10 * 1024 * 1024:
+                os.replace(path, path.with_name(path.name + ".1"))
+            with open(path, "a", encoding="utf-8") as journal:
+                journal.write(line)
 
 
 def record_exhausted(

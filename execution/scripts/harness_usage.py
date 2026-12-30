@@ -47,6 +47,7 @@ APIS_USAGE_PACE_BURST_PERCENT (10) set the pace; APIS_USAGE_GATE=off disables.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import shutil
@@ -265,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
             "its rate_limit_event, Codex from its app-server plan windows)"
         ),
     )
+    sub.add_parser("fly-refresh", help="measure the Fly Claude login once now")
+    sub.add_parser("history", help="summarize weekly probe history")
 
     tiers = sub.add_parser(
         "tiers",
@@ -340,6 +343,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "refresh":
         return _refresh_providers()
+    if args.command == "fly-refresh":
+        outcome = asyncio.run(usage_probe.refresh_fly_claude_if_due(force=True))
+        print(outcome)
+        return 0 if outcome == "refreshed" else 1
+    if args.command == "history":
+        from usage_history_report import report
+        try:
+            lines = report(harness_router.usage_history_path())
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"usage history unknown: {exc}", file=sys.stderr)
+            return 1
+        for line in lines:
+            print(line)
+        return 0
     if args.command == "usage":
         try:
             harness_router.record_usage(args.provider, args.window)

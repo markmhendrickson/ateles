@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,43 @@ def _record(weekly: float, *, observed: float = NOW, five_hour: float = 10.0,
              "resets_at": hr._iso_from_wall(resets)},
         ],
         observed_at=observed,
+    )
+
+
+def test_fly_probe_is_off_by_default_and_records_separate_weekly_history(monkeypatch) -> None:
+    monkeypatch.delenv("APIS_FLY_CLAUDE_USAGE_PROBE", raising=False)
+    assert asyncio.run(usage_probe.refresh_fly_claude_if_due(now_wall=NOW)) == "disabled"
+    monkeypatch.setenv("APIS_FLY_CLAUDE_USAGE_PROBE", "on")
+    calls = []
+    job = SimpleNamespace(usage_probe=False)
+    monkeypatch.setattr("fly_runner.build_job", lambda **kw: (calls.append(kw), job)[1])
+
+    class Executor:
+        async def run(self, sent):
+            assert sent is job and sent.usage_probe
+            return 0, json.dumps({"observed_at": hr._iso_from_wall(NOW), "windows": [{
+                "name": "weekly_all", "used_percent": 9,
+                "resets_at": hr._iso_from_wall(RESET),
+            }]}).encode(), b""
+
+    monkeypatch.setattr("fly_runner.get_executor", lambda: Executor())
+    assert asyncio.run(usage_probe.refresh_fly_claude_if_due(now_wall=NOW)) == "refreshed"
+    assert asyncio.run(usage_probe.refresh_fly_claude_if_due(now_wall=NOW + 60)) == "fresh"
+    assert len(calls) == 1
+    monkeypatch.delenv("APIS_FLY_CLAUDE_USAGE_PROBE")
+    assert asyncio.run(usage_probe.refresh_fly_claude_if_due(force=True, now_wall=NOW + 120)) == "refreshed"
+    assert len(calls) == 2
+    rows = [json.loads(line) for line in hr.usage_history_path().read_text().splitlines()]
+    assert rows[0]["source"] == "fly-claude"
+    assert hr.usage_windows("claude") == []  # never confuses Fly with Mac headroom
+
+
+def test_fly_probe_refuses_unreadable_state_before_launch(monkeypatch) -> None:
+    monkeypatch.setenv("APIS_FLY_CLAUDE_USAGE_PROBE", "on")
+    hr._usage_path().write_text("{broken")
+    monkeypatch.setattr("fly_runner.build_job", lambda **kw: pytest.fail("launched"))
+    assert asyncio.run(usage_probe.refresh_fly_claude_if_due(now_wall=NOW)) == (
+        "probe failed: unreadable state"
     )
 
 

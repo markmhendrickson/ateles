@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -237,6 +238,7 @@ class Job:
     child_user: str = "agent"
     system_prompt: str | None = None
     claude_token_file: str = ""
+    usage_probe: bool = False
     delivery: "DeliverySpec | None" = None
     neotoma_mcp: str = ""
     neotoma_tool_allowlist: tuple[str, ...] | str | None = None
@@ -336,6 +338,14 @@ def load_job(job_dir: Path) -> Job:
         raise JobError("job.json must be an object and argv.json a non-empty list")
     if not all(isinstance(a, str) for a in argv):
         raise JobError("argv.json must hold strings only")
+    usage_probe = spec.get("usage_probe", False)
+    if type(usage_probe) is not bool or (usage_probe and (
+        spec.get("provider") != "claude" or argv != [
+            "claude", "--print", "--model", "haiku", "--output-format", "stream-json",
+            "--verbose", "--no-session-persistence", "--disable-slash-commands", "--tools", "",
+        ] or "delivery" in spec or spec.get("neotoma_mcp")
+    )):
+        raise JobError("usage probe needs the fixed Claude command")
     # Before any credential is read: nothing else in an older job is trusted.
     contract = spec.get("launch_contract")
     if type(contract) is not int or contract < MIN_LAUNCH_CONTRACT:
@@ -449,6 +459,7 @@ def load_job(job_dir: Path) -> Job:
         login_home_links=dict(spec.get("login_home_links") or {}),
         system_prompt=system_prompt,
         claude_token_file=token_file,
+        usage_probe=usage_probe,
         codex_home=str(spec.get("codex_home") or ""),
         machine_id=str(spec.get("machine_id") or os.environ.get("FLY_MACHINE_ID", "")),
         child_user=str(spec.get("child_user") or "agent"),
@@ -1055,6 +1066,37 @@ def cap_stdout(data: bytes, secrets: dict[str, str] | None = None) -> tuple[str,
     return sanitize_and_cap(data, STDOUT_CAP_BYTES, secrets or {})
 
 
+def usage_probe_output(data: bytes) -> bytes:
+    """Reduce a remote Claude result to numeric windows before any record leaves Fly."""
+    windows = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+            continue
+        info = event.get("rate_limit_info")
+        raw = info.get("unifiedWindows") if isinstance(info, dict) else None
+        parsed = []
+        if isinstance(raw, dict):
+            for key, name in (("five_hour", "five_hour"), ("seven_day", "weekly_all")):
+                window = raw.get(key)
+                if not isinstance(window, dict):
+                    continue
+                fraction, reset = window.get("utilization"), window.get("resetsAt")
+                if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+                        or not math.isfinite(fraction) or not 0 <= fraction <= 1
+                        or isinstance(reset, bool) or not isinstance(reset, (int, float))
+                        or not math.isfinite(reset) or not 946684800 <= reset <= 4102444800):
+                    continue
+                parsed.append({"name": name, "used_percent": round(fraction * 100, 4),
+                               "resets_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))})
+        windows = parsed
+    return json.dumps({"windows": windows, "observed_at": time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}).encode()
+
+
 def build_record(
     job: Job,
     *,
@@ -1453,6 +1495,13 @@ def _main(job_dir: Path, writer, runner, started: float, deadline: float,
                     ident,
                     deadline,
                 )
+        if job.usage_probe:
+            # The record is the only output channel back to Apis. Never store
+            # raw CLI text (even on failure or timeout).
+            out = usage_probe_output(out) if rc == 0 and not timed_out else b""
+            err = b"" if out else b"usage probe returned no usable reading"
+            if out and not json.loads(out)["windows"]:
+                rc, out, err = 1, b"", b"usage probe returned no usable reading"
         record = build_record(
             job,
             exit_code=rc,

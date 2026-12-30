@@ -15,6 +15,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import harness_usage  # noqa: E402
 from harness_usage import harness_router  # noqa: E402
+from usage_history_report import report  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +44,64 @@ def test_usage_command_makes_selection_use_live_headroom(capsys) -> None:
     shown = json.loads(capsys.readouterr().out)
     assert shown["claude"]["headroom"] == pytest.approx(0.92)
     assert harness_router.configured_headroom()["claude"] == pytest.approx(0.92)
+
+
+def test_successful_probe_keeps_weekly_history_and_report(tmp_path) -> None:
+    now = time.time()
+    reset = harness_router._iso_from_wall(now + 86400)
+    for percent in (12, 31, 25):
+        harness_router.record_usage(
+            "claude", [{"name": "weekly_all", "used_percent": percent,
+                        "resets_at": reset}], observed_at=now,
+            provider_probe=True, probe_source="claude_rate_limit_event",
+        )
+    path = harness_router.usage_history_path()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [row["used_percent"] for row in rows] == [12, 31, 25]
+    assert all(row["source"] == "claude_rate_limit_event" for row in rows)
+    from datetime import datetime, timezone
+    lines = report(path, now=datetime.fromtimestamp(now + 3600, timezone.utc))
+    assert "first=12% peak=31% last=25% readings=3 NO_FRESH_READING" in lines[0]
+
+
+def test_fly_reading_is_a_separate_history_series(tmp_path) -> None:
+    now = time.time()
+    reset = harness_router._iso_from_wall(now + 86400)
+    window = {"name": "weekly_all", "used_percent": 7, "resets_at": reset}
+    harness_router.append_usage_history("claude", [window], now, "fly-claude")
+    harness_router.record_usage("claude", [window], observed_at=now,
+                                provider_probe=True, probe_source="claude_rate_limit_event")
+    lines = report(harness_router.usage_history_path())
+    assert len(lines) == 2
+    assert any(line.startswith("claude/fly-claude ") for line in lines)
+
+
+def test_weekly_names_with_same_reset_stay_separate() -> None:
+    now = time.time()
+    reset = harness_router._iso_from_wall(now + 86400)
+    harness_router.append_usage_history("codex", [
+        {"name": "weekly", "used_percent": 4, "resets_at": reset},
+        {"name": "weekly_all", "used_percent": 6, "resets_at": reset},
+    ], now, "codex_app_server_rate_limits")
+    lines = report(harness_router.usage_history_path())
+    assert len(lines) == 2
+    assert any(" weekly reset=" in line for line in lines)
+    assert any(" weekly_all reset=" in line for line in lines)
+
+
+def test_history_rotates_and_unreadable_row_is_reported(tmp_path, capsys) -> None:
+    now = time.time()
+    path = harness_router.usage_history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        handle.truncate(10 * 1024 * 1024)
+    harness_router.append_usage_history("claude", [{
+        "name": "weekly_all", "used_percent": 8,
+        "resets_at": harness_router._iso_from_wall(now + 86400),
+    }], now, "fly-claude")
+    assert path.with_name(path.name + ".1").exists()
+    assert harness_usage.main(["history"]) == 1
+    assert "usage history unknown" in capsys.readouterr().err
 
 
 def test_show_keeps_valid_window_visible_from_incomplete_snapshot(capsys, tmp_path) -> None:
