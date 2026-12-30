@@ -198,6 +198,113 @@ def _reserve(ledger, status: str, **extra) -> None:
         key, {"status": status, "branch": "b", "run_id": "", "token": "x", **extra})
 
 
+@pytest.mark.parametrize("evidence, expected", [
+    ({}, "failed"),
+    ({"queue_waiters": {NEW_RUN: {"task_id": TASK}}}, "executing"),
+    ({"in_flight": {NEW_RUN: {"task_id": TASK}}}, "executing"),
+    ({"deliveries": {"receipt": {"task_id": TASK, "status": "opened"}}}, "executing"),
+    ({"deliveries": {"receipt": {"task_id": TASK, "status": "pr_failed",
+                                "commit": "a" * 40}}}, "executing"),
+    ({"deliveries": {"receipt": {"task_id": TASK, "status": "not_delivered",
+                                "run_id": "", "commit": ""}}}, "failed"),
+])
+def test_runless_settlement_changes_only_unprotected_task(monkeypatch, evidence, expected):
+    state = _task()
+    doc = {"queue_waiters": {}, "in_flight": {}, "deliveries": {}} | evidence
+    writes = []
+
+    class Ledger:
+        def snapshot(self):
+            return doc
+
+    monkeypatch.setattr(apis, "_tasks_in_dispatch", {})
+    monkeypatch.setattr(apis, "_detached_runs_in_progress", set())
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _id: (dict(state), "v1"))
+    monkeypatch.setattr(apis, "_fly_routed_delivery", lambda _task: (True, ""))
+    monkeypatch.setattr(apis, "_approved_wait_checkpoint", lambda _id: False)
+
+    def write(_id, _from, changes, *_args, **_kwargs):
+        writes.append(changes)
+        state.update(dict(changes))
+        return True
+
+    monkeypatch.setattr(apis, "_conditional_recovery_write", write)
+    apis._settle_runless_fly_task(TASK, Ledger())
+    assert state["status"] == expected
+    assert bool(writes) is (expected == "failed")
+    if writes:
+        assert "wait ended without a run" in state["blocked_reason"]
+
+
+def test_runless_settlement_restores_routed_with_approved_checkpoint(monkeypatch):
+    state = _task()
+
+    class Ledger:
+        def snapshot(self):
+            return {"queue_waiters": {}, "in_flight": {}, "deliveries": {}}
+
+    monkeypatch.setattr(apis, "_tasks_in_dispatch", {})
+    monkeypatch.setattr(apis, "_detached_runs_in_progress", set())
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _id: (dict(state), "v1"))
+    monkeypatch.setattr(apis, "_fly_routed_delivery", lambda _task: (True, ""))
+    monkeypatch.setattr(apis, "_approved_wait_checkpoint", lambda _id: True)
+    monkeypatch.setattr(apis, "_conditional_recovery_write",
+                        lambda _id, _from, changes, *_a, **_k:
+                        state.update(dict(changes)) or True)
+    assert apis._settle_runless_fly_task(TASK, Ledger()) == "routed"
+    assert state["status"] == "routed"
+
+
+def test_dead_waiter_is_pruned_and_live_waiter_kept(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    dead_owner = fly_runner.this_process_owner("dead")
+    live_owner = fly_runner.this_process_owner("live")
+    dead = fly_runner.FlyLedger(path, owner=dead_owner)
+    live = fly_runner.FlyLedger(path, owner=live_owner)
+    provider = next(iter(fly_runner.LOGIN_PROVIDERS))
+    dead.queue_enter(DONE_RUN, provider, TASK, "dead", 100)
+    live.queue_enter(NEW_RUN, provider, "other-task", "live", 101)
+    monkeypatch.setattr(fly_runner, "owner_provably_dead",
+                        lambda owner: owner is not None and owner["id"] == "dead")
+    assert live.prune_dead_queue_waiters() == [DONE_RUN]
+    assert set(live.snapshot()["queue_waiters"]) == {NEW_RUN}
+
+
+def test_wait_limit_ends_with_settlement(monkeypatch):
+    calls = []
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: object())
+    monkeypatch.setattr(apis, "_settle_runless_fly_task",
+                        lambda task_id, _ledger, **kwargs:
+                        calls.append((task_id, kwargs)) or "failed")
+
+    async def timed_out():
+        raise asyncio.TimeoutError
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(apis._finish_dispatch_with_wait_settlement(TASK, timed_out))
+    assert calls == [(TASK, {"own_wait_ended": True})]
+
+
+def test_startup_settles_task_with_empty_ledger(env, monkeypatch):
+    _, state, effects = env
+    notifier = _Notifier()
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda _id: (dict(state["task"]), "v1"))
+    monkeypatch.setattr(apis, "_approved_wait_checkpoint", lambda _id: False)
+
+    def write(_id, _from, changes, *_args, **_kwargs):
+        state["task"].update(dict(changes))
+        return True
+
+    monkeypatch.setattr(apis, "_conditional_recovery_write", write)
+    result = asyncio.run(apis.settle_runless_fly_startup(notifier))
+    assert result["failed"] == 1
+    assert state["task"]["status"] == "failed"
+    assert effects == []
+
+
 @pytest.mark.parametrize("status", ["opened", "updated", "no_changes", "push_failed"])
 def test_settled_own_receipt_without_a_live_run_is_reported(env, status):
     """This task's own receipt, a settled outcome and a launched run id, with

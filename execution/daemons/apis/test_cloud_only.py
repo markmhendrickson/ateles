@@ -985,7 +985,8 @@ CATCH_UPS = {
     "resume_pipelines", "labelled_panels", "repeating_panels", "closed_markers",
     "review_sweep", "held_checkpoints",
 }
-LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm"}
+LIVE = {"sse", "gateway", "drift", "lens_ids", "keepalive", "warm",
+        "runless_settlement"}
 
 
 def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
@@ -1054,6 +1055,7 @@ def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
     monkeypatch.setattr(sys.modules[apis.TaskReconciler.__module__], "ENABLED", True)
     monkeypatch.setattr(apis, "start_deferred_recovery", rec("deferred_recovery"))
     monkeypatch.setattr(apis, "recover_unlaunched_fly_tasks", rec("unlaunched_fly"))
+    monkeypatch.setattr(apis, "settle_runless_fly_startup", rec("runless_settlement"))
     monkeypatch.setattr(apis, "recover_stranded_tasks", rec("unlaunched_fly"))
     monkeypatch.setattr(apis, "repeating_panel_sweep", rec("repeating_panels"))
     monkeypatch.setattr(apis, "deferred_review_sweep_pass", rec("review_sweep"))

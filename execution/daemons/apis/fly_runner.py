@@ -1569,6 +1569,27 @@ class FlyLedger:
                 if run_id in self._snapshot(self._clock()).queue_waiters:
                     raise FlyLedgerError("queue removal did not read back")
 
+    def prune_dead_queue_waiters(self) -> list[str]:
+        """Remove only waiters whose recorded process is provably gone.
+
+        The owner record is checked under the ledger lock. An absent or
+        unreadable owner is unknown, never evidence that a wait ended.
+        """
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            dead = [run_id for run_id, row in snap.queue_waiters.items()
+                    if owner_provably_dead(snap.owners.get(row["owner"]))]
+            if not dead:
+                return []
+            doc = snap.document()
+            doc["queue_waiters"] = {key: row for key, row in snap.queue_waiters.items()
+                                    if key not in dead}
+            self._save(doc)
+            fresh = self._snapshot(self._clock())
+            if any(run_id in fresh.queue_waiters for run_id in dead):
+                raise FlyLedgerError("dead queue waiter removal did not read back")
+            return dead
+
     def queue_snapshot(self, provider: str, now: float) -> tuple[list[dict], float | None]:
         """Active waiters and mean of the last five completed runs."""
         with self._locked():
