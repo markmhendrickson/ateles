@@ -8,8 +8,13 @@ a change in this checkout reaches the command only when this script runs again.
 An installation counts only when the launcher can be started and `gws --version`
 gives the same answer through it as without it. Otherwise the original is put
 back at once.
+
+gws.ateles-original marks an installation of this script. While it is there, the
+two modules beside it are ours. Without it, files of those names are someone
+else's, and nothing is installed.
 """
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -21,6 +26,7 @@ SOURCE = Path(__file__).resolve().with_name("gws_gate.py")
 LIBRARY = Path(__file__).resolve().parents[2] / "lib"
 LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py")
 ORIGINAL_NAME = "gws.ateles-original"
+PACKAGE = "@googleworkspace/cli"
 MARK = b"guarded Gmail calls consume"
 
 
@@ -32,15 +38,14 @@ def _is_launcher(path):
 
 
 def _is_original(path):
-    """Whether this is the gws program that npm installs."""
-    if path.is_symlink():
-        return "node_modules" in os.readlink(path) and path.resolve().is_file()
+    """Whether this is npm's link to the program that the installed package itself names as its gws."""
     try:
-        with path.open("rb") as stream:
-            head = stream.read(256)
-    except OSError:
+        program = path.resolve(strict=True)
+        folder = next(parent for parent in program.parents if parent.parts[-3:] == ("node_modules", *PACKAGE.split("/")))
+        package = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+        return path.is_symlink() and package["name"] == PACKAGE and (folder / package["bin"]["gws"]).resolve() == program
+    except (OSError, RuntimeError, StopIteration, ValueError, KeyError, TypeError):
         return False
-    return head.startswith(b"#!/usr/bin/env node") or (head.startswith(b"#!/bin/sh") and b"node" in head)
 
 
 def _copy_atomic(source, destination):
@@ -85,12 +90,13 @@ def _problem(installed, answer):
 
 
 def _put_back(installed, original, copies):
-    """Bring the folder back to the original gws alone."""
-    if not _is_original(installed):
-        os.replace(original, installed)
-    original.unlink(missing_ok=True)
+    """Bring the folder back to the original gws alone. The mark goes last."""
     for _, destination in copies[:-1]:
         destination.unlink(missing_ok=True)
+    if _is_original(installed):
+        original.unlink(missing_ok=True)
+    else:
+        os.replace(original, installed)
 
 
 def _fail(message):
@@ -123,6 +129,13 @@ def main(argv=None):
         _put_back(installed, original, copies)
         print(f"The original gws is back at {installed}.")
         return 0
+    if not os.path.lexists(original):
+        foreign = [destination.name for _, destination in copies[:-1] if os.path.lexists(destination)]
+    else:
+        foreign = [] if _is_original(original) else [ORIGINAL_NAME]
+    if foreign:
+        return _fail(f"{options.dir} already holds {' and '.join(foreign)}, which this script did not put there. "
+                     "Move that away first. Nothing was changed.")
     answer = _version(program)
     if answer is None:
         return _fail(f"The original gws at {program} does not answer to --version. Repair it first. Nothing was changed.")

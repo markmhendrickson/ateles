@@ -2,7 +2,7 @@
 """Installed in place of gws; guarded Gmail calls consume one approval each.
 
 Every other call goes to the original program as it is. A guarded call without
-its approval ends with exit code 2 and says why and what to do; nothing is sent.
+its approval is not run: it ends with exit code 2 and says why and what to do.
 """
 import os
 import sys
@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 REINSTALL = f"Run execution/scripts/install_gws_gate.py --dir {HERE} again."
 
 
-def _refusal(args, original):
+def _refusal(args):
     """Why this call may not run, or None. Uses up the approval of a guarded call that may."""
     try:
         from gmail_calls import gated_action
@@ -31,13 +31,12 @@ def _refusal(args, original):
     if not session:
         return (f"This Gmail call ({action}) has no session, and an approval belongs to a session. "
                 "Run it from the Claude or Codex session in which the operator approved it.")
-    if not os.access(original, os.X_OK):
-        return None  # the start below reports it; the approval is not used up
     try:
         from gmail_approval import use_approval
-        approved = use_approval(action, session_id=session, approval_value=value)
-    except ImportError:
+    except Exception:  # noqa: BLE001 — a broken module is as good as a missing one
         return f"The mail check cannot load its approval record, so it stops this Gmail call ({action}). {REINSTALL}"
+    try:
+        approved = use_approval(action, session_id=session, approval_value=value)
     except Exception as exc:  # noqa: BLE001 — any doubt about the approval stops the call
         if type(exc).__name__ == "DamagedApprovalError":
             return ("The approval record of this session is damaged. Wait ten minutes, "
@@ -50,19 +49,25 @@ def _refusal(args, original):
     return None
 
 
+def _cannot_start(reason):
+    print(f"The original gws program cannot be started ({reason}). Install gws again with npm. {REINSTALL}", file=sys.stderr)
+    return 127
+
+
 def main():
     args = sys.argv[1:]
     original = HERE / "gws.ateles-original"
     sys.dont_write_bytecode = True  # leave nothing beside the installed programs
-    refusal = _refusal(args, original)
+    if not os.access(original, os.X_OK):  # comes first, so that no approval is used up
+        return _cannot_start("it is missing or not executable")
+    refusal = _refusal(args)
     if refusal:
-        print(refusal + " Nothing was sent or changed.", file=sys.stderr)
+        print(refusal + " This call was not run. Calls before it in the same command or script may have been.", file=sys.stderr)
         return 2
     try:
         os.execv(str(original), [str(original)] + args)
     except OSError as exc:
-        print(f"The original gws program cannot be started ({exc}). Install gws again with npm. {REINSTALL}", file=sys.stderr)
-        return 127
+        return _cannot_start(exc)
 
 
 if __name__ == "__main__":

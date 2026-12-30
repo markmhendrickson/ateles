@@ -38,13 +38,15 @@ class Setup:
     """
 
     def __init__(self, tmp_path):
-        self.real = tmp_path / "node_modules/gws-package/real-gws"
+        self.package = tmp_path / "node_modules/@googleworkspace/cli"  # the layout of npm
+        self.real = self.package / "run-gws.js"
         self.bin = tmp_path / "bin"
         self.decoy = tmp_path / "decoy"  # stands for the real gws: on the PATH of the test process, never on ours
         tools = tmp_path / "tools"
         for folder in (self.real.parent, self.bin, self.decoy, tools, tmp_path / "home"):
             folder.mkdir(parents=True)
         self.program(self.real, FAKE)
+        self.manifest()
         (self.bin / "gws").symlink_to(self.real)
         self.program(tools / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         self.program(self.decoy / "gws", f"#!/bin/sh\n: node\ntouch '{self.decoy}/started'\n")
@@ -57,6 +59,9 @@ class Setup:
     def program(path, text):
         path.write_text(text)
         path.chmod(0o755)
+
+    def manifest(self, name="@googleworkspace/cli", folder=None, **program):
+        ((folder or self.package) / "package.json").write_text(json.dumps({"name": name, "bin": program or {"gws": "run-gws.js"}}))
 
     def names(self):
         return {path.name for path in self.bin.iterdir()}
@@ -122,7 +127,7 @@ def _refused(result, *words):
     assert result.returncode == 2
     assert result.stdout == ""
     assert result.stderr.count("\n") == 1, "one line, no traceback"
-    for word in (*words, "Nothing was sent or changed."):
+    for word in (*words, "This call was not run. Calls before it in the same command or script may have been."):
         assert word in result.stderr
 
 
@@ -182,12 +187,14 @@ def test_one_approval_gives_one_call(gate):
     assert gate.started() == [SEND]
 
 
-def test_a_script_gets_one_call(gate, tmp_path):
+def test_a_script_gets_one_call_and_the_message_does_not_deny_the_first(gate, tmp_path):
     script = tmp_path / "two_calls.py"
     script.write_text(f"import subprocess\nfor _ in range(2): subprocess.run(['gws', *{SEND}])\n")
     gmail_approval.open_approval("session-a", "command", [gmail_approval.ANY_ACTION])
-    subprocess.run([sys.executable, str(script)], env={**gate.env, "ATELES_ALLOW_GMAIL_SEND": "1"}, check=True, capture_output=True)
-    assert gate.started() == [SEND]
+    result = subprocess.run([sys.executable, str(script)], env={**gate.env, "ATELES_ALLOW_GMAIL_SEND": "1"}, check=True, capture_output=True, text=True)
+    assert gate.started() == [SEND] and result.stdout == "fake-output\n"
+    assert result.stderr.count("\n") == 1 and "This call was not run. Calls before it in the same command or script may have been." in result.stderr
+    assert "Nothing" not in result.stderr
 
 
 def test_session_of_the_other_harness(gate):
@@ -225,9 +232,12 @@ def test_without_the_list_of_calls_every_gmail_call_stops(gate, damage):
     assert gate.started() == [["drive", "files", "list"]]
 
 
-def test_without_the_approval_record_guarded_calls_stop(gate):
-    (gate.bin / "gmail_approval.py").unlink()
+@pytest.mark.parametrize("text", [None, "(", "raise OSError('x')\n", "use = 1\n"], ids=["missing", "syntax", "error", "empty"])
+def test_missing_or_broken_approval_module_says_reinstall(gate, text):
+    module = gate.bin / "gmail_approval.py"
+    module.unlink() if text is None else module.write_text(text)
     _refused(gate.approved(), "cannot load its approval record", f"install_gws_gate.py --dir {gate.bin.resolve()} again")
+    assert gate.started() == []
     assert gate.call(["gmail", "users", "messages", "list"]).returncode == 0
 
 
@@ -235,10 +245,18 @@ def test_missing_gws_is_reported_and_keeps_the_approval(gate):
     gmail_approval.open_approval("session-a", "command", ["messages send"])
     original = gate.bin / "gws.ateles-original"
     original.rename(gate.bin / "aside")
-    result = gate.approved()
-    assert result.returncode == 127 and "Install gws again with npm" in result.stderr and "Traceback" not in result.stderr
+    for result in (gate.approved(), gate.call(), gate.approved(CLAUDE_CODE_SESSION_ID=None), gate.call(["drive"])):
+        assert result.returncode == 127 and result.stderr.count("\n") == 1
+        assert "Install gws again with npm" in result.stderr
     (gate.bin / "aside").rename(original)
     assert gate.approved().returncode == 0
+
+
+def test_gws_that_cannot_be_started_is_reported_without_a_traceback(gate):
+    gate.program(gate.real, "#!/nowhere/node\n")
+    result = gate.call(["drive"])
+    assert result.returncode == 127 and result.stderr.count("\n") == 1
+    assert "cannot be started" in result.stderr and "Install gws again with npm" in result.stderr
 
 
 # The installer
@@ -379,9 +397,72 @@ def test_launcher_without_its_original_is_reported_and_left_alone(gate, args):
     assert {path.name: path.read_bytes() for path in gate.bin.iterdir()} == before
 
 
-def test_unknown_gws_is_left_alone(plain):
-    (plain.bin / "gws").unlink()
-    plain.program(plain.bin / "gws", "#!/bin/sh\nexit 0\n")
+@pytest.mark.parametrize("case", ["script", "node script", "copy", "other folder", "other package", "other program", "no manifest", "bad manifest"])
+def test_gws_that_npm_did_not_install_is_left_alone_and_not_started(plain, tmp_path, case):
+    gws = plain.bin / "gws"
+    if case in ("script", "node script", "copy"):
+        gws.unlink()
+        plain.program(gws, {"script": "#!/bin/sh\n: node\n", "node script": "#!/usr/bin/env node\n", "copy": FAKE}[case])
+    elif case == "other folder":
+        other = tmp_path / "node_modules/mine/run-gws.js"
+        other.parent.mkdir()
+        plain.program(other, FAKE)
+        plain.manifest(folder=other.parent)  # it claims to be the package
+        gws.unlink()
+        gws.symlink_to(other)
+    elif case == "other package":
+        plain.manifest(name="mine")
+    elif case == "other program":
+        plain.manifest(gws="another.js")
+    elif case == "no manifest":
+        (plain.package / "package.json").unlink()
+    else:
+        (plain.package / "package.json").write_text('["gws"]')
+    before = (gws.is_symlink(), gws.read_bytes())
     result = plain.install()
     assert result.returncode == 1 and "not the gws program" in result.stderr
-    assert plain.names() == {"gws"} and (plain.bin / "gws").read_text() == "#!/bin/sh\nexit 0\n"
+    assert plain.names() == {"gws"} and (gws.is_symlink(), gws.read_bytes()) == before
+    assert plain.started(version=True) == []
+
+
+def test_the_folder_of_the_package_is_not_the_folder_of_the_command(plain):
+    """There the program itself stands, not npm's link to it."""
+    plain.program(plain.package / "gws", FAKE)
+    plain.manifest(gws="gws")
+    plain.bin = plain.package
+    before = plain.names()
+    result = plain.install()
+    assert result.returncode == 1 and "not the gws program" in result.stderr
+    assert plain.names() == before and plain.started(version=True) == []
+
+
+@pytest.mark.parametrize("name", ["gmail_calls.py", "gmail_approval.py", "gws.ateles-original"])
+@pytest.mark.parametrize("link", [False, True])
+def test_files_of_someone_else_are_never_touched(plain, tmp_path, name, link):
+    theirs = plain.bin / name
+    if link:
+        theirs.symlink_to(tmp_path / "gone")
+    else:
+        theirs.write_text("theirs")
+    for args in ([], ["--uninstall"], ["--check"]):
+        result = plain.install(*args)
+        assert result.returncode == 1 and "Nothing was changed" in result.stderr
+        assert args or f"already holds {name}" in result.stderr
+    assert plain.names() == {"gws", name} and theirs.is_symlink() == link
+    assert link or theirs.read_text() == "theirs"
+    theirs.unlink()
+    assert plain.install().returncode == 0
+
+
+@pytest.mark.parametrize("step", ["unlink", "replace"])
+def test_uninstall_that_stops_half_way_can_be_run_again(gate, installer, monkeypatch, step):
+    def stop(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(installer.Path if step == "unlink" else installer.os, step, stop)
+    with pytest.raises(KeyboardInterrupt):
+        installer.run("--uninstall")
+    monkeypatch.undo()
+    assert gate.install().returncode == 0 and gate.install("--check").returncode == 0
+    assert gate.install("--uninstall").returncode == 0
+    assert gate.names() == {"gws"}
