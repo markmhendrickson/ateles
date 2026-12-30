@@ -609,9 +609,10 @@ class AgentPolicyUnavailable(RuntimeError):
     bodies or exception details. A successful empty read does not raise.
     """
 
-    def __init__(self, agent_name: str, stage: str, code: str) -> None:
+    def __init__(self, agent_name: str, stage: str, code: str, attempts: int = 1) -> None:
         self.stage = stage
         self.code = code
+        self.attempts = attempts
         super().__init__(
             f"agent_policy for {agent_name!r} is unavailable "
             f"({stage}, {code}); the agent was not run"
@@ -1282,7 +1283,7 @@ class AgentLoader:
         # Open-mode instances must still be queried; no configured credential
         # is not evidence that no governing policies exist.
         agent_sub = f"{self.agent_name}@ateles-swarm"
-        deadline = _monotonic() + LOAD_TOTAL_CAP_S
+        deadline = _monotonic() + self._budget.resolved().total_s
         try:
             # POST /entities/query is the canonical list route. /retrieve_entities
             # is the MCP TOOL name, not a REST path, and 404s on the hosted

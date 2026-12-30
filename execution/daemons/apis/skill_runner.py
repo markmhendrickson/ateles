@@ -52,7 +52,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, TypeVar
 
 # ── Path bootstrap (mirrors apis.py so this module is importable standalone) ──
 _DAEMON_DIR = Path(__file__).resolve().parent
@@ -71,6 +71,7 @@ from lib.daemon_runtime import (  # noqa: E402
     AgentDefinition, AgentDefinitionUnavailable, AgentPolicyUnavailable,
     AgentLoader, admit_agent_definition,
 )
+from lib.daemon_runtime.agent_loader import LoadBudget, load_failure_code  # noqa: E402
 from lib.daemon_runtime.artifact_contract import sanitize_text  # noqa: E402
 from dispatch_usage import DispatchUsage, parse_dispatch_usage  # noqa: E402
 import audit_queue  # noqa: E402
@@ -934,6 +935,38 @@ def _notify_dropped_allowlist_rules(
 # dispatch for the same role.
 _agent_def_cache: dict[str, AgentDefinition] = {}
 
+# Policy admission has at most three eight-second reads and two bounded waits.
+# Policy reads are never cached; definitions are cached only after admission.
+_AUTHORITY_READ_BUDGET = LoadBudget(
+    total_s=8.0, signed_request_timeout_s=8.0,
+    bearer_request_timeout_s=8.0, backoffs_s=(),
+)
+# A definition uses the loader's retry codes and the short definition waits.
+# Three full eight-second requests plus both waits fit within this one deadline.
+_DEFINITION_READ_BUDGET = LoadBudget(
+    total_s=27.0, signed_request_timeout_s=8.0,
+    bearer_request_timeout_s=8.0, backoffs_s=(0.5, 1.5),
+)
+_AUTHORITY_READ_BACKOFFS = (2.0, 4.0)
+_authority_read_sleep = time.sleep
+_ReadValue = TypeVar("_ReadValue")
+
+
+def _retry_authority_read(
+    read: Callable[[], _ReadValue], role: str,
+    unavailable: type[AgentDefinitionUnavailable] | type[AgentPolicyUnavailable],
+) -> _ReadValue:
+    for attempt in range(1, 4):
+        try:
+            return read()
+        except unavailable as exc:
+            if exc.code not in {"timeout", "transport_error"} or attempt == 3:
+                if isinstance(exc, AgentDefinitionUnavailable):
+                    raise AgentDefinitionUnavailable(role, exc.code, attempt) from None
+                raise AgentPolicyUnavailable(role, exc.stage, exc.code, attempt) from None
+            _authority_read_sleep(_AUTHORITY_READ_BACKOFFS[attempt - 1])
+    raise AssertionError("unreachable")
+
 
 def _load_agent_def(role: str, *, fresh: bool = False) -> AgentDefinition:
     """Load (and cache) an AgentDefinition for the given role name.
@@ -949,7 +982,9 @@ def _load_agent_def(role: str, *, fresh: bool = False) -> AgentDefinition:
         requested = role.strip().lower() if isinstance(role, str) else ''
         if not requested:
             raise AgentDefinitionUnavailable(str(role), 'invalid_name', 1)
-        agent_def = admit_agent_definition(AgentLoader(requested).load(), requested)
+        agent_def = admit_agent_definition(
+            AgentLoader(requested, budget=_DEFINITION_READ_BUDGET).load(), requested
+        )
         if (not isinstance(agent_def.name, str)
                 or agent_def.name.strip().lower() != requested
                 or not isinstance(agent_def.entity_id, str)
@@ -961,7 +996,9 @@ def _load_agent_def(role: str, *, fresh: bool = False) -> AgentDefinition:
         return agent_def
     if role in _agent_def_cache:
         return admit_agent_definition(_agent_def_cache[role], role)
-    agent_def = admit_agent_definition(AgentLoader(role).load(), role)
+    agent_def = admit_agent_definition(
+        AgentLoader(role, budget=_DEFINITION_READ_BUDGET).load(), role
+    )
     _agent_def_cache[role] = agent_def
     return agent_def
 
@@ -1003,14 +1040,18 @@ def canonical_role_fingerprint(role: str, agent_def: AgentDefinition) -> str:
 def _load_active_policy_prompt(role: str, *, agent_definition_id: str | None = None) -> str:
     """Read live policy on every admission; an unreadable corpus refuses execution."""
     try:
-        rendered = AgentLoader(role).render_policy_prompt(agent_definition_id=agent_definition_id)
+        rendered = _retry_authority_read(
+            lambda: AgentLoader(role, budget=_AUTHORITY_READ_BUDGET).render_policy_prompt(
+                agent_definition_id=agent_definition_id
+            ),
+            role, AgentPolicyUnavailable,
+        )
         if not isinstance(rendered, str):
             raise ValueError("bad policy rendering")
         return rendered
     except AgentPolicyUnavailable:
         raise
     except Exception as exc:
-        from lib.daemon_runtime.agent_loader import load_failure_code
         raise AgentPolicyUnavailable(role, "render", load_failure_code(exc)) from None
 
 
@@ -3630,7 +3671,7 @@ async def _run_skill_once(
         )
     except AgentPolicyUnavailable as exc:
         msg = (
-            f"{POLICY_UNAVAILABLE_PREFIX}: {exc} — nothing was dispatched; "
+            f"{POLICY_UNAVAILABLE_PREFIX}: {exc} ({exc.attempts} attempt(s)) — nothing was dispatched; "
             "repair the load, the task is retried"
         )
         log.error(f"[apis] {skill} dispatch refused — {msg}")

@@ -49,10 +49,11 @@ class _Resp:
 
 @pytest.fixture
 def neotoma(monkeypatch):
-    state = {"script": ["timeout"], "calls": 0, "spawned": []}
+    state = {"script": ["timeout"], "calls": 0, "requests": [], "spawned": [], "sleeps": []}
     monkeypatch.setattr(al.ns, "via_cli_enabled", lambda: False)
     monkeypatch.setattr(al, "NEOTOMA_BEARER_TOKEN", "tok")
-    monkeypatch.setattr(al, "_sleep", lambda s: None, raising=False)
+    monkeypatch.setattr(al, "_sleep", state["sleeps"].append, raising=False)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", lambda seconds: None, raising=False)
     skill_runner._agent_def_cache.clear()
     import concurrent.futures
     import threading
@@ -62,6 +63,10 @@ def neotoma(monkeypatch):
 
     def post(url, **kwargs):
         state["calls"] += 1
+        body = kwargs["json"]
+        state["requests"].append(
+            (url.rsplit("/", 1)[-1], body.get("entity_type", body.get("relationship_type")))
+        )
         outcome = state["script"].pop(0) if len(state["script"]) > 1 else state["script"][0]
         if outcome == "timeout":
             raise httpx.ReadTimeout("timed out")
@@ -150,12 +155,29 @@ def test_a_role_with_no_definition_is_refused(neotoma, monkeypatch):
 def test_a_timeout_then_success_dispatches_on_the_real_definition(neotoma, monkeypatch):
     neotoma["script"] = ["timeout", "real"]
     monkeypatch.setattr(skill_runner, "_provider_binaries", lambda: {})
-
     result = _once()
 
     assert result.definition_unavailable is False
     assert skill_runner._agent_def_cache["pavo"].prompt_markdown == "# the real role prompt"
     assert skill_runner._agent_def_cache["pavo"].tools == ["Read"]
+    # The timeout retries the definition lookup; policy admission then reads
+    # the live policy query and its GOVERNS edge map once each.
+    assert neotoma["requests"] == [
+        ("retrieve_entity_by_identifier", "agent_definition"),
+        ("retrieve_entity_by_identifier", "agent_definition"),
+        ("query", "agent_policy"),
+        ("list_relationships", "GOVERNS"),
+    ]
+    assert neotoma["sleeps"] == [0.5]
+
+
+def test_three_definition_timeouts_refuse_and_do_not_cache(neotoma, monkeypatch):
+    result = _once()
+    assert result.definition_unavailable
+    assert "3 attempt(s)" in result.error
+    assert neotoma["calls"] == 3
+    assert neotoma["sleeps"] == [0.5, 1.5]
+    assert skill_runner._agent_def_cache == {}
 
 
 def test_dispatch_independently_refuses_a_reinstated_stand_in(neotoma, monkeypatch):
@@ -251,18 +273,65 @@ class _Transport:
 
 @pytest.mark.parametrize(
     "answer",
-    [_Transport(201), _Transport(204), _Transport(302), _Transport(404), _Transport(500),
+    [_Transport(201), _Transport(204), _Transport(302), _Transport(404),
      _Transport("200"), _Transport(200, "text/html")],
-    ids=["201", "204", "302", "404", "500", "status-string", "html"],
+    ids=["201", "204", "302", "404", "status-string", "html"],
 )
 def test_a_bad_bearer_result_means_zero_dispatch_and_nothing_cached(neotoma, monkeypatch, answer):
-    monkeypatch.setattr(httpx, "post", lambda url, **kw: answer)
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: calls.append(1) or answer)
+    monkeypatch.setattr(al, "_sleep", sleeps.append, raising=False)
 
     result = _once()
 
     assert result.definition_unavailable is True
     assert skill_runner._agent_def_cache == {}
     assert neotoma["spawned"] == []
+    assert calls == [1]
+    assert sleeps == []
+
+
+def test_a_server_error_retries_twice_then_refuses(neotoma, monkeypatch):
+    calls = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: calls.append(1) or _Transport(500))
+
+    result = _once()
+
+    assert result.definition_unavailable
+    assert "3 attempt(s)" in result.error
+    assert calls == [1, 1, 1]
+    assert neotoma["sleeps"] == [0.5, 1.5]
+    assert neotoma["spawned"] == []
+
+
+def test_third_definition_read_gets_its_full_eight_seconds(neotoma, monkeypatch):
+    clock = {"now": 1000.0}
+    seen = []
+    monkeypatch.setattr(al, "_monotonic", lambda: clock["now"])
+
+    def sleep(seconds):
+        neotoma["sleeps"].append(seconds)
+        clock["now"] += seconds
+
+    def post(url, **kwargs):
+        timeout = kwargs["timeout"].read
+        seen.append(timeout)
+        if len(seen) < 3:
+            clock["now"] += timeout
+            raise httpx.ReadTimeout("slow read")
+        clock["now"] += 7.9
+        return _Resp(REAL)
+
+    monkeypatch.setattr(al, "_sleep", sleep)
+    monkeypatch.setattr(httpx, "post", post)
+
+    definition = skill_runner._load_agent_def("pavo")
+
+    assert definition.prompt_markdown == "# the real role prompt"
+    assert seen == [8.0, 8.0, 8.0]
+    assert neotoma["sleeps"] == [0.5, 1.5]
+    assert clock["now"] == pytest.approx(1025.9)
 
 
 @pytest.mark.parametrize("answer", [(201, REAL), (302, REAL), ("200", REAL), (200,), None],
