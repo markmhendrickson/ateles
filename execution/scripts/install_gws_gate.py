@@ -9,11 +9,13 @@ An installation counts only when the launcher can be started and `gws --version`
 gives the same answer through it as without it. Otherwise the original is put
 back at once.
 
-gws.ateles-original marks an installation of this script. While it is there, the
-two modules beside it are ours. Without it, files of those names are someone
-else's, and nothing is installed.
+A file is overwritten or deleted only if gws.ateles-installed holds the
+fingerprint of its present contents, because this script wrote them. Anything
+else under one of our names is someone else's: then nothing is changed. The one
+exception is npm's own link gws, which is kept as gws.ateles-original.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -26,6 +28,8 @@ SOURCE = Path(__file__).resolve().with_name("gws_gate.py")
 LIBRARY = Path(__file__).resolve().parents[2] / "lib"
 LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py")
 ORIGINAL_NAME = "gws.ateles-original"
+RECORD_NAME = "gws.ateles-installed"
+RECORD_HEAD = "Written by execution/scripts/install_gws_gate.py. Fingerprints of the files that it put into this folder:"
 PACKAGE = "@googleworkspace/cli"
 MARK = b"guarded Gmail calls consume"
 
@@ -46,6 +50,37 @@ def _is_original(path):
         return path.is_symlink() and package["name"] == PACKAGE and (folder / package["bin"]["gws"]).resolve() == program
     except (OSError, RuntimeError, StopIteration, ValueError, KeyError, TypeError):
         return False
+
+
+def _fingerprint(path):
+    """Of a link the target, of a file the contents; None for anything else and for what cannot be read."""
+    try:
+        contents = b"link " + os.fsencode(os.readlink(path)) if path.is_symlink() else b"file " + path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(contents).hexdigest()
+
+
+def _read_record(record):
+    """The fingerprints; an empty set without a record; None if the file of that name is not our record."""
+    if not os.path.lexists(record):
+        return set()
+    try:
+        head, *lines = [""] if record.is_symlink() else record.read_text(encoding="utf-8").splitlines() or [""]
+    except (OSError, ValueError):
+        return None
+    return set(lines) if head == RECORD_HEAD else None
+
+
+def _write_record(record, known):
+    descriptor, temporary = tempfile.mkstemp(prefix=".gws-gate-", dir=str(record.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("\n".join([RECORD_HEAD, *sorted(known)]) + "\n")
+        os.replace(temporary, record)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
 
 
 def _copy_atomic(source, destination):
@@ -89,14 +124,14 @@ def _problem(installed, answer):
     return None
 
 
-def _put_back(installed, original, copies):
-    """Bring the folder back to the original gws alone. The mark goes last."""
-    for _, destination in copies[:-1]:
-        destination.unlink(missing_ok=True)
-    if _is_original(installed):
-        original.unlink(missing_ok=True)
-    else:
+def _put_back(installed, original, copies, record, known):
+    """Bring the folder back to the original gws alone. The record goes last, so that a stop on the way can be repaired."""
+    if not _is_original(installed):  # else the launcher never got there, and there may be no kept original yet
         os.replace(original, installed)
+    for path in [original] + [destination for _, destination in copies[:-1]]:
+        if _fingerprint(path) in known:
+            path.unlink()
+    record.unlink(missing_ok=True)
 
 
 def _fail(message):
@@ -123,19 +158,21 @@ def main(argv=None):
         return _fail((f"The launcher is installed at {installed}, but the original gws beside it is missing. Install gws again with npm, "
                       "then run this script again." if present else f"{installed} is not the gws program that npm installs.")
                      + " Nothing was changed.")
-    if not present and (options.check or options.uninstall):
+    record = installed.with_name(RECORD_NAME)
+    if not present and (options.check or (options.uninstall and not os.path.lexists(record))):
         return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed.")
+    known = _read_record(record)
+    ours = [original] + [destination for _, destination in (copies if present else copies[:-1])]
+    foreign = [path.name for path in ours if os.path.lexists(path) and _fingerprint(path) not in (known or ())]
+    if known is None:
+        foreign.append(RECORD_NAME)
+    if foreign:
+        return _fail(f"{options.dir} holds {' and '.join(foreign)}, but not as this script wrote it: put there or changed by someone else. "
+                     "Move it away first; if it is gws itself, then install gws again with npm. Nothing was changed.")
     if options.uninstall:
-        _put_back(installed, original, copies)
+        _put_back(installed, original, copies, record, known)
         print(f"The original gws is back at {installed}.")
         return 0
-    if not os.path.lexists(original):
-        foreign = [destination.name for _, destination in copies[:-1] if os.path.lexists(destination)]
-    else:
-        foreign = [] if _is_original(original) else [ORIGINAL_NAME]
-    if foreign:
-        return _fail(f"{options.dir} already holds {' and '.join(foreign)}, which this script did not put there. "
-                     "Move that away first. Nothing was changed.")
     answer = _version(program)
     if answer is None:
         return _fail(f"The original gws at {program} does not answer to --version. Repair it first. Nothing was changed.")
@@ -147,6 +184,9 @@ def main(argv=None):
         print(f"The launcher of this checkout is installed at {installed} and works.")
         return 0
     try:
+        # Recorded before they are written: a stop at any point leaves only files that are known as ours.
+        known |= {_fingerprint(source) for source, _ in copies} | {_fingerprint(program)}
+        _write_record(record, known)
         if not present:
             _copy_atomic(installed, original)
         for source, destination in copies:
@@ -155,7 +195,7 @@ def main(argv=None):
     except (OSError, KeyboardInterrupt) as exc:
         problem = f"the installation stopped ({type(exc).__name__}: {exc})"
     if problem:
-        _put_back(installed, original, copies)
+        _put_back(installed, original, copies, record, known)
         state = "is back and works" if _version(installed) == answer else "is back but does not answer: install gws again with npm"
         return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.")
     print(f"The launcher of this checkout is installed at {installed} and works.")

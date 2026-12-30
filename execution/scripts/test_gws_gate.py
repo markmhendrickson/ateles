@@ -15,7 +15,8 @@ import gmail_approval  # noqa: E402
 
 INSTALLER = ROOT / "execution/scripts/install_gws_gate.py"
 SEND = ["gmail", "users", "messages", "send"]
-FILES = {"gws", "gws.ateles-original", "gmail_calls.py", "gmail_approval.py"}
+OURS = ["gmail_calls.py", "gmail_approval.py", "gws.ateles-original", "gws.ateles-installed"]
+FILES = {"gws", *OURS}
 FAKE = """#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["FAKE_RECORD"], "a") as f:
@@ -395,6 +396,9 @@ def test_launcher_without_its_original_is_reported_and_left_alone(gate, args):
     result = gate.install(*args)
     assert result.returncode == 1 and "Install gws again with npm" in result.stderr
     assert {path.name: path.read_bytes() for path in gate.bin.iterdir()} == before
+    (gate.bin / "gws").unlink()
+    (gate.bin / "gws").symlink_to(gate.real)  # what npm does
+    assert gate.install().returncode == 0 and gate.install("--check").returncode == 0, "the way back that the message names"
 
 
 @pytest.mark.parametrize("case", ["script", "node script", "copy", "other folder", "other package", "other program", "no manifest", "bad manifest"])
@@ -436,33 +440,130 @@ def test_the_folder_of_the_package_is_not_the_folder_of_the_command(plain):
     assert plain.names() == before and plain.started(version=True) == []
 
 
-@pytest.mark.parametrize("name", ["gmail_calls.py", "gmail_approval.py", "gws.ateles-original"])
-@pytest.mark.parametrize("link", [False, True])
-def test_files_of_someone_else_are_never_touched(plain, tmp_path, name, link):
-    theirs = plain.bin / name
-    if link:
-        theirs.symlink_to(tmp_path / "gone")
+def _put(path, kind, tmp_path):
+    """Something of someone else in this place. The kept original may even be a true link to npm's program."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    if kind == "file":
+        path.write_text("theirs")
+    elif kind == "folder":
+        path.mkdir()
+    elif kind == "npm link":
+        path.symlink_to(tmp_path / "node_modules/@googleworkspace/cli/run-gws.js")
     else:
-        theirs.write_text("theirs")
+        path.symlink_to(tmp_path / "gone")
+
+
+def _state(folder):
+    return {path.name: os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else "folder" for path in folder.iterdir()}
+
+
+@pytest.mark.parametrize("kind", ["file", "dead link", "npm link", "folder"])
+@pytest.mark.parametrize("name", OURS)
+def test_files_of_someone_else_are_never_touched(plain, tmp_path, name, kind):
+    """Also not where a kept original from npm stands beside them, which once counted as proof that they are ours."""
+    for original_too in (False, True):
+        if original_too and name != "gws.ateles-original":
+            (plain.bin / "gws.ateles-original").symlink_to(plain.real)
+        _put(plain.bin / name, kind, tmp_path) if not original_too else None
+        before = _state(plain.bin)
+        for args in ([], ["--uninstall"], ["--check"]):
+            result = plain.install(*args)
+            assert result.returncode == 1 and "Nothing was changed" in result.stderr
+            assert args or name in result.stderr and "not as this script wrote it" in result.stderr
+        assert _state(plain.bin) == before
+    assert plain.started(version=True) == []
+
+
+@pytest.mark.parametrize("name, npm_update", [("gws", False)] + [(name, update) for name in OURS for update in (False, True)])
+def test_file_changed_after_the_installation_is_never_touched(gate, name, npm_update):
+    if npm_update:
+        (gate.bin / "gws").unlink()
+        (gate.bin / "gws").symlink_to(gate.real)
+    changed = gate.bin / name
+    if name == "gws.ateles-original":
+        changed.unlink()
+        changed.symlink_to(f"{gate.package}/../cli/run-gws.js")  # still npm's program, but not the link we wrote
+    elif name == "gws.ateles-installed":
+        changed.write_text("theirs")
+    else:
+        changed.write_text(changed.read_text() + "# their change\n")
+    before = _state(gate.bin)
     for args in ([], ["--uninstall"], ["--check"]):
-        result = plain.install(*args)
+        result = gate.install(*args)
         assert result.returncode == 1 and "Nothing was changed" in result.stderr
-        assert args or f"already holds {name}" in result.stderr
-    assert plain.names() == {"gws", name} and theirs.is_symlink() == link
-    assert link or theirs.read_text() == "theirs"
-    theirs.unlink()
-    assert plain.install().returncode == 0
+        assert (args == ["--check"] and npm_update) or name in result.stderr
+    assert _state(gate.bin) == before
 
 
-@pytest.mark.parametrize("step", ["unlink", "replace"])
+def test_link_in_place_of_the_record_is_not_our_record(gate, tmp_path):
+    record = gate.bin / "gws.ateles-installed"
+    record.rename(tmp_path / "moved")
+    record.symlink_to(tmp_path / "moved")
+    before = _state(gate.bin)
+    for args in ([], ["--uninstall"], ["--check"]):
+        result = gate.install(*args)
+        assert result.returncode == 1 and "gws.ateles-installed" in result.stderr and "Nothing was changed" in result.stderr
+    assert _state(gate.bin) == before
+
+
+def test_uninstall_after_an_npm_update_removes_what_is_left(gate):
+    (gate.bin / "gws").unlink()
+    (gate.bin / "gws").symlink_to(gate.real)
+    assert gate.install("--uninstall").returncode == 0
+    assert gate.names() == {"gws"} and (gate.bin / "gws").resolve() == gate.real.resolve()
+
+
+@pytest.mark.parametrize("step", range(4))
 def test_uninstall_that_stops_half_way_can_be_run_again(gate, installer, monkeypatch, step):
-    def stop(*_args, **_kwargs):
-        raise KeyboardInterrupt
+    """One replacement and three deletions, stopped before each."""
+    done = []
 
-    monkeypatch.setattr(installer.Path if step == "unlink" else installer.os, step, stop)
+    def stopping(real):
+        def run(*args, **kwargs):
+            if len(done) == step:
+                raise KeyboardInterrupt
+            done.append(args)
+            return real(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(installer.os, "replace", stopping(os.replace))
+    monkeypatch.setattr(installer.Path, "unlink", stopping(Path.unlink))
     with pytest.raises(KeyboardInterrupt):
         installer.run("--uninstall")
     monkeypatch.undo()
-    assert gate.install().returncode == 0 and gate.install("--check").returncode == 0
+    assert gate.call(["drive"]).returncode == 0, "gws works at every point"
     assert gate.install("--uninstall").returncode == 0
-    assert gate.names() == {"gws"}
+    assert gate.names() == {"gws"} and (gate.bin / "gws").resolve() == gate.real.resolve()
+    assert gate.install().returncode == 0 and gate.install("--check").returncode == 0
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_killed_installation_can_be_run_again_or_removed(plain, installer, tmp_path, monkeypatch, update):
+    """A kill gives no chance to put anything back: whatever is there must be known as ours."""
+    for again in ([], ["--uninstall"]):
+        for step in range(5 - update):
+            if update:
+                assert plain.install().returncode == 0
+            writes, done = (installer._write_record, installer._copy_atomic), []
+
+            def stopping(real):
+                def run(*args):
+                    if len(done) == step:
+                        raise SystemExit("killed")
+                    done.append(args)
+                    real(*args)
+                return run
+
+            newer = _checkout(tmp_path / f"newer{len(again)}{step}", "gws_gate.py", "# newer\n")
+            with monkeypatch.context() as patch, pytest.raises(SystemExit):
+                patch.setattr(installer, "SOURCE", newer.with_name("gws_gate.py"))
+                patch.setattr(installer, "_write_record", stopping(writes[0]))
+                patch.setattr(installer, "_copy_atomic", stopping(writes[1]))
+                installer.run()
+            assert plain.call(["drive"]).returncode == 0
+            result = plain.install(*again)
+            assert result.returncode == 0 or (again and plain.names() == {"gws"})
+            assert plain.names() == ({"gws"} if again else FILES)
+            if not again:
+                assert plain.install("--uninstall").returncode == 0
