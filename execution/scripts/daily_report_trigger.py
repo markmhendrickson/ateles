@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Run the configured daily report command and persist its outcome."""
+"""Run the configured daily report command and persist its outcome.
+
+Delivery contract: a run counts as delivered when its own marker file is there
+at the one moment this script looks, right after the command has returned and
+before the end time is taken. The marker's path is new for each run and is given
+to that run's command only, so a marker found there was written for this run. A
+process that the command left behind may still write it before that look; it
+belongs to the same run, and that is accepted. Nothing written later counts.
+"""
 
 from __future__ import annotations
 
@@ -97,7 +105,7 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         exit_code = 124
     except OSError:
         exit_code = 127
-    # Look before the end time is taken: a marker written after the command ended is no evidence.
+    # The one look of the delivery contract (see the head of this file).
     record["delivered"] = _delivered(marker)
     record["ended_at"] = (end_clock() if end_clock else datetime.now(MADRID)).isoformat()
     record["exit_code"] = exit_code

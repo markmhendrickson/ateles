@@ -85,7 +85,7 @@ def test_trigger_marker_kind_controls_delivery_check(tmp_path, marker_kind, acce
 
 
 @pytest.mark.parametrize("when", ["after_return", "during_end_clock"])
-def test_marker_written_after_command_is_not_delivery(tmp_path, when):
+def test_marker_written_after_the_look_is_not_delivery(tmp_path, when):
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
     markers = []
 
