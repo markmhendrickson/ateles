@@ -57,12 +57,52 @@ def test_refuses_short_sha(source_repo, tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+def test_refuses_non_hex_sha(source_repo, tmp_path):
+    repo, _ = source_repo
+    result = run_export(repo, "z" * 40, tmp_path / "out")
+    assert result.returncode != 0
+    assert "hexadecimal" in result.stderr.lower()
+    assert not (tmp_path / "out").exists()
+
+
 def test_refuses_unknown_sha(source_repo, tmp_path):
     repo, _ = source_repo
     result = run_export(repo, "0" * 40, tmp_path / "out")
     assert result.returncode != 0
     assert "commit" in result.stderr.lower()
     assert not (tmp_path / "out").exists()
+
+
+def test_refuses_annotated_tag_object_without_creating_destination(source_repo, tmp_path):
+    repo, _ = source_repo
+    env = dict(os.environ, GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+    subprocess.run(["git", "-C", str(repo), "tag", "-am", "release", "v1"], check=True, env=env)
+    tag_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "refs/tags/v1"], text=True
+    ).strip()
+    result = run_export(repo, tag_sha, tmp_path / "out")
+    assert result.returncode != 0
+    assert "commit" in result.stderr.lower()
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("link_at", ["root", "dated_parent"])
+def test_refuses_symlinked_destination_without_writing_target(source_repo, tmp_path, link_at):
+    repo, sha = source_repo
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    root = tmp_path / "out"
+    dated_parent = root / f"sample-repo-release-{sha[:8]}-{exporter.date.today():%Y%m%d}"
+    if link_at == "root":
+        root.symlink_to(target, target_is_directory=True)
+    else:
+        root.mkdir()
+        dated_parent.symlink_to(target, target_is_directory=True)
+
+    result = run_export(repo, sha, root)
+    assert result.returncode != 0
+    assert "symlink" in result.stderr.lower()
+    assert list(target.iterdir()) == []
 
 
 def test_refuses_existing_destination_without_changing_it(source_repo, tmp_path):

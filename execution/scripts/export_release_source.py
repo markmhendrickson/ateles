@@ -92,18 +92,29 @@ def verify_export(repo: Path, sha: str, dest: Path) -> int:
     return len(expected)
 
 
+def _reject_symlinked_destination(path: Path) -> None:
+    for component in (*reversed(path.parents), path):
+        if component.is_symlink():
+            raise ExportError(f"destination contains a symlink: {component}")
+
+
 def export_release_source(repo: Path, sha: str, dest_root: Path) -> tuple[Path, int]:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
         raise ExportError("commit SHA must be exactly 40 hexadecimal characters")
     try:
-        _git(repo, "cat-file", "-e", f"{sha}^{{commit}}")
+        object_type = _git(repo, "cat-file", "-t", sha).stdout.strip()
     except ExportError as exc:
         raise ExportError(f"named commit is unavailable: {exc}") from exc
-    dest = dest_root.expanduser() / f"{repo.resolve().name}-release-{sha[:8]}-{date.today():%Y%m%d}" / "source"
+    if object_type != b"commit":
+        raise ExportError(f"named object is not a commit: {sha}")
+    dest_root = Path(os.path.abspath(dest_root.expanduser()))
+    dest = dest_root / f"{repo.resolve().name}-release-{sha[:8]}-{date.today():%Y%m%d}" / "source"
+    _reject_symlinked_destination(dest.parent)
     try:
         dest.mkdir(parents=True, exist_ok=False)
     except FileExistsError as exc:
         raise ExportError(f"destination already exists: {dest}") from exc
+    _reject_symlinked_destination(dest)
 
     archive = subprocess.Popen(
         ["git", "-C", str(repo), "archive", sha], stdout=subprocess.PIPE, stderr=subprocess.PIPE
