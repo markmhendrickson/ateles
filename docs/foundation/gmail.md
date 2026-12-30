@@ -55,6 +55,35 @@ take these operations (`workflows.md`), the gate's decision function (`gates_and
 adapter is granted (`authority_model.md#grants`), and the per-instance binding of a mailbox to an operator,
 which is a `vendor_binding` context entity resolved at runtime and never named here.
 
+## Local command approval boundary
+
+The `gws` launcher is a local guard for calls that can send mail or change or
+delete a draft. One approval, the prefix `ATELES_ALLOW_GMAIL_SEND=1` typed in
+front of one command, gives the right to one gated call, also when a script
+makes that call. The PreToolUse Bash hook opens the approval; PostToolUse and
+PostToolUseFailure close it when the command ends. Ten minutes is the limit.
+
+A session has one open approval at a time, so no command can use the approval
+of another. The hook refuses a second approval while one is open, two approvals
+in one command, an approved command in the background, and an approval while
+the variable is exported. The record holds the time, the session and tool-use
+ids and the kind of action the command shows, never command text. The launcher
+takes the right to the call in one atomic step before it starts the original.
+Closing by hand (`gmail_pass_cleanup.py --close`) only takes a right away.
+
+The hook refuses relevant commands if its classifier cannot load. If it cannot
+record an approval it says so, and the launcher refuses the gated call. The
+launcher refuses a gated call when the approval is missing, used, expired,
+damaged, or for another action or session. Other calls run the original with
+the same arguments, streams, signals and exit status. Installation copies the
+launcher and its helper beside the real program, so a change of branch does not
+change the active gate; `--check` detects an npm update that undid it.
+
+This prevents mistakes, not a deliberate bypass. A process that goes on after
+its approved command ended can use a later approval of the same session. A
+harness without the hook opens no approval, so its gated calls are refused. Do
+not install the launcher until the scheduled mail has passes of its own.
+
 ## What artifacts this system holds
 
 | Kind | Identified by | What it is | Notes |
