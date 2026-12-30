@@ -768,7 +768,7 @@ from skill_runner import (  # noqa: E402
     write_dispatch_failure_log,
 )
 from swarm_dispatch import SwarmDispatcher, _token_for_agent_on_repo  # noqa: E402
-from task_reconciler import TaskReconciler  # noqa: E402
+from task_reconciler import TaskReconciler, run_terminal_hold_sweep  # noqa: E402
 from unroutable_ledger import shared_ledger  # noqa: E402
 
 # Dedup + aggregation for no-owner escalations. Disk-backed so a restart does
@@ -8746,6 +8746,7 @@ async def main() -> None:
         github_gateway.serve(gateway_app, GITHUB_WEBHOOK_PORT),
         watchdog.run(notifier, watchdog_dispatch),
         reconciler.run(reconcile_dispatch),
+        run_terminal_hold_sweep(),
         deferred_recovery_sweep(),
         unlaunched_fly_recovery_sweep(),
         fly_queue_report_sweep(),

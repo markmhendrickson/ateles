@@ -50,6 +50,9 @@ import os
 import hashlib
 import json
 import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -66,6 +69,43 @@ NEOTOMA_BASE_URL = os.environ.get(
     "NEOTOMA_BASE_URL", "https://neotoma.markmhendrickson.com"
 )
 NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
+
+_request_pacer: ContextVar[Callable[[], None] | None] = ContextVar(
+    "gating_request_pacer", default=None
+)
+
+
+@contextmanager
+def paced_requests(interval_seconds: float):
+    """Pace this caller's Neotoma requests without slowing unrelated dispatches."""
+    next_at = 0.0
+
+    def pace() -> None:
+        nonlocal next_at
+        delay = next_at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        next_at = time.monotonic() + interval_seconds
+
+    marker = _request_pacer.set(pace)
+    try:
+        yield
+    finally:
+        _request_pacer.reset(marker)
+
+
+def _paced_get(*args, **kwargs):
+    pace = _request_pacer.get()
+    if pace is not None:
+        pace()
+    return httpx.get(*args, **kwargs)
+
+
+def _paced_post(*args, **kwargs):
+    pace = _request_pacer.get()
+    if pace is not None:
+        pace()
+    return httpx.post(*args, **kwargs)
 
 # Canonical default policy + rubric (overridable via env for tests / forks)
 DEFAULT_POLICY_ID = os.environ.get(
@@ -453,7 +493,7 @@ def _fetch_entity(entity_id: str) -> dict | None:
         return None
     url = f"{NEOTOMA_BASE_URL}/entities/{entity_id}"
     def _read() -> dict:
-        resp = httpx.get(
+        resp = _paced_get(
             url,
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             timeout=10,
@@ -496,7 +536,7 @@ def fetch_entity_observations_strict(
         # connection error; an HTTP status and every consistency check below
         # still fail closed at once.
         resp = call_with_transient_retry(
-            lambda: httpx.get(
+            lambda: _paced_get(
                 f"{NEOTOMA_BASE_URL}/entities/{entity_id}/observations",
                 headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
                 params={"limit": limit, "offset": offset},
@@ -1443,7 +1483,7 @@ def write_checkpoint_brief(
             # timestamp/nonce) but posts the same body and idempotency key.
             headers = {"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"}
             if signer is None:
-                return httpx.post(
+                return _paced_post(
                     store_url, headers=headers, json=body,
                     timeout=CHECKPOINT_WRITE_ATTEMPT_TIMEOUT_SECONDS,
                 )
@@ -1455,7 +1495,7 @@ def write_checkpoint_brief(
                     content_type="application/json",
                 )
             )
-            return httpx.post(
+            return _paced_post(
                 store_url,
                 headers=headers,
                 content=encoded_request_body,
@@ -1655,7 +1695,7 @@ def write_producer_assessment(
         ],
     }
     try:
-        resp = httpx.post(
+        resp = _paced_post(
             f"{NEOTOMA_BASE_URL.rstrip('/')}/store",
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             json=body,
@@ -1871,7 +1911,7 @@ def stamp_checkpoint_dispatched(
     if isinstance(expected_version, str) and expected_version:
         body["expected_version"] = expected_version
     try:
-        resp = httpx.post(
+        resp = _paced_post(
             f"{NEOTOMA_BASE_URL}/correct",
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             json=body,
@@ -1936,6 +1976,7 @@ def _transition_checkpoint_status(
     reason: str,
     status: str,
     idempotency_label: str,
+    task_status: str | None = None,
 ) -> bool:
     """Write and read back a terminal/non-releasable checkpoint status."""
     scope = checkpoint_effect_scope(checkpoint_entity_id)
@@ -1952,6 +1993,40 @@ def _transition_checkpoint_status(
             "[gating] no bearer token — cannot transition checkpoint to %s", status
         )
         return False
+    if task_status is not None:
+        # A terminal-task sweep must leave its evidence on the checkpoint before
+        # removing it from the awaiting queue. Any failed write leaves it held.
+        current = fetch_checkpoint_record(checkpoint_entity_id)
+        if current is None or str(_snapshot_of(current).get("status", "")).lower() != CHECKPOINT_AWAITING_OPERATOR:
+            return False
+        for field_name, value in (
+            ("superseded_reason", reason),
+            ("superseded_task_status", task_status),
+        ):
+            detail_body = {
+                "entity_id": checkpoint_entity_id,
+                "entity_type": "checkpoint_brief",
+                "field": field_name,
+                "value": value,
+                "idempotency_key": f"checkpoint-{idempotency_label}-{handler}-{checkpoint_entity_id}-{field_name}",
+            }
+            try:
+                detail_response = _paced_post(
+                    f"{NEOTOMA_BASE_URL}/correct",
+                    headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
+                    json=detail_body,
+                    timeout=15,
+                )
+                detail_response.raise_for_status()
+                readback = fetch_checkpoint_record(checkpoint_entity_id)
+                if readback is None or _snapshot_of(readback).get(field_name) != value:
+                    return False
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[gating] checkpoint %s evidence write failed: %s", checkpoint_entity_id, exc)
+                return False
+        current = fetch_checkpoint_record(checkpoint_entity_id)
+        if current is None or str(_snapshot_of(current).get("status", "")).lower() != CHECKPOINT_AWAITING_OPERATOR:
+            return False
     body = {
         "entity_id": checkpoint_entity_id,
         "entity_type": "checkpoint_brief",
@@ -1959,8 +2034,13 @@ def _transition_checkpoint_status(
         "value": status,
         "idempotency_key": f"checkpoint-{idempotency_label}-{handler}-{checkpoint_entity_id}",
     }
+    if task_status is not None:
+        version = current.get("entity_version")
+        if not isinstance(version, str) or not version:
+            return False
+        body["expected_version"] = version
     try:
-        resp = httpx.post(
+        resp = _paced_post(
             f"{NEOTOMA_BASE_URL}/correct",
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             json=body,
@@ -2010,7 +2090,8 @@ CHECKPOINT_SUPERSEDED = "superseded"
 
 
 def supersede_checkpoint(
-    checkpoint_entity_id: str, *, handler: str, reason: str
+    checkpoint_entity_id: str, *, handler: str, reason: str,
+    task_status: str | None = None,
 ) -> bool:
     """Retire a pending checkpoint that a proven replacement has taken over.
 
@@ -2023,6 +2104,7 @@ def supersede_checkpoint(
         reason=reason,
         status=CHECKPOINT_SUPERSEDED,
         idempotency_label="superseded",
+        task_status=task_status,
     )
 
 
@@ -2069,7 +2151,7 @@ def query_entities(
     if updated_since:
         body["updated_since"] = updated_since
     try:
-        resp = httpx.post(
+        resp = _paced_post(
             f"{NEOTOMA_BASE_URL.rstrip('/')}/entities/query",
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             json=body,
@@ -2258,7 +2340,7 @@ def mark_task_declined(task_entity_id: str, *, reason: str, handler: str) -> boo
         "idempotency_key": f"decline-{handler}-{task_entity_id}",
     }
     try:
-        resp = httpx.post(
+        resp = _paced_post(
             f"{NEOTOMA_BASE_URL}/correct",
             headers={"Authorization": f"Bearer {NEOTOMA_BEARER_TOKEN}"},
             json=body,

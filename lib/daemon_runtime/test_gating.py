@@ -2388,3 +2388,63 @@ def test_status_transitions_never_write_on_a_restricted_original_scope(
 
     assert transition("ent_cp", handler="apis", reason="x") is False
     assert posted == [], "a restricted checkpoint must take no consuming write"
+
+
+def test_terminal_supersede_records_evidence_before_closing(monkeypatch):
+    monkeypatch.setattr(gating_module, "NEOTOMA_BEARER_TOKEN", "x")
+    monkeypatch.setattr(gating_module, "checkpoint_effect_scope", lambda hold_id: gating_module.SCOPE_LEGACY)
+    snapshot = {"status": "awaiting_operator"}
+    version = [0]
+    monkeypatch.setattr(
+        gating_module, "fetch_checkpoint_record",
+        lambda hold_id: {"entity_type": "checkpoint_brief", "snapshot": dict(snapshot), "entity_version": str(version[0])},
+    )
+    monkeypatch.setattr(
+        gating_module, "_fetch_entity",
+        lambda hold_id: {"entity_type": "checkpoint_brief", "snapshot": dict(snapshot)},
+    )
+    writes = []
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    def post(url, *, json, **kwargs):
+        writes.append(json["field"])
+        assert json.get("expected_version") in (None, str(version[0]))
+        snapshot[json["field"]] = json["value"]
+        version[0] += 1
+        return Response()
+
+    monkeypatch.setattr(gating_module.httpx, "post", post)
+    assert gating_module.supersede_checkpoint(
+        "hold_1", handler="apis-terminal-hold-sweep", reason="task finished", task_status="done"
+    )
+    assert writes == ["superseded_reason", "superseded_task_status", "status"]
+    assert snapshot == {
+        "status": "superseded", "superseded_reason": "task finished", "superseded_task_status": "done"
+    }
+
+
+def test_terminal_supersede_leaves_hold_when_evidence_read_fails(monkeypatch):
+    monkeypatch.setattr(gating_module, "NEOTOMA_BEARER_TOKEN", "x")
+    monkeypatch.setattr(gating_module, "checkpoint_effect_scope", lambda hold_id: gating_module.SCOPE_LEGACY)
+    reads = [
+        {"entity_type": "checkpoint_brief", "snapshot": {"status": "awaiting_operator"}, "entity_version": "v1"},
+        None,
+    ]
+    monkeypatch.setattr(gating_module, "fetch_checkpoint_record", lambda hold_id: reads.pop(0))
+    fields = []
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(
+        gating_module.httpx, "post",
+        lambda url, *, json, **kwargs: fields.append(json["field"]) or Response(),
+    )
+    assert not gating_module.supersede_checkpoint(
+        "hold_1", handler="apis-terminal-hold-sweep", reason="task finished", task_status="done"
+    )
+    assert fields == ["superseded_reason"]

@@ -137,6 +137,7 @@ if str(_REPO_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_REPO_ROOT))
 
 from lib.daemon_runtime.task_lifecycle import TaskStatus, normalize  # noqa: E402
+from lib.daemon_runtime import gating  # noqa: E402
 
 # Sibling daemon module (imported bare, as apis.py does at runtime).
 import cloud_only  # noqa: E402
@@ -180,6 +181,111 @@ PAGES_PER_SWEEP = max(1, int(os.environ.get("APIS_RECONCILE_PAGES_PER_SWEEP", "5
 # Double-dispatch layer 1: the only statuses this sweep will act on. An absent
 # or empty status counts as pending — legacy rows predate the lifecycle field.
 _SWEEPABLE = frozenset({TaskStatus.PENDING.value, ""})
+
+_FINISHED_HOLD_TASKS = frozenset({"done", "superseded", "cancelled"})
+TERMINAL_HOLD_PAGE_SIZE = 10
+TERMINAL_HOLD_INTERVAL_SECONDS = 900
+
+
+def sweep_terminal_holds(
+    *, dry_run: bool = True, offset: int = 0,
+    dry_run_output: list[tuple[str, str, str]] | None = None,
+) -> tuple[dict[str, int], int]:
+    """Examine one filtered checkpoint page; only retire proven finished tasks.
+
+    Offset pagination cannot share a cursor with snapshot filters. A changing
+    result set can move rows during a pass, so every completed pass restarts at
+    zero; no checkpoint is treated as absent because one page failed.
+    """
+    counts = {key: 0 for key in (
+        "scanned", "closed", "would_close", "live", "unreadable_task",
+        "unreadable_checkpoint", "failed_close", "query_failed",
+    )}
+    with gating.paced_requests(1.0):
+        page = gating.query_entities(
+            "checkpoint_brief",
+            snapshot_filters={"status": gating.CHECKPOINT_AWAITING_OPERATOR},
+            offset=offset,
+            limit=TERMINAL_HOLD_PAGE_SIZE,
+        )
+        if page is None:
+            counts["query_failed"] += 1
+            return counts, offset
+        rows = page.get("entities")
+        total = page.get("total")
+        if (
+            not isinstance(rows, list)
+            or not isinstance(total, int) or isinstance(total, bool)
+            or (rows and total < offset + len(rows))
+            or (not rows and offset < total)
+            or any(not isinstance(row, dict) for row in rows)
+            or ("has_more" in page and (
+                not isinstance(page["has_more"], bool)
+                or page["has_more"] != (offset + len(rows) < total)
+            ))
+        ):
+            counts["query_failed"] += 1
+            return counts, offset
+        if not rows and total <= offset:
+            return counts, 0
+        for row in rows:
+            counts["scanned"] += 1
+            hold_id = row.get("entity_id")
+            snapshot = row.get("snapshot")
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("snapshot"), dict):
+                snapshot = snapshot["snapshot"]
+            task_id = snapshot.get("task_entity_id") if isinstance(snapshot, dict) else None
+            if (
+                not isinstance(hold_id, str) or not hold_id
+                or not isinstance(task_id, str) or not task_id
+                or not isinstance(snapshot, dict)
+                or snapshot.get("status") != gating.CHECKPOINT_AWAITING_OPERATOR
+            ):
+                counts["unreadable_checkpoint"] += 1
+                continue
+            task = None
+            for _ in range(2):
+                try:
+                    task = gating.fetch_task_snapshot(task_id)
+                except Exception:  # noqa: BLE001 — read failures leave the hold
+                    task = None
+                if task is not None:
+                    break
+            if task is None:
+                counts["unreadable_task"] += 1
+                continue
+            status = str(task.get("status") or "").strip().lower()
+            if status not in _FINISHED_HOLD_TASKS:
+                counts["live"] += 1
+                continue
+            if dry_run:
+                counts["would_close"] += 1
+                if dry_run_output is not None:
+                    dry_run_output.append((hold_id, task_id, status))
+                continue
+            if gating.supersede_checkpoint(
+                hold_id, handler="apis-terminal-hold-sweep",
+                reason="task finished", task_status=status,
+            ):
+                counts["closed"] += 1
+            else:
+                counts["failed_close"] += 1
+    next_offset = offset + len(rows)
+    return counts, 0 if next_offset >= total else next_offset
+
+
+async def run_terminal_hold_sweep() -> None:
+    """Run the automatic sweep without blocking Apis's event loop."""
+    offset = 0
+    while True:
+        try:
+            counts, offset = await asyncio.to_thread(
+                sweep_terminal_holds, dry_run=False, offset=offset
+            )
+            log.info("[terminal-holds] sweep: %s next_offset=%s", counts, offset)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[terminal-holds] sweep failed: %s", exc)
+        await asyncio.sleep(TERMINAL_HOLD_INTERVAL_SECONDS)
 
 
 class SkipReason(str, Enum):
@@ -526,3 +632,26 @@ def _iso_ago(seconds_ago: float) -> str:
     return datetime.fromtimestamp(
         time.time() - seconds_ago, tz=timezone.utc
     ).isoformat()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Inspect pending terminal-task checkpoints")
+    parser.add_argument("--terminal-holds-dry-run", action="store_true", required=True)
+    parser.parse_args()
+    scan_offset = 0
+    while True:
+        proposed: list[tuple[str, str, str]] = []
+        summary, following_offset = sweep_terminal_holds(
+            dry_run=True, offset=scan_offset, dry_run_output=proposed
+        )
+        for hold_id, task_id, status in proposed:
+            print(f"would close checkpoint {hold_id} for task {task_id} ({status})")
+        print(f"page offset={scan_offset}: {summary}")
+        if summary["query_failed"]:
+            raise SystemExit(1)
+        if following_offset == 0:
+            break
+        scan_offset = following_offset
+        time.sleep(1)
