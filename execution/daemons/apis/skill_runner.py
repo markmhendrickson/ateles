@@ -5269,6 +5269,11 @@ async def usable_providers_async() -> set[str]:
     """
     binaries = _provider_binaries()
     await asyncio.to_thread(_refresh_usage_snapshot, binaries)
+    from usage_probe import refresh_fly_claude_if_due
+    try:
+        await refresh_fly_claude_if_due()
+    except Exception as exc:  # noqa: BLE001 - metering cannot break selection
+        log.error("[apis] fly-claude usage refresh failed: %s", type(exc).__name__)
     return usable_provider_names(binaries)
 
 
@@ -5563,6 +5568,11 @@ async def run_skill(
     # send the tier filter's fallback to providers with no model bound.
     if provider in (None, "claude"):
         await asyncio.to_thread(_refresh_usage_snapshot, _provider_binaries())
+        from usage_probe import refresh_fly_claude_if_due
+        try:
+            await refresh_fly_claude_if_due()
+        except Exception as exc:  # noqa: BLE001 - metering cannot break dispatch
+            log.error("[apis] fly-claude usage refresh failed: %s", type(exc).__name__)
 
     precomputed_tier: model_tiering.ResolvedTier | None = resolved_tier
     if precomputed_tier is None and model is None and action_class is not None:

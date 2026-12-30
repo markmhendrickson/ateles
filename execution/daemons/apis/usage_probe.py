@@ -709,6 +709,67 @@ def refresh_usage_if_stale(
     return outcomes
 
 
+async def refresh_fly_claude_if_due(*, force: bool = False, now_wall: float | None = None) -> str:
+    """Measure the Fly login once per day, independently of the Mac usage gate."""
+    if not force and os.environ.get("APIS_FLY_CLAUDE_USAGE_PROBE", "off").lower() not in ("on", "1", "true"):
+        return "disabled"
+    moment = time.time() if now_wall is None else now_wall
+    lock = _lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+        if harness_router.usage_snapshot_problem(harness_router._usage_path()) is not None:
+            log.error("[apis] fly-claude usage probe state is unreadable")
+            return "probe failed: unreadable state"
+        entry = harness_router._read_json_object(harness_router._usage_path()).get("claude")
+        state = entry.get("fly_probe") if isinstance(entry, dict) else None
+        last = harness_router._wall_from_iso(state.get("attempted_at")) if isinstance(state, dict) else None
+        if state is not None and last is None:
+            log.error("[apis] fly-claude usage probe state is unreadable")
+            return "probe failed: unreadable state"
+        if last is not None and last > moment:
+            return "probe failed: probe clock moved backwards"
+        if not force and last is not None and 0 <= moment - last < 86400:
+            return "fresh"
+        # Persist the attempt before launch: a crash or failed result cannot
+        # turn every following dispatch into another paid probe.
+        harness_router._write_usage_entry("claude", update={
+            "fly_probe": {"attempted_at": harness_router._iso_from_wall(moment)}
+        })
+        try:
+            import fly_runner
+
+            job = fly_runner.build_job(
+                provider="claude", role="apis", repository="",
+                cmd=["claude", "--print", "--model", "haiku", "--output-format",
+                     "stream-json", "--verbose", "--no-session-persistence",
+                     "--disable-slash-commands", "--tools", ""],
+                stdin=PROBE_PROMPT.encode(), timeout=90, github_requested=False,
+                mcp_config_path=None, role_tools=[], neotoma_tools_granted=False,
+            )
+            job.usage_probe = True
+            rc, stdout, _stderr = await fly_runner.get_executor().run(job)
+            if rc != 0:
+                return f"probe failed: exit {rc}"
+            result = json.loads(stdout)
+            observed = harness_router._wall_from_iso(result.get("observed_at"))
+            windows = result.get("windows")
+            if observed is None or not isinstance(windows, list) or not any(
+                isinstance(w, dict) and w.get("name") == "weekly_all" for w in windows
+            ):
+                return "probe failed: no weekly reading"
+            harness_router.append_usage_history("claude", windows, observed, "fly-claude")
+            log.info("[apis] fly-claude usage refreshed: %s", ", ".join(
+                f"{w['name']}={w['used_percent']}%" for w in windows))
+            return "refreshed"
+        except Exception as exc:  # noqa: BLE001 - a remote meter cannot break dispatch
+            log.error("[apis] fly-claude usage probe failed: %s", type(exc).__name__)
+            return f"probe failed: {type(exc).__name__}"
+
+
 def _alert_on_new_reading(provider: str, *, background: bool = True) -> None:
     """Alert a 50%/75% crossing as soon as the reading that shows it is written.
 

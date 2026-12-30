@@ -591,6 +591,42 @@ def test_the_launcher_and_the_runner_agree_on_the_job_contract():
     assert fly_runner.LAUNCH_CONTRACT == _runner_image_module().MIN_LAUNCH_CONTRACT
 
 
+def test_fly_usage_probe_record_contains_only_numeric_reading():
+    runner = _runner_image_module()
+    raw = (b'{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":'
+           b'{"seven_day":{"utilization":0.23,"resetsAt":1791223200}}}}\n'
+           b'private unrelated CLI output\n')
+    result = runner.usage_probe_output(raw)
+    assert b"private" not in result
+    assert json.loads(result)["windows"] == [{
+        "name": "weekly_all", "used_percent": 23.0,
+        "resets_at": "2026-10-05T18:00:00Z",
+    }]
+    assert json.loads(runner.usage_probe_output(b"plain text"))["windows"] == []
+
+
+def test_fly_usage_probe_job_accepts_only_fixed_tool_free_command(fly_env, tmp_path):
+    runner = _runner_image_module()
+    cmd = ["claude", "--print", "--model", "haiku", "--output-format",
+           "stream-json", "--verbose", "--no-session-persistence",
+           "--disable-slash-commands", "--tools", ""]
+    job = fly_runner.build_job(
+        provider="claude", role="lanius", cmd=cmd, stdin=b"ok", timeout=60,
+        repository="owner/repo", github_requested=False, mcp_config_path=None,
+        role_tools=[], neotoma_tools_granted=False,
+    )
+    job.usage_probe = True
+    job_dir = tmp_path / "job"
+    for item in fly_runner.job_files(job, fly_runner.FlyConfig.from_env()):
+        target = job_dir / item["guest_path"].removeprefix("/run/job/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(base64.b64decode(item["raw_value"]))
+    assert runner.load_job(job_dir).usage_probe is True
+    (job_dir / "argv.json").write_text(json.dumps(["claude", "--print", "--tools", "Read"]))
+    with pytest.raises(runner.JobError, match="fixed Claude command"):
+        runner.load_job(job_dir)
+
+
 def test_a_job_this_launcher_sends_is_accepted_by_the_runner_and_not_without_the_field(
     fly_env, tmp_path
 ):

@@ -2506,6 +2506,7 @@ class FlyJob:
     stdin: bytes
     timeout: int
     needs_github: bool
+    usage_probe: bool = False
     # True when the dispatch carries the GitHub DELIVERY contract (commit, push,
     # open a pull request). Such a job is only ever launched with a delivery plan
     # and the PR-opener token; it never gets the read-class token below.
@@ -3498,6 +3499,7 @@ def job_files(job: FlyJob, config: FlyConfig) -> list[dict]:
         "neotoma_jwk_name": job.neotoma_jwk_name,
         "neotoma_base_url": job.neotoma_base_url,
         "probe_env_names": job.probe_env_names,
+        **({"usage_probe": True} if job.usage_probe else {}),
         **({"neotoma_mcp": job.neotoma_mcp} if job.neotoma_mcp else {}),
         **({"neotoma_tool_allowlist": job.neotoma_tool_allowlist}
            if job.neotoma_mcp == "proxy" and (
