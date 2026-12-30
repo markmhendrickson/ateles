@@ -29,14 +29,19 @@ def world(tmp_path, monkeypatch, *, tasks=None, activity=True, live=False, owner
     if isinstance(tasks, Exception):
         monkeypatch.setattr(check, 'read_tasks', lambda *_: (_ for _ in ()).throw(tasks))
     else:
+        for candidate in tasks or []:
+            candidate['snapshot'].setdefault('claim_evidence', {
+                'held_lease': False, 'assembly_exclusion': False,
+            })
         monkeypatch.setattr(check, 'read_tasks', lambda *_: tasks or [])
     return state
 
 
-def task(status='in_progress', blocked_reason='', assigned_to='Payments lead session', checkpoint=False):
+def task(status='in_progress', blocked_reason='', assigned_to='Payments lead session', checkpoint=False,
+         admission_class='workflow_entering'):
     return {'entity_id': 'ent_aaaaaaaaaaaaaaaaaaaaaaaa', 'snapshot': {
         'assigned_to': assigned_to, 'status': status, 'blocked_reason': blocked_reason,
-        'open_checkpoint': checkpoint,
+        'open_checkpoint': checkpoint, 'admission_class': admission_class,
     }}
 
 
@@ -62,6 +67,7 @@ def test_live_cloud_job_does_not_wake(tmp_path, monkeypatch):
     row = finding(world(tmp_path, monkeypatch, tasks=[task()], live=True))
     assert row['cloud_job_live'] is True
     assert row['would_wake'] is False
+    assert row['unknown'] == []
 
 
 def test_unreadable_tasks_are_unknown(tmp_path, monkeypatch):
@@ -122,6 +128,9 @@ def test_task_and_checkpoint_reads_are_bounded_and_validate_rows(monkeypatch):
         return {'entities': rows, 'total': len(rows), 'offset': 0}
 
     monkeypatch.setattr(check.gate, '_ask', ask)
+    monkeypatch.setattr(check, '_claim_evidence', lambda *_: {
+        'held_lease': False, 'assembly_exclusion': False,
+    })
     rows = check.read_tasks('Payments lead session', 'https://example.test', 'opaque')
     assert rows[0]['snapshot']['open_checkpoint'] is False
     assert [body['entity_type'] for body in seen] == ['task', 'checkpoint_brief']
@@ -139,3 +148,89 @@ def test_fly_ledger_liveness_is_scoped_to_owner_tasks(tmp_path, monkeypatch):
     assert check.cloud_job_live('Other lead session', NOW, {'ent_bbbbbbbbbbbbbbbbbbbbbbbb'}) is False
     ledger.write_text(json.dumps({'in_flight': {'run': {'deadline': NOW + 100}}}))
     assert check.cloud_job_live('Payments lead session', NOW, {task_id}) is None
+
+
+def test_aggregate_parent_never_wakes(tmp_path, monkeypatch):
+    row = finding(world(tmp_path, monkeypatch, tasks=[task(admission_class='aggregate_parent')]))
+    assert row['movable_count'] == 0
+    assert row['would_wake'] is False
+
+
+def test_missing_admission_class_is_unknown(tmp_path, monkeypatch):
+    candidate = task()
+    del candidate['snapshot']['admission_class']
+    row = finding(world(tmp_path, monkeypatch, tasks=[candidate]))
+    assert row['would_wake'] is False
+    assert row['unknown']
+
+
+def test_absent_ledger_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: tmp_path / 'absent.json')
+    assert check.cloud_job_live('owner', NOW, set()) is None
+
+
+def test_malformed_ledger_is_unknown(tmp_path, monkeypatch):
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text('{broken')
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
+    assert check.cloud_job_live('owner', NOW, set()) is None
+
+
+def test_malformed_ledger_keeps_session_unknown(tmp_path, monkeypatch):
+    state = world(tmp_path, monkeypatch, tasks=[task()])
+    monkeypatch.setattr(check, 'cloud_job_live', lambda *_: None)
+    row = finding(state)
+    assert row['unknown'] == ['Fly ledger unknown']
+    assert row['would_wake'] is False
+
+
+def test_absent_role_directory_is_collection_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(check.gate, 'neotoma_credentials', lambda: (None, None))
+    document = check.collect(tmp_path / 'absent', NOW)
+    assert document['sessions'] == []
+    assert document['unknown']
+
+
+def test_held_lease_never_wakes(tmp_path, monkeypatch):
+    candidate = task()
+    candidate['snapshot']['claim_evidence'] = {
+        'held_lease': True, 'assembly_exclusion': False,
+    }
+    row = finding(world(tmp_path, monkeypatch, tasks=[candidate]))
+    assert row['movable_count'] == 0
+    assert row['would_wake'] is False
+
+
+def test_persistent_assembly_exclusion_never_wakes(tmp_path, monkeypatch):
+    candidate = task()
+    candidate['snapshot']['claim_evidence'] = {
+        'held_lease': False, 'assembly_exclusion': True,
+    }
+    row = finding(world(tmp_path, monkeypatch, tasks=[candidate]))
+    assert row['movable_count'] == 0
+    assert row['would_wake'] is False
+
+
+def test_claim_evidence_reads_lease_and_unresolved_classify_finding(monkeypatch):
+    task_id = task()['entity_id']
+    batch_id = 'ent_bbbbbbbbbbbbbbbbbbbbbbbb'
+    finding_id = 'ent_cccccccccccccccccccccccc'
+    graphs = {
+        task_id: [
+            {'relationship_type': 'ADDRESSED_BY', 'source_entity_id': task_id,
+             'target_entity_id': batch_id},
+            {'relationship_type': 'LEASE', 'source_entity_id': 'ent_dddddddddddddddddddddddd',
+             'target_entity_id': task_id,
+             'snapshot': {'expires_at': '2999-01-01T00:00:00Z'}},
+        ],
+        batch_id: [{'relationship_type': 'REFERS_TO', 'source_entity_id': finding_id,
+                    'target_entity_id': batch_id}],
+        finding_id: [],
+    }
+    monkeypatch.setattr(check, '_relationships', lambda entity_id, *_: graphs[entity_id])
+    monkeypatch.setattr(check, '_record_get', lambda entity_id, *_: {
+        'entity_type': 'finding', 'snapshot': {'kind': 'hold', 'step_name': 'classify'},
+    })
+    assert check._claim_evidence(task_id, 'https://example.test', 'opaque', NOW) == {
+        'held_lease': True, 'assembly_exclusion': True,
+    }

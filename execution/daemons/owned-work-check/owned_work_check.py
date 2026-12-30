@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Read-only owned-work check. Only the findings pair is written, unless --print."""
+"""Read-only owned-work findings; missing claim, role, or ledger evidence is unknown."""
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,10 +51,95 @@ IDLE_MINUTES = 60
 TASK_SECONDS = 20
 TASK_PAGE = 100
 TASK_MAX = 200
-OPEN_STATUSES = frozenset({'open', 'todo', 'in_progress', 'ready', 'queued', 'backlog'})
-HELD_STATUSES = frozenset({'awaiting_approval', 'approved', 'routed', 'parked'})
 OPEN_CHECKPOINT_STATUSES = frozenset({'open', 'awaiting_operator', 'requires_fresh_approval'})
 CLOSED_CHECKPOINT_STATUSES = frozenset({'approved', 'rejected', 'declined', 'superseded', 'approved_no_release'})
+TERMINAL_STATUSES = frozenset({'done', 'complete', 'completed', 'closed', 'cancelled',
+                               'canceled', 'declined', 'rejected', 'superseded', 'failed',
+                               'finished', 'replaced', 'verified'})
+
+
+def _record_get(entity_id: str, base: str, bearer: str, suffix: str = '') -> dict:
+    if not re.fullmatch(r'ent_[A-Za-z0-9_]+', entity_id):
+        raise ValueError('invalid record subject')
+    if not gate._credentials_valid(base, bearer):
+        raise ValueError('address not allowed')
+    request = urllib.request.Request(
+        base.rstrip('/') + f'/entities/{entity_id}{suffix}',
+        headers={'Authorization': f'Bearer {bearer}'},
+    )
+    with urllib.request.build_opener(gate.si._NoRedirectHandler).open(request, timeout=5) as response:
+        raw = response.read(gate._MAX_BYTES + 1)
+    if len(raw) > gate._MAX_BYTES:
+        raise ValueError('record response oversized')
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError('record unreadable')
+    return data
+
+
+def _relationships(entity_id: str, base: str, bearer: str) -> list[dict]:
+    """Complete live relationships, or an error; no partial graph can prove absence."""
+    data = _record_get(entity_id, base, bearer, '/relationships')
+    if not isinstance(data, dict) or not isinstance(data.get('relationships'), list):
+        raise ValueError('relationships unreadable')
+    rows = data['relationships']
+    total = data.get('total')
+    arrays = data.get('outgoing'), data.get('incoming')
+    complete = (type(total) is int and total == len(rows)) or (
+        all(isinstance(part, list) for part in arrays) and arrays[0] + arrays[1] == rows)
+    if (not complete or data.get('next_cursor') is not None or data.get('has_more') is True
+            or ('complete' in data and data['complete'] is not True)
+            or ('offset' in data and data['offset'] != 0)
+            or any(not isinstance(row, dict) or type(row.get('is_live')) not in (bool, int)
+                   or row['is_live'] not in (0, 1)
+                   for row in rows)):
+        raise ValueError('relationships incomplete or malformed')
+    return [row for row in rows if row['is_live'] == 1]
+
+
+def _claim_evidence(task_id: str, base: str, bearer: str, now: float) -> dict:
+    """Read lease and unresolved assembly finding from the record graph."""
+    edges = _relationships(task_id, base, bearer)
+    held = False
+    batches = []
+    for edge in edges:
+        if edge.get('relationship_type') == 'LEASE' and edge.get('target_entity_id') == task_id:
+            fields = edge.get('snapshot')
+            if not isinstance(fields, dict):
+                raise ValueError('lease unreadable')
+            try:
+                expires = datetime.fromisoformat(fields['expires_at'].replace('Z', '+00:00')).timestamp()
+                returned = fields.get('returned_at')
+                if returned is not None:
+                    datetime.fromisoformat(returned.replace('Z', '+00:00'))
+            except (KeyError, AttributeError, ValueError, TypeError) as exc:
+                raise ValueError('lease date unreadable') from exc
+            held |= returned is None and expires > now
+        if edge.get('relationship_type') == 'ADDRESSED_BY' and edge.get('source_entity_id') == task_id:
+            batches.append(edge.get('target_entity_id'))
+    if not batches or any(not isinstance(batch, str) for batch in batches):
+        raise ValueError('workflow batch unknown')
+    assembly = False
+    for batch in batches:
+        for edge in _relationships(batch, base, bearer):
+            if edge.get('relationship_type') != 'REFERS_TO' or edge.get('target_entity_id') != batch:
+                continue
+            finding_id = edge.get('source_entity_id')
+            if not isinstance(finding_id, str):
+                raise ValueError('finding id unreadable')
+            finding = _record_get(finding_id, base, bearer)
+            if finding.get('entity_type') != 'finding':
+                continue
+            fields = finding.get('snapshot')
+            if isinstance(fields, dict) and 'snapshot' in fields:
+                fields = fields['snapshot']
+            if not isinstance(fields, dict):
+                raise ValueError('finding unreadable')
+            if fields.get('kind') == 'hold' and fields.get('step_name') == 'classify':
+                assembly |= not any(rel.get('relationship_type') == 'PART_OF'
+                                    and rel.get('source_entity_id') == finding_id
+                                    for rel in _relationships(finding_id, base, bearer))
+    return {'held_lease': held, 'assembly_exclusion': assembly}
 
 
 def role_state_dir() -> Path:
@@ -87,7 +174,8 @@ def _checkpoint_open(task_id: str, base: str, bearer: str) -> bool:
             raise ValueError('checkpoint row unreadable')
         status = snapshot.get('status')
         if status in OPEN_CHECKPOINT_STATUSES:
-            open_found = True
+            if snapshot.get('reason') != 'unclaimed_step':
+                open_found = True
         elif status not in CLOSED_CHECKPOINT_STATUSES:
             raise ValueError('checkpoint status unknown')
     return open_found
@@ -110,8 +198,9 @@ def read_tasks(owner: str, base: str, bearer: str) -> list[dict]:
                 break
         for row in rows:
             fields = gate._fields(row, owner, None)
-            if fields.get('status') in OPEN_STATUSES:
+            if fields.get('status') not in TERMINAL_STATUSES:
                 fields['open_checkpoint'] = _checkpoint_open(row['entity_id'], base, bearer)
+                fields['claim_evidence'] = _claim_evidence(row['entity_id'], base, bearer, time.time())
         return rows
     return gate._within_limit(time.monotonic() + TASK_SECONDS, read)
 
@@ -138,14 +227,15 @@ def cloud_job_live(owner: str, now: float, task_ids: set[str]) -> bool | None:
     """Use Fly ledger liveness, scoped to the task owner; unknown is restrictive."""
     path = fly_jobs.ledger_path()
     if not path.exists():
-        return False
+        return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
         entries = data['in_flight']
         if not isinstance(entries, dict):
             return None
-        if any(not isinstance(entry, dict) or not isinstance(entry.get('deadline'), (int, float))
-               or isinstance(entry.get('deadline'), bool) for entry in entries.values()):
+        if any(not isinstance(entry, dict) or type(entry.get('deadline')) not in (int, float)
+               or not math.isfinite(float(entry['deadline']))
+               or not isinstance(entry.get('task_id'), str) for entry in entries.values()):
             return None
         # Reuse the script's live definition, including its settlement grace.
         if fly_jobs.count_in_flight(path, now) == 0:
@@ -155,16 +245,30 @@ def cloud_job_live(owner: str, now: float, task_ids: set[str]) -> bool | None:
             if not isinstance(entry, dict) or not isinstance(entry.get('task_id'), str):
                 return None
         return any(entry['task_id'] in task_ids for entry in live_entries)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
 
 
 def _movable(row: dict, owner: str) -> bool:
     fields = gate._fields(row, owner, None)
+    admission = fields.get('admission_class')
+    if admission not in ('workflow_entering', 'aggregate_parent'):
+        raise ValueError('admission class unknown')
+    if admission == 'aggregate_parent':
+        return False
     status = fields.get('status')
     if not isinstance(status, str):
         raise ValueError('task status unknown')
-    if status in HELD_STATUSES or status not in OPEN_STATUSES:
+    status = status.strip().casefold()
+    if status in TERMINAL_STATUSES:
+        return False
+    if status not in gate.WORKING + gate.OTHER:
+        raise ValueError('task status unknown')
+    evidence = fields.get('claim_evidence')
+    if (not isinstance(evidence, dict) or type(evidence.get('held_lease')) is not bool
+            or type(evidence.get('assembly_exclusion')) is not bool):
+        raise ValueError('claim evidence unknown')
+    if evidence['held_lease'] or evidence['assembly_exclusion']:
         return False
     blocker = fields.get('blocked_reason')
     if blocker is not None and not isinstance(blocker, str):
@@ -179,21 +283,26 @@ def _movable(row: dict, owner: str) -> bool:
 def collect(state_dir: Path, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     sessions = []
+    unknown = []
     try:
+        if not state_dir.is_dir():
+            raise FileNotFoundError('role directory absent')
         paths = sorted(state_dir.glob('*-role.json'))
-    except OSError:
+    except OSError as exc:
         paths = []
+        unknown.append(f'role directory unknown: {type(exc).__name__}')
     base, bearer = gate.neotoma_credentials()
     for path in paths:
         session_id = path.name[:-len('-role.json')]
         row = {'session_id': session_id, 'role': None, 'owner': None,
                'idle_minutes': None, 'activity_state': 'activity unknown',
                'task_state': 'unknown', 'movable_count': None, 'top_task_ids': [],
-               'cloud_job_live': None, 'would_wake': False}
+               'cloud_job_live': None, 'would_wake': False, 'unknown': []}
         sessions.append(row)
         try:
             assignment = gate.read_assigned_role(session_id)
             if assignment is None:
+                row['unknown'].append('role assignment unknown')
                 continue
             role, task_owner = assignment
             if gate.role_kind(role) != 'gated':
@@ -203,8 +312,10 @@ def collect(state_dir: Path, now: float | None = None) -> dict:
             row['role'], row['owner'] = role, owner
             if canonical_assignee(owner) is None:
                 row['task_state'] = 'no owner'
+                row['unknown'].append('task owner unknown')
                 continue
             if not (base and bearer):
+                row['unknown'].append('task credentials unavailable')
                 continue
             tasks = read_tasks(owner, base, bearer)
             movable = [task['entity_id'] for task in tasks if _movable(task, owner)]
@@ -216,18 +327,22 @@ def collect(state_dir: Path, now: float | None = None) -> dict:
             except (OSError, ValueError):
                 stamp = None
             if stamp is None or stamp <= 0 or stamp > now:
+                row['unknown'].append('activity unknown')
                 continue
             row['activity_state'] = 'known'
             row['idle_minutes'] = round((now - stamp) / 60, 1)
             row['cloud_job_live'] = cloud_job_live(owner, now, {task['entity_id'] for task in tasks})
+            if row['cloud_job_live'] is None:
+                row['unknown'].append('Fly ledger unknown')
             row['would_wake'] = (row['idle_minutes'] >= IDLE_MINUTES
                                  and bool(movable) and row['cloud_job_live'] is False)
-        except Exception:  # noqa: BLE001 - any uncertain read prevents a wake suggestion
+        except Exception as exc:  # noqa: BLE001 - any uncertain read prevents a wake suggestion
             row['task_state'] = 'unknown'
             row['idle_minutes'] = None
             row['would_wake'] = False
+            row['unknown'].append(f'task or role evidence unknown: {type(exc).__name__}')
     return {'schema_version': 1, 'generated_at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
-            'idle_threshold_minutes': IDLE_MINUTES, 'sessions': sessions}
+            'idle_threshold_minutes': IDLE_MINUTES, 'sessions': sessions, 'unknown': unknown}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -240,10 +355,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     folder = findings_dir()
     lines = ['Owned work findings', f"Generated: {document['generated_at']}"]
+    for reason in document['unknown']:
+        lines.append(f'Unknown: {reason}')
     for row in document['sessions']:
         lines.append(f"{row['session_id']}: idle={row['idle_minutes']}m movable={row['movable_count']} "
                      f"cloud_live={row['cloud_job_live']} would_wake={row['would_wake']} "
                      f"task_state={row['task_state']} activity={row['activity_state']}")
+        for reason in row['unknown']:
+            lines.append(f"  Unknown: {reason}")
     folder.mkdir(parents=True, exist_ok=True)
     text_path = folder / 'owned-work-findings.txt'
     fd, temporary = tempfile.mkstemp(dir=folder, prefix=text_path.name + '.')
