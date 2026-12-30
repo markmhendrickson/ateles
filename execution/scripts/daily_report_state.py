@@ -1,0 +1,96 @@
+"""The daily report's run records.
+
+One record per day, with two states:
+
+- reserved: `started_at` is a time with a zone and `delivery_marker` a path;
+  `ended_at`, `exit_code` and `delivered` are null. `reserve` creates it before
+  the report command starts and refuses a day that has a record.
+- finished: `ended_at` is a time with a zone and `exit_code` a whole number;
+  `delivered` is true, false, or null when that is not known. Only `finish`
+  makes it, and only from the very record that the same run reserved.
+
+Other values are refused before anything is written. The order of the two times
+is left to the reader: a clock that was set back must not cost the outcome.
+
+Both functions return only when the file and its folder entry are on the disk,
+so a host crash cannot lose a reservation and let the command run twice on one
+day. A disk that cannot promise that is an error. A crash after `reserve` leaves
+the reserved record, and the day stays closed.
+"""
+
+import json
+import os
+import stat
+from datetime import datetime
+from pathlib import Path
+
+from execution.scripts import daily_report_folder as disk
+
+
+class RecordError(ValueError):
+    """The day's record is not the one that this run reserved, cannot be read, or would get a wrong value."""
+
+
+def _write_new(path: Path, record: dict) -> None:
+    with path.open("x", encoding="utf-8") as handle:
+        json.dump(record, handle)
+        handle.flush()
+        disk.write_through(handle.fileno())
+
+
+def _read(path: Path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("not a regular file")
+            with open(descriptor, encoding="utf-8", closefd=False) as handle:
+                return json.load(handle)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RecordError("the day's record is missing or cannot be read") from exc
+
+
+def _is_time(value) -> bool:
+    try:
+        return datetime.fromisoformat(value).utcoffset() is not None
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_reserved(record) -> bool:
+    return (isinstance(record, dict)
+            and set(record) == {"started_at", "ended_at", "exit_code", "delivery_marker", "delivered"}
+            and _is_time(record["started_at"])
+            and isinstance(record["delivery_marker"], str) and os.path.isabs(record["delivery_marker"])
+            and all(record[field] is None for field in ("ended_at", "exit_code", "delivered")))
+
+
+def reserve(path: Path, started_at: str, delivery_marker: str) -> dict:
+    """Create the day's reserved record and return it. FileExistsError: the day has a record already."""
+    record = {"started_at": started_at, "ended_at": None, "exit_code": None,
+              "delivery_marker": delivery_marker, "delivered": None}
+    if not _is_reserved(record):
+        raise RecordError("a reserved record needs a start time with a zone and an absolute marker path")
+    _write_new(path, record)
+    disk.write_folder_through(path.parent)
+    return record
+
+
+def finish(path: Path, reserved: dict, *, ended_at: str, exit_code: int, delivered: bool | None) -> dict:
+    """Replace the record that `reserve` returned with the finished one and return that.
+
+    If it fails, the record before or the complete new one stands, never a part.
+    """
+    if not _is_time(ended_at) or type(exit_code) is not int or not (delivered is None or isinstance(delivered, bool)):
+        raise RecordError("a finished record needs an end time with a zone, an exit code, and true, false or null")
+    if not _is_reserved(reserved) or _read(path) != reserved:
+        raise RecordError("the day's record is not the one that this run reserved")
+    record = {**reserved, "ended_at": ended_at, "exit_code": exit_code, "delivered": delivered}
+    temporary = path.with_suffix(".json.tmp")
+    temporary.unlink(missing_ok=True)
+    _write_new(temporary, record)
+    os.replace(temporary, path)
+    disk.write_folder_through(path.parent)
+    return record
