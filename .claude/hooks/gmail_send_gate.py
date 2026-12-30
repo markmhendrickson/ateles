@@ -1,17 +1,61 @@
 #!/usr/bin/env python3
-"""PreToolUse hook — block Gmail calls that send mail or delete drafts.
+"""PreToolUse hook — block Gmail calls that send mail or delete a draft without operator approval.
 
-A drafts update can deliver mail as a side effect. Sending or deleting a draft
-needs per-message operator approval in chat. Put ATELES_ALLOW_GMAIL_SEND=1
-inline before the command to record that approval; an exported variable does
-not approve later commands. Reads and draft creation need no approval.
-The hook checks command text, not files that a command runs. Its launcher pass
+The hazard (observed 2026-07-08, recurred 2026-07-31): `gws gmail users drafts
+update` is NOT a safe staging operation. Re-supplying `raw` + `threadId` on an
+update can consume the draft and deliver it — the message leaves without any
+explicit send command. On 2026-07-31 a reply to an external contact was created
+as a draft, reported to the operator as staged and unsent, and then sent by a
+later `drafts update` when the operator asked for edits. The operator had given
+no send approval.
+
+The standing rule is that sending on the operator's behalf requires an explicit
+per-message yes in chat. Instructions alone did not hold that line: the guidance
+existed in memory (feedback_gws_draft_update_can_send) and was skipped anyway,
+because the send is a side effect of an operation that reads as safe.
+
+This hook makes the failure structurally impossible rather than
+instruction-dependent. It blocks, at PreToolUse:
+
+  - `gws gmail users drafts update`  — the misfiring call. Operator ruling
+    2026-09-25: updating a staged draft in place (same id) is allowed, gated
+    on this same per-message override below — that per-command approval is
+    what makes the in-place edit safe, not rebuilding a new draft.
+  - `gws gmail users drafts send`    — an explicit send, still operator-gated.
+  - `gws gmail users messages send`  — likewise.
+  - `gws gmail +send` / `+reply` / `+reply-all` / `+forward` — helper wrappers
+    that deliver.
+  - `gws gmail users drafts delete`  — removes the draft for good.
+
+Explicitly NOT covered (allowed):
+  - `gws gmail users drafts create` / `get` / `list` — staging and reads.
+  - All Gmail reads (`+read`, `messages list`, `messages get`, `threads get`).
+  - Every non-Gmail `gws` service (calendar, drive, sheets, ...).
+
+Compound commands (`&&`, `;`, `|`, newlines) are split into segments and
+evaluated independently, so a send hidden after an innocuous first segment is
+still caught.
+
+Approval flow: when the operator HAS approved this specific message in chat,
+prefix ATELES_ALLOW_GMAIL_SEND=1 to that one invocation, e.g.
+
+    ATELES_ALLOW_GMAIL_SEND=1 gws gmail users messages send --params ... --json ...
+
+That keeps the gate on by default while leaving an explicit, auditable path for
+an approved send.
+
+The override is recognised ONLY as an inline prefix on the gated segment
+itself. An exported/ambient ATELES_ALLOW_GMAIL_SEND is deliberately ignored:
+honouring it would let one `export` silently approve every send for the rest of
+the session, which is the "approval carries forward" failure this gate exists to
+close. Approval is per message, so the override is re-typed per command, and it
 covers one gated call. A session has one open approval at a time; it ends with
-its command, which runs in the foreground. PostToolUse and PostToolUseFailure
-close the window. An approved command cut off before then can use --close.
+its command, which runs in the foreground.
 
-Malformed hook input and pass-recording errors remain fail-open; the launcher
-refuses gated calls without a pass. A missing classifier refuses relevant calls.
+The gate checks the command line only. It does not read the files a command runs.
+
+Malformed hook input and pass-recording errors remain fail-open; if the
+classifier helper cannot load, relevant commands are refused.
 """
 import json
 import os
