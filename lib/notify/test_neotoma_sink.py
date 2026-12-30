@@ -24,6 +24,68 @@ NO_SILENCE = {"silence_start": "", "silence_end": "", "timezone": "Europe/Madrid
 FAKE_CRED = ("https://neotoma.invalid", "fake-credential-value")
 
 
+@pytest.fixture(autouse=True)
+def retain_info_for_legacy_sink_cases(monkeypatch):
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "info")
+
+
+@pytest.mark.parametrize("minimum,stored", [(None, False), ("info", True), ("unexpected", False)])
+def test_minimum_level_filters_info_before_state_or_spool(monkeypatch, tmp_path, minimum, stored):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="routine", level="info", handler="apis")
+    assert bool(_read("shadow")) is stored
+    assert not _read("spool")
+    if not stored:
+        assert not list(tmp_path.glob("state-*"))
+
+
+@pytest.mark.parametrize("minimum,stored", [(None, False), ("unexpected", False), ("info", True), ("warn", False)])
+def test_minimum_level_in_on_mode_creates_neither_state_nor_spool_below_it(
+    monkeypatch, tmp_path, minimum, stored
+):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "on")
+    monkeypatch.setattr(sink, "_credentials", lambda: ("https://x.invalid", ""))  # a write would spool
+    monkeypatch.setattr(sink, "_http_post", lambda *a: pytest.fail("no credential, no call"))
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="routine", level="info", handler="apis")
+    sink.flush()
+    assert bool(_read("spool")) is stored
+    assert bool(list(tmp_path.glob("state-*"))) is stored
+
+
+@pytest.mark.parametrize("minimum", [None, "unexpected", ""])
+def test_the_fallback_minimum_is_warn_not_a_higher_level(monkeypatch, tmp_path, minimum):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="routine", level="info", handler="apis", dedupe_key="routine")
+    sink.record(message="needs a look", level="warn", handler="apis", dedupe_key="needs-a-look")
+    assert [r["key"] for r in _read("shadow")] == ["needs-a-look"]
+
+
+def test_minimum_level_is_read_on_every_call(monkeypatch, tmp_path):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "warn")
+    sink.record(message="first", level="info", handler="apis", dedupe_key="first")
+    assert not _read("shadow")
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "info")
+    sink.record(message="second", level="info", handler="apis", dedupe_key="second")
+    assert [r["key"] for r in _read("shadow")] == ["second"]
+
+
 def T(daemon, level, text, key, gen=1):
     """Expected title for a shape (key is the dedupe key or derived key)."""
     return sink.build_title(daemon, level, text, gen, sink.title_shape(f"{level}\0{key}"))
