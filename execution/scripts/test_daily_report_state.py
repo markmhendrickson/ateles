@@ -1,5 +1,6 @@
 """Daily report records: the private folder, and a reservation that survives a crash."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,22 @@ import pytest
 from execution.scripts import daily_report_state as state
 
 SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
+START, END = "2026-12-28T07:00:00+01:00", "2026-12-28T07:02:00+01:00"
+RESERVED = {"started_at": START, "ended_at": None, "exit_code": None, "delivery_marker": "/m", "delivered": None}
+DONE = {"ended_at": END, "exit_code": 0, "delivered": True}
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "run-2026-12-28.json"
+
+
+def _reserve(path):
+    return state.reserve(path, START, "/m")
+
+
+def _saved(path):
+    return json.loads(path.read_text())
 
 
 def _refusal(folder, create=True):
@@ -118,75 +135,137 @@ def _id(path):
     return info.st_dev, info.st_ino
 
 
-def test_reserve_writes_file_then_folder_entry_through(tmp_path, synced):
-    path = tmp_path / "run-2026-12-28.json"
-    state.reserve(path, {"exit_code": None})
-    assert json.loads(path.read_text()) == {"exit_code": None}
-    assert synced == [_id(path), _id(tmp_path)]
+def test_reserve_writes_file_then_folder_entry_through(path, synced):
+    assert _reserve(path) == RESERVED == _saved(path)
+    assert synced == [_id(path), _id(path.parent)]
 
 
-def test_finish_writes_file_then_folder_entry_through(tmp_path, synced):
-    path = tmp_path / "run-2026-12-28.json"
-    state.reserve(path, {"exit_code": None})
+def test_finish_writes_file_then_folder_entry_through(path, synced):
+    reserved = _reserve(path)
     synced.clear()
-    state.finish(path, {"exit_code": 0})
-    assert json.loads(path.read_text()) == {"exit_code": 0}
-    assert synced == [_id(path), _id(tmp_path)]
-    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+    assert state.finish(path, reserved, **DONE) == {**RESERVED, **DONE} == _saved(path)
+    assert synced == [_id(path), _id(path.parent)]
+    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
 
 
-def test_created_folders_are_written_through(tmp_path, synced):
-    folder = state.state_folder({SETTING: str(tmp_path / "a/b/state")}, create=True)
-    assert set(synced) == {_id(tmp_path), _id(tmp_path / "a"), _id(folder.parent)}
+def test_created_folders_are_written_through_also_on_a_later_run(tmp_path, synced):
+    for _ in range(2):  # the second time the folder is there: an earlier run may have failed before the sync
+        synced.clear()
+        folder = state.state_folder({SETTING: str(tmp_path / "a/b/state")}, create=True)
+        assert {_id(tmp_path), _id(tmp_path / "a"), _id(folder.parent)} <= set(synced)
 
 
-def test_second_reservation_is_refused_and_changes_nothing(tmp_path):
-    path = tmp_path / "run-2026-12-28.json"
-    state.reserve(path, {"first": True})
+def test_folder_is_not_written_through_when_only_read(tmp_path, synced):
+    tmp_path.chmod(0o700)
+    assert state.state_folder({SETTING: str(tmp_path)}) == tmp_path.resolve()
+    assert synced == []
+
+
+def test_second_reservation_is_refused_and_changes_nothing(path):
+    _reserve(path)
     with pytest.raises(FileExistsError):
-        state.reserve(path, {"first": False})
-    assert json.loads(path.read_text()) == {"first": True}
+        state.reserve(path, END, "/other")
+    assert _saved(path) == RESERVED
 
 
-def test_reservation_that_is_not_written_through_raises_and_keeps_the_day_closed(tmp_path, monkeypatch):
-    path = tmp_path / "run-2026-12-28.json"
-    monkeypatch.setattr(state, "_sync_folder", lambda _folder: (_ for _ in ()).throw(OSError("no sync")))
+@pytest.mark.parametrize("which", ["_sync", "_sync_folder"])
+def test_reservation_that_is_not_written_through_raises_and_keeps_the_day_closed(path, monkeypatch, which):
+    monkeypatch.setattr(state, which, lambda _target: (_ for _ in ()).throw(OSError("no sync")))
     with pytest.raises(OSError, match="no sync"):
-        state.reserve(path, {})
+        _reserve(path)
+    monkeypatch.undo()
     with pytest.raises(FileExistsError):
-        state.reserve(path, {})
+        _reserve(path)
 
 
-def test_failed_finish_keeps_the_reserved_record(tmp_path, monkeypatch):
-    path = tmp_path / "run-2026-12-28.json"
-    state.reserve(path, {"exit_code": None})
+@pytest.mark.parametrize("code", [errno.EIO, errno.ENOTSUP, errno.EINVAL])
+def test_full_sync_that_fails_is_an_error_and_never_a_plain_sync(path, monkeypatch, code):
+    monkeypatch.setattr(state.fcntl, "F_FULLFSYNC", 51, raising=False)
+    monkeypatch.setattr(state.fcntl, "fcntl", lambda *_args: (_ for _ in ()).throw(OSError(code, "full sync")))
+    monkeypatch.setattr(state.os, "fsync", lambda _descriptor: pytest.fail("plain sync"))
+    with pytest.raises(OSError, match="full sync"):
+        _reserve(path)
+
+
+def test_plain_sync_where_the_system_has_no_full_sync(path, monkeypatch):
+    calls = []
+    monkeypatch.delattr(state.fcntl, "F_FULLFSYNC", raising=False)
+    monkeypatch.setattr(state.os, "fsync", calls.append)
+    _reserve(path)
+    assert len(calls) == 2
+
+
+def _put_in_place(path, kind):
+    """What may stand where the reserved record should be."""
+    if kind != "missing":
+        path.unlink()
+    if kind == "link":
+        other = path.with_name("other.json")
+        other.write_text(json.dumps(RESERVED))
+        path.symlink_to(other)
+    elif kind == "folder":
+        path.mkdir()
+    elif kind == "pipe":
+        os.mkfifo(path)
+    elif kind == "missing":
+        path.unlink()
+    else:
+        path.write_text({"empty": "", "part": '{"started_at": "2026', "not text": "[" * 100_000, "list": "[]",
+                         "finished": json.dumps({**RESERVED, **DONE}),
+                         "other run": json.dumps({**RESERVED, "delivery_marker": "/other"})}[kind])
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "part", "not text", "list", "link", "folder", "pipe",
+                                  "finished", "other run"])
+def test_finish_refuses_anything_but_the_record_this_run_reserved(path, kind):
+    reserved = _reserve(path)
+    _put_in_place(path, kind)
+    before = path.read_bytes() if path.is_file() else None
+    with pytest.raises(state.RecordError):
+        state.finish(path, reserved, **DONE)
+    assert (path.read_bytes() if path.is_file() else None) == before
+    assert not path.with_suffix(".json.tmp").exists()
+
+
+def test_finished_record_cannot_be_finished_again(path):
+    finished = state.finish(path, _reserve(path), **DONE)
+    with pytest.raises(state.RecordError):
+        state.finish(path, finished, **{**DONE, "exit_code": 3})
+    assert _saved(path) == finished
+
+
+@pytest.mark.parametrize("missing", [{"ended_at": ""}, {"ended_at": None}, {"exit_code": None}])
+def test_finish_needs_an_end_time_and_an_exit_code(path, missing):
+    reserved = _reserve(path)
+    with pytest.raises(state.RecordError, match="needs an end time"):
+        state.finish(path, reserved, **{**DONE, **missing})
+    assert _saved(path) == RESERVED
+
+
+@pytest.mark.parametrize("delivered", [True, False, None])
+def test_finished_record_keeps_what_is_known_about_the_delivery(path, delivered):
+    state.finish(path, _reserve(path), **{**DONE, "delivered": delivered})
+    assert _saved(path) == {**RESERVED, **DONE, "delivered": delivered}
+
+
+def test_failed_finish_keeps_the_reserved_record(path, monkeypatch):
+    reserved = _reserve(path)
     monkeypatch.setattr(state.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("denied")))
     with pytest.raises(OSError, match="denied"):
-        state.finish(path, {"exit_code": 0})
-    assert json.loads(path.read_text()) == {"exit_code": None}
+        state.finish(path, reserved, **DONE)
+    assert _saved(path) == RESERVED
 
 
 @pytest.mark.parametrize("existing", ["link", "file"])
-def test_finish_replaces_a_leftover_without_writing_through_it(tmp_path, existing):
-    path = tmp_path / "run-2026-12-28.json"
-    state.reserve(path, {"exit_code": None})
-    target = tmp_path / "other.json"
+def test_finish_replaces_a_leftover_without_writing_through_it(path, existing):
+    reserved = _reserve(path)
+    target = path.with_name("other.json")
     target.write_text("untouched")
-    leftover = tmp_path / "run-2026-12-28.json.tmp"
+    leftover = path.with_suffix(".json.tmp")
     if existing == "link":
         leftover.symlink_to(target)
     else:
         os.link(target, leftover)
-    state.finish(path, {"exit_code": 0})
-    assert path.is_file() and not path.is_symlink()
-    assert json.loads(path.read_text()) == {"exit_code": 0}
+    state.finish(path, reserved, **DONE)
+    assert not path.is_symlink() and _saved(path) == {**RESERVED, **DONE}
     assert target.read_text() == "untouched"
-
-
-def test_sync_falls_back_where_the_volume_has_no_full_sync(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(state.fcntl, "F_FULLFSYNC", 51, raising=False)
-    monkeypatch.setattr(state.fcntl, "fcntl", lambda *_args: (_ for _ in ()).throw(OSError("not supported")))
-    monkeypatch.setattr(state.os, "fsync", calls.append)
-    state.reserve(tmp_path / "run.json", {})
-    assert len(calls) == 2

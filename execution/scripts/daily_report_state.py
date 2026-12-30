@@ -1,10 +1,17 @@
 """The daily report's run records and the private folder that holds them.
 
-One record per day. `reserve` creates it before the report command starts and
-refuses a day that already has one; `finish` replaces it with the outcome. Both
-return only when the file and its folder entry are on the disk, so a host crash
-cannot lose a reservation and let the command run twice on one day. A crash
-after `reserve` leaves the unfinished record, and the day stays closed.
+One record per day, with two states:
+
+- reserved: `ended_at`, `exit_code` and `delivered` are null. `reserve` creates
+  it before the report command starts and refuses a day that has a record.
+- finished: `ended_at` and `exit_code` are set; `delivered` is true, false, or
+  null when that is not known. Only `finish` makes it, and only from the very
+  record that the same run reserved.
+
+Both functions return only when the file and its folder entry are on the disk,
+so a host crash cannot lose a reservation and let the command run twice on one
+day. A disk that cannot promise that is an error. A crash after `reserve` leaves
+the reserved record, and the day stays closed.
 """
 
 import fcntl
@@ -20,16 +27,16 @@ class UntrustedStateFolder(ValueError):
     """The configured folder cannot hold delivery evidence; the text says why."""
 
 
+class RecordError(ValueError):
+    """The day's record is not the one that this run reserved, or cannot be read."""
+
+
 def _sync(descriptor: int) -> None:
-    """Write through to the disk. On macOS only F_FULLFSYNC does that, and not every volume has it."""
-    full = getattr(fcntl, "F_FULLFSYNC", None)
-    if full is not None:
-        try:
-            fcntl.fcntl(descriptor, full)
-            return
-        except OSError:
-            pass
-    os.fsync(descriptor)
+    """Write through to the disk itself. On macOS fsync stops at the drive's cache; F_FULLFSYNC does not."""
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+    else:
+        os.fsync(descriptor)
 
 
 def _sync_folder(folder: Path) -> None:
@@ -47,19 +54,45 @@ def _write_new(path: Path, record: dict) -> None:
         _sync(handle.fileno())
 
 
-def reserve(path: Path, record: dict) -> None:
-    """Create the day's record. FileExistsError: the day has one already."""
+def _read(path: Path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("not a regular file")
+            with open(descriptor, encoding="utf-8", closefd=False) as handle:
+                return json.load(handle)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RecordError("the day's record is missing or cannot be read") from exc
+
+
+def reserve(path: Path, started_at: str, delivery_marker: str) -> dict:
+    """Create the day's reserved record and return it. FileExistsError: the day has a record already."""
+    record = {"started_at": started_at, "ended_at": None, "exit_code": None,
+              "delivery_marker": delivery_marker, "delivered": None}
     _write_new(path, record)
     _sync_folder(path.parent)
+    return record
 
 
-def finish(path: Path, record: dict) -> None:
-    """Replace the day's record; if that fails, the reserved one or the new one stands, never a part."""
+def finish(path: Path, reserved: dict, *, ended_at: str, exit_code: int, delivered: bool | None) -> dict:
+    """Replace the record that `reserve` returned with the finished one and return that.
+
+    If it fails, the record before or the complete new one stands, never a part.
+    """
+    if not ended_at or exit_code is None:
+        raise RecordError("a finished record needs an end time and an exit code")
+    if reserved["ended_at"] is not None or _read(path) != reserved:
+        raise RecordError("the day's record is not the one that this run reserved")
+    record = {**reserved, "ended_at": ended_at, "exit_code": exit_code, "delivered": delivered}
     temporary = path.with_suffix(".json.tmp")
     temporary.unlink(missing_ok=True)
     _write_new(temporary, record)
     os.replace(temporary, path)
     _sync_folder(path.parent)
+    return record
 
 
 def state_folder(environ, create: bool = False) -> Path:
@@ -77,10 +110,7 @@ def state_folder(environ, create: bool = False) -> Path:
         raise UntrustedStateFolder(f"{STATE_SETTING} is not an absolute path")
     folder = folder.resolve()
     if create and not folder.exists():
-        missing = [folder, *(parent for parent in folder.parents if not parent.exists())]
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for path in missing:
-            _sync_folder(path.parent)
     info = folder.stat()
     if not stat.S_ISDIR(info.st_mode):
         raise UntrustedStateFolder(f"{STATE_SETTING} is not a folder")
@@ -91,4 +121,9 @@ def state_folder(environ, create: bool = False) -> Path:
         open_to_others = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
         if info.st_uid not in (0, os.geteuid()) or open_to_others:
             raise UntrustedStateFolder(f"{STATE_SETTING} lies in a folder that another user can change")
+    if create:
+        # Every time, not only for a new folder: an earlier run may have made it and failed here.
+        for path in (folder, *folder.parents):
+            if path.stat().st_uid == os.geteuid():
+                _sync_folder(path.parent)
     return folder
