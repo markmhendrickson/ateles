@@ -76,6 +76,19 @@ def test_fly_reading_is_a_separate_history_series(tmp_path) -> None:
     assert any(line.startswith("claude/fly-claude ") for line in lines)
 
 
+def test_weekly_names_with_same_reset_stay_separate() -> None:
+    now = time.time()
+    reset = harness_router._iso_from_wall(now + 86400)
+    harness_router.append_usage_history("codex", [
+        {"name": "weekly", "used_percent": 4, "resets_at": reset},
+        {"name": "weekly_all", "used_percent": 6, "resets_at": reset},
+    ], now, "codex_app_server_rate_limits")
+    lines = report(harness_router.usage_history_path())
+    assert len(lines) == 2
+    assert any(" weekly reset=" in line for line in lines)
+    assert any(" weekly_all reset=" in line for line in lines)
+
+
 def test_history_rotates_and_unreadable_row_is_reported(tmp_path, capsys) -> None:
     now = time.time()
     path = harness_router.usage_history_path()

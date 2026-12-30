@@ -23,7 +23,7 @@ def _when(value: object) -> datetime | None:
 
 def report(path: Path, *, now: datetime | None = None) -> list[str]:
     now = now or datetime.now(timezone.utc)
-    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
     for segment in (path.with_name(path.name + ".1"), path):
         if not segment.exists():
             continue
@@ -42,11 +42,12 @@ def report(path: Path, *, now: datetime | None = None) -> list[str]:
             if (isinstance(percent, bool) or not isinstance(percent, (int, float))
                     or not math.isfinite(percent) or not 0 <= percent <= 100):
                 raise ValueError(f"unreadable weekly history row in {segment}")
-            groups[(str(row.get("provider")), str(row.get("source")), row["resets_at"])].append(row)
+            groups[(str(row.get("provider")), str(row.get("source")),
+                    row["window_name"], row["resets_at"])].append(row)
     lines = []
     if not groups:
         return ["NO_FRESH_READING: no weekly history"]
-    for (provider, source, reset), rows in sorted(groups.items()):
+    for (provider, source, window, reset), rows in sorted(groups.items()):
         rows.sort(key=lambda row: row["observed_at"])
         reset_at = _when(reset)
         active = reset_at > now
@@ -58,7 +59,7 @@ def report(path: Path, *, now: datetime | None = None) -> list[str]:
         missing = any((right - left).total_seconds() > max_age for left, right in zip(bounds, bounds[1:]))
         freshness = " NO_FRESH_READING" if missing else ""
         lines.append(
-            f"{provider}/{source} {rows[0]['window_name']} reset={reset} "
+            f"{provider}/{source} {window} reset={reset} "
             f"first={rows[0]['used_percent']}% peak={max(r['used_percent'] for r in rows)}% "
             f"last={rows[-1]['used_percent']}% readings={len(rows)}{freshness}"
         )
