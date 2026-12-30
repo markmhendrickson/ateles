@@ -1,5 +1,6 @@
 """Tests of lib/gmail_calls.py: which calls of the Gmail client need an approval."""
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -44,9 +45,12 @@ def test_gated_calls_are_named(args, label):
 
 
 def test_same_calls_as_the_hook():
-    """The hook has its own list until it reads this one; both must name the same calls."""
+    """The hook has its own list until it reads this one; both must have the same calls, word for word, and helpers."""
     path = ROOT / ".claude/hooks/gmail_send_gate.py"
     spec = importlib.util.spec_from_file_location("gmail_send_gate_list", path)
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
-    assert [call[:2] for call in hook.GATED_CALLS] == [call[:2] for call in gmail_calls.GATED_CALLS]
+    assert ([(words, name) for words, name, _ in hook.GATED_CALLS]
+            == [(words, name) for words, name, _ in gmail_calls.GATED_CALLS])
+    helpers = re.fullmatch(r"\\\+\(\?:(.+)\)\\b", hook.WORD["+"].pattern).group(1).split("|")
+    assert {"+" + helper for helper in helpers} == gmail_calls.HELPERS
