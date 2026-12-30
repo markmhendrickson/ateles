@@ -404,6 +404,14 @@ def test_link_is_judged_by_the_folder_it_leads_to(tmp_path):
     assert list(target.iterdir()) == []
 
 
+def test_file_in_place_of_the_folder_is_refused_with_its_own_reason(tmp_path):
+    place = tmp_path / "state"
+    place.write_text("untouched")
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(place)}
+    assert "ATELES_DAILY_REPORT_STATE_DIR is not a folder" in _refused(env)
+    assert place.read_text() == "untouched"
+
+
 @pytest.mark.parametrize("state", ["", "   "])
 def test_missing_state_folder_is_refused(state):
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": state}

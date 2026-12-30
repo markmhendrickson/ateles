@@ -25,7 +25,7 @@ def state_folder(environ, create: bool = False) -> Path:
     if not folder.is_absolute():
         raise UntrustedStateFolder(f"{STATE_SETTING} is not an absolute path")
     folder = folder.resolve()
-    if create:
+    if create and not folder.exists():
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = folder.stat()
     if not stat.S_ISDIR(info.st_mode):
