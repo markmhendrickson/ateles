@@ -1089,6 +1089,148 @@ def test_launch_that_provably_never_ran_is_a_plain_launch_failure(fly_env, mode)
     assert executor.ledger.snapshot()["spend_usd"] == 0.0  # nothing ran, nothing charged
 
 
+@pytest.mark.parametrize("first_error", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_create_retries_one_connection_failure_then_launches_once(
+        fly_env, caplog, first_error):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake, record={"exit_code": 0})
+    attempts = []
+    pauses = []
+    real_create = executor.client.create
+
+    async def create(body):
+        attempts.append(body)
+        if len(attempts) == 1:
+            raise first_error("connection never made")
+        return await real_create(body)
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    executor.client.create = create
+    executor._sleep = sleep
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(executor.run(_job()))[0] == 0
+    assert len(attempts) == 2 and fake.next_id == 1
+    assert pauses == [fly_runner.FLY_LAUNCH_CONNECT_RETRY_SECONDS]
+    assert "retrying" in caplog.text and "succeeded" in caplog.text
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_create_second_connection_failure_preserves_launch_refusal(
+        fly_env, caplog, error):
+    fake = FakeFly()
+    executor, _, revoked = make_executor(fake, record=None)
+    attempts = []
+    pauses = []
+
+    async def create(body):
+        attempts.append(body)
+        raise error("connection never made")
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    executor.client.create = create
+    executor._sleep = sleep
+    with caplog.at_level(logging.WARNING), \
+            pytest.raises(fly_runner.FlyLaunchError, match="connection never made"):
+        asyncio.run(executor.run(_job()))
+    assert len(attempts) == 2 and pauses == [fly_runner.FLY_LAUNCH_CONNECT_RETRY_SECONDS]
+    assert fake.machines == {} and revoked == [MINTED]
+    assert executor.ledger.snapshot()["in_flight"] == {}
+    assert "failed" in caplog.text
+
+
+def test_second_connect_failure_keeps_forced_fly_refusal(
+        fly_env, seam, monkeypatch):
+    spawned, fake_exec = seam
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake)
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    attempts = []
+
+    async def create(body):
+        attempts.append(body)
+        raise httpx.ConnectError("connection never made")
+
+    async def sleep(seconds):
+        pass
+
+    executor.client.create = create
+    executor._sleep = sleep
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = _once(runner="fly", repository="owner/repo", github_token="")
+    assert not result.ok and result.error.startswith("fly runner refused: Fly launch failed")
+    assert len(attempts) == 2 and fake.machines == {} and spawned == []
+    assert executor.ledger.snapshot()["in_flight"] == {}
+
+
+@pytest.mark.parametrize("failure", ["read_timeout", "server_error"])
+def test_create_does_not_retry_after_request_may_have_arrived(fly_env, failure):
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake, record=None)
+    attempts = []
+    pauses = []
+    real_create = executor.client.create
+
+    async def create(body):
+        attempts.append(body)
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout("response not received")
+        fake.create_mode = "lost"
+        return await real_create(body)
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    executor.client.create = create
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyUncertainLaunch):
+        asyncio.run(executor.run(_job()))
+    assert len(attempts) == 1 and pauses == []
+
+
+def test_zero_connect_retry_pause_disables_retry_in_tests(fly_env, monkeypatch):
+    monkeypatch.setattr(fly_runner, "FLY_LAUNCH_CONNECT_RETRY_SECONDS", 0)
+    fake = FakeFly()
+    executor, _, _ = make_executor(fake, record=None)
+    attempts = []
+
+    async def create(body):
+        attempts.append(body)
+        raise httpx.ConnectError("connection never made")
+
+    executor.client.create = create
+    with pytest.raises(fly_runner.FlyLaunchError):
+        asyncio.run(executor.run(_job()))
+    assert len(attempts) == 1 and fake.machines == {}
+
+
+def test_login_start_retries_one_connection_failure(fly_env, monkeypatch):
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, record={"exit_code": 0})
+    attempts = []
+    pauses = []
+    real_start = executor.client.start
+
+    async def start(machine_id, *, nonce=""):
+        attempts.append(machine_id)
+        if len(attempts) == 1:
+            raise httpx.ConnectError("connection never made")
+        await real_start(machine_id, nonce=nonce)
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    executor.client.start = start
+    executor._sleep = sleep
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert attempts == ["m-codex", "m-codex"]
+    assert pauses == [fly_runner.FLY_LAUNCH_CONNECT_RETRY_SECONDS]
+    assert len(fake.calls("POST", "/start")) == 1
+
+
 def test_mint_failure_refuses_fly_and_creates_nothing(fly_env):
     fake = FakeFly()
 

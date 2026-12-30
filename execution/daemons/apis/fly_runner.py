@@ -4113,7 +4113,7 @@ def _definitely_not_executed(exc: BaseException) -> bool:
     """True only when a create/start request provably did not take effect:
     the connection was never made, or Fly rejected the request outright (a
     4xx other than a timeout or conflict). Everything else is uncertain."""
-    if isinstance(exc, httpx.ConnectError):
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         return True
     if isinstance(exc, FlyApiError):
         return 400 <= exc.status < 500 and exc.status not in (408, 409)
@@ -4268,7 +4268,7 @@ class FlyExecutor:
         self.config = config
         self._read_github = read_github
         self._opener_login = opener_login
-        self._sleep = sleep  # the clean-up retry's backoff (a fake clock in tests)
+        self._sleep = sleep  # retry backoff (a fake clock in tests)
         self._mint_delivery = mint_delivery
         self.client = client or FlyMachinesClient(config)
         self.ledger = ledger or FlyLedger(config.ledger_path)
@@ -4446,14 +4446,48 @@ class FlyExecutor:
         except Exception as exc:  # noqa: BLE001 — best-effort; the token expires anyway
             log.warning(f"[fly] GitHub job token revocation failed: {type(exc).__name__}")
 
-    async def _request(self, launch: _LaunchState, coro, job: "FlyJob | None" = None) -> Any:
+    async def _request(self, launch: _LaunchState, coro, job: "FlyJob | None" = None,
+                       *, retry_connect: Callable[[], Any] | None = None,
+                       pause: Callable[[float], Any] | None = None) -> Any:  # fmt: skip
         """Send a create/start. Its failure is a definite launch failure only
         when the request provably did not take effect; otherwise uncertain."""
         launch.requested = True
         if job is not None:
             job.launch_requested = True
         try:
-            return await coro
+            try:
+                return await coro
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if (retry_connect is None or pause is None
+                        or FLY_LAUNCH_CONNECT_RETRY_SECONDS <= 0):
+                    raise
+                # No connection was made, so a second create/start cannot
+                # duplicate the first. Keep the reservation during the pause.
+                launch.requested = False
+                if job is not None:
+                    job.launch_requested = False
+                log.warning("[fly] run=%s launch connection failed (%s); retrying in %gs",
+                            job.run_id if job else "unknown", type(exc).__name__,
+                            FLY_LAUNCH_CONNECT_RETRY_SECONDS)
+                await pause(FLY_LAUNCH_CONNECT_RETRY_SECONDS)
+                if job is not None:
+                    self._refuse_if_halted(job)
+                launch.requested = True
+                if job is not None:
+                    job.launch_requested = True
+                try:
+                    result = await retry_connect()
+                except Exception as retry_exc:
+                    log.warning("[fly] run=%s launch connection retry failed (%s)",
+                                job.run_id if job else "unknown", type(retry_exc).__name__)
+                    raise
+                if isinstance(result, FlyApiError):
+                    log.warning("[fly] run=%s launch connection retry was refused (%s)",
+                                job.run_id if job else "unknown", result.status)
+                else:
+                    log.info("[fly] run=%s launch connection retry succeeded",
+                             job.run_id if job else "unknown")
+                return result
         except FlyPausedError as exc:
             # The pause began after the up-front check: no request was sent.
             # A refusal, so the caller never replays it locally.
@@ -4750,10 +4784,10 @@ class FlyExecutor:
                     machine_id, instance_id = login_id, ""
                 else:
                     self._refuse_if_halted(job)  # before the create
+                    body = per_job_machine_body(job, self.config, deadline)
                     created = await self._request(
-                        launch, self.client.create(per_job_machine_body(job, self.config, deadline)),
-                        job,
-                    )
+                        launch, self.client.create(body), job,
+                        retry_connect=lambda: self.client.create(body), pause=pause)
                     machine_id = created["id"]
                     instance_id = str(created.get("instance_id") or "")
                     self._launched[job.run_id] = {"machine_id": machine_id, "login": False,
@@ -5068,7 +5102,8 @@ class FlyExecutor:
         for number in range(len(waits) + 1):
             self._refuse_past_deadline(job, deadline, "start")
             self._refuse_if_halted(job)  # before each start
-            refused = await self._request(launch, attempt(), job)
+            refused = await self._request(
+                launch, attempt(), job, retry_connect=attempt, pause=pause)
             if refused is None:
                 return
             launch.requested = False  # rejected outright: nothing was started
@@ -6084,6 +6119,8 @@ LOGIN_PENDING_WRITE_SECONDS = 900
 # still building the new version; the start is sent again after each of these
 # waits (about 50 seconds, five starts in all).
 LOGIN_START_BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
+# A connection failure proves the create/start never reached Fly. One retry.
+FLY_LAUNCH_CONNECT_RETRY_SECONDS = 5.0
 
 
 def _start_not_ready(exc: "FlyApiError") -> bool:
