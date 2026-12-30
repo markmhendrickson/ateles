@@ -55,6 +55,43 @@ take these operations (`workflows.md`), the gate's decision function (`gates_and
 adapter is granted (`authority_model.md#grants`), and the per-instance binding of a mailbox to an operator,
 which is a `vendor_binding` context entity resolved at runtime and never named here.
 
+## Local command approval boundary
+
+The `gws` launcher is a local guard for calls that can send mail or change or
+delete a draft. One approval, the prefix `ATELES_ALLOW_GMAIL_SEND=1` typed in
+front of one command, gives the right to one gated call, also when a script
+makes that call. The PreToolUse Bash hook opens the approval; PostToolUse and
+PostToolUseFailure close it when the command ends. Ten minutes is the limit.
+
+A session has one open approval at a time, so no command can use the approval
+of another. The hook refuses a second approval while one is open, two approvals
+in one command, an approved command in the background, and an approval while
+the variable is exported. The record is one file per session. It holds the time,
+the session and tool-use ids, the kind of action the command shows and whether
+its call was used, never command text. It is read and changed only under a lock,
+so an approval that was closed or replaced gives no call. The launcher takes the
+call before it starts the original.
+
+An approval names its command, and a command that ends closes only its own. No
+approval opens without the ids of the session and the command. A damaged record
+does not name its command, so no other command clears it: the session gets no
+new approval until ten minutes have passed or someone closes it by hand
+(`gmail_pass_cleanup.py --close`). Closing by hand takes the right away in any
+state; use it only when the approved command has ended.
+
+The hook refuses relevant commands if its classifier cannot load. If it cannot
+record an approval it says so, and the launcher refuses the gated call. The
+launcher refuses a gated call when the approval is missing, used, expired,
+damaged, or for another action or session. Other calls run the original with
+the same arguments, streams, signals and exit status. Installation copies the
+launcher and its two helpers beside the real program, so a change of branch does not
+change the active gate; `--check` detects an npm update that undid it.
+
+This prevents mistakes, not a deliberate bypass. A process that goes on after
+its approved command ended can use a later approval of the same session. A
+harness without the hook opens no approval, so its gated calls are refused. Do
+not install the launcher until the scheduled mail has passes of its own.
+
 ## What artifacts this system holds
 
 | Kind | Identified by | What it is | Notes |
