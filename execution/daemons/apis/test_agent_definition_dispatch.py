@@ -49,7 +49,7 @@ class _Resp:
 
 @pytest.fixture
 def neotoma(monkeypatch):
-    state = {"script": ["timeout"], "calls": 0, "spawned": []}
+    state = {"script": ["timeout"], "calls": 0, "requests": [], "spawned": []}
     monkeypatch.setattr(al.ns, "via_cli_enabled", lambda: False)
     monkeypatch.setattr(al, "NEOTOMA_BEARER_TOKEN", "tok")
     monkeypatch.setattr(al, "_sleep", lambda s: None, raising=False)
@@ -63,6 +63,10 @@ def neotoma(monkeypatch):
 
     def post(url, **kwargs):
         state["calls"] += 1
+        body = kwargs["json"]
+        state["requests"].append(
+            (url.rsplit("/", 1)[-1], body.get("entity_type", body.get("relationship_type")))
+        )
         outcome = state["script"].pop(0) if len(state["script"]) > 1 else state["script"][0]
         if outcome == "timeout":
             raise httpx.ReadTimeout("timed out")
@@ -159,7 +163,14 @@ def test_a_timeout_then_success_dispatches_on_the_real_definition(neotoma, monke
     assert result.definition_unavailable is False
     assert skill_runner._agent_def_cache["pavo"].prompt_markdown == "# the real role prompt"
     assert skill_runner._agent_def_cache["pavo"].tools == ["Read"]
-    assert neotoma["calls"] == 2
+    # The timeout retries the definition lookup; policy admission then reads
+    # the live policy query and its GOVERNS edge map once each.
+    assert neotoma["requests"] == [
+        ("retrieve_entity_by_identifier", "agent_definition"),
+        ("retrieve_entity_by_identifier", "agent_definition"),
+        ("query", "agent_policy"),
+        ("list_relationships", "GOVERNS"),
+    ]
     assert sleeps == [2.0]
 
 
