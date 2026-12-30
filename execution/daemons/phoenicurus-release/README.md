@@ -1,5 +1,19 @@
 # Phoenicurus-Release
 
+## Export release source
+
+From the Ateles repository, export exactly one full commit SHA into a new folder:
+
+```bash
+python3 execution/scripts/export_release_source.py <repo_path> <40-character-commit-sha> [--dest-root DIR]
+```
+
+The destination is `<dest-root>/<repo-name>-release-<sha-first-8>-<local-YYYYMMDD>/source`.
+`--dest-root` defaults to `ATELES_WORK_DIR`, then `~/.ateles-work`. The command
+refuses an existing destination and verifies file contents, symlinks, and
+executable bits against the named commit. Use this single command in place of
+compound export-and-delete commands.
+
 Operator-approved release executor for Neotoma. Two halves:
 
 - **`publish.py`** (this directory) — the **deterministic** publish core. Takes an
