@@ -76,8 +76,9 @@ def test_second_approval_is_refused_until_the_first_is_closed(tmp_path):
     with pytest.raises(gmail_gate.ApprovalOpen) as refused:
         _open(tmp_path, tool_id="second")
     assert 0 < refused.value.ends_at - time.time() <= gmail_gate.MAX_AGE
-    gmail_gate.close_approval("one", "second", tmp_path)
-    assert not _try_open("one", tmp_path)
+    for other in ("second", ""):
+        gmail_gate.close_approval("one", other, tmp_path)
+        assert not _try_open("one", tmp_path)
     gmail_gate.close_approval("one", "first", tmp_path)
     assert not _use(tmp_path)
     assert _try_open("one", tmp_path)
@@ -220,9 +221,39 @@ def test_damaged_record_refuses_only_its_session(tmp_path, damage):
         _use(tmp_path)
     assert not _try_open("one", tmp_path)
     assert _use(tmp_path, "other")
-    gmail_gate.close_approval("one", "bad", tmp_path)
+    for ended in ("another", "bad", ""):
+        gmail_gate.close_approval("one", ended, tmp_path)
+        assert not _try_open("one", tmp_path)
+    if damage == "json":
+        old = time.time() - gmail_gate.MAX_AGE - 1
+        os.utime(bad, (old, old))
+        gmail_gate.close_approval("one", "another", tmp_path)
+    else:
+        gmail_gate.close_approval("one", None, tmp_path)
     assert not bad.exists()
     assert _try_open("one", tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["directory", "link", "mode"])
+def test_damaged_pass_gives_no_call(tmp_path, damage):
+    approval = _open(tmp_path)
+    right = tmp_path / ("pass-" + json.loads(approval.read_text())["token"])
+    if damage == "mode":
+        right.chmod(0o644)
+    else:
+        right.unlink()
+        if damage == "directory":
+            right.mkdir()
+        else:
+            target = tmp_path / "target"
+            target.write_text("kept")
+            target.chmod(0o600)
+            right.symlink_to(target)
+    with pytest.raises(gmail_gate.DamagedPassError):
+        _use(tmp_path)
+    assert not _use(tmp_path)
+    assert damage != "link" or (tmp_path / "target").read_text() == "kept"
+    assert not list(tmp_path.glob("claimed-*"))
 
 
 def test_unreadable_record_fails_closed_and_closes(tmp_path, monkeypatch):

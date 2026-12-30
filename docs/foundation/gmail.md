@@ -69,7 +69,12 @@ in one command, an approved command in the background, and an approval while
 the variable is exported. The record holds the time, the session and tool-use
 ids and the kind of action the command shows, never command text. The launcher
 takes the right to the call in one atomic step before it starts the original.
-Closing by hand (`gmail_pass_cleanup.py --close`) only takes a right away.
+
+A command that ends closes only its own approval. A damaged record does not
+name its command, so no other command clears it: the session gets no new
+approval until ten minutes have passed or someone closes it by hand
+(`gmail_pass_cleanup.py --close`). Closing by hand takes the right away in any
+state; use it only when the approved command has ended.
 
 The hook refuses relevant commands if its classifier cannot load. If it cannot
 record an approval it says so, and the launcher refuses the gated call. The

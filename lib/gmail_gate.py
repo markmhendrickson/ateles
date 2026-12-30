@@ -220,12 +220,20 @@ def use_approval(args, session_id, approval_value, folder=None):
         os.rename(folder / ("pass-" + record["token"]), claimed)
     except FileNotFoundError:
         return False
+    mode = claimed.lstat().st_mode
     _remove(claimed)
+    if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+        raise DamagedPassError("wrong pass type or mode")
     return True
 
 
 def close_approval(session_id, tool_use_id, folder=None):
-    """Close this command's window and collect old temporary files."""
+    """Close this command's window and collect old temporary files.
+
+    No tool_use_id (None) means a close by hand, which ends the session's
+    approval in any state. A command that ends closes only its own approval;
+    a damaged record names no owner, so it stays until then or MAX_AGE.
+    """
     folder = Path(folder) if folder is not None else state_dir()
     if not session_id or not folder.is_dir():
         return
@@ -237,11 +245,12 @@ def close_approval(session_id, tool_use_id, folder=None):
             record = None
         except DamagedPassError:
             record = None
-            _remove(approval)
-        if record is not None and not (
-                record["tool_use_id"] and tool_use_id
-                and record["tool_use_id"] != tool_use_id
-                and time.time() - record["time"] <= MAX_AGE):
+            if tool_use_id is None:
+                _remove(approval)
+        if record is not None and (
+                tool_use_id is None
+                or record["tool_use_id"] in (None, "", tool_use_id)
+                or time.time() - record["time"] > MAX_AGE):
             _remove(folder / ("pass-" + record["token"]))
             _remove(approval)
         for prefix in ("approval-", "pass-", "new-", "claimed-"):
