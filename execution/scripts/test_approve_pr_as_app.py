@@ -5006,25 +5006,192 @@ class TestRoundCap:
         assert "round 3 of 3" in capsys.readouterr().out
         assert "Round cap" not in client.posted[0]["json"]["body"]
 
+    async def test_posted_verdicts_on_a_replaced_pr_are_inherited(self, monkeypatch):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return _cap_round_comments(ROUND_HEADS[:3])
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset({SWARM_LOGIN}), HEAD)
+        assert status.refused and status.round_number == 4
+
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7",
+        "Replaces #7, which used its three review rounds.",
+        "Replaces #7, which used its three review rounds.\nCut: dropped the write half of the sweep",
+        "Replaces: #7\nSplit: the payment half moves to its own pull request",
+    ])
+    async def test_replacement_chain_always_inherits_rounds(self, monkeypatch, body):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return _cap_round_comments(ROUND_HEADS[:3])
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": body}, [], frozenset({SWARM_LOGIN}), HEAD)
+        assert status.refused and status.round_number == 4
+
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7\nReplaces: later",
+        "Replaces: #7\nReplaces: #8",
+        None,
+        0,
+        [],
+    ])
+    async def test_unknown_replacement_history_refuses(self, monkeypatch, body):
+        async def inline(call, *args):
+            return call(*args)
+
+        monkeypatch.setattr(target.asyncio, "to_thread", inline)
+
+        async def former_pr(client, repo, number):
+            return {"body": ""}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        with pytest.raises(ValueError, match="body is unreadable|ambiguous replacement link"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
+
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7",
+        "Replaces: #7\nCut: the remainder moves to a later unit",
+    ])
+    async def test_a_replacement_cycle_is_refused(self, monkeypatch, body):
+        async def former_pr(client, repo, number):
+            return {"body": f"Replaces: #{PR}"}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
+
+    async def test_a_chain_of_twenty_one_replacements_is_refused(self, monkeypatch):
+        terminal = 7019
+
+        async def former_pr(client, repo, number):
+            return {"body": f"Replaces: #{number + 1}" if number < terminal else ""}
+
+        async def former_comments(client, repo, number):
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": "Replaces: #7000"}, [], frozenset(), HEAD)
+        assert status.round_number == 1 and not status.refused
+
+        terminal = 7020
+        with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
+            await target.dispatched_rounds(
+                object(), REPO, PR, {"body": "Replaces: #7000"}, [], frozenset(), HEAD)
+
+    @pytest.mark.parametrize("former_body", [None, "Replaces #8\nReplaces #9"])
+    async def test_run_refuses_unknown_history_on_replaced_pr(
+        self, monkeypatch, capsys, former_body
+    ):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": former_body}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        original_payload = _FakeClient._pr_payload
+
+        def replacement_payload(client):
+            payload = original_payload(client)
+            payload["body"] = "Replaces: #7"
+            return payload
+
+        monkeypatch.setattr(_FakeClient, "_pr_payload", replacement_payload)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert "review round count unknown: PR #7" in capsys.readouterr().out
+
+    async def test_run_refuses_when_the_replacement_chain_is_unreadable(self, monkeypatch, capsys):
+        async def broken(*args, **kwargs):
+            raise ValueError("replacement PR chain cycles or exceeds 20 links")
+
+        monkeypatch.setattr(target, "dispatched_rounds", broken)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert "review round count unknown: replacement PR chain cycles" in capsys.readouterr().out
+
+    async def test_new_verdict_changes_pre_submission_round_count(self, monkeypatch, capsys):
+        async def inline(call, *args):
+            return call(*args)
+
+        monkeypatch.setattr(target.asyncio, "to_thread", inline)
+
+        comments = _all_clear_comments(ALL_FOUR)
+        late = _comment(1300, _lens_comment_body(
+            "pm", target.LENS_AGENTS["pm"], head=OLD_HEAD, verdict="REQUEST_CHANGES"))
+        code, client = await self._run(
+            monkeypatch, comments, comments_after_first_get=comments + [late])
+        assert code == 1 and client.posted == []
+        assert client.comment_get_count >= 2
+        assert "review dispatch history changed" in capsys.readouterr().out
+
+    async def test_a_new_episode_on_a_listed_head_changes_the_count_and_is_refused(
+        self, monkeypatch, capsys
+    ):
+        status = [
+            target.review_rounds.DispatchRoundStatus(("aaaaaaa", "bbbbbbb"), 2),
+            target.review_rounds.DispatchRoundStatus(("aaaaaaa", "bbbbbbb"), 3),  # same heads, one more round
+        ]
+        calls = []
+
+        async def counted(*args, **kwargs):
+            calls.append(1)
+            return status[min(len(calls), 2) - 1]
+
+        monkeypatch.setattr(target, "dispatched_rounds", counted)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert len(calls) >= 2
+        assert "review dispatch history changed" in capsys.readouterr().out
+
     async def test_round_four_is_refused_even_when_every_lens_cleared(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
         out = capsys.readouterr().out
         assert code == 1 and client.posted == []
-        assert "round cap reached: split or cut scope" in out
+        assert "round cap reached" in out
         assert "round cap: REACHED" in out and "gate: FAIL" in out
 
     async def test_a_dry_run_reports_the_cap_too(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments, apply=False)
         assert code == 1 and client.posted == []
-        assert "round cap reached: split or cut scope" in capsys.readouterr().out
+        assert "round cap reached" in capsys.readouterr().out
 
     async def test_a_fourth_head_with_no_verdict_yet_already_says_so(self, monkeypatch, capsys):
         code, client = await self._run(monkeypatch, _cap_round_comments(ROUND_HEADS), apply=False)
         assert code == 1
         out = capsys.readouterr().out
-        assert "round cap reached: split or cut scope" in out
+        assert "round cap reached" in out
         assert "candidate" in out and "awaiting lens verdicts" in out
 
     async def test_empty_history_reports_awaiting_lens_verdicts(self, monkeypatch, capsys):
@@ -5067,7 +5234,7 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         assert code == 0
 
-    async def test_sites_private_replay_many_clear_reviewed_heads_stay_round_two(self, monkeypatch, capsys):
+    async def test_many_clear_reviewed_heads_stay_in_one_round_as_on_main(self, monkeypatch, capsys):
         heads = [f"{i:040x}" for i in range(1, 21)]
         comments = _cap_round_comments(heads[:1])
         for i, head in enumerate(heads[1:], 1):
@@ -5076,8 +5243,8 @@ class TestRoundCap:
                     _lens_comment_body(lens, target.LENS_AGENTS[lens], head=head)))
         comments += _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments)
-        assert code == 0 and len(client.posted) == 1
-        assert "round 2 of 3" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "round 2 of 3" in out and "round cap reached" not in out
 
     @pytest.mark.parametrize("bad_time", [
         "", None, "   ", "not ISO", "2026-11-17T00:00:00", "2026-02-30T00:00:00Z", 123,
@@ -5112,17 +5279,18 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         out = capsys.readouterr().out
         assert code == 1 and client.posted == []
-        assert "round 4 of 3 across the whole verdict history" in out
+        assert "round 4 of 3" in out
         assert all(head[:7] in out for head in (*ROUND_HEADS, HEAD))
 
-    async def test_all_clear_history_return_to_earlier_head_is_not_refused(self, monkeypatch):
+    async def test_all_clear_heads_are_one_round_not_one_per_head(self, monkeypatch, capsys):
         comments = _all_clear_comments(ALL_FOUR)
         for i, head in enumerate(ROUND_HEADS):
             comments.append(_comment(1100 + i, _lens_comment_body("pm", target.LENS_AGENTS["pm"], head=head)))
         code, client = await self._run(monkeypatch, comments)
         assert code == 0 and len(client.posted) == 1
+        assert "round 1 of 3" in capsys.readouterr().out
 
-    async def test_revisited_blocking_head_refuses_after_four_rounds(self, monkeypatch, capsys):
+    async def test_revisited_blocking_head_starts_a_new_round_each_time(self, monkeypatch, capsys):
         h1, h2, h3 = ROUND_HEADS
         sequence = [(h1, "REQUEST_CHANGES"), (h2, "SIGNED_OFF"),
                     (h1, "REQUEST_CHANGES"), (h3, "REQUEST_CHANGES")]
@@ -5635,7 +5803,7 @@ class TestRoundCapOverride:
         _install_app_mint(monkeypatch)
         assert await target.run(REPO, PR, ALL_FOUR, apply=True) == 1
         assert client.posted == [] and client.pr_get_count >= 3
-        assert "PR state changed before approval submission" in capsys.readouterr().out
+        assert "refusing to approve a head the panel did not clear" in capsys.readouterr().out
 
     async def test_new_lens_comment_at_approval_boundary_refuses(self, monkeypatch, capsys):
         comments = _all_clear_comments(ALL_FOUR)

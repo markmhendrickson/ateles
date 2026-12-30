@@ -33,7 +33,80 @@ def _status(comments, head):
 
 def test_cap_stays_three():
     assert rr.ROUND_CAP == 3
-    assert rr.CAP_REACHED == "round cap reached: split or cut scope"
+    assert rr.CAP_REACHED == "round cap reached"
+
+
+def _records(*rows):
+    return swarm_dispatch.lens_records(list(rows))
+
+
+def _blocked(head, n):
+    return _verdict("pm", head, verdict="REQUEST_CHANGES", n=n)
+
+
+def test_rounds_add_up_across_inherited_prs():
+    posted = {7: _records(_blocked(H1, 1), _blocked(H2, 2)), 8: _records(_blocked(H3, 3))}
+    status = rr.dispatched_round_status(posted, [7, 8], H4)
+    assert status.round_number == 4 and status.refused
+    assert status.per_pr == ((7, 2), (8, 2))
+    assert all(head[:7] in status.describe() for head in (H1, H2, H3, H4))
+    assert "rounds by PR: #7: 2, #8: 2" in status.describe()
+
+
+def test_the_pr_count_matches_main_when_a_clear_head_follows_a_clear_head():
+    # Two clear heads in a row are one round on main, so one round here.
+    row = [_verdict("pm", H1, n=1), _verdict("pm", H2, n=2)]
+    posted = {8: _records(*row)}
+    assert rr.dispatched_round_status(posted, [8], H2).round_number == _status(row, H2).round_number == 1
+
+
+def test_three_rounds_allowed_and_an_unposted_dispatch_is_not_counted():
+    posted = {7: _records(_blocked(H1, 1), _blocked(H2, 2))}
+    assert not rr.dispatched_round_status(posted, [7], H3).refused
+    assert not hasattr(rr, "COUNT_EVERY_DISPATCHED_RUN")
+    assert rr.dispatched_round_status({}, [7], H4).round_number == 1
+
+
+def test_an_order_that_cannot_be_established_refuses():
+    broken = _blocked(H1, 1)
+    broken["created_at"] = "not a time"
+    with pytest.raises(ValueError, match="review order of PR #7 cannot be established"):
+        rr.dispatched_round_status({7: _records(broken), 8: {}}, [7, 8], H2)
+
+
+def test_replacement_line_is_strict_about_ambiguity_not_wording():
+    assert rr.replaces_pr("Closes #1\nReplaces: #7\n") == 7
+    assert rr.replaces_pr("Replaces #7, which used its three review rounds.") == 7
+    assert rr.replaces_pr("quoted Replaces: #7") is None
+    assert rr.replaces_pr("This replaces #7, which used its three review rounds.") is None
+
+
+@pytest.mark.parametrize("body", [
+    "Replaces: #7\nReplaces: later",
+    "Replaces: #7\nReplaces: #8",
+    "Replaces: #7\nReplaces: #7",
+    "Replaces the old gate entirely",
+])
+def test_ambiguous_replacement_declaration_is_unknown(body):
+    with pytest.raises(ValueError, match="ambiguous replacement link"):
+        rr.replaces_pr(body)
+
+
+def test_two_replacement_numbers_on_one_line_are_ambiguous():
+    with pytest.raises(ValueError, match="ambiguous replacement link"):
+        rr.replaces_pr("Replaces #7 and #8")
+
+
+def test_candidate_head_is_never_listed_among_the_reviewed_heads():
+    reviewed_head, candidate_head = "1" * 40, "2" * 40
+    status = rr.DispatchRoundStatus((reviewed_head, candidate_head), 2,
+                                    candidate_head=candidate_head)
+    text = status.describe()
+    assert f"heads reviewed: {reviewed_head}" in text
+    assert f"heads reviewed: {reviewed_head}, {candidate_head}" not in text
+    assert f"candidate {candidate_head} awaiting lens verdicts" in text
+    only = rr.DispatchRoundStatus((candidate_head,), 1, candidate_head=candidate_head).describe()
+    assert "heads reviewed" not in only and f"candidate {candidate_head} awaiting lens verdicts" in only
 
 
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():

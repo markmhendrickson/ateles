@@ -1,4 +1,7 @@
-"""Count review rounds from ordered episodes of author-scoped lens verdicts.
+"""Count dispatch rounds by distinct head; retain legacy verdict-order checks.
+
+``dispatched_round_status`` is the approval cap, counted from posted verdicts.
+``round_status`` still checks verdict ordering, which the approval gate treats independently.
 
 Contiguous verdicts for one head form an episode; returning to that head after
 another head forms another episode because the poster keeps the return as a
@@ -23,9 +26,116 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 ROUND_CAP = 3
-CAP_REACHED = "round cap reached: split or cut scope"
+CAP_REACHED = "round cap reached"
 OVERRIDE_COMMAND = "/override-round-cap"
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
+_REPLACES = re.compile(r"Replaces:?\s+#([1-9][0-9]*)\b", re.IGNORECASE)
+_PR_REFERENCE = re.compile(r"#([1-9][0-9]*)\b")
+
+
+def replaces_pr(body: str) -> int | None:
+    """The single replaced PR a body names; reject unreadable declarations.
+
+    A line that starts with "Replaces" names the PR, with or without a colon
+    ("Replaces: #7" or "Replaces #7, which used its three review rounds").
+    A second PR reference on the declaration line, another declaration, or an
+    unreadable declaration is ambiguous.
+    """
+    if not isinstance(body, str):
+        raise ValueError("PR body is unreadable")
+    numbers: list[int] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not re.match(r"Replaces\b", stripped, re.IGNORECASE):
+            continue
+        match = _REPLACES.match(stripped)
+        if match is None or numbers or len(_PR_REFERENCE.findall(stripped)) != 1:
+            raise ValueError("ambiguous replacement link")
+        numbers.append(int(match.group(1)))
+    return numbers[0] if numbers else None
+
+
+@dataclass(frozen=True)
+class DispatchRoundStatus:
+    heads: tuple[str, ...]
+    round_number: int
+    cap: int = ROUND_CAP
+    candidate_head: str = ""
+    per_pr: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def refused(self) -> bool:
+        return self.round_number > self.cap
+
+    def describe(self) -> str:
+        lines = [f"review rounds: round {self.round_number} of {self.cap}"]
+        # The candidate is the unreviewed current head: it is shown below as
+        # awaiting verdicts and never in the reviewed list.
+        reviewed = [head for head in self.heads if head != self.candidate_head]
+        if reviewed:
+            lines.append("  heads reviewed: " + ", ".join(reviewed))
+        if len(self.per_pr) > 1:
+            lines.append("  rounds by PR: " + ", ".join(f"#{n}: {c}" for n, c in self.per_pr))
+        if self.candidate_head:
+            lines.append(f"  candidate {self.candidate_head} awaiting lens verdicts")
+        if self.refused:
+            lines.append(f"{CAP_REACHED}. Obtain an operator override before another panel.")
+        return "\n".join(lines)
+
+
+def _last_posted_head(records: dict[str, list]) -> str:
+    ordered, _ = order_lens_records(rec for recs in records.values() for rec in recs)
+    heads = [(getattr(rec, "head", "") or "").lower() for rec in ordered]
+    heads = [head for head in heads if head]
+    return heads[-1] if heads else ""
+
+
+def dispatched_round_status(records_by_pr: dict[int, dict[str, list]],
+                            pr_order: list[int], current_head: str) -> DispatchRoundStatus:
+    """Review rounds for a PR and the PRs whose rounds it inherits.
+
+    ``pr_order`` runs from the oldest inherited PR to the current one; the caller
+    follows every replacement link. Each PR counts its own episodes the way
+    ``round_status`` does, so the same history gives the same number here and
+    there. Only posted verdicts count: a panel that was dispatched but never
+    posted one is not a round. The unreviewed current head is a candidate round,
+    so approval refuses round four. An order that cannot be established fails
+    closed.
+    """
+    current = current_head.lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", current):
+        raise ValueError("current review head is malformed")
+    heads: list[str] = []
+    posted_heads: set[str] = set()
+    per_pr: list[tuple[int, int]] = []
+    for position, number in enumerate(pr_order):
+        records = records_by_pr.get(number, {})
+        for recs in records.values():
+            for record in recs:
+                head = (getattr(record, "head", "") or "").lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", head):
+                    raise ValueError(f"review head is malformed for PR #{number}")
+                posted_heads.add(head)
+                if head not in heads:
+                    heads.append(head)
+        is_current = position == len(pr_order) - 1
+        if is_current:
+            status = round_status(records, current)
+        else:
+            last = _last_posted_head(records)
+            status = round_status(records, last) if last else None
+        # The current PR's unknown order is reported and overridable by the caller
+        # through its own round_status; an inherited PR's cannot be, so it refuses.
+        if status is not None and status.indeterminate_head and not is_current:
+            raise ValueError(f"review order of PR #{number} cannot be established")
+        per_pr.append((number, status.round_number if status is not None and
+                       (status.rounds or is_current) else 0))
+    candidate = current not in heads
+    if candidate:
+        heads.append(current)
+    return DispatchRoundStatus(tuple(heads), sum(count for _, count in per_pr),
+                               candidate_head=current if current not in posted_heads else "",
+                               per_pr=tuple(per_pr))
 
 
 def _verdict_time(value: object, now: datetime) -> datetime | None:
@@ -98,7 +208,7 @@ class RoundStatus:
         elif self.capped:
             lines.append(
                 f"{CAP_REACHED}. Current head would be round {self.round_number}; "
-                "split the unit, cut its scope, or obtain an operator override."
+                "obtain an operator override."
             )
         return "\n".join(lines)
 
