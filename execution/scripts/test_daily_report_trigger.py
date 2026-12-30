@@ -15,6 +15,11 @@ from execution.scripts import daily_report_trigger as trigger
 NOW = datetime(2026, 12, 28, 7, 0, tzinfo=ZoneInfo("Europe/Madrid"))
 
 
+def _delivers(_argv, *, env, **_kwargs):
+    Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]).touch()
+    return SimpleNamespace(returncode=0)
+
+
 def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     calls = []
     env = {"ATELES_DAILY_REPORT_COMMAND": "python3 report.py",
@@ -55,10 +60,13 @@ def test_marker_kind_decides_delivery(tmp_path, marker_kind, accepted):
             marker.mkdir()
         return SimpleNamespace(returncode=0)
 
-    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True,
-                           end_clock=lambda: NOW) is True
+    notices = []
+    assert trigger.trigger(env, NOW, run, lambda *args, **_kwargs: notices.append(args[0]) or True,
+                           end_clock=lambda: NOW) is accepted
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
     assert record["delivered"] is accepted
+    assert len(notices) == (0 if accepted else 1)
+    assert accepted or "ended with exit code 0; no delivery marker was found" in notices[0]
 
 
 @pytest.mark.parametrize("when", ["after_return", "during_end_clock"])
@@ -75,7 +83,7 @@ def test_marker_written_after_the_look_is_not_delivery(tmp_path, when):
             markers[0].touch()
         return NOW
 
-    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=end_clock)
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=end_clock) is False
     if when == "after_return":
         markers[0].touch()
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
@@ -91,7 +99,7 @@ def test_preexisting_daily_marker_is_not_delivery(tmp_path):
         received.append(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
         return SimpleNamespace(returncode=0)
 
-    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW)
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW) is False
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
     assert record["delivery_marker"] == received[0]
     assert received[0] != str(tmp_path / "delivery-2026-12-28.marker")
@@ -133,7 +141,7 @@ def test_each_run_gets_its_own_marker_path(tmp_path):
         initial = json.loads((marker.parent / f"run-{marker.name[9:19]}.json").read_text())
         assert initial["delivery_marker"] == str(marker)
         assert initial["delivered"] is None
-        return SimpleNamespace(returncode=0)
+        return _delivers(_argv, env=env)
 
     for day, folder in [(NOW, tmp_path / "first"),
                         (NOW + timedelta(days=1), tmp_path / "first"),
@@ -147,21 +155,39 @@ def test_each_run_gets_its_own_marker_path(tmp_path):
     assert len(set(paths)) == len(paths)
 
 
-@pytest.mark.parametrize("failure, code", [("exit", 3), ("timeout", 124), ("start", 127)])
-def test_failed_command_with_marker_keeps_its_exit_code(tmp_path, failure, code):
+@pytest.mark.parametrize("marker", [True, False])
+@pytest.mark.parametrize("failure, code, text", [
+    ("exit", 3, "the command ended with exit code 3"),
+    ("timeout", 124, "the command was stopped after 480 seconds"),
+    ("start", 127, "the command did not start"),
+    ("argument", 127, "the command did not start"),
+])
+def test_failed_command_keeps_its_exit_code_and_alerts_once(tmp_path, failure, code, text, marker):
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
 
     def run(_argv, *, env, **_kwargs):
-        Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]).touch()
+        if marker:
+            Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]).touch()
+        if failure == "argument":
+            raise ValueError("embedded null byte")
         if failure == "timeout":
             raise subprocess.TimeoutExpired("report", trigger.TIMEOUT_SECONDS)
         if failure == "start":
             raise OSError("cannot start")
         return SimpleNamespace(returncode=3)
 
-    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW) is False
-    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
-    assert record["delivered"] is True and record["exit_code"] == code
+    notices = []
+
+    def notify(message, **kwargs):
+        record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+        assert record["delivered"] is marker and record["exit_code"] == code and record["ended_at"]
+        notices.append((message, kwargs["dedupe_key"]))
+        return True
+
+    assert trigger.trigger(env, NOW, run, notify, end_clock=lambda: NOW) is False
+    delivery = "the delivery marker is there" if marker else "no delivery marker was found"
+    assert len(notices) == 1 and f"Daily report failed: {text}; {delivery}." in notices[0][0]
+    assert notices[0][1] == "daily-report:trigger:2026-12-28"
 
 
 def test_missing_command_refuses_and_alerts(tmp_path):
@@ -190,7 +216,7 @@ def test_timeout_leaves_completed_failure_record(tmp_path):
 def test_repeat_run_does_not_repeat_command(tmp_path):
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
     calls = []
-    run = lambda *_args, **_kwargs: calls.append(1) or SimpleNamespace(returncode=0)
+    run = lambda *args, **kwargs: calls.append(1) or _delivers(*args, **kwargs)
     assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True) is True
     assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True) is False
     assert calls == [1]
@@ -237,7 +263,7 @@ def test_completion_replaces_leftover_temporary_without_writing_through_it(tmp_p
         temporary.symlink_to(target)
     else:
         os.link(target, temporary)
-    assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+    assert trigger.trigger(env, NOW, _delivers,
                            lambda *_args, **_kwargs: pytest.fail("unexpected alert"), end_clock=lambda: NOW)
     record_path = tmp_path / "run-2026-12-28.json"
     assert record_path.is_file() and not record_path.is_symlink()
@@ -274,6 +300,14 @@ def test_trigger_unconfirmed_alert_raises(tmp_path):
                         lambda *_args, **_kwargs: False)
 
 
+def test_unconfirmed_alert_on_failed_run_raises_and_keeps_the_record(tmp_path):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    with pytest.raises(RuntimeError, match="alert not confirmed"):
+        trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=3),
+                        lambda *_args, **_kwargs: False, end_clock=lambda: NOW)
+    assert json.loads((tmp_path / "run-2026-12-28.json").read_text())["exit_code"] == 3
+
+
 @pytest.mark.parametrize("state", ["state", "./state", "../state"])
 def test_relative_state_folder_refused_before_io(state, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
@@ -290,7 +324,7 @@ def test_relative_state_folder_refused_before_io(state, monkeypatch, tmp_path):
 def test_home_state_folder_expands_to_absolute(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     env = {"ATELES_DAILY_REPORT_STATE_DIR": "~/state", "ATELES_DAILY_REPORT_COMMAND": "report"}
-    assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+    assert trigger.trigger(env, NOW, _delivers,
                            lambda *_args, **_kwargs: pytest.fail("unexpected alert"), end_clock=lambda: NOW) is True
     assert (tmp_path / "state/run-2026-12-28.json").is_file()
 
@@ -331,7 +365,7 @@ def test_folder_above_that_others_can_change_is_refused(tmp_path, mode, accepted
     above.chmod(mode)
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(above / "state")}
     if accepted:
-        assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+        assert trigger.trigger(env, NOW, _delivers,
                                lambda *_args, **_kwargs: pytest.fail("unexpected alert"), end_clock=lambda: NOW)
         assert (above / "state").stat().st_mode & 0o777 == 0o700
     else:

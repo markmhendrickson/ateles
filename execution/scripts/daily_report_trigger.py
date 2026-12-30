@@ -10,6 +10,9 @@ belongs to the same run, and that is accepted. Nothing written later counts.
 
 The record's `delivered` is true (marker there), false (looked, no marker file)
 or null (unknown: not looked yet, or the marker could not be inspected).
+
+Every run that does not end with exit code 0 and a delivery alerts, after its
+record is written, and makes this script end with an error.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ from execution.scripts.daily_report_state import (  # noqa: E402
 MADRID = ZoneInfo("Europe/Madrid")
 COMMAND_SETTING = "ATELES_DAILY_REPORT_COMMAND"
 TIMEOUT_SECONDS = 480
+DELIVERY = {True: "the delivery marker is there", False: "no delivery marker was found",
+            None: "delivery is unknown, the marker could not be inspected"}
 
 
 def _delivered(marker: Path) -> bool | None:
@@ -103,10 +108,13 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
     try:
         result = run_command(argv, env=process_env, timeout=TIMEOUT_SECONDS, check=False)
         exit_code = result.returncode
+        ending = f"the command ended with exit code {exit_code}"
     except subprocess.TimeoutExpired:
         exit_code = 124
-    except OSError:
+        ending = f"the command was stopped after {TIMEOUT_SECONDS} seconds"
+    except (OSError, ValueError):
         exit_code = 127
+        ending = "the command did not start"
     # The one look of the delivery contract (see the head of this file).
     record["delivered"] = _delivered(marker)
     record["ended_at"] = (end_clock() if end_clock else datetime.now(MADRID)).isoformat()
@@ -122,10 +130,10 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
     except (OSError, RuntimeError, ValueError):
         _alert(notify, day, "Daily report completion record could not be written", environ)
         return False
-    if record["delivered"] is None:
-        _alert(notify, day, "Daily report delivery is unknown: the delivery marker could not be inspected", environ)
-        return False
-    return exit_code == 0
+    if exit_code == 0 and record["delivered"] is True:
+        return True
+    _alert(notify, day, f"Daily report failed: {ending}; {DELIVERY[record['delivered']]}", environ)
+    return False
 
 
 def main() -> int:
