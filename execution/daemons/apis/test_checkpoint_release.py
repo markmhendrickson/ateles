@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import importlib.util
 import json
+import logging
 import plistlib
 import sys
 import types
@@ -98,6 +99,90 @@ class _Notifier:
 
     def clear_dedupe(self, key):
         pass
+
+
+@pytest.mark.asyncio
+async def test_startup_replays_approved_checkpoint_once(
+    monkeypatch, release_store, caplog
+):
+    records, brief_id, task_id = release_store
+    records[brief_id]["snapshot"]["status"] = "approved"
+    queries = []
+
+    def query(entity_type, *, snapshot_filters, limit, strict):
+        queries.append((entity_type, snapshot_filters, limit, strict))
+        return [records[brief_id]]
+
+    monkeypatch.setattr(apis, "query_all_entities", query)
+    notifier = _Notifier()
+    caplog.set_level(logging.INFO)
+
+    first = await apis.replay_approved_checkpoints_startup(notifier)
+    second = await apis.replay_approved_checkpoints_startup(notifier)
+
+    assert first == (1, 1)
+    assert second == (0, 0)
+    assert records[task_id]["snapshot"]["status"] == "routed"
+    assert records[brief_id]["snapshot"]["resolved_dispatched"] is True
+    assert len(queries) == 2
+    assert queries[0] == (
+        CHECKPOINT_TYPE,
+        {"status": {"op": "eq", "value": "approved"}},
+        apis.APPROVED_CHECKPOINT_STARTUP_CAP,
+        True,
+    )
+    assert "approved-but-undispatched checkpoints found=1 dispatched=1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_release_changed_task(monkeypatch, release_store):
+    records, brief_id, task_id = release_store
+    records[brief_id]["snapshot"]["status"] = "approved"
+    records[task_id]["snapshot"]["body"] = "Changed after approval"
+    monkeypatch.setattr(
+        apis, "query_all_entities", lambda *args, **kwargs: [records[brief_id]]
+    )
+    dispatches = []
+
+    async def dispatch(*args, **kwargs):
+        dispatches.append((args, kwargs))
+
+    monkeypatch.setattr(apis, "dispatch_task", dispatch)
+
+    assert await apis.replay_approved_checkpoints_startup(_Notifier()) == (1, 0)
+    assert dispatches == []
+    assert records[task_id]["snapshot"]["status"] == "awaiting_approval"
+    assert records[brief_id]["snapshot"]["status"] == "approved_requires_fresh_approval"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["blocked", "done"])
+async def test_startup_skips_tasks_outside_approval_hold(
+    status, monkeypatch, release_store
+):
+    records, brief_id, task_id = release_store
+    records[brief_id]["snapshot"]["status"] = "approved"
+    records[task_id]["snapshot"]["status"] = status
+    monkeypatch.setattr(
+        apis, "query_all_entities", lambda *args, **kwargs: [records[brief_id]]
+    )
+
+    assert await apis.replay_approved_checkpoints_startup(_Notifier()) == (0, 0)
+    assert records[brief_id]["snapshot"]["resolved_dispatched"] is False
+
+
+@pytest.mark.asyncio
+async def test_startup_unknown_checkpoint_list_dispatches_nothing(
+    monkeypatch, release_store, caplog
+):
+    records, brief_id, task_id = release_store
+    records[brief_id]["snapshot"]["status"] = "approved"
+    monkeypatch.setattr(apis, "query_all_entities", lambda *args, **kwargs: None)
+
+    assert await apis.replay_approved_checkpoints_startup(_Notifier()) is None
+    assert records[task_id]["snapshot"]["status"] == "awaiting_approval"
+    assert records[brief_id]["snapshot"]["resolved_dispatched"] is False
+    assert "found=unknown dispatched=0" in caplog.text
 
 
 async def _resolve(

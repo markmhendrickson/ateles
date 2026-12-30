@@ -7624,6 +7624,85 @@ def _decision_consistent_with_approval(
 
 # Per-process claim guard: one lock per checkpoint_brief entity id.
 _checkpoint_locks: dict[str, asyncio.Lock] = {}
+APPROVED_CHECKPOINT_STARTUP_CAP = 100
+
+
+async def replay_approved_checkpoints_startup(
+    notifier: Notifier,
+) -> tuple[int, int] | None:
+    """Replay one bounded page of approved releases missed while SSE was down."""
+    try:
+        checkpoints = await asyncio.to_thread(
+            query_all_entities,
+            "checkpoint_brief",
+            snapshot_filters={"status": {"op": "eq", "value": "approved"}},
+            limit=APPROVED_CHECKPOINT_STARTUP_CAP,
+            strict=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — keep SSE available on read failure
+        log.error(
+            "[%s] approved checkpoint startup scan failed: %s",
+            DAEMON_NAME,
+            type(exc).__name__,
+        )
+        checkpoints = None
+    if checkpoints is None:
+        log.error(
+            "[%s] approved-but-undispatched checkpoints found=unknown dispatched=0 scanned=unknown cap=%d",
+            DAEMON_NAME,
+            APPROVED_CHECKPOINT_STARTUP_CAP,
+        )
+        return None
+
+    found = dispatched = 0
+    for checkpoint in checkpoints:
+        snapshot = _record_snapshot(checkpoint)
+        if snapshot is None or read_checkpoint_resolution(snapshot) != "approved":
+            continue
+        if checkpoint_already_dispatched(snapshot):
+            continue
+        task_id = snapshot.get("task_entity_id")
+        if not isinstance(task_id, str) or not task_id:
+            continue
+        try:
+            task = await asyncio.to_thread(fetch_task_snapshot, task_id)
+        except Exception as exc:  # noqa: BLE001 — an unreadable task stays held
+            log.warning(
+                "[%s] approved checkpoint %s task read failed: %s",
+                DAEMON_NAME,
+                checkpoint["entity_id"],
+                type(exc).__name__,
+            )
+            continue
+        if (
+            task is None
+            or normalize_status(task.get("status"))
+            != TaskStatus.AWAITING_APPROVAL.value
+        ):
+            continue
+        found += 1
+        try:
+            if await handle_checkpoint_brief(
+                checkpoint["entity_id"], snapshot, notifier, detach_after_accept=True
+            ):
+                dispatched += 1
+        except Exception as exc:  # noqa: BLE001 — continue to the next independent release
+            log.exception(
+                "[%s] approved checkpoint %s replay failed: %s",
+                DAEMON_NAME,
+                checkpoint["entity_id"],
+                type(exc).__name__,
+            )
+    log.info(
+        "[%s] approved-but-undispatched checkpoints found=%d dispatched=%d scanned=%d cap=%d at_cap=%s",
+        DAEMON_NAME,
+        found,
+        dispatched,
+        len(checkpoints),
+        APPROVED_CHECKPOINT_STARTUP_CAP,
+        len(checkpoints) == APPROVED_CHECKPOINT_STARTUP_CAP,
+    )
+    return found, dispatched
 
 
 async def handle_checkpoint_brief(
@@ -8740,6 +8819,7 @@ async def main() -> None:
     # One bounded settlement before the event loop accepts new work. This is
     # read/write housekeeping, so it also runs when catch-up is off.
     await settle_orphaned_fly_startup()
+    await replay_approved_checkpoints_startup(notifier)
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),
