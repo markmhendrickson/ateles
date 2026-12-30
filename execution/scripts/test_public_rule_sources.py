@@ -231,8 +231,20 @@ class RuleSourcesWorkflowPostureTest(unittest.TestCase):
 
     def test_pytest_summary_rejects_non_success_need(self) -> None:
         workflow = _load(ATELES_TESTS_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIn("pytest", workflow["jobs"])
         summary = workflow["jobs"]["pytest"]
+        self.assertEqual(summary.get("name", "pytest"), "pytest")
+        self.assertEqual(summary.get("if"), "always()")
         needs = summary["needs"]
+        self.assertEqual(
+            set(needs),
+            {
+                "pytest-apis",
+                "pytest-evals-scripts",
+                "pytest-package-and-daemons",
+                "mcp-server-tests",
+            },
+        )
         step = next(
             step
             for step in summary["steps"]
