@@ -189,6 +189,16 @@ def test_failed_command_keeps_its_exit_code_and_alerts_once(tmp_path, failure, c
     assert notices[0][1] == "daily-report:trigger:2026-12-28"
 
 
+@pytest.mark.parametrize("command, reason", [
+    ("", "is missing"), ("  \t\n ", "is missing"),
+    ('report "open', "is invalid"), ("report 'open", "is invalid"), ("report \\", "is invalid"),
+])
+def test_command_that_cannot_be_read_starts_nothing_and_keeps_the_day_open(tmp_path, command, reason):
+    env = {"ATELES_DAILY_REPORT_COMMAND": command, "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    assert f"ATELES_DAILY_REPORT_COMMAND {reason}" in _refused(env)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_missing_command_refuses_and_alerts(tmp_path):
     notices = []
     env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
@@ -385,3 +395,47 @@ def test_record_changed_during_the_run_alerts_and_is_not_overwritten(tmp_path):
     assert trigger.trigger(env, NOW, run, lambda *args, **_kwargs: notices.append(args[0]) or True) is False
     assert len(notices) == 1 and "completion record could not be written" in notices[0]
     assert record.read_text() == "{}"
+
+
+# The entry point
+
+
+def _run_main(monkeypatch, tmp_path, run, transport=True):
+    """Run main() with a stand-in for the notifier. Returns its exit code and the alerts."""
+    import lib.notify
+
+    alerts = []
+
+    class Notifier:
+        def has_transport(self):
+            return transport
+
+        def send(self, message, **kwargs):
+            alerts.append((message, kwargs))
+            return True
+
+    monkeypatch.setattr(lib.notify, "Notifier", Notifier)
+    monkeypatch.setattr(trigger.subprocess, "run", run)
+    monkeypatch.setenv("ATELES_DAILY_REPORT_COMMAND", "report")
+    monkeypatch.setenv("ATELES_DAILY_REPORT_STATE_DIR", str(tmp_path))
+    return trigger.main(), alerts
+
+
+def test_main_without_alert_transport_refuses_before_command(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError, match="alert transport unavailable"):
+        _run_main(monkeypatch, tmp_path, lambda *_args, **_kwargs: pytest.fail("command ran"), transport=False)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("code, marker, status", [(0, True, 0), (3, True, 1), (0, False, 1)])
+def test_main_maps_trigger_result_to_exit_status(monkeypatch, tmp_path, code, marker, status):
+    def run(argv, *, env, **_kwargs):
+        assert argv == ["report"]
+        if marker:
+            _delivers(argv, env=env)
+        return SimpleNamespace(returncode=code)
+
+    result, alerts = _run_main(monkeypatch, tmp_path, run)
+    assert result == status and len(alerts) == status
+    record = json.loads(next(tmp_path.glob("run-*.json")).read_text())
+    assert record["exit_code"] == code and record["delivered"] is marker
