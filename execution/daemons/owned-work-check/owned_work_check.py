@@ -131,7 +131,10 @@ def _claim_evidence(task_id: str, base: str, bearer: str, now: float) -> dict:
             if not isinstance(finding_id, str):
                 raise ValueError('finding id unreadable')
             finding = _record_get(finding_id, base, bearer)
-            if finding.get('entity_type') != 'finding':
+            if (not isinstance(finding, dict) or not isinstance(finding.get('entity_type'), str)
+                    or not finding['entity_type'].strip()):
+                raise ValueError('referenced record unreadable')
+            if finding['entity_type'] != 'finding':
                 continue
             fields = finding.get('snapshot')
             if isinstance(fields, dict) and 'snapshot' in fields:
@@ -201,6 +204,11 @@ def read_tasks(owner: str, base: str, bearer: str) -> list[dict]:
                 break
         for row in rows:
             fields = gate._fields(row, owner, None)
+            admission = fields.get('admission_class')
+            if admission not in ('workflow_entering', 'aggregate_parent'):
+                raise ValueError('admission class unknown')
+            if admission == 'aggregate_parent':
+                continue
             if fields.get('status') not in TERMINAL_STATUSES:
                 fields['open_checkpoint'] = _checkpoint_open(row['entity_id'], base, bearer)
                 fields['claim_evidence'] = _claim_evidence(row['entity_id'], base, bearer, time.time())
@@ -240,14 +248,17 @@ def cloud_job_live(owner: str, now: float, task_ids: set[str]) -> bool | None:
                or not math.isfinite(float(entry['deadline']))
                or not isinstance(entry.get('task_id'), str) for entry in entries.values()):
             return None
-        # Reuse the script's live definition, including its settlement grace.
-        if fly_jobs.count_in_flight(path, now) == 0:
-            return False
         live_entries = [entry for entry in entries.values() if fly_jobs._live(entry, now)]
+        unknown_owner = False
         for entry in live_entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get('task_id'), str):
-                return None
-        return any(entry['task_id'] in task_ids for entry in live_entries)
+            if entry['task_id'] in task_ids or canonical_assignee(entry.get('owner')) == canonical_assignee(owner):
+                return True
+            task_owner = entry.get('task_owner')
+            if not isinstance(task_owner, str) or canonical_assignee(task_owner) is None:
+                unknown_owner = True
+            elif canonical_assignee(task_owner) == canonical_assignee(owner):
+                return True
+        return None if unknown_owner else False
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
 

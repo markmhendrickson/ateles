@@ -10,6 +10,7 @@ spec = importlib.util.spec_from_file_location('owned_work_check', Path(__file__)
 check = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = check
 spec.loader.exec_module(check)
+REAL_READ_TASKS = check.read_tasks
 
 NOW = 1_800_000_000.0
 
@@ -137,6 +138,27 @@ def test_task_and_checkpoint_reads_are_bounded_and_validate_rows(monkeypatch):
     assert seen[0]['limit'] <= 100
 
 
+def test_aggregate_parent_does_not_hide_movable_sibling(tmp_path, monkeypatch):
+    state = world(tmp_path, monkeypatch, tasks=[])
+    parent = task(admission_class='aggregate_parent')
+    sibling = task()
+    sibling['entity_id'] = 'ent_bbbbbbbbbbbbbbbbbbbbbbbb'
+    monkeypatch.setattr(check.gate, '_query', lambda *_: ([parent, sibling], 2))
+    monkeypatch.setattr(check, '_checkpoint_open', lambda *_: False)
+
+    def claim(task_id, *_):
+        if task_id == parent['entity_id']:
+            raise ValueError('workflow batch unknown')
+        return {'held_lease': False, 'assembly_exclusion': False}
+
+    monkeypatch.setattr(check, '_claim_evidence', claim)
+    monkeypatch.setattr(check, 'read_tasks', REAL_READ_TASKS)
+    row = finding(state)
+    assert row['task_state'] == 'known'
+    assert row['top_task_ids'] == [sibling['entity_id']]
+    assert row['would_wake'] is True
+
+
 def test_fly_ledger_liveness_is_scoped_to_owner_tasks(tmp_path, monkeypatch):
     ledger = tmp_path / 'ledger.json'
     task_id = task()['entity_id']
@@ -145,9 +167,34 @@ def test_fly_ledger_liveness_is_scoped_to_owner_tasks(tmp_path, monkeypatch):
     }}}))
     monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
     assert check.cloud_job_live('Payments lead session', NOW, {task_id}) is True
-    assert check.cloud_job_live('Other lead session', NOW, {'ent_bbbbbbbbbbbbbbbbbbbbbbbb'}) is False
+    assert check.cloud_job_live('Other lead session', NOW, {'ent_bbbbbbbbbbbbbbbbbbbbbbbb'}) is None
     ledger.write_text(json.dumps({'in_flight': {'run': {'deadline': NOW + 100}}}))
     assert check.cloud_job_live('Payments lead session', NOW, {task_id}) is None
+
+
+def test_live_owner_job_outside_task_query_does_not_wake(tmp_path, monkeypatch):
+    actual_check = check.cloud_job_live
+    state = world(tmp_path, monkeypatch, tasks=[task()])
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text(json.dumps({'in_flight': {'run': {
+        'owner': 'Payments lead session', 'task_id': 'ent_bbbbbbbbbbbbbbbbbbbbbbbb',
+        'deadline': NOW + 100,
+    }}}))
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
+    monkeypatch.setattr(check, 'cloud_job_live', actual_check)
+    row = finding(state)
+    assert row['cloud_job_live'] is True
+    assert row['would_wake'] is False
+
+
+def test_live_job_without_owner_match_keeps_wake_unknown(tmp_path, monkeypatch):
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text(json.dumps({'in_flight': {'run': {
+        'owner': 'runner-instance', 'task_id': 'ent_bbbbbbbbbbbbbbbbbbbbbbbb',
+        'deadline': NOW + 100,
+    }}}))
+    monkeypatch.setattr(check.fly_jobs, 'ledger_path', lambda: ledger)
+    assert check.cloud_job_live('Payments lead session', NOW, {task()['entity_id']}) is None
 
 
 def test_aggregate_parent_never_wakes(tmp_path, monkeypatch):
@@ -272,6 +319,29 @@ def test_claim_evidence_positive_when_graph_has_no_holds(monkeypatch):
     assert check._claim_evidence(task_id, 'https://example.test', 'opaque', NOW) == {
         'held_lease': False, 'assembly_exclusion': False,
     }
+
+
+def test_unreadable_referenced_evidence_keeps_wake_unknown(tmp_path, monkeypatch):
+    state = world(tmp_path, monkeypatch, tasks=[])
+    candidate = task()
+    batch_id = 'ent_bbbbbbbbbbbbbbbbbbbbbbbb'
+    finding_id = 'ent_cccccccccccccccccccccccc'
+    monkeypatch.setattr(check.gate, '_query', lambda *_: ([candidate], 1))
+    monkeypatch.setattr(check, '_checkpoint_open', lambda *_: False)
+    monkeypatch.setattr(check, '_relationships', lambda entity_id, *_: {
+        candidate['entity_id']: [{'relationship_type': 'ADDRESSED_BY',
+                                  'source_entity_id': candidate['entity_id'],
+                                  'target_entity_id': batch_id}],
+        batch_id: [{'relationship_type': 'REFERS_TO', 'source_entity_id': finding_id,
+                    'target_entity_id': batch_id}],
+    }[entity_id])
+    monkeypatch.setattr(check, '_record_get', lambda *_: {'snapshot': {
+        'kind': 'hold', 'step_name': 'classify',
+    }})
+    monkeypatch.setattr(check, 'read_tasks', REAL_READ_TASKS)
+    row = finding(state)
+    assert row['task_state'] == 'unknown'
+    assert row['would_wake'] is False
 
 
 def test_partial_relationship_read_is_unknown(monkeypatch):
