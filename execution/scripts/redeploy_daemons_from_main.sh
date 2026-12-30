@@ -120,6 +120,27 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   exit 0
 fi
 
+# Refuse a divergent checkout before using the path scope. Both the fast path
+# and the restart path require a true fast-forward.
+if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
+  log "ERROR: deploy HEAD has diverged from origin/$BRANCH (not a fast-forward). Aborting; needs manual reconcile."
+  exit 1
+fi
+
+# A scope read or classification failure keeps the normal restart path. The
+# helper reads git's NUL-delimited name/status output, including rename pairs.
+SCOPE="$(python3 "$SCRIPT_DIR/deploy_scope.py" --git-diff "$LOCAL" "$REMOTE")" || SCOPE="restart"
+if [ "$SCOPE" = "no_restart" ]; then
+  if ! git merge --ff-only "origin/$BRANCH" --quiet; then
+    log "ERROR: fast-forward merge failed"
+    exit 1
+  fi
+  FF_DONE=1
+  RESTARTS_DONE=1
+  log "no daemon-loaded paths changed; checkout updated, no restart, no drain"
+  exit 0
+fi
+
 # Defer while a Fly job is in flight. Apis awaits each Fly job it starts, so a
 # restart below would orphan the job (nothing left to read its result; the task
 # stays `executing`). The helper takes the Fly runner's own admission lock
@@ -176,14 +197,6 @@ case "$HOLDER_REPLY" in
     HOLDER_FAIL_OPEN=1
     release_admission ;;
 esac
-
-# Refuse to deploy if HEAD has diverged from origin/main (not a fast-forward).
-# The deploy checkout must only ever fast-forward; a divergence means someone
-# committed here and a human must reconcile.
-if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
-  log "ERROR: deploy HEAD has diverged from origin/$BRANCH (not a fast-forward). Aborting; needs manual reconcile."
-  exit 1
-fi
 
 # Detect whether the dependency pin changed across this update (so we only
 # reinstall when needed).

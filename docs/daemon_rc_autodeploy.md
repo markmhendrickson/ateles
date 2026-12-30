@@ -14,7 +14,8 @@ This mirrors Neotoma's `~/neotoma-rc-src` + `com.neotoma.rc-autodeploy` pattern.
 |---|---|---|
 | Deploy checkout | `~/ateles-rc-src` | Clean clone pinned to `origin/main`; the only tree the daemons run from. |
 | Daemon venv | `~/ateles-rc-src/.venv` | Provisioned from `execution/scripts/daemon-requirements.txt`. |
-| Redeploy script | `execution/scripts/redeploy_daemons_from_main.sh` | Fast-forwards the deploy checkout to `origin/main`, refreshes the venv when deps change, hard-restarts the three daemons. |
+| Redeploy script | `execution/scripts/redeploy_daemons_from_main.sh` | Fast-forwards the deploy checkout to `origin/main`; restarts daemons only when changed paths may affect them. |
+| Scope classifier | `execution/scripts/deploy_scope.py` | Classifies changed paths conservatively; `--pr-files` reads one path per line for pre-merge checks. |
 | Autodeploy agent | `com.ateles.rc-autodeploy` | Runs the redeploy script every 120s. |
 | Installer | `execution/scripts/install_rc_autodeploy.sh` | Provisions the checkout, venv, and autodeploy agent. |
 
@@ -24,16 +25,25 @@ This mirrors Neotoma's `~/neotoma-rc-src` + `com.neotoma.rc-autodeploy` pattern.
 merge to main ──> (≤120s) com.ateles.rc-autodeploy fires
   ──> redeploy_daemons_from_main.sh
         ├─ git fetch origin main; exit if already current
-        ├─ defer and mark a pending drain while a Fly job is in flight
         ├─ abort if deploy HEAD diverged (non-ff)
-        ├─ git merge --ff-only origin/main
-        ├─ refresh .venv iff daemon-requirements.txt changed
-        └─ launchctl kickstart -k each daemon  (fresh module import)
+        ├─ classify NUL-delimited git diff paths
+        ├─ unloaded paths only: git merge --ff-only; no drain or restart
+        └─ other/unknown paths: defer and mark a drain while a Fly job runs,
+           then merge, refresh .venv if requirements changed, and restart daemons
 ```
 
 The redeploy script is idempotent (no-ops when already at `origin/main`),
 single-flighted via an atomic lockdir, and fail-soft (daemons stay on the prior
 build on any error).
+
+The no-restart path applies only when every changed path is in the classifier's
+explicit unloaded-path allowlist, such as documentation, test files, or
+`lib/workflow_engine/`. A mixed change, an unreadable or malformed diff, or an
+unknown path follows the existing restart and Fly drain path. The no-restart
+path fast-forwards the checkout even when a Fly job is in flight, without
+writing a drain marker or restarting a daemon. The pre-merge CLI uses the same
+classifier: `python3 execution/scripts/deploy_scope.py --pr-files` reads one
+changed path per line from standard input and prints `restart` or `no_restart`.
 
 **Deferral while a Fly job runs.** Apis awaits every Fly job it starts, so a hard
 restart would orphan the job and leave its task `executing`. Before fast-forwarding,
