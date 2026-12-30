@@ -123,12 +123,12 @@ The audit identified a software-delivery organization expressed as agents and da
 
 | Function | Where it lives |
 | --- | --- |
-| Code implementation from issues | `cicada` skill; dispatched by `formica`/`neotoma-agent` daemons |
+| Code implementation from issues | `cicada` skill; dispatched by `apis`/`neotoma-agent` daemons |
 | PR review & stewardship | `vanellus`, `lanius` skills; `loxia_review.py` + `loxia-pr-review.yml` GHA |
 | QA / release-readiness | `phoenicurus` skill; `phoenicurus-release` daemon |
 | Autonomous releases | `struthio` skill; `create-release` / `publish` skills |
 | Product management & architecture | `pavo`, `waxwing` skills |
-| Issue/PR triage off webhooks | `formica`, `neotoma-agent` daemons; `apis` GitHub gateway |
+| Issue/PR triage off webhooks | `apis` GitHub gateway and dispatcher; `neotoma-agent` daemon |
 | Dev-rel & docs quality | `regulus` skill |
 
 The original profile inferred an operator shipping software products, including **Neotoma** and
@@ -156,7 +156,7 @@ exposure. Those are examples of configured domains, not audience qualifications.
 ### 4. Calendar, communications, and personal operations
 
 `gorilla` + `scrape-chatgpt-workout` (workout logging, progression analysis, inactivity nudges);
-`cotinga` (05:00 meeting-prep briefings), `sylvia` + `remember-calendar` (recurring-task ↔ calendar sync),
+`sylvia` + `remember-calendar` (recurring-task ↔ calendar sync),
 `find-technician-slot` (scheduling around workouts); `strix` + `record_meeting` + `tyto` + `piculet`
 (meeting recording and transcription with consent tracking); `turdus` + `email-triage*` + `riparia`
 (email triage, drafting, reply routing); `language` (English / Spanish / Catalan, Barcelona usage).

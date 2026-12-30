@@ -13,6 +13,13 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
+
+def test_retired_daemons_absent_from_live_deploy_lists():
+    redeploy = (REPO / "execution/scripts/redeploy_daemons_from_main.sh").read_text()
+    labels = redeploy.split("DAEMON_LABELS=(", 1)[1].split(")", 1)[0]
+    assert "com.ateles.formica" not in labels
+
+
 PLISTS = [
     REPO / "execution/daemons/cotinga/com.ateles.cotinga.plist",
     REPO / "execution/daemons/cyphorhinus/com.ateles.cyphorhinus.plist",

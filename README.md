@@ -198,9 +198,9 @@ fleet spans the operator's whole surface area, company and life alike:
 
 | Domain | What it covers | Daemons / skills |
 | --- | --- | --- |
-| **Software delivery** | Implement issues, review and steward PRs, QA, cut releases, triage issues/PRs off GitHub webhooks | `cicada`, `vanellus`, `lanius`, `phoenicurus`, `struthio` skills; `formica`, `neotoma-agent`, `phoenicurus-release` daemons; `loxia` PR-review GHA |
+| **Software delivery** | Implement issues, review and steward PRs, QA, cut releases, triage issues/PRs off GitHub webhooks | `cicada`, `vanellus`, `lanius`, `phoenicurus`, `struthio` skills; `apis`, `neotoma-agent`, `phoenicurus-release` daemons; `loxia` PR-review GHA |
 | **Email** | Triage inbox, draft replies, route operator replies back to run threads, daily digests | `turdus`, `riparia` daemons; `email-triage`, `email-triage-auto` skills |
-| **Calendar & scheduling** | 05:00 meeting-prep briefings, recurring-task ↔ calendar sync, slot-finding | `cotinga`, `sylvia` daemons; `remember-calendar`, `find-technician-slot` skills |
+| **Calendar & scheduling** | Recurring-task ↔ calendar sync, slot-finding; scheduled meeting prep is retired | `sylvia` daemon; `remember-calendar`, `find-technician-slot` skills |
 | **Payments & finance** | Calendar-triggered recurring payments in fiat (Wise) and Bitcoin, portfolio/liquidity analysis, expense capture | `monedula` daemon; `fringilla`, `run-scorecard`, `extract-amazon-order`, `quarterly-portfolio-review` skills |
 | **Meetings** | Toggle recording, transcribe (with consent tracking), extract decisions/action items, draft recaps | `strix`, `tyto`, `piculet` daemons; `record_meeting`, `analyze-meeting`, `import-audio` skills |
 | **Health & fitness** | Log workouts, analyze progression, nudge on inactivity | `gorilla` daemon; `gorilla`, `scrape-chatgpt-workout` skills |
@@ -352,7 +352,7 @@ Four tiers, named after bird and animal genera. Agent definitions live in Neotom
 | --- | --- | --- |
 | **T1** | Hosts (a process that owns a channel) | OpenClaw / Claude Code (terminal), launchd (daemon scheduling), aiohttp Telegram Bot API |
 | **T2** | Resident agents (always-on, conversational) | Ateles (primary operator interface), Menura (public-facing representative) |
-| **T3** | Daemons (event-driven or scheduled, persona-light) | Anthus · Apis · Apus · Aquila · Cotinga · Formica · Monedula · Sturnus · Sylvia · Turdus · Tyto · neotoma-agent · … |
+| **T3** | Daemons (event-driven or scheduled, persona-light) | Anthus · Apis · Apus · Aquila · Monedula · Sturnus · Sylvia · Turdus · Tyto · neotoma-agent · … |
 | **T4** | Invocable agents (stateless, one per task) | Cicada · Vanellus · Pavo · Waxwing · Phoenicurus · Fringilla · Gorilla · Picus · Corvus · Hirundo · … |
 
 In the work model, the daemons that touch an external system are **adapters**: they self-trigger, receive no
@@ -364,6 +364,8 @@ Full agent table with tiers, genera, and status: [docs/taxonomy.md](docs/taxonom
 [docs/agents/](docs/agents/).
 
 ## Daemons
+
+Retired Formica and cotinga capabilities and gaps: [retired daemon inventory](docs/retired_daemons.md).
 
 *This section describes the design. What runs today is listed under [What runs today](#what-runs-today).*
 
@@ -378,11 +380,9 @@ state, and where the adapter and the engine are still one process, is
 | **apis** | Task routing, readiness, the action gate, A2A + GitHub gateway | SSE + HTTP |
 | **apus** | Neotoma → git mirror webhook receiver (HMAC-verified) | HTTP |
 | **aquila** | Monthly cofounder/strategy report | launchd (monthly) |
-| **cotinga** | 05:00 meeting-prep briefings (calendar + contacts + research) | launchd (daily) |
-| **formica** | GitHub issue/PR intake for the ateles repo | SSE |
 | **gorilla** | Weekly fitness summaries + inactivity nudges | poll |
 | **monedula** | Daily recurring payments (Wise + Bitcoin), each by design an action through the gate | launchd (daily) |
-| **morning-brief** | 05:30 operator digest in Ateles voice | launchd (daily) |
+| **morning-brief** | Dormant Cotinga-dependent digest consumer | not running |
 | **neotoma-agent** | neotoma-repo automation + task due-date hygiene | SSE |
 | **phoenicurus-release** | Mon–Thu release-candidate preparation | launchd (weekdays) |
 | **piculet** | Voice Memos + meeting-recording import & transcription | poll |

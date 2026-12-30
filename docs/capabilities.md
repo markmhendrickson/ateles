@@ -21,13 +21,13 @@ surface fits together.
 
 ## Scope
 
-Covers all 18 daemons (role, trigger, maturity), the 87-skill catalog by domain, and the external systems
+Covers the daemon catalog (role, trigger, maturity), the 87-skill catalog by domain, and the external systems
 the fleet integrates with. The governance *substrate* that records and gates these actions is covered in
 [architecture.md](architecture.md); per-agent prompts live in [agents/](agents/).
 
 ---
 
-## Daemons (18)
+## Daemons
 
 ### Coordination & dispatch
 
@@ -35,7 +35,6 @@ the fleet integrates with. The governance *substrate* that records and gates the
 | --- | --- | --- | --- |
 | **anthus** | Swarm coordinator. Matches issues/PRs to `workflow_definition`s, opens `participation_record`s, dispatches gate agents, surfaces escalations to the operator. | SSE (task/issue/PR/escalation/grant) | Coordination + escalation complete; full gate orchestration phasing in |
 | **apis** | Universal task dispatcher. Routes tasks to T4 skills by tag, applies the readiness gate (is the task well-specified?) and the execution gate (confidence × blast-radius), runs an A2A + GitHub webhook gateway (`:8742`), and retries stalled tasks. | SSE (task/checkpoint_brief) + HTTP | Core complete; run-thread features (E1/E2) flag-gated |
-| **formica** | Issue/PR triage for the **ateles** repo. On a triage label, dispatches Cicada (issues) or Vanellus (PRs). | SSE | Dispatch complete; full PR automation phasing in |
 | **neotoma-agent** | Same pattern for the **neotoma** repo, plus task due-date hygiene. | SSE | Dispatch works; hygiene flag-gated |
 
 ### Mirror & sync
@@ -48,8 +47,7 @@ the fleet integrates with. The governance *substrate* that records and gates the
 
 | Daemon | What it does | Trigger | Maturity |
 | --- | --- | --- | --- |
-| **cotinga** | 05:00 meeting-prep briefings. Pulls the day's calendar, cross-references attendees against Neotoma contacts, and spawns async deep-prep agents for unknown attendees. | launchd (daily 05:00) | Phase 1 complete; deep-prep fire-and-forget |
-| **morning-brief** | 05:30 digest in the Ateles voice. Waits for Cotinga's briefs, then composes a single operator-facing message. | launchd (daily 05:30) | Depends on Cotinga; fallbacks present |
+| **morning-brief** | Dormant digest consumer of Cotinga briefs; no active producer. | not running | Not a replacement; see [retired daemon inventory](retired_daemons.md). |
 | **aquila** | Monthly cofounder/strategy report. Thin scheduler that spawns the `aquila` skill to interrogate progress against plans, feedback, and meetings. | launchd (monthly) | Scheduler complete; reasoning in skill |
 
 ### Finance

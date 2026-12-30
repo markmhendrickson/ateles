@@ -17,9 +17,9 @@ The canonical, harness-neutral file for every `agent_definition` entity in Neoto
 | columba | T4 | Columba | planned | ✅ | [columba.md](columba.md) |
 | concierge | T4 |  | planned | ✅ | [concierge.md](concierge.md) |
 | corvus | T4 | Corvus | active | ✅ | [corvus.md](corvus.md) |
-| cotinga | T3 | Cotinga cotinga | active | ✅ | [cotinga.md](cotinga.md) |
+| cotinga | T3 | Cotinga cotinga | retired | ✅ | [cotinga.md](cotinga.md) |
 | falco | T4 | Falco | active | ✅ | [falco.md](falco.md) |
-| formica | T3 | Formica | active | ✅ | [formica.md](formica.md) |
+| formica | T3 | Formica | retired | ✅ | [formica.md](formica.md) |
 | fringilla | T4 | Fringilla | planned | ✅ | [fringilla.md](fringilla.md) |
 | gorilla | T4 | Gorilla | planned | ✅ | [gorilla.md](gorilla.md) |
 | hirundo | T4 | Hirundo | planned | ✅ | [hirundo.md](hirundo.md) |

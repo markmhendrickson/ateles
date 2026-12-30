@@ -53,11 +53,6 @@ services:
       - "8741:8741"                              # Neotoma->git mirror webhook
 
   # ── Historical GitHub automation services; current routing: docs/cloud_hosting.md ─
-  formica:
-    <<: *daemon
-    container_name: ateles-formica
-    command: ["python", "execution/daemons/formica/formica.py"]
-
   neotoma-agent:
     <<: *daemon
     container_name: ateles-neotoma-agent
@@ -75,7 +70,7 @@ services:
     command: ["python", "execution/daemons/morning-brief/morning-brief.py"]
 
   # ── DEFERRED to the gws/Google decision (B-thin first) — keep on-device ──────
-  # monedula / sylvia / cotinga read Google Calendar via local `gws`; they move
+  # monedula / sylvia read Google Calendar via local `gws`; they move
   # to the cloud only after the A-svc (Google service account) step. Until then
   # they stay as launchd agents on the operator's device. See README §Google.
 

@@ -34,8 +34,8 @@ Ateles is a Neotoma-canonical personal agent swarm. "Neotoma-canonical" means:
 ├─────────────────────────────────────────────────────┤
 │  T2 Resident: Ateles (operator), Menura (public)       │
 ├─────────────────────────────────────────────────────┤
-│  T3 Daemons: Anthus / Apis / Apus / Formica / Monedula / neotoma-agent │
-│              Strix / Tyto / Turdus / Sylvia / Cotinga / Cyphorhinus / Gorilla / Morning-brief │
+│  T3 Daemons: Anthus / Apis / Apus / Monedula / neotoma-agent │
+│              Strix / Tyto / Turdus / Sylvia / Cyphorhinus / Gorilla / Morning-brief │
 ├─────────────────────────────────────────────────────┤
 │  T4 Invocable: Cicada / Vanellus / Lanius / Cathartes / 20+ domain agents │
 ├─────────────────────────────────────────────────────┤

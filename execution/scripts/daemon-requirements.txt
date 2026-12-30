@@ -1,4 +1,4 @@
-# Runtime dependencies for the Ateles T3 daemons (Apis, Formica, neotoma-agent).
+# Runtime dependencies for the Ateles T3 daemons (Apis, neotoma-agent).
 # Pinned so the RC deploy checkout (~/ateles-rc-src/.venv) provisions
 # deterministically via redeploy_daemons_from_main.sh. Keep in sync with the
 # dev checkout's venv when daemon imports change.

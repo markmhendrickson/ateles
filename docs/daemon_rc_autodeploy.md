@@ -1,6 +1,14 @@
 # Daemon RC auto-deploy ("rolling main = RC")
 
-The Ateles T3 daemons (**Apis**, **Formica**, **neotoma-agent**) must run from a
+## Purpose
+
+Describe the release checkout and automatic restart path for the live daemon roster.
+
+## Scope
+
+Covers the autodeploy script, per-daemon plist requirements and the historical cutover utility.
+
+The Ateles T3 daemons (**Apis**, **neotoma-agent**) must run from a
 clean, stable checkout — never from the development checkout (`~/repos/ateles`),
 whose branch and working tree churn during day-to-day work. Otherwise the
 running swarm silently executes whatever code happens to be checked out for
@@ -14,7 +22,7 @@ This mirrors Neotoma's `~/neotoma-rc-src` + `com.neotoma.rc-autodeploy` pattern.
 |---|---|---|
 | Deploy checkout | `~/ateles-rc-src` | Clean clone pinned to `origin/main`; the only tree the daemons run from. |
 | Daemon venv | `~/ateles-rc-src/.venv` | Provisioned from `execution/scripts/daemon-requirements.txt`. |
-| Redeploy script | `execution/scripts/redeploy_daemons_from_main.sh` | Fast-forwards the deploy checkout to `origin/main`, refreshes the venv when deps change, hard-restarts the three daemons. |
+| Redeploy script | `execution/scripts/redeploy_daemons_from_main.sh` | Fast-forwards the deploy checkout to `origin/main`, refreshes the venv when deps change, hard-restarts the two daemons. |
 | Autodeploy agent | `com.ateles.rc-autodeploy` | Runs the redeploy script every 120s. |
 | Installer | `execution/scripts/install_rc_autodeploy.sh` | Provisions the checkout, venv, and autodeploy agent. |
 
@@ -116,7 +124,7 @@ Accepted limits of a deploy that is ended early:
 
 ## Per-daemon plist requirements
 
-The per-daemon plists (`com.ateles.{apis,formica,neotoma-agent,cotinga,cyphorhinus,piculet,sylvia,phoenicurus-prepare}`) are
+The per-daemon plists (`com.ateles.{apis,neotoma-agent,cyphorhinus,piculet,sylvia,phoenicurus-prepare}`) are
 machine-local (gitignored) and must:
 
 1. Point `ProgramArguments` at `~/ateles-rc-src/.venv/bin/python3` and the
@@ -131,14 +139,15 @@ machine-local (gitignored) and must:
 
 ## Checkout identity enforcement
 
-Deploy-bound daemons (`cotinga`, `cyphorhinus`, `piculet`, `sylvia`,
-`phoenicurus-prepare`) refuse to start unless their git checkout root is the
+The historical cutover utility covers five deployments (`cotinga`, `cyphorhinus`,
+`piculet`, `sylvia`, `phoenicurus-prepare`). Cotinga is retired and the utility
+must not be used to launch it. The remaining deploy-bound daemons refuse to start unless their git checkout root is the
 documented deploy tree. This is **checkout identity** ("right tree?") — distinct
 from **checkout drift** ("current?") in `lib/daemon_runtime/checkout_drift.py`.
 
 Incidents: ateles#339, #361, #412, #515.
 
-Startup enforcement is **fail-closed** for those five daemons. There is no
+Startup enforcement is **fail-closed** for those five code paths. There is no
 production bypass env. Tests may set `ATELES_CHECKOUT_IDENTITY_ROOT` (actual
 root override) or `ATELES_DEPLOY_CHECKOUT` (expected root; default
 `~/ateles-rc-src`).
@@ -176,7 +185,7 @@ Docs: docs/daemon_rc_autodeploy.md
 `execution/scripts/isolate_daemons_to_rc_src.sh --apply` inventories daemon-local
 state in both trees, snapshots hashed rollback copies under
 `~/.config/ateles/daemon-state-backups/`, merges losslessly into the RC tree
-(or refuses), rewrites/reloads **only** the five labels above, then proves a
+(or refuses), rewrites/reloads **only** the five historical labels above, then proves a
 **new PID** and executable/script paths under `~/ateles-rc-src`. Any failure or
 unexpected exception after the state snapshot restores state (including files
 that were absent before reconciliation),
@@ -201,6 +210,6 @@ Credential boundary: the deploy checkout holds **code only**. Secrets stay in
 ```bash
 ~/repos/ateles/execution/scripts/install_rc_autodeploy.sh
 # then repoint the per-daemon plists per "Per-daemon plist requirements" above
-# for the five wrong-tree daemons (or any still on ~/repos/ateles):
+# Historical cutover only: includes retired cotinga; do not use to launch it.
 bash ~/ateles-rc-src/execution/scripts/isolate_daemons_to_rc_src.sh --apply
 ```
