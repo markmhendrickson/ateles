@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
+import stat
 import subprocess
 import sys
 from datetime import datetime
@@ -20,6 +22,13 @@ TIMEOUT_SECONDS = 480
 
 class RelativeStateFolder(ValueError):
     """The configured state folder did not expand to an absolute path."""
+
+
+def _delivered(marker: Path) -> bool:
+    try:
+        return stat.S_ISREG(marker.lstat().st_mode)
+    except OSError:
+        return False
 
 
 def _alert(notify, day: str, message: str, environ) -> None:
@@ -58,12 +67,13 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         if not directory.is_absolute():
             raise RelativeStateFolder
         directory = directory.resolve()
-        marker = directory / f"delivery-{day}.marker"
+        # A path of its own for each run: a marker found there was written for this run.
+        marker = directory / f"delivery-{day}-{secrets.token_hex(8)}.marker"
         record_path = directory / f"run-{day}.json"
         directory.mkdir(parents=True, exist_ok=True)
         record = {"started_at": now.astimezone(MADRID).isoformat(),
                   "ended_at": None, "exit_code": None,
-                  "delivery_marker": str(marker)}
+                  "delivery_marker": str(marker), "delivered": False}
         with record_path.open("x", encoding="utf-8") as handle:
             json.dump(record, handle)
             handle.flush()
@@ -87,6 +97,8 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         exit_code = 124
     except OSError:
         exit_code = 127
+    # Look before the end time is taken: a marker written after the command ended is no evidence.
+    record["delivered"] = _delivered(marker)
     record["ended_at"] = (end_clock() if end_clock else datetime.now(MADRID)).isoformat()
     record["exit_code"] = exit_code
     temporary = record_path.with_suffix(".json.tmp")

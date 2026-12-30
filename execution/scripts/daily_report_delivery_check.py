@@ -19,11 +19,6 @@ class RelativeStateFolder(ValueError):
     """The configured state folder did not expand to an absolute path."""
 
 
-def _unix_ns(value: datetime) -> int:
-    delta = value.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
-
-
 def check(environ, now: datetime, notify) -> bool:
     day = now.astimezone(MADRID).date().isoformat()
     state = environ.get(STATE_SETTING, "").strip()
@@ -37,7 +32,6 @@ def check(environ, now: datetime, notify) -> bool:
                 raise RelativeStateFolder
             directory = directory.resolve()
             record_path = directory / f"run-{day}.json"
-            expected_marker = directory / f"delivery-{day}.marker"
             if not stat.S_ISREG(record_path.lstat().st_mode):
                 failure = "run record is not a regular file"
             else:
@@ -77,20 +71,8 @@ def check(environ, now: datetime, notify) -> bool:
                 failure = "command did not start (exit code 127)"
             elif record["exit_code"] != 0:
                 failure = f"run ended with exit code {record['exit_code']}"
-            elif record.get("delivery_marker") != str(expected_marker):
-                failure = "run record has an invalid delivery marker path"
-            else:
-                try:
-                    marker_stat = expected_marker.lstat()
-                except FileNotFoundError:
-                    failure = "delivery marker is missing"
-                else:
-                    if not stat.S_ISREG(marker_stat.st_mode):
-                        failure = "delivery marker is not a regular file"
-                    elif marker_stat.st_mtime_ns < _unix_ns(started):
-                        failure = "delivery marker is older than the run"
-                    elif marker_stat.st_mtime_ns > _unix_ns(now):
-                        failure = "delivery marker is from the future"
+            elif record.get("delivered") is not True:
+                failure = "run ended without a delivery marker"
         except RelativeStateFolder:
             failure = f"run record unavailable: {STATE_SETTING} is not an absolute path"
         except (OSError, RuntimeError, ValueError, TypeError, OverflowError):

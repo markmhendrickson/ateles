@@ -33,24 +33,6 @@ def test_state_folder_resolution_alerts(job, error, monkeypatch, tmp_path):
         else "daily-report:delivery:2026-12-28")
 
 
-def test_delivery_marker_stat_error_alerts(monkeypatch, tmp_path):
-    env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
-    marker = tmp_path / "delivery-2026-12-28.marker"
-    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
-        "started_at": NOW.isoformat(), "ended_at": NOW.isoformat(),
-        "exit_code": 0, "delivery_marker": str(marker)}))
-    original = Path.lstat
-    def broken_lstat(path):
-        if path == marker:
-            raise PermissionError("marker denied")
-        return original(path)
-    monkeypatch.setattr(Path, "lstat", broken_lstat)
-    notices = []
-    assert check.check(env, NOW, lambda *args, **kwargs: notices.append((args, kwargs)) or True) is False
-    assert "unreadable" in notices[0][0][0]
-    assert notices[0][1]["dedupe_key"] == "daily-report:delivery:2026-12-28"
-
-
 def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     calls = []
     env = {"ATELES_DAILY_REPORT_COMMAND": "python3 report.py",
@@ -60,7 +42,6 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
         calls.append((argv, kwargs))
         marker = Path(kwargs["env"]["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
         marker.touch()
-        os.utime(marker, (NOW.timestamp(), NOW.timestamp()))
         return SimpleNamespace(returncode=0)
 
     trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True,
@@ -69,9 +50,168 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     assert calls[0][0] == ["python3", "report.py"]
     assert calls[0][1]["timeout"] == trigger.TIMEOUT_SECONDS
     assert record["exit_code"] == 0
+    assert record["delivered"] is True
     assert record["started_at"] and record["ended_at"]
     assert Path(record["delivery_marker"]).exists()
     assert check.check(env, NOW, lambda *_args, **_kwargs: True) is True
+
+
+@pytest.mark.parametrize("marker_kind, accepted", [
+    ("file", True), ("missing", False), ("link", False), ("folder", False),
+])
+def test_trigger_marker_kind_controls_delivery_check(tmp_path, marker_kind, accepted):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+
+    def run(_argv, *, env, **_kwargs):
+        marker = Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
+        if marker_kind == "file":
+            marker.touch()
+        elif marker_kind == "link":
+            target = tmp_path / "target.marker"
+            target.touch()
+            marker.symlink_to(target)
+        elif marker_kind == "folder":
+            marker.mkdir()
+        return SimpleNamespace(returncode=0)
+
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True,
+                           end_clock=lambda: NOW) is True
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["delivered"] is accepted
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is accepted
+    if not accepted:
+        assert "run ended without a delivery marker" in notices[0]
+
+
+@pytest.mark.parametrize("when", ["after_return", "during_end_clock"])
+def test_marker_written_after_command_is_not_delivery(tmp_path, when):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    markers = []
+
+    def run(_argv, *, env, **_kwargs):
+        markers.append(Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]))
+        return SimpleNamespace(returncode=0)
+
+    def end_clock():
+        if when == "during_end_clock":
+            markers[0].touch()
+        return NOW
+
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=end_clock)
+    if when == "after_return":
+        markers[0].touch()
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["delivered"] is False
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is False
+    assert "run ended without a delivery marker" in notices[0]
+
+
+def test_preexisting_daily_marker_is_not_delivery(tmp_path):
+    (tmp_path / "delivery-2026-12-28.marker").touch()
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    received = []
+
+    def run(_argv, *, env, **_kwargs):
+        received.append(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
+        return SimpleNamespace(returncode=0)
+
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW)
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["delivery_marker"] == received[0]
+    assert received[0] != str(tmp_path / "delivery-2026-12-28.marker")
+    assert record["delivered"] is False
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is False
+    assert "run ended without a delivery marker" in notices[0]
+
+
+def test_marker_permission_error_is_not_delivery(monkeypatch, tmp_path):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    original_lstat = Path.lstat
+    marker_path = []
+
+    def broken_lstat(path):
+        if marker_path and path == marker_path[0]:
+            raise PermissionError("marker denied")
+        return original_lstat(path)
+
+    def run(_argv, *, env, **_kwargs):
+        marker_path.append(Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]))
+        marker_path[0].touch()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(Path, "lstat", broken_lstat)
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW)
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["delivered"] is False
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is False
+    assert "run ended without a delivery marker" in notices[0]
+
+
+def test_each_run_gets_its_own_marker_path(tmp_path):
+    paths = []
+
+    def run(_argv, *, env, **_kwargs):
+        marker = Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"])
+        paths.append(str(marker))
+        initial = json.loads((marker.parent / f"run-{marker.name[9:19]}.json").read_text())
+        assert initial["delivery_marker"] == str(marker)
+        assert initial["delivered"] is False
+        return SimpleNamespace(returncode=0)
+
+    for day, folder in [(NOW, tmp_path / "first"),
+                        (NOW + timedelta(days=1), tmp_path / "first"),
+                        (NOW, tmp_path / "second"),
+                        (NOW, tmp_path / "third")]:
+        env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(folder)}
+        assert trigger.trigger(env, day, run, lambda *_args, **_kwargs: True, end_clock=lambda: day)
+        record = json.loads((folder / f"run-{day.date().isoformat()}.json").read_text())
+        assert record["delivery_marker"] == paths[-1]
+        assert Path(paths[-1]).name.startswith(f"delivery-{day.date().isoformat()}-")
+    assert len(set(paths)) == len(paths)
+
+
+@pytest.mark.parametrize("delivered, accepted", [
+    ("missing", False), (None, False), ("true", False), (1, False),
+    (False, False), (True, True),
+])
+def test_check_requires_literal_delivered_true(tmp_path, delivered, accepted):
+    env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    record = {"started_at": NOW.isoformat(), "ended_at": NOW.isoformat(), "exit_code": 0}
+    if delivered != "missing":
+        record["delivered"] = delivered
+    (tmp_path / "run-2026-12-28.json").write_text(json.dumps(record))
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is accepted
+    if not accepted:
+        assert "run ended without a delivery marker" in notices[0]
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ("exit", "run ended with exit code 3"),
+    ("timeout", "run timed out (exit code 124)"),
+    ("start", "command did not start (exit code 127)"),
+])
+def test_failed_command_with_marker_reports_exit_code(tmp_path, failure, reason):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+
+    def run(_argv, *, env, **_kwargs):
+        Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]).touch()
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("report", trigger.TIMEOUT_SECONDS)
+        if failure == "start":
+            raise OSError("cannot start")
+        return SimpleNamespace(returncode=3)
+
+    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW) is False
+    record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
+    assert record["delivered"] is True
+    notices = []
+    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args[0]) or True) is False
+    assert reason in notices[0]
 
 
 @pytest.mark.parametrize("case, reason", [
@@ -80,14 +220,12 @@ def test_trigger_runs_configured_command_and_records_completed_run(tmp_path):
     ("yesterday", "another day"),
     ("tomorrow", "another day"), ("reversed", "out of order"),
     ("future_end", "ends after the check"), ("record_link", "not a regular file"),
-    ("marker_link", "not a regular file"), ("marker_folder", "not a regular file"),
-    ("old_marker", "older than the run"), ("future_marker", "future"),
 ])
 def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
     marker = tmp_path / "delivery-2026-12-28.marker"
     record_path = tmp_path / "run-2026-12-28.json"
     record = {"started_at": NOW.isoformat(), "ended_at": NOW.isoformat(),
-              "exit_code": 0, "delivery_marker": str(marker)}
+              "exit_code": 0, "delivery_marker": str(marker), "delivered": True}
     if case == "not_time":
         record["started_at"] = "not a time"
     elif case == "number":
@@ -109,22 +247,6 @@ def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
         target = tmp_path / "target.json"
         record_path.rename(target)
         record_path.symlink_to(target)
-        marker.touch()
-    elif case == "marker_link":
-        target = tmp_path / "target.marker"
-        target.touch()
-        marker.symlink_to(target)
-    elif case == "marker_folder":
-        marker.mkdir()
-    else:
-        marker.touch()
-    marker_time = NOW.timestamp()
-    if case == "old_marker":
-        marker_time -= 1
-    elif case == "future_marker":
-        marker_time += 1
-    if case not in {"marker_link", "marker_folder"}:
-        os.utime(marker, (marker_time, marker_time))
     notices = []
     env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
     assert check.check(env, NOW, lambda *args, **kwargs: notices.append((args, kwargs)) or True) is False
@@ -132,44 +254,18 @@ def test_delivery_rejects_evidence_outside_run(tmp_path, case, reason):
     assert len(notices) == 1
 
 
-@pytest.mark.parametrize("start, end, marker_offset", [
-    (NOW, NOW, 0),
-    (NOW.astimezone(timezone.utc), NOW.astimezone(timezone.utc), 0),
-    (NOW - timedelta(microseconds=500000), NOW, -0.5),
+@pytest.mark.parametrize("start, end", [
+    (NOW, NOW),
+    (NOW.astimezone(timezone.utc), NOW.astimezone(timezone.utc)),
+    (NOW - timedelta(microseconds=500000), NOW),
 ])
-def test_delivery_accepts_same_day_evidence(tmp_path, start, end, marker_offset):
+def test_delivery_accepts_same_day_evidence(tmp_path, start, end):
     marker = tmp_path / "delivery-2026-12-28.marker"
-    marker.touch()
-    os.utime(marker, (NOW.timestamp() + marker_offset,) * 2)
     (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
         "started_at": start.isoformat(), "ended_at": end.isoformat(),
-        "exit_code": 0, "delivery_marker": str(marker)}))
+        "exit_code": 0, "delivery_marker": str(marker), "delivered": True}))
     assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, NOW + timedelta(seconds=1),
                        lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
-
-
-@pytest.mark.parametrize("marker_offset, reason", [
-    (-600_000, "older than the run"), (-1, "older than the run"), (0, None),
-    (1_000_000, None), (1_000_001, "from the future"),
-])
-def test_delivery_marker_microsecond_boundaries(tmp_path, marker_offset, reason):
-    start = NOW.replace(microsecond=800000)
-    checked = start + timedelta(seconds=1)
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    delta = start.astimezone(timezone.utc) - epoch
-    start_ns = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
-    marker = tmp_path / "delivery-2026-12-28.marker"
-    marker.touch()
-    marker_ns = start_ns + marker_offset * 1000
-    os.utime(marker, ns=(marker_ns, marker_ns))
-    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
-        "started_at": start.isoformat(), "ended_at": start.isoformat(),
-        "exit_code": 0, "delivery_marker": str(marker)}))
-    notices = []
-    result = check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, checked,
-                         lambda *args, **kwargs: notices.append(args[0]) or True)
-    assert result is (reason is None)
-    assert (notices == [] if reason is None else len(notices) == 1 and reason in notices[0])
 
 
 @pytest.mark.parametrize("state", ["state", "./state", "../state"])
@@ -206,11 +302,10 @@ def test_home_state_folder_expands_to_absolute(job, monkeypatch, tmp_path):
 def test_delivery_uses_madrid_day_at_utc_midnight(tmp_path):
     now = datetime(2026, 12, 28, 0, 5, tzinfo=ZoneInfo("Europe/Madrid"))
     marker = tmp_path / "delivery-2026-12-28.marker"
-    marker.touch()
-    os.utime(marker, (now.timestamp(), now.timestamp()))
     (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
         "started_at": now.astimezone(timezone.utc).isoformat(),
-        "ended_at": now.isoformat(), "exit_code": 0, "delivery_marker": str(marker)}))
+        "ended_at": now.isoformat(), "exit_code": 0,
+        "delivery_marker": str(marker), "delivered": True}))
     assert check.check({"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}, now,
                        lambda *_args, **_kwargs: pytest.fail("unexpected alert")) is True
 
@@ -376,16 +471,6 @@ def test_trigger_unconfirmed_alert_raises(tmp_path):
     with pytest.raises(RuntimeError, match="alert not confirmed"):
         trigger.trigger(env, NOW, lambda *_args, **_kwargs: None,
                         lambda *_args, **_kwargs: False)
-
-
-def test_other_marker_path_alerts_with_reason(tmp_path):
-    env = {"ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
-    (tmp_path / "run-2026-12-28.json").write_text(json.dumps({
-        "started_at": NOW.isoformat(), "ended_at": NOW.isoformat(), "exit_code": 0,
-        "delivery_marker": str(tmp_path / "other.marker")}))
-    notices = []
-    assert check.check(env, NOW, lambda *args, **_kwargs: notices.append(args) or True) is False
-    assert "invalid delivery marker path" in notices[0][0]
 
 
 @pytest.mark.parametrize("ended, code, reason", [
