@@ -10,7 +10,7 @@
 #   3. com.ateles.rc-autodeploy LaunchAgent — polls origin/main every 120s and
 #      fast-forwards + hard-restarts the daemons via redeploy_daemons_from_main.sh.
 #
-# It does NOT repoint the per-daemon plists (com.ateles.{apis,formica,
+# It does NOT repoint the per-daemon plists (com.ateles.{apis,
 # neotoma-agent}); those are machine-local and must point their
 # ProgramArguments at ~/ateles-rc-src and set ATELES_PRIVATE_KEYS_DIR to the
 # operator's real ateles-private/keys (the deploy checkout has no sibling

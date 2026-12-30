@@ -50,12 +50,12 @@ Covers all Ateles agents: T1 hosts, T2 resident agents, T3 daemons, and T4 invoc
 | **Anthus** | *Anthus* (pipit) | Python | Swarm coordinator — SSE-driven workflow dispatch, gate tracking via `participation_record`, conflict surfacing to Ateles | active (Tier 2–5 smoke validation in flight) |
 | **Apis** | *Apis* (honeybee) | Python | Universal task dispatcher; subscribes to task events, routes to T4 agents by domain, executes autonomously behind a confidence × blast-radius gate; A2A inbound gateway | active |
 | **Apus** | *Apus* (swift) | Python | HTTPS webhook receiver; Neotoma→git mirror pipeline; commits via `ateles-agent` GitHub identity | active |
-| **Cotinga** | *Cotinga* (cotinga) | Python | Daily event-prep briefings — fetches calendar events, cross-references Neotoma contacts, spawns meeting-prep agents | active |
+| **Cotinga** | *Cotinga* (cotinga) | Python | Historical daily event-prep briefings; see [retirement inventory](retired_daemons.md) | retired |
 | **Cyphorhinus** | *Cyphorhinus* (musician wren) | Python | Audio-import watcher — Voice Memos + meeting recording imports, transcription + entity extraction | active |
-| **Formica** | *Formica* (wood ant) | Python | GitHub issue/PR automation; dispatches issues and PRs to Cicada/Vanellus | active |
+| **Formica** | *Formica* (wood ant) | Python | Historical GitHub issue/PR dispatcher; see [retirement inventory](retired_daemons.md) | retired |
 | **Gorilla** | *Gorilla* (gorilla) | Python | Health & fitness daemon; proactive weekly training summaries + inactivity nudges from `workout_session` data (companion to the invocable Gorilla agent) | active |
 | **Monedula** | *Corvus monedula* (jackdaw) | Python | Recurring payment daemon; Wise IBAN + BTC transfers triggered by calendar events and Neotoma task due dates, operator-approved via Telegram | active |
-| **Morning-brief** | — (utility daemon) | Python | 05:30 operator digest — reads Cotinga's `checkpoint_brief` entities, composes Ateles-voice digest to Telegram | active |
+| **Morning-brief** | — (utility daemon) | Python | Dormant Cotinga-dependent digest consumer | not running |
 | **neotoma-agent** | *neotoma-agent* | Python | Neotoma-repo automation; processes issues and PRs against the neotoma repo | active |
 | **Strix** | *Strix* (wood owl) | Python | Meeting/ambient audio recorder (menu bar toggle app) | active |
 | **Sylvia** | *Sylvia* (typical warbler) | Python | Recurring-task lifecycle — rolls due dates on completion, syncs Neotoma ↔ Google Calendar, due-date reminders | active |
@@ -68,8 +68,8 @@ Covers all Ateles agents: T1 hosts, T2 resident agents, T3 daemons, and T4 invoc
 
 | Name | Genus | Description | Status |
 |---|---|---|---|
-| **Cicada** | *Gryllus* (field cricket) — common insect name adopted for voice/ASR robustness (was Gryllus) | Issue worker — fixes issues, opens PRs across repos via passed-in identity | active (dispatched by Formica / Apis / neotoma-agent) |
-| **Vanellus** | *Vanellus* (lapwing) | PR steward — triages and merges eligible PRs | active (dispatched by Formica / neotoma-agent) |
+| **Cicada** | *Gryllus* (field cricket) — common insect name adopted for voice/ASR robustness (was Gryllus) | Issue worker — fixes issues, opens PRs across repos via passed-in identity | active (dispatched by Apis / neotoma-agent) |
+| **Vanellus** | *Vanellus* (lapwing) | PR steward — triages and merges eligible PRs | active (dispatched by Apis / neotoma-agent) |
 | **Loxia** | *Loxia* (crossbill) | Baseline PR reviewer on every PR (GHA-invoked), with per-domain specialist fan-out (Monedula on finance paths, Gorilla on health paths) | active (GHA) |
 | **Sturnus** | *Sturnus* (starling) | Feedback digester — extracts entities from `product_feedback` | planned (Phase 6) |
 | **Strigops** | *Strigops* (kakapo) | Analytics gatherer — pluggable backends: Umami, GA4, GSC, X, Typefully, LinkedIn, Instagram | planned (Phase 7) |

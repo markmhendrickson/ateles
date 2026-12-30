@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # redeploy_daemons_from_main.sh — "rolling main = RC" auto-deploy for the
-# Ateles T3 daemons (Apis, Formica, neotoma-agent).
+# Ateles T3 daemons (Apis, neotoma-agent).
 #
 # Brings the running daemons up to the latest origin/main by:
 #   1. fast-forwarding the deploy checkout (this repo, ~/ateles-rc-src) to
@@ -32,7 +32,6 @@ set -uo pipefail
 RC_DIR="${RC_DIR:-$HOME/ateles-rc-src}"
 DAEMON_LABELS=(
   "com.ateles.apis"
-  "com.ateles.formica"
   "com.ateles.neotoma-agent"
 )
 BRANCH="${BRANCH:-main}"
