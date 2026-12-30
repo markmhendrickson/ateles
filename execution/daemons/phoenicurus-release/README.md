@@ -10,8 +10,9 @@ python3 execution/scripts/export_release_source.py <repo_path> <40-character-com
 
 The destination is `<dest-root>/<repo-name>-release-<sha-first-8>-<local-YYYYMMDD>/source`.
 `--dest-root` defaults to `ATELES_WORK_DIR`, then `~/.ateles-work`. The command
-refuses an existing destination and verifies file contents, symlinks, and
-executable bits against the named commit. Use this single command in place of
+refuses an existing destination and symlink or submodule tree entries, writes
+the exact raw blobs (ignoring archive attributes), and verifies file contents
+and executable bits against the named commit. Use this single command in place of
 compound export-and-delete commands.
 
 Operator-approved release executor for Neotoma. Two halves:
