@@ -1635,6 +1635,10 @@ DISPATCH_FAILURE_LOG_DIR = Path(
     )
 )
 
+# Keep complete successful outputs while bounding the number retained locally.
+# Failure logs retain their existing policy and are never pruned here.
+DISPATCH_SUCCESS_LOG_MAX_FILES = 1000
+
 # Rate-limit window for operator notifications about dispatch failures. A
 # swarm-wide breakage should produce a signal, not 200 of them: identical
 # (skill, returncode, stderr-shape) failures notify at most once per window.
@@ -1906,9 +1910,11 @@ def write_dispatch_failure_log(
     blocked_by_agent: bool = False,
     output_truncated: bool = False,
     stderr_truncated: bool = False,
+    successful: bool = False,
+    dispatch_id: str = "",
 ) -> str:
     """
-    Persist the stdout and stderr of a failed or agent-blocked run: COMPLETE unless
+    Persist the stdout and stderr of a dispatch: COMPLETE unless
     ``output_truncated`` (the Fly runner keeps only the last 256 KiB of stdout and a
     stderr tail), in which case the sections and header say plainly that it is only
     the retained tail.
@@ -1922,6 +1928,8 @@ def write_dispatch_failure_log(
     path: Path | None = None
     created = False
     try:
+        if successful and not dispatch_id:
+            raise ValueError("a successful dispatch log needs a dispatch id")
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         log_dir = (
             DISPATCH_FAILURE_LOG_DIR.parent / "blocked-runs"
@@ -1937,11 +1945,13 @@ def write_dispatch_failure_log(
                 raise OSError("blocked-runs directory is not private")
         else:
             log_dir.mkdir(parents=True, exist_ok=True)
-        path = log_dir / f"{_slug(skill)}-{ts}.log"
+        path = log_dir / (f"dispatch-{_slug(dispatch_id)}.log" if successful
+                          else f"{_slug(skill)}-{ts}.log")
 
         header = [
-            ("# Ateles agent-blocked run" if blocked_by_agent
-             else "# Ateles dispatch failure (ateles#257)"),
+            ("# Ateles dispatch success" if successful else
+             "# Ateles agent-blocked run" if blocked_by_agent else
+             "# Ateles dispatch failure (ateles#257)"),
             f"written_at: {datetime.now(timezone.utc).isoformat()}",
             f"skill: {skill}",
             f"role: {role}",
@@ -1974,6 +1984,19 @@ def write_dispatch_failure_log(
         created = True
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(body)
+        if successful:
+            try:
+                success_logs = sorted(
+                    (
+                        item for item in log_dir.glob("dispatch-*.log")
+                        if re.fullmatch(r"dispatch-[0-9a-f]{32}\.log", item.name)
+                    ),
+                    key=lambda item: (item.stat().st_mtime_ns, item.name),
+                )
+                for old_log in success_logs[:-DISPATCH_SUCCESS_LOG_MAX_FILES]:
+                    old_log.unlink()
+            except OSError as exc:
+                log.warning(f"[apis] could not prune dispatch-success logs: {exc}")
         return str(path)
     except Exception as exc:  # noqa: BLE001 — diagnostics must never break dispatch
         if created and path is not None:
@@ -1981,7 +2004,9 @@ def write_dispatch_failure_log(
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
-        if blocked_by_agent:
+        if successful:
+            log.warning(f"[apis] could not write dispatch-success log (non-fatal): {exc}")
+        elif blocked_by_agent:
             log.warning(f"[apis] could not write blocked-run log (non-fatal): {exc}")
         else:
             log.warning(f"[apis] could not write dispatch-failure log (non-fatal): {exc}")
@@ -5125,6 +5150,22 @@ async def _run_skill_once(
 
         # ── Stage 2: harness_event at completion ──────────────────────────────────
         if result.ok:
+            success_log_path = await asyncio.to_thread(
+                write_dispatch_failure_log,
+                skill=skill,
+                role=_role,
+                returncode=returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                task_entity_id=task_entity_id,
+                cmd=cmd,
+                cwd=cwd,
+                duration_ms=duration_ms,
+                output_truncated=result.output_truncated,
+                successful=True,
+                dispatch_id=_ledger_dispatch_id,
+            )
+            path_note = success_log_path or "(diagnostics file unavailable)"
             log.info(
                 f"[apis] {skill} dispatch via {provider} ok "
                 f"({len(result.stdout)}B stdout) [{_usage.summary()}]"
@@ -5140,8 +5181,10 @@ async def _run_skill_once(
                     tool_name=f"{provider}:{skill}",
                     success="true",
                     output_summary=(
-                        f"provider={provider} {len(result.stdout)}B stdout rc=0"
-                        f" {_usage.summary()}{_fly_note}"
+                        f"provider={provider} rc=0 full_output={path_note} "
+                        f"stdout_bytes={len(result.stdout.encode('utf-8'))} "
+                        f"stderr_bytes={len(result.stderr.encode('utf-8'))} "
+                        f"{_usage.summary()}{_fly_note}"
                     ),
                     duration_ms=duration_ms,
                     usage=_usage,

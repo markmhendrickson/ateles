@@ -3029,7 +3029,63 @@ class TestDispatchFailureDiagnostics:
     def test_successful_dispatch_writes_no_failure_log(self, tmp_path) -> None:
         result, _, log_dir = self._run_dispatch(tmp_path, stdout=b"fine", returncode=0)
         assert result.ok is True
-        assert self._logs(log_dir) == []
+        assert not any("dispatch failure" in p.read_text(encoding="utf-8") for p in self._logs(log_dir))
+
+    def test_successful_dispatch_persists_full_output_and_event_path(self, tmp_path) -> None:
+        stdout = b"start\n" + b"x" * 3000 + b"\nend"
+        result, calls, log_dir = self._run_dispatch(
+            tmp_path, stdout=stdout, stderr=b"warning", returncode=0
+        )
+        assert result.ok
+        files = self._logs(log_dir)
+        assert len(files) == 1
+        body = files[0].read_text(encoding="utf-8")
+        assert stdout.decode() in body
+        assert "warning" in body
+        assert files[0].stat().st_mode & 0o077 == 0
+        summary = [c["output_summary"] for c in calls if c.get("success") == "true"][-1]
+        assert str(files[0]) in summary
+        assert f"stdout_bytes={len(stdout)}" in summary
+        assert "stderr_bytes=7" in summary
+
+    def test_successful_dispatches_use_distinct_dispatch_ids(self, tmp_path) -> None:
+        _, _, log_dir = self._run_dispatch(tmp_path, stdout=b"first", returncode=0)
+        _, _, _ = self._run_dispatch(tmp_path, stdout=b"second", returncode=0)
+        files = self._logs(log_dir)
+        assert len(files) == 2
+        assert files[0].name != files[1].name
+
+    def test_success_log_uses_failure_log_redaction(self, tmp_path) -> None:
+        fake_value = "FAKE-TEST-TOKEN-VALUE-0000"
+        with patch.dict("os.environ", {"GITHUB_TOKEN": fake_value}, clear=False):
+            result, _, log_dir = self._run_dispatch(
+                tmp_path, stdout=f"echoed {fake_value}".encode(), returncode=0
+            )
+        assert result.ok
+        body = self._logs(log_dir)[0].read_text(encoding="utf-8")
+        assert fake_value not in body
+        assert "<redacted:GITHUB_TOKEN>" in body
+
+    def test_success_log_retention_keeps_newest_complete_files(self, tmp_path) -> None:
+        with patch("skill_runner.DISPATCH_SUCCESS_LOG_MAX_FILES", 2):
+            for content in (b"first", b"second", b"third"):
+                self._run_dispatch(tmp_path, stdout=content, returncode=0)
+        files = self._logs(tmp_path / "dispatch-failures")
+        assert len(files) == 2
+        bodies = [path.read_text(encoding="utf-8") for path in files]
+        assert all("first" not in body for body in bodies)
+        assert any("second" in body for body in bodies)
+        assert any("third" in body for body in bodies)
+
+    def test_success_log_write_failure_is_reported_in_event(self, tmp_path) -> None:
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("x")
+        result, calls, _ = self._run_dispatch(
+            tmp_path, stdout=b"fine", returncode=0, log_dir=blocker / "sub"
+        )
+        assert result.ok
+        summary = [c["output_summary"] for c in calls if c.get("success") == "true"][-1]
+        assert "diagnostics file unavailable" in summary
 
     def test_each_failure_gets_its_own_file(self, tmp_path) -> None:
         for i in range(3):
