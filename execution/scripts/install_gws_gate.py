@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Install, update, check, or remove the launcher in front of gws, in the one folder that --dir names.
+
+The folder is never searched for: a wrong guess would replace a program that
+every session uses. The launcher and its two modules are copied next to gws, so
+a change in this checkout reaches the command only when this script runs again.
+
+An installation counts only when the launcher can be started and `gws --version`
+gives the same answer through it as without it. Otherwise the original is put
+back at once.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().with_name("gws_gate.py")
+LIBRARY = Path(__file__).resolve().parents[2] / "lib"
+LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py")
+ORIGINAL_NAME = "gws.ateles-original"
+MARK = b"guarded Gmail calls consume"
+
+
+def _is_launcher(path):
+    try:
+        return path.is_file() and not path.is_symlink() and MARK in path.read_bytes()[:300]
+    except OSError:
+        return False
+
+
+def _is_original(path):
+    """Whether this is the gws program that npm installs."""
+    if path.is_symlink():
+        return "node_modules" in os.readlink(path) and path.resolve().is_file()
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(256)
+    except OSError:
+        return False
+    return head.startswith(b"#!/usr/bin/env node") or (head.startswith(b"#!/bin/sh") and b"node" in head)
+
+
+def _copy_atomic(source, destination):
+    descriptor, temporary = tempfile.mkstemp(prefix=".gws-gate-", dir=str(destination.parent))
+    os.close(descriptor)
+    try:
+        if source.is_symlink():
+            os.unlink(temporary)
+            os.symlink(os.readlink(source), temporary)
+        else:
+            shutil.copyfile(source, temporary)
+            os.chmod(temporary, 0o755)
+        os.replace(temporary, destination)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
+def _is_current(source, destination):
+    try:
+        return not destination.is_symlink() and destination.read_bytes() == source.read_bytes()
+    except OSError:
+        return False
+
+
+def _version(program):
+    """What this very file answers to --version, a call that reads nothing and changes nothing; None if it does not run."""
+    try:
+        result = subprocess.run([str(program), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _problem(installed, answer):
+    """Why the launcher in place does not do its work, or None."""
+    if not os.access(installed, os.X_OK):
+        return "it cannot be started: the file is not executable"
+    if _version(installed) != answer:
+        return "gws --version does not give the same answer through it as without it"
+    return None
+
+
+def _put_back(installed, original, copies):
+    """Bring the folder back to the original gws alone."""
+    if not _is_original(installed):
+        os.replace(original, installed)
+    original.unlink(missing_ok=True)
+    for _, destination in copies[:-1]:
+        destination.unlink(missing_ok=True)
+
+
+def _fail(message):
+    print(message, file=sys.stderr)
+    return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dir", required=True, type=Path, help="the folder that holds the gws command, as a full path")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="exit code 0 only if the launcher of this checkout is in place and works")
+    mode.add_argument("--uninstall", action="store_true", help="put the original gws back")
+    options = parser.parse_args(argv)
+    installed = options.dir / "gws"
+    original = installed.with_name(ORIGINAL_NAME)
+    if not options.dir.is_absolute() or not os.path.lexists(installed):
+        return _fail(f"{options.dir} is not the full path of a folder that holds gws. Nothing was changed.")
+    # The launcher comes last: until it is in place, the command starts what it started before.
+    copies = [(LIBRARY / name, installed.with_name(name)) for name in LIBRARY_NAMES] + [(SOURCE, installed)]
+    present = _is_launcher(installed)
+    program = original if present else installed
+    if not _is_original(program):
+        return _fail((f"The launcher is installed at {installed}, but the original gws beside it is missing. Install gws again with npm, "
+                      "then run this script again." if present else f"{installed} is not the gws program that npm installs.")
+                     + " Nothing was changed.")
+    if not present and (options.check or options.uninstall):
+        return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed.")
+    if options.uninstall:
+        _put_back(installed, original, copies)
+        print(f"The original gws is back at {installed}.")
+        return 0
+    answer = _version(program)
+    if answer is None:
+        return _fail(f"The original gws at {program} does not answer to --version. Repair it first. Nothing was changed.")
+    if options.check:
+        outdated = [destination.name for source, destination in copies if not _is_current(source, destination)]
+        problem = f"it is not the one of this checkout ({', '.join(outdated)})" if outdated else _problem(installed, answer)
+        if problem:
+            return _fail(f"The launcher at {installed} is not in order: {problem}. Run this script without --check.")
+        print(f"The launcher of this checkout is installed at {installed} and works.")
+        return 0
+    try:
+        if not present:
+            _copy_atomic(installed, original)
+        for source, destination in copies:
+            _copy_atomic(source, destination)
+        problem = _problem(installed, answer)
+    except (OSError, KeyboardInterrupt) as exc:
+        problem = f"the installation stopped ({type(exc).__name__}: {exc})"
+    if problem:
+        _put_back(installed, original, copies)
+        state = "is back and works" if _version(installed) == answer else "is back but does not answer: install gws again with npm"
+        return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.")
+    print(f"The launcher of this checkout is installed at {installed} and works.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        print(f"The launcher could not be installed, checked or removed: {exc}", file=sys.stderr)
+        sys.exit(1)
