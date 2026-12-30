@@ -382,9 +382,11 @@ def _queue_views(config: fly_runner.FlyConfig, providers: tuple[str, ...]) -> di
     doc = ledger._snapshot(time.time()).document()
     now = time.time()
     views = {provider: [] for provider in providers}
+    owners = doc["owners"]
     for row in doc.get("queue_waiters", {}).values():
         provider = row["provider"]
-        if provider in views and now - row["updated_at"] <= 1200:
+        if (provider in views and now - row["updated_at"] <= 1200
+                and not fly_runner.owner_provably_dead(owners.get(row["owner"]))):
             views[provider].append({"task_id": _safe_id(row["task_id"]),
                                     "age_seconds": max(0, int(now - row["entered_at"]))})
     return views

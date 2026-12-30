@@ -6501,8 +6501,20 @@ def test_a_running_process_is_never_reported_dead_when_its_start_is_unreadable(m
     monkeypatch.setattr(fly_runner.subprocess, "run", empty_ps)
     assert fly_runner.process_start_token(_os.getpid()) == ""  # alive, start unknown
     record = {"id": "x", "pid": _os.getpid(), "host": __import__("socket").gethostname(),
-              "start": "recorded", "heartbeat": 1.0}  # fmt: skip
+              "start": "recorded", "heartbeat": __import__("time").time()}  # fmt: skip
     assert fly_runner.owner_provably_dead(record) is False
+
+
+def test_reused_pid_with_expired_heartbeat_is_dead(monkeypatch):
+    import os
+    import socket
+    import time
+
+    monkeypatch.setattr(fly_runner, "process_start_token", lambda pid: "same-start")
+    record = {"id": "x", "pid": os.getpid(), "host": socket.gethostname(),
+              "start": "same-start",
+              "heartbeat": time.time() - fly_runner.OWNER_HEARTBEAT_STALE_SECONDS - 1}
+    assert fly_runner.owner_provably_dead(record)
 
 
 @pytest.mark.parametrize("field", ["spend_usd", "launches_today", "local_fallbacks"])

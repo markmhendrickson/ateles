@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import argparse
+import copy
+import json
+import sys
+import time
 from datetime import datetime, timezone
 
+import fly_delivery_receipt
 import fly_machine_status
 import fly_runner
 from lib.daemon_runtime.gating import fetch_task_snapshot_and_version
@@ -13,6 +19,72 @@ from lib.notify import Priority
 
 
 PREFIX = "Fly queued build found after dispatcher restart; not re-queued: "
+
+
+def queue_counts(doc: dict) -> dict[str, int]:
+    """Count live and provably dead waiters from one validated ledger view."""
+    owners = doc["owners"]
+    waiters = doc.get("queue_waiters", {})
+    stale = sum(fly_runner.owner_provably_dead(owners.get(row["owner"]))
+                for row in waiters.values())
+    return {"live": len(waiters) - stale, "stale": stale}
+
+
+def prune_stale(ledger: fly_runner.FlyLedger, *, confirm: bool = False) -> dict:
+    """Dry-run by default; remove dead non-review waiters under the ledger lock."""
+    with ledger._locked():
+        if not ledger.path.exists():
+            raise fly_runner.FlyLedgerError("missing ledger")
+        snap = ledger._snapshot(time.time())
+        _, before = ledger._read_document()
+        waiters = snap.queue_waiters
+        owners = snap.owners
+        candidates = [key for key, row in waiters.items()
+                      if not row.get("review", False)
+                      and fly_runner.owner_provably_dead(owners.get(row["owner"]))]
+        counts = queue_counts(snap.document())
+        if not confirm or not candidates:
+            return {**counts, "candidates": candidates, "removed": []}
+
+        expected = copy.deepcopy(before)
+        for key in candidates:
+            del expected["queue_waiters"][key]
+        # Audit intents are durable before the ledger replacement. An audit
+        # failure leaves the ledger untouched; an interrupted write is visible.
+        for key in candidates:
+            fly_delivery_receipt._append_audit(ledger, {
+                "action": "prune_stale_queue_waiter", "stage": "removing",
+                "key": key, "at": datetime.now(timezone.utc).isoformat()})
+        ledger._save(expected)
+        _, saved = ledger._read_document()
+        if saved != expected:
+            raise fly_runner.FlyLedgerError("queue prune read-back differs from expected ledger")
+        for key in candidates:
+            fly_delivery_receipt._append_audit(ledger, {
+                "action": "prune_stale_queue_waiter", "stage": "removed",
+                "key": key, "at": datetime.now(timezone.utc).isoformat()})
+        return {**counts, "candidates": candidates, "removed": candidates}
+
+
+def main(argv: list[str] | None = None, *, ledger=None, out=None, err=None) -> int:
+    out = out or sys.stdout
+    err = err or sys.stderr
+    parser = argparse.ArgumentParser(description="Report Fly queue waiters and prune stale rows")
+    parser.add_argument("--prune-stale", action="store_true", help="show removable stale keys")
+    parser.add_argument("--confirm", action="store_true", help="remove stale non-review keys")
+    args = parser.parse_args(argv)
+    if args.confirm and not args.prune_stale:
+        parser.error("--confirm requires --prune-stale")
+    try:
+        ledger = ledger or fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
+        result = prune_stale(ledger, confirm=args.confirm)
+        if not args.prune_stale:
+            result = {key: result[key] for key in ("live", "stale")}
+    except Exception as exc:
+        print(f"Fly queue report unknown: {type(exc).__name__}", file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True), file=out)
+    return 0
 
 
 def _send(notifier, message: str, key: str) -> None:
@@ -91,3 +163,7 @@ async def report_dead_waiters(notifier) -> None:
         elif run_id not in active:
             _send(notifier, f"Fly queued build found after dispatcher restart: task "
                   f"{task_id}; {reason}; not re-queued.", f"fly-queue-report:{run_id}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

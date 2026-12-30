@@ -968,15 +968,25 @@ def this_process_owner(instance_id: str) -> dict:
     }
 
 
-def owner_provably_dead(record: dict | None) -> bool:
-    """True only when the owner's process is provably gone: same host, and its
-    pid is not running or now belongs to a process that started at another
-    time. Anything unknown (another host, no record, unreadable start time)
-    is NOT proof of death; staleness rules decide those."""
+def owner_provably_dead(record: dict | None, *, now: float | None = None) -> bool:
+    """A same-host owner is dead when its process is gone or its heartbeat expired."""
+    if owner_process_provably_dead(record):
+        return True
     try:
         record = validate("owner_record", record)
     except FlyInvalid:
-        return False  # an unreadable record proves nothing
+        return False
+    if record["host"] != socket.gethostname():
+        return False
+    return (time.time() if now is None else now) - record["heartbeat"] > OWNER_HEARTBEAT_STALE_SECONDS
+
+
+def owner_process_provably_dead(record: dict | None) -> bool:
+    """Process-only proof for reservation and receipt settlement decisions."""
+    try:
+        record = validate("owner_record", record)
+    except FlyInvalid:
+        return False
     if record["host"] != socket.gethostname():
         return False
     token = process_start_token(record["pid"])
@@ -984,6 +994,9 @@ def owner_provably_dead(record: dict | None) -> bool:
         return True  # positively: no such process
     # A different, KNOWN start time on the same pid: the pid was reused.
     return bool(token) and bool(record["start"]) and token != record["start"]
+
+
+OWNER_HEARTBEAT_STALE_SECONDS = 600
 
 
 class FlyLedgerError(Exception):
@@ -1378,7 +1391,7 @@ class FlyLedger:
                 return False
             waiters = [row for row in raw["queue_waiters"].values()
                        if row["task_id"] == task_id]
-            if any(not owner_provably_dead(data["owners"].get(row["owner"]))
+            if any(not owner_process_provably_dead(data["owners"].get(row["owner"]))
                    for row in waiters):
                 log.warning("refusing orphaned delivery settlement: queue owner live or unknown")
                 return False
@@ -1576,7 +1589,7 @@ class FlyLedger:
         waiters = [dict(run_id=rid, **row) for rid, row in snap.queue_waiters.items()
                    if row["provider"] == provider and now - row["updated_at"] <= 1200
                    and (owner := snap.owners.get(row["owner"])) is not None
-                   and not owner_provably_dead(owner)
+                   and not owner_provably_dead(owner, now=now)
                    and (heartbeat := _owner_heartbeat(owner)) is not None
                    and now - heartbeat <= REAP_GRACE_SECONDS]
         waiters.sort(key=lambda row: (row["entered_at"], row["run_id"]))
@@ -5845,7 +5858,7 @@ class FlyExecutor:
             # machine is ours to finish; otherwise only once overdue.
             return entry.get("unconfirmed") is True or past
         record = owners[owner] if owner in owners else None
-        if owner_provably_dead(record):
+        if owner_process_provably_dead(record):
             return True
         heartbeat = _owner_heartbeat(record)
         if heartbeat is None:

@@ -224,7 +224,7 @@ def test_reservation_in_flight_is_never_moved(world, monkeypatch, dead, expected
     _no_delivery(ledger)
     ledger["in_flight"]["fly-x"] = {"owner": "old-dispatcher"}
     ledger["owners"]["old-dispatcher"] = {"id": "old-dispatcher"}
-    monkeypatch.setattr(fly_runner, "owner_provably_dead", lambda _: dead)
+    monkeypatch.setattr(fly_runner, "owner_process_provably_dead", lambda _: dead)
     notice = Notice()
     counts = _recover(notice)
     assert counts["blocked"] == 0 and writes == [] and row["status"] == "executing"

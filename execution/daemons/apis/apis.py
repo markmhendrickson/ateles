@@ -2830,7 +2830,7 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
 
     dead = [(run_id, row) for run_id, row in waiters.items()
             if not row.get("review", False)
-            and fly_runner.owner_provably_dead(owners.get(row["owner"]))]
+            and fly_runner.owner_process_provably_dead(owners.get(row["owner"]))]
     receipt_candidates = any(
         entry.get("status") == "launching" and entry.get("run_id") == ""
         for entry in doc.get("deliveries", {}).values())
@@ -3196,7 +3196,7 @@ async def _judge_recovery(task_id: str, doc: dict) -> str:
         try:
             entry = doc["in_flight"][run_id]
             owner = doc["owners"].get(entry.get("owner"))
-            dead = fly_runner.owner_provably_dead(owner)
+            dead = fly_runner.owner_process_provably_dead(owner)
         except Exception:  # noqa: BLE001
             return "unknown"
         return "unknown" if dead else "skipped"
