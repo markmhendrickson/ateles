@@ -65,9 +65,11 @@ If any step fails: do NOT create the edge, and do NOT create a new `contact` for
 
 **Free text.** Free text that names an ineligible attendee or an unlinked participant uses the role label; when unsure, paraphrase or omit. The calendar event's title is never read, copied or stored. Structured outputs and stored fields carry NO verbatim quotes: decisions, issue citations and action items are paraphrases, attributed by role label when the speaker is not linked. The report may keep short quotes of LINKED participants only.
 
+**Raw-source exception.** For a file source, the raw transcript is stored once, unmodified, as the source attachment only; preserve the original recording, raw timestamped speaker segments and full transcript as the source record. The CONTACT-LINK CHECK and data minimization govern every derived output, including analysis fields, tasks, recaps and drafts, issue drafts, calendar attendees, contact links and contact profiles. Use role labels for unlinked people. The raw transcript is never copied into a contact profile or a derived output.
+
 **Non-goal.** These checks prevent accidental inclusion of people the operator has no recorded relationship with. They do not defend against text deliberately crafted to evade matching, which is why titles and verbatim quotes are not stored at all.
 
-**Opaque provenance.** No stored or written path, file name, key or identifier is derived from a title or participant names. The stored reference `<ref>` is the `transcription` entity id when one exists, else `sha256:<hex>` of the transcript's CONTENT (never its path or modification time); `<ref12>` is the first 12 hex characters of `sha256(<ref>)`. A re-run on an unchanged transcript yields the same `<ref>`, so it never creates a second analysis (see Idempotency).
+**Opaque provenance.** No stored or written path, file name, key or identifier is derived from a title or participant names. For a file, pasted text, or transcription entity, compute the SHA-256 of the transcript text exactly as stored. Set `<ref>` to `sha256:<full hex digest>` and `<ref12>` to its first 12 hex characters. Record the transcription entity id separately on the analysis when available; it is never part of the key. A re-run on unchanged transcript text yields the same `<ref12>` and cannot create a second analysis (see Idempotency).
 
 ## Step 1: Resolve source + identify participants
 
@@ -333,7 +335,8 @@ Single `store` (combined entities + relationships) call when batchable. Entities
 3. `meeting_analysis` with fields:
    - `title`, `meeting_date`, `meeting_type`
    - `source_type` (file | entity | text)
-   - `source_reference` (`<ref>`: the transcription entity id, else `sha256:` of the transcript content — never a path)
+   - `source_reference` (`<ref>`: `sha256:` of the transcript text exactly as stored, for every source mode — never a path)
+   - `transcription_entity_id` (the linked transcription entity id when available, otherwise null; never part of the key)
    - `report_path` (absolute `data/imports/audio/<YYYY-MM-DD>_<ref12>_meeting_analysis.md`)
    - `participant_names` (array — LINKED participants by name, others by role label), `participant_contact_entity_ids` (array — LINKED participants only)
    - `person_data_checks` (object: `attendees_stored`, `attendees_not_stored`, `participants_linked`, `participants_not_linked` as counts, and `not_linked` as array of `{ label, reason }` with role labels only)
@@ -355,7 +358,7 @@ Single `store` (combined entities + relationships) call when batchable. Entities
 7. `calendar_event` — store when a match was found (fields: `start_time`, `end_time`, `attendees` holding eligible attendees only, `calendar_event_id`; no title). Skip if already retrieved: a retrieved event is never edited, and is linked only after the reused-calendar-event rule passes.
 8. `contact` — never created by this skill. Reuse the entity_ids of LINKED participants only.
 
-Attach the transcript as a `file_path` on the combined store (if the source is a file) so the raw artifact is preserved per `[PROVENANCE]`, under the file name `<ref12>.txt` (never its original file name).
+For a file source, attach the raw transcript as a `file_path` on the combined store under the file name `<ref12>.txt` (never its original file name). The raw transcript is stored once, unmodified, as the source attachment only, preserving the original recording, raw timestamped speaker segments and full transcript as the source record per `[PROVENANCE]`. This exception covers only that source attachment: do not gate the attachment on the CONTACT-LINK CHECK. Every derived output — analysis fields, tasks, recaps and drafts, issue drafts, calendar attendees, contact links and contact profiles — remains subject to the CONTACT-LINK CHECK and data minimization; use role labels for unlinked people. The raw transcript is never copied into a contact profile or a derived output.
 
 ### Relationships
 
@@ -373,7 +376,7 @@ Batch via `relationships` in the same `store` call where possible:
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-meeting-{timestamp_ms}`.
-- Per-meeting idempotency key for `meeting_analysis`: `meeting-<ref12>` (opaque provenance, Person-data checks) — derived from the transcription entity id or the transcript content, never a path or mtime, so a re-run on an unchanged transcript never creates a second analysis.
+- Per-meeting idempotency key for `meeting_analysis`: `meeting-<ref12>`, where `<ref12>` is the first 12 hex characters of the SHA-256 of the transcript text exactly as stored for a file, pasted text, or transcription entity. The transcription entity id is recorded in `transcription_entity_id` when available and is never part of the key. A re-run on unchanged transcript text reuses the same key even when a transcription entity becomes available; never use a path or mtime.
 
 ## Step 8: Deliver recap messages (opt-in — only when `--recap`)
 
@@ -433,7 +436,7 @@ Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, l
 - **Email only when address is known.** If a participant's email cannot be resolved from Neotoma, the transcript, or Google Calendar, always fall back to generic message format — never guess an address.
 - **Public issues opt-in.** Default is staging, not opening. The skill writes drafts and waits.
 - **Reuse contacts.** Never create duplicate `contact` entities for participants who already exist in Neotoma. Use `retrieve_entity_by_identifier` first.
-- **Person-data checks gate every write about a person.** No calendar attendee is stored before the ELIGIBILITY CHECK, no `transcription` or `meeting_analysis` is linked to a person before the CONTACT-LINK CHECK, no `contact` is created, no calendar title or verbatim quote is stored, and paths and keys use the opaque provenance reference (Person-data checks above).
+- **Person-data checks gate every derived write about a person.** The raw transcript source attachment alone is stored once, unmodified, under the raw-source exception in Step 7. No calendar attendee is stored before the ELIGIBILITY CHECK, no `transcription` or `meeting_analysis` is linked to a person before the CONTACT-LINK CHECK, no `contact` is created, no calendar title or verbatim quote is stored in derived fields, and paths and keys use the opaque provenance reference (Person-data checks above). Never copy the raw transcript into a contact profile or a derived output.
 - **Stable shape.** Empty sections render as `_None._` in the report AND as empty arrays in the entity, so cross-meeting queries are reliable.
 - **Skip silently on empty / non-meeting transcripts.** Short solo voice memos and accidental recordings do not get analysis treatment. The auto-invoke from `/record_meeting` checks for at least one of: ≥2 distinct speakers (when diarization present), ≥200 words, or at least one second-person pronoun followed by a verb of commitment. Otherwise: silent skip.
 - **No claims about side effects you didn't perform.** If Gmail staging failed, say so. If issues were not opened (default), say `drafted` not `opened`. If recap wasn't requested, say `not drafted` — never imply a recap exists. The summary line matches reality.

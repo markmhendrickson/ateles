@@ -190,6 +190,40 @@ def test_supplementary_skill_guards_contact_and_quote_outputs():
     assert 'Attach the raw source' in skill and 'minimized, role-labeled paraphrase' in skill
 
 
+def test_analyze_meeting_raw_source_exception_is_narrow():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    checks = skill.split('## Person-data checks', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    for section in (checks, store):
+        assert 'raw transcript' in section
+        assert 'stored once' in section
+        assert 'unmodified' in section
+        assert 'source attachment only' in section
+        assert 'CONTACT-LINK CHECK' in section
+        assert 'role labels' in section
+        assert 'never copied into a contact profile or a derived output' in section
+    assert 'This exception covers only that source attachment' in store
+    assert 'do not gate the attachment on the CONTACT-LINK CHECK' in store
+    assert 'Every derived output' in store
+    assert 'raw transcript attachment is gated by the CONTACT-LINK CHECK' not in skill
+
+
+def test_analyze_meeting_identity_uses_transcript_text_in_every_source_mode():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    provenance = skill.split('**Opaque provenance.**', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    idempotency = skill.split('### Idempotency', 1)[1].split('## Step 8:', 1)[0]
+    for section in (provenance, idempotency):
+        assert 'SHA-256 of the transcript text exactly as stored' in section
+        assert 'first 12 hex characters' in section
+        assert 'file, pasted text, or transcription entity' in section
+        assert 'transcription entity id' in section
+        assert 'never part of the key' in section
+    assert '`transcription_entity_id`' in store
+    assert 'sha256(<ref>)' not in skill
+    assert 'derived from the transcription entity id or the transcript content' not in skill
+
+
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
     """No opt-in input is read without a marker: a missing process-meeting
     skill or work root changes nothing for a default recording."""
