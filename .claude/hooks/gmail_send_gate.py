@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""PreToolUse gate for Gmail calls that can send mail or delete drafts.
+"""PreToolUse hook — block Gmail calls that send mail or delete drafts.
 
-A drafts update can deliver mail as a side effect. Sending or deleting needs a
-per-message operator approval in chat and an inline ATELES_ALLOW_GMAIL_SEND=1
-prefix on the command that starts the call. Reads and draft creation are free.
-The hook checks command text, not files that a command runs. One approved
-foreground command opens one session window and its launcher pass allows one
-Gmail call. PostToolUse and PostToolUseFailure close the window.
+A drafts update can deliver mail as a side effect. Sending or deleting a draft
+needs per-message operator approval in chat. Put ATELES_ALLOW_GMAIL_SEND=1
+inline before the command to record that approval; an exported variable does
+not approve later commands. Reads and draft creation need no approval.
+The hook checks command text, not files that a command runs. Its launcher pass
+covers one gated call. A session has one open approval at a time; it ends with
+its command, which runs in the foreground. PostToolUse and PostToolUseFailure
+close the window. An approved command cut off before then can use --close.
 
 Malformed hook input and pass-recording errors remain fail-open; the launcher
 refuses gated calls without a pass. A missing classifier refuses relevant calls.
@@ -339,7 +341,8 @@ def main() -> int:
         except ApprovalOpen as exc:
             until = datetime.fromtimestamp(exc.ends_at).strftime("%H:%M")
             return deny("Refused: another approved command of this session is still running; "
-                        f"try again when it has ended, at the latest at {until}.")
+                        f"try again when it has ended, at the latest at {until}. If it was refused or cut "
+                        f"off, run python3 '{Path(__file__).with_name('gmail_pass_cleanup.py')}' --close first.")
         except Exception as exc:  # noqa: BLE001 — launcher refuses without a recorded pass
             log(f"approval could not be recorded: {exc}")
     return 0

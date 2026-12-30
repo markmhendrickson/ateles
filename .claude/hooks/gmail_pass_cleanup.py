@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """PostToolUse Bash hook: remove unused foreground Gmail approval passes."""
+import os
 import sys
 from pathlib import Path
 
@@ -10,6 +11,9 @@ from gmail_gate import close_approval  # noqa: E402
 
 
 def main():
+    if sys.argv[1:] == ["--close"]:  # by hand, for an approved command that was refused or cut off
+        close_approval(os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID"), None)
+        return 0
     payload = read_hook_input()
     if payload.get("tool_name") == "Bash":
         close_approval(payload.get("session_id"), tool_use_id=payload.get("tool_use_id"))

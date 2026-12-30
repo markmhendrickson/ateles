@@ -6,6 +6,8 @@ One open approval per session gives one gated call until the command ends.
 Deliberate bypass and processes left running after their command ends are not covered.
 """
 import hashlib
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import secrets
@@ -162,51 +164,42 @@ def _read_approval(path, session_id):
     return record
 
 
+@contextmanager
+def _locked(folder):
+    """Let one open or close run at a time; the lock ends with the process."""
+    with open(folder / "lock", "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def open_approval(session_id, tool_use_id, actions, folder=None):
-    """Publish a complete record atomically; only one opener wins per session."""
+    """Open the one window of this session, or raise ApprovalOpen."""
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("a session id is required for a command approval")
     folder = Path(folder) if folder is not None else state_dir()
     _secure_dir(folder)
     approval = _approval_path(folder, session_id)
-    for attempt in range(2):
-        token = secrets.token_hex(16)
-        passed = folder / ("pass-" + token)
-        temporary = folder / ("new-" + token)
-        descriptor = os.open(str(passed), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.close(descriptor)
-        published = False
+    with _locked(folder):
         try:
-            descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            existing = _read_approval(approval, session_id)
+        except FileNotFoundError:
+            existing = None
+        except DamagedPassError:
+            raise ApprovalOpen(time.time() + MAX_AGE)
+        if existing is not None:
+            if time.time() - existing["time"] <= MAX_AGE:
+                raise ApprovalOpen(existing["time"] + MAX_AGE)
+            _remove(folder / ("pass-" + existing["token"]))
+        token = secrets.token_hex(16)
+        temporary = folder / ("new-" + token)
+        for path, text in ((folder / ("pass-" + token), ""), (temporary, json.dumps(
+                {"time": time.time(), "session_id": session_id, "tool_use_id": tool_use_id,
+                 "actions": list(actions), "token": token}))):
+            descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump({"time": time.time(), "session_id": session_id,
-                           "tool_use_id": tool_use_id, "actions": list(actions),
-                           "token": token}, stream, separators=(",", ":"))
-            try:
-                os.link(temporary, approval)
-                published = True
-                return approval
-            except FileExistsError:
-                try:
-                    existing = _read_approval(approval, session_id)
-                except FileNotFoundError:
-                    if attempt == 0:
-                        continue
-                    raise ApprovalOpen(time.time() + MAX_AGE)
-                except DamagedPassError:
-                    raise ApprovalOpen(time.time() + MAX_AGE)
-                ends_at = existing["time"] + MAX_AGE
-                if ends_at >= time.time() or attempt:
-                    raise ApprovalOpen(ends_at)
-                old = folder / ("claimed-" + secrets.token_hex(16))
-                os.rename(approval, old)
-                _remove(folder / ("pass-" + existing["token"]))
-                _remove(old)
-        finally:
-            _remove(temporary)
-            if not published:
-                _remove(passed)
-    raise ApprovalOpen(time.time() + MAX_AGE)
+                stream.write(text)
+        os.replace(temporary, approval)
+    return approval
 
 
 def use_approval(args, session_id, approval_value, folder=None):
@@ -233,27 +226,28 @@ def use_approval(args, session_id, approval_value, folder=None):
 
 def close_approval(session_id, tool_use_id, folder=None):
     """Close this command's window and collect old temporary files."""
-    if not session_id:
-        return
     folder = Path(folder) if folder is not None else state_dir()
+    if not session_id or not folder.is_dir():
+        return
     approval = _approval_path(folder, session_id)
-    try:
-        record = _read_approval(approval, session_id)
-    except FileNotFoundError:
-        record = None
-    except DamagedPassError:
-        record = None
-        _remove(approval)
-    if record is not None and not (
-            record["tool_use_id"] and tool_use_id
-            and record["tool_use_id"] != tool_use_id
-            and time.time() - record["time"] <= MAX_AGE):
-        _remove(folder / ("pass-" + record["token"]))
-        _remove(approval)
-    for prefix in ("approval-", "pass-", "new-", "claimed-"):
-        for path in folder.glob(prefix + "*"):
-            try:
-                if time.time() - path.lstat().st_mtime > MAX_AGE:
-                    _remove(path)
-            except OSError:
-                pass
+    with _locked(folder):
+        try:
+            record = _read_approval(approval, session_id)
+        except FileNotFoundError:
+            record = None
+        except DamagedPassError:
+            record = None
+            _remove(approval)
+        if record is not None and not (
+                record["tool_use_id"] and tool_use_id
+                and record["tool_use_id"] != tool_use_id
+                and time.time() - record["time"] <= MAX_AGE):
+            _remove(folder / ("pass-" + record["token"]))
+            _remove(approval)
+        for prefix in ("approval-", "pass-", "new-", "claimed-"):
+            for path in folder.glob(prefix + "*"):
+                try:
+                    if time.time() - path.lstat().st_mtime > MAX_AGE:
+                        _remove(path)
+                except OSError:
+                    pass
