@@ -31,6 +31,47 @@ for _p in (_HERE, _REPO_ROOT):
 import task_reconciler as tr  # noqa: E402
 
 
+def test_terminal_hold_sweep_closes_only_finished_tasks(monkeypatch):
+    """The observable effect: a finished task loses its pending PLAN hold."""
+    from lib.daemon_runtime import gating
+
+    rows = [
+        {"entity_id": "hold_done", "snapshot": {"task_entity_id": "task_done", "status": "awaiting_operator"}},
+        {"entity_id": "hold_live", "snapshot": {"task_entity_id": "task_live", "status": "awaiting_operator"}},
+        {"entity_id": "hold_unreadable", "snapshot": {"task_entity_id": "task_unknown", "status": "awaiting_operator"}},
+    ]
+    monkeypatch.setattr(gating, "query_entities", lambda *a, **k: {"entities": rows, "total": 3})
+    reads = []
+
+    def read_task(task_id):
+        reads.append(task_id)
+        return {"task_done": {"status": "done"}, "task_live": {"status": "awaiting_approval"}}.get(task_id)
+
+    monkeypatch.setattr(gating, "fetch_task_snapshot", read_task)
+    closed = []
+    monkeypatch.setattr(gating, "supersede_checkpoint", lambda hold_id, **kwargs: closed.append((hold_id, kwargs)) or True)
+    counts, next_offset = tr.sweep_terminal_holds(dry_run=False)
+
+    assert closed == [("hold_done", {"handler": "apis-terminal-hold-sweep", "reason": "task finished", "task_status": "done"})]
+    assert reads.count("task_unknown") == 2
+    assert counts["closed"] == 1
+    assert counts["unreadable_task"] == 1
+    assert next_offset == 0
+
+
+def test_terminal_hold_dry_run_never_writes(monkeypatch):
+    from lib.daemon_runtime import gating
+
+    monkeypatch.setattr(gating, "query_entities", lambda *a, **k: {"entities": [
+        {"entity_id": "hold_cancelled", "snapshot": {"task_entity_id": "task_cancelled", "status": "awaiting_operator"}},
+    ], "total": 1})
+    monkeypatch.setattr(gating, "fetch_task_snapshot", lambda task_id: {"status": "cancelled"})
+    monkeypatch.setattr(gating, "supersede_checkpoint", lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry run wrote")))
+    counts, _ = tr.sweep_terminal_holds(dry_run=True)
+    assert counts["would_close"] == 1
+    assert counts["closed"] == 0
+
+
 _OLD = 10_000.0  # comfortably past any default grace window
 
 
