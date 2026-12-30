@@ -17,7 +17,7 @@ import gmail_gate  # noqa: E402
 SEND = ["gmail", "users", "messages", "send"]
 
 
-def _open(folder, session="one", tool_id=None, actions=("messages send",)):
+def _open(folder, session="one", tool_id="command", actions=("messages send",)):
     return gmail_gate.open_approval(session, tool_id, list(actions), folder)
 
 
@@ -69,6 +69,47 @@ def test_approval_needs_a_session(tmp_path, session):
     with pytest.raises(ValueError):
         _open(tmp_path, session)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("tool_id", [None, "", 7])
+def test_other_command_cannot_close_unowned_approval(tmp_path, tool_id):
+    """There is none: an approval without the id of its command does not open."""
+    with pytest.raises(ValueError, match="needs the ids"):
+        _open(tmp_path, tool_id=tool_id)
+    assert not list(tmp_path.iterdir())
+    _open(tmp_path)
+    gmail_gate.close_approval("one", "other", tmp_path)
+    assert _use(tmp_path)
+
+
+def test_claim_crossing_expiry_is_refused(tmp_path, monkeypatch):
+    _open(tmp_path)
+    rename, now = os.rename, time.time
+
+    def after_a_pause(source, target):
+        monkeypatch.setattr(gmail_gate.time, "time", lambda: now() + gmail_gate.MAX_AGE + 1)
+        rename(source, target)
+
+    monkeypatch.setattr(gmail_gate.os, "rename", after_a_pause)
+    assert _use(tmp_path) is False
+    monkeypatch.undo()
+    assert not _use(tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["text", "directory"])
+def test_damaged_record_ends_after_ten_minutes_without_a_close(tmp_path, damage):
+    approval = _open(tmp_path)
+    if damage == "text":
+        approval.write_text("{")
+    else:
+        approval.unlink()
+        approval.mkdir()
+    for age, opens in ((gmail_gate.MAX_AGE - 5, False), (gmail_gate.MAX_AGE + 1, True)):
+        written = time.time() - age
+        os.utime(approval, (written, written))
+        assert _try_open("one", tmp_path) is opens
+    assert _use(tmp_path)
+    assert not _use(tmp_path)
 
 
 def test_second_approval_is_refused_until_the_first_is_closed(tmp_path):
@@ -191,7 +232,7 @@ def test_expired_approval_gives_nothing_and_is_replaced(tmp_path):
 
 
 EDITS = {"time": ("time", time.time() + 86400), "nan": ("time", float("nan")), "negative": ("time", -1),
-         "field": ("tool_use_id", 7), "actions": ("actions", [7]), "token": ("token", "../bad"),
+         "field": ("tool_use_id", 7), "no owner": ("tool_use_id", None), "empty owner": ("tool_use_id", ""), "actions": ("actions", [7]), "token": ("token", "../bad"),
          "session": ("session_id", "other")}
 TEXTS = {"json": "{", "array": "[]", "object": "{}", "nested": "[" * 200000}
 FIELDS = ("time", "actions", "token", "tool_use_id")
@@ -219,7 +260,9 @@ def test_damaged_record_refuses_only_its_session(tmp_path, damage):
         bad.write_text(json.dumps(value))
     with pytest.raises(gmail_gate.DamagedPassError):
         _use(tmp_path)
-    assert not _try_open("one", tmp_path)
+    with pytest.raises(gmail_gate.ApprovalOpen, match="record of this session is damaged") as refused:
+        _open(tmp_path)
+    assert refused.value.damaged and refused.value.ends_at == bad.lstat().st_mtime + gmail_gate.MAX_AGE
     assert _use(tmp_path, "other")
     for ended in ("another", "bad", ""):
         gmail_gate.close_approval("one", ended, tmp_path)

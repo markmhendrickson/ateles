@@ -118,11 +118,13 @@ class DamagedPassError(ValueError):
 
 
 class ApprovalOpen(ValueError):
-    """An approval for this session is already open."""
+    """No new approval for this session before ends_at, or before a close by hand."""
 
-    def __init__(self, ends_at):
+    def __init__(self, ends_at, damaged=False):
         self.ends_at = ends_at
-        super().__init__("another approved command of this session is still running")
+        self.damaged = damaged
+        super().__init__("the approval record of this session is damaged" if damaged
+                         else "another approved command of this session is still running")
 
 
 def _approval_path(folder, session_id):
@@ -140,6 +142,10 @@ def _remove(path):
         pass
 
 
+def _is_id(value):
+    return isinstance(value, str) and bool(value)
+
+
 def _read_approval(path, session_id):
     try:
         mode = path.lstat().st_mode
@@ -154,8 +160,7 @@ def _read_approval(path, session_id):
     if (not isinstance(record, dict) or type(record.get("time")) not in (int, float)
             or not 0 <= record["time"] <= time.time() + 5
             or record.get("session_id") != session_id
-            or "tool_use_id" not in record
-            or not isinstance(record["tool_use_id"], (str, type(None)))
+            or not _is_id(record.get("tool_use_id"))
             or not isinstance(record.get("actions"), list)
             or any(not isinstance(action, str) for action in record["actions"])
             or not isinstance(record.get("token"), str)
@@ -173,9 +178,9 @@ def _locked(folder):
 
 
 def open_approval(session_id, tool_use_id, actions, folder=None):
-    """Open the one window of this session, or raise ApprovalOpen."""
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("a session id is required for a command approval")
+    """Open the one window of this session for one command, or raise ApprovalOpen."""
+    if not _is_id(session_id) or not _is_id(tool_use_id):
+        raise ValueError("an approval needs the ids of its session and its command")
     folder = Path(folder) if folder is not None else state_dir()
     _secure_dir(folder)
     approval = _approval_path(folder, session_id)
@@ -185,7 +190,11 @@ def open_approval(session_id, tool_use_id, actions, folder=None):
         except FileNotFoundError:
             existing = None
         except DamagedPassError:
-            raise ApprovalOpen(time.time() + MAX_AGE)
+            existing = None
+            ends_at = approval.lstat().st_mtime + MAX_AGE
+            if time.time() <= ends_at:
+                raise ApprovalOpen(ends_at, damaged=True)
+            _remove(approval)
         if existing is not None:
             if time.time() - existing["time"] <= MAX_AGE:
                 raise ApprovalOpen(existing["time"] + MAX_AGE)
@@ -211,8 +220,6 @@ def use_approval(args, session_id, approval_value, folder=None):
         record = _read_approval(_approval_path(folder, session_id), session_id)
     except FileNotFoundError:
         return False
-    if time.time() - record["time"] > MAX_AGE:
-        return False
     if record["actions"] and gated_action(args) not in record["actions"]:
         return False
     claimed = folder / ("claimed-" + secrets.token_hex(16))
@@ -224,7 +231,8 @@ def use_approval(args, session_id, approval_value, folder=None):
     _remove(claimed)
     if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
         raise DamagedPassError("wrong pass type or mode")
-    return True
+    # After the claim, so that no pause before it can stretch the limit.
+    return time.time() - record["time"] <= MAX_AGE
 
 
 def close_approval(session_id, tool_use_id, folder=None):
@@ -249,7 +257,7 @@ def close_approval(session_id, tool_use_id, folder=None):
                 _remove(approval)
         if record is not None and (
                 tool_use_id is None
-                or record["tool_use_id"] in (None, "", tool_use_id)
+                or record["tool_use_id"] == tool_use_id
                 or time.time() - record["time"] > MAX_AGE):
             _remove(folder / ("pass-" + record["token"]))
             _remove(approval)

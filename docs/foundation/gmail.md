@@ -70,9 +70,10 @@ the variable is exported. The record holds the time, the session and tool-use
 ids and the kind of action the command shows, never command text. The launcher
 takes the right to the call in one atomic step before it starts the original.
 
-A command that ends closes only its own approval. A damaged record does not
-name its command, so no other command clears it: the session gets no new
-approval until ten minutes have passed or someone closes it by hand
+An approval names its command, and a command that ends closes only its own. No
+approval opens without the ids of the session and the command. A damaged record
+does not name its command, so no other command clears it: the session gets no
+new approval until ten minutes have passed or someone closes it by hand
 (`gmail_pass_cleanup.py --close`). Closing by hand takes the right away in any
 state; use it only when the approved command has ended.
 
