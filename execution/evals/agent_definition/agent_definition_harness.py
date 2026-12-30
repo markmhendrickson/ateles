@@ -131,6 +131,7 @@ def run_scenario(scenario: dict, *, mutation: str = "none") -> dict:
 
         mp.setattr(al, "_sleep", _sleep, raising=False)
         mp.setattr(al, "_monotonic", lambda: vclock["now"], raising=False)
+        mp.setattr(skill_runner, "_authority_read_sleep", _sleep)
         # This eval counts definition reads; policies are an independent authority fixture.
         mp.setattr(skill_runner, "_load_active_policy_prompt", lambda role, **kw: "")
         skill_runner._agent_def_cache.clear()
@@ -234,6 +235,9 @@ def run_scenario(scenario: dict, *, mutation: str = "none") -> dict:
         if mutation == "no_retry":
             mp.setattr(al, "LOAD_BACKOFFS_S", ())
             mp.setattr(al, "STARTUP_LOAD_BUDGET", dataclasses.replace(al.STARTUP_LOAD_BUDGET, backoffs_s=()))
+            mp.setattr(skill_runner, "_DEFINITION_READ_BUDGET", dataclasses.replace(
+                skill_runner._DEFINITION_READ_BUDGET, backoffs_s=(),
+            ))
         if mutation == "retry_rejected":
             mp.setattr(al, "_RETRYABLE_LOAD_CODES", al._RETRYABLE_LOAD_CODES | {"rejected"})
 

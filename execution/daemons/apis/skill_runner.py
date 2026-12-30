@@ -935,12 +935,17 @@ def _notify_dropped_allowlist_rules(
 # dispatch for the same role.
 _agent_def_cache: dict[str, AgentDefinition] = {}
 
-# Each dispatch admission read has at most three eight-second attempts and
-# two bounded waits. A fresh loader is used for each attempt; the definition
-# cache is populated only after admission, and policy reads are never cached.
+# Policy admission has at most three eight-second reads and two bounded waits.
+# Policy reads are never cached; definitions are cached only after admission.
 _AUTHORITY_READ_BUDGET = LoadBudget(
     total_s=8.0, signed_request_timeout_s=8.0,
     bearer_request_timeout_s=8.0, backoffs_s=(),
+)
+# A definition uses the loader's retry codes and the short definition waits.
+# Three full eight-second requests plus both waits fit within this one deadline.
+_DEFINITION_READ_BUDGET = LoadBudget(
+    total_s=27.0, signed_request_timeout_s=8.0,
+    bearer_request_timeout_s=8.0, backoffs_s=(0.5, 1.5),
 )
 _AUTHORITY_READ_BACKOFFS = (2.0, 4.0)
 _authority_read_sleep = time.sleep
@@ -977,10 +982,9 @@ def _load_agent_def(role: str, *, fresh: bool = False) -> AgentDefinition:
         requested = role.strip().lower() if isinstance(role, str) else ''
         if not requested:
             raise AgentDefinitionUnavailable(str(role), 'invalid_name', 1)
-        agent_def = admit_agent_definition(_retry_authority_read(
-            lambda: AgentLoader(requested, budget=_AUTHORITY_READ_BUDGET).load(),
-            requested, AgentDefinitionUnavailable,
-        ), requested)
+        agent_def = admit_agent_definition(
+            AgentLoader(requested, budget=_DEFINITION_READ_BUDGET).load(), requested
+        )
         if (not isinstance(agent_def.name, str)
                 or agent_def.name.strip().lower() != requested
                 or not isinstance(agent_def.entity_id, str)
@@ -992,10 +996,9 @@ def _load_agent_def(role: str, *, fresh: bool = False) -> AgentDefinition:
         return agent_def
     if role in _agent_def_cache:
         return admit_agent_definition(_agent_def_cache[role], role)
-    agent_def = admit_agent_definition(_retry_authority_read(
-        lambda: AgentLoader(role, budget=_AUTHORITY_READ_BUDGET).load(),
-        role, AgentDefinitionUnavailable,
-    ), role)
+    agent_def = admit_agent_definition(
+        AgentLoader(role, budget=_DEFINITION_READ_BUDGET).load(), role
+    )
     _agent_def_cache[role] = agent_def
     return agent_def
 
