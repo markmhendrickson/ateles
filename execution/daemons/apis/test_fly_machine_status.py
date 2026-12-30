@@ -325,6 +325,26 @@ def test_status_names_holding_run_and_waiting_tasks(env, capsys, caplog):
     assert all(w["age_seconds"] >= 0 for w in row["waiters"])
 
 
+def test_status_counts_only_live_waiters_with_reused_pid(env, capsys, caplog):
+    ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
+    now = time.time()
+    ledger.queue_enter("fly-aaaaaaaaaaaaaaaa", "codex", "ent_live", "live", now)
+    ledger.queue_enter("fly-bbbbbbbbbbbbbbbb", "codex", "ent_stale", "stale", now)
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"] = {
+            "live": {**fly_runner.this_process_owner("live"), "heartbeat": now},
+            "stale": {**fly_runner.this_process_owner("stale"), "heartbeat": now - 10000},
+        }
+        ledger._save(doc)
+    fake = Fake({IDS["codex"]: _machine(IDS["codex"], "stopped", {})})
+    code, out, _, _ = run(capsys, caplog, ["--provider", "codex"], fake)
+    assert code == 0
+    row = envelope(out)["machines"][0]
+    assert row["queued_count"] == 1
+    assert [waiter["task_id"] for waiter in row["waiters"]] == ["ent_live"]
+
+
 def test_unreadable_queue_is_unknown_in_status(env, capsys, caplog):
     fly_runner.FlyConfig.from_env().ledger_path.write_text("{broken", encoding="utf-8")
     fake = Fake({IDS["claude"]: _machine(IDS["claude"])})
