@@ -112,6 +112,19 @@ def test_damaged_record_ends_after_ten_minutes_without_a_close(tmp_path, damage)
     assert not _use(tmp_path)
 
 
+def test_clock_set_back_does_not_block_new_approvals(tmp_path, monkeypatch):
+    """The record then comes from the future. It gives no right, and a new approval replaces it."""
+    approval, now = _open(tmp_path), time.time
+    os.utime(approval, (now(), now()))
+    monkeypatch.setattr(gmail_gate.time, "time", lambda: now() - 3600)
+    with pytest.raises(gmail_gate.DamagedPassError):
+        _use(tmp_path)
+    assert _try_open("one", tmp_path)
+    assert not _try_open("one", tmp_path)
+    assert _use(tmp_path)
+    assert not _use(tmp_path)
+
+
 def test_second_approval_is_refused_until_the_first_is_closed(tmp_path):
     _open(tmp_path, tool_id="first")
     with pytest.raises(gmail_gate.ApprovalOpen) as refused:

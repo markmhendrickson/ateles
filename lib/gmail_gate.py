@@ -191,9 +191,10 @@ def open_approval(session_id, tool_use_id, actions, folder=None):
             existing = None
         except DamagedPassError:
             existing = None
-            ends_at = approval.lstat().st_mtime + MAX_AGE
-            if time.time() <= ends_at:
-                raise ApprovalOpen(ends_at, damaged=True)
+            written = approval.lstat().st_mtime
+            # A date in the future (the clock was set back) gives no age; waiting for it would not end.
+            if -5 <= time.time() - written <= MAX_AGE:
+                raise ApprovalOpen(written + MAX_AGE, damaged=True)
             _remove(approval)
         if existing is not None:
             if time.time() - existing["time"] <= MAX_AGE:
