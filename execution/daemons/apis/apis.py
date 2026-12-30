@@ -2782,11 +2782,12 @@ _tasks_in_dispatch: dict[str, int] = {}
 # delivery (a read-back pull request, or a pushed branch whose ref GitHub reads
 # back with the recorded commit), and otherwise it is blocked as needing
 # reconciliation, with the evidence that was read written into its reason.
-# Recovery never routes a task for another run: a retry would need a ledger
+# Run settlement never dispatches a task for another run: a retry would need a ledger
 # transition that keeps the settled receipt as evidence and reserves a new
 # attempt, which this code does not have; automatic retry and that transition
 # are deferred to markmhendrickson/ateles#1967. A task with no settled, owned receipt
-# is left alone and reported. Every status write is conditioned on the version
+# is reported, and a task with no run, live waiter or receipt is settled. Every
+# status write is conditioned on the version
 # read with the expected status, so a task another worker moved meanwhile is
 # never overwritten, and a terminal task is never written at all.
 _RECOVERY_INTERVAL_S = 300
@@ -3539,6 +3540,156 @@ async def recover_unlaunched_fly_tasks(notifier: Notifier) -> dict:
     if counts["examined"]:
         log.info(f"[{DAEMON_NAME}] unlaunched Fly task recovery: {counts}")
     return counts
+
+
+def _approved_wait_checkpoint(task_id: str) -> bool | None:
+    """Whether a readable, authenticated approval can return a runless task to routed.
+
+    None means the checkpoint inventory or its attribution is unknown. An old
+    approval cannot authorize a new run: this only restores the pre-launch
+    lifecycle state for the operator to inspect.
+    """
+    try:
+        rows = checkpoints_for_task(task_id, strict=True)
+        if not isinstance(rows, list) or any(_malformed_checkpoint_row(row, task_id)
+                                              for row in rows):
+            return None
+        approved = [row for row in rows
+                    if (_record_snapshot(row) or {}).get("status", "").strip().lower()
+                    in CHECKPOINT_APPROVED_STATES]
+        if not approved:
+            return False
+        task_record = fetch_task_record(task_id)
+        if not isinstance(task_record, dict):
+            return None
+        for row in approved:
+            checkpoint_id = row["entity_id"]
+            authorization = read_authenticated_checkpoint_authorization(checkpoint_id, row)
+            if not isinstance(authorization, dict):
+                continue
+            user_id = authorization.get("user_id")
+            if (not user_id or not read_verified_entity_owner(
+                    checkpoint_id, row, expected_user_id=user_id)
+                    or not read_verified_entity_owner(
+                        task_id, task_record, expected_user_id=user_id)
+                    or not checkpoint_already_dispatched(_record_snapshot(row) or {})):
+                continue
+            if read_authenticated_checkpoint_resolution(
+                    checkpoint_id, row,
+                    required_approver_sub=str(authorization.get("required_approver_sub") or ""),
+                    required_approver_jkt=str(authorization.get("required_approver_jkt") or ""),
+                    expected_user_id=user_id) is not None:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 — unreadable authority is not a denial
+        return None
+
+
+def _unresolved_wait_receipts(doc: dict, task_id: str) -> list[tuple[str, dict]]:
+    """A runless not_delivered receipt proves no effect; all others stay guarded."""
+    return [(key, entry) for key, entry in _task_receipts(doc, task_id)
+            if (entry.get("status") != "not_delivered" or entry.get("run_id")
+                or entry.get("commit"))]
+
+
+def _settle_runless_fly_task(task_id: str, ledger, *, own_wait_ended: bool = False) -> str:
+    """Settle one executing Fly task only on complete, current negative evidence."""
+    try:
+        if ((not own_wait_ended and
+             (task_id in _tasks_in_dispatch or task_id in _detached_runs_in_progress))
+                or (own_wait_ended and _tasks_in_dispatch.get(task_id, 0) > 1)):
+            return "live"
+        task, _ = fetch_task_snapshot_and_version(task_id)
+        if not isinstance(task, dict) or normalize_status(task.get("status")) != TaskStatus.EXECUTING.value:
+            return "changed"
+        routed, _ = _fly_routed_delivery(task)
+        if routed is not True:
+            return "other" if routed is False else "unknown"
+        doc = ledger.snapshot()
+        if any(row.get("task_id") == task_id for row in doc["in_flight"].values()):
+            return "live"
+        if any(row.get("task_id") == task_id for row in doc["queue_waiters"].values()):
+            return "live"  # unknown owners also hold the task
+        if _unresolved_wait_receipts(doc, task_id):
+            return "receipt"  # including opened and pr_failed evidence
+        approved = _approved_wait_checkpoint(task_id)
+        if approved is None:
+            return "unknown"
+        # A waiter or reservation can appear while approval is being read.
+        # Only the versioned task write and a second ledger read may settle it.
+        doc = ledger.snapshot()
+        if (any(row.get("task_id") == task_id for row in doc["in_flight"].values())
+                or any(row.get("task_id") == task_id for row in doc["queue_waiters"].values())
+                or _unresolved_wait_receipts(doc, task_id)):
+            return "live"
+        reason = "Fly queue wait ended without a run"
+        status = TaskStatus.ROUTED if approved else TaskStatus.FAILED
+        writes = ([("status", status.value)] if approved else
+                  [("blocked_reason", reason), ("status", status.value)])
+        outcome = _conditional_recovery_write(
+            task_id, TaskStatus.EXECUTING.value, writes,
+            "fly-wait-ended", evidence={"status": TaskStatus.EXECUTING.value,
+                                        "title": task.get("title")})
+        return status.value if outcome else "unknown"
+    except Exception:  # noqa: BLE001 — any partial read/write is unknown
+        log.exception("[%s] Fly wait settlement unknown for %s", DAEMON_NAME, task_id)
+        return "unknown"
+
+
+async def settle_runless_fly_startup(notifier: Notifier) -> dict[str, int]:
+    """Settle runless executing tasks before accepting new dispatcher events."""
+    counts = {"routed": 0, "failed": 0, "unknown": 0}
+    try:
+        ledger = build_delivery._delivery_ledger()
+        await asyncio.to_thread(ledger.prune_dead_queue_waiters)
+        rows = await asyncio.to_thread(
+            query_all_entities, "task",
+            snapshot_filters={"status": {"op": "eq", "value": TaskStatus.EXECUTING.value}},
+            strict=True)
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not _exact_text(row.get("entity_id"))
+                for row in rows):
+            raise ValueError("incomplete executing task inventory")
+    except Exception as exc:  # noqa: BLE001 — never settle from a partial inventory
+        log.error("[%s] Fly wait startup settlement unknown (%s)", DAEMON_NAME,
+                  type(exc).__name__)
+        notifier.send("Fly wait startup settlement could not read its full evidence; "
+                      "executing tasks remain unchanged", priority=Priority.WARN,
+                      handler=DAEMON_NAME)
+        counts["unknown"] += 1
+        return counts
+    for row in rows:
+        outcome = await asyncio.to_thread(_settle_runless_fly_task, row["entity_id"], ledger)
+        if outcome in counts:
+            counts[outcome] += 1
+        if outcome in {"routed", "failed"}:
+            log.info("[%s] Fly wait startup settlement: task %s -> %s", DAEMON_NAME,
+                     row["entity_id"], outcome)
+        elif outcome == "unknown":
+            notifier.send(
+                f"Fly wait startup settlement could not prove an outcome for "
+                f"task {row['entity_id']}; it remains unchanged",
+                priority=Priority.WARN, handler=DAEMON_NAME)
+    return counts
+
+
+async def _finish_dispatch_with_wait_settlement(task_id: str, finish) -> None:
+    """Settle a wait even when cancellation skips the dispatch result path."""
+    try:
+        await finish()
+    finally:
+        try:
+            ledger = build_delivery._delivery_ledger()
+            outcome = await asyncio.to_thread(
+                _settle_runless_fly_task, task_id, ledger, own_wait_ended=True)
+            if outcome in {"routed", "failed"}:
+                log.info("[%s] Fly wait ended: task %s -> %s", DAEMON_NAME,
+                         task_id, outcome)
+            elif outcome == "unknown":
+                log.warning("[%s] Fly wait settlement unknown for task %s; "
+                            "state unchanged", DAEMON_NAME, task_id)
+        except Exception:  # noqa: BLE001 — preserve the original dispatch error
+            log.exception("[%s] Fly wait settlement failed for %s", DAEMON_NAME, task_id)
 
 
 async def _recover_unlaunched_fly_task(entity_id: str, listed: dict, notifier: Notifier,
@@ -6102,7 +6253,8 @@ async def _dispatch_task(
             )
             return None
         task = asyncio.create_task(
-            _finish_dispatch(), name=f"apis-dispatch-{entity_id}-{trigger}"
+            _finish_dispatch_with_wait_settlement(entity_id, _finish_dispatch),
+            name=f"apis-dispatch-{entity_id}-{trigger}"
         )
         _detached_runs_in_progress.add(entity_id)
         _background_dispatch_tasks.add(task)
@@ -6113,7 +6265,7 @@ async def _dispatch_task(
         task.add_done_callback(_background_dispatch_done)
         return True if correction_lifecycle is not None else None
 
-    await _finish_dispatch()
+    await _finish_dispatch_with_wait_settlement(entity_id, _finish_dispatch)
     return completed if correction_lifecycle is not None else None
 
 
@@ -8522,10 +8674,9 @@ async def main() -> None:
                 exc_info=True,
             )
 
-    # 6d. Fly deliveries cut off before launch: a task dispatched to Fly is
-    #     EXECUTING before its ledger receipt exists, so a restart in that
-    #     window strands it with nothing to resume it (2026-11-06). Report
-    #     those once, at startup; see recover_unlaunched_fly_tasks. Then, every
+    # 6d. Fly deliveries cut off before launch: startup settlement handles
+    #     runless tasks before the event stream; this sweep reports any that
+    #     remain uncertain. Then, every
     #     _RECOVERY_INTERVAL_S, recover executing tasks whose Fly run the
     #     ledger proves settled (recover_stranded_tasks): done on proven
     #     delivery, otherwise blocked for reconciliation. Nothing is relaunched.
@@ -8740,6 +8891,7 @@ async def main() -> None:
     # One bounded settlement before the event loop accepts new work. This is
     # read/write housekeeping, so it also runs when catch-up is off.
     await settle_orphaned_fly_startup()
+    await settle_runless_fly_startup(notifier)
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),
