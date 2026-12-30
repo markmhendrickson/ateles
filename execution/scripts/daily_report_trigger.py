@@ -7,6 +7,9 @@ before the end time is taken. The marker's path is new for each run and is given
 to that run's command only, so a marker found there was written for this run. A
 process that the command left behind may still write it before that look; it
 belongs to the same run, and that is accepted. Nothing written later counts.
+
+The record's `delivered` is true (marker there), false (looked, no marker file)
+or null (unknown: not looked yet, or the marker could not be inspected).
 """
 
 from __future__ import annotations
@@ -37,11 +40,13 @@ COMMAND_SETTING = "ATELES_DAILY_REPORT_COMMAND"
 TIMEOUT_SECONDS = 480
 
 
-def _delivered(marker: Path) -> bool:
+def _delivered(marker: Path) -> bool | None:
     try:
         return stat.S_ISREG(marker.lstat().st_mode)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
 
 
 def _alert(notify, day: str, message: str, environ) -> None:
@@ -78,7 +83,7 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         record_path = directory / f"run-{day}.json"
         record = {"started_at": now.astimezone(MADRID).isoformat(),
                   "ended_at": None, "exit_code": None,
-                  "delivery_marker": str(marker), "delivered": False}
+                  "delivery_marker": str(marker), "delivered": None}
         with record_path.open("x", encoding="utf-8") as handle:
             json.dump(record, handle)
             handle.flush()
@@ -116,6 +121,9 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
         os.replace(temporary, record_path)
     except (OSError, RuntimeError, ValueError):
         _alert(notify, day, "Daily report completion record could not be written", environ)
+        return False
+    if record["delivered"] is None:
+        _alert(notify, day, "Daily report delivery is unknown: the delivery marker could not be inspected", environ)
         return False
     return exit_code == 0
 

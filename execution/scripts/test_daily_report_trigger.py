@@ -98,7 +98,8 @@ def test_preexisting_daily_marker_is_not_delivery(tmp_path):
     assert record["delivered"] is False
 
 
-def test_marker_permission_error_is_not_delivery(monkeypatch, tmp_path):
+@pytest.mark.parametrize("code", [0, 3])
+def test_marker_that_cannot_be_inspected_is_unknown_and_alerts(monkeypatch, tmp_path, code):
     env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
     original_lstat = Path.lstat
     marker_path = []
@@ -111,12 +112,16 @@ def test_marker_permission_error_is_not_delivery(monkeypatch, tmp_path):
     def run(_argv, *, env, **_kwargs):
         marker_path.append(Path(env["ATELES_DAILY_REPORT_DELIVERY_MARKER"]))
         marker_path[0].touch()
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=code)
 
+    notices = []
     monkeypatch.setattr(Path, "lstat", broken_lstat)
-    assert trigger.trigger(env, NOW, run, lambda *_args, **_kwargs: True, end_clock=lambda: NOW)
+    assert trigger.trigger(env, NOW, run, lambda *args, **kwargs: notices.append((args[0], kwargs)) or True,
+                           end_clock=lambda: NOW) is False
     record = json.loads((tmp_path / "run-2026-12-28.json").read_text())
-    assert record["delivered"] is False
+    assert record["delivered"] is None and record["exit_code"] == code and record["ended_at"]
+    assert len(notices) == 1 and "delivery is unknown" in notices[0][0]
+    assert notices[0][1]["dedupe_key"] == "daily-report:trigger:2026-12-28"
 
 
 def test_each_run_gets_its_own_marker_path(tmp_path):
@@ -127,7 +132,7 @@ def test_each_run_gets_its_own_marker_path(tmp_path):
         paths.append(str(marker))
         initial = json.loads((marker.parent / f"run-{marker.name[9:19]}.json").read_text())
         assert initial["delivery_marker"] == str(marker)
-        assert initial["delivered"] is False
+        assert initial["delivered"] is None
         return SimpleNamespace(returncode=0)
 
     for day, folder in [(NOW, tmp_path / "first"),
