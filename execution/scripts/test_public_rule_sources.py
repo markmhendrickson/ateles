@@ -24,7 +24,9 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -226,6 +228,53 @@ class RuleSourcesWorkflowPostureTest(unittest.TestCase):
         document = _load(ATELES_TESTS_WORKFLOW.read_text(encoding="utf-8"))
         paths = document.get("on", document.get(True))["pull_request"]["paths"]
         self.assertIn(".github/workflows/**", paths)
+
+    def test_pytest_summary_rejects_non_success_need(self) -> None:
+        workflow = _load(ATELES_TESTS_WORKFLOW.read_text(encoding="utf-8"))
+        summary = workflow["jobs"]["pytest"]
+        needs = summary["needs"]
+        step = next(
+            step
+            for step in summary["steps"]
+            if step.get("name") == "Require every test job to succeed"
+        )
+        env_jobs = {}
+        for variable, expression in step["env"].items():
+            match = re.fullmatch(
+                r"\$\{\{\s*needs\[['\"]([^'\"]+)['\"]\]\.result\s*\}\}", expression
+            )
+            self.assertIsNotNone(match, variable)
+            env_jobs[variable] = match.group(1)
+        self.assertEqual(set(env_jobs.values()), set(needs))
+
+        def run_summary(results: dict[str, str]) -> int:
+            env = {
+                **os.environ,
+                **{variable: results[job] for variable, job in env_jobs.items()},
+            }
+            return subprocess.run(
+                [
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    step["run"],
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).returncode
+
+        successful = dict.fromkeys(needs, "success")
+        self.assertEqual(run_summary(successful), 0)
+        for job in needs:
+            for result in ("failure", "skipped", "cancelled"):
+                with self.subTest(job=job, result=result):
+                    self.assertNotEqual(run_summary({**successful, job: result}), 0)
 
 
 def _write(path: Path, text: str) -> None:
