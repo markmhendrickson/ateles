@@ -298,3 +298,83 @@ def test_alert_names_home_relative_record_and_log_folders(tmp_path):
                            lambda *args, **_kwargs: notices.append(args[0]) or True) is False
     assert "~/.local/state/ateles/daily-report" in notices[0] and "~/Library/Logs/ateles" in notices[0]
     assert str(tmp_path) not in notices[0]
+
+
+def _refused(env):
+    notices, calls = [], []
+    assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: calls.append(1),
+                           lambda *args, **kwargs: notices.append((args[0], kwargs)) or True) is False
+    assert calls == [] and len(notices) == 1
+    assert notices[0][1]["dedupe_key"] == "daily-report:trigger:2026-12-28"
+    return notices[0][0]
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o770, 0o777, 0o1777, 0o701])
+def test_folder_open_to_others_is_refused(tmp_path, mode):
+    folder = tmp_path / "state"
+    folder.mkdir()
+    folder.chmod(mode)
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(folder)}
+    assert "is not private" in _refused(env)
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode, accepted", [(0o777, False), (0o775, False), (0o1777, True), (0o755, True)])
+def test_folder_above_that_others_can_change_is_refused(tmp_path, mode, accepted):
+    above = tmp_path / "above"
+    above.mkdir()
+    above.chmod(mode)
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(above / "state")}
+    if accepted:
+        assert trigger.trigger(env, NOW, lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+                               lambda *_args, **_kwargs: pytest.fail("unexpected alert"), end_clock=lambda: NOW)
+        assert (above / "state").stat().st_mode & 0o777 == 0o700
+    else:
+        assert "lies in a folder that another user can change" in _refused(env)
+        assert not list(above.glob("state/*"))
+
+
+@pytest.mark.parametrize("whose", ["folder", "above"])
+def test_folder_of_another_user_is_refused(tmp_path, monkeypatch, whose):
+    folder = tmp_path / "above/state"
+    folder.mkdir(parents=True)
+    folder.chmod(0o700)
+    foreign = folder if whose == "folder" else folder.parent
+    original = Path.stat
+
+    def stat_of_another_user(path, **kwargs):
+        info = original(path, **kwargs)
+        if path == foreign.resolve():
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1)
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat_of_another_user)
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(folder)}
+    assert ("is not private" if whose == "folder" else "another user can change") in _refused(env)
+    assert list(folder.iterdir()) == []
+
+
+def test_link_is_judged_by_the_folder_it_leads_to(tmp_path):
+    target = tmp_path / "shared"
+    target.mkdir()
+    target.chmod(0o777)
+    link = tmp_path / "state"
+    link.symlink_to(target)
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(link)}
+    assert "is not private" in _refused(env)
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("state", ["", "   "])
+def test_missing_state_folder_is_refused(state):
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": state}
+    assert "ATELES_DAILY_REPORT_STATE_DIR is missing" in _refused(env)
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError, ValueError])
+def test_state_folder_that_cannot_be_read_alerts(error, monkeypatch, tmp_path):
+    def broken(_environ, create=False):
+        raise error("bad state")
+    monkeypatch.setattr(trigger, "state_folder", broken)
+    env = {"ATELES_DAILY_REPORT_COMMAND": "report", "ATELES_DAILY_REPORT_STATE_DIR": str(tmp_path)}
+    assert "could not be written or located" in _refused(env)

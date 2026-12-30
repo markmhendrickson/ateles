@@ -22,14 +22,19 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from execution.scripts.daily_report_state import (  # noqa: E402
+    STATE_SETTING,
+    UntrustedStateFolder,
+    state_folder,
+)
+
 MADRID = ZoneInfo("Europe/Madrid")
 COMMAND_SETTING = "ATELES_DAILY_REPORT_COMMAND"
-STATE_SETTING = "ATELES_DAILY_REPORT_STATE_DIR"
 TIMEOUT_SECONDS = 480
-
-
-class RelativeStateFolder(ValueError):
-    """The configured state folder did not expand to an absolute path."""
 
 
 def _delivered(marker: Path) -> bool:
@@ -66,19 +71,11 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
     if not argv:
         _alert(notify, day, f"Daily report refused: {COMMAND_SETTING} is empty", environ)
         return False
-    state = environ.get(STATE_SETTING, "").strip()
-    if not state:
-        _alert(notify, day, f"Daily report refused: {STATE_SETTING} is missing", environ)
-        return False
     try:
-        directory = Path(state).expanduser()
-        if not directory.is_absolute():
-            raise RelativeStateFolder
-        directory = directory.resolve()
+        directory = state_folder(environ, create=True)
         # A path of its own for each run: a marker found there was written for this run.
         marker = directory / f"delivery-{day}-{secrets.token_hex(8)}.marker"
         record_path = directory / f"run-{day}.json"
-        directory.mkdir(parents=True, exist_ok=True)
         record = {"started_at": now.astimezone(MADRID).isoformat(),
                   "ended_at": None, "exit_code": None,
                   "delivery_marker": str(marker), "delivered": False}
@@ -86,8 +83,8 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
             json.dump(record, handle)
             handle.flush()
             os.fsync(handle.fileno())
-    except RelativeStateFolder:
-        _alert(notify, day, f"Daily report refused: {STATE_SETTING} is not an absolute path", environ)
+    except UntrustedStateFolder as exc:
+        _alert(notify, day, f"Daily report refused: {exc}", environ)
         return False
     except FileExistsError:
         _alert(notify, day, "Daily report refused: today's run record already exists", environ)
@@ -124,9 +121,6 @@ def trigger(environ, now: datetime, run_command, notify, end_clock=None) -> bool
 
 
 def main() -> int:
-    repo = Path(__file__).resolve().parents[2]
-    if str(repo) not in sys.path:
-        sys.path.insert(0, str(repo))
     import lib.daemon_runtime  # noqa: F401,PLC0415
     from lib.notify import Notifier  # noqa: PLC0415
 
