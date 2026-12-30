@@ -1609,7 +1609,7 @@ def test_reader_preflight_cli_before_inference(
     )
 
     class FixtureAgentLoader:
-        def __init__(self, role):
+        def __init__(self, role, *, budget=None):
             assert role == "pavo"
             self.role = role
 

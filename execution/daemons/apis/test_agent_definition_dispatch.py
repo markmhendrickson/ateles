@@ -53,6 +53,7 @@ def neotoma(monkeypatch):
     monkeypatch.setattr(al.ns, "via_cli_enabled", lambda: False)
     monkeypatch.setattr(al, "NEOTOMA_BEARER_TOKEN", "tok")
     monkeypatch.setattr(al, "_sleep", lambda s: None, raising=False)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", lambda seconds: None, raising=False)
     skill_runner._agent_def_cache.clear()
     import concurrent.futures
     import threading
@@ -150,12 +151,27 @@ def test_a_role_with_no_definition_is_refused(neotoma, monkeypatch):
 def test_a_timeout_then_success_dispatches_on_the_real_definition(neotoma, monkeypatch):
     neotoma["script"] = ["timeout", "real"]
     monkeypatch.setattr(skill_runner, "_provider_binaries", lambda: {})
+    sleeps = []
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
 
     result = _once()
 
     assert result.definition_unavailable is False
     assert skill_runner._agent_def_cache["pavo"].prompt_markdown == "# the real role prompt"
     assert skill_runner._agent_def_cache["pavo"].tools == ["Read"]
+    assert neotoma["calls"] == 2
+    assert sleeps == [2.0]
+
+
+def test_three_definition_timeouts_refuse_and_do_not_cache(neotoma, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
+    result = _once()
+    assert result.definition_unavailable
+    assert "3 attempt(s)" in result.error
+    assert neotoma["calls"] == 3
+    assert sleeps == [2.0, 4.0]
+    assert skill_runner._agent_def_cache == {}
 
 
 def test_dispatch_independently_refuses_a_reinstated_stand_in(neotoma, monkeypatch):
@@ -256,13 +272,18 @@ class _Transport:
     ids=["201", "204", "302", "404", "500", "status-string", "html"],
 )
 def test_a_bad_bearer_result_means_zero_dispatch_and_nothing_cached(neotoma, monkeypatch, answer):
-    monkeypatch.setattr(httpx, "post", lambda url, **kw: answer)
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: calls.append(1) or answer)
+    monkeypatch.setattr(skill_runner, "_authority_read_sleep", sleeps.append, raising=False)
 
     result = _once()
 
     assert result.definition_unavailable is True
     assert skill_runner._agent_def_cache == {}
     assert neotoma["spawned"] == []
+    assert calls == [1]
+    assert sleeps == []
 
 
 @pytest.mark.parametrize("answer", [(201, REAL), (302, REAL), ("200", REAL), (200,), None],
