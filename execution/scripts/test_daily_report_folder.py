@@ -75,6 +75,63 @@ def test_folder_that_may_not_be_read_is_refused_with_a_reason(tmp_path, monkeypa
     assert "cannot be made or read" in _refusal(tmp_path / "state", create=False)
 
 
+@pytest.mark.parametrize("error, reason", [(FileNotFoundError, "does not exist"),
+                                           (PermissionError, "cannot be made or read"),
+                                           (OSError, "cannot be made or read")])
+@pytest.mark.parametrize("step", ["lstat", "open"])
+def test_folder_disappears_before_sync_is_refused_with_reason(tmp_path, monkeypatch, step, error, reason):
+    """The check has passed; then a folder is gone or closed when it is looked at or opened for the disk."""
+    check, original, written = disk._check, getattr(os, step), []
+
+    def failing(path, *args, **kwargs):
+        if path == tmp_path:
+            raise error("synthetic")
+        return original(path, *args, **kwargs)
+
+    def checked(folder, create):
+        check(folder, create)
+        monkeypatch.setattr(disk.os, step, failing)
+
+    monkeypatch.setattr(disk, "_check", checked)
+    monkeypatch.setattr(disk, "write_through", written.append)
+    assert _refusal(tmp_path / "a/state") == f"{SETTING} leads to a folder that {reason}"
+    assert written == []
+
+
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("name", ["with\0zero", "with\ud800half"])
+def test_name_that_no_folder_can_have_is_refused_with_a_reason(tmp_path, name, create):
+    assert _refusal(f"{tmp_path}/{name}", create=create) == f"{SETTING} leads to a folder that cannot be made or read"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_no_folder_is_left_open(tmp_path, monkeypatch, fails):
+    opened, closed, original_open, original_close = [], [], os.open, os.close
+
+    def tracked_open(*args):
+        opened.append(original_open(*args))
+        return opened[-1]
+
+    def tracked_close(descriptor):
+        closed.append(descriptor)
+        original_close(descriptor)
+
+    def full(_descriptor):
+        raise OSError("synthetic full disk")
+
+    monkeypatch.setattr(disk.os, "open", tracked_open)
+    monkeypatch.setattr(disk.os, "close", tracked_close)
+    setting = {SETTING: str(tmp_path / "a/state")}
+    if fails:
+        monkeypatch.setattr(disk, "write_through", full)
+        with pytest.raises(OSError, match="synthetic full disk"):
+            disk.state_folder(setting, create=True)
+    else:
+        disk.state_folder(setting, create=True)
+    assert len(opened) > 2
+    assert sorted(opened) == sorted(closed)
+
+
 @pytest.mark.parametrize("mode", [0o755, 0o750, 0o770, 0o777, 0o1777, 0o701])
 def test_folder_open_to_others_is_refused(tmp_path, mode):
     folder = tmp_path / "state"

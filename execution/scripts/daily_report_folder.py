@@ -95,15 +95,24 @@ def state_folder(environ, create: bool = False) -> Path:
     if not folder.is_absolute():
         raise UntrustedStateFolder(f"{STATE_SETTING} is not an absolute path")
     folder = Path(os.path.normpath(folder))
+    changed: list[int] = []  # the open folders in which a name may be new
     try:
-        _check(folder, create)
-    except FileNotFoundError as exc:
-        raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that does not exist") from exc
-    except OSError as exc:
-        raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that cannot be made or read") from exc
-    if create:
-        # Every time, not only for a new folder: an earlier run may have made it and failed here.
-        for path in (folder, *folder.parents):
-            if os.lstat(path).st_uid == os.geteuid():
-                write_folder_through(path.parent)
+        try:
+            _check(folder, create)
+            if create:
+                # Every time, not only for a new folder: an earlier run may have made it and failed below.
+                for path in (folder, *folder.parents):
+                    if os.lstat(path).st_uid == os.geteuid():
+                        changed.append(os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY))
+        except UntrustedStateFolder:
+            raise
+        except FileNotFoundError as exc:
+            raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that does not exist") from exc
+        except (OSError, ValueError) as exc:  # ValueError: a name that no folder can have
+            raise UntrustedStateFolder(f"{STATE_SETTING} leads to a folder that cannot be made or read") from exc
+        for descriptor in changed:
+            write_through(descriptor)
+    finally:
+        for descriptor in changed:
+            os.close(descriptor)
     return folder
