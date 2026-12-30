@@ -12,10 +12,14 @@ One record per day, with two states:
 Other values are refused before anything is written. The order of the two times
 is left to the reader: a clock that was set back must not cost the outcome.
 
-Both functions return only when the file and its folder entry are on the disk,
-so a host crash cannot lose a reservation and let the command run twice on one
-day. A disk that cannot promise that is an error. A crash after `reserve` leaves
-the reserved record, and the day stays closed.
+Both functions return only when the file and its folder entry are on the disk
+and the file, read back, holds exactly the record. So a host crash cannot lose a
+reservation and let the command run twice on one day. A disk that cannot promise
+that is an error. A crash after `reserve` leaves the reserved record, and the day
+stays closed.
+
+A saved record is compared byte for byte with what this module writes, never by
+its parsed values: a damaged file can still parse to the right ones.
 """
 
 import json
@@ -31,25 +35,37 @@ class RecordError(ValueError):
     """The day's record is not the one that this run reserved, cannot be read, or would get a wrong value."""
 
 
-def _write_new(path: Path, record: dict) -> None:
-    with path.open("x", encoding="utf-8") as handle:
-        json.dump(record, handle)
-        handle.flush()
-        disk.write_through(handle.fileno())
+def _bytes(record: dict) -> bytes:
+    return json.dumps(record, sort_keys=True).encode()
 
 
-def _read(path: Path):
+def _holds(path: Path, record: dict) -> bool:
+    """Whether the file holds exactly this record."""
+    expected = _bytes(record)
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise ValueError("not a regular file")
-            with open(descriptor, encoding="utf-8", closefd=False) as handle:
-                return json.load(handle)
+            with open(descriptor, "rb", closefd=False) as handle:
+                return handle.read(len(expected) + 1) == expected
         finally:
             os.close(descriptor)
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError) as exc:
         raise RecordError("the day's record is missing or cannot be read") from exc
+
+
+def _confirm(path: Path, record: dict) -> None:
+    if not _holds(path, record):
+        raise RecordError("the record on the disk is not the one that was written")
+
+
+def _write_new(path: Path, record: dict) -> None:
+    with path.open("xb") as handle:
+        handle.write(_bytes(record))
+        handle.flush()
+        disk.write_through(handle.fileno())
+    _confirm(path, record)
 
 
 def _is_time(value) -> bool:
@@ -68,7 +84,10 @@ def _is_reserved(record) -> bool:
 
 
 def reserve(path: Path, started_at: str, delivery_marker: str) -> dict:
-    """Create the day's reserved record and return it. FileExistsError: the day has a record already."""
+    """Create the day's reserved record and return it. FileExistsError: the day has a record already.
+
+    After any other error the command must not start. What was written stays and keeps the day closed.
+    """
     record = {"started_at": started_at, "ended_at": None, "exit_code": None,
               "delivery_marker": delivery_marker, "delivered": None}
     if not _is_reserved(record):
@@ -81,11 +100,12 @@ def reserve(path: Path, started_at: str, delivery_marker: str) -> dict:
 def finish(path: Path, reserved: dict, *, ended_at: str, exit_code: int, delivered: bool | None) -> dict:
     """Replace the record that `reserve` returned with the finished one and return that.
 
-    If it fails, the record before or the complete new one stands, never a part.
+    If it fails, the record before or the complete new one stands, never a part;
+    which of the two is not known, so the reader looks at the file.
     """
     if not _is_time(ended_at) or type(exit_code) is not int or not (delivered is None or isinstance(delivered, bool)):
         raise RecordError("a finished record needs an end time with a zone, an exit code, and true, false or null")
-    if not _is_reserved(reserved) or _read(path) != reserved:
+    if not _is_reserved(reserved) or not _holds(path, reserved):
         raise RecordError("the day's record is not the one that this run reserved")
     record = {**reserved, "ended_at": ended_at, "exit_code": exit_code, "delivered": delivered}
     temporary = path.with_suffix(".json.tmp")
@@ -93,4 +113,5 @@ def finish(path: Path, reserved: dict, *, ended_at: str, exit_code: int, deliver
     _write_new(temporary, record)
     os.replace(temporary, path)
     disk.write_folder_through(path.parent)
+    _confirm(path, record)
     return record

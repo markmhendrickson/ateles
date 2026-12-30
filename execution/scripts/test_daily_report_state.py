@@ -78,11 +78,12 @@ def test_reservation_that_is_not_written_through_raises_and_keeps_the_day_closed
 
 def _put_in_place(path, kind):
     """What may stand where the reserved record should be."""
+    path_text = path.read_text()
     if kind != "missing":
         path.unlink()
     if kind == "link":
         other = path.with_name("other.json")
-        other.write_text(json.dumps(RESERVED))
+        other.write_text(path_text)
         path.symlink_to(other)
     elif kind == "folder":
         path.mkdir()
@@ -92,12 +93,14 @@ def _put_in_place(path, kind):
         path.unlink()
     else:
         path.write_text({"empty": "", "part": '{"started_at": "2026', "not text": "[" * 100_000, "list": "[]",
-                         "finished": json.dumps({**RESERVED, **DONE}),
-                         "other run": json.dumps({**RESERVED, "delivery_marker": "/other"})}[kind])
+                         "finished": json.dumps({**RESERVED, **DONE}, sort_keys=True),
+                         "other run": json.dumps({**RESERVED, "delivery_marker": "/other"}, sort_keys=True),
+                         "field twice": '{"started_at": "2020-01-01T00:00:00+00:00", ' + path_text[1:],
+                         "other layout": json.dumps(RESERVED, indent=1), "more after it": path_text + " "}[kind])
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty", "part", "not text", "list", "link", "folder", "pipe",
-                                  "finished", "other run"])
+                                  "finished", "other run", "field twice", "other layout", "more after it"])
 def test_finish_refuses_anything_but_the_record_this_run_reserved(path, kind):
     reserved = _reserve(path)
     _put_in_place(path, kind)
@@ -177,6 +180,52 @@ def test_any_whole_exit_code_and_a_clock_set_back_are_kept(path, code):
 def test_finished_record_keeps_what_is_known_about_the_delivery(path, delivered):
     state.finish(path, _reserve(path), **{**DONE, "delivered": delivered})
     assert _saved(path) == {**RESERVED, **DONE, "delivered": delivered}
+
+
+@pytest.mark.parametrize("which, stands", [("write_through", RESERVED), ("write_folder_through", {**RESERVED, **DONE})])
+def test_finish_that_is_not_written_through_raises_and_leaves_a_whole_record(path, monkeypatch, which, stands):
+    reserved = _reserve(path)
+    monkeypatch.setattr(disk, which, lambda _target: (_ for _ in ()).throw(OSError("no sync")))
+    with pytest.raises(OSError, match="no sync"):
+        state.finish(path, reserved, **DONE)
+    assert _saved(path) == stands
+
+
+@pytest.fixture
+def altering_disk(path, monkeypatch):
+    """A disk that reports success and keeps something else. Returns the switch that turns it on."""
+    return lambda: monkeypatch.setattr(disk, "write_through", lambda descriptor: os.pwrite(descriptor, b"[", 0))
+
+
+def test_reservation_that_reads_back_differently_raises_and_keeps_the_day_closed(path, altering_disk, monkeypatch):
+    altering_disk()
+    with pytest.raises(state.RecordError, match="not the one that was written"):
+        _reserve(path)
+    monkeypatch.undo()
+    with pytest.raises(FileExistsError):
+        _reserve(path)
+
+
+def test_finish_that_reads_back_differently_raises_and_keeps_the_reserved_record(path, altering_disk):
+    reserved = _reserve(path)
+    altering_disk()
+    with pytest.raises(state.RecordError, match="not the one that was written"):
+        state.finish(path, reserved, **DONE)
+    assert _saved(path) == RESERVED
+
+
+def test_finish_is_an_error_when_the_new_record_is_not_in_place(path, monkeypatch):
+    reserved = _reserve(path)
+    monkeypatch.setattr(state.os, "replace", lambda *_args: None)
+    with pytest.raises(state.RecordError, match="not the one that was written"):
+        state.finish(path, reserved, **DONE)
+    assert _saved(path) == RESERVED
+
+
+def test_written_record_that_cannot_be_read_back_is_an_error(path, monkeypatch):
+    monkeypatch.setattr(state.os, "open", lambda *_args, **_more: (_ for _ in ()).throw(OSError(errno.EIO, "read failed")))
+    with pytest.raises(state.RecordError, match="cannot be read"):
+        _reserve(path)
 
 
 def test_failed_finish_keeps_the_reserved_record(path, monkeypatch):
