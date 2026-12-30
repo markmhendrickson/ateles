@@ -33,7 +33,7 @@ def _status(comments, head):
 
 def test_cap_stays_three():
     assert rr.ROUND_CAP == 3
-    assert rr.CAP_REACHED == "round cap reached: split or cut scope"
+    assert rr.CAP_REACHED == "round cap reached"
 
 
 def _records(*rows):
@@ -92,27 +92,21 @@ def test_ambiguous_replacement_declaration_is_unknown(body):
         rr.replaces_pr(body)
 
 
-@pytest.mark.parametrize("body,stated", [
-    ("Cut: only the hold report, not the sweep", True),
-    ("Split: the payment half moves to its own pull request", True),
-    ("Replaces #7.\nCut: dropped the write half of the sweep", True),
-    ("Cut: short", False),
-    ("  Cut: indented lines are not a statement of the cut", False),
-    ("The cut: is mentioned in prose only, Cut: mid-line does not count", False),
-    ("This is a cut of the old scope", False),
-    ("", False),
-])
-def test_a_stated_cut_needs_a_column_zero_line_naming_the_smaller_scope(body, stated):
-    assert rr.states_cut(body) is stated
+def test_two_replacement_numbers_on_one_line_are_ambiguous():
+    with pytest.raises(ValueError, match="ambiguous replacement link"):
+        rr.replaces_pr("Replaces #7 and #8")
 
 
 def test_candidate_head_is_never_listed_among_the_reviewed_heads():
-    status = rr.DispatchRoundStatus(("1111111", "2222222"), 2, candidate_head="2222222")
+    reviewed_head, candidate_head = "1" * 40, "2" * 40
+    status = rr.DispatchRoundStatus((reviewed_head, candidate_head), 2,
+                                    candidate_head=candidate_head)
     text = status.describe()
-    assert "heads reviewed: 1111111" in text and "heads reviewed: 1111111, 2222222" not in text
-    assert "candidate 2222222 awaiting lens verdicts" in text
-    only = rr.DispatchRoundStatus(("3333333",), 1, candidate_head="3333333").describe()
-    assert "heads reviewed" not in only and "candidate 3333333 awaiting lens verdicts" in only
+    assert f"heads reviewed: {reviewed_head}" in text
+    assert f"heads reviewed: {reviewed_head}, {candidate_head}" not in text
+    assert f"candidate {candidate_head} awaiting lens verdicts" in text
+    only = rr.DispatchRoundStatus((candidate_head,), 1, candidate_head=candidate_head).describe()
+    assert "heads reviewed" not in only and f"candidate {candidate_head} awaiting lens verdicts" in only
 
 
 def test_unreviewed_head_is_a_candidate_not_an_all_clear_round():

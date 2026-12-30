@@ -5021,13 +5021,13 @@ class TestRoundCap:
             object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset({SWARM_LOGIN}), HEAD)
         assert status.refused and status.round_number == 4
 
-    @pytest.mark.parametrize("body,counted", [
-        ("Replaces: #7", True),
-        ("Replaces #7, which used its three review rounds.", True),
-        ("Replaces #7, which used its three review rounds.\nCut: dropped the write half of the sweep", False),
-        ("Replaces: #7\nSplit: the payment half moves to its own pull request", False),
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7",
+        "Replaces #7, which used its three review rounds.",
+        "Replaces #7, which used its three review rounds.\nCut: dropped the write half of the sweep",
+        "Replaces: #7\nSplit: the payment half moves to its own pull request",
     ])
-    async def test_a_stated_cut_starts_its_own_count(self, monkeypatch, body, counted):
+    async def test_replacement_chain_always_inherits_rounds(self, monkeypatch, body):
         async def former_pr(client, repo, number):
             assert number == 7
             return {"body": ""}
@@ -5040,8 +5040,7 @@ class TestRoundCap:
         monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
         status = await target.dispatched_rounds(
             object(), REPO, PR, {"body": body}, [], frozenset({SWARM_LOGIN}), HEAD)
-        assert status.refused is counted
-        assert status.round_number == (4 if counted else 1)
+        assert status.refused and status.round_number == 4
 
     @pytest.mark.parametrize("body", [
         "Replaces: #7\nReplaces: later",
@@ -5068,7 +5067,11 @@ class TestRoundCap:
             await target.dispatched_rounds(
                 object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
 
-    async def test_a_replacement_cycle_is_refused(self, monkeypatch):
+    @pytest.mark.parametrize("body", [
+        "Replaces: #7",
+        "Replaces: #7\nCut: the remainder moves to a later unit",
+    ])
+    async def test_a_replacement_cycle_is_refused(self, monkeypatch, body):
         async def former_pr(client, repo, number):
             return {"body": f"Replaces: #{PR}"}
 
@@ -5079,20 +5082,53 @@ class TestRoundCap:
         monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
         with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
             await target.dispatched_rounds(
-                object(), REPO, PR, {"body": "Replaces: #7"}, [], frozenset(), HEAD)
+                object(), REPO, PR, {"body": body}, [], frozenset(), HEAD)
 
     async def test_a_chain_of_twenty_one_replacements_is_refused(self, monkeypatch):
+        terminal = 7019
+
         async def former_pr(client, repo, number):
-            return {"body": f"Replaces: #{number + 1}"}
+            return {"body": f"Replaces: #{number + 1}" if number < terminal else ""}
 
         async def former_comments(client, repo, number):
             return []
 
         monkeypatch.setattr(target, "_fetch_pr", former_pr)
         monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        status = await target.dispatched_rounds(
+            object(), REPO, PR, {"body": "Replaces: #7000"}, [], frozenset(), HEAD)
+        assert status.round_number == 1 and not status.refused
+
+        terminal = 7020
         with pytest.raises(ValueError, match="cycles or exceeds 20 links"):
             await target.dispatched_rounds(
                 object(), REPO, PR, {"body": "Replaces: #7000"}, [], frozenset(), HEAD)
+
+    @pytest.mark.parametrize("former_body", [None, "Replaces #8\nReplaces #9"])
+    async def test_run_refuses_unknown_history_on_replaced_pr(
+        self, monkeypatch, capsys, former_body
+    ):
+        async def former_pr(client, repo, number):
+            assert number == 7
+            return {"body": former_body}
+
+        async def former_comments(client, repo, number):
+            assert number == 7
+            return []
+
+        monkeypatch.setattr(target, "_fetch_pr", former_pr)
+        monkeypatch.setattr(target, "_fetch_issue_comments", former_comments)
+        original_payload = _FakeClient._pr_payload
+
+        def replacement_payload(client):
+            payload = original_payload(client)
+            payload["body"] = "Replaces: #7"
+            return payload
+
+        monkeypatch.setattr(_FakeClient, "_pr_payload", replacement_payload)
+        code, client = await self._run(monkeypatch, _all_clear_comments(ALL_FOUR))
+        assert code == 1 and client.posted == []
+        assert "review round count unknown: PR #7" in capsys.readouterr().out
 
     async def test_run_refuses_when_the_replacement_chain_is_unreadable(self, monkeypatch, capsys):
         async def broken(*args, **kwargs):
@@ -5142,20 +5178,20 @@ class TestRoundCap:
         code, client = await self._run(monkeypatch, comments)
         out = capsys.readouterr().out
         assert code == 1 and client.posted == []
-        assert "round cap reached: split or cut scope" in out
+        assert "round cap reached" in out
         assert "round cap: REACHED" in out and "gate: FAIL" in out
 
     async def test_a_dry_run_reports_the_cap_too(self, monkeypatch, capsys):
         comments = _cap_round_comments(ROUND_HEADS) + _all_clear_comments(ALL_FOUR)
         code, client = await self._run(monkeypatch, comments, apply=False)
         assert code == 1 and client.posted == []
-        assert "round cap reached: split or cut scope" in capsys.readouterr().out
+        assert "round cap reached" in capsys.readouterr().out
 
     async def test_a_fourth_head_with_no_verdict_yet_already_says_so(self, monkeypatch, capsys):
         code, client = await self._run(monkeypatch, _cap_round_comments(ROUND_HEADS), apply=False)
         assert code == 1
         out = capsys.readouterr().out
-        assert "round cap reached: split or cut scope" in out
+        assert "round cap reached" in out
         assert "candidate" in out and "awaiting lens verdicts" in out
 
     async def test_empty_history_reports_awaiting_lens_verdicts(self, monkeypatch, capsys):

@@ -26,19 +26,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 ROUND_CAP = 3
-CAP_REACHED = "round cap reached: split or cut scope"
+CAP_REACHED = "round cap reached"
 OVERRIDE_COMMAND = "/override-round-cap"
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
 _REPLACES = re.compile(r"Replaces:?\s+#([1-9][0-9]*)\b", re.IGNORECASE)
-_CUT = re.compile(r"(?:Cut|Split):[ \t]+(\S.{18,}\S)\Z", re.IGNORECASE)
+_PR_REFERENCE = re.compile(r"#([1-9][0-9]*)\b")
 
 
 def replaces_pr(body: str) -> int | None:
     """The single replaced PR a body names; reject unreadable declarations.
 
     A line that starts with "Replaces" names the PR, with or without a colon
-    ("Replaces: #7" or "Replaces #7, which used its three review rounds"). Any
-    other line starting with "Replaces", or a second such line, is ambiguous.
+    ("Replaces: #7" or "Replaces #7, which used its three review rounds").
+    A second PR reference on the declaration line, another declaration, or an
+    unreadable declaration is ambiguous.
     """
     if not isinstance(body, str):
         raise ValueError("PR body is unreadable")
@@ -48,22 +49,10 @@ def replaces_pr(body: str) -> int | None:
         if not re.match(r"Replaces\b", stripped, re.IGNORECASE):
             continue
         match = _REPLACES.match(stripped)
-        if match is None or numbers:
+        if match is None or numbers or len(_PR_REFERENCE.findall(stripped)) != 1:
             raise ValueError("ambiguous replacement link")
         numbers.append(int(match.group(1)))
     return numbers[0] if numbers else None
-
-
-def states_cut(body: str) -> bool:
-    """Whether the body states the cut or split that lets another round run.
-
-    A line at column zero that starts "Cut:" or "Split:" and names the smaller
-    scope in at least 20 characters. A replacement that states its cut starts its
-    own count; one that does not inherits the replaced PR's rounds.
-    """
-    if not isinstance(body, str):
-        raise ValueError("PR body is unreadable")
-    return any(_CUT.fullmatch(line.rstrip()) for line in body.splitlines())
 
 
 @dataclass(frozen=True)
@@ -88,9 +77,9 @@ class DispatchRoundStatus:
         if len(self.per_pr) > 1:
             lines.append("  rounds by PR: " + ", ".join(f"#{n}: {c}" for n, c in self.per_pr))
         if self.candidate_head:
-            lines.append(f"  candidate {self.candidate_head[:7]} awaiting lens verdicts")
+            lines.append(f"  candidate {self.candidate_head} awaiting lens verdicts")
         if self.refused:
-            lines.append(f"{CAP_REACHED}. Split the unit or cut its scope before another panel.")
+            lines.append(f"{CAP_REACHED}. Obtain an operator override before another panel.")
         return "\n".join(lines)
 
 
@@ -106,8 +95,8 @@ def dispatched_round_status(records_by_pr: dict[int, dict[str, list]],
     """Review rounds for a PR and the PRs whose rounds it inherits.
 
     ``pr_order`` runs from the oldest inherited PR to the current one; the caller
-    stops the walk at a PR that states its cut. Each PR counts its own episodes the
-    way ``round_status`` does, so the same history gives the same number here and
+    follows every replacement link. Each PR counts its own episodes the way
+    ``round_status`` does, so the same history gives the same number here and
     there. Only posted verdicts count: a panel that was dispatched but never
     posted one is not a round. The unreviewed current head is a candidate round,
     so approval refuses round four. An order that cannot be established fails
@@ -219,7 +208,7 @@ class RoundStatus:
         elif self.capped:
             lines.append(
                 f"{CAP_REACHED}. Current head would be round {self.round_number}; "
-                "split the unit, cut its scope, or obtain an operator override."
+                "obtain an operator override."
             )
         return "\n".join(lines)
 
