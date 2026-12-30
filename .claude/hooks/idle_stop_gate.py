@@ -377,7 +377,7 @@ def _already_refused(session_id: str, role: str, owner: str, identifiers: list[s
         return False  # An unreadable receipt proves nothing, so refuse again.
 
 
-def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[str], idle: bool = False) -> None:
+def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[str], idle: bool = False) -> bool:
     path = si.state_path(session_id + "-idle-stop")
     payload = {"session_id": session_id, "role": role, "owner": owner,
                "task_ids": identifiers, "at": time.time()}
@@ -401,8 +401,9 @@ def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[st
             json.dump(payload, handle)
         os.chmod(temp_path, 0o600)
         os.replace(temp_path, path)
+        return True
     except OSError:
-        pass  # Failed persistence cannot turn a refusal into a pass.
+        return False  # Failed persistence cannot turn a refusal into a pass.
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -505,9 +506,13 @@ def main() -> int:
                 reasons.append("Owned task state is unknown: " + unknown + ".")
             identifiers = sorted(movable)
             if movable and not _already_refused(session_id, role, owner, identifiers):
-                _record_refusal(session_id, role, owner, identifiers)
-                reasons.append("Owned tasks in progress still need movement: " + _first_three(identifiers)
-                               + ". Move them or record a blocker on each task before ending the turn.")
+                recorded = _record_refusal(session_id, role, owner, identifiers)
+                movement = ("Owned tasks in progress still need movement: " + _first_three(identifiers)
+                            + ". Move them or record a blocker on each task before ending the turn.")
+                if not recorded:
+                    movement += (" The refusal receipt could not be written, so another stop may be refused too; "
+                                 "move these tasks or record a blocker on each.")
+                reasons.append(movement)
             notice = None
             try:
                 if read_error:
@@ -532,17 +537,25 @@ def main() -> int:
                                     and type(idle_at) in (int, float)
                                     and 0 <= time.time() - idle_at < _REPEAT_SECONDS)
                 if idle and not recently_refused:
-                    _record_refusal(session_id, role, owner, identifiers, idle=True)
+                    recorded = _record_refusal(session_id, role, owner, identifiers, idle=True)
                     named = ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3])
-                    reasons.append("Runnable high-priority work needs dispatch: " + named
+                    idle_reason = ("Runnable high-priority work needs dispatch: " + named
                                    + ". Dispatch the first one now (file or route a build or task for it) "
                                    "or set blocked_reason on the task to the one thing blocking it. "
-                                   "Set status to in progress when work is already moving. "
+                                   "Set status to in_progress when work is already moving. "
                                    "The gate reads status and blocked_reason; then stop.")
+                    if not recorded:
+                        idle_reason += (" The refusal receipt could not be written, so another stop may be refused too; "
+                                        "dispatch the first task, set blocked_reason, or set status to in_progress.")
+                    reasons.append(idle_reason)
             except Exception:  # noqa: BLE001 — receipt errors cannot hide found work
                 if idle:
                     reasons.append("Runnable high-priority work needs dispatch: "
-                                   + ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3]))
+                                   + ", ".join(f"{title} ({identifier})" for identifier, title, _ in idle[:3])
+                                   + ". Dispatch the first one now or set blocked_reason on the task. "
+                                   "Set status to in_progress when work is already moving. "
+                                   "The refusal receipt could not be written, so another stop may be refused too; "
+                                   "dispatch the first task, set blocked_reason, or set status to in_progress.")
             if reasons:
                 return _block(" ".join(reasons), notice)
             if notice:

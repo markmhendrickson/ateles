@@ -166,7 +166,8 @@ class TaskRules(GateCase):
         reason = self.assert_refused(IDLE, [task(status="ready", priority="urgent",
                                                 executor="ent_worker")])
         self.assertIn("ent_task1", reason)
-        self.assertIn("in progress", reason)
+        self.assertIn("Set status to in_progress", reason)
+        self.assertNotIn("in progress", reason)
 
     def test_low_priority_task_due_tomorrow_does_not_count(self):
         due = (gate.datetime.now(gate.timezone.utc).date() + timedelta(days=1)).isoformat()
@@ -223,6 +224,21 @@ class TaskRules(GateCase):
                     for i in range(11)]
             reason = self.assert_refused(UNKNOWN, rows)
         self.assertIn("incomplete", reason)
+
+    def test_malformed_candidate_page_refuses_and_logs(self):
+        def malformed(body, reply):
+            if "priority" in body["snapshot_filters"]:
+                reply["entities"] = [{"entity_id": "ent_task1", "snapshot": "unreadable"}]
+            return reply
+
+        code, reason = self.stop([task(status="ready", priority="urgent")], change=malformed)
+        self.assertEqual(code, 2, reason)
+        self.assertEqual(self.output["decision"], "block")
+        self.assertIn("task state is unknown", reason)
+        self.assertIn("task state is unknown", self.output["systemMessage"])
+        lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("incomplete", lines[0])
 
     def test_partial_candidate_page_keeps_found_work_when_next_page_fails(self):
         with patch.object(gate, "_LIMIT", 1):
@@ -678,6 +694,28 @@ class Receipts(GateCase):
         with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
             for _ in range(2):
                 self.assert_refused(MOVE, [task()])
+
+    def test_idle_receipt_write_failure_still_refuses(self):
+        row = task(status="ready", priority="urgent")
+        with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
+            for _ in range(2):
+                code, reason = self.stop([row])
+                self.assertEqual(code, 2, reason)
+                self.assertEqual(self.output["decision"], "block")
+                self.assertIn("ent_task1", reason)
+                self.assertIn("Dispatch the first one now", reason)
+                self.assertIn("blocked_reason", reason)
+                self.assertIn("Set status to in_progress", reason)
+                self.assertIn("refusal receipt could not be written", reason)
+                self.assertFalse(self.receipt.exists())
+
+    def test_movement_receipt_write_failure_keeps_recovery_actions(self):
+        with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
+            code, reason = self.stop([task()])
+        self.assertEqual(code, 2, reason)
+        self.assertIn("ent_task1", reason)
+        self.assertIn("Move them or record a blocker", reason)
+        self.assertIn("refusal receipt could not be written", reason)
 
     def test_idle_receipt_is_bound_to_role_and_owner(self):
         row = task(status="ready", priority="urgent")
