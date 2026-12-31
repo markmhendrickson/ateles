@@ -23,6 +23,12 @@ SEND = ["gmail", "users", "messages", "send"]
     ["gmail", "users", "drafts", "create", "--upload", "f"], ["gmail", "users", "drafts", "create", "--raw", "f"],
     ["gmail", "+watch", "--project", "p"], ["gmail", "+send", "--html", "--dry-run"],
     ["gmail:v1", "users", "messages", "list", "--page-all"], ["gmail", "users", "drafts", "create", "--mystery", "value"],
+    ["--dry-run", *SEND], ["--format", "gmail", "json", "users", "messages", "list"], ["--format", "gmail", "json", "+send", "--dry-run"],
+    ["--api-version", "v1", "gmail", "users", "messages", "list", "--query", "send"],
+    ["--format", "gmail"], ["--api-version"], ["--"], [],
+    # another service, whatever its words are
+    ["drive", *SEND], ["drive", "files", "list", "--query", *SEND], ["--api-version", "v3", "drive", *SEND],
+    ["--api-version=v3", "drive", *SEND], ["--page-all", "drive", *SEND], ["--api-version", "gmail", "drive", "users", "messages", "send"],
 ])
 def test_reads_and_previews_are_not_gated(args):
     assert not gmail_calls.is_gated_call(args)
@@ -38,6 +44,15 @@ def test_reads_and_previews_are_not_gated(args):
     (["gmail", "users", "drafts", "delete", "--format", "json"], "drafts delete"),
     (["--unknown", "value", "gmail", "users", "drafts", "send"], "drafts send"),
     (["gmail", "users", "drafts", "update"], "drafts update"),
+    # gws takes the word after an option as the service, except after --api-version
+    (["--format", *SEND], "messages send"), (["--format", "gmail", "json", "users", "messages", "send"], "messages send"),
+    (["--format", "gmail:v1", "json", "users", "drafts", "delete"], "drafts delete"),
+    (["--api-version", "v1", "--output", "gmail", "f", "users", "drafts", "update"], "drafts update"),
+    (["--format", "gmail", "+reply"], "gmail helper send"), (["--format", "gmail", "json", "+reply"], "gmail helper send"),
+    (["--subject", "gmail", "--dry-run", "users", "messages", "send"], "messages send"),
+    (["--api-version", "v1", *SEND], "messages send"), (["--api-version=v1", *SEND], "messages send"),
+    (["--api-version", "gmail", *SEND], "messages send"), (["--format", "json", *SEND], "messages send"),
+    (["-v", *SEND], "messages send"), (["-o", *SEND], "messages send"), (["--", *SEND], "messages send"),
     *((["gmail", helper], "gmail helper send") for helper in ("+send", "+reply", "+reply-all", "+forward")),
 ])
 def test_gated_calls_are_named(args, label):
