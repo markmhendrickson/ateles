@@ -265,12 +265,14 @@ def _broken(kind):
             "short": {**answer, "total": len(answer[rows]) + 1}, "long": {**answer, "total": len(answer[rows]) - 1},
             "no total": {rows: answer[rows]}, "no rows": {"total": 0}, "rows are null": {rows: None, "total": 0},
             "an error": {**answer, "error": STORED}, "a list": [], "nothing": None,
-            "a row is no object": {rows: [STORED], "total": 1},
+            "a row is no object": {rows: [STORED], "total": 1}, "total is true": {rows: answer[rows][:1], "total": True},
+            "total is no whole number": {**answer, "total": float(len(answer[rows]))},
         }[kind]
     return change
 
 
-KINDS = ["short", "long", "no total", "no rows", "rows are null", "an error", "a list", "nothing", "a row is no object"]
+KINDS = ["short", "long", "no total", "no rows", "rows are null", "an error", "a list", "nothing", "a row is no object",
+         "total is true", "total is no whole number"]
 QUERIES = [("rendered_page", 0), ("session_report", 1), ("session_report", 2), ("session_report", 3), ("session_report", 6)]
 
 

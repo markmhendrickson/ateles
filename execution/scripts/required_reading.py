@@ -42,7 +42,9 @@ class ReadError(RuntimeError):
 def _rows(answer, name: str) -> list[dict]:
     """The rows of an answer, if it holds all there are."""
     rows = answer.get(name) if isinstance(answer, dict) and "error" not in answer else None
-    if not isinstance(rows, list) or answer.get("total") != len(rows) or not all(isinstance(row, dict) for row in rows):
+    total = answer.get("total") if isinstance(answer, dict) else None
+    # The type counts too: in Python, true is equal to 1.
+    if not isinstance(rows, list) or type(total) is not int or total != len(rows) or not all(isinstance(row, dict) for row in rows):
         raise ReadError(f"Neotoma did not return the complete list of {name}")
     return rows
 
