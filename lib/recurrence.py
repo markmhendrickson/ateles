@@ -83,8 +83,8 @@ def _point(rule: Rule, due: date, number: int) -> date:
     if rule.unit == "day":
         first = rule.every if rule.weekday is None else (rule.weekday - due.weekday() - 1) % 7 + 1
         return due + timedelta(days=first + rule.every * (number - 1))
-    # A monthly task that was brought forward is still due on its day in the same month.
-    if rule.every == 1 and rule.day and _in_month(due.year, due.month, rule.day) > due:
+    # A task that was brought forward is still due on its day in the same month.
+    if rule.day and _in_month(due.year, due.month, rule.day) > due:
         number -= 1
     years, month = divmod(due.month - 1 + rule.every * number, 12)
     return _in_month(due.year + years, month + 1, rule.day or due.day)
@@ -102,11 +102,14 @@ def next_due(recurrence: object, due: date, closed: date) -> date | None:
         raise RecurrenceError("the due date and the closing day must be days")
     if rule.unit == "month" and rule.day is None and due.day > 28 and (rule.every % 12 or due.month == 2):
         raise RecurrenceError(f"not every month has a day {due.day}: the rule must say 'on day {due.day}'")
-    number = 1
+    last, number = rule.until or date.max, 1
     try:
-        while rule.skip_missed and _point(rule, due, number) <= closed:
-            number += 1
         point = _point(rule, due, number)
+        while rule.skip_missed and point <= min(closed, last):
+            number += 1
+            point = _point(rule, due, number)
     except (OverflowError, ValueError):
+        if rule.until:  # what lies beyond the calendar also lies beyond the rule's last day
+            return None
         raise RecurrenceError("the next date is beyond the calendar") from None
-    return None if rule.until and point > rule.until else point
+    return point if point <= last else None

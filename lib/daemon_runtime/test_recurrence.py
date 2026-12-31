@@ -3,7 +3,8 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from lib.daemon_runtime.recurrence import RecurrenceError, next_due, parse_rule
+from lib import recurrence
+from lib.recurrence import RecurrenceError, next_due, parse_rule
 
 
 def day(text):
@@ -43,7 +44,9 @@ def test_a_fixed_day_of_the_week_survives_a_postponed_task(rule, due, expected):
     ("monthly on day 31", "2027-01-31", "2027-02-28"), ("monthly on day 31", "2027-02-28", "2027-03-31"), ("monthly on day 31", "2028-01-31", "2028-02-29"),
     ("monthly on day 31", "2027-04-30", "2027-05-31"), ("monthly on day 10", "2027-01-08", "2027-01-10"), ("monthly on day 10", "2027-01-12", "2027-02-10"),
     ("monthly on day 1", "2026-12-01", "2027-01-01"), ("every 3 months on day 31", "2026-11-30", "2027-02-28"),
-    ("every 3 months on day 31", "2027-02-28", "2027-05-31"), ("every 3 months on day 31", "2026-11-10", "2027-02-28"), ("yearly on day 29", "2028-02-29", "2029-02-28"), ("yearly on day 29", "2027-02-28", "2028-02-29"),
+    ("every 3 months on day 31", "2027-02-28", "2027-05-31"), ("every 3 months on day 31", "2026-11-10", "2026-11-30"), ("yearly on day 29", "2028-02-29", "2029-02-28"), ("yearly on day 29", "2027-02-28", "2028-02-29"),
+    ("yearly on day 29", "2027-02-27", "2027-02-28"), ("every 12 months on day 29", "2027-02-27", "2027-02-28"), ("2y on day 15", "2027-01-10", "2027-01-15"),
+    ("2y on day 15", "2027-01-15", "2029-01-15"), ("2y on day 15", "2027-01-20", "2029-01-15"),
 ])
 def test_a_fixed_day_of_the_month_does_not_drift_in_short_months(rule, due, expected):
     assert following(rule, due) == expected
@@ -81,6 +84,24 @@ def test_skip_missed_takes_the_first_point_after_the_closing_day(rule, closed, e
 @pytest.mark.parametrize("until, expected", [("2027-01-14", None), ("2027-01-15", "2027-01-15"), ("2026-01-01", None)])
 def test_a_rule_can_end(until, expected):
     assert following(f"weekly until {until}", "2027-01-08") == expected
+
+
+@pytest.mark.parametrize("rule, due, closed, expected", [
+    ("daily until 9999-12-31 skip missed", "9999-12-30", "9999-12-31", None), ("daily until 9999-12-31 skip missed", "9999-12-30", "9999-12-30", "9999-12-31"),
+    ("daily until 2027-01-10 skip missed", "2027-01-08", "9999-12-31", None), ("weekly until 9999-12-31", "9999-12-31", "9999-12-31", None),
+    ("yearly on day 31 until 2030-01-01", "9999-12-31", "9999-12-31", None),
+])
+def test_a_rule_that_ends_returns_none_at_the_end_of_the_calendar_too(rule, due, closed, expected):
+    assert following(rule, due, closed) == expected
+
+
+def test_the_search_stops_at_the_last_day_of_the_rule(monkeypatch):
+    """Not only at the closing day, which can be thousands of years later."""
+    points = []
+    real = recurrence._point
+    monkeypatch.setattr(recurrence, "_point", lambda *args: points.append(args[2]) or real(*args))
+    assert following("daily until 2027-01-10 skip missed", "2027-01-08", "9999-12-31") is None
+    assert points == [1, 2, 3]
 
 
 @pytest.mark.parametrize("rule", [
