@@ -4772,11 +4772,38 @@ class FlyExecutor:
         )
         return FlyHandle(job, machine_id, instance_id, started, deadline)
 
+    async def _get_login_machine_with_retry(self, machine_id: str) -> dict | None:
+        """Retry only transient transport failures while reading a login machine."""
+        for attempt in range(3):
+            try:
+                return await self.client.get(machine_id)
+            except FlyPausedError:
+                raise
+            except (FlyApiError, httpx.HTTPError) as exc:
+                transient = (
+                    isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError,
+                                     httpx.ReadTimeout, httpx.ConnectTimeout,
+                                     httpx.PoolTimeout))
+                    or isinstance(exc, FlyApiError) and exc.status in {429, 502, 503, 504}
+                )
+                if not transient:
+                    raise
+                if attempt == 2:
+                    raise FlyRefusal(
+                        f"configured login machine {machine_id} could not be read "
+                        f"({type(exc).__name__}); treated as sharing a volume",
+                        _render_wall(self._clock() + 300),
+                    ) from None
+                log.warning("[fly] login machine %s read retry attempt=%s error=%s",
+                            machine_id, attempt + 2, type(exc).__name__)
+                await self._sleep(LOGIN_READ_BACKOFF_SECONDS[attempt])
+        raise AssertionError("login machine read retry bound exhausted")
+
     async def _read_login_machine(self, machine_id: str, job: FlyJob) -> dict | None:
         """The login machine for admission. An incomplete answer is never
         availability: it is a retry-later refusal, with nothing written."""
         try:
-            return await self.client.get(machine_id)
+            return await self._get_login_machine_with_retry(machine_id)
         except FlyInvalid as exc:
             raise FlyRefusal(
                 f"{job.provider} login machine is not free (its answer is incomplete: "
@@ -4799,7 +4826,9 @@ class FlyExecutor:
                 record = machine
             else:
                 try:
-                    record = await self.client.get(mid)
+                    record = await self._get_login_machine_with_retry(mid)
+                except FlyRefusal:
+                    raise
                 except FlyPausedError:
                     raise  # a pause, not a refusal: run() reports it as one
                 except (FlyApiError, httpx.HTTPError) as exc:
@@ -6084,6 +6113,7 @@ LOGIN_PENDING_WRITE_SECONDS = 900
 # still building the new version; the start is sent again after each of these
 # waits (about 50 seconds, five starts in all).
 LOGIN_START_BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
+LOGIN_READ_BACKOFF_SECONDS = (1.0, 3.0)
 
 
 def _start_not_ready(exc: "FlyApiError") -> bool:

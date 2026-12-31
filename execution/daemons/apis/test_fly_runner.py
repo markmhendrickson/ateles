@@ -3330,6 +3330,141 @@ def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
     return fake
 
 
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError("private-marker"),
+    httpx.RemoteProtocolError("private-marker"),
+    httpx.ReadTimeout("private-marker"),
+    httpx.ConnectTimeout("private-marker"),
+    httpx.PoolTimeout("private-marker"),
+    fly_runner.FlyApiError(429, "private-marker"),
+    fly_runner.FlyApiError(502, "private-marker"),
+    fly_runner.FlyApiError(503, "private-marker"),
+    fly_runner.FlyApiError(504, "private-marker"),
+])
+def test_transient_peer_read_recovers_without_refusal(fly_env, monkeypatch, error, caplog):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    reads = []
+    delays = []
+
+    async def get(mid):
+        if mid == "m-two":
+            reads.append(mid)
+            if len(reads) == 1:
+                raise error
+        return await real_get(mid)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    executor.client.get = get
+    executor._sleep = sleep
+    selected = asyncio.run(real_get("m-one"))
+    asyncio.run(executor._refuse_shared_login_volume("m-one", selected))
+    assert len(reads) == 2
+    assert delays == [1]
+    assert "private-marker" not in caplog.text
+
+
+def test_exhausted_transient_peer_read_has_retry_wall(fly_env, monkeypatch, caplog):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake, clock=lambda: 1_000_000)
+    selected = asyncio.run(executor.client.get("m-one"))
+    reads = []
+    delays = []
+
+    async def get(mid):
+        reads.append(mid)
+        raise httpx.ConnectError("private-marker")
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    executor.client.get = get
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as raised:
+        asyncio.run(executor._refuse_shared_login_volume("m-one", selected))
+    assert "m-two" in str(raised.value)
+    assert "ConnectError" in str(raised.value)
+    assert "private-marker" not in str(raised.value) + caplog.text
+    assert raised.value.cooled_until == fly_runner._render_wall(1_000_300)
+    assert reads == ["m-two"] * 3
+    assert delays == [1, 3]
+    assert caplog.text.count("ConnectError") == 2
+
+
+@pytest.mark.parametrize("answer", [
+    fly_runner.FlyApiError(404, "private-marker"),
+    None,
+    {"id": "m-two", "config": {"mounts": "malformed"}},
+    {"id": "m-two", "config": {"mounts": [{"volume": "one"}]}},
+])
+def test_nontransient_peer_read_refuses_once(fly_env, monkeypatch, answer):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake)
+    selected = asyncio.run(executor.client.get("m-one"))
+    reads = []
+
+    async def get(mid):
+        reads.append(mid)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyRefusal) as raised:
+        asyncio.run(executor._refuse_shared_login_volume("m-one", selected))
+    assert reads == ["m-two"]
+    assert raised.value.cooled_until == ""
+
+
+def test_selected_login_machine_read_retries_transient_error(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-one")
+    fake = _volume_fake({"m-one": ["one"]})
+    executor, _, _ = make_executor(fake)
+    real_get = executor.client.get
+    reads = []
+    delays = []
+
+    async def get(mid):
+        reads.append(mid)
+        if len(reads) == 1:
+            raise httpx.RemoteProtocolError("private-marker")
+        return await real_get(mid)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    executor.client.get = get
+    executor._sleep = sleep
+    assert asyncio.run(executor._read_login_machine("m-one", _codex_job()))["id"] == "m-one"
+    assert reads == ["m-one", "m-one"]
+    assert delays == [1]
+
+
+def test_paused_peer_read_propagates_without_retry(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake)
+    selected = asyncio.run(executor.client.get("m-one"))
+    reads = []
+    pause = fly_runner.FlyPausedError(executor.config.pause_state())
+
+    async def get(mid):
+        reads.append(mid)
+        raise pause
+
+    executor.client.get = get
+    with pytest.raises(fly_runner.FlyPausedError) as raised:
+        asyncio.run(executor._refuse_shared_login_volume("m-one", selected))
+    assert raised.value is pause
+    assert reads == ["m-two"]
+
+
 def test_shared_volume_between_two_peers_refuses_the_distinct_selected_machine(
         fly_env, monkeypatch):  # fmt: skip
     # The selected (first free) machine has its own volume; the OTHER two
