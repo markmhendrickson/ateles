@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -26,8 +27,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis")
 import check_pr_design_basis as design  # noqa: E402
 
 GOOD = frozenset({"SUCCESS"})
-PATH = re.compile(r"(?<![\w/])(?:docs/[\w./-]+|[\w.-]+/[\w./-]+\.[A-Za-z0-9]+)")
-BACKTICK_FILE = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
+PATH = re.compile(r"(?<![\w/])[^\s/`\"'<>()\[\]{},;:]+/[^\s`\"'<>()\[\]{},;:#]+(?: [^\s`\"'<>()\[\]{},;:#]+)*\.[A-Za-z0-9]+")
+BACKTICK_FILE = re.compile(r"`([^`\n]+/[^`\n]+\.[A-Za-z0-9]+)`")
+MAX_PERCENT_DECODE_PASSES = 4
+
+
+def decoded_body_paths(body: str) -> str:
+    """Decode bounded nested escapes before any path extraction."""
+    decoded = body
+    for _ in range(MAX_PERCENT_DECODE_PASSES):
+        if not re.search(r"%[0-9A-Fa-f]{2}", decoded):
+            return decoded
+        decoded = unquote(decoded)
+    if re.search(r"%[0-9A-Fa-f]{2}", decoded):
+        named = PATH.findall(decoded) + BACKTICK_FILE.findall(decoded)
+        detail = ", ".join(sorted(set(named))) if named else "body"
+        raise ValueError(f"body path percent decoding exceeded {MAX_PERCENT_DECODE_PASSES} passes: {detail}")
+    return decoded
 
 
 def _creation_order(check: dict) -> int:
@@ -78,8 +94,10 @@ def check_state(checks: list[dict]) -> tuple[str, list[str]]:
         return "unreadable", [str(exc)]
     if not latest:
         return "pending", ["no checks reported"]
-    pending = sorted(name for (_kind, name), row in latest.items() if row.get("status") != "COMPLETED")
-    red = sorted(name for (_kind, name), row in latest.items()
+    labels = {"check_run": "check run", "status": "status"}
+    pending = sorted(f"pending: {labels[kind]} '{name}'" for (kind, name), row in latest.items()
+                     if row.get("status") != "COMPLETED")
+    red = sorted(f"failed: {labels[kind]} '{name}'" for (kind, name), row in latest.items()
                  if row.get("status") == "COMPLETED" and row.get("conclusion") not in GOOD)
     return ("red" if red else "pending" if pending else "green"), red + pending
 
@@ -107,9 +125,11 @@ def evaluate(pr: dict, *, path_exists, scan_clean, size_limit: int = 1200) -> li
         judged = [design.judge_value(value) for value in values]
         if not any(ok for ok, _ in judged):
             reasons.append("Design basis: " + "; ".join(why for _, why in judged))
-    decoded_body = unquote(body)
-    if re.search(r"%[0-9A-Fa-f]{2}", decoded_body):
-        reasons.append("body contains unsupported nested percent encoding")
+    try:
+        decoded_body = decoded_body_paths(body)
+    except ValueError as exc:
+        reasons.append(str(exc))
+        decoded_body = body
     named = set(PATH.findall(decoded_body)) | set(BACKTICK_FILE.findall(decoded_body))
     for value in values:
         for citation in design.check_design_basis(value).citations:
@@ -208,20 +228,28 @@ def scan_commits(tree: Path, base_ref: str, head_ref: str, head: str) -> bool:
     return True
 
 
+class RefusingArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(f"arguments invalid: {message}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = RefusingArgumentParser(description=__doc__)
     parser.add_argument("pr", type=int)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--expected-head", required=True)
+    parser.add_argument("--expected-head", required=True, action="append")
     parser.add_argument("--scan-tree", required=True, type=Path)
     parser.add_argument("--size-limit", type=int, default=1200)
-    args = parser.parse_args(argv)
     reasons: list[str] = []
     try:
+        args = parser.parse_args(argv)
         if args.pr < 1 or args.size_limit < 1:
             raise ValueError("PR number and size limit must be positive")
+        if len(args.expected_head) != 1:
+            raise ValueError("--expected-head must be supplied exactly once")
+        args.expected_head = args.expected_head[0]
         if not re.fullmatch(r"[0-9a-f]{40}", args.expected_head):
-            raise ValueError("expected head must be a full 40-character lowercase SHA")
+            raise ValueError("arguments invalid: expected head must be a full 40-character lowercase SHA")
         data = gh_json(["pr", "view", str(args.pr), "--repo", args.repo, "--json",
                         "body,files,additions,deletions,headRefOid,baseRefName"])
         head = data["headRefOid"]
@@ -256,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         live = gh_json(["pr", "view", str(args.pr), "--repo", args.repo, "--json", "headRefOid"])
         live_head = live["headRefOid"]
+        if not isinstance(live_head, str) or not re.fullmatch(r"[0-9a-f]{40}", live_head):
+            raise ValueError("head value malformed")
         if live_head != args.expected_head:
             reasons.append(f"PR head {live_head} differs from expected head {args.expected_head}")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -271,11 +301,13 @@ def main(argv: list[str] | None = None) -> int:
 def path_on_base(tree: Path, base_ref: str, path: str) -> bool:
     if path.startswith("/") or ".." in Path(path).parts:
         return False
-    try:
-        run(["git", "cat-file", "-e", f"{base_ref}:{path}"], cwd=tree)
-        return True
-    except RuntimeError:
-        return False
+    for candidate in dict.fromkeys((path, unicodedata.normalize("NFC", path))):
+        try:
+            run(["git", "cat-file", "-e", f"{base_ref}:{candidate}"], cwd=tree)
+            return True
+        except RuntimeError:
+            continue
+    return False
 
 
 if __name__ == "__main__":

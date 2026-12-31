@@ -3,6 +3,7 @@
 import sys
 import json
 import subprocess
+import unicodedata
 
 import pytest
 from pathlib import Path
@@ -313,7 +314,8 @@ def test_a_failed_scan_and_red_checks_are_both_reported(tmp_path, capsys):
 
     assert _main(tmp_path, red_checks) == 1
     out = capsys.readouterr().out
-    assert "gitleaks failed" in out and "checks red: unit" in out and "GATE PASS" not in out
+    assert "gitleaks failed" in out and "checks red: failed: check run 'unit'" in out
+    assert "GATE PASS" not in out
 
 
 def test_unreadable_checks_and_a_failed_scan_are_both_reported(tmp_path, capsys):
@@ -376,3 +378,120 @@ def test_a_scan_refusal_and_an_evaluation_failure_are_both_reported(tmp_path, ca
     out = capsys.readouterr().out
     assert "origin is not the configured repository" in out
     assert "counts unreadable" in out and "GATE PASS" not in out
+
+
+@pytest.mark.parametrize("body_path,missing_path", [
+    ("docs/missing file.md", "docs/missing file.md"),
+    ("docs/cafe\u0301.md", "docs/cafe\u0301.md"),
+    ("docs/missing%20file.md", "docs/missing file.md"),
+    ("docs/missing%2520file.md", "docs/missing file.md"),
+])
+def test_cli_refuses_missing_base_paths_with_spaces_or_unicode(
+        tmp_path, capsys, body_path, missing_path):
+    data = pr(body=BODY + f"\nChanged `{body_path}`.")
+    fake_run, seen = _runner(tmp_path, data=data)
+
+    def missing(command, **kwargs):
+        if command[:3] == ["git", "cat-file", "-e"] and command[3].split(":", 1)[1] in (
+                missing_path, unicodedata.normalize("NFC", missing_path)):
+            seen.append(command)
+            return subprocess.CompletedProcess(command, 128, "", "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, missing) == 1
+    out = capsys.readouterr().out
+    assert "body paths missing on base:" in out and missing_path in out and "GATE PASS" not in out
+    assert any(command[:3] == ["git", "cat-file", "-e"] and
+               command[3].endswith(":" + missing_path) for command in seen)
+
+
+def test_cli_refuses_nested_percent_encoding_beyond_limit(tmp_path, capsys):
+    encoded_space = "%20"
+    for _ in range(6):
+        encoded_space = encoded_space.replace("%", "%25")
+    encoded = "docs/missing" + encoded_space + "file.md"
+    fake_run, _seen = _runner(tmp_path, data=pr(body=BODY + f"\nChanged `{encoded}`."))
+    assert _main(tmp_path, fake_run) == 1
+    out = capsys.readouterr().out
+    assert "percent decoding exceeded" in out and "docs/missing" in out
+    assert "GATE PASS" not in out
+
+
+def test_unquoted_path_with_a_space_is_checked(tmp_path, capsys):
+    missing_path = "docs/missing file.md"
+    fake_run, seen = _runner(tmp_path, data=pr(body=BODY + f"\nChanged {missing_path}."))
+
+    def missing(command, **kwargs):
+        if command[:3] == ["git", "cat-file", "-e"] and command[3].endswith(":" + missing_path):
+            seen.append(command)
+            return subprocess.CompletedProcess(command, 128, "", "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, missing) == 1
+    out = capsys.readouterr().out
+    assert missing_path in out and "GATE PASS" not in out
+    assert any(command[:3] == ["git", "cat-file", "-e"] and
+               command[3].endswith(":" + missing_path) for command in seen)
+
+
+def test_base_path_tries_raw_then_nfc(tmp_path):
+    raw = "docs/cafe\u0301.md"
+    normalized = unicodedata.normalize("NFC", raw)
+    seen = []
+
+    def fake_run(command, **kwargs):
+        seen.append(command[3])
+        if command[3].endswith(":" + raw):
+            raise RuntimeError("raw spelling absent")
+        return ""
+
+    with patch.object(gate, "run", fake_run):
+        assert gate.path_on_base(tmp_path, "base", raw)
+    assert seen == ["base:" + raw, "base:" + normalized]
+
+
+@pytest.mark.parametrize("args,reason", [
+    ([], "--expected-head"),
+    (["--expected-head", HEAD, "--expected-head", HEAD], "--expected-head"),
+    (["--expected-head", "bad"], "arguments invalid: expected head"),
+    (["--expected-head", HEAD, "--unknown"], "unrecognized arguments"),
+])
+def test_argument_errors_refuse_on_stdout_without_github_read(tmp_path, capsys, args, reason):
+    with patch.object(gate, "gh_json") as reader:
+        result = gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path), *args])
+    output = capsys.readouterr()
+    assert result == 1 and reason in output.out and "GATE PASS" not in output.out
+    assert not output.err
+    reader.assert_not_called()
+
+
+def test_unreadable_final_head_refuses_with_stdout_reason(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path)
+    reads = 0
+
+    def unreadable_final(command, **kwargs):
+        nonlocal reads
+        if command[:3] == ["gh", "pr", "view"]:
+            reads += 1
+            if reads == 2:
+                return subprocess.CompletedProcess(command, 0, json.dumps({"headRefOid": None}), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, unreadable_final) == 1
+    out = capsys.readouterr().out
+    assert reads == 2 and "final PR head unreadable" in out and "GATE PASS" not in out
+
+
+def test_check_diagnosis_keeps_state_kind_and_shared_name():
+    rows = [
+        {"kind": "status", "name": "ci/build", "status": "COMPLETED",
+         "conclusion": "FAILURE", "id": 1},
+        {"kind": "check_run", "name": "pytest", "status": "IN_PROGRESS",
+         "conclusion": "", "id": 2},
+        {"kind": "check_run", "name": "ci/build", "status": "IN_PROGRESS",
+         "conclusion": "", "id": 3},
+    ]
+    result = reasons(pr(rows))
+    assert any("failed: status 'ci/build'" in line for line in result)
+    assert any("pending: check run 'pytest'" in line for line in result)
+    assert any("pending: check run 'ci/build'" in line for line in result)
