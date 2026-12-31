@@ -3163,13 +3163,18 @@ def _validate_transcription_result(result: object, *, paired: bool) -> None:
                 for segment in raw["segments"]:
                     _validate_elevenlabs_raw_body(segment)
                     require("transcripts" in segment, "raw_response.segment.transcripts")
+                    for transcript in segment["transcripts"]:
+                        # A silent side is valid, but untimed text in a split
+                        # segment cannot be safely placed in the dialogue.
+                        words = [word for word in transcript.get("words") or []
+                                 if word.get("type") in (None, "word")
+                                 and (word.get("text") or "").strip()]
+                        timed = _multichannel_word_events(transcript, 0, 0.0)
+                        require(len(timed) == len(words) and
+                                (not (transcript.get("text") or "").strip() or timed),
+                                "raw_response.segment untimed channel text")
                     events.extend(_multichannel_words_to_events(segment["transcripts"]))
-                untimed_text = any(
-                    (transcript.get("text") or "").strip()
-                    for segment in raw["segments"]
-                    for transcript in segment["transcripts"]
-                )
-                require(bool(events) or untimed_text, "raw_response.segments content")
+                require(bool(events), "raw_response.segments content")
             else:
                 parsed, _language = _parse_elevenlabs_stt_response_raw(raw, result["language"])
                 require(text(parsed), "raw_response content")
