@@ -79,7 +79,7 @@ the fleet integrates with. The governance *substrate* that records and gates the
 | Daemon | What it does | Trigger | Maturity |
 | --- | --- | --- | --- |
 | **gorilla** | Weekly fitness summaries (sessions, volume, locations) and inactivity nudges from `workout_session` entities. | poll | Complete; read-only |
-| **sylvia** | Reminds the operator of their recurring tasks that are due soon. Reads only: it moves no date and writes to no calendar. | launchd (daily) | Complete; read-only |
+| **sylvia** | Meant to remind the operator of their recurring tasks that are due soon. Reads only: it moves no date and uses no calendar. | launchd (daily) | Not working at the moment: its reads from Neotoma fail, so no reminder goes out; repair pending |
 
 ### Release
 
