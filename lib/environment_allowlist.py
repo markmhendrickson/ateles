@@ -240,6 +240,8 @@ DAEMON_CONFIG_NAMES: frozenset[str] = frozenset(
         "ATELES_APP_REVIEWER_SECURITY_INSTALLATION_ID",
         "ATELES_APP_REVIEWER_UX_ID",
         "ATELES_APP_REVIEWER_UX_INSTALLATION_ID",
+        # Session identifier for the decisions desk, not a credential.
+        "ATELES_DECISIONS_DESK_SESSION_ID",
         "ATELES_DEDUPE_JOURNAL_PATH",
         "ATELES_DIGEST_QUEUE_PATH",
         "ATELES_DISPATCH_FAILURE_LOG_DIR",
