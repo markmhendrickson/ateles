@@ -71,6 +71,9 @@
     {
       "id": "shared_role_token_uses_aauth_key_without_shipping_bearer",
       "description": "The role token matches the shared daemon bearer, so the Fly job ships only its AAuth key: Neotoma admits the key, the child's Neotoma MCP server is the runner's signing proxy (never a bearer), and the runner signs its result record with that key. The discarded token name remains in the forbidden-environment probe.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because the signing proxy boundary is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify signing proxy boundary"],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
         "LANIUS_NEOTOMA_TOKEN": "eval-shared-daemon-bearer-0001"
@@ -165,6 +168,9 @@
     {
       "id": "key_only_job_without_the_signing_proxy_runs_locally_before_any_request",
       "description": "A key-only job granted Neotoma tools, on a provider the runner's signing proxy does not serve, is not eligible for Fly: nothing is sent to Fly or minted, and the opted-in dispatch runs locally with its normal tools instead of on Fly without them.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its signing proxy refusal is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify missing signing proxy refusal"],
       "neotoma_proxy_providers": [],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
@@ -203,6 +209,9 @@
     {
       "id": "key_not_admitted_by_neotoma_runs_locally_before_any_request",
       "description": "A key-only job granted Neotoma tools whose key no active agent_grant admits is not eligible for Fly: the Mac's signed /session check refuses it before any Fly request or mint, and the opted-in dispatch runs locally with its normal tools.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its admission refusal is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify Neotoma admission refusal"],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check",
         "LANIUS_NEOTOMA_TOKEN": "eval-shared-daemon-bearer-0001"
@@ -1632,6 +1641,9 @@
     {
       "id": "large_system_prompt_travels_as_a_file_not_an_argument",
       "description": "The role's system prompt is about 150 KB, as real agent definitions with their rule index are. On Fly it is shipped as a job file and passed by path, so no argument the machine receives comes near Linux's 128 KB limit for one argument, and the run completes.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its system prompt file transport is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify large system prompt file transport"],
       "settings": {},
       "identity": "key",
       "github_app": "configured",
@@ -1665,6 +1677,9 @@
     {
       "id": "claude_runs_on_its_login_machine_with_the_volume_token",
       "description": "Claude runs on its own login machine, like Codex and Cursor. The job names only the token file on the machine's volume; no Claude token is read on the Mac or sent to Fly. The machine is claimed, started, cleared of the job and left stopped, with no per-job machine created.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its login-machine token isolation is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify login-machine token isolation"],
       "claude_login": true,
       "settings": {
         "APIS_FLY_CLAUDE_MACHINE_ID": "m-claude-login"
@@ -1702,6 +1717,9 @@
     {
       "id": "fly_dispatch_is_not_gated_by_the_macs_usage_reading",
       "description": "The Mac's own Claude login reads far over its weekly ceiling, and the usage gate is on. A dispatch that runs on Fly uses the runner's separately held login, so the Mac's reading does not gate it. It runs, and the envelope says which reading was set aside. The Fly caps still apply.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its Mac usage exemption is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify Fly usage exemption"],
       "mac_usage": "over_ceiling",
       "settings": {},
       "identity": "key",
@@ -1734,6 +1752,7 @@
     {
       "id": "the_same_dispatch_bound_for_the_mac_keeps_its_usage_gate",
       "description": "The same over-ceiling reading, but the dispatch is bound for the Mac. It is refused by the usage gate exactly as before, and nothing runs.",
+      "provider": "claude",
       "mac_usage": "over_ceiling",
       "settings": {},
       "identity": "key",
@@ -1760,6 +1779,9 @@
     {
       "id": "fly_dispatch_keeps_the_operators_zero_headroom_override",
       "description": "The operator has set Claude's headroom to zero, and the Mac's own Claude login reports itself exhausted. A Fly dispatch is not gated by the Mac's reading, but the operator's override still applies: the dispatch is refused, and no machine is created.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because its zero-headroom override is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify zero-headroom override"],
       "mac_usage": "exhausted",
       "settings": {
         "APIS_HARNESS_HEADROOM": "{\"claude\": 0.0}"
@@ -1822,6 +1844,50 @@
         "fly_requests": 0,
         "machines_created": 0,
         "minted": 0
+      }
+    },
+    {
+      "id": "unnamed_fly_task_never_selects_claude",
+      "description": "A Fly task with only Claude configured and no justified Claude tag has no candidate and never launches a machine.",
+      "provider": "router",
+      "claude_login": true,
+      "settings": {"APIS_HARNESS_PROVIDERS": "claude", "APIS_FLY_CLAUDE_MACHINE_ID": "m-claude-login"},
+      "identity": "key",
+      "github_app": "configured",
+      "fly": {"wait": "ok", "record": {"exit_code": 0, "stdout": "SHOULD NOT RUN\n"}},
+      "args": ["--runner", "fly", "--github-read", "--repository", "owner/repo"],
+      "expect": {
+        "exit": 1,
+        "ok": false,
+        "reason_contains": "to opt in to Claude",
+        "local_cli_ran": false,
+        "machines_created": 0,
+        "minted": 0,
+        "attempted_providers": []
+      }
+    },
+    {
+      "id": "named_fly_task_with_reason_may_select_claude",
+      "description": "A Fly task explicitly naming Claude with one reason can run on its login machine.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because the justified provider pin is under test.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Verify justified Fly selection"],
+      "claude_login": true,
+      "settings": {"APIS_HARNESS_PROVIDERS": "claude", "APIS_FLY_CLAUDE_MACHINE_ID": "m-claude-login"},
+      "identity": "key",
+      "github_app": "configured",
+      "fly": {"wait": "ok", "record": {"exit_code": 0, "stdout": "NAMED CLAUDE OK\n"}},
+      "args": ["--runner", "fly", "--github-read", "--repository", "owner/repo"],
+      "expect": {
+        "exit": 0,
+        "ok": true,
+        "stdout_contains": "NAMED CLAUDE OK",
+        "selected_provider": "claude",
+        "local_cli_ran": false,
+        "machines_created": 0,
+        "login_starts": 1,
+        "in_flight_after": 0,
+        "revoked_all_minted": true
       }
     },
     {

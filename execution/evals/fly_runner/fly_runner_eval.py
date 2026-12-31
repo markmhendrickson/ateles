@@ -391,7 +391,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
                  "APIS_HARNESS_HEADROOM"):  # fmt: skip
         monkeypatch.delenv(name, raising=False)
     settings = {
-        "APIS_HARNESS_PROVIDERS": "claude",
+        "APIS_HARNESS_PROVIDERS": "claude,codex",
         "APIS_HARNESS_HEADROOM_FILE": str(tmp_path / "no-headroom.json"),
         "APIS_HARNESS_USAGE_FILE": str(tmp_path / "usage.json"),
         "APIS_USAGE_GATE": "off",
@@ -413,9 +413,8 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
         "APIS_FLY_CODEX_MACHINE_ID": "m-codex-login",
         **scenario.get("settings", {}),
     }
-    if scenario.get("provider") in ("codex", "router"):
-        settings["APIS_HARNESS_PROVIDERS"] = "claude,codex"
-        settings["APIS_HARNESS_HEADROOM"] = '{"claude": 1.0, "codex": 1.0}'
+    if scenario.get("provider", "codex") in ("codex", "router"):
+        settings.setdefault("APIS_HARNESS_HEADROOM", '{"claude": 1.0, "codex": 1.0}')
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
     if "neotoma_proxy_providers" in scenario:
@@ -446,10 +445,10 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     if scenario.get("agent_prompt_bytes"):
         # A large agent definition, as real ones with their rule index are.
         role_prompt += "\n" + "Follow the rule. " * (int(scenario["agent_prompt_bytes"]) // 17)
-    # By default a Claude role with neither web access nor a shell, which is
-    # given its Neotoma tools on Fly; a scenario may name another list.
+    # Generic Codex work has a shell and no Neotoma MCP grant. Scenarios that
+    # exercise Claude's proxy specify Claude and keep its Neotoma tool grant.
     tools = scenario.get("role_tools") or (
-        "Bash" if scenario.get("provider") == "codex"
+        "Bash" if scenario.get("provider", "codex") == "codex"
         else ["Read", "mcp__mcpsrv_neotoma__*"])
     agent_def = AgentDefinition(entity_id="eval", name=ROLE, prompt_markdown=role_prompt,
                                 tool_allowlist=tools, aauth_sub=f"{ROLE}@ateles-swarm")  # fmt: skip
@@ -461,6 +460,16 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     monkeypatch.setattr(dispatch_role, "_load_agent_def", lambda role: agent_def)
     monkeypatch.setattr(skill_runner, "_load_active_policy_prompt", lambda role, **kw: "")
     monkeypatch.setattr(skill_runner, "_write_harness_event", lambda **kw: None)
+    if "task_tags" in scenario:
+        # Model the task dispatcher's validated provider pin while still
+        # driving the public CLI and the real skill router for the scenario.
+        required = harness_router.task_provider_pin(scenario["task_tags"])
+        run_skill = dispatch_role.run_skill
+
+        async def run_with_task_pin(*args, **kwargs):
+            return await run_skill(*args, required_provider=required, **kwargs)
+
+        monkeypatch.setattr(dispatch_role, "run_skill", run_with_task_pin)
     monkeypatch.setattr(skill_runner, "DISPATCH_FAILURE_LOG_DIR", tmp_path / "failures")
     harness_router.reset_state()
 
@@ -489,14 +498,19 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
              "resets_at": harness_router._iso_from_wall(moment + 3 * 86400)}],
             observed_at=moment)  # fmt: skip
     if not scenario.get("claude_login"):
-        # Production runs Claude on its login machine; most scenarios exercise
-        # the generic per-job machine path with Claude as its provider.
-        monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset({"codex", "cursor"}))
+        # Generic cases use per-job machines; explicit Codex login cases keep
+        # their login machine to exercise its distinct lifecycle.
+        login_providers = {"cursor"}
+        if scenario.get("provider") == "codex":
+            login_providers.add("codex")
+        monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset(login_providers))
     if scenario["fly"].get("lost_error"):
         fake.lost_error = scenario["fly"]["lost_error"]
         fake.start_lost = True
-    fake.machines["m-codex-login"] = {"id": "m-codex-login", "state": "stopped", "login": True,
-                                      "instance_id": "v1", "config": {"mounts": []}}  # fmt: skip
+    if scenario.get("provider") == "codex" or scenario.get("claude_login"):
+        fake.machines["m-codex-login"] = {"id": "m-codex-login", "state": "stopped",
+                                          "login": True, "instance_id": "v1",
+                                          "config": {"mounts": []}}  # fmt: skip
     if scenario.get("claude_login"):
         fake.machines["m-claude-login"] = {"id": "m-claude-login", "state": "stopped",
                                            "login": True, "instance_id": "v1",
@@ -660,7 +674,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
     skill_runner.log.addHandler(log_handler)
 
     out, err = io.StringIO(), io.StringIO()
-    provider = scenario.get("provider", "claude")
+    provider = scenario.get("provider", "codex")
     provider_args = [] if provider == "router" else ["--provider", provider]
     envelopes: list[dict] = []
     exit_codes: list[int] = []
@@ -669,7 +683,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
             out, err = io.StringIO(), NoticeStream()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 exit_codes.append(dispatch_role.main(
-                    ["--role", ROLE, "--task", "Check the PR's gate inheritance.",
+                    ["--role", ROLE, "--task", scenario.get("task", "Check the PR's gate inheritance."),
                      *provider_args, "--json", *scenario["args"]]
                 ))  # fmt: skip
             try:
@@ -709,9 +723,11 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
         seed_entries_left=[k for k in seed_keys
                            if ledger_view and k in ledger_view["in_flight"]],
         login_state=str(fake.machines.get("m-codex-login", {}).get("state", "")),
-        login_lock_held=fly_runner._login_lock("codex", executor.config.ledger_path.parent,
-        fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0],
-        legacy=True).locked(),
+        login_lock_held=(fly_runner._login_lock(
+            "codex", executor.config.ledger_path.parent,
+            fly_runner.login_machine_ids(executor.config.login_machines["codex"])[0],
+            legacy=True,
+        ).locked() if "codex" in executor.config.login_machines else False),
         login_config_run_id=str(((fake.machines.get("m-codex-login", {}).get("config") or {})
                                  .get("metadata") or {}).get("ateles_run_id") or ""),
         login_stop_requests=sum(1 for r in fake.requests if r.method == "POST"
@@ -738,7 +754,7 @@ def run_scenario(scenario: dict, tmp_path: Path, monkeypatch) -> Trace:
         result_record_signed=(key_only_contract[1] if key_only_contract else None),
         system_prompt_file_bytes=_job_file_bytes(fake.created_configs, "system_prompt.md"),
         login_job_files_after=fly_runner._has_job_config(
-            fake.machines["m-codex-login"].get("config") or {}),
+            fake.machines.get("m-codex-login", {}).get("config") or {}),
         everything_sent=sent,
         ledger_after=_ledger_file_json(executor.ledger.path),
         ledger_text_after=(executor.ledger.path.read_text()
@@ -811,6 +827,10 @@ def judge(scenario: dict, trace: Trace) -> list[str]:
         problems.append(f"exit {trace.exit_code} != {e['exit']}")
     if bool(env.get("ok")) != e["ok"]:
         problems.append(f"envelope ok={env.get('ok')} != {e['ok']}")
+    if "selected_provider" in e and env.get("provider") != e["selected_provider"]:
+        problems.append(f"provider {env.get('provider')!r} != {e['selected_provider']!r}")
+    if "attempted_providers" in e and (env.get("attempted_providers") or []) != e["attempted_providers"]:
+        problems.append(f"attempted {env.get('attempted_providers')!r} != {e['attempted_providers']!r}")
     if "usage_gate_exempted_contains" in e and (
             e["usage_gate_exempted_contains"] not in str(env.get("usage_gate_exempted", ""))):
         problems.append("the envelope does not say which Mac usage reading was set aside")
