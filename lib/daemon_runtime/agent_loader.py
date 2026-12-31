@@ -517,6 +517,7 @@ UNDEFINED_STATUS = "undefined"
 # other answer is final at once.
 LOAD_BACKOFFS_S = (0.5, 1.5)
 LOAD_TOTAL_CAP_S = 25.0
+POLICY_MAX_WAIT_S = 3.0
 SIGNED_REQUEST_TIMEOUT_S = 20.0  # the signing helper's own default
 BEARER_REQUEST_TIMEOUT_S = 10.0
 MIN_ATTEMPT_TIMEOUT_S = 2.0
@@ -1433,7 +1434,7 @@ class AgentLoader:
                 )
                 if hint is not None and hint > remaining:
                     raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
-                delay = max(LOAD_BACKOFFS_S[attempt], hint or 0)
+                delay = min(POLICY_MAX_WAIT_S, max(LOAD_BACKOFFS_S[attempt], hint or 0))
                 if _monotonic() + delay + MIN_ATTEMPT_TIMEOUT_S > deadline:
                     raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
                 log.warning(

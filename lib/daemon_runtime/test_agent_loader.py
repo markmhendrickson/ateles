@@ -319,6 +319,36 @@ def test_policy_503_retry_hint_respects_shared_deadline(monkeypatch):
     assert sleeps == []
 
 
+def test_policy_503_retry_hint_caps_individual_wait(monkeypatch):
+    now = [0.0]
+    sleeps = []
+    calls = []
+    monkeypatch.setattr(al, "LOAD_TOTAL_CAP_S", 200.0)
+    monkeypatch.setattr(al, "_monotonic", lambda: now[0])
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(al, "_sleep", sleep)
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if url.endswith("/entities/query") and calls.count(url) == 1:
+            self._accept_bearer(httpx.Response(503, headers={"Retry-After": "120"}))
+        if url.endswith("/entities/query"):
+            return {"entities": [{"entity_id": "ent_rule", "snapshot": {
+                "status": "active", "scope": "global", "rule": "apply me"}}]}
+        return {"relationships": []}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    result = al.AgentLoader("apis").load_active_policies(agent_definition_id="ent_agent")
+    assert [row["rule"] for row in result] == ["apply me"]
+    assert sleeps == [3.0]
+    assert all(seconds <= al.POLICY_MAX_WAIT_S for seconds in sleeps)
+    assert sum(url.endswith("/entities/query") for url in calls) == 2
+
+
 @pytest.mark.parametrize("headers,body,expected", [
     ({}, {"details": {"retry_after_seconds": 2}}, 2.0),
     ({"Retry-After": "garbage"}, {}, 0.5),
@@ -402,6 +432,35 @@ def test_policy_definition_lookup_timeout_then_success(monkeypatch):
     out = al.AgentLoader("apis").load_active_policies()
     assert [row["rule"] for row in out] == ["apply me"]
     assert sum(url.endswith("/retrieve_entity_by_identifier") for url in calls) == 2
+
+
+@pytest.mark.parametrize("stage,code", [
+    ("definition", "timeout"),
+    ("edges", "server_error"),
+])
+def test_policy_definition_and_edges_exhaustion_refuses_admission(monkeypatch, stage, code):
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if url.endswith("/entities/query"):
+            return {"entities": [{"entity_id": "ent_rule", "snapshot": {
+                "status": "active", "scope": "global", "rule": "apply me"}}]}
+        if url.endswith("/retrieve_entity_by_identifier"):
+            if stage == "definition":
+                raise httpx.ReadTimeout("private response detail")
+            return {"entities": [{"entity_id": "ent_agent", "snapshot": {"name": "apis"}}]}
+        if url.endswith("/list_relationships") and stage == "edges":
+            raise al._TransportStatus(503)
+        return {"relationships": []}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    with pytest.raises(al.AgentPolicyUnavailable) as raised:
+        al.AgentLoader("apis").load_active_policies()
+    assert (raised.value.stage, raised.value.code) == (stage, code)
+    failed_url = "/retrieve_entity_by_identifier" if stage == "definition" else "/list_relationships"
+    assert sum(url.endswith(failed_url) for url in calls) == len(al.LOAD_BACKOFFS_S) + 1
 
 
 @pytest.mark.parametrize("failure,code", [
