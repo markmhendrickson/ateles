@@ -1423,6 +1423,7 @@ def test_lossy_merge_from_cli_never_stores(tmp_path, monkeypatch, route):
     audio = _write_audio(tmp_path / "synthetic.wav")
     monkeypatch.setattr(sys, "argv", ["transcribe_audio.py", str(audio), "--backend", "elevenlabs"])
     monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-key")
+    monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "3500")
     monkeypatch.setattr(ta, "get_audio_channel_count", lambda path: 1 if route == "diarized_mono" else 2)
     monkeypatch.setattr(ta, "get_audio_duration", lambda path: 3601.0 if route == "split_multichannel" else 30.0)
     monkeypatch.setattr(ta, "prepare_elevenlabs_upload_file", lambda path, **kw: (path, None))
