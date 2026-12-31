@@ -380,16 +380,9 @@ def _receipt(session_id: str, role: str, owner: str) -> dict:
     return {}
 
 
-def _read_notices(session_id: str) -> list[str]:
-    path = si.state_path(session_id + "-idle-stop")
-    try:
-        if path.is_symlink() or path.stat().st_size > 32_000:
-            return []
-        state = json.loads(path.read_text(encoding="utf-8"))
-        notices = state.get("read_notices", []) if isinstance(state, dict) and state.get("session_id") == session_id else []
-        return notices if isinstance(notices, list) and all(isinstance(item, str) for item in notices) else []
-    except (OSError, ValueError, TypeError):
-        return []
+def _read_notices(receipt: dict) -> list[str]:
+    notices = receipt.get("read_notices", [])
+    return notices if isinstance(notices, list) and all(isinstance(item, str) for item in notices) else []
 
 
 def _write_receipt(path: Path, payload: dict) -> bool:
@@ -417,18 +410,19 @@ def _allow_read_failure(session_id: str, role: str, owner: str, error: Exception
     notice = _read_failure_notice(role, error)
     try:
         previous = _receipt(session_id, role, owner)
-        notices = _read_notices(session_id)
+        notices = _read_notices(previous)
     except (OSError, ValueError):
         previous, notices = {}, []
-    if cause not in notices:
-        payload = {**previous, "session_id": session_id, "role": role, "owner": owner,
-                   "read_notices": [*notices, cause]}
-        try:
-            recorded = _write_receipt(si.state_path(session_id + "-idle-stop"), payload)
-        except (OSError, ValueError):
-            recorded = False
-        if not recorded:
-            notice += " The notice receipt could not be written."
+    if cause in notices:
+        return 0
+    payload = {**previous, "session_id": session_id, "role": role, "owner": owner,
+               "read_notices": [*notices, cause]}
+    try:
+        recorded = _write_receipt(si.state_path(session_id + "-idle-stop"), payload)
+    except (OSError, ValueError):
+        recorded = False
+    if not recorded:
+        notice += " The notice receipt could not be written."
     print(json.dumps({"systemMessage": notice}))
     return 0
 
@@ -460,7 +454,7 @@ def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[st
         payload["at"] = previous.get("at", 0)
     if "idle_at" in previous:
         payload["idle_at"] = previous["idle_at"]
-    payload["read_notices"] = _read_notices(session_id)
+    payload["read_notices"] = _read_notices(previous)
     if idle:
         payload["idle_at"] = time.time()
     return _write_receipt(path, payload)  # Failed persistence cannot turn a refusal into a pass.
