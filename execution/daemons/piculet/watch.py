@@ -1037,7 +1037,12 @@ def pending_summary(new_files: list[Path], deferred: dict, now: float) -> dict:
     """What the next polls would import, from local state only (no Neotoma)."""
     from datetime import datetime
 
-    due = [f for f in new_files if memo_import_due(deferred, f.name, now)]
+    eligible = [f for f in new_files if memo_import_due(deferred, f.name, now)]
+    # Observe against a copy: --list-pending is read-only and must not start
+    # the settle window that the daemon persists on its next actual poll.
+    due = [f for f in eligible if memo_is_settled(
+        f, {f.name: dict(deferred.get(f.name, {}))}, now
+    )]
     times = [_memo_mtime(f) for f in new_files]
 
     def stamp(t: float) -> str:
@@ -1047,7 +1052,8 @@ def pending_summary(new_files: list[Path], deferred: dict, now: float) -> dict:
     return {
         "unseen": len(new_files),
         "due_now": len(due),
-        "in_backoff": len(new_files) - len(due),
+        "in_backoff": len(new_files) - len(eligible),
+        "settling": len(eligible) - len(due),
         "per_poll_cap": cap,
         "polls_to_clear": -(-len(due) // cap) if due else 0,
         "oldest": stamp(min(times)) if times else None,
@@ -1063,7 +1069,7 @@ def list_pending() -> int:
         return 0
     print(
         f"{summary['unseen']} unseen memo(s); {summary['due_now']} due now "
-        f"({summary['in_backoff']} in retry backoff).\n"
+        f"({summary['in_backoff']} in retry backoff, {summary['settling']} settling).\n"
         f"Oldest: {summary['oldest']}   Newest: {summary['newest']}\n"
         f"At {summary['per_poll_cap']} per poll, newest first: "
         f"{summary['polls_to_clear']} poll(s) to clear.\n"
