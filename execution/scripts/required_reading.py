@@ -30,7 +30,7 @@ if str(REPO) not in sys.path:
 from execution.scripts.metrics.neotoma_io import request  # noqa: E402
 
 PRIORITIES = ("p0", "p1", "p2", "p3")
-ROUNDS = 5  # how often the list is asked for again while reports change
+ROUNDS = 5  # how often the reports are listed again while they change
 LARGEST = 20000  # one request for all ids: a filtered list has no safe way to be read in parts
 ENTITY_ID = re.compile(r"ent_[0-9a-z_]{1,60}")  # old test records do not have the usual 24 characters
 
@@ -47,8 +47,8 @@ def _rows(answer, name: str) -> list[dict]:
     return rows
 
 
-def _ids(ask, entity_type: str, **fields: str) -> set[str]:
-    """The ids of all entities of a type whose fields have these values."""
+def _listed(ask, entity_type: str, **fields: str) -> dict[str, object]:
+    """All entities of a type whose fields have these values: the version of each by its id."""
     body = {"entity_type": entity_type, "include_snapshots": False, "limit": LARGEST}
     if fields:
         body["snapshot_filters"] = {field: {"op": "eq", "value": value} for field, value in fields.items()}
@@ -56,7 +56,15 @@ def _ids(ask, entity_type: str, **fields: str) -> set[str]:
     ids = [row.get("entity_id") for row in rows]
     if not all(isinstance(i, str) and ENTITY_ID.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
         raise ReadError("Neotoma returned a list with damaged or repeated ids")
-    return set(ids)
+    return {row["entity_id"]: row.get("entity_version") for row in rows}
+
+
+def _versions(ask) -> dict[str, object]:
+    """All reports. Neotoma gives a record another version with every write and never the same one again."""
+    versions = _listed(ask, "session_report")
+    if not all(isinstance(version, str) and version for version in versions.values()):
+        raise ReadError("Neotoma returned a report without its version")
+    return versions
 
 
 def _date(value) -> str | None:
@@ -68,12 +76,15 @@ def _date(value) -> str | None:
         return None
 
 
-def _entry(ask, record: str, pages: set[str]) -> dict:
-    """One report of the list."""
+def _entry(ask, record: str, pages) -> dict | None:
+    """One report of the list, or None when its record says that it is settled."""
     answer = ask("POST", "/get_entity_snapshot", {"entity_id": record, "format": "json"})
     fields = answer.get("snapshot") if isinstance(answer, dict) and answer.get("entity_id") == record else None
     if not isinstance(fields, dict) or not fields:
         raise ReadError(f"Neotoma did not return the record {record}")
+    reading = fields.get("reading_class")
+    if reading == "best_effort" or (reading == "required" and fields.get("read_state") == "read"):
+        return None
     links = _rows(ask("POST", "/list_relationships", {"source_entity_id": record, "relationship_type": "REFERS_TO",
                                                       "limit": 1000}), "relationships")
     priority = fields.get("strategic_priority")
@@ -81,7 +92,7 @@ def _entry(ask, record: str, pages: set[str]) -> dict:
         "record": record,
         "date": _date(fields.get("reported_at")),
         "priority": priority if priority in PRIORITIES else None,
-        "classified": fields.get("reading_class") == "required",
+        "classified": reading == "required",
         "pages": [page for page in sorted(pages) if any(link.get("target_entity_id") == page for link in links)],
         "shareable": fields.get("visibility") == "shareable",
     }
@@ -93,27 +104,27 @@ def _order(entry: dict) -> tuple:
     return (PRIORITIES.index(priority) if priority else len(PRIORITIES), entry["date"] or "")
 
 
-def _open(ask) -> set[str]:
-    """All reports but the settled ones, so an odd record stays on the list."""
-    reports = _ids(ask, "session_report")
-    settled = _ids(ask, "session_report", reading_class="best_effort")
-    return reports - settled - _ids(ask, "session_report", reading_class="required", read_state="read")
-
-
 def required_reading(ask=request) -> list[dict]:
-    """The reports to read.
+    """The reports to read, as they were when Neotoma last listed all of them.
 
-    Reading them takes a while, and a report can become unread in that time. So the
-    open ones are asked for again until all of them have been read.
+    That takes many questions, and a report can change between any two of them. So
+    all reports are listed with their versions before and after, and an answer from
+    in between counts only for a report whose version is still the same. The others
+    are read again. This holds for every field but `pages`: a link is no part of a
+    report's version, so a page that is linked or unlinked meanwhile can be missed.
     """
-    pages = _ids(ask, "rendered_page")
-    entries: dict[str, dict] = {}
+    pages = _listed(ask, "rendered_page")
+    versions = _versions(ask)
+    # Most reports are settled. These two questions save reading them one by one.
+    settled = _listed(ask, "session_report", reading_class="best_effort")
+    settled |= _listed(ask, "session_report", reading_class="required", read_state="read")
+    entries: dict[str, dict | None] = dict.fromkeys(settled)
     for _ in range(ROUNDS):
-        now_open = _open(ask)
-        missing = sorted(now_open - entries.keys())
-        if not missing:
-            return sorted((entries[record] for record in sorted(now_open)), key=_order)
-        entries |= {record: _entry(ask, record, pages) for record in missing}
+        entries |= {record: _entry(ask, record, pages) for record in sorted(versions) if record not in entries}
+        before, versions = versions, _versions(ask)
+        entries = {record: entries[record] for record in sorted(versions) if versions[record] == before.get(record)}
+        if len(entries) == len(versions):
+            return sorted((entry for entry in entries.values() if entry), key=_order)
     raise ReadError("the reports kept changing while they were read")
 
 

@@ -1,5 +1,6 @@
 """The list of unread required reports: complete or an error, in order, and never a stored text."""
 
+import itertools
 import json
 
 import pytest
@@ -13,12 +14,30 @@ def _id(n):
     return f"ent_{n:024x}"
 
 
+class Reports(dict):
+    """Counts the writes of each report, as Neotoma does for its versions."""
+
+    def __init__(self, reports):
+        super().__init__()
+        self.writes = {}
+        for i, report in reports.items():
+            self[i] = report
+
+    def __setitem__(self, i, report):
+        super().__setitem__(i, report)
+        self.writes[i] = self.writes.get(i, 0) + 1
+
+
 class Neotoma:
-    """Reports, pages and links in memory, asked the way the script asks."""
+    """Reports, pages and links in memory, asked the way the script asks.
+
+    `moment` is called before every read of the store. A list reads it twice, first
+    for the ids that fit and then for their versions, as Neotoma does.
+    """
 
     def __init__(self, reports=None, pages=(), links=()):
-        self.reports, self.pages, self.links = reports or {}, set(pages), list(links)
-        self.asked, self.change = [], lambda path, body, answer: answer
+        self.reports, self.pages, self.links = Reports(reports or {}), set(pages), list(links)
+        self.asked, self.change, self.moment, self.last_listed = [], lambda path, body, answer: answer, lambda: None, None
 
     def __call__(self, method, path, body):
         assert method == "POST"
@@ -27,6 +46,7 @@ class Neotoma:
 
     def entities_query(self, body):
         assert body["include_snapshots"] is False and body["limit"] == reading.LARGEST
+        self.moment()
         if body["entity_type"] == "rendered_page":
             found = self.pages
         else:
@@ -34,13 +54,19 @@ class Neotoma:
             want = body.get("snapshot_filters", {})
             assert all(rule["op"] == "eq" for rule in want.values())
             found = [i for i, r in self.reports.items() if all(r.get(f) == rule["value"] for f, rule in want.items())]
-        return {"entities": [{"entity_id": i, "canonical_name": STORED} for i in sorted(found)], "total": len(found)}
+        self.moment()
+        if body["entity_type"] == "session_report" and not want:
+            self.last_listed = {i: self.reports[i] for i in found}
+        return {"entities": [{"entity_id": i, "canonical_name": STORED, "entity_version": f"{i} {self.reports.writes.get(i)}"}
+                             for i in sorted(found)], "total": len(found)}
 
     def get_entity_snapshot(self, body):
+        self.moment()
         return {"entity_id": body["entity_id"], "canonical_name": STORED, "snapshot": self.reports[body["entity_id"]]}
 
     def list_relationships(self, body):
         assert body["relationship_type"] == "REFERS_TO"
+        self.moment()
         found = [{"target_entity_id": t} for s, t in self.links if s == body["source_entity_id"]]
         return {"relationships": found, "total": len(found)}
 
@@ -116,6 +142,71 @@ def test_a_report_that_becomes_unread_during_the_read_is_on_the_list(before):
     assert _records(neotoma) == [_id(1), _id(2)]
 
 
+@pytest.mark.parametrize("before, after, shown", [
+    ({"strategic_priority": "p3"}, {"strategic_priority": "p0"}, ("priority", "p0")),
+    ({"visibility": "shareable"}, {"visibility": "private"}, ("shareable", False)),
+    ({"reading_class": None}, {}, ("classified", True)),
+    ({}, {"reported_at": "2026-12-31T00:00:00Z"}, ("date", "2026-12-31T00:00:00.000000+00:00")),
+])
+def test_a_field_that_changes_during_the_read_is_shown_as_it_is_at_the_end(before, after, shown):
+    neotoma = Neotoma({_id(1): _report(**before), _id(2): _report()})
+
+    def change(path, body, answer):
+        if path == "/list_relationships" and body["source_entity_id"] == _id(2):
+            neotoma.reports[_id(1)] = _report(**after)
+            neotoma.change = lambda path, body, answer: answer
+        return answer
+
+    neotoma.change = change
+    (entry,) = [entry for entry in reading.required_reading(neotoma) if entry["record"] == _id(1)]
+    assert entry[shown[0]] == shown[1]
+
+
+def test_a_report_reclassified_during_open_scan_is_not_lost():
+    """Settled when the two questions for the settled ones are asked, and open again right after them."""
+    neotoma = Neotoma({_id(1): _report()})
+
+    def flip(path, body, answer):
+        asked = body.get("snapshot_filters", {})
+        if path == "/entities/query" and body["entity_type"] == "session_report" and not asked:
+            neotoma.reports[_id(1)] = _report(reading_class="best_effort")
+        elif asked.get("reading_class", {}).get("value") == "required":
+            neotoma.reports[_id(1)] = _report()
+            neotoma.change = lambda path, body, answer: answer
+        return answer
+
+    neotoma.change = flip
+    assert _records(neotoma) == [_id(1)]
+
+
+def test_whatever_changes_at_whatever_moment_the_list_fits_the_last_listing():
+    """Every order of two changes of one report, at every two moments of the whole run."""
+    states = {"open": {}, "open, p0": {"strategic_priority": "p0"}, "open, shareable": {"visibility": "shareable"},
+              "read": {"read_state": "read"}, "best effort": {"reading_class": "best_effort"}}
+    lists, longest = set(), 0
+    for start in (None, *states):
+        for first, second in itertools.product(states, repeat=2):
+            for early, late in itertools.combinations_with_replacement(range(26), 2):
+                neotoma = Neotoma({_id(2): _report(), **({_id(1): _report(**states[start])} if start else {})})
+                moments = itertools.count()
+
+                def change(neotoma=neotoma, moments=moments, plan=((early, first), (late, second))):
+                    now = next(moments)
+                    for when, state in plan:
+                        if when == now:
+                            neotoma.reports[_id(1)] = _report(**states[state])
+
+                neotoma.moment = change
+                got = {entry["record"]: (entry["priority"], entry["shareable"]) for entry in reading.required_reading(neotoma)}
+                right = {i: (r["strategic_priority"], r["visibility"] == "shareable") for i, r in neotoma.last_listed.items()
+                         if r["reading_class"] == "required" and r["read_state"] == "unread"}
+                assert got == right, (start, first, early, second, late)
+                lists.add(tuple(sorted(got.items())))
+                longest = max(longest, next(moments))
+    assert longest <= 26, "the changes reach past the end of the longest run"
+    assert len(lists) == 4
+
+
 def test_reports_that_never_stop_changing_are_an_error():
     neotoma = Neotoma({_id(1): _report()})
 
@@ -180,7 +271,7 @@ def _broken(kind):
 
 
 KINDS = ["short", "long", "no total", "no rows", "rows are null", "an error", "a list", "nothing", "a row is no object"]
-QUERIES = [("rendered_page", 0), ("session_report", 1), ("session_report", 2), ("session_report", 3)]
+QUERIES = [("rendered_page", 0), ("session_report", 1), ("session_report", 2), ("session_report", 3), ("session_report", 6)]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -198,7 +289,7 @@ def test_a_list_that_may_not_be_complete_is_an_error(which, kind):
     with pytest.raises(reading.ReadError) as error:
         reading.required_reading(neotoma)
     assert STORED not in str(error.value)
-    assert [b["entity_type"] for p, b in neotoma.asked if p == "/entities/query"] == [k for k, _ in QUERIES][:len(neotoma.asked)]
+    assert which == "links" or len(neotoma.asked) == which + 1, "nothing is asked after a damaged answer"
 
 
 @pytest.mark.parametrize("ids", [[_id(1), _id(1)], [None], [STORED], ["ent_"], [_id(1) + "\n"], [["ent_1"]]])
@@ -208,6 +299,18 @@ def test_damaged_or_repeated_ids_are_an_error(ids):
     with pytest.raises(reading.ReadError, match="damaged or repeated ids") as error:
         reading.required_reading(neotoma)
     assert STORED not in str(error.value)
+
+
+@pytest.mark.parametrize("version", [None, "", 7])
+def test_a_report_without_a_version_is_an_error(version):
+    neotoma = Neotoma({_id(1): _report()})
+
+    def change(path, body, answer):
+        return {**answer, "entities": [{**row, "entity_version": version} for row in answer["entities"]]} if "entities" in answer else answer
+
+    neotoma.change = change
+    with pytest.raises(reading.ReadError, match="without its version"):
+        reading.required_reading(neotoma)
 
 
 @pytest.mark.parametrize("answer", [None, [], {}, {"snapshot": _report()}, {"entity_id": _id(2), "snapshot": _report()},
