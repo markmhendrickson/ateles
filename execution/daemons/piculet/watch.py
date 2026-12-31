@@ -735,6 +735,9 @@ _DEFER_REASONS = {
 # for later polls, unseen and unheld. Bounds the load a long backlog puts on the
 # shared Neotoma instance and the transcriber after an outage.
 DEFAULT_MAX_IMPORTS_PER_POLL = 5
+DEFAULT_SETTLE_SECONDS = 120
+SHORT_ROW_TOLERANCE_SECONDS = 5
+TRANSCRIBE_SCRIPT = PROJECT_ROOT / "execution" / "scripts" / "transcribe_audio.py"
 DAEMON_IDENTITY = "piculet"
 IDENTITY_ALERT_KEY = "piculet:identity-refused"
 
@@ -898,7 +901,12 @@ def record_deferral(
         attempts = int(entry.get("attempts", 0)) + 1
     except (TypeError, ValueError):
         attempts = 1
+    retained = (
+        "settle_size", "settle_mtime_ns", "settle_since",
+        "short_retry_done", "verify_existing",
+    )
     deferred[name] = {
+        **{key: entry[key] for key in retained if key in entry},
         "reason": reason,
         "attempts": attempts,
         "first_deferred_at": entry.get("first_deferred_at", now),
@@ -923,6 +931,89 @@ def _memo_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+def settle_window_seconds() -> float:
+    """Minimum time a memo's size and modification time must agree."""
+    try:
+        value = float(os.environ.get("PICULET_SETTLE_SECONDS", DEFAULT_SETTLE_SECONDS))
+    except (TypeError, ValueError):
+        return DEFAULT_SETTLE_SECONDS
+    return value if 0 < value < float("inf") else DEFAULT_SETTLE_SECONDS
+
+
+def memo_is_settled(path: Path, deferred: dict, now: float) -> bool:
+    """Observe both file attributes across polls, with restart-safe state."""
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        log_warning(f"Cannot inspect memo {path.name} for settling: {type(exc).__name__}.")
+        return False
+    entry = deferred.setdefault(path.name, {})
+    signature = (stat.st_size, stat.st_mtime_ns)
+    if (entry.get("settle_size"), entry.get("settle_mtime_ns")) != signature:
+        entry.update(settle_size=signature[0], settle_mtime_ns=signature[1], settle_since=now)
+        return False
+    try:
+        since = float(entry["settle_since"])
+    except (KeyError, TypeError, ValueError):
+        entry["settle_since"] = now
+        return False
+    window = settle_window_seconds()
+    return now >= since and now - since >= window and now - stat.st_mtime >= window
+
+
+def stored_memo_duration(name: str) -> float | None:
+    """Read every transcription page and return the longest exact-name row."""
+    durations = []
+    offset = 0
+    limit = 200
+    while True:
+        data = _neotoma_query("transcription", limit=limit, offset=offset)
+        if not isinstance(data, dict):
+            raise NeotomaUnavailableError("transcription query returned invalid response")
+        rows = data.get("entities", data.get("results"))
+        if not isinstance(rows, list):
+            raise NeotomaUnavailableError("transcription query returned incomplete rows")
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("snapshot"), dict):
+                raise NeotomaUnavailableError("transcription query returned malformed row")
+            snapshot = row["snapshot"]
+            source_name = Path(str(snapshot.get("original_source_file") or "")).name
+            if original_recording_name(source_name) != name:
+                continue
+            try:
+                duration = float(snapshot["audio_duration_seconds"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= duration < float("inf"):
+                durations.append(duration)
+        offset += len(rows)
+        total = data.get("total")
+        if total is not None and (not isinstance(total, int) or total < offset):
+            raise NeotomaUnavailableError("transcription query returned invalid total")
+        if total is not None and offset < total and not rows:
+            raise NeotomaUnavailableError("transcription query ended before total")
+        if (total is not None and offset >= total) or (total is None and len(rows) < limit):
+            break
+    return max(durations) if durations else None
+
+
+def reimport_short_memo(memo: Path, env: dict[str, str]) -> bool:
+    """Transcribe the settled original with the normal storage entry point."""
+    try:
+        result = subprocess.run(
+            [sys.executable, str(TRANSCRIBE_SCRIPT), str(memo),
+             "--original-source-file", memo.name, "--capture-method", "voice_memo"],
+            timeout=7200, env=env, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("Short memo retry failed for %s: %s.", memo.name, type(exc).__name__)
+        return False
+    if result.returncode != 0:
+        log.warning("Short memo retry failed for %s: exit %s.", memo.name, result.returncode)
+        return False
+    return True
 
 
 def identity_refused_text(waiting: int, reason: str) -> str:
@@ -999,7 +1090,8 @@ def process_voice_memos(
     for gone in [name for name in deferred if name not in present]:
         deferred.pop(gone)  # removed from Recordings, or seen by another path
 
-    due = [f for f in new_files if memo_import_due(deferred, f.name, now)]
+    due = [f for f in new_files if memo_is_settled(f, deferred, now)
+           and memo_import_due(deferred, f.name, now)]
     if not due:
         log.debug(f"{len(new_files)} memo(s) waiting for their lookup-retry backoff.")
         save_deferred(deferred)
@@ -1048,7 +1140,8 @@ def process_voice_memos(
     deferred_now: list[Path] = []
     try:
         for memo in due:
-            rc = run_import([memo], import_env)
+            entry = deferred.get(memo.name, {})
+            rc = 0 if entry.get("verify_existing") or entry.get("short_retry_done") else run_import([memo], import_env)
             if rc in _DEFER_REASONS:
                 # Lookup unknown (75): nothing was staged. Store unconfirmed
                 # (76): the staged copy is reused on retry and the store is
@@ -1056,6 +1149,41 @@ def process_voice_memos(
                 record_deferral(deferred, memo.name, now, _DEFER_REASONS[rc])
                 deferred_now.append(memo)
             else:
+                # The source may have grown while the importer was running.
+                # In that case wait for another settle window and inspect the
+                # row on the next poll, even if the importer reported success.
+                if not memo_is_settled(memo, deferred, now):
+                    deferred[memo.name]["verify_existing"] = True
+                    continue
+                file_duration = _audio_duration_seconds(memo)
+                try:
+                    row_duration = stored_memo_duration(memo.name)
+                except NeotomaUnavailableError as exc:
+                    log_warning(f"Cannot verify stored memo {memo.name}: {exc}")
+                    row_duration = None
+                if file_duration is None or row_duration is None:
+                    record_deferral(deferred, memo.name, now, "duration verification unavailable")
+                    deferred[memo.name]["verify_existing"] = True
+                    log_warning(f"Duration verification unavailable for {memo.name}; retrying later.")
+                    continue
+                if file_duration - row_duration > SHORT_ROW_TOLERANCE_SECONDS:
+                    if not entry.get("short_retry_done"):
+                        retry_succeeded = reimport_short_memo(memo, import_env)
+                        deferred[memo.name]["short_retry_done"] = True
+                        if retry_succeeded:
+                            try:
+                                row_duration = stored_memo_duration(memo.name)
+                            except NeotomaUnavailableError:
+                                row_duration = None
+                    if not memo_is_settled(memo, deferred, now):
+                        deferred[memo.name]["verify_existing"] = True
+                        continue
+                    if row_duration is None or file_duration - row_duration > SHORT_ROW_TOLERANCE_SECONDS:
+                        record_deferral(deferred, memo.name, now, "stored row shorter than audio")
+                        deferred[memo.name]["short_retry_done"] = True
+                        deferred[memo.name]["verify_existing"] = True
+                        log_error(f"Stored row still short for {memo.name} after one retry; operator attention needed.")
+                        continue
                 deferred.pop(memo.name, None)
                 imported.append(memo)
         save_deferred(deferred)

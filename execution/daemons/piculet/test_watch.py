@@ -593,7 +593,8 @@ _START = 1_000_000.0
 
 
 def _drive_main(
-    monkeypatch, tmp_path, memos, rc_for, polls, start=_START, real_services=False
+    monkeypatch, tmp_path, memos, rc_for, polls, start=_START, real_services=False,
+    prestable=True, row_duration=100.0, file_duration=100.0, on_poll=None,
 ):
     """Run watch.main() for ``polls`` polls against temp state.
 
@@ -607,7 +608,10 @@ def _drive_main(
     recordings = tmp_path / "Recordings"
     recordings.mkdir(exist_ok=True)
     for name in memos:
-        (recordings / name).write_bytes(b"\0" * 32)
+        path = recordings / name
+        if not path.exists():
+            path.write_bytes(b"\0" * 32)
+            os.utime(path, (start - 300, start - 300))
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     monkeypatch.setattr(watch, "RECORDINGS_DIR", recordings)
@@ -615,6 +619,11 @@ def _drive_main(
     monkeypatch.setattr(watch, "MEETING_STATE_FILE", state / "seen_meeting_files.json")
     monkeypatch.setattr(watch, "HELD_STATE_FILE", state / "held_memos.json")
     monkeypatch.setattr(watch, "DEFERRED_STATE_FILE", state / "deferred_memos.json")
+    if prestable and not (state / "deferred_memos.json").exists():
+        (state / "deferred_memos.json").write_text(json.dumps({
+            name: {"settle_size": 32, "settle_mtime_ns": (recordings / name).stat().st_mtime_ns,
+                   "settle_since": start - 300} for name in memos
+        }))
     if not (state / "seen_files.json").exists():
         # A non-empty seen-set skips the first-run hydration from Neotoma.
         (state / "seen_files.json").write_text('["unrelated-old-memo.m4a"]')
@@ -623,7 +632,7 @@ def _drive_main(
     import lib.daemon_runtime.checkout_identity as checkout_identity
 
     monkeypatch.setattr(checkout_identity, "enforce_deploy_checkout", lambda *a, **k: None)
-    seen = {"notices": [], "telegram": [], "imports": [], "assessed": [], "events": []}
+    seen = {"notices": [], "telegram": [], "imports": [], "reimports": [], "assessed": [], "events": []}
     activity = _FakeActivity()
     if real_services:
         import lib.activity
@@ -652,6 +661,12 @@ def _drive_main(
         watch, "assess_memo", lambda memo: seen["assessed"].append(memo.name) or (None, None)
     )
     monkeypatch.setattr(watch, "run_entity_extraction", lambda files: "")
+    monkeypatch.setattr(watch, "_audio_duration_seconds", lambda path: file_duration)
+    monkeypatch.setattr(
+        watch, "stored_memo_duration",
+        lambda name: row_duration() if callable(row_duration) else row_duration,
+        raising=False,
+    )
 
     clock = {"now": start}
 
@@ -660,6 +675,9 @@ def _drive_main(
             self.returncode = rc
 
     def fake_run(cmd, **_kwargs):
+        if Path(cmd[1]).name == "transcribe_audio.py":
+            seen["reimports"].append((clock["now"], Path(cmd[2]).name))
+            return _Done(0)
         assert cmd[1] == str(watch.IMPORT_SCRIPT), cmd
         files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--file"]
         assert len(files) == 1, "piculet must import one memo per run"
@@ -676,6 +694,8 @@ def _drive_main(
         if count["polls"] >= polls:
             raise _StopLoop()
         clock["now"] += seconds
+        if on_poll:
+            on_poll(count["polls"], recordings, clock["now"])
 
     monkeypatch.setattr(watch.time, "sleep", fake_sleep)
     try:
@@ -734,6 +754,76 @@ def test_successful_import_marks_the_memo_seen(tmp_path, monkeypatch):
     assert memo in out["seen_file"]
     assert out["assessed"] == [memo]
     assert out["deferred"] == {}
+
+
+def test_growing_memo_waits_for_a_full_stable_window(tmp_path, monkeypatch):
+    memo = "synthetic-growing.m4a"
+
+    def grow(poll, recordings, now):
+        if poll == 1:
+            path = recordings / memo
+            path.write_bytes(b"\0" * 64)
+            os.utime(path, (now, now))
+
+    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=4,
+                      prestable=False, on_poll=grow)
+    assert [t - _START for t, _ in out["imports"]] == [180]
+    assert memo in out["seen_file"]
+
+
+def test_stable_memo_imports_after_settle_window(tmp_path, monkeypatch):
+    memo = "synthetic-stable.m4a"
+    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=3,
+                      prestable=False)
+    assert [t - _START for t, _ in out["imports"]] == [120]
+    assert memo in out["seen_file"]
+
+
+def test_short_stored_row_is_reimported_once(tmp_path, monkeypatch):
+    memo = "synthetic-short.m4a"
+    durations = iter([68.7, 230.8])
+    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=1,
+                      file_duration=230.8, row_duration=lambda: next(durations))
+    assert len(out["imports"]) == 1
+    assert len(out["reimports"]) == 1
+    assert memo in out["seen_file"]
+
+
+def test_still_short_row_raises_one_visible_alert(tmp_path, monkeypatch):
+    memo = "synthetic-still-short.m4a"
+    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=3,
+                      file_duration=230.8, row_duration=68.7)
+    assert len(out["reimports"]) == 1
+    assert memo not in out["seen_file"]
+    assert len([message for message in out["telegram"] if "short" in message.lower()]) == 1
+
+
+def test_stored_duration_reads_all_pages_for_exact_memo(monkeypatch):
+    memo = "synthetic-short.m4a"
+    offsets = []
+
+    def query(entity_type, limit, offset):
+        assert entity_type == "transcription"
+        offsets.append(offset)
+        if offset == 0:
+            return {"total": 2, "entities": [{"snapshot": {
+                "original_source_file": memo, "audio_duration_seconds": 68.7,
+            }}]}
+        return {"total": 2, "entities": [{"snapshot": {
+            "original_source_file": memo, "audio_duration_seconds": 230.8,
+        }}]}
+
+    monkeypatch.setattr(watch, "_neotoma_query", query)
+    assert watch.stored_memo_duration(memo) == 230.8
+    assert offsets == [0, 1]
+
+
+def test_stored_duration_rejects_partial_result(monkeypatch):
+    monkeypatch.setattr(watch, "_neotoma_query", lambda *a, **k: {
+        "total": 2, "entities": [],
+    })
+    with pytest.raises(watch.NeotomaUnavailableError):
+        watch.stored_memo_duration("synthetic.m4a")
 
 
 def test_mixed_poll_defers_only_the_unknown_memo(tmp_path, monkeypatch):

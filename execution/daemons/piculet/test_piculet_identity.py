@@ -81,6 +81,9 @@ class Poll:
             lambda memo: (types.SimpleNamespace(clear=True, summary="ok", findings=[], metrics={}), None),
         )
         monkeypatch.setattr(watch, "run_entity_extraction", lambda files: "")
+        monkeypatch.setattr(watch, "memo_is_settled", lambda path, deferred, now: True)
+        monkeypatch.setattr(watch, "_audio_duration_seconds", lambda path: 100.0)
+        monkeypatch.setattr(watch, "stored_memo_duration", lambda name: 100.0)
 
         def fake_run(cmd, **kwargs):
             name = Path(cmd[cmd.index("--file") + 1]).name
