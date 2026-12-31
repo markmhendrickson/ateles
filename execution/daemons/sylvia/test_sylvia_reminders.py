@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from datetime import date, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -42,40 +40,94 @@ def test_no_reminder(task):
     assert sylvia.collect_reminders([task]) == []
 
 
+class Neotoma:
+    """Answers the one question that Sylvia asks, and keeps every request."""
+
+    def __init__(self, tasks):
+        self.tasks, self.asked = tasks, []
+        self.answer = lambda: {"entities": self.tasks, "total": len(self.tasks)}
+
+    def __call__(self, method, path, body=None, **_options):
+        self.asked.append((method, path, body))
+        return self.answer()
+
+
 @pytest.fixture
-def commands(monkeypatch, tmp_path):
-    """Run the whole daemon on these tasks; every command that it starts is kept."""
-    started, sent = [], []
+def run(monkeypatch, tmp_path):
+    """The whole daemon on these tasks, without a network, a message or another program."""
     # Finished tasks whose date has passed are the ones that were reopened before.
-    tasks = [_task("finished", "done", -7), _task("finished today", "completed", 0),
-             _task("open", days=1), _task("open and late", days=-3)]
+    neotoma = Neotoma([_task("finished", "done", -7), _task("finished today", "completed", 0),
+                       _task("open", days=1), _task("open and late", days=-3)])
+    sent = []
 
-    def run(command, **_kwargs):
-        started.append(command)
-        page = tasks if command[command.index("--offset") + 1] == "0" else []
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"entities": page}), stderr="")
+    def no_program(*command, **_kwargs):
+        raise AssertionError(f"Sylvia started a program: {command}")
 
-    monkeypatch.setattr(sylvia.subprocess, "run", run)
+    monkeypatch.setattr(sylvia.subprocess, "run", no_program)
+    monkeypatch.setattr(sylvia.neotoma_io, "request", neotoma)
     monkeypatch.setattr(sylvia, "_telegram_send", sent.append)
     monkeypatch.setattr(sylvia, "STATE_FILE", tmp_path / "last_run")
     monkeypatch.setattr(checkout_identity, "enforce_deploy_checkout", lambda *_a, **_k: None)
-    return started, sent
+    return neotoma, sent
 
 
-def test_a_whole_run_reads_tasks_and_writes_nothing(commands):
-    started, sent = commands
+def test_a_whole_run_reads_once_and_writes_nothing(run):
+    neotoma, sent = run
     sylvia.main()
-    assert started
-    for command in started:
-        assert command[1:7] == ["--offline", "--json", "entities", "list", "--entity-type", "task"], command
+    assert neotoma.asked == [("POST", "/entities/query", {
+        "entity_type": "task", "snapshot_filters": {"recurrence": {"op": "gt", "value": ""}},
+        "include_snapshots": True, "limit": 500})]
     assert len(sent) == 1
     assert "*open* due tomorrow" in sent[0]
     assert "finished" not in sent[0]
 
 
-def test_a_second_run_on_the_same_day_does_nothing(commands):
-    started, sent = commands
+def test_an_audience_beside_the_declared_fields_counts(run):
+    neotoma, sent = run
+    task = _task("beside")
+    del task["snapshot"]["audience"]
+    neotoma.tasks = [{**task, "raw_fragments": {"audience": "human"}}]
     sylvia.main()
-    first = len(started)
+    assert "*beside* due tomorrow" in sent[0]
+
+
+def test_a_second_run_on_the_same_day_does_nothing(run):
+    neotoma, sent = run
     sylvia.main()
-    assert (len(started), len(sent)) == (first, 1)
+    sylvia.main()
+    assert (len(neotoma.asked), len(sent)) == (1, 1)
+
+
+def test_nothing_due_is_a_good_run_without_a_message(run):
+    neotoma, sent = run
+    neotoma.tasks = []
+    sylvia.main()
+    assert sent == [] and sylvia._already_ran_today()
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], {}, {"total": 0}, {"entities": None, "total": 0}, {"entities": []}, {"entities": [_task("a")], "total": 2},
+    {"entities": [_task("a")], "total": 0}, {"entities": ["a"], "total": 1}, {"entities": [], "total": 0, "error": "down"},
+])
+def test_an_incomplete_answer_is_a_failed_run_and_not_nothing_due(run, answer):
+    neotoma, sent = run
+    neotoma.answer = lambda: answer
+    with pytest.raises(RuntimeError, match="complete list of recurring tasks"):
+        sylvia.main()
+    assert sent == [] and not sylvia._already_ran_today()
+
+
+def test_after_a_failed_read_the_next_start_tries_again(run):
+    neotoma, sent = run
+    good = neotoma.answer
+
+    def down():
+        raise OSError("no connection")
+
+    neotoma.answer = down
+    with pytest.raises(OSError):
+        sylvia.main()
+    assert sent == [] and not sylvia._already_ran_today()
+    neotoma.answer = good
+    sylvia.main()
+    assert len(sent) == 1
