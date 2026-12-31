@@ -200,7 +200,7 @@ fleet spans the operator's whole surface area, company and life alike:
 | --- | --- | --- |
 | **Software delivery** | Implement issues, review and steward PRs, QA, cut releases, triage issues/PRs off GitHub webhooks | `cicada`, `vanellus`, `lanius`, `phoenicurus`, `struthio` skills; `formica`, `neotoma-agent`, `phoenicurus-release` daemons; `loxia` PR-review GHA |
 | **Email** | Triage inbox, draft replies, route operator replies back to run threads, daily digests | `turdus`, `riparia` daemons; `email-triage`, `email-triage-auto` skills |
-| **Calendar & scheduling** | 05:00 meeting-prep briefings, recurring-task ↔ calendar sync, slot-finding | `cotinga`, `sylvia` daemons; `remember-calendar`, `find-technician-slot` skills |
+| **Calendar & scheduling** | 05:00 meeting-prep briefings, reminders for recurring tasks (none go out at the moment: repair pending), slot-finding | `cotinga`, `sylvia` daemons; `remember-calendar`, `find-technician-slot` skills |
 | **Payments & finance** | Calendar-triggered recurring payments in fiat (Wise) and Bitcoin, portfolio/liquidity analysis, expense capture | `monedula` daemon; `fringilla`, `run-scorecard`, `extract-amazon-order`, `quarterly-portfolio-review` skills |
 | **Meetings** | Toggle recording, transcribe (with consent tracking), extract decisions/action items, draft recaps | `strix`, `tyto`, `piculet` daemons; `record_meeting`, `analyze-meeting`, `import-audio` skills |
 | **Health & fitness** | Log workouts, analyze progression, nudge on inactivity | `gorilla` daemon; `gorilla`, `scrape-chatgpt-workout` skills |
@@ -388,7 +388,7 @@ state, and where the adapter and the engine are still one process, is
 | **piculet** | Voice Memos + meeting-recording import & transcription | poll |
 | **riparia** | Email reply router (operator replies → run threads) | poll |
 | **strix** | macOS menu-bar recording toggle | click handler |
-| **sylvia** | Recurring-task lifecycle + calendar sync | launchd (daily) |
+| **sylvia** | Reminders for recurring tasks. None go out at the moment: its reads from Neotoma fail, repair pending | launchd (daily) |
 | **turdus** | Email intake → `email_message` entities + tasks | poll |
 | **tyto** | Screenshot watcher + recording transcription (consent-stamped) | poll |
 

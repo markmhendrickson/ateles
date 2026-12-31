@@ -23,7 +23,7 @@ classification (which daemon moves vs stays device-side) live in
 | Network | **Tailscale** (private mesh; no public SSH/ports) |
 | age key | **Per-host** key (host compromise is contained + revocable without rotating the primary key) |
 | `claude` auth | `ANTHROPIC_API_KEY` materialized from the SOPS+age snapshot |
-| Google (`gws`) | **B-thin first** — Monedula/Sylvia/Cotinga stay device-side until a Google service account (A-svc) is provisioned |
+| Google (`gws`) | **B-thin first** — Monedula/Cotinga stay device-side until a Google service account (A-svc) is provisioned. Sylvia uses no Google service any more; it stays device-side too, until its connection to Neotoma is repaired |
 
 ## Files
 

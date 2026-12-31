@@ -1,29 +1,22 @@
 #!/usr/bin/env python3
 """
-Sylvia — Recurring Task Lifecycle Daemon
+Sylvia — reminders for recurring tasks
 Named after Sylvia (warblers) — tireless, methodical, foraging daily without missing a cycle.
 
-Runs once daily via launchd StartCalendarInterval.
+Runs once daily via launchd StartCalendarInterval. It reads the tasks that carry
+a `recurrence` rule and reminds the operator of those of theirs that are due soon.
 
-Two scans per run:
-
-1. Neotoma task scan — find tasks with a `recurrence` field set:
-   - Roll due_date forward after completion.
-   - Create Google Calendar events for tasks that lack one.
-   - On due date: audience=agent tasks are left for Apis; audience=human tasks
-     get a Telegram reminder.
-
-2. Google Calendar scan — find upcoming events (next 7 days) with no matching
-   Neotoma task; import them as new tasks (audience=human by default).
-
-Neotoma is authoritative for recurrence rules. Calendar is output/import surface only.
+It writes nothing: not to Neotoma, not to a calendar. A finished recurring task
+stays finished. The next one is a new task, made when the current one is
+completed (docs/foundation/work_model.md, "A recurring task is one live instance,
+and its completion creates the next"), so moving the date of the old one here
+would make a second live task.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -52,7 +45,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
-from lib.daemon_runtime.task_lifecycle import is_backlog
+from lib.daemon_runtime.task_lifecycle import is_backlog, is_terminal
 
 try:
     from lib.notify import Notifier
@@ -96,8 +89,6 @@ TELEGRAM_TOPIC_SYLVIA = os.environ.get("TELEGRAM_TOPIC_SYLVIA", "") or os.enviro
 
 # How many days ahead to check for upcoming due dates when sending reminders.
 REMINDER_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_REMINDER_LOOKAHEAD_DAYS", "2"))
-# How many days ahead to scan Calendar for new events to import.
-CALENDAR_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_CALENDAR_LOOKAHEAD_DAYS", "7"))
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -154,12 +145,12 @@ def _telegram_send(text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Neotoma helpers (via local neotoma CLI, production env)
+# Neotoma reads (via local neotoma CLI, production env)
 # ---------------------------------------------------------------------------
 
 
-def _neotoma_cli(*args: str, input_data: str | None = None) -> dict | list:
-    """Run a neotoma CLI command and return parsed JSON output."""
+def _neotoma_cli(*args: str) -> dict | list:
+    """Run a reading neotoma CLI command and return parsed JSON output."""
     cmd = [NEOTOMA_CMD, "--offline", "--json"] + list(args)
     env = {**os.environ, "NEOTOMA_ENV": "production"}
     result = subprocess.run(
@@ -167,7 +158,6 @@ def _neotoma_cli(*args: str, input_data: str | None = None) -> dict | list:
         capture_output=True,
         text=True,
         timeout=30,
-        input=input_data,
         env=env,
     )
     output = result.stdout.strip()
@@ -267,352 +257,43 @@ def fetch_recurring_tasks() -> list[dict]:
         return recurring
 
 
-def _neotoma_correct(entity_id: str, field: str, value: str, idem: str) -> None:
-    """Apply a correction to a task field via the neotoma CLI."""
-    try:
-        _neotoma_cli(
-            "corrections",
-            "create",
-            "--entity-id",
-            entity_id,
-            "--entity-type",
-            "task",
-            "--field-name",
-            field,
-            "--corrected-value",
-            value,
-            "--idempotency-key",
-            idem,
-        )
-    except Exception as exc:
-        log.warning(f"correction failed ({entity_id}.{field}={value}): {exc}")
-
-
-_APIS_ROUTING_DIR = PROJECT_ROOT / "execution" / "daemons" / "apis"
-
-
-def _route_to_agent(title: str, body: str = "") -> str | None:
-    """
-    Resolve the agent that should own a task, reusing Apis's routing table as the
-    single source of truth. Returns an agent name (e.g. 'monedula', 'cicada') or
-    None when nothing routes — in which case the task stays human/unassigned.
-    """
-    try:
-        if str(_APIS_ROUTING_DIR) not in sys.path:
-            sys.path.insert(0, str(_APIS_ROUTING_DIR))
-        import routing  # apis/routing.py
-
-        tags = routing.infer_tags_from_text(title, body)
-        return routing.resolve_skill(tags)
-    except Exception as exc:
-        log.warning(f"agent-routing lookup failed for {title!r}: {exc}")
-        return None
-
-
-def _neotoma_create_task(payload: dict) -> None:
-    """Create a single task entity via `neotoma entities import` (JSONL)."""
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".jsonl", delete=False, encoding="utf-8"
-    ) as fh:
-        fh.write(json.dumps(payload) + "\n")
-        tmp_path = fh.name
-    try:
-        _neotoma_cli("entities", "import", tmp_path)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-
 # ---------------------------------------------------------------------------
-# Recurrence rolling
+# Reminders
 # ---------------------------------------------------------------------------
 
 
-def _roll_due_date(recurrence: str, current_due: str) -> str | None:
-    """Roll a due_date forward by one recurrence interval."""
-    try:
-        base = date.fromisoformat(current_due[:10])
-    except ValueError:
-        return None
-
-    rule = recurrence.strip().lower()
-    if rule in ("daily", "1d"):
-        return (base + timedelta(days=1)).isoformat()
-    if rule in ("weekly", "1w", "7d"):
-        return (base + timedelta(weeks=1)).isoformat()
-    if rule in ("biweekly", "2w", "14d", "fortnightly"):
-        return (base + timedelta(weeks=2)).isoformat()
-    if rule in ("monthly",):
-        m = base.month + 1
-        y = base.year + (m - 1) // 12
-        m = ((m - 1) % 12) + 1
-        import calendar
-
-        last_day = calendar.monthrange(y, m)[1]
-        return base.replace(year=y, month=m, day=min(base.day, last_day)).isoformat()
-    if rule in ("quarterly", "3m"):
-        m = base.month + 3
-        y = base.year + (m - 1) // 12
-        m = ((m - 1) % 12) + 1
-        import calendar
-
-        last_day = calendar.monthrange(y, m)[1]
-        return base.replace(year=y, month=m, day=min(base.day, last_day)).isoformat()
-    if rule in ("annual", "annually", "yearly", "1y", "12m"):
-        try:
-            return base.replace(year=base.year + 1).isoformat()
-        except ValueError:  # Feb 29
-            return base.replace(year=base.year + 1, day=28).isoformat()
-
-    m = re.fullmatch(r"(\d+)w", rule)
-    if m:
-        return (base + timedelta(weeks=int(m.group(1)))).isoformat()
-    m = re.fullmatch(r"(\d+)d", rule)
-    if m:
-        return (base + timedelta(days=int(m.group(1)))).isoformat()
-
-    log.warning(f"Unrecognised recurrence rule: {recurrence!r}")
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Google Calendar helpers
-# ---------------------------------------------------------------------------
-
-
-def fetch_upcoming_calendar_events(days: int = 7) -> list[dict]:
-    gws = shutil.which("gws")
-    if not gws:
-        log.warning("gws CLI not found — skipping Calendar scan")
-        return []
-
-    today = date.today()
-    time_min = today.strftime("%Y-%m-%dT00:00:00+02:00")
-    time_max = (today + timedelta(days=days)).strftime("%Y-%m-%dT23:59:59+02:00")
-    params = {
-        "calendarId": "primary",
-        "singleEvents": True,
-        "orderBy": "startTime",
-        "timeMin": time_min,
-        "timeMax": time_max,
-    }
-    try:
-        result = subprocess.run(
-            [gws, "calendar", "events", "list", "--params", json.dumps(params)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=os.environ,
-        )
-        if result.returncode != 0:
-            log.warning(f"gws calendar list failed: {result.stderr.strip()[:200]}")
-            return []
-        data = json.loads(result.stdout)
-        items = data.get("items") or []
-        log.info(f"Calendar: {len(items)} upcoming event(s) over next {days} days")
-        return items
-    except Exception as exc:
-        log.warning(f"Calendar fetch error: {exc}")
-        return []
-
-
-def create_calendar_event(title: str, event_date: str) -> bool:
-    gws = shutil.which("gws")
-    if not gws:
-        return False
-    body = {
-        "summary": title,
-        "start": {"date": event_date},
-        "end": {"date": event_date},
-    }
-    try:
-        result = subprocess.run(
-            [
-                gws,
-                "calendar",
-                "events",
-                "insert",
-                "--params",
-                json.dumps({"calendarId": "primary"}),
-                "--json",
-                json.dumps(body),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=os.environ,
-        )
-        if result.returncode == 0:
-            log.info(f"Created Calendar event: {title!r} on {event_date}")
-            return True
-        log.warning(
-            f"Calendar insert failed for {title!r}: {result.stderr.strip()[:200]}"
-        )
-        return False
-    except Exception as exc:
-        log.warning(f"Calendar insert error: {exc}")
-        return False
-
-
-def _event_date(event: dict) -> str:
-    start = event.get("start") or {}
-    return start.get("date") or (start.get("dateTime") or "")[:10]
-
-
-def _calendar_event_matches_task(event: dict, task_title: str, task_due: str) -> bool:
-    """Loose match: same title (case-insensitive) and date within 1 day."""
-    event_title = (event.get("summary") or "").lower().strip()
-    if event_title != (task_title or "").lower().strip():
-        return False
-    ev_date = _event_date(event)
-    if not ev_date or not task_due:
-        return False
-    try:
-        delta = abs(
-            (date.fromisoformat(ev_date) - date.fromisoformat(task_due[:10])).days
-        )
-        return delta <= 1
-    except ValueError:
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Core passes
-# ---------------------------------------------------------------------------
-
-
-def process_recurring_tasks(
-    tasks: list[dict], calendar_events: list[dict]
-) -> list[str]:
-    """Roll completed tasks forward, sync to Calendar, collect human reminders."""
+def collect_reminders(tasks: list[dict]) -> list[str]:
+    """One line for each open task of the operator that is due soon."""
     today = date.today()
     lookahead = today + timedelta(days=REMINDER_LOOKAHEAD_DAYS)
     reminders: list[str] = []
 
     for task in tasks:
-        entity_id = task.get("entity_id") or task.get("id") or ""
         fields = _task_fields(task)
         title = str(fields.get("title") or fields.get("name") or "(unnamed)")
         due_str = str(fields.get("due_date") or "")[:10]
-        status = str(fields.get("status") or "").lower()
-        recurrence = str(fields.get("recurrence") or "")
+        status = str(fields.get("status") or "")
         audience = str(fields.get("audience") or "agent").lower()
 
-        # Parked by planning: no calendar event, no reminder. The task stays in
-        # `tasks`, so import_calendar_tasks still matches its existing event
-        # and does not import a duplicate.
-        if is_backlog(status):
+        # Finished tasks are left as they are; backlog tasks are parked by planning.
+        if is_terminal(status) or is_backlog(status) or audience != "human":
             continue
-
-        # Roll forward completed tasks whose due date has passed
-        if status in ("done", "complete", "completed") and due_str:
-            try:
-                due_date = date.fromisoformat(due_str)
-            except ValueError:
-                due_date = None
-            if due_date and due_date <= today:
-                new_due = _roll_due_date(recurrence, due_str)
-                if new_due and entity_id:
-                    stamp = today.isoformat()
-                    _neotoma_correct(
-                        entity_id, "due_date", new_due, f"sylvia-roll-due-{entity_id}-{stamp}"
-                    )
-                    _neotoma_correct(
-                        entity_id, "status", "pending", f"sylvia-roll-status-{entity_id}-{stamp}"
-                    )
-                    log.info(f"Rolled {title!r}: due_date {due_str} → {new_due}")
-                    due_str = new_due
-
-        # Ensure a Calendar event exists for the upcoming due date
-        if due_str:
-            has_event = any(
-                _calendar_event_matches_task(ev, title, due_str)
-                for ev in calendar_events
+        try:
+            due_date = date.fromisoformat(due_str)
+        except ValueError:
+            continue
+        if today <= due_date <= lookahead:
+            days_left = (due_date - today).days
+            when = (
+                "today"
+                if days_left == 0
+                else "tomorrow"
+                if days_left == 1
+                else f"in {days_left} days ({due_str})"
             )
-            if not has_event:
-                create_calendar_event(title, due_str)
-
-        # Reminder for human-audience tasks coming due
-        if audience == "human" and due_str:
-            try:
-                due_date = date.fromisoformat(due_str)
-            except ValueError:
-                continue
-            if today <= due_date <= lookahead:
-                days_left = (due_date - today).days
-                when = (
-                    "today"
-                    if days_left == 0
-                    else "tomorrow"
-                    if days_left == 1
-                    else f"in {days_left} days ({due_str})"
-                )
-                reminders.append(f"📌 *{title}* due {when}")
+            reminders.append(f"📌 *{title}* due {when}")
 
     return reminders
-
-
-def import_calendar_tasks(
-    calendar_events: list[dict], existing_tasks: list[dict]
-) -> int:
-    """Create a Neotoma task for each upcoming Calendar event with no match."""
-    created = 0
-    for event in calendar_events:
-        title = (event.get("summary") or "").strip()
-        ev_date = _event_date(event)
-        if not title or not ev_date:
-            continue
-
-        matched = any(
-            _calendar_event_matches_task(
-                event,
-                str(_task_fields(t).get("title") or _task_fields(t).get("name") or ""),
-                str(_task_fields(t).get("due_date") or ""),
-            )
-            for t in existing_tasks
-        )
-        if matched:
-            continue
-
-        # Operator-personal events stay human + unassigned; everything else is
-        # routed to an agent via the shared Apis routing table (single source of
-        # truth), and only marked audience=agent when a concrete assignee resolves.
-        personal_kw = {
-            "yoga", "therapy", "osteopath", "haircut", "doctor", "dentist",
-            "medical", "gym", "family", "birthday", "café", "cafe", "lunch",
-            "dinner", "coffee",
-        }
-        if any(kw in title.lower() for kw in personal_kw):
-            audience, assigned_to = "human", None
-        else:
-            assigned_to = _route_to_agent(title)
-            audience = "agent" if assigned_to else "human"
-
-        payload = {
-            "entity_type": "task",
-            "title": title,
-            "due_date": ev_date,
-            "audience": audience,
-            "status": "pending",
-            "notes": "imported from Google Calendar by Sylvia",
-        }
-        if assigned_to:
-            payload["assigned_to"] = assigned_to
-        try:
-            _neotoma_create_task(payload)
-            log.info(
-                f"Imported Calendar task: {title!r} due {ev_date} "
-                f"(audience={audience}, assigned_to={assigned_to or '-'})"
-            )
-            created += 1
-        except Exception as exc:
-            log.warning(f"Failed to import task {title!r}: {exc}")
-
-    return created
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +307,7 @@ def main() -> None:
     enforce_deploy_checkout(
         "sylvia",
         Path(__file__).resolve(),
-        why="Recurring-task rollforward mutates Neotoma tasks.",
+        why="Its reminders go to the operator.",
         plist_label="com.ateles.sylvia",
     )
 
@@ -637,14 +318,7 @@ def main() -> None:
         return
     _mark_ran_today()
 
-    recurring_tasks = fetch_recurring_tasks()
-    calendar_events = fetch_upcoming_calendar_events(days=CALENDAR_LOOKAHEAD_DAYS)
-
-    reminders = process_recurring_tasks(recurring_tasks, calendar_events)
-
-    imported = import_calendar_tasks(calendar_events, recurring_tasks)
-    if imported:
-        log.info(f"Imported {imported} new task(s) from Calendar")
+    reminders = collect_reminders(fetch_recurring_tasks())
 
     if reminders:
         msg = "\n".join(

@@ -75,9 +75,11 @@ services:
     command: ["python", "execution/daemons/morning-brief/morning-brief.py"]
 
   # ── DEFERRED to the gws/Google decision (B-thin first) — keep on-device ──────
-  # monedula / sylvia / cotinga read Google Calendar via local `gws`; they move
+  # monedula / cotinga read Google Calendar via local `gws`; they move
   # to the cloud only after the A-svc (Google service account) step. Until then
   # they stay as launchd agents on the operator's device. See README §Google.
+  # sylvia uses no Google service; it stays there until its connection to Neotoma
+  # is repaired.
 
 volumes:
   apis-checkpoint-denials:
