@@ -57,7 +57,7 @@ def _records(neotoma):
 def test_one_report_as_it_is_listed():
     neotoma = Neotoma({_id(1): _report()}, pages=[_id(8), _id(9)], links=[(_id(1), _id(9)), (_id(1), _id(5)), (_id(2), _id(8))])
     assert reading.required_reading(neotoma) == [{
-        "record": _id(1), "date": "2026-12-30T09:00+00:00", "priority": "p1", "classified": True,
+        "record": _id(1), "date": "2026-12-30T09:00:00.000000+00:00", "priority": "p1", "classified": True,
         "pages": [_id(9)], "shareable": False}]
 
 
@@ -95,12 +95,44 @@ def test_a_report_settled_during_the_read_is_left_out(change):
     neotoma = Neotoma({_id(1): _report(), _id(2): _report()})
 
     def settle(path, body, answer):
-        if path == "/get_entity_snapshot" and body["entity_id"] == _id(1):
-            return {**answer, "snapshot": {**answer["snapshot"], **change}}
+        if path == "/list_relationships":
+            neotoma.reports[_id(1)] = _report(**change)
         return answer
 
     neotoma.change = settle
     assert _records(neotoma) == [_id(2)]
+
+
+@pytest.mark.parametrize("before", [{"read_state": "read"}, {"reading_class": "best_effort"}, None])
+def test_a_report_that_becomes_unread_during_the_read_is_on_the_list(before):
+    neotoma = Neotoma({_id(2): _report(), **({_id(1): _report(**before)} if before else {})})
+
+    def reopen(path, body, answer):
+        if path == "/list_relationships" and body["source_entity_id"] == _id(2):
+            neotoma.reports[_id(1)] = _report()
+        return answer
+
+    neotoma.change = reopen
+    assert _records(neotoma) == [_id(1), _id(2)]
+
+
+def test_reports_that_never_stop_changing_are_an_error():
+    neotoma = Neotoma({_id(1): _report()})
+
+    def another(path, body, answer):
+        if path == "/list_relationships":
+            neotoma.reports[_id(len(neotoma.reports) + 1)] = _report()
+        return answer
+
+    neotoma.change = another
+    with pytest.raises(reading.ReadError, match="kept changing"):
+        reading.required_reading(neotoma)
+
+
+def test_each_report_is_read_once():
+    neotoma = Neotoma({_id(1): _report(), _id(2): _report()})
+    reading.required_reading(neotoma)
+    assert sorted(body["entity_id"] for path, body in neotoma.asked if path == "/get_entity_snapshot") == [_id(1), _id(2)]
 
 
 def test_the_order_is_priority_and_then_the_oldest():
@@ -115,6 +147,12 @@ def test_the_order_is_priority_and_then_the_oldest():
         _id(7): _report(strategic_priority="p2"),
     })
     assert _records(neotoma) == [_id(n) for n in (5, 3, 4, 7, 8, 2, 6, 1)]
+
+
+def test_within_a_minute_the_oldest_is_first_too():
+    times = {3: "2026-12-30T10:00:01Z", 2: "2026-12-30T10:00:01.000500Z", 4: "2026-12-30T10:00:00.900Z", 1: "2026-12-30T12:00:30+01:00"}
+    neotoma = Neotoma({_id(n): _report(reported_at=time) for n, time in times.items()})
+    assert _records(neotoma) == [_id(n) for n in (4, 3, 2, 1)]
 
 
 @pytest.mark.parametrize("field, value, shown", [
@@ -142,7 +180,7 @@ def _broken(kind):
 
 
 KINDS = ["short", "long", "no total", "no rows", "rows are null", "an error", "a list", "nothing", "a row is no object"]
-QUERIES = [("session_report", 0), ("session_report", 1), ("session_report", 2), ("rendered_page", 3)]
+QUERIES = [("rendered_page", 0), ("session_report", 1), ("session_report", 2), ("session_report", 3)]
 
 
 @pytest.mark.parametrize("kind", KINDS)

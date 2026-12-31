@@ -30,6 +30,7 @@ if str(REPO) not in sys.path:
 from execution.scripts.metrics.neotoma_io import request  # noqa: E402
 
 PRIORITIES = ("p0", "p1", "p2", "p3")
+ROUNDS = 5  # how often the list is asked for again while reports change
 LARGEST = 20000  # one request for all ids: a filtered list has no safe way to be read in parts
 ENTITY_ID = re.compile(r"ent_[0-9a-z_]{1,60}")  # old test records do not have the usual 24 characters
 
@@ -62,20 +63,17 @@ def _date(value) -> str | None:
     """A stored time in UTC, or None when it is not a time with a zone."""
     try:
         moment = datetime.fromisoformat(value)
-        return moment.astimezone(timezone.utc).isoformat(timespec="minutes") if moment.utcoffset() is not None else None
+        return moment.astimezone(timezone.utc).isoformat(timespec="microseconds") if moment.utcoffset() is not None else None
     except (TypeError, ValueError, OverflowError):
         return None
 
 
-def _entry(ask, record: str, pages: set[str]) -> dict | None:
-    """One report of the list, or None when its record says by now that it does not belong there."""
+def _entry(ask, record: str, pages: set[str]) -> dict:
+    """One report of the list."""
     answer = ask("POST", "/get_entity_snapshot", {"entity_id": record, "format": "json"})
     fields = answer.get("snapshot") if isinstance(answer, dict) and answer.get("entity_id") == record else None
     if not isinstance(fields, dict) or not fields:
         raise ReadError(f"Neotoma did not return the record {record}")
-    reading = fields.get("reading_class")
-    if reading == "best_effort" or (reading == "required" and fields.get("read_state") == "read"):
-        return None
     links = _rows(ask("POST", "/list_relationships", {"source_entity_id": record, "relationship_type": "REFERS_TO",
                                                       "limit": 1000}), "relationships")
     priority = fields.get("strategic_priority")
@@ -83,7 +81,7 @@ def _entry(ask, record: str, pages: set[str]) -> dict | None:
         "record": record,
         "date": _date(fields.get("reported_at")),
         "priority": priority if priority in PRIORITIES else None,
-        "classified": reading == "required",
+        "classified": fields.get("reading_class") == "required",
         "pages": [page for page in sorted(pages) if any(link.get("target_entity_id") == page for link in links)],
         "shareable": fields.get("visibility") == "shareable",
     }
@@ -95,14 +93,28 @@ def _order(entry: dict) -> tuple:
     return (PRIORITIES.index(priority) if priority else len(PRIORITIES), entry["date"] or "")
 
 
-def required_reading(ask=request) -> list[dict]:
-    """The reports to read. They are found as all but the settled ones, so an odd record stays on the list."""
+def _open(ask) -> set[str]:
+    """All reports but the settled ones, so an odd record stays on the list."""
     reports = _ids(ask, "session_report")
     settled = _ids(ask, "session_report", reading_class="best_effort")
-    settled |= _ids(ask, "session_report", reading_class="required", read_state="read")
+    return reports - settled - _ids(ask, "session_report", reading_class="required", read_state="read")
+
+
+def required_reading(ask=request) -> list[dict]:
+    """The reports to read.
+
+    Reading them takes a while, and a report can become unread in that time. So the
+    open ones are asked for again until all of them have been read.
+    """
     pages = _ids(ask, "rendered_page")
-    entries = (_entry(ask, record, pages) for record in sorted(reports - settled))
-    return sorted((entry for entry in entries if entry), key=_order)
+    entries: dict[str, dict] = {}
+    for _ in range(ROUNDS):
+        now_open = _open(ask)
+        missing = sorted(now_open - entries.keys())
+        if not missing:
+            return sorted((entries[record] for record in sorted(now_open)), key=_order)
+        entries |= {record: _entry(ask, record, pages) for record in missing}
+    raise ReadError("the reports kept changing while they were read")
 
 
 def main() -> int:
