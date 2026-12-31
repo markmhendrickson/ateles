@@ -571,6 +571,67 @@ def test_lone_mic_transcript_uses_valid_channel_index():
     assert "channel 0 (system): transcript missing" in text.lower()
 
 
+@pytest.mark.parametrize("indices", [[0, 1], [7, 7], ["unknown", "unknown"], [True, True], [0, None]])
+def test_lone_uncertain_transcript_has_unknown_channel(indices):
+    words = [(f"word{i}", index) for i, index in enumerate(indices)]
+    body = {"transcripts": [_two_channel_body(words, [])["transcripts"][0]]}
+    rendered, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Unknown channel]\n" + " ".join(word for word, _ in words) in rendered
+    assert "channel could not be identified" in rendered
+    assert "channels may be swapped or merged" in rendered
+    assert "[System]" not in rendered and "[Mic]" not in rendered
+    assert "transcript missing" not in rendered
+    assert "no speech detected" not in rendered
+
+
+def test_lone_untimed_text_without_channel_evidence_is_unknown():
+    body = {"transcripts": [{"text": "untimed speech", "words": []}]}
+    rendered, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Unknown channel]\nuntimed speech" in rendered
+    assert "channel could not be identified" in rendered
+    assert "[System]" not in rendered and "[Mic]" not in rendered
+
+
+def _transcribe_split_bodies(tmp_path, monkeypatch, bodies):
+    audio = tmp_path / "synthetic.wav"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-test-only")
+    monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "1")
+    with patch.object(ta, "get_audio_channel_count", return_value=2), patch.object(
+        ta, "get_audio_duration", return_value=2.0
+    ), patch.object(
+        ta, "_ffmpeg_split_audio_segments", return_value=([audio, audio], tmp_path / "segments")
+    ), patch.object(
+        ta, "prepare_elevenlabs_upload_file", side_effect=lambda path, **kwargs: (path, None)
+    ), patch.object(ta, "_post_elevenlabs_stt_raw", side_effect=bodies), patch.object(
+        ta, "save_transcription"
+    ) as store:
+        try:
+            result = ta.transcribe_with_elevenlabs_speech_to_text(audio)
+        finally:
+            store.assert_not_called()
+    return result
+
+
+def test_split_multichannel_result_refuses_conflicting_text_and_words(tmp_path, monkeypatch):
+    conflicting = _two_channel_body([("remote", 0)], [("different", 1)], second_text="hello world")
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="channel text and words disagree"):
+        _transcribe_split_bodies(tmp_path, monkeypatch, [conflicting, conflicting])
+
+
+def test_split_lone_uncertain_transcript_is_unknown_and_validates(tmp_path, monkeypatch):
+    uncertain = {"transcripts": [_two_channel_body([("first", 0), ("second", 1)], [])["transcripts"][0]]}
+    normal = _two_channel_body([("remote", 0)], [("mic", 1)])
+    result = _transcribe_split_bodies(tmp_path, monkeypatch, [uncertain, normal])
+    rendered = result["transcription_text"]
+    assert "[Unknown channel]\nfirst second" in rendered
+    assert "channel could not be identified" in rendered
+    assert "[System]\nfirst second" not in rendered
+    assert "[Mic]\nfirst second" not in rendered
+    assert "transcript missing in segment 1" not in rendered
+    ta._validate_transcription_result(result, paired=False)
+
+
 def test_split_multichannel_result_reports_empty_side(tmp_path, monkeypatch):
     audio = tmp_path / "synthetic.wav"
     audio.write_bytes(b"synthetic")

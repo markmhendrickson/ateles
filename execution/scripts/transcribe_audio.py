@@ -372,7 +372,7 @@ def _ffprobe_duration(audio_path: Path) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def _channel_labels() -> dict[int, str]:
+def _channel_labels() -> dict[int | str, str]:
     """
     Speaker labels by channel index. Channel 0 = system (remote party), channel
     1 = mic (operator) — the order _combine_tracks_to_stereo and record_meeting
@@ -701,8 +701,11 @@ def _merge_word_events_by_utterance(
     return "\n\n".join(parts) if parts else None
 
 
-def _multichannel_channel_index(transcript: dict, position: int, total: int) -> int:
-    """Use array position for a pair; a lone channel may identify itself."""
+_UNKNOWN_CHANNEL = "unknown"
+
+
+def _multichannel_channel_index(transcript: dict, position: int, total: int) -> int | str:
+    """Use array position for a pair; require consistent evidence for a lone channel."""
     if total > 1:
         return position
     indices = set()
@@ -711,18 +714,18 @@ def _multichannel_channel_index(transcript: dict, position: int, total: int) -> 
             continue
         value = word.get("channel_index")
         if value is None:
-            continue
+            return _UNKNOWN_CHANNEL
         try:
             index = int(value)
         except (TypeError, ValueError):
-            return position
-        if isinstance(value, bool) or index not in (0, 1):
-            return position
+            return _UNKNOWN_CHANNEL
+        if isinstance(value, bool) or index not in (0, 1) or str(value) not in ("0", "1"):
+            return _UNKNOWN_CHANNEL
         indices.add(index)
-    return next(iter(indices)) if len(indices) == 1 else position
+    return next(iter(indices)) if len(indices) == 1 else _UNKNOWN_CHANNEL
 
 
-def _multichannel_word_events(transcript: dict, channel: int, time_offset: float) -> list[dict]:
+def _multichannel_word_events(transcript: dict, channel: int | str, time_offset: float) -> list[dict]:
     events: list[dict] = []
     for w in transcript.get("words") or []:
         if not isinstance(w, dict) or w.get("type") not in (None, "word"):
@@ -820,7 +823,7 @@ def _format_multichannel_transcripts_chronologically(transcripts: list) -> str:
 
 
 def _accepted_multichannel_content(
-    transcript: dict, channel: int, offset: float
+    transcript: dict, channel: int | str, offset: float
 ) -> tuple[list[dict], str]:
     """One rule for rendered content and split raw-result validation."""
     words = [w for w in transcript.get("words") or []
@@ -847,15 +850,15 @@ def _accepted_multichannel_content(
 def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
     """Retain complete channel text when word coverage or timing is partial."""
     events: list[dict] = []
-    untimed: list[tuple[int, str]] = []
-    seen: set[int] = set()
-    has_content: set[int] = set()
+    untimed: list[tuple[int | str, str]] = []
+    seen: set[int | str] = set()
+    has_content: set[int | str] = set()
     missing_channels: set[int] = set()
     empty_in_segment: dict[int, list[int]] = {0: [], 1: []}
     missing_in_segment: list[str] = []
     for segment_number, (transcripts, offset) in enumerate(batches, start=1):
-        present_in_segment: set[int] = set()
-        content_in_segment: set[int] = set()
+        present_in_segment: set[int | str] = set()
+        content_in_segment: set[int | str] = set()
         for position, transcript in enumerate(transcripts):
             if not isinstance(transcript, dict):
                 continue
@@ -871,7 +874,7 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
                 content_in_segment.add(channel)
         if len(batches) > 1:
             for channel, name in ((0, "system"), (1, "mic")):
-                if channel not in present_in_segment:
+                if channel not in present_in_segment and _UNKNOWN_CHANNEL not in present_in_segment:
                     missing_channels.add(channel)
                     missing_in_segment.append(
                         f"channel {channel} ({name}): transcript missing in segment {segment_number}"
@@ -880,11 +883,16 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
                     empty_in_segment[channel].append(segment_number)
 
     labels = _channel_labels()
+    labels[_UNKNOWN_CHANNEL] = "Unknown channel"
     status = []
+    if _UNKNOWN_CHANNEL in seen:
+        status.append(
+            "One transcript's channel could not be identified; channels may be swapped or merged"
+        )
     for channel, name in ((0, "system"), (1, "mic")):
-        if channel not in seen:
+        if channel not in seen and _UNKNOWN_CHANNEL not in seen:
             status.append(f"channel {channel} ({name}): transcript missing")
-        elif channel not in has_content:
+        elif channel in seen and channel not in has_content:
             if channel in missing_channels:
                 for segment_number in empty_in_segment[channel]:
                     status.append(
@@ -902,7 +910,7 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
     timed = _merge_word_events_by_utterance(events, labels)
     if timed:
         parts.append(timed)
-    parts.extend(f"[{labels.get(channel, f'Channel {channel}')}]\n{text}" for channel, text in untimed)
+    parts.extend(f"[{labels[channel]}]\n{text}" for channel, text in untimed)
     return "\n\n".join(parts)
 
 
