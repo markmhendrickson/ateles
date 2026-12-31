@@ -119,27 +119,32 @@ def _mark_ran_today() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _telegram_send(text: str) -> None:
+def _telegram_send(text: str) -> bool:
+    """
+    Send a message and say whether it went out.
+
+    As plain text: a title can hold signs that Telegram would take for markup,
+    and it refuses a message whose markup does not add up.
+    """
+    commands = []
     node = shutil.which("node")
     send_script = PROJECT_ROOT / "execution" / "lib" / "telegram" / "send.mjs"
     if node and send_script.exists():
-        try:
-            args = [node, str(send_script), "--text", text]
-            if TELEGRAM_TOPIC_SYLVIA:
-                args += ["--thread-id", TELEGRAM_TOPIC_SYLVIA]
-            subprocess.run(args, timeout=15, capture_output=True, env=os.environ)
-            return
-        except Exception as exc:
-            log.warning(f"send.mjs failed: {exc}, trying fallback")
-
+        topic = ["--topic", TELEGRAM_TOPIC_SYLVIA] if TELEGRAM_TOPIC_SYLVIA else []
+        commands.append([node, str(send_script), "--plain", "--text", text, *topic])
     telegram_cmd = shutil.which("telegram-send")
     if telegram_cmd:
+        commands.append([telegram_cmd, text])
+
+    for command in commands:
         try:
-            subprocess.run(
-                [telegram_cmd, text], timeout=15, capture_output=True, env=os.environ
-            )
-        except Exception as exc:
-            log.warning(f"telegram-send fallback failed: {exc}")
+            code = subprocess.run(command, timeout=15, capture_output=True, env=os.environ).returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            code = type(exc).__name__  # its text would hold the whole message
+        if code == 0:
+            return True
+        log.warning(f"Telegram message not sent by {Path(command[0]).name}: {code}")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +192,7 @@ def _is_whole(task: object) -> bool:
     if not isinstance(task, dict):
         return False
     fields = _task_fields(task)
-    needed = (task.get("entity_id"), fields.get("title") or fields.get("name"), fields.get("status"), fields.get("recurrence"))
+    needed = (task.get("entity_id"), fields.get("title"), fields.get("status"), fields.get("recurrence"))
     return all(isinstance(value, str) and value.strip() for value in needed)
 
 
@@ -206,11 +211,12 @@ def fetch_recurring_tasks() -> list[dict]:
         "include_snapshots": True,
         "limit": MAX_TASKS,
     })
-    tasks = answer.get("entities") if isinstance(answer, dict) and "error" not in answer else None
+    tasks, total = (answer.get("entities"), answer.get("total")) if isinstance(answer, dict) and "error" not in answer else (None, None)
     if (
         not isinstance(tasks, list)
         or not all(_is_whole(task) for task in tasks)
-        or answer.get("total") != len(tasks)
+        or type(total) is not int  # in Python, true is equal to 1
+        or total != len(tasks)
         or len({task["entity_id"] for task in tasks}) != len(tasks)
     ):
         raise RuntimeError("Neotoma did not return the complete list of recurring tasks")
@@ -231,7 +237,7 @@ def collect_reminders(tasks: list[dict]) -> list[str]:
 
     for task in tasks:
         fields = _task_fields(task)
-        title = str(fields.get("title") or fields.get("name") or "(unnamed)")
+        title = str(fields.get("title"))
         due_str = str(fields.get("due_date") or "")[:10]
         status = str(fields.get("status") or "")
         audience = str(fields.get("audience") or "agent").lower()
@@ -253,7 +259,7 @@ def collect_reminders(tasks: list[dict]) -> list[str]:
                 if days_left == 1
                 else f"in {days_left} days ({due_str})"
             )
-            reminders.append(f"📌 *{title}* due {when}")
+            reminders.append(f"📌 {title} due {when}")
 
     return reminders
 
@@ -279,32 +285,35 @@ def main() -> None:
         log.info("Already ran today — exiting.")
         return
 
-    # A read that fails ends the run, and the day does not count as done.
+    # A read or a message that fails ends the run, and the day does not count as done.
     reminders = collect_reminders(fetch_recurring_tasks())
-    _mark_ran_today()
-
     if reminders:
         msg = "\n".join(
-            ["🗓️ *Sylvia* — upcoming tasks requiring your attention:", ""] + reminders
+            ["🗓️ Sylvia — upcoming tasks requiring your attention:", ""] + reminders
         )
-        _telegram_send(msg)
+        if not _telegram_send(msg):
+            raise RuntimeError(f"{len(reminders)} reminder(s) could not be sent")
         log.info(f"Sent {len(reminders)} reminder(s) via Telegram")
     else:
         log.info("No human-audience reminders to send today")
 
+    _mark_ran_today()
     log.info("Sylvia run complete.")
 
 
-if __name__ == "__main__":
+def run() -> int:
+    """One start of the daemon. Returns its exit code; a failed run sends an alert."""
     _notify("sylvia started", priority="info")
     try:
         main()
-        _notify("sylvia run complete", priority="info")
     except Exception as exc:
         log.exception(f"Sylvia fatal error: {exc}")
         _notify(f"sylvia fatal error: {exc}", priority="blocker")
-        try:
-            _telegram_send(f"🔴 Sylvia fatal error: {exc}")
-        except Exception:
-            pass
-        sys.exit(1)
+        _telegram_send(f"🔴 Sylvia fatal error: {exc}")
+        return 1
+    _notify("sylvia run complete", priority="info")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run())
