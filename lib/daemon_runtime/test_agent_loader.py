@@ -233,6 +233,124 @@ def test_policy_404_does_not_present_as_no_policies(monkeypatch):
         al.AgentLoader("apis").load_active_policies()
 
 
+def test_policy_query_timeout_then_success_applies_policy(monkeypatch):
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if url.endswith("/entities/query") and calls.count(url) == 1:
+            raise httpx.ReadTimeout("private response detail")
+        if url.endswith("/entities/query"):
+            return {"entities": [{"entity_id": "ent_rule", "snapshot": {
+                "status": "active", "scope": "global", "rule": "apply me"}}]}
+        return {"relationships": []}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    out = al.AgentLoader("apis").load_active_policies(agent_definition_id="ent_agent")
+    assert [row["rule"] for row in out] == ["apply me"]
+    assert sum(url.endswith("/entities/query") for url in calls) == 2
+
+
+def test_policy_edges_transient_http_rejection_then_success(monkeypatch):
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if url.endswith("/entities/query"):
+            return {"entities": [{"entity_id": "ent_rule", "snapshot": {
+                "status": "active", "scope": "agent", "rule": "apply me"}}]}
+        if calls.count(url) == 1:
+            raise al._TransportStatus(503)
+        return {"relationships": [{"source_entity_id": "ent_rule",
+                                   "target_entity_id": "ent_agent"}]}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    out = al.AgentLoader("apis").load_active_policies(agent_definition_id="ent_agent")
+    assert [row["rule"] for row in out] == ["apply me"]
+    assert sum(url.endswith("/list_relationships") for url in calls) == 2
+
+
+def test_policy_definition_lookup_timeout_then_success(monkeypatch):
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if url.endswith("/entities/query"):
+            return {"entities": [{"entity_id": "ent_rule", "snapshot": {
+                "status": "active", "scope": "global", "rule": "apply me"}}]}
+        if url.endswith("/retrieve_entity_by_identifier"):
+            if calls.count(url) == 1:
+                raise httpx.ReadTimeout("private response detail")
+            return {"entities": [{"entity_id": "ent_agent", "snapshot": {"name": "apis"}}]}
+        return {"relationships": []}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    out = al.AgentLoader("apis").load_active_policies()
+    assert [row["rule"] for row in out] == ["apply me"]
+    assert sum(url.endswith("/retrieve_entity_by_identifier") for url in calls) == 2
+
+
+@pytest.mark.parametrize("failure,code", [
+    (al._TransportStatus(403), "rejected"),
+    (ValueError("private response detail"), "bad_response"),
+])
+def test_policy_permanent_failure_is_not_retried(monkeypatch, failure, code):
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("private response detail")
+        raise failure
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    with pytest.raises(al.AgentPolicyUnavailable) as raised:
+        al.AgentLoader("apis").load_active_policies()
+    assert (raised.value.stage, raised.value.code) == ("query", code)
+    assert len(calls) == 2  # the permanent failure is the last attempt
+    assert "private response detail" not in str(raised.value)
+
+
+def test_policy_transient_failures_keep_last_stage_and_code_within_budget(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(al, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(al, "_sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(al, "LOAD_TOTAL_CAP_S", 3.9)
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("private response detail")
+        raise al._TransportStatus(503)
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    with pytest.raises(al.AgentPolicyUnavailable) as raised:
+        al.AgentLoader("apis").load_active_policies()
+    assert (raised.value.stage, raised.value.code) == ("query", "server_error")
+    assert len(calls) == 2
+    assert now[0] <= al.LOAD_TOTAL_CAP_S
+
+
+def test_policy_successful_empty_read_is_not_retried(monkeypatch):
+    calls = []
+
+    def request(self, method, url, body=None, deadline=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("private response detail")
+        return {"entities": []}
+
+    monkeypatch.setattr(al.AgentLoader, "_neotoma", request)
+    monkeypatch.setattr(al, "_sleep", lambda seconds: None)
+    assert al.AgentLoader("apis").load_active_policies() == []
+    assert len(calls) == 2  # a successful empty read ends the retry loop
+
+
 def test_successful_load_is_not_a_stub(monkeypatch):
     """A real definition carries its prompt and is not flagged as a stub."""
     _no_signing(monkeypatch)

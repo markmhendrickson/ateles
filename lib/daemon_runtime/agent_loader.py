@@ -328,6 +328,7 @@ def resolve_agent_definition_id(
     timeout: float = 10.0,
     *,
     _request: "callable | None" = None,
+    _raise_on_request_failure: bool = False,
 ) -> str | None:
     """Resolve an agent's `agent_sub` (e.g. ``corvus@ateles-swarm``) to its
     `agent_definition` entity id, via the SAME exact-identifier route
@@ -345,7 +346,8 @@ def resolve_agent_definition_id(
     failure — this is a lookup a caller treats as "unresolvable" rather
     than raising, since an unresolved session principal must bind no
     `agent`-scoped row (the same fail-closed posture `policy_binds_agent`
-    already takes on an empty `agent_sub`).
+    already takes on an empty `agent_sub`). Policy admission opts into
+    propagating request failures so its bounded retry can classify them.
     """
     name = agent_sub.split("@", 1)[0].strip().lower()
     if not name:
@@ -359,7 +361,9 @@ def resolve_agent_definition_id(
             resp = httpx.post(url, json=body, headers=_auth_headers(), timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
-    except Exception:  # noqa: BLE001 — unresolvable, not fatal; caller degrades
+    except Exception:  # noqa: BLE001 — callers outside policy admission may degrade
+        if _raise_on_request_failure:
+            raise
         return None
 
     entities = (data.get("entities") or []) if isinstance(data, dict) else []
@@ -1283,7 +1287,8 @@ class AgentLoader:
         # is not evidence that no governing policies exist.
         agent_sub = f"{self.agent_name}@ateles-swarm"
         deadline = _monotonic() + LOAD_TOTAL_CAP_S
-        try:
+
+        def read_query():
             # POST /entities/query is the canonical list route. /retrieve_entities
             # is the MCP TOOL name, not a REST path, and 404s on the hosted
             # instance — see _load_by_name and issue_spec.py for the same gotcha.
@@ -1301,8 +1306,9 @@ class AgentLoader:
                     raise ValueError("bad authority response")
                 if not isinstance(row.get("entity_id"), str) or not row["entity_id"].strip():
                     raise ValueError("bad authority response")
-        except Exception as exc:
-            raise AgentPolicyUnavailable(self.agent_name, "query", load_failure_code(exc)) from None
+            return data
+
+        data = self._policy_read_with_retry("query", read_query, deadline)
 
         # Shared unwrap+status-filter — the ONE reader of agent_policy's
         # response shape, also used by policy_skill_renderer.py's session-wide
@@ -1319,25 +1325,28 @@ class AgentLoader:
         # `policy_binds_agent_by_edge`. A failed lookup is not an edgeless
         # corpus. Dispatch passes its already admitted definition id, avoiding
         # a second identity lookup; other readers must positively resolve it.
-        try:
+        def read_definition():
             if not agent_definition_id:
-                agent_definition_id = resolve_agent_definition_id(
+                resolved = resolve_agent_definition_id(
                     agent_sub, NEOTOMA_BASE_URL,
                     _request=lambda url, body, timeout: self._neotoma("POST", url, body, deadline),
+                    _raise_on_request_failure=True,
                 )
-            if not agent_definition_id:
+            else:
+                resolved = agent_definition_id
+            if not resolved:
                 raise ValueError("unresolved authority principal")
-        except Exception as exc:
-            raise AgentPolicyUnavailable(
-                self.agent_name, "definition", load_failure_code(exc)
-            ) from None
-        try:
-            governs = fetch_governs_edges(
+            return resolved
+
+        agent_definition_id = self._policy_read_with_retry("definition", read_definition, deadline)
+
+        def read_edges():
+            return fetch_governs_edges(
                 NEOTOMA_BASE_URL,
                 _request=lambda url, body, timeout: self._neotoma("POST", url, body, deadline),
             )
-        except Exception as exc:
-            raise AgentPolicyUnavailable(self.agent_name, "edges", load_failure_code(exc)) from None
+
+        governs = self._policy_read_with_retry("edges", read_edges, deadline)
 
         out: list[dict] = []
         scoping_populated = 0
@@ -1372,6 +1381,24 @@ class AgentLoader:
                 "scope=agent/agent_sub rows to GOVERNS edges."
             )
         return out
+
+    def _policy_read_with_retry(self, stage: str, read, deadline: float):
+        """Retry one authority read under the load's shared deadline."""
+        for attempt in range(len(LOAD_BACKOFFS_S) + 1):
+            try:
+                return read()
+            except Exception as exc:  # noqa: BLE001 — fixed-code classification
+                code = load_failure_code(exc)
+                if code not in _RETRYABLE_LOAD_CODES or attempt >= len(LOAD_BACKOFFS_S):
+                    raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
+                delay = LOAD_BACKOFFS_S[attempt]
+                if _monotonic() + delay + MIN_ATTEMPT_TIMEOUT_S > deadline:
+                    raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
+                log.warning(
+                    f"[{self.agent_name}] agent_policy {stage} read failed ({code}) "
+                    f"— retrying in {delay:.1f}s"
+                )
+                _sleep(delay)
 
     def render_policy_prompt(self, *, agent_definition_id: str | None = None) -> str:
         """
