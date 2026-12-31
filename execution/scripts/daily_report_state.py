@@ -34,7 +34,7 @@ from execution.scripts import daily_report_folder as disk
 
 
 FIELDS = {"started_at", "ended_at", "exit_code", "delivery_marker", "delivered"}
-LARGEST = 65536  # bytes that are read; a record is a few hundred
+LARGEST = 65536  # bytes; a longer file is refused, a record is a few hundred
 
 
 class RecordError(ValueError):
@@ -113,7 +113,9 @@ def read(path: Path) -> dict:
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise RecordError("another user could have written the run record")
         with open(descriptor, "rb", closefd=False) as handle:
-            content = handle.read(LARGEST)
+            content = handle.read(LARGEST + 1)
+        if len(content) > LARGEST:
+            raise RecordError("the run record is too long, so it is damaged")
         record = json.loads(content)
         if not (_is_reserved(record) or _is_finished(record)) or _bytes(record) != content:
             raise RecordError("the run record is damaged")

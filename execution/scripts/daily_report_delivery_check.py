@@ -40,10 +40,10 @@ def _problem(environ, day: str, now: datetime) -> tuple[str, str] | None:
         if record["ended_at"] is None:
             return f"the run that started at {started.astimezone(MADRID):%H:%M} has not finished", "delivery"
         outcome = f"the run ended with exit code {record['exit_code']}; {DELIVERY[record['delivered']]}"
-        if record["exit_code"] != 0 or record["delivered"] is not True:
-            return outcome, "trigger"
         if not started <= datetime.fromisoformat(record["ended_at"]) <= now:
             return f"{outcome}, but its end time lies before its start or after this check", "delivery"
+        if record["exit_code"] != 0 or record["delivered"] is not True:
+            return outcome, "trigger"
     except (UntrustedStateFolder, RecordError) as exc:
         return str(exc), "delivery"
     except OverflowError:

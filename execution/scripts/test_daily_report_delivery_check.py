@@ -126,11 +126,22 @@ def test_a_record_that_the_trigger_did_not_write_so_is_damage(folder, content):
 
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff\xfe", b"[" * 60000,
-    json.dumps({**GOOD, "delivery_marker": "/" * state.LARGEST}, sort_keys=True).encode(),  # longer than what is read
 ])
 def test_a_record_that_is_no_json_alerts(folder, content):
     _save(folder, content)
     _refused(folder, "the run record cannot be read")
+
+
+def test_the_whole_file_counts_up_to_its_last_byte(folder):
+    """A good record of the largest size, with anything behind it, must not pass for the good one."""
+    empty = len(json.dumps({**GOOD, "delivery_marker": "/"}, sort_keys=True))
+    largest = json.dumps({**GOOD, "delivery_marker": "/" * (state.LARGEST - empty + 1)}, sort_keys=True).encode()
+    assert len(largest) == state.LARGEST
+    _save(folder, largest)
+    assert _check(folder) == (True, [])
+    for behind in (b" ", b"x", b"{}" * state.LARGEST):
+        _save(folder, largest + behind)
+        _refused(folder, "the run record is too long, so it is damaged")
 
 
 @pytest.mark.parametrize("change, text", [
@@ -143,6 +154,19 @@ def test_a_record_that_is_no_json_alerts(folder, content):
 def test_times_that_do_not_fit_alert(folder, change, text):
     _save(folder, {**GOOD, **change})
     _refused(folder, text)
+
+
+@pytest.mark.parametrize("ended", [START - timedelta(seconds=1), NOW + timedelta(seconds=1)])
+@pytest.mark.parametrize("failure, outcome", [
+    ({"exit_code": 3}, "exit code 3; the delivery marker is there"),
+    ({"delivered": False}, "exit code 0; no delivery marker was found"),
+    ({"exit_code": 3, "delivered": None}, "exit code 3; delivery is unknown"),
+])
+def test_a_failed_run_with_an_impossible_end_reports_the_time_under_the_checks_own_name(folder, ended, failure, outcome):
+    """The trigger did not see that time: under its name the notifier could hold the alert back as a repeat."""
+    _save(folder, {**GOOD, "ended_at": ended.isoformat(), **failure})
+    _refused(folder, "but its end time lies before its start or after this check", OWN)
+    _refused(folder, outcome, OWN)
 
 
 def test_the_day_is_the_one_in_madrid(folder):
