@@ -139,6 +139,75 @@ def query_all(entity_type: str, *, search: str | None = None, page: int = 100,
     raise ReadLimitError(f"{entity_type}: more than {limit_pages} pages of {page}; refusing to keep reading")
 
 
+def query_complete(entity_type: str, *, observations: bool = False,
+                 snapshot_filters: dict[str, Any] | None = None, page: int = 100,
+                 requester: Requester = request, pause: float | None = None,
+                 max_pages: int = MAX_PAGES) -> list[dict[str, Any]]:
+    """Complete entity or observation read. Snapshot filters require bounded offset paging.
+
+    Cursor paging cannot be combined with snapshot filters. Refuse any response
+    whose count, cursor, or total cannot establish a complete result.
+    """
+    if observations and snapshot_filters:
+        raise ValueError("snapshot filters are for entities only")
+    key = "observations" if observations else "entities"
+    path = "/observations/query" if observations else "/entities/query"
+    by_cursor = not observations and not snapshot_filters
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    total: int | None = None
+    def complete() -> list[dict[str, Any]]:
+        identities = [((r.get("id") or r.get("observation_id") or
+                        (r.get("entity_id"), r.get("observed_at"), json.dumps(r.get("fields"), sort_keys=True)))
+                       if observations else r.get("entity_id")) for r in rows]
+        if len(rows) != total or len(set(identities)) != len(rows):
+            raise ReadLimitError(f"{entity_type}: duplicate or short read ({len(rows)}/{total})")
+        return rows
+    for _ in range(max_pages):
+        body: dict[str, Any] = {"entity_type": entity_type, "limit": page}
+        if not observations:
+            body["include_snapshots"] = True
+        if snapshot_filters:
+            body["snapshot_filters"] = snapshot_filters
+        if by_cursor:
+            if cursor:
+                body["cursor"] = cursor
+        else:
+            if len(rows) >= 2000:
+                raise ReadLimitError(f"{entity_type}: offset at or above 2000")
+            body["offset"] = len(rows)
+        res = requester("POST", path, body)
+        batch = res.get(key)
+        reported = res.get("total")
+        if not isinstance(batch, list) or type(reported) is not int or reported < 0:
+            raise ReadLimitError(f"{entity_type}: missing rows or total")
+        if len(batch) > page:
+            raise ReadLimitError(f"{entity_type}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
+        if total is None:
+            total = reported
+        elif reported != total:
+            raise ReadLimitError(f"{entity_type}: total changed during read")
+        rows.extend(batch)
+        if by_cursor:
+            next_cursor = res.get("next_cursor")
+            if next_cursor:
+                if next_cursor in seen_cursors or not batch:
+                    raise ReadLimitError(f"{entity_type}: repeated cursor or empty page")
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            elif len(rows) < total:
+                raise ReadLimitError(f"{entity_type}: short cursor read ({len(rows)}/{total})")
+            else:
+                return complete()
+        elif len(rows) >= total:
+            return complete()
+        elif not batch:
+            raise ReadLimitError(f"{entity_type}: short read ({len(rows)}/{total})")
+        time.sleep(PAGE_PAUSE if pause is None else pause)
+    raise ReadLimitError(f"{entity_type}: page cap reached")
+
+
 def verify_detail(entities: list[dict[str, Any]], identity_field: str, *,
                   requester: Requester = request) -> list[tuple[str, str]]:
     """Read every entity of the batch's type back; (identity, problem) for each mismatch.
@@ -264,17 +333,37 @@ def fetch_entity_observations(entity_id: str, keep: tuple[str, ...], *, page: in
     """Every observation of one entity (newest first), trimmed to ``keep`` fields."""
     out: list[dict[str, Any]] = []
     offset = 0
+    total_expected: int | None = None
+    seen: set[str] = set()
     quoted = urllib.parse.quote(str(entity_id), safe="")
     limit_pages = MAX_PAGES if max_pages is None else max_pages
     for _ in range(limit_pages):
         res = requester("GET", f"/entities/{quoted}/observations?limit={page}&offset={offset}")
-        batch = res.get("observations") or []
+        batch = res.get("observations")
+        total = res.get("total")
+        if not isinstance(batch, list) or type(total) is not int or total < 0:
+            raise ReadLimitError(f"entity {entity_id}: missing observations or total")
+        if len(batch) > page:
+            raise ReadLimitError(f"entity {entity_id}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
+        if total_expected is None:
+            total_expected = total
+        elif total != total_expected:
+            raise ReadLimitError(f"entity {entity_id}: total changed during observation read")
         for ob in batch:
+            identity = str(ob.get("id") or ob.get("observation_id") or
+                           (ob.get("observed_at"), json.dumps(ob.get("fields"), sort_keys=True)))
+            if identity in seen:
+                raise ReadLimitError(f"entity {entity_id}: duplicate observation")
+            seen.add(identity)
             out.append({"entity_id": entity_id, "observed_at": ob.get("observed_at"),
                         "fields": trim(ob.get("fields") or {}, keep)})
         offset += len(batch)
-        if not batch or offset >= (res.get("total") or 0):
+        if offset > total:
+            raise ReadLimitError(f"entity {entity_id}: over-full observation read ({offset}/{total})")
+        if offset == total:
             return out
+        if not batch:
+            raise ReadLimitError(f"entity {entity_id}: short observation read ({offset}/{total})")
         time.sleep(PAGE_PAUSE if pause is None else pause)
     raise ReadLimitError(f"entity {entity_id}: more than {limit_pages} pages of observations")
 
@@ -282,22 +371,49 @@ def fetch_entity_observations(entity_id: str, keep: tuple[str, ...], *, page: in
 def fetch_observation_stream(entity_type: str, keep: tuple[str, ...], *, page: int = 200,
                              requester: Requester = request, pause: float | None = None,
                              max_pages: int | None = None) -> list[dict[str, Any]]:
-    """Every observation of an entity type via the flat /observations/query stream."""
+    """Complete observation history, capped at MAX_PAGES pages of ``page`` rows.
+
+    The page at the cap is not usable: a caller cannot distinguish a complete
+    result at the boundary from a result that needs another page.
+    """
     out: list[dict[str, Any]] = []
     offset = 0
+    total_expected: int | None = None
+    seen: set[str] = set()
     limit_pages = MAX_PAGES if max_pages is None else max_pages
-    for _ in range(limit_pages):
+    for page_number in range(limit_pages):
         res = requester("POST", "/observations/query",
                         {"entity_type": entity_type, "limit": page, "offset": offset})
-        batch = res.get("observations") or []
+        batch = res.get("observations")
+        total = res.get("total")
+        if not isinstance(batch, list) or type(total) is not int or total < 0:
+            raise ReadLimitError(f"{entity_type}: missing observations or valid total")
+        if len(batch) > page:
+            raise ReadLimitError(f"{entity_type}: capacity exceeded: page returned {len(batch)} rows for limit {page}")
+        if total_expected is None:
+            total_expected = total
+        elif total != total_expected:
+            raise ReadLimitError(f"{entity_type}: total changed during observation read")
         for ob in batch:
+            identity = str(ob.get("id") or ob.get("observation_id") or
+                           (ob.get("entity_id"), ob.get("observed_at"),
+                            json.dumps(ob.get("fields"), sort_keys=True)))
+            if identity in seen:
+                raise ReadLimitError(f"{entity_type}: duplicate observation")
+            seen.add(identity)
             out.append({"entity_id": ob.get("entity_id"), "observed_at": ob.get("observed_at"),
                         "fields": trim(ob.get("fields") or {}, keep)})
         offset += len(batch)
-        if not batch or offset >= (res.get("total") or 0):
+        if offset > total:
+            raise ReadLimitError(f"{entity_type}: over-full observation read ({offset}/{total})")
+        if page_number + 1 == limit_pages:
+            raise ReadLimitError(f"{entity_type}: capacity reached at {limit_pages} pages of {page}")
+        if offset == total:
             return out
+        if not batch:
+            raise ReadLimitError(f"{entity_type}: short observation read ({offset}/{total})")
         time.sleep(PAGE_PAUSE if pause is None else pause)
-    raise ReadLimitError(f"{entity_type}: more than {limit_pages} pages of observations")
+    raise ReadLimitError(f"{entity_type}: capacity reached at {limit_pages} pages of {page}")
 
 
 def read_cache(path: Path) -> list[dict[str, Any]] | None:

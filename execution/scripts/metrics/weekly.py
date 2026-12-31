@@ -11,7 +11,7 @@ import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from execution.scripts.metrics import schemas
+from execution.scripts.metrics import definitions, schemas
 
 UTC = timezone.utc
 
@@ -108,7 +108,7 @@ def make_reading(*, metric_id: str, artifact: str, start: datetime, end: datetim
         probe_ok=probe_ok,
         collector=collector,
         status="ok" if coverage_ratio >= 0.9 else "partial",
-        detail=detail or None,
+        detail={**(detail or {}), "definition_version": definitions.definition_version(metric_id)},
     )
 
 

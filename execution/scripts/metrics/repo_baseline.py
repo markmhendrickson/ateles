@@ -80,7 +80,7 @@ def _redact(text: str, token: str) -> str:
 
 
 def http_get(url: str, accept: str = "application/json", *, timeout: float = 30.0,
-             retries: int = 3) -> tuple[Any, dict[str, str]]:
+             retries: int = 3, token: str | None = None) -> tuple[Any, dict[str, str]]:
     """GET JSON; the GitHub token (if any) goes only to api.github.com. Never printed.
 
     Same protections as ``lib.capabilities.neotoma_http.request_json``: redirects
@@ -88,7 +88,7 @@ def http_get(url: str, accept: str = "application/json", *, timeout: float = 30.
     token is stripped before use, and no exception raised from here carries it.
     """
     headers = {"Accept": accept, "User-Agent": USER_AGENT}
-    token = _github_token()
+    token = _github_token() if token is None else token.strip()
     if token and url.startswith(GITHUB_API + "/"):
         headers["Authorization"] = f"Bearer {token}"
     delay = 2.0
@@ -298,10 +298,10 @@ def validate_targets(package: str, repos: list[str]) -> None:
 
 
 def collect(*, package: str, repos: list[str], weeks: int, swarm_logins: set[str], now: datetime,
-            fetch: Fetcher | None = None) -> list[dict[str, Any]]:
+            fetch: Fetcher | None = None, lag_days: int = NPM_LAG_DAYS) -> list[dict[str, Any]]:
     validate_targets(package, repos)
     getter = fetch or http_get
-    windows = weekly.weeks_back(now, weeks, lag_days=NPM_LAG_DAYS)
+    windows = weekly.weeks_back(now, weeks, lag_days=lag_days)
     start, end = windows[0][0], windows[-1][1]
     payload, _ = getter(f"{NPM_API}/downloads/range/{start:%Y-%m-%d}:{end:%Y-%m-%d}/{urllib.parse.quote(package, safe='@')}",
                         "application/json")
@@ -313,7 +313,7 @@ def collect(*, package: str, repos: list[str], weeks: int, swarm_logins: set[str
         star_items = paginate(f"{GITHUB_API}/repos/{repo}/stargazers?per_page=100",
                               accept="application/vnd.github.star+json", fetch=getter)
         star_times = parse_star_times(star_items)
-        star_windows = weekly.weeks_between(star_times[0], now, lag_days=NPM_LAG_DAYS) if star_times else []
+        star_windows = weekly.weeks_between(star_times[0], now, lag_days=lag_days) if star_times else []
         cutoff = windows[0][0] - timedelta(days=28)
         issue_items = paginate(f"{GITHUB_API}/repos/{repo}/issues?state=all&since={cutoff:%Y-%m-%dT%H:%M:%SZ}&per_page=100",
                                fetch=getter)
