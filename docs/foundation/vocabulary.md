@@ -278,47 +278,35 @@ runner id the persisted lease names.
 **Not for:** agent when the process is meant.
 
 ### multi-agent system
-**Definition:** the whole, centrally coordinated Ateles system of [agents](#agent), [runners](#runner), and the services that coordinate and review their work.
+**Definition:** the whole, centrally coordinated Ateles system of [agents](#agent), [runners](#runner), the [runner pool](#runner-pool), the [engine](#engine), [intake](#intake), [claim](#claim), [review steps](#review-step), the [canary lane](#canary-lane), and the [GitHub App identity](#github-app-identity).
 **See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
 **Never:** —
-**Not for:** a runner pool, task dispatcher, review pipeline, canary lane, or GitHub App identity alone.
+**Not for:** any one of its parts alone.
 
 ### swarm
 **Definition:** the informal name for the [multi-agent system](#multi-agent-system), without implying decentralised self-organisation or any other topology.
-Use the precise [runner pool](#runner-pool), [task dispatcher](#task-dispatcher), [review pipeline](#review-pipeline), [canary lane](#canary-lane), or [GitHub App identity](#github-app-identity) when naming a part.
+Use the precise [runner pool](#runner-pool), [engine](#engine), [intake](#intake), [claim](#claim), [review step](#review-step), [canary lane](#canary-lane), or [GitHub App identity](#github-app-identity) when naming a part.
 **See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
 **Never:** —
-**Not for:** the runner pool, task dispatcher, review pipeline, canary lane, or GitHub App identity alone.
+**Not for:** any one part of the multi-agent system alone.
 
 ### runner pool
-**Definition:** the hosted machines on which dispatched jobs run, each able to host a [runner](#runner).
+**Definition:** the hosted machines on which [runners](#runner) are started for [tasks](#task) and [steps](#step).
 **See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
 **Never:** —
 **Not for:** a runner process or the whole multi-agent system.
-
-### task dispatcher
-**Definition:** the service that admits [tasks](#task) and routes them to [runners](#runner) and [roles](#role).
-**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
-**Never:** —
-**Not for:** a runner process or the whole multi-agent system.
-
-### review pipeline
-**Definition:** the automated build-and-review sequence on a pull request, including its [review steps](#review-step).
-**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
-**Never:** —
-**Not for:** the engine that opens workflow steps, or the whole multi-agent system.
 
 ### canary lane
-**Definition:** the part of the [review pipeline](#review-pipeline) run end to end on [issues](#issue) and pull requests labelled `swarm-canary`.
+**Definition:** the [issues](#issue) and pull requests labelled `swarm-canary`, whose [workflows](#workflow) the [engine](#engine) runs end to end as the measure of the [multi-agent system](#multi-agent-system)'s own reliability.
 **See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
 **Never:** —
-**Not for:** every review pipeline run or the whole multi-agent system.
+**Not for:** every workflow run or the whole multi-agent system.
 
 ### GitHub App identity
-**Definition:** the GitHub App and bot accounts through which the [multi-agent system](#multi-agent-system) acts on GitHub.
+**Definition:** the GitHub App and the [agent](#agent) accounts through which the [multi-agent system](#multi-agent-system) acts on GitHub.
 **See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
 **Never:** —
-**Not for:** the runner pool, task dispatcher, review pipeline, or whole multi-agent system.
+**Not for:** the runner pool, engine, intake, claim, review steps, canary lane, or whole multi-agent system.
 
 ### agent_session
 **Definition:** the identity half of a [runner](#runner)'s work that [observations](#observation) lack, such as host, checkout,

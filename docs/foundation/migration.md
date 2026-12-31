@@ -55,11 +55,11 @@ implementation and informal names as follows:
 
 | Existing name | Design name | Boundary |
 |---|---|---|
-| "Fly swarm" | [runner pool](vocabulary.md#runner-pool) | hosted machines that run dispatched jobs, not one runner process |
-| `swarm_dispatch` module | [task dispatcher](vocabulary.md#task-dispatcher) | service that admits and routes tasks to runners and roles |
-| automated build-and-review sequence on a pull request | [review pipeline](vocabulary.md#review-pipeline) | the pull request sequence, not the foundation engine |
-| `swarm-canary` label | [canary lane](vocabulary.md#canary-lane) | issues and pull requests that run through that pipeline end to end |
-| `ateles-agents` App and its bot accounts | [GitHub App identity](vocabulary.md#github-app-identity) | the accounts the system acts as on GitHub |
+| "Fly swarm" | [runner pool](vocabulary.md#runner-pool) | hosted machines on which runners are started for tasks and steps |
+| the Apis routing module | [engine](vocabulary.md#engine) and routing by the [intake](vocabulary.md#intake) workflow | work is [claimed](vocabulary.md#claim) by its owner |
+| automated build-and-review sequence on a pull request | [engine](vocabulary.md#engine) for a [workflow](vocabulary.md#workflow) such as `feature` or `bug`, with its [review steps](vocabulary.md#review-step) | the workflow defines the steps; the engine opens them for claims |
+| `swarm-canary` label | [canary lane](vocabulary.md#canary-lane) | issues and pull requests whose workflows run end to end |
+| `ateles-agents` App and its agent accounts | [GitHub App identity](vocabulary.md#github-app-identity) | the accounts the system acts as on GitHub |
 
 These are documentation names only: module names, environment variables, labels, App names, and other
 identifiers keep their existing spelling.

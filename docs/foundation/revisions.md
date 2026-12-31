@@ -412,7 +412,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 
 | Revision | Pass | What changed |
 |---|---|---|
-| 155 | the system-name vocabulary pass of 2026-12-31 | added the mapping from informal and implementation names to the design's precise part names; identifiers keep their spellings. Derived from the operator decision of 2026-12-31, decision card `ent_5006cbb3c792fe2a221d231e`, question 3, answer "C: precise names (Rec.)" |
+| 155 | the system-name vocabulary pass of 2026-12-31 | mapped informal and implementation names to `runner pool`, `canary lane`, and `GitHub App identity`; parts already named by the foundation reuse `engine`, `intake`, `claim`, and `review step`. Identifiers keep their spellings. Derived from the operator decision of 2026-12-31, decision card `ent_5006cbb3c792fe2a221d231e`, question 3, answer "C: precise names (Rec.)" |
 | 29 | the simplification pass of 2026-09-05 | gap G14 closed; `workflow policy` retired |
 | 31 | the memo-gap pass of 2026-09-06 | gaps G1 and G12 closed |
 | 32 | 2026-09-06 | the skills leg — five classes of skill, the mapping of each to its target, stage 11, gaps G28–G31, and open decision 42 |
@@ -517,7 +517,7 @@ A sweep on 2026-10-20 over `origin/main`, every origin branch, and the diff of e
 
 | Revision | Pass | What changed |
 |---|---|---|
-| 155 | the system-name vocabulary pass of 2026-12-31 | added `multi-agent system`, informal `swarm`, `runner pool`, `task dispatcher`, `review pipeline`, `canary lane`, and `GitHub App identity`, distinguishing the whole from its parts. Derived from the operator decision of 2026-12-31, decision card `ent_5006cbb3c792fe2a221d231e`, question 3, answer "C: precise names (Rec.)" |
+| 155 | the system-name vocabulary pass of 2026-12-31 | added `multi-agent system`, informal `swarm`, `runner pool`, `canary lane`, and `GitHub App identity`; parts already named by the foundation reuse `engine`, `intake`, `claim`, and `review step`. Derived from the operator decision of 2026-12-31, decision card `ent_5006cbb3c792fe2a221d231e`, question 3, answer "C: precise names (Rec.)" |
 | 29 | the simplification pass of 2026-09-05 | `claimant`, `workflow policy`, and `hot path` retired; the [checkpoint](vocabulary.md#checkpoint) reason classes cited from their one home; a code-era field removed from the Owner table |
 | 31 | the memo-gap pass of 2026-09-06 | the finding's `unknown` scope; what an `agent_session` is not for |
 | 34 | the workflow-format pass of 2026-09-06 | the two intervals on the step entry; where the set of `action_type` values lives |
