@@ -13,16 +13,31 @@ whoever runs the installer looks at it and deletes it.
 import hashlib
 import os
 import re
+import stat
 
 RECORD_NAME = "gws.ateles-installed"
 RECORD_HEAD = "Written by execution/scripts/install_gws_gate.py. Fingerprints of the files that it put into this folder:"
 TEMPORARY_NAME = ".gws-gate-part"
 
 
+def is_there(path):
+    """Whether anything stands at this path, also a link that leads nowhere. False only if it is certain that nothing does."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def contents(path):
     """Of a link its target as text, of a file its bytes; None for anything else and for what cannot be read."""
     try:
-        return os.readlink(path) if path.is_symlink() else path.read_bytes()
+        kind = os.lstat(path).st_mode
+        if stat.S_ISLNK(kind):
+            return os.readlink(path)
+        return path.read_bytes() if stat.S_ISREG(kind) else None
     except OSError:
         return None
 
@@ -43,11 +58,11 @@ def _record_text(known):
 def read_record(folder):
     """The fingerprints in the record of this folder; an empty set without a record.
 
-    None if there is something under that name that cannot be read, or that is
+    None if there is, or may be, something under that name that cannot be read, or that is
     not, byte for byte, a record that `write_record` writes.
     """
     record = folder / RECORD_NAME
-    if not os.path.lexists(record):
+    if not is_there(record):
         return set()
     text = contents(record)
     if not isinstance(text, bytes):
@@ -62,6 +77,7 @@ def read_record(folder):
 
 def write_record(folder, known):
     """Record these fingerprints. Done before the files are written, so that a stop at any point leaves none unrecorded."""
+    known = set(known)  # once: the same mark twice is one line, and an iterator can be read only once
     if not known or not all(re.fullmatch("[0-9a-f]{64}", mark) for mark in known):
         raise ValueError("a record lists fingerprints, and at least one")
     put(folder / RECORD_NAME, _record_text(known), 0o600)
@@ -89,6 +105,9 @@ def put(destination, what, mode=0o755):
 
 
 def stopped_write(folder):
-    """What stands under the temporary name in this folder, because a run was killed or because someone put it there; or None."""
+    """What stands under the temporary name in this folder, because a run was killed or because someone put it there; or None.
+
+    A path that cannot be looked at is returned too: nobody knows that it is free.
+    """
     temporary = folder / TEMPORARY_NAME
-    return temporary if os.path.lexists(temporary) else None
+    return temporary if is_there(temporary) else None

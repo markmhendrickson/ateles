@@ -91,9 +91,34 @@ def test_a_record_that_cannot_be_read_is_not_an_empty_one(tmp_path, monkeypatch)
     def unreadable(_path):
         raise PermissionError("no")
 
-    monkeypatch.setattr(files.os.path, "lexists", lambda _path: True)
     monkeypatch.setattr(Path, "read_bytes", unreadable)
     assert files.read_record(tmp_path) is None
+
+
+@pytest.mark.parametrize("error", [PermissionError, NotADirectoryError, OSError])
+@pytest.mark.parametrize("written", [False, True])
+def test_a_path_that_cannot_be_looked_at_is_not_reported_as_absent(tmp_path, monkeypatch, written, error):
+    if written:
+        files.write_record(tmp_path, {FIRST})
+        (tmp_path / PART).write_text("half")
+
+    def unknown(*_args, **_kwargs):
+        raise error("no")
+
+    for name in ("lstat", "stat"):
+        monkeypatch.setattr(files.os, name, unknown)
+    if not written:  # then there is nothing to read either, and it still must not count as an empty record
+        monkeypatch.setattr(Path, "read_bytes", unknown)
+    found, left, there = files.read_record(tmp_path), files.stopped_write(tmp_path), files.is_there(tmp_path / "x")
+    monkeypatch.undo()
+    assert found is None or (written and found == {FIRST})
+    assert left == tmp_path / PART and there is True
+
+
+def test_what_is_there(tmp_path):
+    (tmp_path / "file").write_text("")
+    (tmp_path / "dead link").symlink_to("gone")
+    assert [files.is_there(tmp_path / name) for name in ("file", "dead link", ".", "gone", "gone/too")] == [True, True, True, False, False]
 
 
 def test_contents_and_fingerprints(tmp_path):
@@ -104,6 +129,37 @@ def test_contents_and_fingerprints(tmp_path):
     marks = [files.fingerprint(what) for what in (b"target", "target", b"", "", b"link target")]
     assert len(set(marks)) == 5 and all(len(mark) == 64 for mark in marks)
     assert files.fingerprint(None) is None
+
+
+@pytest.mark.parametrize("target", ["zi\u00e8l/\u96ea", "a b\n\u00e9", "\udcff"])
+def test_a_link_to_a_name_in_other_letters_is_kept_and_is_not_a_file_with_the_same_bytes(tmp_path, target):
+    files.put(tmp_path / "link", target)
+    files.put(tmp_path / "file", os.fsencode(target))
+    assert files.contents(tmp_path / "link") == target and files.contents(tmp_path / "file") == os.fsencode(target)
+    marks = {files.fingerprint(what) for what in (target, os.fsencode(target), target.encode("ascii", "replace").decode())}
+    assert len(marks) == 3 and files.fingerprint(files.contents(tmp_path / "link")) == files.fingerprint(target)
+
+
+def test_only_a_link_and_a_plain_file_have_contents(tmp_path, monkeypatch):
+    """A pipe would keep a reader waiting, so it must not be opened at all. And a path that cannot be looked at is not taken for a file, so no link is followed."""
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "file").write_text("text")
+    (tmp_path / "link").symlink_to("file")
+    read = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: pytest.fail("opened a pipe") if path.is_fifo() else read(path))
+    assert [files.contents(tmp_path / name) for name in ("pipe", ".", "gone", "link", "file")] == [None, None, None, "file", b"text"]
+
+    def unknown(*_args, **_kwargs):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(files.os, "lstat", unknown)
+    assert files.contents(tmp_path / "link") is None
+
+
+@pytest.mark.parametrize("given", [lambda: [FIRST, LAST, FIRST], lambda: iter([LAST, FIRST]), lambda: {FIRST: 1, LAST: 2}.keys()])
+def test_a_written_record_can_always_be_read(tmp_path, given):
+    files.write_record(tmp_path, given())
+    assert files.read_record(tmp_path) == {FIRST, LAST}
 
 
 @pytest.mark.parametrize("what", [b"new", b"", "a target"])
