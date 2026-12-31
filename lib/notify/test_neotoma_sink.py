@@ -24,6 +24,115 @@ NO_SILENCE = {"silence_start": "", "silence_end": "", "timezone": "Europe/Madrid
 FAKE_CRED = ("https://neotoma.invalid", "fake-credential-value")
 
 
+@pytest.fixture(autouse=True)
+def retain_info_for_legacy_sink_cases(monkeypatch):
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "info")
+
+
+@pytest.mark.parametrize("mode,prefix", [("shadow", "shadow"), ("on", "spool")])
+@pytest.mark.parametrize("minimum,below", [
+    ("info", None),
+    ("warn", "info"),
+    ("operator_decision", "warn"),
+    ("blocker", "operator_decision"),
+    ("critical", "blocker"),
+])
+def test_each_minimum_filters_the_immediately_lower_level_before_any_write(
+    monkeypatch, tmp_path, mode, prefix, minimum, below
+):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, mode)
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    if mode == "on":
+        monkeypatch.setattr(sink, "_credentials", lambda: ("https://x.invalid", ""))
+        monkeypatch.setattr(sink, "_http_post", lambda *a: pytest.fail("no credential, no call"))
+
+    if below is not None:
+        sink.record(message="below", level=below, handler="apis", dedupe_key="below")
+        sink.flush()
+        assert not list(tmp_path.glob("state-*.json"))
+        assert not _read("shadow")
+        assert not _read("spool")
+
+    sink.record(message="at minimum", level=minimum, handler="apis", dedupe_key="at-minimum")
+    sink.flush()
+    assert [row["level"] for row in _read(prefix)] == [minimum]
+    assert len(list(tmp_path.glob("state-*.json"))) == 1
+    assert not _read("spool" if mode == "shadow" else "shadow")
+
+
+@pytest.mark.parametrize("mode,prefix", [("shadow", "shadow"), ("on", "spool")])
+@pytest.mark.parametrize("minimum", [None, "", "  "])
+def test_unset_or_empty_minimum_defaults_to_warn(monkeypatch, tmp_path, mode, prefix, minimum):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, mode)
+    if mode == "on":
+        monkeypatch.setattr(sink, "_credentials", lambda: ("https://x.invalid", ""))
+        monkeypatch.setattr(sink, "_http_post", lambda *a: pytest.fail("no credential, no call"))
+    if minimum is None:
+        monkeypatch.delenv(sink.MIN_LEVEL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    sink.record(message="below", level="info", handler="apis", dedupe_key="below")
+    assert not list(tmp_path.glob("state-*.json"))
+    sink.record(message="at", level="warn", handler="apis", dedupe_key="at")
+    sink.flush()
+    assert [row["level"] for row in _read(prefix)] == ["warn"]
+
+
+@pytest.mark.parametrize("mode,prefix", [("shadow", "shadow"), ("on", "spool")])
+@pytest.mark.parametrize("minimum", ["critcal", "10", "warn;info", "x" * 80, "bad\nvalue"])
+def test_invalid_minimum_is_blocker_and_warns_once_per_value(
+    monkeypatch, tmp_path, caplog, mode, prefix, minimum
+):
+    sink._reset_for_tests()
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, mode)
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, minimum)
+    if mode == "on":
+        monkeypatch.setattr(sink, "_credentials", lambda: ("https://x.invalid", ""))
+        monkeypatch.setattr(sink, "_http_post", lambda *a: pytest.fail("no credential, no call"))
+    for level in ("warn", "warn", "operator_decision"):
+        sink.record(message=f"below {level}", level=level, handler="apis", dedupe_key=level)
+    assert not list(tmp_path.glob("state-*.json"))
+    assert not _read("shadow")
+    assert not _read("spool")
+    sink.record(message="at", level="blocker", handler="apis", dedupe_key="at")
+    sink.flush()
+    assert [row["level"] for row in _read(prefix)] == ["blocker"]
+    warnings = [record.message for record in caplog.records if sink.MIN_LEVEL_ENV in record.message]
+    assert len(warnings) == 1
+    assert all(level in warnings[0] for level in sink.LEVEL_RANK)
+    displayed = sink._one_line(minimum, 40)
+    assert displayed in warnings[0]
+    assert minimum[:41] not in warnings[0] if len(minimum) > 40 else "\n" not in warnings[0]
+
+
+def test_distinct_invalid_minima_each_warn_once(monkeypatch, caplog):
+    sink._reset_for_tests()
+    for value in ("critcal", "10", "critcal", "10"):
+        monkeypatch.setenv(sink.MIN_LEVEL_ENV, value)
+        assert sink.min_level() == "blocker"
+    warnings = [record.message for record in caplog.records if sink.MIN_LEVEL_ENV in record.message]
+    assert len(warnings) == 2
+
+
+def test_minimum_normalizes_case_and_surrounding_whitespace(monkeypatch):
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "WARN ")
+    assert sink.min_level() == "warn"
+
+
+def test_minimum_level_is_read_on_every_call(monkeypatch, tmp_path):
+    monkeypatch.setenv(sink.DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(sink.MODE_ENV, "shadow")
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "warn")
+    sink.record(message="first", level="info", handler="apis", dedupe_key="first")
+    assert not _read("shadow")
+    monkeypatch.setenv(sink.MIN_LEVEL_ENV, "info")
+    sink.record(message="second", level="info", handler="apis", dedupe_key="second")
+    assert [r["key"] for r in _read("shadow")] == ["second"]
+
+
 def T(daemon, level, text, key, gen=1):
     """Expected title for a shape (key is the dedupe key or derived key)."""
     return sink.build_title(daemon, level, text, gen, sink.title_shape(f"{level}\0{key}"))

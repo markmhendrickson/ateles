@@ -1,10 +1,8 @@
 """
 lib/notify/neotoma_sink.py — also store each daemon alert in Neotoma.
 
-The operator wants every daemon alert to reach him through his harness
-session, which watches Neotoma. ``Notifier.send`` hands each alert here, at
-every level, in addition to (never instead of) its existing delivery. The
-alert becomes an ``escalation`` record. This module never changes what
+``Notifier.send`` hands qualifying alerts here in addition to its existing
+delivery. The alert becomes an ``escalation`` record. This module never changes what
 ``send`` returns and never raises into the caller. It sends nothing to a
 person: no push, email or chat.
 
@@ -13,6 +11,14 @@ Mode (env ``ATELES_NOTIFY_NEOTOMA_SINK``, read on every call):
     shadow   (default) the would-store record is appended to
              ``shadow-YYYYMMDD.jsonl``; no network call is made
     on       the record is stored in Neotoma by a bounded background worker
+
+Minimum level (env ``ATELES_NOTIFY_NEOTOMA_SINK_MIN_LEVEL``, read on every
+call): ``info|warn|operator_decision|blocker|critical``. Unset or empty uses
+the default ``warn``. A non-empty unrecognized value uses ``blocker`` after
+case and surrounding-whitespace normalization. Lower levels create no state,
+shadow, or spool record. One warning per distinct invalid value per process
+names the setting and accepted levels; its displayed value is stripped of
+control characters and capped at 40 characters.
 
 Mapping onto the existing ``escalation`` type (declared fields only):
     title         "[<daemon>/<level>] <normalized first line of the alert>", one line,
@@ -101,6 +107,7 @@ from typing import Any, Iterator
 log = logging.getLogger(__name__)
 
 MODE_ENV = "ATELES_NOTIFY_NEOTOMA_SINK"
+MIN_LEVEL_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_MIN_LEVEL"
 WINDOW_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_WINDOW_SECONDS"
 EXPIRE_ENV = "ATELES_NOTIFY_NEOTOMA_SINK_EXPIRE_SECONDS"
 DIR_ENV = "ATELES_NOTIFY_SINK_DIR"
@@ -166,6 +173,22 @@ _last_maintenance = 0.0
 def mode() -> str:
     raw = os.environ.get(MODE_ENV, "shadow").strip().lower()
     return raw if raw in ("off", "shadow", "on") else "shadow"
+
+
+def min_level() -> str:
+    raw = os.environ.get(MIN_LEVEL_ENV, "")
+    normalized = raw.strip().lower()
+    if not normalized:
+        return "warn"
+    if normalized in LEVEL_RANK:
+        return normalized
+    distinct_value = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+    accepted = "|".join(LEVEL_RANK)
+    _warn_once(
+        f"invalid-minimum-{distinct_value}",
+        f"{MIN_LEVEL_ENV} invalid value {_one_line(scrub(raw), 40)!r}; accepted values: {accepted}; using blocker",
+    )
+    return "blocker"
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -458,7 +481,7 @@ def record(*, message: str, level: str, handler: str = "", dedupe_key: str | Non
     """Hand one alert to the sink. Never raises, never blocks on the network."""
     try:
         m = mode()
-        if m == "off" or level not in SEVERITY:
+        if m == "off" or level not in SEVERITY or LEVEL_RANK[level] < LEVEL_RANK[min_level()]:
             return
         _prune()
         daemon = sanitize_daemon(handler)
