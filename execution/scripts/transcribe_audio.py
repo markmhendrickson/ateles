@@ -701,6 +701,46 @@ def _merge_word_events_by_utterance(
     return "\n\n".join(parts) if parts else None
 
 
+def _multichannel_channel_index(transcript: dict, position: int, total: int) -> int:
+    """Use array position for a pair; a lone channel may identify itself."""
+    if total > 1:
+        return position
+    indices = set()
+    for word in transcript.get("words") or []:
+        if not isinstance(word, dict) or word.get("type") not in (None, "word"):
+            continue
+        value = word.get("channel_index")
+        if value is None:
+            continue
+        try:
+            index = int(value)
+        except (TypeError, ValueError):
+            return position
+        if isinstance(value, bool) or index not in (0, 1):
+            return position
+        indices.add(index)
+    return next(iter(indices)) if len(indices) == 1 else position
+
+
+def _multichannel_word_events(transcript: dict, channel: int, time_offset: float) -> list[dict]:
+    events: list[dict] = []
+    for w in transcript.get("words") or []:
+        if not isinstance(w, dict) or w.get("type") not in (None, "word"):
+            continue
+        start = w.get("start")
+        end = w.get("end", start)
+        value = w.get("text")
+        if start is None or value is None or not str(value).strip():
+            continue
+        events.append({
+            "start": float(start) + time_offset,
+            "end": float(end if end is not None else start) + time_offset,
+            "group": channel,
+            "text": str(value),
+        })
+    return events
+
+
 def _multichannel_words_to_events(
     transcripts: list, time_offset: float = 0.0
 ) -> list[dict]:
@@ -713,32 +753,8 @@ def _multichannel_words_to_events(
     for ch_idx, t in enumerate(transcripts):
         if not isinstance(t, dict):
             continue
-        for w in t.get("words") or []:
-            if not isinstance(w, dict):
-                continue
-            if w.get("type") not in (None, "word"):
-                # Drop spacing/audio_event tokens from the readable transcript.
-                continue
-            start = w.get("start")
-            end = w.get("end", start)
-            text = w.get("text")
-            if start is None or text is None or not str(text).strip():
-                continue
-            ch = w.get("channel_index")
-            if ch is None:
-                ch = ch_idx
-            try:
-                ch_int = int(ch)
-            except (TypeError, ValueError):
-                ch_int = ch_idx
-            events.append(
-                {
-                    "start": float(start) + time_offset,
-                    "end": float(end if end is not None else start) + time_offset,
-                    "group": ch_int,
-                    "text": str(text),
-                }
-            )
+        channel = _multichannel_channel_index(t, ch_idx, len(transcripts))
+        events.extend(_multichannel_word_events(t, channel, time_offset))
     return events
 
 
@@ -795,16 +811,99 @@ def _diarized_speaker_labels(events: list[dict]) -> dict:
     return labels
 
 
-def _format_multichannel_transcripts_chronologically(transcripts: list) -> str | None:
+def _format_multichannel_transcripts_chronologically(transcripts: list) -> str:
     """
     Merge per-channel transcripts into one readable dialogue by utterance.
-    Returns None if there are no usable word-level timestamps (caller falls back
-    to channel-index order).
+    Untimed channel text is retained after the timed dialogue.
     """
-    events = _multichannel_words_to_events(transcripts)
-    if not events:
-        return None
-    return _merge_word_events_by_utterance(events, _channel_labels())
+    return _render_multichannel_batches([(transcripts, 0.0)])
+
+
+def _accepted_multichannel_content(
+    transcript: dict, channel: int, offset: float
+) -> tuple[list[dict], str]:
+    """One rule for rendered content and split raw-result validation."""
+    words = [w for w in transcript.get("words") or []
+             if isinstance(w, dict) and w.get("type") in (None, "word")
+             and str(w.get("text") or "").strip()]
+    channel_events = _multichannel_word_events(transcript, channel, offset)
+    channel_text = (transcript.get("text") or "").strip()
+    word_text = " ".join(str(w["text"]).strip() for w in words)
+    text_tokens = re.findall(r"\w+(?:['’-]\w+)*", channel_text.casefold())
+    word_tokens = re.findall(r"\w+(?:['’-]\w+)*", word_text.casefold())
+    coverage_differs = bool(channel_text) and text_tokens != word_tokens
+    if coverage_differs:
+        remaining = iter(text_tokens)
+        if not all(any(token == candidate for candidate in remaining) for token in word_tokens):
+            raise IncompleteTranscriptionResult(
+                "ERR_INCOMPLETE_TRANSCRIPTION_RESULT: channel text and words disagree"
+            )
+    if len(channel_events) != len(words) or (not channel_events and channel_text) or coverage_differs:
+        # A partial word list cannot place the complete provider text in time.
+        return [], channel_text or word_text
+    return channel_events, ""
+
+
+def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
+    """Retain complete channel text when word coverage or timing is partial."""
+    events: list[dict] = []
+    untimed: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    has_content: set[int] = set()
+    missing_channels: set[int] = set()
+    empty_in_segment: dict[int, list[int]] = {0: [], 1: []}
+    missing_in_segment: list[str] = []
+    for segment_number, (transcripts, offset) in enumerate(batches, start=1):
+        present_in_segment: set[int] = set()
+        content_in_segment: set[int] = set()
+        for position, transcript in enumerate(transcripts):
+            if not isinstance(transcript, dict):
+                continue
+            channel = _multichannel_channel_index(transcript, position, len(transcripts))
+            seen.add(channel)
+            present_in_segment.add(channel)
+            channel_events, fallback = _accepted_multichannel_content(transcript, channel, offset)
+            events.extend(channel_events)
+            if fallback:
+                untimed.append((channel, fallback))
+            if channel_events or fallback:
+                has_content.add(channel)
+                content_in_segment.add(channel)
+        if len(batches) > 1:
+            for channel, name in ((0, "system"), (1, "mic")):
+                if channel not in present_in_segment:
+                    missing_channels.add(channel)
+                    missing_in_segment.append(
+                        f"channel {channel} ({name}): transcript missing in segment {segment_number}"
+                    )
+                elif channel not in content_in_segment:
+                    empty_in_segment[channel].append(segment_number)
+
+    labels = _channel_labels()
+    status = []
+    for channel, name in ((0, "system"), (1, "mic")):
+        if channel not in seen:
+            status.append(f"channel {channel} ({name}): transcript missing")
+        elif channel not in has_content:
+            if channel in missing_channels:
+                for segment_number in empty_in_segment[channel]:
+                    status.append(
+                        f"channel {channel} ({name}): no speech detected in segment {segment_number}"
+                    )
+            else:
+                status.append(f"channel {channel} ({name}): no speech detected")
+    if untimed:
+        status.append("Some channel text has no or partial word timing; shown after timed dialogue")
+    status.extend(missing_in_segment)
+
+    parts = []
+    if status:
+        parts.append("Transcription status:\n" + "\n".join(status))
+    timed = _merge_word_events_by_utterance(events, labels)
+    if timed:
+        parts.append(timed)
+    parts.extend(f"[{labels.get(channel, f'Channel {channel}')}]\n{text}" for channel, text in untimed)
+    return "\n\n".join(parts)
 
 
 def get_audio_channel_count(audio_path: Path) -> int | None:
@@ -1161,21 +1260,7 @@ def _parse_elevenlabs_stt_response_raw(
 
     if isinstance(body, dict) and "transcripts" in body:
         transcripts = body["transcripts"]
-        chronological = _format_multichannel_transcripts_chronologically(transcripts)
-        if chronological:
-            transcription_text = chronological
-        else:
-            lines: list[str] = []
-            label_map = _channel_labels()
-            labels = tuple(label_map[i] for i in sorted(label_map))
-            for idx, t in enumerate(transcripts):
-                if not isinstance(t, dict):
-                    continue
-                label = labels[idx] if idx < len(labels) else f"Channel {idx}"
-                chunk_text = (t.get("text") or "").strip()
-                if chunk_text:
-                    lines.append(f"[{label}]\n{chunk_text}")
-            transcription_text = "\n\n".join(lines)
+        transcription_text = _format_multichannel_transcripts_chronologically(transcripts)
         transcript_language = (
             (transcripts[0].get("language_code") if transcripts else None)
             or language
@@ -1353,7 +1438,7 @@ def transcribe_with_elevenlabs_speech_to_text(
         # timestamps by its start offset, then merge ONCE by utterance. This
         # keeps a speaker's turn whole across a segment boundary instead of
         # emitting disconnected [Part N] blobs.
-        all_events: list[dict] = []
+        batches: list[tuple[list, float]] = []
         raw_segments: list[object] = []
         transcript_language = language or "auto"
         try:
@@ -1366,23 +1451,22 @@ def transcribe_with_elevenlabs_speech_to_text(
                     if up_dir is not None:
                         shutil.rmtree(up_dir, ignore_errors=True)
                 raw_segments.append(body)
-                if isinstance(body, dict) and "transcripts" in body:
-                    _validate_elevenlabs_raw_body(body)
-                    all_events.extend(
-                        _multichannel_words_to_events(
-                            body["transcripts"], time_offset=offset
-                        )
+                if not isinstance(body, dict) or "transcripts" not in body:
+                    raise IncompleteTranscriptionResult(
+                        "ERR_INCOMPLETE_TRANSCRIPTION_RESULT: multichannel segment missing transcripts"
                     )
-                    if i == 0 and body["transcripts"]:
-                        transcript_language = (
-                            body["transcripts"][0].get("language_code")
-                            or transcript_language
-                        )
+                _validate_elevenlabs_raw_body(body)
+                batches.append((body["transcripts"], offset))
+                if i == 0 and body["transcripts"]:
+                    transcript_language = (
+                        body["transcripts"][0].get("language_code")
+                        or transcript_language
+                    )
         finally:
             shutil.rmtree(split_dir, ignore_errors=True)
 
         transcription_text = _postprocess_transcript(
-            _merge_word_events_by_utterance(all_events, _channel_labels()) or ""
+            _render_multichannel_batches(batches)
         )
         return {
             "transcription_text": transcription_text,
@@ -3101,7 +3185,16 @@ def _validate_transcription_result(result: object, *, paired: bool) -> None:
                 for segment in raw["segments"]:
                     _validate_elevenlabs_raw_body(segment)
                     require("transcripts" in segment, "raw_response.segment.transcripts")
-                    events.extend(_multichannel_words_to_events(segment["transcripts"]))
+                    for position, channel_transcript in enumerate(segment["transcripts"]):
+                        channel = _multichannel_channel_index(
+                            channel_transcript, position, len(segment["transcripts"])
+                        )
+                        timed, _fallback = _accepted_multichannel_content(
+                            channel_transcript, channel, 0.0
+                        )
+                        events.extend(timed)
+                # With no timed evidence in any segment, a fabricated split
+                # result cannot be distinguished from an incomplete one.
                 require(bool(events), "raw_response.segments content")
             else:
                 parsed, _language = _parse_elevenlabs_stt_response_raw(raw, result["language"])
