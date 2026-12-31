@@ -111,7 +111,7 @@ def test_mac_read_headroom_does_not_apply_but_an_operator_override_does(monkeypa
     assert hr.provider_candidates(BINARIES, preferred="cursor", fly_bound=FLY) == []
 
 
-# ── Claude: selectable for Fly only, the local list unchanged ───────────────
+# ── Claude: selectable only when named for Fly, local list unchanged ─────────
 
 
 @pytest.fixture
@@ -125,22 +125,29 @@ def test_claude_is_selectable_for_fly_but_not_locally(claude_on_fly):
     assert hr.configured_providers() == ["codex", "cursor"]  # unchanged
     assert skill_runner._fly_routing(None, None) == (frozenset(), ())
     bound, extra = skill_runner._fly_routing("fly", None)
-    assert extra == ("claude",) and bound == FLY
-    assert skill_runner._fly_routing(None, "carry_forward_check")[1] == ("claude",)
+    assert extra == () and bound == FLY
+    assert skill_runner._fly_routing(None, "carry_forward_check")[1] == ()
     assert "claude" not in hr.provider_candidates(BINARIES)
-    assert "claude" in hr.provider_candidates(BINARIES, fly_bound=bound, fly_extra=extra)
+    assert "claude" not in hr.provider_candidates(BINARIES, fly_bound=bound, fly_extra=extra)
+    named_bound, named_extra = skill_runner._fly_routing("fly", None, "claude")
+    assert named_bound == FLY and named_extra == ("claude",)
+    assert "claude" in hr.provider_candidates(BINARIES, fly_bound=named_bound,
+                                               fly_extra=named_extra)
+    assert skill_runner._fly_routing(None, "carry_forward_check", "claude")[1] == ("claude",)
+    assert skill_runner._fly_routing("fly", None, "codex")[1] == ()
+    assert skill_runner._fly_routing(None, None, "claude") == (frozenset(), ())
     assert hr.configured_providers() == ["codex", "cursor"]
 
 
 def test_claude_is_not_selectable_for_fly_without_its_login_machine(claude_on_fly, monkeypatch):
     monkeypatch.delenv("APIS_FLY_CLAUDE_MACHINE_ID")
-    assert skill_runner._fly_routing("fly", None)[1] == ()
+    assert skill_runner._fly_routing("fly", None, "claude")[1] == ()
 
 
 def test_claude_is_not_selectable_when_fly_does_not_run_it_on_a_login_machine(monkeypatch):
     monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset({"codex", "cursor"}))
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
-    assert skill_runner._fly_routing("fly", None)[1] == ()
+    assert skill_runner._fly_routing("fly", None, "claude")[1] == ()
 
 
 # ── The fallback to the Mac is gated locally again ──────────────────────────
@@ -348,13 +355,10 @@ def test_a_seated_review_names_the_fly_reason_not_the_macs_reading(monkeypatch, 
     assert not local.ok and "usage gate" in local.error and "claude" in local.error
 
 
-# ── A lens Fly declines, on a provider the Mac may not run, fails over ──────
+# ── A Fly lens skips an unnamed provider and handles pinned refusals ────────
 
 
-def test_a_lens_fly_declines_on_a_fly_only_provider_runs_on_the_next_provider(monkeypatch):
-    # 7 Nov: a seated arch lens chose claude for Fly, Fly declined it, and the
-    # Mac may not run claude. That returned "not dispatched" and the lens had
-    # no verdict. Now the provider loop tries the next provider, uncooled.
+def test_unnamed_lens_does_not_select_fly_only_claude_as_a_preference(monkeypatch):
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "lens_review:arch")
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
     monkeypatch.setattr(skill_runner, "_provider_binaries", lambda: dict(BINARIES))
@@ -365,14 +369,6 @@ def test_a_lens_fly_declines_on_a_fly_only_provider_runs_on_the_next_provider(mo
 
     async def once(skill, prompt, *, provider, **kw):
         calls.append(provider)
-        if provider == "claude":
-            reason = kw["local_fallback_check"]("claude")
-            assert reason and "not enabled for local dispatch" in reason
-            return skill_runner.SkillResult(
-                skill, False, None, "", "", provider=provider,
-                error=f"fly runner fell back to the Mac (not eligible for Fly: x), "
-                      f"where claude may not run: {reason}",
-                fly_local_fallback_refused=True)  # fmt: skip
         return skill_runner.SkillResult(skill, True, 0, "VERDICT: approve", "", provider=provider)
 
     monkeypatch.setattr(skill_runner, "_run_skill_once", once)
@@ -380,9 +376,8 @@ def test_a_lens_fly_declines_on_a_fly_only_provider_runs_on_the_next_provider(mo
         "waxwing", "review", role="waxwing", model="m", preferred_provider="claude",
         seated_reviewer=True, github_read_only=True, include_github_contract=True,
         action_class="lens_review:arch", repository="owner/repo"))  # fmt: skip
-    assert calls[0] == "claude" and calls[-1] != "claude"
+    assert calls == ["codex"]
     assert result.ok and result.stdout == "VERDICT: approve"
-    assert "claude" not in hr.cooling_providers()
 
 
 def test_a_pinned_provider_fly_and_the_mac_both_decline_is_not_failed_over(monkeypatch):

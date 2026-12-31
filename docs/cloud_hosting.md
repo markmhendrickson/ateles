@@ -5,6 +5,9 @@ while keeping policy, provider selection and orchestration on its dispatcher
 host. Moving a CLI job does not move the daemon fleet or make the dispatcher
 independent of its current host.
 
+Cloud jobs use Claude only when a task names it with a reason. An unnamed job
+uses the configured providers; if none is eligible, dispatch reports why.
+
 The earlier VM + Tailscale recommendation and GitHub Actions routing for
 Bucket C are superseded. The historical Bucket-A container utilities remain
 in [`deploy/cloud/`](../deploy/cloud/README.md); they are not the Fly job image.

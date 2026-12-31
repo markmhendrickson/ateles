@@ -606,7 +606,7 @@ def _preflight(
                 f"enabled config at {local_config_path()}"
             )
     elif (provider is not None and provider not in configured_providers()
-          and provider not in _fly_routing(runner, action_class)[1]):
+          and provider not in _fly_routing(runner, action_class, provider)[1]):
         return (
             f"provider {provider!r} is not in the configured order "
             f"({', '.join(configured_providers())}); "
