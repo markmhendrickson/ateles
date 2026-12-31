@@ -205,10 +205,14 @@ def test_approval_folder_that_cannot_be_used_is_refused(gate):
 def test_without_the_list_of_calls_every_gmail_call_stops(gate, damage):
     module = gate.bin / "gmail_calls.py"
     module.unlink() if damage == "missing" else module.write_text("(")
-    for args in (SEND, ["gmail:v1", "users", "messages", "list"], ["--format", "json", *SEND], ["--verbose", *SEND], ["--", *SEND]):
+    # The last one is a Gmail call to gws: it takes the word after --format as the service.
+    for args in (SEND, ["gmail:v1", "users", "messages", "list"], ["--dry-run", *SEND], ["--", *SEND], ["--api-version", "v1", *SEND],
+                 ["--api-version=v1", *SEND], ["--api-version", "drive", *SEND], ["--format", "gmail", "drive", "files", "list"]):
         refused(gate.approved(args), "stops every Gmail call", reinstall(gate))
     others = [["drive", "files", "list"], ["drive", "files", "list", "--query", "gmail"], ["calendar", "gmail:v1", "gmail"],
-              ["--format", "json", "drive", "files", "list", "gmail"], ["--version"], []]
+              ["--api-version", "gmail", "drive", "files", "list"], ["--api-version", "gmail:v1", "drive", "files", "list"],
+              ["--api-version=gmail", "drive", "files", "list"], ["--page-all", "drive", "files", "list", "gmail"],
+              ["schema", "gmail.users.messages.send"], ["--api-version"], ["--version"], []]
     for args in others:
         assert gate.call(args).returncode == 0
     assert gate.started() == others

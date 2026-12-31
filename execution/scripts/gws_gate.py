@@ -14,12 +14,17 @@ REINSTALL = f"In the main folder of an ateles checkout, run again: python3 execu
 
 
 def _names_gmail(args):
-    """For use without the list: is the service Gmail? Before it there may only be options and one value for each."""
-    for index, arg in enumerate(args):
-        if arg == "gmail" or arg.startswith("gmail:"):
-            return True
-        if not arg.startswith("-") and (index == 0 or not args[index - 1].startswith("-")):
-            return False  # another service; what follows are its words and values
+    """For use without the list. The service is found as gws finds it: the first word that does not start with two dashes.
+
+    Before the service only --api-version has a value. After any other option gws takes the next word as the service:
+    `gws --format gmail drive` is a Gmail call, and to read gmail as a value there would let Gmail calls through.
+    """
+    words = iter(args)
+    for word in words:
+        if word == "--api-version":
+            next(words, None)
+        elif not word.startswith("--"):
+            return word == "gmail" or word.startswith("gmail:")
     return False
 
 
