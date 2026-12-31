@@ -1576,7 +1576,7 @@ def test_launch_setting_does_not_name_unrelated_worktree(repo):
     assert wp.launch_setting_reason(unrelated) == ""
 
 
-@pytest.mark.parametrize("form", ["text", "plist", "punctuation", "utf16-le", "utf16-be"])
+@pytest.mark.parametrize("form", ["text", "plist", "punctuation", "utf-16-le", "utf-16-be"])
 def test_launch_setting_contains_checkout_in_each_text_form(repo, form):
     named = repo.add_wt("text-form", node_modules=False)
     unrelated = repo.add_wt("text-form-unrelated", node_modules=False)
@@ -1585,7 +1585,7 @@ def test_launch_setting_contains_checkout_in_each_text_form(repo, form):
         setting.write_bytes(("Run " + named + "/job.py").encode("utf-8"))
     elif form == "plist":
         setting.write_bytes(plistlib.dumps({"ProgramArguments": [named + "/job.py"]}))
-    elif form in ("utf16-le", "utf16-be"):
+    elif form in ("utf-16-le", "utf-16-be"):
         setting.write_bytes(("Run " + named + "/job.py").encode(form))
     else:
         setting.write_bytes(("See " + named + ", for details.").encode("utf-8"))
