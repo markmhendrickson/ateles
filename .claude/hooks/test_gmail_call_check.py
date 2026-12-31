@@ -101,6 +101,62 @@ def test_a_folder_that_cannot_be_used_is_refused_and_named(folder):
     assert ask(["drive"]) == FREE
 
 
+def test_an_approval_older_than_ten_minutes_gives_no_call(monkeypatch):
+    allow()
+    now = approval.time.time
+    monkeypatch.setattr(approval.time, "time", lambda: now() + approval.MAX_AGE + 1)
+    refused(ask(), "No open approval covers", "ten minutes", "Ask the operator again")
+    monkeypatch.setattr(approval.time, "time", now)
+    assert ask() == APPROVED, "the refusal used nothing"
+
+
+def test_ten_minutes_that_end_during_the_use_give_no_call(monkeypatch):
+    allow()
+    answers = iter([True, False])
+    monkeypatch.setattr(approval, "_gives_call", lambda moment: next(answers))
+    refused(ask(), "No open approval covers", "Ask the operator again")
+
+
+@pytest.mark.parametrize("state", ["missing", "link", "file"])
+def test_a_folder_that_is_none_gives_no_call(folder, state):
+    allow()
+    aside = folder.with_name("aside")
+    folder.rename(aside)
+    if state == "link":
+        folder.symlink_to(aside)
+    elif state == "file":
+        folder.write_text("")
+    refused(ask(), "No open approval covers", "Ask the operator again")
+    if state != "missing":
+        folder.unlink()
+    aside.rename(folder)
+    assert ask() == APPROVED, "the refusal used nothing"
+
+
+def test_a_record_that_cannot_be_read_counts_as_damaged(monkeypatch):
+    record = allow()
+    real = Path.open
+
+    def unreadable(path, *args, **settings):
+        if path == record:
+            raise PermissionError("not readable")
+        return real(path, *args, **settings)
+    monkeypatch.setattr(Path, "open", unreadable)
+    refused(ask(), "is damaged", "Wait ten minutes", "ask the operator again")
+
+
+def test_a_record_that_cannot_be_written_is_refused_and_stays_open(folder, monkeypatch):
+    allow()
+    write = approval._write
+
+    def full(*args):
+        raise OSError("no space left")
+    monkeypatch.setattr(approval, "_write", full)
+    refused(ask(), "cannot be used", "no space left", f"Check the folder {folder}", "ask the operator again")
+    monkeypatch.setattr(approval, "_write", write)
+    assert ask() == APPROVED, "the refusal used nothing"
+
+
 def test_an_unknown_error_reaches_the_caller(monkeypatch):
     def broken(*args, **settings):
         raise RuntimeError("not foreseen")
