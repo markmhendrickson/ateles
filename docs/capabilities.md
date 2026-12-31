@@ -79,7 +79,7 @@ the fleet integrates with. The governance *substrate* that records and gates the
 | Daemon | What it does | Trigger | Maturity |
 | --- | --- | --- | --- |
 | **gorilla** | Weekly fitness summaries (sessions, volume, locations) and inactivity nudges from `workout_session` entities. | poll | Complete; read-only |
-| **sylvia** | Recurring-task lifecycle. Rolls due dates, syncs tasks ↔ Google Calendar, reminds on human-owned tasks. | launchd (daily) | Core scan present; recurrence logic phasing in |
+| **sylvia** | Reminds the operator of their recurring tasks that are due soon. Reads only: it moves no date and writes to no calendar. | launchd (daily) | Complete; read-only |
 
 ### Release
 
