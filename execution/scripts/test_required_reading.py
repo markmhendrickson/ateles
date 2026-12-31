@@ -31,13 +31,15 @@ class Reports(dict):
 class Neotoma:
     """Reports in memory, asked the way the script asks.
 
-    `moment` is called before every read of the store. A list reads it twice, first
-    for the ids that fit and then for their versions, as Neotoma does.
+    `moment` is called before every read of the store. A list reads it many times: first
+    for the ids that fit and then for the version of each, so its rows need not belong
+    to one moment. `states` holds what the reports were at each moment that was between
+    two listings of all of them.
     """
 
     def __init__(self, reports=None):
         self.reports = Reports(reports or {})
-        self.asked, self.change, self.moment, self.last_listed = [], lambda path, body, answer: answer, lambda: None, None
+        self.asked, self.change, self.moment, self.between = [], lambda path, body, answer: answer, lambda: None, []
 
     def __call__(self, method, path, body):
         assert method == "POST"
@@ -51,11 +53,13 @@ class Neotoma:
         want = body.get("snapshot_filters", {})
         assert all(rule["op"] == "eq" for rule in want.values())
         found = [i for i, r in self.reports.items() if all(r.get(f) == rule["value"] for f, rule in want.items())]
-        self.moment()
+        rows = []
+        for i in sorted(found):
+            self.moment()
+            rows.append({"entity_id": i, "canonical_name": STORED, "entity_version": f"{i} {self.reports.writes.get(i)}"})
         if not want:
-            self.last_listed = {i: self.reports[i] for i in found}
-        return {"entities": [{"entity_id": i, "canonical_name": STORED, "entity_version": f"{i} {self.reports.writes.get(i)}"}
-                             for i in sorted(found)], "total": len(found)}
+            self.between.append(dict(self.reports))
+        return {"entities": rows, "total": len(found)}
 
     def get_entity_snapshot(self, body):
         self.moment()
@@ -165,14 +169,17 @@ def test_a_report_reclassified_during_open_scan_is_not_lost():
     assert _records(neotoma) == [_id(1)]
 
 
-def test_whatever_changes_at_whatever_moment_the_list_fits_the_last_listing():
+LONGEST = 30
+
+
+def test_whatever_changes_at_whatever_moment_the_list_was_right_between_the_last_two_listings():
     """Every order of two changes of one report, at every two moments of the whole run."""
     states = {"open": {}, "open, p0": {"strategic_priority": "p0"}, "open, shareable": {"visibility": "shareable"},
               "read": {"read_state": "read"}, "best effort": {"reading_class": "best_effort"}}
     lists, longest = set(), 0
     for start in (None, *states):
         for first, second in itertools.product(states, repeat=2):
-            for early, late in itertools.combinations_with_replacement(range(22), 2):
+            for early, late in itertools.combinations_with_replacement(range(LONGEST), 2):
                 neotoma = Neotoma({_id(2): _report(), **({_id(1): _report(**states[start])} if start else {})})
                 moments = itertools.count()
 
@@ -184,13 +191,45 @@ def test_whatever_changes_at_whatever_moment_the_list_fits_the_last_listing():
 
                 neotoma.moment = change
                 got = {entry["record"]: (entry["priority"], entry["shareable"]) for entry in reading.required_reading(neotoma)}
-                right = {i: (r["strategic_priority"], r["visibility"] == "shareable") for i, r in neotoma.last_listed.items()
+                right = {i: (r["strategic_priority"], r["visibility"] == "shareable") for i, r in neotoma.between[-2].items()
                          if r["reading_class"] == "required" and r["read_state"] == "unread"}
                 assert got == right, (start, first, early, second, late)
                 lists.add(tuple(sorted(got.items())))
                 longest = max(longest, next(moments))
-    assert longest <= 22, "the changes reach past the end of the longest run"
+    assert longest <= LONGEST, "the changes reach past the end of the longest run"
     assert len(lists) == 4
+
+
+@pytest.mark.parametrize("listing", [1, 2])
+def test_a_listing_whose_rows_belong_to_two_moments_does_not_count(listing):
+    """The first report is written after its row was read, the second one before its row is read."""
+    neotoma, listings = Neotoma({_id(1): _report(), _id(2): _report()}), itertools.count(1)
+
+    def write_between_the_rows(path, body, answer):
+        if path == "/entities/query" and "snapshot_filters" not in body and next(listings) == listing:
+            neotoma.reports[_id(1)] = _report(strategic_priority="p0")
+            neotoma.reports[_id(2)] = _report(visibility="shareable")
+            answer["entities"][1]["entity_version"] = f"{_id(2)} {neotoma.reports.writes[_id(2)]}"
+        return answer
+
+    neotoma.change = write_between_the_rows
+    got = [(entry["record"], entry["priority"], entry["shareable"]) for entry in reading.required_reading(neotoma)]
+    assert got == [(_id(1), "p0", False), (_id(2), "p1", True)]
+    assert next(listings) == listing + 3, "two listings more, which are equal"
+
+
+def test_a_report_that_is_removed_between_two_listings_means_one_more_round():
+    neotoma, listings = Neotoma({_id(1): _report(), _id(2): _report()}), itertools.count(1)
+
+    def remove(path, body, answer):
+        if path == "/get_entity_snapshot" and _id(1) in neotoma.reports and body["entity_id"] == _id(2):
+            del neotoma.reports[_id(1)]
+        if path == "/entities/query" and "snapshot_filters" not in body:
+            next(listings)
+        return answer
+
+    neotoma.change = remove
+    assert _records(neotoma) == [_id(2)] and next(listings) == 4
 
 
 def test_reports_that_never_stop_changing_are_an_error():
@@ -283,15 +322,24 @@ def test_damaged_or_repeated_ids_are_an_error(ids):
 
 
 @pytest.mark.parametrize("version", [None, "", 7])
-def test_a_report_without_a_version_is_an_error(version):
-    neotoma = Neotoma({_id(1): _report()})
+@pytest.mark.parametrize("which", range(4))
+def test_a_report_without_a_version_is_an_error_in_each_list(monkeypatch, capsys, which, version):
+    """All reports, the two lists of settled ones, and all reports again."""
+    neotoma, lists = Neotoma({_id(1): _report(), _id(2): _report(reading_class="best_effort"), _id(3): _report(read_state="read")}), itertools.count()
 
     def change(path, body, answer):
-        return {**answer, "entities": [{**row, "entity_version": version} for row in answer["entities"]]} if "entities" in answer else answer
+        if "entities" in answer and next(lists) == which:
+            assert answer["entities"], "there is a row to damage"
+            del answer["entities"][-1]["entity_version"]
+            if version is not None:
+                answer["entities"][-1]["entity_version"] = version
+        return answer
 
     neotoma.change = change
-    with pytest.raises(reading.ReadError, match="without its version"):
-        reading.required_reading(neotoma)
+    monkeypatch.setattr(reading.required_reading, "__defaults__", (neotoma,))
+    assert reading.main() == 1 and next(lists) == which + 1
+    out, err = capsys.readouterr()
+    assert out == "" and "without its version" in err and STORED not in err
 
 
 @pytest.mark.parametrize("answer", [None, [], {}, {"snapshot": _report()}, {"entity_id": _id(2), "snapshot": _report()},

@@ -48,8 +48,11 @@ def complete_rows(answer, name: str) -> list[dict]:
     return rows
 
 
-def listed(ask, entity_type: str, **fields: str) -> dict[str, object]:
-    """All entities of a type whose fields have these values: the version of each by its id."""
+def listed(ask, entity_type: str, **fields: str) -> dict[str, str]:
+    """All entities of a type whose fields have these values: the version of each by its id.
+
+    Neotoma gives a record another version with every write and never the same one again.
+    """
     body = {"entity_type": entity_type, "include_snapshots": False, "limit": LARGEST}
     if fields:
         body["snapshot_filters"] = {field: {"op": "eq", "value": value} for field, value in fields.items()}
@@ -57,15 +60,10 @@ def listed(ask, entity_type: str, **fields: str) -> dict[str, object]:
     ids = [row.get("entity_id") for row in rows]
     if not all(isinstance(i, str) and ENTITY_ID.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
         raise ReadError("Neotoma returned a list with damaged or repeated ids")
-    return {row["entity_id"]: row.get("entity_version") for row in rows}
-
-
-def _versions(ask) -> dict[str, object]:
-    """All reports. Neotoma gives a record another version with every write and never the same one again."""
-    versions = listed(ask, "session_report")
-    if not all(isinstance(version, str) and version for version in versions.values()):
-        raise ReadError("Neotoma returned a report without its version")
-    return versions
+    versions = [row.get("entity_version") for row in rows]
+    if not all(isinstance(version, str) and version for version in versions):
+        raise ReadError("Neotoma returned a record without its version")
+    return dict(zip(ids, versions))
 
 
 def _date(value) -> str | None:
@@ -103,23 +101,25 @@ def _order(entry: dict) -> tuple:
 
 
 def required_reading(ask=request) -> list[dict]:
-    """The reports to read, as they were when Neotoma last listed all of them.
+    """The reports to read, as all of them were at one moment: between the last two listings.
 
-    That takes many questions, and a report can change between any two of them. So
-    all reports are listed with their versions before and after, and an answer from
-    in between counts only for a report whose version is still the same. The others
+    Neotoma need not read one listing, or all these answers, at a single moment. What
+    counts is that two listings in a row are equal: the same reports with the same
+    versions. A version never comes back, so between the end of the first and the
+    start of the second no report was written, added or removed. An answer from in
+    between counts only for a report whose version is the same in both. The others
     are read again.
     """
-    versions = _versions(ask)
+    versions = listed(ask, "session_report")
     # Most reports are settled. These two questions save reading them one by one.
     settled = listed(ask, "session_report", reading_class="best_effort")
     settled |= listed(ask, "session_report", reading_class="required", read_state="read")
     entries: dict[str, dict | None] = dict.fromkeys(settled)
     for _ in range(ROUNDS):
         entries |= {record: _entry(ask, record) for record in sorted(versions) if record not in entries}
-        before, versions = versions, _versions(ask)
+        before, versions = versions, listed(ask, "session_report")
         entries = {record: entries[record] for record in sorted(versions) if versions[record] == before.get(record)}
-        if len(entries) == len(versions):
+        if versions == before:
             return sorted((entry for entry in entries.values() if entry), key=_order)
     raise ReadError("the reports kept changing while they were read")
 
