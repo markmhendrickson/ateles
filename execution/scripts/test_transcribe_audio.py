@@ -534,6 +534,43 @@ def test_multichannel_text_without_timestamps_is_retained():
     assert "[Mic]\nmic text survives" in text
 
 
+def test_multichannel_partial_words_preserve_provider_text():
+    body = _two_channel_body([("remote", 0)], [], second_text="mic says hello")
+    body["transcripts"][1]["words"] = [{"type": "word", "text": "mic"}]
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Mic]\nmic says hello" in text
+    assert "partial word timing" in text
+
+
+@pytest.mark.parametrize("mic_text", ["hello again", "hello world"])
+def test_multichannel_timed_word_with_longer_text_preserves_provider_text(mic_text):
+    body = _two_channel_body([("remote", 0)], [("hello", 1)], second_text=mic_text)
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert f"[Mic]\n{mic_text}" in text
+    assert "partial word timing" in text
+
+
+def test_multichannel_untimed_word_with_longer_text_preserves_provider_text():
+    body = _two_channel_body([("remote", 0)], [], second_text="hello world")
+    body["transcripts"][1]["words"] = [{"type": "word", "text": "hello"}]
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Mic]\nhello world" in text
+    assert "partial word timing" in text
+
+
+def test_multichannel_conflicting_text_and_words_are_refused():
+    body = _two_channel_body([("remote", 0)], [("different", 1)], second_text="hello world")
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="channel text and words disagree"):
+        ta._parse_elevenlabs_stt_response_raw(body, "en")
+
+
+def test_lone_mic_transcript_uses_valid_channel_index():
+    body = {"transcripts": [_two_channel_body([], [("hello", 1)])["transcripts"][1]]}
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Mic]\nhello" in text
+    assert "channel 0 (system): transcript missing" in text.lower()
+
+
 def test_multichannel_merge_refuses_lost_words(monkeypatch):
     body = _two_channel_body([("remote", 0)], [("micword", 1)])
     original = ta.group_utterances
@@ -564,6 +601,22 @@ def test_split_multichannel_result_reports_empty_side(tmp_path, monkeypatch):
     assert "channel 1 (mic): no speech detected" in result["transcription_text"].lower()
     assert "remote continued" in result["transcription_text"]
     assert len(result["raw_response"]["segments"]) == 2
+
+
+def test_split_multichannel_result_refuses_missing_transcripts(tmp_path, monkeypatch):
+    audio = tmp_path / "synthetic.wav"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-test-only")
+    monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "1")
+    with patch.object(ta, "get_audio_channel_count", return_value=2), patch.object(
+        ta, "get_audio_duration", return_value=2.0
+    ), patch.object(
+        ta, "_ffmpeg_split_audio_segments", return_value=([audio, audio], tmp_path / "segments")
+    ), patch.object(
+        ta, "prepare_elevenlabs_upload_file", side_effect=lambda path, **kwargs: (path, None)
+    ), patch.object(ta, "_post_elevenlabs_stt_raw", side_effect=[_two_channel_body([("remote", 0)], []), {}]):
+        with pytest.raises(ta.IncompleteTranscriptionResult, match="missing transcripts"):
+            ta.transcribe_with_elevenlabs_speech_to_text(audio)
 
 
 # ---------------------------------------------------------------------------
@@ -697,13 +750,20 @@ def test_is_already_transcribed_finds_a_moved_recording(tmp_path, monkeypatch):
     assert ta.is_already_transcribed(moved) is True
 
 
-def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mic_text,expected", [
+    ("", "channel 1 (mic): no speech detected"),
+    ("hello again", "[Mic]\nhello again"),
+])
+def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch, mic_text, expected):
     """The hash must be persisted, or the lookup has nothing to match against."""
     audio = _write_audio(tmp_path / "rec.m4a")
     captured = {}
-    transcript, _ = ta._parse_elevenlabs_stt_response_raw(
-        _two_channel_body([("remote", 0)], []), "en"
-    )
+    body = _two_channel_body([("remote", 0)], [], second_text=mic_text)
+    if mic_text:
+        body["transcripts"][1]["words"] = [
+            {"type": "word", "start": 0, "end": 0.2, "text": "hello", "channel_index": 1}
+        ]
+    transcript, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
 
     class _Proc:
         returncode = 0
@@ -738,7 +798,9 @@ def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch):
 
     entity = captured["entities"][0]
     assert entity["audio_content_sha256"] == ta._audio_content_hash(audio)
-    assert "channel 1 (mic): no speech detected" in entity["transcription_text"].lower()
+    assert expected in entity["transcription_text"]
+    if mic_text:
+        assert "partial word timing" in entity["transcription_text"]
 
 
 def test_stored_entity_records_transcription_engine_and_model(tmp_path, monkeypatch):

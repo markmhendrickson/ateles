@@ -825,7 +825,7 @@ def _format_multichannel_transcripts_chronologically(transcripts: list) -> str:
 
 
 def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
-    """Retain each channel's words or its untimed text, and show incomplete sides."""
+    """Retain complete channel text when word coverage or timing is partial."""
     events: list[dict] = []
     untimed: list[tuple[int, str]] = []
     seen: set[int] = set()
@@ -844,11 +844,21 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
                      and str(w.get("text") or "").strip()]
             channel_events = _multichannel_word_events(transcript, channel, offset)
             text = (transcript.get("text") or "").strip()
-            if len(channel_events) != len(words) or (not channel_events and text):
-                # A partially timed channel must be kept whole, without duplicating
-                # its timed subset or inventing timestamps for the rest.
-                fallback = (" ".join(str(w["text"]).strip() for w in words)
-                            if words else text)
+            word_text = " ".join(str(w["text"]).strip() for w in words)
+            text_tokens = re.findall(r"\w+(?:['’-]\w+)*", text.casefold())
+            word_tokens = re.findall(r"\w+(?:['’-]\w+)*", word_text.casefold())
+            coverage_differs = bool(text) and text_tokens != word_tokens
+            if coverage_differs:
+                # The word list may omit speech, but must not contain speech
+                # absent from the complete channel text we retain instead.
+                remaining = iter(text_tokens)
+                if not all(any(token == candidate for candidate in remaining) for token in word_tokens):
+                    raise IncompleteTranscriptionResult(
+                        "ERR_INCOMPLETE_TRANSCRIPTION_RESULT: channel text and words disagree"
+                    )
+            if len(channel_events) != len(words) or (not channel_events and text) or coverage_differs:
+                # Keep the complete supplied text once, without inventing timestamps.
+                fallback = text or word_text
                 if fallback:
                     untimed.append((channel, fallback))
                     has_content.add(channel)
@@ -871,7 +881,7 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
         elif channel not in has_content:
             status.append(f"channel {channel} ({name}): no speech detected")
     if untimed:
-        status.append("Some channel text has no word timestamps; shown after timed dialogue")
+        status.append("Some channel text has no or partial word timing; shown after timed dialogue")
     status.extend(missing_in_segment)
 
     parts = []
