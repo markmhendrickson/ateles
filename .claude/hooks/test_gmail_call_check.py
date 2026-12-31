@@ -22,9 +22,8 @@ def folder(tmp_path, monkeypatch):
     return approval.state_dir()
 
 
-def ask(args=SEND, value="1", **sessions):
-    settings = {"ATELES_ALLOW_GMAIL_SEND": value, **(sessions or {"CLAUDE_CODE_SESSION_ID": "a"})}
-    return gmail_call_check.check(args, {name: text for name, text in settings.items() if text is not None})
+def ask(args=SEND, value="1", session="a"):
+    return gmail_call_check.check(args, value, session)
 
 
 def refused(result, *words):
@@ -44,7 +43,7 @@ def allow(session="a", actions=("messages send",)):
     ["gmail", "users", "drafts", "create", "--body", "+send"], ["schema", "gmail.users.messages.send"]])
 def test_a_call_that_needs_no_approval_is_free_and_uses_none(args):
     allow(actions=[approval.ANY_ACTION])
-    assert ask(args) == ask(args, value=None) == ask(args, CLAUDE_CODE_SESSION_ID=None) == FREE
+    assert ask(args) == ask(args, value=None) == ask(args, session=None) == FREE
     assert ask() == APPROVED
 
 
@@ -66,21 +65,25 @@ def test_only_the_exact_value_counts_and_another_uses_nothing(value):
 def test_one_approval_gives_one_call_of_its_kind_in_its_session():
     refused(ask(), "No open approval covers", "(messages send)")
     allow()
-    refused(ask(CLAUDE_CODE_SESSION_ID="b"), "No open approval covers")
+    refused(ask(session="b"), "No open approval covers")
     refused(ask(DELETE), "No open approval covers", "(drafts delete)")
     assert ask() == APPROVED
     refused(ask(), "No open approval covers", "one call of the kind", "ten minutes", "Ask the operator again")
 
 
-def test_the_session_of_either_harness_counts_and_claude_comes_first():
-    allow("codex")
-    refused(ask(CLAUDE_CODE_SESSION_ID="a", CODEX_THREAD_ID="codex"), "No open approval covers")
-    assert ask(CLAUDE_CODE_SESSION_ID="", CODEX_THREAD_ID="codex") == APPROVED
-
-
-def test_a_call_outside_a_session_is_refused():
+@pytest.mark.parametrize("session", [None, ""])
+def test_a_call_outside_a_session_is_refused(session):
     allow()
-    refused(ask(CLAUDE_CODE_SESSION_ID=None), "has no session", "Claude or Codex session")
+    refused(ask(session=session), "has no session", "Claude or Codex session")
+    assert ask() == APPROVED
+
+
+def test_no_setting_of_this_process_counts(monkeypatch):
+    allow()
+    monkeypatch.setenv("ATELES_ALLOW_GMAIL_SEND", "1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "a")
+    refused(ask(value=None), "needs its own approval")
+    refused(ask(session=None), "has no session")
     assert ask() == APPROVED
 
 
