@@ -3,6 +3,8 @@
 import http.server
 import importlib.util
 import json
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -114,10 +116,15 @@ def test_old_receipts_have_one_summary_line(scan):
 
 
 def fake_server(scan, rows):
-    """Pages like the real server: no filter, ID order, and a cursor only after a full page."""
+    """Pages like the real server: no filter, ID order, and a cursor only after a full page. Links come in one answer."""
     calls = []
 
     def read(path, body):
+        if path == "/list_relationships":
+            assert body == {"relationship_type": "FOLLOWS", "limit": scan.MAX_ROWS}
+            calls.append(body)
+            links = rows.get("links", [])
+            return {"relationships": links, "total": len(links)}
         assert path == "/entities/query"
         calls.append(body)
         assert set(body) <= {"entity_type", "include_snapshots", "sort_by", "limit", "cursor"}
@@ -147,7 +154,7 @@ def test_large_scan_paginates_without_per_task_reads(scan, monkeypatch, tmp_path
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     findings = scan.run(NOW)
     assert [line.split()[1] for line in findings if line.startswith("HOLD")] == ["ent_held_0", "ent_held_1"]
-    assert len(calls) == 10 + 4  # 4,800 tasks; 1,500 approvals fill three pages, so an empty fourth ends the list
+    assert len(calls) == 10 + 4 + 1  # 4,800 tasks; 1,500 approvals fill three pages, so an empty fourth ends the list; the links
 
 
 def test_receipt_written_during_scan_uses_ledger_read_time(scan, monkeypatch, tmp_path):
@@ -218,7 +225,7 @@ def test_a_missing_approval_ends_the_scan_and_a_missing_task_is_reported(scan, m
 
             def answer(self, path, body=None):
                 got = read(self, path, body)
-                return {**got, "total": got["total"] + (by if body["entity_type"] == kind else 0)}
+                return {**got, "total": got["total"] + (by if body.get("entity_type") == kind else 0)}
 
             module.NeotomaRead.read = answer
         return server
@@ -256,7 +263,8 @@ def test_stored_text_cannot_add_lines_or_fields(scan, monkeypatch, tmp_path, cap
     with monkeypatch.context() as patched:
         code, out, _ = report(scan, patched, tmp_path, capsys, world)
     lines = out.splitlines()
-    assert code == 0 and len(lines) == 4 and out.isascii(), lines
+    assert code == 0 and len(lines) == 5 and out.isascii(), lines
+    lines.remove("SERIES 0, checked 0 rows")
     assert all(line.isprintable() and line.count("owner=") == 1 for line in lines), lines
     assert "HOLD ent_held owner=cicada TASK forged [31m owner-nobody approval already covers task or goal" in lines
     assert scan.label("\x1b\n") == "unknown"
@@ -289,7 +297,7 @@ def test_unreadable_row_leaves_no_partial_report(scan, monkeypatch, tmp_path, ca
 
     def read(self, path, body=None):
         answer = clean(self, path, body)
-        if body["entity_type"] == kind and answer["entities"]:
+        if body.get("entity_type") == kind and answer["entities"]:
             answer["entities"] = [{"entity_id": answer["entities"][0]["entity_id"]}]
         return answer
 
@@ -316,7 +324,7 @@ def good_world():
 
 def report(scan, monkeypatch, tmp_path, capsys, world):
     """Run the command itself. Returns exit code, output and error text."""
-    fake_server(scan, {"task": world["tasks"], "checkpoint_brief": world["briefs"]})  # vocab-ok: live record type
+    fake_server(scan, {"task": world["tasks"], "checkpoint_brief": world["briefs"], "links": world.get("links", [])})  # vocab-ok: live record type
     ledger = tmp_path / "ledger.json"
     ledger.write_text(json.dumps(world["ledger"]))
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
@@ -332,7 +340,7 @@ BLANK = [None, "", " "]
 ANY_TEXT = [*BLANK, "text"]
 FULL_TASK = {"current_owner": "a", "assigned_to": "b", "owner": "c", "goal_entity_id": "ent_g", "goal_id": "ent_h",
              "last_observation_at": RECENT}
-TASK_FIELDS = {**dict.fromkeys(("current_owner", "assigned_to", "owner", "status", "priority"), ANY_TEXT),
+TASK_FIELDS = {**dict.fromkeys(("current_owner", "assigned_to", "owner", "status", "priority", "recurrence"), ANY_TEXT),
                **dict.fromkeys(("goal_entity_id", "goal_id"), BLANK), "last_observation_at": [None]}
 ANY_DICT = [{}, {"a": 1}]
 RECEIPT_FIELDS = {"status": [], "task_id": ANY_TEXT, "recorded_at": [7]}
@@ -513,6 +521,7 @@ def test_every_finding_names_an_owner(scan, monkeypatch, tmp_path):
         "old-unowned": {"status": "no_time", "task_id": "ent_unowned", "recorded_at": recorded - 8 * 86400}}}))
     monkeypatch.setattr(scan, "receipt_file", lambda: ledger)
     findings = scan.run(NOW)
+    findings.remove("SERIES 0, checked 0 rows")
     assert all("owner=" in line for line in findings), findings
     assert "FLY owner=ateles dev older than 7d count=2 oldest=old" in findings
     assert "FLY owner=cicada older than 7d count=1 oldest=old-owned" in findings
@@ -555,7 +564,8 @@ def test_zero_sections_show_checked_rows_when_another_section_has_finding(scan, 
     findings = scan.run(NOW)
     assert "TASK 0, checked 0 rows" in findings
     assert "FLY 0, checked 0 rows" in findings
-    assert len(calls) == 2
+    assert "SERIES 0, checked 0 rows" in findings
+    assert len(calls) == 3
 
 
 def test_time_limit_aborts_without_partial_report(scan):
@@ -620,3 +630,86 @@ def test_the_named_production_server_is_accepted(scan, monkeypatch):
     monkeypatch.setenv("NEOTOMA_PROD_BASE_URL", PRODUCTION)
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "synthetic-token")
     scan.NeotomaRead()
+
+
+def follows(following, followed, kind="FOLLOWS"):
+    return {"relationship_type": kind, "source_entity_id": following, "target_entity_id": followed}
+
+
+def series(scan, monkeypatch, tmp_path, capsys, tasks, links=()):
+    """The SERIES lines of a report on these tasks and links."""
+    with monkeypatch.context() as patched:
+        code, out, err = report(scan, patched, tmp_path, capsys, {
+            **good_world(), "tasks": [*good_world()["tasks"], *tasks], "links": list(links)})
+    assert code == 0, err
+    return [line for line in out.splitlines() if line.startswith("SERIES")]
+
+
+def test_a_finished_recurring_task_without_a_next_one_is_reported(scan, monkeypatch, tmp_path, capsys):
+    found = ["SERIES ent_r owner=cicada recurring task closed without a next one"]
+    clean, none = ["SERIES 0, checked 1 rows"], ["SERIES 0, checked 0 rows"]
+
+    def lines(links=(), **fields):
+        return series(scan, monkeypatch, tmp_path, capsys, [
+            row("ent_r", **{"owner": "cicada", "status": "done", "recurrence": "weekly", "due_date": "2026-12-20", **fields})], links)
+
+    for status in (*scan.CLOSED, " Done ", " Superseded "):
+        assert lines(status=status) == (none if status.strip().lower() in ("superseded", "replaced") else found), status
+    for status in ("pending", "executing", "held", "blocked", "someday", None):
+        assert lines(status=status) == none, status
+    for rule in (None, "", " "):
+        assert lines(recurrence=rule) == none
+    assert lines([follows("ent_next", "ent_r")]) == clean
+    assert lines([follows("ent_r", "ent_r"), follows("ent_next", "ent_r")]) == clean
+    for links in ([follows("ent_r", "ent_before")], [follows("ent_next", "ent_other")], [follows("ent_r", "ent_r")]):
+        assert lines(links) == found, links
+
+
+def test_a_series_that_has_ended_is_not_reported_and_one_that_cannot_be_read_is(scan, monkeypatch, tmp_path, capsys):
+    for rule, due, ended in (
+            ("weekly until 2026-12-24", "2026-12-20", True), ("weekly until 2026-12-27", "2026-12-20", False),
+            ("weekly", "2026-12-20", False), ("each visit", "2026-12-20", False),
+            ("daily until 2026-12-26 skip missed", "2026-12-20", True), ("daily until 2026-12-27 skip missed", "2026-12-20", False),
+            ("weekly until 2026-12-24", None, False), ("weekly until 2026-12-24", "soon", False),
+            ("weekly until 2026-12-24", 20261220, False), ("weekly until 2026-12-24", ["2026-12-20"], False)):
+        lines = series(scan, monkeypatch, tmp_path, capsys, [row("ent_r", status="done", recurrence=rule, due_date=due)])
+        assert ("closed without" in lines[0]) is not ended, (rule, due, lines)
+
+
+def test_an_unreadable_list_of_links_leaves_no_partial_report(scan, monkeypatch, tmp_path, capsys):
+    good = follows("ent_b", "ent_a")
+    bad = [None, [], {}, {"relationships": [good]}, {"total": 1}, {"relationships": [good], "total": 2},
+           {"relationships": [good], "total": 0}, {"relationships": [good], "total": True},
+           {"relationships": [good], "total": 1.0}, {"relationships": {}, "total": 0}]
+    bad += [{"relationships": [good, one], "total": 2} for one in (
+        None, "text", [], {}, follows("ent_b", None), follows(None, "ent_a"), follows("", "ent_a"), follows("ent_b", " "),
+        follows(7, "ent_a"), follows("ent_b", ["ent_a"]), follows("ent_b", "ent_a", "PART_OF"), follows("ent_b", "ent_a", None))]
+    clean = fake_server
+    for answer in bad:
+        def server(module, rows, answer=answer):
+            clean(module, rows)
+            read = module.NeotomaRead.read
+            module.NeotomaRead.read = lambda self, path, body=None: (
+                answer if path == "/list_relationships" else read(self, path, body))
+
+        with monkeypatch.context() as patched:
+            patched.setitem(globals(), "fake_server", server)
+            code, out, err = report(scan, patched, tmp_path, capsys, good_world())
+        assert (code, out) == (1, "") and "FOLLOWS" in err and err.count("\n") == 1, (answer, err)
+
+
+def test_the_links_are_read_after_the_tasks(scan, monkeypatch, tmp_path):
+    """A task that is closed while the scan runs already has its next one by then."""
+    calls = fake_server(scan, {"task": [row("ent_held", status="held")], "checkpoint_brief": [  # vocab-ok: live record type
+        row("ent_brief", status="approved", task_entity_id="ent_held")]})
+    (tmp_path / "ledger.json").write_text('{"deliveries": {}}')
+    monkeypatch.setattr(scan, "receipt_file", lambda: tmp_path / "ledger.json")
+    scan.run(NOW)
+    kinds = [call.get("entity_type") or call["relationship_type"] for call in calls]
+    assert kinds.index("FOLLOWS") > kinds.index("task")
+
+
+def test_the_date_rules_come_without_the_modules_of_the_daemons():
+    code = "import runpy, sys; runpy.run_path(sys.argv[1]); assert not {'httpx', 'lib.daemon_runtime'} & set(sys.modules)"
+    done = subprocess.run([sys.executable, "-c", code, str(MODULE)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
