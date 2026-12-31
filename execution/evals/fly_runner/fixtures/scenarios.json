@@ -4,6 +4,9 @@
     {
       "id": "opted_out_class_stays_local",
       "description": "APIS_FLY_RUNNER_CLASSES unset: a carry_forward_check dispatch runs on this machine exactly as before and never touches Fly.",
+      "provider": "claude",
+      "task": "Use Claude for this local job because it tests an opted-out class.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Test opted-out local dispatch"],
       "settings": {},
       "identity": "key",
       "github_app": "configured",
@@ -649,6 +652,9 @@
     {
       "id": "opted_in_create_refused_falls_back_locally",
       "description": "Positive control: Fly rejects the create outright (nothing was created), so the opted-in class falls back to the local executor, logged and counted, and succeeds.",
+      "provider": "claude",
+      "task": "Use Claude for this Fly job because it tests a refused create and local fallback.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Test refused Fly create fallback"],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check"
       },
@@ -1813,6 +1819,9 @@
     {
       "id": "delivery_contract_without_a_plan_never_mints_a_job_token",
       "description": "A dispatch that must commit, push or open a pull request, on a class opted onto Fly, has no delivery plan. It is not eligible for Fly: no token is minted from any App, no machine is created, and it runs on this machine with its own scoped credential.",
+      "provider": "claude",
+      "task": "Use Claude for this local job because it tests delivery without a Fly plan.",
+      "task_tags": ["harness-provider:claude", "claude-reason:Test local delivery contract"],
       "settings": {
         "APIS_FLY_RUNNER_CLASSES": "carry_forward_check"
       },
