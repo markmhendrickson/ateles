@@ -86,7 +86,7 @@ record an approval it says so, and the launcher refuses the gated call. The
 launcher refuses a gated call when the approval is missing, used, expired,
 damaged, or for another action or session. Other calls run the original with
 the same arguments, streams, signals and exit status. Installation copies the
-launcher and its two helpers beside the real program, so a change of branch does not
+launcher and the modules it uses beside the real program, so a change of branch does not
 change the active gate; `--check` detects an npm update that undid it.
 
 This prevents mistakes, not a deliberate bypass. A process that goes on after
