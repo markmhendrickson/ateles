@@ -33,13 +33,14 @@ class Neotoma:
 
     `moment` is called before every read of the store. A list reads it many times: first
     for the ids that fit and then for the version of each, so its rows need not belong
-    to one moment. `states` holds what the reports were at each moment that was between
-    two listings of all of them.
+    to one moment. After each listing of all reports, `chosen` holds the ids that it chose
+    and `between` what the reports were at its end.
     """
 
     def __init__(self, reports=None):
         self.reports = Reports(reports or {})
         self.asked, self.change, self.moment, self.between = [], lambda path, body, answer: answer, lambda: None, []
+        self.chosen = []
 
     def __call__(self, method, path, body):
         assert method == "POST"
@@ -58,12 +59,13 @@ class Neotoma:
             self.moment()
             rows.append({"entity_id": i, "canonical_name": STORED, "entity_version": f"{i} {self.reports.writes.get(i)}"})
         if not want:
+            self.chosen.append(found)
             self.between.append(dict(self.reports))
         return {"entities": rows, "total": len(found)}
 
     def get_entity_snapshot(self, body):
         self.moment()
-        return {"entity_id": body["entity_id"], "canonical_name": STORED, "snapshot": self.reports[body["entity_id"]]}
+        return {"entity_id": body["entity_id"], "canonical_name": STORED, "snapshot": self.reports.get(body["entity_id"], {})}
 
 
 def _report(**fields):
@@ -172,32 +174,61 @@ def test_a_report_reclassified_during_open_scan_is_not_lost():
 LONGEST = 30
 
 
-def test_whatever_changes_at_whatever_moment_the_list_was_right_between_the_last_two_listings():
-    """Every order of two changes of one report, at every two moments of the whole run."""
+def test_whatever_changes_at_whatever_moment_only_a_report_that_is_gone_can_be_missing():
+    """Every order of two changes of one report, at every two moments of the whole run. To add and to delete it are changes too.
+
+    A report on the list was as it is shown at the end of the last listing but one. One that was to be read then and is not
+    on the list was no longer there when the last listing chose its reports.
+    """
     states = {"open": {}, "open, p0": {"strategic_priority": "p0"}, "open, shareable": {"visibility": "shareable"},
-              "read": {"read_state": "read"}, "best effort": {"reading_class": "best_effort"}}
-    lists, longest = set(), 0
-    for start in (None, *states):
+              "read": {"read_state": "read"}, "best effort": {"reading_class": "best_effort"}, "gone": None}
+    lists, longest, missed, refused = set(), 0, 0, 0
+    for start in states:
         for first, second in itertools.product(states, repeat=2):
             for early, late in itertools.combinations_with_replacement(range(LONGEST), 2):
-                neotoma = Neotoma({_id(2): _report(), **({_id(1): _report(**states[start])} if start else {})})
+                neotoma = Neotoma({_id(2): _report(), **({_id(1): _report(**states[start])} if start != "gone" else {})})
                 moments = itertools.count()
 
                 def change(neotoma=neotoma, moments=moments, plan=((early, first), (late, second))):
                     now = next(moments)
                     for when, state in plan:
-                        if when == now:
+                        if when == now and state == "gone":
+                            neotoma.reports.pop(_id(1), None)
+                        elif when == now:
                             neotoma.reports[_id(1)] = _report(**states[state])
 
                 neotoma.moment = change
-                got = {entry["record"]: (entry["priority"], entry["shareable"]) for entry in reading.required_reading(neotoma)}
+                try:
+                    got = {entry["record"]: (entry["priority"], entry["shareable"]) for entry in reading.required_reading(neotoma)}
+                except reading.ReadError:  # the one reason: it was listed, and it is gone when it is asked for
+                    assert neotoma.asked[-1][1].get("entity_id") == _id(1) and _id(1) not in neotoma.reports
+                    refused += 1
+                    continue
                 right = {i: (r["strategic_priority"], r["visibility"] == "shareable") for i, r in neotoma.between[-2].items()
                          if r["reading_class"] == "required" and r["read_state"] == "unread"}
-                assert got == right, (start, first, early, second, late)
+                there = {i: shown for i, shown in right.items() if i in neotoma.chosen[-1]}
+                assert got == there, (start, first, early, second, late)
+                missed += there != right
                 lists.add(tuple(sorted(got.items())))
                 longest = max(longest, next(moments))
     assert longest <= LONGEST, "the changes reach past the end of the longest run"
-    assert len(lists) == 4
+    assert len(lists) == 4 and missed and refused
+
+
+def test_a_report_that_is_added_and_deleted_between_the_two_listings_is_not_noticed():
+    """The limit of this way to read, as the script states it: nothing is left of that report."""
+    neotoma, asked = Neotoma({_id(1): _report()}), []
+
+    def come_and_go(path, body, answer):
+        asked.append(path)
+        if len(asked) == 1:  # after the first listing chose its reports
+            neotoma.reports[_id(2)] = _report(strategic_priority="p0")
+        elif path == "/get_entity_snapshot":  # and before the second one does
+            del neotoma.reports[_id(2)]
+        return answer
+
+    neotoma.change = come_and_go
+    assert _records(neotoma) == [_id(1)] and len(asked) == 5 and _id(2) not in neotoma.reports
 
 
 @pytest.mark.parametrize("listing", [1, 2])
@@ -310,6 +341,35 @@ def test_a_list_that_may_not_be_complete_is_an_error(which, kind):
         reading.required_reading(neotoma)
     assert STORED not in str(error.value)
     assert neotoma.asked[which][0] == "/entities/query" and len(neotoma.asked) == which + 1, "nothing is asked after a damaged answer"
+
+
+def _refused(monkeypatch, capsys, neotoma):
+    monkeypatch.setattr(reading.required_reading, "__defaults__", (neotoma,))
+    assert reading.main() == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err and STORED not in err
+
+
+@pytest.mark.parametrize("more, code", [(0, 0), (1, 1)])
+def test_more_than_largest_reports_is_an_error(monkeypatch, capsys, more, code):
+    """Also when the answer holds them all: more than were asked for is not the answer to this question."""
+    neotoma = Neotoma({_id(n): _report(read_state="read") for n in range(3 + more)})
+    monkeypatch.setattr(reading, "LARGEST", 3)
+    if code:
+        _refused(monkeypatch, capsys, neotoma)
+    else:
+        assert reading.required_reading(neotoma) == []
+
+
+def test_twenty_thousand_and_one_reports_are_an_error(monkeypatch, capsys):
+    rows = [{"entity_id": _id(n), "entity_version": "1", "canonical_name": STORED} for n in range(20001)]
+    _refused(monkeypatch, capsys, lambda method, path, body: {"entities": rows, "total": len(rows)})
+
+
+def test_snapshot_with_error_and_payload_is_rejected(monkeypatch, capsys):
+    neotoma = Neotoma({_id(1): _report()})
+    neotoma.change = lambda path, body, answer: {**answer, "error": STORED} if path == "/get_entity_snapshot" else answer
+    _refused(monkeypatch, capsys, neotoma)
 
 
 @pytest.mark.parametrize("ids", [[_id(1), _id(1)], [None], [STORED], ["ent_"], [_id(1) + "\n"], [["ent_1"]]])

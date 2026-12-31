@@ -43,7 +43,8 @@ def complete_rows(answer, name: str) -> list[dict]:
     rows = answer.get(name) if isinstance(answer, dict) and "error" not in answer else None
     total = answer.get("total") if isinstance(answer, dict) else None
     # The type counts too: in Python, true is equal to 1.
-    if not isinstance(rows, list) or type(total) is not int or total != len(rows) or not all(isinstance(row, dict) for row in rows):
+    if (not isinstance(rows, list) or type(total) is not int or total != len(rows) or total > LARGEST
+            or not all(isinstance(row, dict) for row in rows)):
         raise ReadError(f"Neotoma did not return the complete list of {name}")
     return rows
 
@@ -78,7 +79,8 @@ def _date(value) -> str | None:
 def _entry(ask, record: str) -> dict | None:
     """One report of the list, or None when its record says that it is settled."""
     answer = ask("POST", "/get_entity_snapshot", {"entity_id": record, "format": "json"})
-    fields = answer.get("snapshot") if isinstance(answer, dict) and answer.get("entity_id") == record else None
+    whole = isinstance(answer, dict) and "error" not in answer and answer.get("entity_id") == record
+    fields = answer.get("snapshot") if whole else None
     if not isinstance(fields, dict) or not fields:
         raise ReadError(f"Neotoma did not return the record {record}")
     reading = fields.get("reading_class")
@@ -101,14 +103,18 @@ def _order(entry: dict) -> tuple:
 
 
 def required_reading(ask=request) -> list[dict]:
-    """The reports to read, as all of them were at one moment: between the last two listings.
+    """The reports to read that were in both of the last two listings, each as it was between them.
 
     Neotoma need not read one listing, or all these answers, at a single moment. What
     counts is that two listings in a row are equal: the same reports with the same
-    versions. A version never comes back, so between the end of the first and the
-    start of the second no report was written, added or removed. An answer from in
-    between counts only for a report whose version is the same in both. The others
-    are read again.
+    versions. A version never comes back, so none of these reports was written between
+    the end of the first and the start of the second, and each was then as it is shown.
+    An answer from in between counts only for a report whose version is the same in
+    both. The others are read again.
+
+    A report to read that is not on the list was not there when the last listing chose
+    its reports. It came later, or it was deleted. One that was added after the first
+    listing and deleted before the second is in neither, and nothing here can tell.
     """
     versions = listed(ask, "session_report")
     # Most reports are settled. These two questions save reading them one by one.
