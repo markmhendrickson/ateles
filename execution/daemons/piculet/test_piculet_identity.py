@@ -392,11 +392,13 @@ def test_list_pending_reports_count_and_date_range_and_touches_nothing(
     monkeypatch.setattr(watch, "_neotoma_query", forbidden)
     monkeypatch.setattr(watch, "_start_daemon_services", forbidden)
     monkeypatch.setattr(watch.time, "time", lambda: NOW)
+    monkeypatch.setattr(watch, "memo_is_settled", lambda path, deferred, now: False)
 
     assert watch.cli(["watch.py", "--list-pending"]) == 0
     out = capsys.readouterr().out
-    assert "3 unseen memo(s)" in out and "0 due now" in out
-    assert "3 settling" in out
+    assert out.splitlines()[0] == (
+        "3 unseen memo(s); 0 due now (0 in retry backoff, 3 settling)."
+    )
     assert "poll(s) to clear" in out and "At 5 per poll" in out
     from datetime import datetime
 
@@ -418,7 +420,10 @@ def test_list_pending_counts_memos_in_backoff_separately(identity, monkeypatch, 
     p.memo("b.m4a", 20)
     watch.record_deferral(p.deferred, "a.m4a", NOW)
     watch.save_deferred(p.deferred)
+    monkeypatch.setattr(watch, "memo_is_settled", lambda path, deferred, now: False)
     monkeypatch.setattr(watch.time, "time", lambda: NOW + 1)
     watch.cli(["watch.py", "--list-pending"])
     out = capsys.readouterr().out
-    assert "2 unseen memo(s); 0 due now (1 in retry backoff, 1 settling)" in out
+    assert out.splitlines()[0] == (
+        "2 unseen memo(s); 0 due now (1 in retry backoff, 1 settling)."
+    )

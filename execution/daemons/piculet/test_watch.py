@@ -1084,8 +1084,8 @@ def test_malformed_deferred_entry_does_not_break_the_poll(tmp_path, monkeypatch)
     state = tmp_path / "state"
     state.mkdir()
     (state / "deferred_memos.json").write_text(json.dumps({memo: "garbage"}))
-    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=1)
-    assert len(out["imports"]) == 1
+    out = _drive_main(monkeypatch, tmp_path, [memo], lambda _n: 0, polls=3)
+    assert out["imports"] == [(_START + 120, memo)]
     assert memo in out["seen_file"]
     assert out["deferred"] == {}
     assert not [t for t in out["telegram"] if "Watcher loop error" in t]
@@ -1095,13 +1095,15 @@ def test_deferral_alert_fires_again_after_the_lookup_recovers(tmp_path, monkeypa
     first, second = "20261101 101010-AAAA0008.m4a", "20261101 101010-AAAA0009.m4a"
     down = _drive_main(monkeypatch, tmp_path, [first], _unavailable, polls=1)
     up = _drive_main(monkeypatch, tmp_path, [first], lambda _n: 0, polls=1, start=_START + 60)
-    again = _drive_main(monkeypatch, tmp_path, [second], _unavailable, polls=1, start=_START + 120)
+    again = _drive_main(monkeypatch, tmp_path, [second], _unavailable, polls=3,
+                        start=_START + 120)
 
     def alerts(out):
         return [t for t in out["telegram"] if "Import deferred" in t]
 
     assert len(alerts(down)) == 1
     assert alerts(up) == []
+    assert again["imports"] == [(_START + 240, second)]
     # Minutes later, well inside the hourly dedup window: a fresh alert.
     assert len(alerts(again)) == 1
 
