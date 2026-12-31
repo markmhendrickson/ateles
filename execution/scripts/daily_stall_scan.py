@@ -311,7 +311,7 @@ class NeotomaRead:
         for link_row in links:
             row = link_row if isinstance(link_row, dict) else {}
             ends = [row.get("source_entity_id"), row.get("target_entity_id")]
-            if row.get("relationship_type") != "FOLLOWS" or not all(isinstance(end, str) and end.strip() for end in ends):
+            if row.get("relationship_type") != "FOLLOWS" or not all(isinstance(end, str) and ENTITY_ID.fullmatch(end) for end in ends):
                 raise RuntimeError("Neotoma FOLLOWS link is unreadable")
             if ends[0] != ends[1]:
                 found.add(ends[1])
