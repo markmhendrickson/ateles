@@ -13,6 +13,7 @@ lookup occurs here. Paths named in the pull request body are NOT checked by this
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -196,19 +197,38 @@ def head_checks(repo: str, head: str) -> list[dict]:
     return checks
 
 
-def fetch_scan_refs(tree: Path, repo: str, number: int, base: str) -> tuple[str, str]:
+@contextmanager
+def fetch_scan_refs(tree: Path, repo: str, number: int, base: str):
+    """Fetch into an isolated bare repository that borrows only the tree's objects."""
     if not re.fullmatch(r"[A-Za-z0-9._/-]+", base):
         raise ValueError("base branch invalid")
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
         raise ValueError("repository name invalid")
-    remote = run(["git", "remote", "get-url", "origin"], cwd=tree).strip().removesuffix(".git")
+    if not tree.is_dir():
+        raise ValueError("scan tree missing")
+    remote_url = run(["git", "remote", "get-url", "origin"], cwd=tree).strip()
+    remote = remote_url.removesuffix(".git")
     if remote not in (f"https://github.com/{repo}", f"git@github.com:{repo}", f"ssh://git@github.com/{repo}"):
         raise ValueError("scan tree origin is not the configured repository on github.com")
+    try:
+        common_dir = Path(run(["git", "rev-parse", "--git-common-dir"], cwd=tree).strip())
+    except RuntimeError:
+        raise ValueError("scan tree object directory missing or unreadable") from None
+    if not common_dir.is_absolute():
+        common_dir = tree / common_dir
+    objects = (common_dir / "objects").resolve()
+    if not objects.is_dir():
+        raise ValueError("scan tree object directory missing")
     base_ref = f"refs/pre-panel/base/{number}"
     head_ref = f"refs/pre-panel/head/{number}"
-    run(["git", "fetch", "--quiet", "origin", f"refs/heads/{base}:{base_ref}",
-         f"refs/pull/{number}/head:{head_ref}", "--force"], cwd=tree)
-    return base_ref, head_ref
+    with tempfile.TemporaryDirectory(prefix="pre-panel-scan-") as scratch:
+        scan_repo = Path(scratch) / "repo.git"
+        run(["git", "init", "--bare", str(scan_repo)])
+        alternate = scan_repo / "objects" / "info" / "alternates"
+        alternate.write_text(f"{objects}\n")
+        run(["git", "fetch", "--quiet", "--no-write-fetch-head", "--force", remote_url,
+             f"refs/heads/{base}:{base_ref}", f"refs/pull/{number}/head:{head_ref}"], cwd=scan_repo)
+        yield scan_repo, base_ref, head_ref
 
 
 def scan_commits(tree: Path, base_ref: str, head_ref: str, head: str) -> bool:
@@ -269,11 +289,10 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         data["statusCheckRollup"] = None
         reasons.append(f"checks unreadable: {exc}")
-    base_ref = f"refs/pre-panel/base/{args.pr}"
     scan_result, scan_failed = False, False
     try:
-        base_ref, head_ref = fetch_scan_refs(args.scan_tree, args.repo, args.pr, base_name)
-        scan_result = scan_commits(args.scan_tree, base_ref, head_ref, head)
+        with fetch_scan_refs(args.scan_tree, args.repo, args.pr, base_name) as (scan_repo, base_ref, head_ref):
+            scan_result = scan_commits(scan_repo, base_ref, head_ref, head)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         scan_failed = True
         reasons.append(f"scan refused: {exc}")

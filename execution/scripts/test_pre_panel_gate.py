@@ -2,7 +2,11 @@
 
 import sys
 import json
+import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from threading import Barrier
 
 import pytest
 from pathlib import Path
@@ -64,6 +68,7 @@ def test_unreadable_changed_line_counts_refuse(field, bad):
 def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=HEAD + "\n",
             config="title = 'synthetic'\n", config_missing=False, scan_exit=0, seen=None, data=None):
     seen = seen if seen is not None else []
+    (tmp_path / "objects").mkdir(exist_ok=True)
 
     def fake_run(command, **kwargs):
         seen.append(command)
@@ -81,8 +86,13 @@ def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=H
             return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
         if command[:3] == ["git", "remote", "get-url"]:
             out = remote
+        elif command[:3] == ["git", "rev-parse", "--git-common-dir"]:
+            out = ".\n"
         elif command[:2] == ["git", "rev-parse"]:
             out = fetched
+        elif command[:3] == ["git", "init", "--bare"]:
+            (Path(command[3]) / "objects" / "info").mkdir(parents=True)
+            out = ""
         elif command[:2] == ["git", "merge-base"]:
             out = BASE + "\n"
         elif command[:2] == ["git", "show"]:
@@ -356,6 +366,164 @@ def test_a_scan_refusal_and_an_evaluation_failure_are_both_reported(tmp_path, ca
     out = capsys.readouterr().out
     assert "origin is not the configured repository" in out
     assert "counts unreadable" in out and "GATE PASS" not in out
+
+
+def _git(*args, cwd=None):
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def _local_scan(tmp_path, *, with_config=True):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    remote = tmp_path / "remote.git"
+    source = tmp_path / "source"
+    scan = tmp_path / "scan"
+    _git("init", "--bare", str(remote))
+    _git("init", str(source))
+    _git("config", "user.name", "Test", cwd=source)
+    _git("config", "user.email", "test@example.invalid", cwd=source)
+    if with_config:
+        (source / ".gitleaks.toml").write_text("title = 'synthetic'\n")
+    (source / "file.txt").write_text("base\n")
+    _git("add", ".", cwd=source)
+    _git("commit", "-m", "base", cwd=source)
+    _git("branch", "-M", "main", cwd=source)
+    base = _git("rev-parse", "HEAD", cwd=source)
+    _git("push", str(remote), "HEAD:refs/heads/main", cwd=source)
+    _git("symbolic-ref", "HEAD", "refs/heads/main", cwd=remote)
+    (source / "file.txt").write_text(f"head {tmp_path.name}\n")
+    _git("commit", "-am", "head", cwd=source)
+    head = _git("rev-parse", "HEAD", cwd=source)
+    _git("push", str(remote), "HEAD:refs/pull/4/head", cwd=source)
+    _git("clone", "--quiet", str(remote), str(scan))
+    return remote, source, scan, base, head
+
+
+def _scan_snapshot(scan):
+    git_dir = Path(_git("rev-parse", "--git-dir", cwd=scan))
+    if not git_dir.is_absolute():
+        git_dir = scan / git_dir
+    fetch_head = git_dir / "FETCH_HEAD"
+    refs = subprocess.check_output(
+        ["git", "for-each-ref", "--format=%(refname) %(objectname)"], cwd=scan)
+    return (refs,
+            fetch_head.read_bytes() if fetch_head.exists() else None,
+            (git_dir / "config").read_bytes(),
+            (scan / "file.txt").read_bytes())
+
+
+_SCAN_CONTEXT = ContextVar("local_scan_context")
+
+
+def _patch_local_gate(monkeypatch, recorded=None):
+    real_run = gate.run
+    real_tempdir = gate.tempfile.TemporaryDirectory
+
+    def local_run(command, **kwargs):
+        remote, _scan, _head, scan_fails, fetched_head, barrier = _SCAN_CONTEXT.get()
+        if command[:4] == ["git", "remote", "get-url", "origin"]:
+            return "https://github.com/owner/repo.git\n"
+        if command[:2] == ["git", "fetch"]:
+            command = [*command]
+            source = "https://github.com/owner/repo.git" if "https://github.com/owner/repo.git" in command else "origin"
+            command[command.index(source)] = remote.as_uri()
+            if fetched_head is not None:
+                _git("push", "--force", str(remote), f"{fetched_head}:refs/pull/4/head", cwd=_scan)
+        if command[0] == "gitleaks":
+            if barrier:
+                barrier.wait(timeout=10)
+            if scan_fails:
+                raise RuntimeError("gitleaks failed (exit 1)")
+            return ""
+        return real_run(command, **kwargs)
+
+    class RecordedDirectory:
+        def __init__(self, *args, **kwargs):
+            self.inner = real_tempdir(*args, **kwargs)
+
+        def __enter__(self):
+            path = self.inner.__enter__()
+            if recorded is not None:
+                recorded.append(Path(path))
+            return path
+
+        def __exit__(self, *args):
+            return self.inner.__exit__(*args)
+
+    monkeypatch.setattr(gate, "run", local_run)
+    monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", RecordedDirectory)
+    monkeypatch.setattr(gate, "gh_json", lambda command: (
+        {**pr(), "headRefOid": _SCAN_CONTEXT.get()[2]} if "body,additions" in command[-1]
+        else {"headRefOid": _SCAN_CONTEXT.get()[2]}))
+    monkeypatch.setattr(gate, "head_checks", lambda repo, sha: [check()])
+
+
+def _local_gate(remote, scan, head, *, scan_fails=False, fetched_head=None, barrier=None):
+    token = _SCAN_CONTEXT.set((remote, scan, head, scan_fails, fetched_head, barrier))
+    try:
+        return gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(scan),
+                          "--expected-head", head])
+    finally:
+        _SCAN_CONTEXT.reset(token)
+
+
+def test_local_scan_preserves_checkout_on_success(tmp_path, monkeypatch):
+    remote, _source, scan, _base, head = _local_scan(tmp_path)
+    before = _scan_snapshot(scan)
+    recorded = []
+    _patch_local_gate(monkeypatch, recorded)
+    assert _local_gate(remote, scan, head) == 0
+    assert _scan_snapshot(scan) == before
+    assert "refs/pre-panel/" not in _git("for-each-ref", "--format=%(refname)", cwd=scan)
+    assert recorded and all(not path.exists() for path in recorded)
+
+
+@pytest.mark.parametrize("failure", ["secret", "head_moved", "config_missing"])
+def test_local_scan_preserves_checkout_on_failure(tmp_path, monkeypatch, failure):
+    remote, source, scan, base, head = _local_scan(tmp_path, with_config=failure != "config_missing")
+    before = _scan_snapshot(scan)
+    recorded = []
+    fetched_head = base if failure == "head_moved" else None
+    _patch_local_gate(monkeypatch, recorded)
+    assert _local_gate(remote, scan, head, scan_fails=failure == "secret",
+                       fetched_head=fetched_head) == 1
+    assert _scan_snapshot(scan) == before
+    assert recorded and all(not path.exists() for path in recorded)
+
+
+def test_two_scans_of_same_number_do_not_share_writable_refs(tmp_path, monkeypatch):
+    first = _local_scan(tmp_path / "first")
+    remote, source, scan, _base, head = first
+    other_remote = tmp_path / "second.git"
+    _git("clone", "--bare", str(remote), str(other_remote))
+    (source / "file.txt").write_text("second head\n")
+    _git("commit", "-am", "second head", cwd=source)
+    other_head = _git("rev-parse", "HEAD", cwd=source)
+    _git("push", str(other_remote), "HEAD:refs/pull/4/head", cwd=source)
+    before = _scan_snapshot(scan)
+    barrier = Barrier(2)
+    _patch_local_gate(monkeypatch)
+    # Both scans use the same checkout and ref names; each sees a different remote head.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda item: _local_gate(item[0], item[2], item[4],
+                                                         barrier=barrier),
+                                (first, (other_remote, source, scan, _base, other_head))))
+    assert results == [0, 0]
+    assert head != other_head
+    assert _scan_snapshot(scan) == before
+
+
+@pytest.mark.parametrize("state", ["missing", "no_objects"])
+def test_missing_scan_checkout_or_objects_refuses_without_traceback(tmp_path, monkeypatch, capsys, state):
+    remote, _source, scan, _base, head = _local_scan(tmp_path)
+    if state == "missing":
+        shutil.rmtree(scan)
+    else:
+        shutil.rmtree(scan / ".git" / "objects")
+    _patch_local_gate(monkeypatch)
+    assert _local_gate(remote, scan, head) == 1
+    output = capsys.readouterr().out
+    expected = "scan tree missing" if state == "missing" else "scan tree object directory missing"
+    assert expected in output and "Traceback" not in output
 
 
 @pytest.mark.parametrize("args,reason", [
