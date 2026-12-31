@@ -13,16 +13,18 @@ A file is overwritten or deleted only if gws.ateles-installed holds the
 fingerprint of its present contents, because this script wrote them. Anything
 else under one of our names is someone else's: then nothing is changed. The one
 exception is npm's own link gws, which is kept as gws.ateles-original.
+
+A file is written under a temporary name and then moved into place. What a kill
+leaves under such a name is recognized by the next run and removed: the name holds
+a fingerprint that is in the record, or the file is the beginning of a record.
 """
 import argparse
 import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().with_name("gws_gate.py")
@@ -31,6 +33,7 @@ LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py", "gmail_call_check.py")
 ORIGINAL_NAME = "gws.ateles-original"
 RECORD_NAME = "gws.ateles-installed"
 RECORD_HEAD = "Written by execution/scripts/install_gws_gate.py. Fingerprints of the files that it put into this folder:"
+TEMPORARY = ".gws-gate-"  # followed by the fingerprint of what is being written, or by "record"
 PACKAGE = "@googleworkspace/cli"
 MARK = b"Installed in place of gws: asks whether a call may run"
 
@@ -53,13 +56,18 @@ def _is_original(path):
         return False
 
 
-def _fingerprint(path):
-    """Of a link the target, of a file the contents; None for anything else and for what cannot be read."""
+def _contents(path):
+    """Of a link its target as text, of a file its bytes; None for anything else and for what cannot be read."""
     try:
-        contents = b"link " + os.fsencode(os.readlink(path)) if path.is_symlink() else b"file " + path.read_bytes()
+        return os.readlink(path) if path.is_symlink() else path.read_bytes()
     except OSError:
         return None
-    return hashlib.sha256(contents).hexdigest()
+
+
+def _fingerprint(contents):
+    if contents is None:
+        return None
+    return hashlib.sha256(b"link " + os.fsencode(contents) if isinstance(contents, str) else b"file " + contents).hexdigest()
 
 
 def _record_text(known):
@@ -81,38 +89,31 @@ def _read_record(record):
     return known if whole else None
 
 
-def _write_record(record, known):
-    descriptor, temporary = tempfile.mkstemp(prefix=".gws-gate-", dir=str(record.parent))
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(_record_text(known))
-        os.replace(temporary, record)
-    finally:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
+def _is_begun_record(path):
+    """Whether this is what a kill leaves of a record that is being written: its first bytes, or all of them."""
+    contents = _contents(path)
+    head = RECORD_HEAD.encode() + b"\n"
+    return isinstance(contents, bytes) and (head.startswith(contents) or bool(re.fullmatch(
+        re.escape(head) + rb"([0-9a-f]{64}\n)*([0-9a-f]{0,64}|en|end|end [0-9a-f]{0,64}\n?)", contents)))
 
 
-def _copy_atomic(source, destination):
-    descriptor, temporary = tempfile.mkstemp(prefix=".gws-gate-", dir=str(destination.parent))
-    os.close(descriptor)
-    try:
-        if source.is_symlink():
-            os.unlink(temporary)
-            os.symlink(os.readlink(source), temporary)
-        else:
-            shutil.copyfile(source, temporary)
-            os.chmod(temporary, 0o755)
-        os.replace(temporary, destination)
-    finally:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
+def _leftovers(folder, known):
+    """What a killed run left under a temporary name of ours."""
+    begun = folder / (TEMPORARY + "record")
+    return [begun] * _is_begun_record(begun) + [
+        path for path in (folder / (TEMPORARY + mark) for mark in sorted(known)) if path.is_symlink() or path.is_file()]
 
 
-def _is_current(source, destination):
-    try:
-        return not destination.is_symlink() and destination.read_bytes() == source.read_bytes()
-    except OSError:
-        return False
+def _write(destination, contents, mark, mode=0o755):
+    """Put this text as a link, or these bytes as a file, into place in one step. Whoever calls removes what a failure leaves."""
+    temporary = destination.with_name(TEMPORARY + mark)
+    if isinstance(contents, str):
+        os.symlink(contents, temporary)
+    else:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(contents)
+        os.chmod(temporary, mode)
+    os.replace(temporary, destination)
 
 
 def _version(program):
@@ -138,9 +139,22 @@ def _put_back(installed, original, copies, record, known):
     if not _is_original(installed):  # else the launcher never got there, and there may be no kept original yet
         os.replace(original, installed)
     for path in [original] + [destination for _, destination in copies[:-1]]:
-        if _fingerprint(path) in known:
+        if _fingerprint(_contents(path)) in known:
             path.unlink()
+    for path in _leftovers(installed.parent, known):
+        path.unlink()
     record.unlink(missing_ok=True)
+
+
+def _stopped_on_the_way_back(*where):
+    """Bring the folder back to the original gws alone. Returns None, or what to say if that did not work to the end."""
+    try:
+        _put_back(*where)
+    except (OSError, KeyboardInterrupt) as exc:
+        return (f"Putting the original gws back stopped half way ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards "
+                "Gmail calls now. Repair the cause, then run this script again: with --uninstall to finish putting the original back, or "
+                "without it to install the launcher. After that, --check says whether the launcher is in place.")
+    return None
 
 
 def _fail(message):
@@ -160,7 +174,8 @@ def main(argv=None):
     if not options.dir.is_absolute() or not os.path.lexists(installed):
         return _fail(f"{options.dir} is not the full path of a folder that holds gws. Nothing was changed.")
     # The launcher comes last: until it is in place, the command starts what it started before.
-    copies = [(LIBRARY / name, installed.with_name(name)) for name in LIBRARY_NAMES] + [(SOURCE, installed)]
+    sources = [LIBRARY / name for name in LIBRARY_NAMES] + [SOURCE]
+    copies = [(_contents(path), installed.with_name(path.name)) for path in sources[:-1]] + [(_contents(SOURCE), installed)]
     present = _is_launcher(installed)
     program = original if present else installed
     if not _is_original(program):
@@ -168,43 +183,59 @@ def main(argv=None):
                       "then run this script again." if present else f"{installed} is not the gws program that npm installs.")
                      + " Nothing was changed.")
     record = installed.with_name(RECORD_NAME)
-    if not present and (options.check or (options.uninstall and not os.path.lexists(record))):
+    begun = installed.with_name(TEMPORARY + "record")
+    if not present and (options.check or (options.uninstall and not os.path.lexists(record) and not os.path.lexists(begun))):
         return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed.")
     known = _read_record(record)
     ours = [original] + [destination for _, destination in (copies if present else copies[:-1])]
-    foreign = [path.name for path in ours if os.path.lexists(path) and _fingerprint(path) not in (known or ())]
+    foreign = [path.name for path in ours if os.path.lexists(path) and _fingerprint(_contents(path)) not in (known or ())]
+    wanted = {_fingerprint(contents) for contents in [_contents(program), *(contents for contents, _ in copies)] if contents is not None}
+    leftovers = _leftovers(options.dir, known or ())
+    foreign += [path.name for path in [begun] + [begun.with_name(f"{TEMPORARY}{mark}") for mark in wanted]
+                if os.path.lexists(path) and path not in leftovers]
     if known is None:
         foreign.append(RECORD_NAME)
     if foreign:
         return _fail(f"{options.dir} holds {' and '.join(foreign)}, but not as this script wrote it: put there or changed by someone else. "
                      "Move it away first; if it is gws itself, then install gws again with npm. Nothing was changed.")
     if options.uninstall:
-        _put_back(installed, original, copies, record, known)
+        stopped = _stopped_on_the_way_back(installed, original, copies, record, known)
+        if stopped:
+            return _fail(stopped)
         print(f"The original gws is back at {installed}.")
         return 0
     answer = _version(program)
     if answer is None:
         return _fail(f"The original gws at {program} does not answer to --version. Repair it first. Nothing was changed.")
-    if options.check:
-        outdated = [destination.name for source, destination in copies if not _is_current(source, destination)]
-        problem = f"it is not the one of this checkout ({', '.join(outdated)})" if outdated else _problem(installed, answer)
-        if problem:
-            return _fail(f"The launcher at {installed} is not in order: {problem}. Run this script without --check.")
+    outdated = [destination.name for contents, destination in copies if contents is None or _contents(destination) != contents]
+    behind = ", ".join(path.name for path in leftovers)
+    problem = (f"it is not the one of this checkout ({', '.join(outdated)})" if outdated
+               else f"a run that was stopped left {behind} behind" if leftovers else _problem(installed, answer))
+    if options.check and problem:
+        return _fail(f"The launcher at {installed} is not in order: {problem}. Run this script without --check.")
+    if not problem:
         print(f"The launcher of this checkout is installed at {installed} and works.")
         return 0
+    missing = [str(path) for path, (contents, _) in zip(sources, copies) if contents is None]
+    if missing:
+        return _fail(f"This checkout is not complete: {' and '.join(missing)} cannot be read. Nothing was changed.")
+    known |= wanted
     try:
+        for path in leftovers:
+            path.unlink()
         # Recorded before they are written: a stop at any point leaves only files that are known as ours.
-        known |= {_fingerprint(source) for source, _ in copies} | {_fingerprint(program)}
-        _write_record(record, known)
+        _write(record, _record_text(known), "record", 0o600)
         if not present:
-            _copy_atomic(installed, original)
-        for source, destination in copies:
-            _copy_atomic(source, destination)
+            _write(original, _contents(installed), _fingerprint(_contents(installed)))
+        for contents, destination in copies:
+            _write(destination, contents, _fingerprint(contents))
         problem = _problem(installed, answer)
     except (OSError, KeyboardInterrupt) as exc:
         problem = f"the installation stopped ({type(exc).__name__}: {exc})"
     if problem:
-        _put_back(installed, original, copies, record, known)
+        stopped = _stopped_on_the_way_back(installed, original, copies, record, known)
+        if stopped:
+            return _fail(f"The launcher was not installed: {problem}. {stopped}")
         state = "is back and works" if _version(installed) == answer else "is back but does not answer: install gws again with npm"
         return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.")
     print(f"The launcher of this checkout is installed at {installed} and works.")
@@ -215,5 +246,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except OSError as exc:
-        print(f"The launcher could not be installed, checked or removed: {exc}", file=sys.stderr)
+        print(f"This script stopped ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards Gmail calls now: "
+              "run it again with --check.", file=sys.stderr)
         sys.exit(1)

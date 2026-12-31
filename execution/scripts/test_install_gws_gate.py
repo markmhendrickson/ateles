@@ -83,10 +83,13 @@ def test_installer_never_searches_for_gws(plain, tmp_path):
 def test_install_check_and_uninstall(plain):
     assert plain.install("--check").returncode == 1
     assert plain.install("--uninstall").returncode == 1
-    for _ in range(2):  # a second run changes nothing
+    seen = []
+    for _ in range(2):  # a second run writes nothing: every file is still the same one
         assert plain.install().returncode == 0
+        seen.append({path.name: (path.lstat().st_ino, path.lstat().st_mtime_ns, path.lstat().st_ctime_ns) for path in plain.bin.iterdir()})
         assert plain.install("--check").returncode == 0
         assert plain.names() == FILES
+    assert seen[0] == seen[1]
     plain.call()
     assert plain.names() == FILES, "a call leaves nothing beside the programs"
     assert plain.install("--uninstall").returncode == 0
@@ -109,6 +112,17 @@ def test_a_newer_version_is_noticed_and_installed(gate, tmp_path, name):
     assert gate.install("--check", installer=installer).returncode == 0
     assert (gate.bin / installed).read_text().endswith("# newer\n")
     assert gate.call(["drive"]).returncode == 0
+
+
+def _newer(installer, patch, tmp_path):
+    """Let the installer work from a newer checkout, in which every file has changed."""
+    folder = tmp_path / "all newer"
+    if not folder.exists():
+        _checkout(folder)
+        for path in [*(folder / "lib").iterdir(), folder / "execution/scripts/gws_gate.py"]:
+            path.write_text(path.read_text() + "# newer\n")
+    patch.setattr(installer, "SOURCE", folder / "execution/scripts/gws_gate.py")
+    patch.setattr(installer, "LIBRARY", folder / "lib")
 
 
 def _original_is_back(setup, code, error):
@@ -134,9 +148,10 @@ def test_launcher_that_does_not_work_is_taken_out_again(plain, tmp_path, update,
 
 
 @pytest.mark.parametrize("update", [False, True])
-def test_launcher_that_is_not_executable_is_taken_out_again(plain, installer, monkeypatch, capsys, update):
+def test_launcher_that_is_not_executable_is_taken_out_again(plain, installer, tmp_path, monkeypatch, capsys, update):
     if update:
         assert plain.install().returncode == 0
+        _newer(installer, monkeypatch, tmp_path)
     monkeypatch.setattr(installer.os, "chmod", lambda *_args: None)
     code = installer.run()
     monkeypatch.undo()
@@ -145,22 +160,115 @@ def test_launcher_that_is_not_executable_is_taken_out_again(plain, installer, mo
     _original_is_back(plain, code, error)
 
 
+class HalfWritten:
+    """A file that stops after half of what is written to it."""
+
+    def __init__(self, stream, stop):
+        self.stream, self.stop = stream, stop
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_error):
+        self.stream.close()
+
+    def write(self, contents):
+        self.stream.write(contents[:len(contents) // 2])
+        self.stream.flush()
+        self.stop()
+
+
+def _stop_at(patch, installer, step, stop):
+    """Stop once: before this step of the installer, or half way through it where the step writes. Returns the steps taken."""
+    taken = []
+
+    def stopping(name, real):
+        def run(*args, **kwargs):
+            if name == "open" and args[0] == os.devnull:  # for a program that is started; no step of the installer
+                return real(*args, **kwargs)
+            taken.append(name)
+            if len(taken) - 1 != step:
+                return real(*args, **kwargs)
+            return HalfWritten(real(*args, **kwargs), stop) if name == "fdopen" else stop()
+        return run
+
+    for name in ("open", "fdopen", "chmod", "symlink", "replace"):
+        patch.setattr(installer.os, name, stopping(name, getattr(os, name)))
+    patch.setattr(installer, "_version", lambda _program: b"gws 1.2.3\n")  # quicker; other tests start the real files
+    return taken
+
+
+WRITTEN = ["open", "fdopen", "chmod", "replace"]  # the record first, then the link to the original, then four files
+
+
+def _steps(update):
+    return WRITTEN * 5 if update else [*WRITTEN, "symlink", "replace", *WRITTEN * 4]
+
+
 @pytest.mark.parametrize("stop", [OSError("disk full"), KeyboardInterrupt()], ids=["error", "interrupt"])
-@pytest.mark.parametrize("update, step", [*((False, step) for step in range(5)), *((True, step) for step in range(4))])
-def test_installation_that_stops_half_way_leaves_the_original(plain, installer, monkeypatch, capsys, update, step, stop):
+@pytest.mark.parametrize("update", [False, True])
+def test_installation_that_stops_anywhere_leaves_the_original(plain, installer, tmp_path, capsys, update, stop):
+    def stopped():
+        raise stop
+
+    npm, steps = _state(plain.bin), _steps(update)
+    for step in range(len(steps) + 1):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(installer, "_version", lambda _program: b"gws 1.2.3\n")
+            if update:
+                assert installer.run() == 0
+                _newer(installer, patch, tmp_path)
+            capsys.readouterr()
+            taken = _stop_at(patch, installer, step, stopped)
+            code, error = installer.run(), capsys.readouterr().err
+        if step == len(steps):
+            assert (code, taken) == (0, steps), "every step was stopped once"
+        else:
+            assert code == 1 and "was not installed" in error and "is back and works" in error and type(stop).__name__ in error
+            assert _state(plain.bin) == npm, (step, steps[step])
+
+
+@pytest.mark.parametrize("stop", [OSError("disk full"), KeyboardInterrupt()], ids=["error", "interrupt"])
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize("name", ["gws", "gmail_calls.py", "gws.ateles-installed"])
+def test_a_way_back_that_fails_too_is_said_with_what_to_do(plain, installer, tmp_path, monkeypatch, capsys, update, name, stop):
+    """The launcher is in place, does not work, and then the folder cannot be brought back."""
     if update:
         assert plain.install().returncode == 0
-    copy, done = installer._copy_atomic, []
+        _newer(installer, monkeypatch, tmp_path)
 
-    def copy_until(source, destination):
-        if len(done) == step:
+    replace, unlink = os.replace, Path.unlink
+
+    def failing_replace(source, destination):
+        if (Path(source).name, Path(destination).name) == ("gws.ateles-original", name):
             raise stop
-        done.append(destination)
-        copy(source, destination)
+        replace(source, destination)
 
-    monkeypatch.setattr(installer, "_copy_atomic", copy_until)
-    _original_is_back(plain, installer.run(), capsys.readouterr().err)
-    assert len(done) == step
+    def failing_unlink(path, **kwargs):
+        if path.name == name:
+            raise stop
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(installer, "_problem", lambda *_args: "it does not work")
+    monkeypatch.setattr(installer.os, "replace", failing_replace)
+    monkeypatch.setattr(installer.Path, "unlink", failing_unlink)
+    assert installer.run() == 1
+    monkeypatch.undo()
+    error = capsys.readouterr().err
+    assert "was not installed: it does not work" in error
+    _says_what_is_unknown(error, stop)
+    assert plain.install("--uninstall").returncode == 0 and plain.names() == {"gws"}, "the way out that the message names"
+    assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
+
+
+def test_any_other_stop_says_that_the_state_is_unknown(plain):
+    """Here the output is closed, after everything is in place."""
+    result = subprocess.run([sys.executable, "-c", "import os, runpy, sys; os.close(1); sys.stdout = open(os.open(os.devnull, os.O_RDONLY), 'w', buffering=1); "
+                             "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')", str(INSTALLER), "--dir", str(plain.bin)],
+                            env=plain.env, stderr=subprocess.PIPE, text=True)
+    assert result.returncode != 0 and "This script stopped (" in result.stderr
+    assert "It is unknown whether a launcher guards Gmail calls now: run it again with --check" in result.stderr
+    assert plain.install("--check").returncode == 0
 
 
 def test_original_that_does_not_answer_after_the_way_back_is_said(plain, installer, monkeypatch, capsys):
@@ -351,56 +459,158 @@ def test_uninstall_after_an_npm_update_removes_what_is_left(gate):
     assert gate.names() == {"gws"} and (gate.bin / "gws").resolve() == gate.real.resolve()
 
 
+def _says_what_is_unknown(error, stop):
+    assert "stopped half way" in error and type(stop).__name__ in error and "It is unknown whether a launcher guards Gmail calls now" in error
+    assert "run this script again: with --uninstall" in error and "--check says" in error and "is back and works" not in error
+
+
+@pytest.mark.parametrize("stop", [OSError("disk full"), KeyboardInterrupt()], ids=["error", "interrupt"])
 @pytest.mark.parametrize("step", range(5))
-def test_uninstall_that_stops_half_way_can_be_run_again(gate, installer, monkeypatch, step):
+def test_uninstall_that_stops_half_way_can_be_run_again(gate, installer, monkeypatch, capsys, step, stop):
     """One replacement and four deletions, stopped before each."""
     done = []
 
     def stopping(real):
         def run(*args, **kwargs):
             if len(done) == step:
-                raise KeyboardInterrupt
+                raise stop
             done.append(args)
             return real(*args, **kwargs)
         return run
 
     monkeypatch.setattr(installer.os, "replace", stopping(os.replace))
     monkeypatch.setattr(installer.Path, "unlink", stopping(Path.unlink))
-    with pytest.raises(KeyboardInterrupt):
-        installer.run("--uninstall")
+    assert installer.run("--uninstall") == 1
     monkeypatch.undo()
+    said = capsys.readouterr()
+    _says_what_is_unknown(said.err, stop)
+    assert not said.out
     assert gate.call(["drive"]).returncode == 0, "gws works at every point"
     assert gate.install("--uninstall").returncode == 0
     assert gate.names() == {"gws"} and (gate.bin / "gws").resolve() == gate.real.resolve()
     assert gate.install().returncode == 0 and gate.install("--check").returncode == 0
 
 
+@pytest.mark.parametrize("again", [[], ["--uninstall"]], ids=["again", "uninstall"])
 @pytest.mark.parametrize("update", [False, True])
-def test_killed_installation_can_be_run_again_or_removed(plain, installer, tmp_path, monkeypatch, update):
-    """A kill gives no chance to put anything back: whatever is there must be known as ours."""
-    for again in ([], ["--uninstall"]):
-        for step in range(6 - update):
-            if update:
-                assert plain.install().returncode == 0
-            writes, done = (installer._write_record, installer._copy_atomic), []
-
-            def stopping(real):
-                def run(*args):
-                    if len(done) == step:
-                        raise SystemExit("killed")
-                    done.append(args)
-                    real(*args)
-                return run
-
-            newer = _checkout(tmp_path / f"newer{len(again)}{step}", "gws_gate.py", "# newer\n")
-            with monkeypatch.context() as patch, pytest.raises(SystemExit):
-                patch.setattr(installer, "SOURCE", newer.with_name("gws_gate.py"))
-                patch.setattr(installer, "_write_record", stopping(writes[0]))
-                patch.setattr(installer, "_copy_atomic", stopping(writes[1]))
+def test_killed_installation_can_be_run_again_or_removed(plain, installer, tmp_path, monkeypatch, update, again):
+    """A kill gives no chance to clean up: the next run must know whatever is there, also a file that is only half written."""
+    monkeypatch.setattr(installer, "_version", lambda _program: b"gws 1.2.3\n")
+    npm, left = _state(plain.bin), 0
+    gws, original = plain.bin / "gws", plain.bin / "gws.ateles-original"
+    for step in range(len(_steps(update))):
+        if update:
+            assert installer.run() == 0
+        child = os.fork()
+        if not child:
+            try:
+                patch = pytest.MonkeyPatch()
+                if update:
+                    _newer(installer, patch, tmp_path)
+                _stop_at(patch, installer, step, lambda: os._exit(9))
                 installer.run()
-            assert plain.call(["drive"]).returncode == 0
-            result = plain.install(*again)
-            assert result.returncode == 0 or (again and plain.names() == {"gws"})
-            assert plain.names() == ({"gws"} if again else FILES)
-            if not again:
-                assert plain.install("--uninstall").returncode == 0
+            finally:
+                os._exit(1)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+        assert gws.resolve() == plain.real.resolve() or (
+            os.access(gws, os.X_OK) and original.resolve() == plain.real.resolve()), "gws works at every point"
+        before = _state(plain.bin)
+        if any(name.startswith(".gws-gate-") for name in before):
+            left += 1
+            assert installer.run("--check") == 1 and _state(plain.bin) == before
+        assert installer.run(*again) == (1 if again and before == npm else 0), (step, before.keys())
+        assert plain.names() == ({"gws"} if again else FILES)
+        if not again:
+            assert installer.run("--check") == 0 and installer.run("--uninstall") == 0
+        assert _state(plain.bin) == npm
+    assert left == sum(name in ("fdopen", "chmod", "replace") for name in _steps(update))
+
+
+HEAD = "Written by execution/scripts/install_gws_gate.py. Fingerprints of the files that it put into this folder:\n"
+
+
+@pytest.mark.parametrize("text, ours", [
+    ("", True), (HEAD[:9], True), (HEAD, True), (HEAD + HEX[:5], True), (f"{HEAD}{HEX}\n{HEX}\ne", True), (f"{HEAD}{HEX}\nend", True),
+    (f"{HEAD}{HEX}\nend {HEX[:7]}", True), (f"{HEAD}{HEX}\nend {HEX}\n", True),
+    ("theirs", False), (HEAD + "theirs", False), (f"{HEAD}{HEX}\nend {HEX}\ntheirs", False), (f"{HEAD}{HEX}{HEX}", False), (HEAD[1:], False)])
+def test_a_begun_record_is_removed_and_anything_else_under_its_name_is_not_touched(plain, text, ours):
+    left = plain.bin / ".gws-gate-record"
+    for args in (["--uninstall"], []):
+        left.write_text(text)
+        result = plain.install(*args)
+        assert (result.returncode == 0) is ours and left.exists() is not ours
+        if ours:
+            assert plain.names() == ({"gws"} if args else FILES)
+        else:
+            assert left.name in result.stderr and "Nothing was changed" in result.stderr
+            assert plain.names() == {"gws", left.name} and left.read_text() == text
+    for kind in ("folder", "dead link"):
+        if left.exists():
+            left.unlink()
+        _put(left, kind, plain.bin)
+        result = plain.install()
+        assert result.returncode == 1 and left.name in result.stderr and "Nothing was changed" in result.stderr
+        left.rmdir() if kind == "folder" else left.unlink()
+
+
+def test_a_temporary_file_counts_as_ours_only_with_a_recorded_name(plain, installer):
+    marks = [installer._fingerprint(path.read_bytes()) for path in [installer.SOURCE, *(installer.LIBRARY / name for name in installer.LIBRARY_NAMES)]]
+    (plain.bin / f".gws-gate-{HEX}").write_text("theirs")  # a name that no record holds and no run uses
+    for mark in marks:  # a name that the installer is about to use, but nothing records it yet
+        (plain.bin / f".gws-gate-{mark}").write_text("theirs")
+        before = _state(plain.bin)
+        result = plain.install()
+        assert result.returncode == 1 and mark in result.stderr and "Nothing was changed" in result.stderr
+        assert _state(plain.bin) == before
+        (plain.bin / f".gws-gate-{mark}").unlink()
+    assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
+    recorded = plain.bin / f".gws-gate-{marks[0]}"
+    recorded.mkdir()
+    for args in ([], ["--uninstall"], ["--check"]):
+        result = plain.install(*args)
+        assert result.returncode == 1 and recorded.name in result.stderr and "Nothing was changed" in result.stderr
+    recorded.rmdir()
+    recorded.write_text("theirs")  # one that appears after the check is not overwritten either
+    with pytest.raises(FileExistsError):
+        installer._write(plain.bin / "new", b"ours", marks[0])
+    assert recorded.read_text() == "theirs" and not (plain.bin / "new").exists()
+    recorded.unlink()
+    for leave in (lambda: recorded.write_text("half"), lambda: recorded.symlink_to("a target that is gone")):
+        leave()
+        assert f"stopped left {recorded.name} behind" in plain.install("--check").stderr
+        assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
+    assert plain.install("--uninstall").returncode == 0 and plain.names() == {"gws", f".gws-gate-{HEX}"}
+
+
+@pytest.mark.parametrize("name", ["gws_gate.py", "gmail_calls.py", "gmail_approval.py", "gmail_call_check.py"])
+@pytest.mark.parametrize("update", [False, True])
+def test_a_checkout_without_one_of_the_files_changes_nothing(plain, tmp_path, name, update):
+    if update:
+        assert plain.install().returncode == 0
+    installer = _checkout(tmp_path / "part", "gmail_calls.py", "# newer\n")
+    next((tmp_path / "part").rglob(name)).unlink()
+    before = _state(plain.bin)
+    result = plain.install(installer=installer)
+    assert result.returncode == 1 and name in result.stderr and "Nothing was changed" in result.stderr
+    assert "not complete" in result.stderr and "Traceback" not in result.stderr
+    assert _state(plain.bin) == before
+    if update:
+        if name != "gws_gate.py":
+            (plain.bin / name).unlink()  # nothing to compare: missing here and there
+        assert plain.install("--check", installer=installer).returncode == 1
+        assert plain.install(installer=installer).returncode == 1
+        assert plain.install("--uninstall", installer=installer).returncode == 0 and plain.names() == {"gws"}
+
+
+@pytest.mark.parametrize("contents", [b"\xff\xfe", (HEAD + "\u00e9\n").encode(), b"\x00"])
+@pytest.mark.parametrize("fresh", [False, True])
+def test_a_record_that_is_no_plain_text_is_refused_by_name(gate, contents, fresh):
+    if fresh:
+        assert gate.install("--uninstall").returncode == 0
+    (gate.bin / "gws.ateles-installed").write_bytes(contents)
+    before = _state(gate.bin)
+    for args in ([], ["--uninstall"]):
+        result = gate.install(*args)
+        assert result.returncode == 1 and "gws.ateles-installed" in result.stderr and "Nothing was changed" in result.stderr
+        assert "Traceback" not in result.stderr
+    assert _state(gate.bin) == before
