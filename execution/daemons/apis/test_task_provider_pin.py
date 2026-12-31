@@ -273,7 +273,29 @@ def test_unnamed_fly_job_with_no_configured_provider_never_tries_claude(
     assert not result.ok and seen["attempts"] == []
     assert "codex" in result.error and "cursor" in result.error
     assert "headroom" in result.error
-    assert "task can name Claude with a reason" in result.error
+    assert "harness-provider:claude" in result.error
+    assert "claude-reason:<text>" in result.error
+
+
+def test_configured_claude_stays_local_or_requires_a_fly_task_pin(
+        router, monkeypatch):
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "claude,codex,cursor")
+    monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
+    monkeypatch.setenv("APIS_HARNESS_HEADROOM", '{"codex": 0.0, "cursor": 0.0}')
+    run, seen = router
+
+    assert run(runner="local").ok
+    assert seen["attempts"] == ["claude"]
+    seen["attempts"].clear()
+
+    result = run(runner="fly")
+    assert not result.ok and seen["attempts"] == []
+    assert "no subscription-backed harness provider" in result.error
+    assert "harness-provider:claude" in result.error
+    assert "claude-reason:<text>" in result.error
+
+    assert run(required_provider="claude", runner="fly").ok
+    assert seen["attempts"] == ["claude"]
 
 
 def test_named_fly_provider_stays_pinned_when_claude_is_fly_only(router, monkeypatch):

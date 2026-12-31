@@ -199,7 +199,10 @@ def test_run_skill_sends_a_gated_provider_to_fly_and_reports_the_exemption(monke
     calls = _stub_attempts(monkeypatch, on_fly=True)
     _reading(provider, "over-ceiling")
     result = asyncio.run(skill_runner.run_skill("lanius", "task", role="lanius",
-                                                provider=provider, runner="fly"))  # fmt: skip
+                                                provider=provider, runner="fly",
+                                                required_provider=(
+                                                    "claude" if provider == "claude" else None
+                                                )))  # fmt: skip
     assert result.ok and [c[0] for c in calls] == [provider]
     assert calls[0][1]["local_fallback_check"] is not None  # a fallback re-checks
     assert "usage gate paced" in result.usage_gate_exempted
@@ -235,7 +238,8 @@ def test_a_pinned_fly_only_provider_falling_back_to_the_mac_is_refused_there(
     hr.record_usage("claude", [{"name": "weekly_all", "used_percent": 1.0,
                                 "resets_at": hr._iso_from_wall(time.time() + 86400)}])
     result = asyncio.run(skill_runner.run_skill("lanius", "task", role="lanius",
-                                                provider="claude", runner="fly"))  # fmt: skip
+                                                provider="claude", runner="fly",
+                                                required_provider="claude"))  # fmt: skip
     assert result.ok and [c[0] for c in calls] == ["claude"]
     reason = calls[0][1]["local_fallback_check"]("claude")
     assert reason and "not enabled for local dispatch" in reason

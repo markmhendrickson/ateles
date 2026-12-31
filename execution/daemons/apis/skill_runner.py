@@ -5285,9 +5285,10 @@ def _fly_routing(
     otherwise. If the Fly path then falls back to the Mac, the local gate is
     applied again before anything runs (``_local_fallback_refusal``).
 
-    ``fly_extra``: providers selectable ONLY for a Fly-bound dispatch. Cloud
-    jobs use Claude only when a task names it with a reason; the Fly login
-    machine must also be configured. The local candidate list is unchanged.
+    ``fly_extra``: providers selectable ONLY for a Fly-bound dispatch. A task
+    pin's Claude reason is validated before ``required_provider`` reaches this
+    router. The Fly login machine must also be configured. The local candidate
+    list is unchanged.
     """
     if not fly_runner.wants_fly(runner, action_class):
         return frozenset(), ()
@@ -5750,7 +5751,12 @@ async def run_skill(
         fly_bound=fly_bound,
         fly_extra=fly_extra,
         single_provider=bool(fly_delivery and "pr_number" in fly_delivery),
-        exclude_providers=tuple(exclude_providers),
+        # A configured Claude and a Fly-only Claude enter through different
+        # lists. Neither is an automatic cloud candidate. The task pin reader
+        # validates the reason before it passes required_provider="claude".
+        exclude_providers=tuple(exclude_providers) + (
+            ("claude",) if fly_bound and required_provider != "claude" else ()
+        ),
         model_fallback=True,
     )
     if result.local_launch_refused:
@@ -6125,9 +6131,9 @@ async def _run_provider_attempts(
         scope = {provider: binaries.get(provider)} if provider else binaries
         windows = cooled_until_all(scope)
         claude_opt_in = (
-            "; a cloud task can name Claude with a reason"
+            "; to opt in to Claude, add harness-provider:claude and "
+            "claude-reason:<text> to the task's tags before dispatch"
             if fly_bound and provider is None
-            and "claude" not in configured_providers()
             and "claude" in fly_runner.FlyConfig.from_env().login_machines
             else ""
         )

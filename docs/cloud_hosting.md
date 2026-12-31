@@ -5,8 +5,9 @@ while keeping policy, provider selection and orchestration on its dispatcher
 host. Moving a CLI job does not move the daemon fleet or make the dispatcher
 independent of its current host.
 
-Cloud jobs use Claude only when a task names it with a reason. An unnamed job
-uses the configured providers; if none is eligible, dispatch reports why.
+Fly task dispatches use Claude only with a Claude task pin. The task pin reader
+requires a reason tag before passing that pin to the router. An unnamed Fly job
+uses the other configured providers; if none is eligible, dispatch reports why.
 
 The earlier VM + Tailscale recommendation and GitHub Actions routing for
 Bucket C are superseded. The historical Bucket-A container utilities remain
@@ -149,8 +150,13 @@ gates are unchanged, and changing the tags of a held task still requires fresh
 approval. Tags are read from the task only on this path: `dispatch_role.py`
 takes `--provider`, and the issue and pull-request pipelines ignore task tags.
 
-An unjustified Claude pin is ignored; the task is selected by the configured
-provider rotation (which may still include Claude).
+To opt a Fly task into Claude, add `harness-provider:claude` and exactly one
+`claude-reason:<text>` to that task's `tags` before dispatch. The task pin
+reader validates the reason when filing or dispatching the task; the lower-level
+router receives only the resulting required provider, not the reason text.
+An unjustified Claude pin is ignored. For a Fly-bound dispatch, Claude is not
+an automatic candidate even when the configured provider rotation includes it.
+Local dispatch keeps its configured provider rotation.
 
 ## Planning another login machine
 
