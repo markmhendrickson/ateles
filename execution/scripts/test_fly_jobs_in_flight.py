@@ -114,7 +114,6 @@ def test_unreadable_or_invalid_reservation_map_is_unknown(tmp_path, content):
 
 
 @pytest.mark.parametrize("incomplete", [
-    {"queue_waiters": None},
     {"queue_waiters": []},
     {"owners": None},
     {"owners": []},
@@ -139,6 +138,16 @@ def test_incomplete_ledger_defers_redeploy(tmp_path, incomplete):
     assert "DEFERRED: Fly queue state unknown" in redeploy.stdout
     assert "merge --ff-only" not in calls
     assert "kickstart" not in calls
+
+
+def test_ledger_without_queue_waiters_is_an_idle_ledger(tmp_path):
+    """The runner omits an empty waiter map when it writes the ledger."""
+    ledger = tmp_path / "l.json"
+    ledger.write_text(json.dumps({"in_flight": {}, "owners": {}}))
+    assert helper.count_in_flight(ledger, time.time()) == 0
+    result, calls = _run_redeploy(tmp_path, ledger)
+    assert "DEFERRED" not in result.stdout
+    assert "git merge --ff-only origin/main" in calls
 
 
 def test_complete_empty_ledger_allows_redeploy(tmp_path):
