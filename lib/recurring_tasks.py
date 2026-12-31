@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 from lib.daemon_runtime.task_lifecycle import is_backlog, is_terminal
 
@@ -46,13 +46,13 @@ def day(value: object) -> date | None:
 
 def _task(row: object) -> RecurringTask:
     """The task in one row, or an error when a field that every recurring task has is missing."""
-    fields = row.get("snapshot") if isinstance(row, dict) else None
+    if not isinstance(row, dict) or not isinstance(row.get("entity_id"), str) or not _ID.fullmatch(row["entity_id"]):
+        raise IncompleteRead("Neotoma returned a recurring task without a usable id")
+    fields = row.get("snapshot")
     if not isinstance(fields, dict):
-        raise IncompleteRead("Neotoma returned a recurring task without its fields")
+        raise IncompleteRead(f"Neotoma returned a recurring task without its fields: {row['entity_id']}")
     if isinstance(fields.get("snapshot"), dict):
         fields = fields["snapshot"]
-    if not isinstance(row.get("entity_id"), str) or not _ID.fullmatch(row["entity_id"]):
-        raise IncompleteRead("Neotoma returned a recurring task without a usable id")
     if not all(isinstance(fields.get(name), str) and fields[name].strip() for name in ("title", "status", "recurrence")):
         raise IncompleteRead(f"Neotoma returned a damaged recurring task: {row['entity_id']}")
     # A field that the task type does not declare comes beside the others.
@@ -67,19 +67,23 @@ def recurring_tasks(ask: Callable[..., object]) -> list[RecurringTask]:
     One question: a filtered list has no cursor, and reading it in parts can lose
     a task when another session writes in between.
     """
-    answer = ask("POST", "/entities/query", {
-        "entity_type": "task",
-        "snapshot_filters": {"recurrence": {"op": "gt", "value": ""}},
-        "include_snapshots": True,
-        "limit": MOST,
-    })
+    try:
+        answer = ask("POST", "/entities/query", {
+            "entity_type": "task",
+            "snapshot_filters": {"recurrence": {"op": "gt", "value": ""}},
+            "include_snapshots": True,
+            "limit": MOST,
+        })
+    except Exception as exc:  # noqa: BLE001 - its text can hold what Neotoma answered, so only its kind is told
+        raise IncompleteRead(f"Neotoma could not be asked for the recurring tasks: {type(exc).__name__}") from None
     rows = answer.get("entities") if isinstance(answer, dict) and "error" not in answer else None
     # The type counts too: in Python, true is equal to 1.
     if not isinstance(rows, list) or type(answer.get("total")) is not int or answer["total"] != len(rows):
         raise IncompleteRead("Neotoma did not return the complete list of recurring tasks")
     tasks = [_task(row) for row in rows]
-    if len({task.id for task in tasks}) != len(tasks):
-        raise IncompleteRead("Neotoma returned a recurring task twice")
+    ids = [task.id for task in tasks]
+    if twice := sorted({i for i in ids if ids.count(i) > 1}):
+        raise IncompleteRead(f"Neotoma returned a recurring task twice: {', '.join(twice)}")
     return tasks
 
 
@@ -103,6 +107,6 @@ def due_soon(tasks: Iterable[RecurringTask], today: date, days: int) -> tuple[li
             unclear.append((task.id, "audience"))
         elif due is None:
             unclear.append((task.id, "due_date"))
-        elif today <= due <= today + timedelta(days=days):
+        elif 0 <= (due - today).days <= days:
             soon.append((due, task))
     return sorted(soon, key=lambda pair: (pair[0], pair[1].title, pair[1].id)), unclear

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import traceback
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -64,12 +65,12 @@ def test_an_incomplete_answer_is_an_error(damaged):
 
 
 @pytest.mark.parametrize("damaged, told", [
-    *((bad, "without its fields") for bad in (None, "a", [], {}, {"entity_id": "ent_b"}, {**row("b"), "snapshot": None}, {**row("b"), "snapshot": STORED})),
-    *(({**row("b"), "entity_id": bad}, "without a usable id") for bad in (None, "", 7, STORED, "ent_", "ent_b\n", "xent_b")),
-    ({"snapshot": row("b")["snapshot"]}, "without a usable id"),
+    *((bad, "without its fields: ent_b$") for bad in ({"entity_id": "ent_b"}, *({**row("b"), "snapshot": bad} for bad in (None, STORED, [STORED], 7)))),
+    *(({**row("b"), "entity_id": bad}, "without a usable id$") for bad in (None, "", 7, STORED, "ent_", "ent_b\n", "xent_b")),
+    *((bad, "without a usable id$") for bad in (None, "a", [], {}, STORED, {"snapshot": None}, {"snapshot": row("b")["snapshot"]})),
     *((row("b", **{name: bad}), "damaged recurring task: ent_b$") for name in ("title", "status", "recurrence") for bad in (None, "", " ", 7, [STORED])),
     (row("b", title=None, name=STORED), "damaged recurring task: ent_b$"), ({**row("b"), "snapshot": {}}, "damaged recurring task: ent_b$"),
-    (row("b", snapshot={}), "damaged recurring task: ent_b$"), (row("a"), "twice"),
+    (row("b", snapshot={}), "damaged recurring task: ent_b$"), (row("a"), "twice: ent_a$"),
 ])
 def test_one_damaged_task_beside_a_good_one_is_an_error_and_no_shorter_list(damaged, told):
     with pytest.raises(IncompleteRead, match=told) as error:
@@ -77,13 +78,24 @@ def test_one_damaged_task_beside_a_good_one_is_an_error_and_no_shorter_list(dama
     assert STORED not in str(error.value)
 
 
-def test_a_failed_read_is_not_taken_for_an_empty_list():
+@pytest.mark.parametrize("failure", [OSError, RuntimeError, ValueError, KeyError])
+def test_a_failed_read_is_not_taken_for_an_empty_list(failure):
+    """It stays an error that tells its kind, and neither its text nor what Python prints of it holds a stored value."""
     def down(*_question):
-        raise OSError("no connection")
+        raise failure(STORED)
 
-    with pytest.raises(OSError):
+    with pytest.raises(IncompleteRead, match=f"could not be asked for the recurring tasks: {failure.__name__}$") as error:
         recurring_tasks(down)
+    assert STORED not in "".join(traceback.format_exception(error.value))
     assert read(answer()) == []
+
+
+def test_a_stop_by_hand_is_not_a_failed_read():
+    def stopped(*_question):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        recurring_tasks(stopped)
 
 
 NO_DAY = [None, "", " ", "next week", "2027-01-01garbage", "2027-01-01 ", " 2027-01-01", "2027-01-01\n", "2027-01-01T09:00:00+01:00", "2027-01-01T",
@@ -107,6 +119,15 @@ def task(name="a", /, days=1, status="pending", audience="human", **fields):
 def test_a_task_is_due_soon_from_today_to_the_last_day(days, found):
     one = task(days=days)
     assert due_soon([one], TODAY, 2) == ([(TODAY + timedelta(days=days), one)] if found else [], [])
+
+
+@pytest.mark.parametrize("today, due, days, found", [
+    (date(9999, 12, 30), date.max, 2, True), (date.max, date.max, 0, True), (date.max, date.max, 400, True),
+    (date(9999, 12, 28), date.max, 2, False), (date.max, date(9999, 12, 30), 2, False), (date.min, date.max, 10**7, True),
+    (date(2028, 2, 27), date(2028, 2, 29), 2, True), (date(2027, 2, 27), date(2027, 3, 1), 2, True), (date(2027, 2, 27), date(2027, 3, 2), 2, False)])
+def test_the_days_are_counted_at_the_end_of_the_calendar_and_of_a_month_too(today, due, days, found):
+    one = task(due_date=due.isoformat())
+    assert due_soon([one], today, days) == ([(due, one)] if found else [], [])
 
 
 @pytest.mark.parametrize("value", NO_DAY)
