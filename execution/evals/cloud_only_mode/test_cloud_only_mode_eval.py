@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "execution/daemons/apis"))
 import apis  # noqa: E402
 import cloud_only  # noqa: E402
 import fly_runner  # noqa: E402
+import harness_router  # noqa: E402
 import release_review_approval as rra  # noqa: E402
 import skill_runner  # noqa: E402
 import swarm_dispatch  # noqa: E402
@@ -222,8 +223,11 @@ def _fly_fallback(world, request, monkeypatch):
     remote.create_mode = "refused"
     executor, _, _ = test_fly_runner.make_executor(remote)
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
+    task_tags = ["harness-provider:claude", "claude-reason:Test Fly fallback"]
     result = asyncio.run(skill_runner.run_skill(
-        "lanius", "check the gates", role="lanius", provider="claude", model="m",
+        "lanius", "Use Claude to check the gates because this tests Fly fallback.",
+        role="lanius", provider="claude", model="m",
+        required_provider=harness_router.task_provider_pin(task_tags),
         action_class="carry_forward_check", repository="owner/repo",
         github_token="t-local", task_entity_id="ent_eval_fly"))
     return dict(_result_facts(world, result), fly_reached=bool(remote.requests))

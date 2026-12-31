@@ -67,6 +67,9 @@ def world(fly_env, seam, monkeypatch):
     """A Fly-configured dispatcher whose local timeout is 1800, with the
     local process's ``wait_for`` timeout recorded."""
     spawned, fake_exec = seam
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     monkeypatch.setattr(skill_runner, "DISPATCH_TIMEOUT_SECONDS", LOCAL)
     monkeypatch.delenv(FLY_SETTING, raising=False)
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
@@ -107,7 +110,8 @@ def test_run_skill_gives_fly_the_fly_timeout_and_local_the_shared_one(world):
 
     harness_router.reset_state()
     result = asyncio.run(skill_runner.run_skill(
-        "lanius", "check the gates", role="lanius", runner="fly",
+        "lanius", "Use Claude to check the Fly timeout", role="lanius", runner="fly",
+        required_provider="claude",
         repository="owner/repo", github_token="",
     ))  # fmt: skip
     assert result.ok, result.error

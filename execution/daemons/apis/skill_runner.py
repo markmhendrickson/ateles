@@ -5272,7 +5272,10 @@ async def usable_providers_async() -> set[str]:
     return usable_provider_names(binaries)
 
 
-def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozenset[str], tuple[str, ...]]:
+def _fly_routing(
+    runner: str | None, action_class: str | None,
+    required_provider: str | None = None,
+) -> tuple[frozenset[str], tuple[str, ...]]:
     """``(fly_bound, fly_extra)`` for one dispatch (operator ruling 2026-10-15).
 
     ``fly_bound``: the providers whose run will be on Fly, so the Mac's usage
@@ -5282,15 +5285,16 @@ def _fly_routing(runner: str | None, action_class: str | None) -> tuple[frozense
     otherwise. If the Fly path then falls back to the Mac, the local gate is
     applied again before anything runs (``_local_fallback_refusal``).
 
-    ``fly_extra``: providers selectable ONLY for a Fly-bound dispatch. Claude
-    when it is a Fly login provider with its login machine configured, even
-    though it is not enabled for local dispatch (``APIS_HARNESS_PROVIDERS``).
-    The local candidate list itself is never changed.
+    ``fly_extra``: providers selectable ONLY for a Fly-bound dispatch. A task
+    pin's Claude reason is validated before ``required_provider`` reaches this
+    router. The Fly login machine must also be configured. The local candidate
+    list is unchanged.
     """
     if not fly_runner.wants_fly(runner, action_class):
         return frozenset(), ()
     extra: tuple[str, ...] = ()
-    if ("claude" not in configured_providers()
+    if (required_provider == "claude"
+            and "claude" not in configured_providers()
             and "claude" in fly_runner.FlyConfig.from_env().login_machines):  # fmt: skip
         # Its Fly login machine is configured (APIS_FLY_CLAUDE_MACHINE_ID or _IDS).
         extra = ("claude",)
@@ -5419,8 +5423,8 @@ async def run_skill(
     ``required_provider``: the one provider this dispatch may use, taken from
     a task's ``harness-provider:<name>`` tag. Unlike ``provider`` (a
     diagnostic pin), it can only narrow what an unpinned run could choose: the
-    provider must be enabled (``APIS_HARNESS_PROVIDERS``, or selectable only
-    on Fly for this dispatch), including when a Fly run falls back to the Mac.
+    provider must be enabled (``APIS_HARNESS_PROVIDERS``, or explicitly named
+    for a Fly dispatch), including when a Fly run falls back to the Mac.
     Every eligibility, cooling, usage and headroom check applies, and nothing
     fails over to another provider: otherwise the run is refused with the
     reason. A conflicting ``provider`` is refused. None changes nothing.
@@ -5578,7 +5582,7 @@ async def run_skill(
         )
     if fly_delivery is not None:
         runner = "fly"  # a delivery runs on Fly or the builder runs it locally
-    fly_bound, fly_extra = _fly_routing(runner, action_class)
+    fly_bound, fly_extra = _fly_routing(runner, action_class, required_provider)
     if required_provider is not None:
         refusal = _required_provider_refusal(required_provider, provider, fly_extra)
         if refusal:
@@ -5684,13 +5688,11 @@ async def run_skill(
             confined_analysis=confined_analysis,
             **({"fly_only": True} if fly_only else {}),
             local_fallback_check=(
-                # A task's required provider gets no pinned exemption: running
-                # on the Mac it must be enabled there, like any unpinned run.
-                # Nor does a provider selectable only for Fly (``fly_extra``):
-                # pinning it is not enabling it on the Mac.
+                # A provider selected only for Fly is not enabled on the Mac,
+                # even when this invocation pins it for diagnostics.
                 (lambda name: _local_fallback_refusal(
                     name, pinned=(provider is not None and required_provider is None
-                                  and name not in fly_extra)))
+                                  and name in configured_providers())))
                 if selected in fly_bound else None
             ),
         )
@@ -5749,7 +5751,12 @@ async def run_skill(
         fly_bound=fly_bound,
         fly_extra=fly_extra,
         single_provider=bool(fly_delivery and "pr_number" in fly_delivery),
-        exclude_providers=tuple(exclude_providers),
+        # A configured Claude and a Fly-only Claude enter through different
+        # lists. Neither is an automatic cloud candidate. The task pin reader
+        # validates the reason before it passes required_provider="claude".
+        exclude_providers=tuple(exclude_providers) + (
+            ("claude",) if fly_bound and required_provider != "claude" else ()
+        ),
         model_fallback=True,
     )
     if result.local_launch_refused:
@@ -6123,6 +6130,13 @@ async def _run_provider_attempts(
         # and resumes instead of paging the operator.
         scope = {provider: binaries.get(provider)} if provider else binaries
         windows = cooled_until_all(scope)
+        claude_opt_in = (
+            "; to opt in to Claude, add harness-provider:claude and "
+            "claude-reason:<text> to the task's tags before dispatch"
+            if fly_bound and provider is None
+            and "claude" in fly_runner.FlyConfig.from_env().login_machines
+            else ""
+        )
         if windows:
             msg, earliest = _cooled_message(windows)
             msg += _outage_suffix(windows)
@@ -6168,6 +6182,7 @@ async def _run_provider_attempts(
             f"{provider_outage.outage_message(outage_reasons)} "
             f"(configured={configured}; cooling={cooling})"
         )
+        msg += claude_opt_in
         log.error(f"[apis] {skill} not dispatched — {msg}")
         await asyncio.to_thread(_alert_outage)
         return SkillResult(skill, False, None, "", "", error=msg)

@@ -87,6 +87,8 @@ def test_scenario_set_covers_the_required_behaviours():
         "the_same_dispatch_bound_for_the_mac_keeps_its_usage_gate",
         "fly_dispatch_keeps_the_operators_zero_headroom_override",
         "claude_runs_on_its_login_machine_with_the_volume_token",
+        "unnamed_fly_task_never_selects_claude",
+        "named_fly_task_with_reason_may_select_claude",
     } <= ids
     assert len(ids) == len(SCENARIOS)
 

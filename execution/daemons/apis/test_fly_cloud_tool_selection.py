@@ -985,7 +985,8 @@ def test_run_skill_keeps_merops_on_fly_when_local_was_requested(
         monkeypatch.setenv(SWITCH, "merops")
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner.run_skill(
-            "merops", "research", role=role, provider="claude",
+            "merops", "Use Claude for this Merops Fly routing check", role=role,
+            provider="claude", required_provider="claude",
             runner="local", repository="owner/repo",
         ))
     assert not result.ok

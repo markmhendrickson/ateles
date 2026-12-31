@@ -146,7 +146,11 @@ def test_job_launch_with_no_tool_gets_none_and_no_token(monkeypatch):
 
 def _role_run(monkeypatch, tools, **dispatch):
     # Policy reads are covered by their own tests; keep this off a live store.
+    task_prompt = dispatch.pop("task_prompt", "do it")
     monkeypatch.setattr(skill_runner, "_load_active_policy_prompt", lambda *a, **kw: "")
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "claude")
     monkeypatch.setenv("NEOTOMA_BASE_URL", "https://neotoma.invalid")
     monkeypatch.setenv("NEOTOMA_BEARER_TOKEN", "test-token")
@@ -181,7 +185,7 @@ def _role_run(monkeypatch, tools, **dispatch):
         patch("asyncio.create_subprocess_exec", side_effect=spawn),
     ):
         result = asyncio.run(skill_runner.run_skill(
-            "cicada", "do it", role="cicada", task_entity_id="ent_task", provider="claude",
+            "cicada", task_prompt, role="cicada", task_entity_id="ent_task", provider="claude",
             **dispatch,
         ))
     return result, seen
@@ -199,7 +203,12 @@ def _fly_command(monkeypatch, tools):
 
     with monkeypatch.context() as routed:
         routed.setattr(fly_runner, "build_job", build_job)
-        result, spawned = _role_run(monkeypatch, tools, runner="fly")
+        # This Fly fixture explicitly selects Claude; the task pin reader
+        # validates its reason before passing required_provider to run_skill.
+        result, spawned = _role_run(
+            monkeypatch, tools, runner="fly", required_provider="claude",
+            task_prompt="Use Claude to verify the Fly command",
+        )
     assert not result.ok and spawned == []  # forced to Fly: nothing ran here
     cmd, = handed
     return cmd
