@@ -14,6 +14,7 @@ Loads transcribe_audio as a module, stubbing the ``config`` import it expects
 imported and exercised directly.
 """
 
+import contextlib
 import json
 import os
 import subprocess
@@ -1375,6 +1376,36 @@ def test_merge_refuses_one_repeated_word_lost(monkeypatch):
         ta._merge_word_events_by_utterance(_guard_events(("yes", 0), ("yes", 0)), {0: "System", 1: "Mic"})
 
 
+def test_merge_refuses_a_duplicated_word(monkeypatch):
+    def duplicate_word(utterances):
+        utterances[0]["text"] += " remote"
+        return utterances
+
+    _guard_patched(monkeypatch, duplicate_word)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)))
+
+
+def test_merge_refuses_an_invented_word_in_a_group(monkeypatch):
+    def invent_word(utterances):
+        utterances[0]["text"] += " invented"
+        return utterances
+
+    _guard_patched(monkeypatch, invent_word)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)))
+
+
+def test_merge_refuses_a_changed_word(monkeypatch):
+    def change_word(utterances):
+        utterances[0]["text"] = utterances[0]["text"].replace("remote", "altered")
+        return utterances
+
+    _guard_patched(monkeypatch, change_word)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)))
+
+
 def test_merge_refuses_words_moved_to_the_other_channel(monkeypatch):
     def move_mic_to_system(utterances):
         for u in utterances:
@@ -1385,3 +1416,45 @@ def test_merge_refuses_words_moved_to_the_other_channel(monkeypatch):
     _guard_patched(monkeypatch, move_mic_to_system)
     with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
         ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)), {0: "System", 1: "Mic"})
+
+
+@pytest.mark.parametrize("route", ["multichannel", "diarized_mono", "split_multichannel"])
+def test_lossy_merge_from_cli_never_stores(tmp_path, monkeypatch, route):
+    audio = _write_audio(tmp_path / "synthetic.wav")
+    monkeypatch.setattr(sys, "argv", ["transcribe_audio.py", str(audio), "--backend", "elevenlabs"])
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-key")
+    monkeypatch.setattr(ta, "get_audio_channel_count", lambda path: 1 if route == "diarized_mono" else 2)
+    monkeypatch.setattr(ta, "get_audio_duration", lambda path: 3601.0 if route == "split_multichannel" else 30.0)
+    monkeypatch.setattr(ta, "prepare_elevenlabs_upload_file", lambda path, **kw: (path, None))
+    monkeypatch.setattr(ta, "_merge_transcription_relate_targets", lambda *a: ([], None))
+    monkeypatch.setattr(ta, "_find_transcription_by_content", lambda *a: None)
+    monkeypatch.setattr(ta, "_content_claim", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(ta, "_read_pending_store", lambda *a, **kw: None)
+    if route == "split_multichannel":
+        split_dir = tmp_path / "split"
+        split_dir.mkdir()
+        monkeypatch.setattr(ta, "_ffmpeg_split_audio_segments", lambda *a, **kw: ([audio], split_dir))
+
+    def word(text, speaker=None):
+        return {"start": 0.0, "end": 0.2, "text": text, "type": "word", "speaker_id": speaker}
+
+    if route == "diarized_mono":
+        body = {"text": "remote micword", "words": [word("remote", "A"), word("micword", "B")]}
+    else:
+        body = {"transcripts": [
+            {"text": "remote", "words": [word("remote")]},
+            {"text": "micword", "words": [word("micword")]},
+        ]}
+    monkeypatch.setattr(ta, "_post_elevenlabs_stt_raw", lambda *a: body)
+
+    def lose_word(utterances):
+        return [u for u in utterances if u["text"] != "micword"]
+
+    _guard_patched(monkeypatch, lose_word)
+    with patch.object(ta, "save_transcription") as store, patch.object(
+        ta, "_write_pending_store"
+    ) as pending:
+        with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+            ta.main()
+    store.assert_not_called()
+    pending.assert_not_called()
