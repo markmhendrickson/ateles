@@ -15,7 +15,6 @@ would make a second live task.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -44,6 +43,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from execution.scripts.metrics import neotoma_io
 from lib.daemon_runtime.logging_setup import configure_daemon_logging
 from lib.daemon_runtime.task_lifecycle import is_backlog, is_terminal
 
@@ -76,16 +76,14 @@ LOG_DIR = Path.home() / "Library" / "Logs" / "ateles"
 LOG_FILE = LOG_DIR / "sylvia.log"
 STATE_FILE = Path(__file__).parent / ".sylvia_last_run"
 
-NEOTOMA_BEARER_TOKEN = os.environ.get("NEOTOMA_BEARER_TOKEN", "")
-NEOTOMA_BASE_URL = os.environ.get(
-    "NEOTOMA_BASE_URL", "https://neotoma.markmhendrickson.com"
-)
-NEOTOMA_CMD = shutil.which("neotoma") or "neotoma"
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_TOPIC_SYLVIA = os.environ.get("TELEGRAM_TOPIC_SYLVIA", "") or os.environ.get(
     "TELEGRAM_TOPIC_TASKS", ""
 )
+
+# The most tasks that Neotoma returns with their fields in one answer.
+MAX_TASKS = 500
 
 # How many days ahead to check for upcoming due dates when sending reminders.
 REMINDER_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_REMINDER_LOOKAHEAD_DAYS", "2"))
@@ -145,30 +143,8 @@ def _telegram_send(text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Neotoma reads (via local neotoma CLI, production env)
+# Neotoma reads
 # ---------------------------------------------------------------------------
-
-
-def _neotoma_cli(*args: str) -> dict | list:
-    """Run a reading neotoma CLI command and return parsed JSON output."""
-    cmd = [NEOTOMA_CMD, "--offline", "--json"] + list(args)
-    env = {**os.environ, "NEOTOMA_ENV": "production"}
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env=env,
-    )
-    output = result.stdout.strip()
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"neotoma CLI failed ({result.returncode}): {result.stderr.strip()[:300]}"
-        )
-    parsed = json.loads(output)
-    if isinstance(parsed, dict) and parsed.get("error"):
-        raise RuntimeError(f"neotoma CLI error: {parsed['error']}")
-    return parsed
 
 
 def _task_fields(task: dict) -> dict:
@@ -202,59 +178,25 @@ def _task_fields(task: dict) -> dict:
     return fields
 
 
-def _list_tasks_page(limit: int, offset: int) -> list[dict]:
-    data = _neotoma_cli(
-        "entities",
-        "list",
-        "--entity-type",
-        "task",
-        "--limit",
-        str(limit),
-        "--offset",
-        str(offset),
-    )
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        return data.get("entities") or data.get("items") or data.get("data") or []
-    return []
-
-
 def fetch_recurring_tasks() -> list[dict]:
     """
-    Return all Neotoma tasks with a recurrence field set.
+    Return all Neotoma tasks with a recurrence, or raise.
 
-    There is no server-side field filter for `recurrence`, and the default
-    task ordering buries the (few) recurring tasks among ~18k one-off tasks,
-    so we page through the full task list once per daily run. A hard page cap
-    bounds the work; if it is ever hit we log loudly rather than silently
-    truncating coverage.
+    One request: a filtered list has no cursor, and reading it by offset can lose
+    a row when another session writes in between. An answer that does not hold as
+    many tasks as Neotoma counts is an error, never a shorter list.
     """
-    PAGE = 500
-    MAX_PAGES = 80  # 40k tasks ceiling — well above current ~18k
-    recurring: list[dict] = []
-    scanned = 0
-    try:
-        for page in range(MAX_PAGES):
-            items = _list_tasks_page(PAGE, page * PAGE)
-            if not items:
-                break
-            scanned += len(items)
-            recurring.extend(t for t in items if _task_fields(t).get("recurrence"))
-            if len(items) < PAGE:
-                break
-        else:
-            log.warning(
-                f"fetch_recurring_tasks hit MAX_PAGES={MAX_PAGES} cap; "
-                "some tasks may not have been scanned — raise the cap."
-            )
-        log.info(
-            f"Neotoma: {scanned} tasks scanned, {len(recurring)} with recurrence"
-        )
-        return recurring
-    except Exception as exc:
-        log.warning(f"Neotoma task fetch failed after {scanned} scanned: {exc}")
-        return recurring
+    answer = neotoma_io.request("POST", "/entities/query", {
+        "entity_type": "task",
+        "snapshot_filters": {"recurrence": {"op": "gt", "value": ""}},
+        "include_snapshots": True,
+        "limit": MAX_TASKS,
+    })
+    tasks = answer.get("entities") if isinstance(answer, dict) and "error" not in answer else None
+    if not isinstance(tasks, list) or answer.get("total") != len(tasks) or not all(isinstance(task, dict) for task in tasks):
+        raise RuntimeError("Neotoma did not return the complete list of recurring tasks")
+    log.info(f"Neotoma: {len(tasks)} tasks with recurrence")
+    return tasks
 
 
 # ---------------------------------------------------------------------------
@@ -316,9 +258,10 @@ def main() -> None:
     if _already_ran_today():
         log.info("Already ran today — exiting.")
         return
-    _mark_ran_today()
 
+    # A read that fails ends the run, and the day does not count as done.
     reminders = collect_reminders(fetch_recurring_tasks())
+    _mark_ran_today()
 
     if reminders:
         msg = "\n".join(
