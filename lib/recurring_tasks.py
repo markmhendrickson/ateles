@@ -4,7 +4,8 @@ Read only, and without a guess: an answer of Neotoma that is damaged or not
 complete is an error, never a shorter list. A task whose due date or audience
 cannot be read is not left out in silence either: `due_soon` names it.
 
-No text of an error holds a stored value besides the id of a task.
+No text of an error holds a stored value besides the id of a task, and no error
+keeps the failure that led to it, because that one's text can.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from lib.daemon_runtime.task_lifecycle import is_backlog, is_terminal
 
 MOST = 500  # the most tasks that Neotoma returns with their fields in one answer
 _ID = re.compile(r"ent_[0-9a-z_]{1,60}")
+_KINDS = (TimeoutError, ConnectionError, OSError, ValueError)  # the ones that an error may name, the narrowest first
 
 
 class IncompleteRead(RuntimeError):
@@ -67,6 +69,7 @@ def recurring_tasks(ask: Callable[..., object]) -> list[RecurringTask]:
     One question: a filtered list has no cursor, and reading it in parts can lose
     a task when another session writes in between.
     """
+    failure = None
     try:
         answer = ask("POST", "/entities/query", {
             "entity_type": "task",
@@ -74,8 +77,10 @@ def recurring_tasks(ask: Callable[..., object]) -> list[RecurringTask]:
             "include_snapshots": True,
             "limit": MOST,
         })
-    except Exception as exc:  # noqa: BLE001 - its text can hold what Neotoma answered, so only its kind is told
-        raise IncompleteRead(f"Neotoma could not be asked for the recurring tasks: {type(exc).__name__}") from None
+    except Exception as exc:  # noqa: BLE001 - its text, and the name of a type of its own, can hold what Neotoma answered
+        failure = next((kind.__name__ for kind in _KINDS if isinstance(exc, kind)), "another failure")
+    if failure:  # raised only here, outside the block above: inside it, Python would keep the original failure with this error
+        raise IncompleteRead(f"Neotoma could not be asked for the recurring tasks: {failure}")
     rows = answer.get("entities") if isinstance(answer, dict) and "error" not in answer else None
     # The type counts too: in Python, true is equal to 1.
     if not isinstance(rows, list) or type(answer.get("total")) is not int or answer["total"] != len(rows):

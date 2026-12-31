@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import traceback
+import urllib.error
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -19,6 +21,11 @@ STORED = "a private line"
 
 def row(name="a", /, **fields):
     return {"entity_id": f"ent_{name}", "snapshot": {"title": name, "status": "pending", "recurrence": "weekly", **fields}}
+
+
+def holds_nothing_stored(error):
+    """Neither its text, nor what Python prints of it, nor a failure that is kept with it."""
+    return error.__cause__ is None and error.__context__ is None and STORED not in "".join(traceback.format_exception(error)) + repr(error)
 
 
 def read(answer):
@@ -61,7 +68,7 @@ def test_an_audience_beside_the_declared_fields_counts_only_when_there_is_no_oth
 def test_an_incomplete_answer_is_an_error(damaged):
     with pytest.raises(IncompleteRead, match="complete list") as error:
         read(damaged)
-    assert STORED not in str(error.value)
+    assert holds_nothing_stored(error.value)
 
 
 @pytest.mark.parametrize("damaged, told", [
@@ -75,18 +82,24 @@ def test_an_incomplete_answer_is_an_error(damaged):
 def test_one_damaged_task_beside_a_good_one_is_an_error_and_no_shorter_list(damaged, told):
     with pytest.raises(IncompleteRead, match=told) as error:
         read(answer(row("a"), damaged))
-    assert STORED not in str(error.value)
+    assert holds_nothing_stored(error.value)
 
 
-@pytest.mark.parametrize("failure", [OSError, RuntimeError, ValueError, KeyError])
-def test_a_failed_read_is_not_taken_for_an_empty_list(failure):
-    """It stays an error that tells its kind, and neither its text nor what Python prints of it holds a stored value."""
+@pytest.mark.parametrize("failure, told", [
+    (TimeoutError, "TimeoutError"), (ConnectionResetError, "ConnectionError"), (OSError, "OSError"), (urllib.error.URLError, "OSError"),
+    (json.JSONDecodeError, "ValueError"), (KeyError, "another failure"), (RuntimeError, "another failure"),
+    (type(STORED, (TimeoutError,), {}), "TimeoutError"), (type(STORED, (Exception,), {}), "another failure")])
+def test_a_failed_read_is_not_taken_for_an_empty_list(failure, told):
+    """It stays an error, which tells one of a few known kinds and holds nothing of the original failure."""
     def down(*_question):
-        raise failure(STORED)
+        try:
+            raise ValueError(STORED)
+        except ValueError as cause:
+            raise (failure(STORED, STORED, 0) if failure is json.JSONDecodeError else failure(STORED)) from cause
 
-    with pytest.raises(IncompleteRead, match=f"could not be asked for the recurring tasks: {failure.__name__}$") as error:
+    with pytest.raises(IncompleteRead, match=f"could not be asked for the recurring tasks: {told}$") as error:
         recurring_tasks(down)
-    assert STORED not in "".join(traceback.format_exception(error.value))
+    assert holds_nothing_stored(error.value)
     assert read(answer()) == []
 
 
