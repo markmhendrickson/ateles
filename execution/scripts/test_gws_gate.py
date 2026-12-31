@@ -134,8 +134,10 @@ def test_other_calls_and_gmail_reads_reach_gws_as_they_are(gate, service):
 
 @pytest.mark.parametrize("args", [
     ["gmail", "users", "messages", "list", "--page-all"], ["gmail", "+read", "--id", "1"], ["gmail", "+send", "--dry-run"],
-    ["gmail", "users", "drafts", "create", "--body", "+send"], [*SEND, "--help"], []])
-def test_reads_drafts_and_previews_need_no_approval(gate, args):
+    ["gmail", "users", "drafts", "create", "--body", "+send"], [*SEND, "--help"], [],
+    ["--format", "gmail", "json", "users", "messages", "list"], ["--api-version", "v1", "gmail", "users", "messages", "list"],
+    ["drive", *SEND], ["--api-version", "v3", "drive", *SEND], ["drive", "files", "list", "--query", *SEND]])
+def test_reads_drafts_previews_and_other_services_need_no_approval(gate, args):
     assert gate.call(args).returncode == 0
     assert gate.started() == [args]
 
@@ -143,7 +145,11 @@ def test_reads_drafts_and_previews_need_no_approval(gate, args):
 @pytest.mark.parametrize("args, name", [
     (SEND, "messages send"), (["gmail:v1", *SEND[1:]], "messages send"),
     (["gmail", "users", "drafts", "update"], "drafts update"), (["gmail", "users", "drafts", "delete", "--format", "json"], "drafts delete"),
-    ([*SEND, "--body", "--dry-run"], "messages send"), (["gmail", "+reply", "--body", "x"], "gmail helper send")])
+    ([*SEND, "--body", "--dry-run"], "messages send"), (["gmail", "+reply", "--body", "x"], "gmail helper send"),
+    # gws takes the word after an option as the service, except after --api-version
+    (["--format", *SEND], "messages send"), (["--format", "gmail", "json", *SEND[1:]], "messages send"),
+    (["--output", "gmail:v1", "f", "users", "drafts", "delete"], "drafts delete"), (["--format", "gmail", "json", "+send"], "gmail helper send"),
+    (["--api-version", "v1", *SEND], "messages send")])
 def test_guarded_call_without_approval_says_what_to_do(gate, args, name):
     refused(gate.call(args), f"({name})", "Show the operator", "ATELES_ALLOW_GMAIL_SEND=1 in front of it")
     assert gate.started() == []
