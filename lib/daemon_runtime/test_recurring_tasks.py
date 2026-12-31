@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from lib.daemon_runtime.recurring_tasks import IncompleteRead, RecurringTask, day, due_soon, recurring_tasks  # noqa: E402
+from lib.recurring_tasks import IncompleteRead, RecurringTask, day, due_soon, recurring_tasks  # noqa: E402
 
 TODAY = date(2026, 12, 31)
 STORED = "a private line"
