@@ -4,7 +4,7 @@
 (`conformance.md`). **Kind:** foundation; defines terms by what they are in the design, never by what a
 checkout implements. **Derived from:** synthesis `ent_b0ce322f768e4fc676b73139` (PR-03, PR-08, C10), prior
 art `ent_08460968e6f49dac21510f4a` (A2A `TaskState`, RFC 8693, Camunda), [task](#task)
-`ent_da60df3beccb675ef8c8c0c5`, the ateles#378 glossary ([operator](#operator) section, and the ux-signed swarm section
+`ent_da60df3beccb675ef8c8c0c5`, the ateles#378 glossary ([operator](#operator) section, and the ux-signed [swarm](#swarm) section
 cited as [proposal](#proposal)), `docs/multi_tenant.md` section 5, PR #745 operator review (2026-09-04),
 and the operator memos of 2026-09-05 (the standing axis on a [finding](#finding)), and the operator's 2026-09-05 terminology review (revision 17: the one boundary and the term `external system`, the `action series` rename, `subject` defined, and the two-part `checkpoint`), and the operator's 2026-09-05 review of review relevance (revision 19: the `applies_when` condition on an optional [step](#step), and two terms retired in favour of `review step`), and PR #745 operator review (2026-09-05, rulings 13–14,
 16–18, 23–29: the hold verb, a condition a step holds on, the `dependency_cycle` [reason class](#reason-class), the consent
@@ -13,7 +13,7 @@ follows Neotoma's `docs/vocabulary/canonical_terms.md`.
 Amendment history: `revisions.md#vocabularymd`.
 ## Purpose
 
-One list of the terms the swarm's documents, schemas, prompts, and error messages use, each with a
+One list of the terms the [swarm](#swarm)'s documents, schemas, prompts, and error messages use, each with a
 definition, the section that owns it, and the words it bans, grouped by the document that owns it. A
 definition links the other terms it leans on inline, at the point it uses them, rather than listing them
 at the end: the link belongs where the reader meets the word.
@@ -124,7 +124,7 @@ record holds.
 produces or references — a GitHub [issue](#issue), a pull request, a release, a sent message — linked to
 the batch and its [tasks](#task) by [edge](#edge) and never the subject of a [step](#step).
 An [action](#action) is the intended effect; the artifact is the record the effect leaves.
-**The word is bound; it is not a catch-all for outputs.** Anything the swarm produces that lives in the
+**The word is bound; it is not a catch-all for outputs.** Anything the [swarm](#swarm) produces that lives in the
 record is an **entity**, not an artifact: a [verdict](#verdict), a [checkpoint](#checkpoint), an
 analysis, a draft, a page rendered into the record. The test is where the thing lives and how it is
 reached — an external system through an adapter, or a retrieval from the record — never how
@@ -276,6 +276,37 @@ runner id the persisted lease names.
 **See:** [`work_model.md#the-claim-and-the-lease-are-one-primitive`](work_model.md#the-claim-and-the-lease-are-one-primitive).
 **Never:** "worker", "bot".
 **Not for:** agent when the process is meant.
+
+### multi-agent system
+**Definition:** the whole, centrally coordinated Ateles system of [agents](#agent), [runners](#runner), the [runner pool](#runner-pool), the [engine](#engine), [intake](#intake), [claim](#claim), [review steps](#review-step), the [canary lane](#canary-lane), and the [GitHub App identity](#github-app-identity).
+**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
+**Never:** —
+**Not for:** any one of its parts alone.
+
+### swarm
+**Definition:** the informal name for the [multi-agent system](#multi-agent-system), without implying decentralised self-organisation or any other topology.
+Use the precise [runner pool](#runner-pool), [engine](#engine), [intake](#intake), [claim](#claim), [review step](#review-step), [canary lane](#canary-lane), or [GitHub App identity](#github-app-identity) when naming a part.
+**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
+**Never:** —
+**Not for:** any one part of the multi-agent system alone.
+
+### runner pool
+**Definition:** the hosted machines on which [runners](#runner) are started for [tasks](#task) and [steps](#step).
+**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
+**Never:** —
+**Not for:** a runner process or the whole multi-agent system.
+
+### canary lane
+**Definition:** the [issues](#issue) and pull requests labelled `swarm-canary`, whose [workflows](#workflow) the [engine](#engine) runs end to end as the measure of the [multi-agent system](#multi-agent-system)'s own reliability.
+**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
+**Never:** —
+**Not for:** every workflow run or the whole multi-agent system.
+
+### GitHub App identity
+**Definition:** the GitHub App and the [agent](#agent) accounts through which the [multi-agent system](#multi-agent-system) acts on GitHub.
+**See:** [`migration.md#system-name-mapping`](migration.md#system-name-mapping).
+**Never:** —
+**Not for:** the runner pool, engine, intake, claim, review steps, canary lane, or whole multi-agent system.
 
 ### agent_session
 **Definition:** the identity half of a [runner](#runner)'s work that [observations](#observation) lack, such as host, checkout,
@@ -442,7 +473,7 @@ name; **source state the harnesses hold, and never a target of the design.**
 [role](#role), or [principal](#principal) is a skill, and nothing in the work, [gate](#gate), data, or authority
 model names one (`migration.md#the-skills-source-state-the-harnesses-hold-and-where-each-kind-goes`). Every
 skill file is on the mirror side of the direction of truth
-(`conformance.md#direction-of-truth-per-class-of-record`), so a skill is where the swarm's knowledge of how
+(`conformance.md#direction-of-truth-per-class-of-record`), so a skill is where the [swarm](#swarm)'s knowledge of how
 work gets done is written **today, under a harness's shapes**, and the design's question for any skill is
 which target it already has: an [agent](#agent), a `workflow` declaration, a step of one, an
 [adapter](#adapter)'s operation, a `task_policy`, an `agent_policy`, or — for a file that only tells a
@@ -871,7 +902,7 @@ declaration and the grants).
 **Definition:** a write to one of eight closed, named record types — `agent`, `agent_policy`, a [workflow](#workflow)
 declaration, [`action_policy`](#action_policy), an [agent grant](#grant), `swarm_roster`, the schema registry, or an
 [intake rule](#intake-rule) — evaluated as an [action](#action) at the [action gate](#action-gate) under the instance's
-`action_policy`, because each of the eight defines what the swarm may do, what a [principal](#principal) is, or how
+`action_policy`, because each of the eight defines what the [swarm](#swarm) may do, what a [principal](#principal) is, or how
 work reaches the swarm.
 The list is stated once, at its one home, and never restated elsewhere in this document or any other; a type a
 [step](#step) reads as an input rather than one of the eight — a `task_policy`, a `vendor_binding`, a `priority_rubric` —
@@ -886,7 +917,7 @@ operational write for a governance write (only these eight named types qualify; 
 inside the boundary is not an action).
 
 ### action
-**Definition:** one intended effect on an [external system](#external-system) — one the swarm does not own — such as a send, a
+**Definition:** one intended effect on an [external system](#external-system) — one the [swarm](#swarm) does not own — such as a send, a
 publish, a merge, a payment, or a release, related to the [task](#task) it serves.
 Created when the effect becomes known, which may be mid-workflow; a task may produce many, most unknown at
 creation. The record is inside the boundary, not across it, so an internal operational write to it is not
@@ -898,7 +929,7 @@ destroy rather than for where they go.
 **Not for:** task for the effect; operation for an action.
 
 ### external system
-**Definition:** a system the swarm does not own, on the far side of the design's one boundary, reached only
+**Definition:** a system the [swarm](#swarm) does not own, on the far side of the design's one boundary, reached only
 through an [adapter](#adapter).
 The record is inside that boundary, not across it: the swarm's own state lives there, so writing to it
 crosses nothing. This is the boundary every use of "outside" in these documents means, and it is stated
@@ -921,7 +952,7 @@ never an entity, while every read and write of the record remains inside the bou
 boundary, and the record is inside it); external for a component the swarm runs.
 
 ### record
-**Definition:** Neotoma, the store the swarm reads and writes its own state in, inside the boundary an
+**Definition:** Neotoma, the store the [swarm](#swarm) reads and writes its own state in, inside the boundary an
 [action](#action) crosses.
 Every entity type the design names lives here (`data_model.md`); an [artifact](#artifact) is the record's
 handle on a thing that does not. The word is also ordinary English for a thing written down — the record a
@@ -1006,7 +1037,7 @@ the resolution, which is the [operator](#operator)'s decision and not the fact.
 preventing it).
 
 ### checkpoint
-**Definition:** the held state of its [subject](#subject) — an [action](#action) held at the [action gate](#action-gate), or a [task](#task) the swarm
+**Definition:** the held state of its [subject](#subject) — an [action](#action) held at the [action gate](#action-gate), or a [task](#task) the [swarm](#swarm)
 cannot advance — awaiting a [principal](#principal)'s decision.
 Two cases, one term, because both are work stopped short of a decision only a principal can make; what
 resumes differs and is read from the subject [edge](#edge), not from a second term. Recorded as an entity linked to
@@ -1157,7 +1188,7 @@ context of the [task](#task) the [batch](#batch) carried shows the [workflow](#w
 under could serve its class better, where nothing the declaration did was a defect.
 The rule that turns on it: like a standing [finding](#finding), it produces a task that `REFERS_TO` it, and
 that task's work is an amendment to the declaration, a [governance write](#governance-write) approved at the [action gate](#action-gate) — by the
-swarm where the amendment adds only low-blast [steps](#step), by the [operator](#operator) where it adds a consent point, an
+[swarm](#swarm) where the amendment adds only low-blast [steps](#step), by the [operator](#operator) where it adds a consent point, an
 `operator_only` [action](#action), or a high-blast action, or removes or weakens a consent point, a [review step](#review-step), or a
 closing condition — and never by the batch that proposed it (decision 116).
 Unlike a finding it carries no severity, blocks nothing, and has no one-off form: it is about the declaration,
@@ -1211,7 +1242,7 @@ read as being about an artifact, never the event itself); a calendar event, whic
 
 ### mapping
 **Definition:** an [adapter](#adapter)'s document, stated as the [external system](#external-system)'s own
-event list rather than the subset the swarm subscribes to: the **inbound table**, every [event](#event) and [action](#action)
+event list rather than the subset the [swarm](#swarm) subscribes to: the **inbound table**, every [event](#event) and [action](#action)
 the system can deliver with its status (handled, deliberately ignored, unhandled) and its outcome or drop
 reason, and the **outbound table**, per [step](#step) the operation, the [action class](#action_type), and
 what confirms it landed. Together the two tables discharge admission obligation 1 — that every delivery
@@ -1247,7 +1278,7 @@ a [grant](#grant), which says what a credential permits rather than which instan
 [principal binding](#principal-binding), which binds a credential to a principal.
 
 ### deployment_configuration
-**Definition:** the context entity that carries what a **deployment** of the swarm's own software onto a
+**Definition:** the context entity that carries what a **deployment** of the [swarm](#swarm)'s own software onto a
 host runs and how it is verified — the command, its build arguments, the branch deployed, and the target
 that proves the deployment arrived — resolved when a deployment is performed and never by an
 [adapter](#adapter) mid-step. Distinct from a [vendor_binding](#vendor_binding) by what its fields are read
@@ -1284,7 +1315,7 @@ confirmation.
 
 ### receiver
 **Definition:** the transport a [delivery](#delivery) lands on before an [adapter](#adapter) reads it —
-a **webhook** (the [external system](#external-system) delivers to an endpoint the swarm exposes) or a **poller** (the swarm
+a **webhook** (the [external system](#external-system) delivers to an endpoint the [swarm](#swarm) exposes) or a **poller** (the swarm
 asks the system for updates, by long polling or on an interval) are its two modes; a **subscription** over
 the record's own entity changes is not a third mode, because it watches the record and has no visibility
 into any external system
@@ -1309,7 +1340,7 @@ hands the [adapter](#adapter) the means to make, and the adapter alone performs,
 adapter's because the scheme is a fact about the system, not a general property a shared receiver could
 check — a keyed hash over a shared secret, a secret token the system echoes back in a header, an envelope to verify
 whose payload carries no event, a scheme that varies between rails, or, for a chain, no signature at all,
-only a source the swarm chose to trust. A receiver that verified generically would accept what it could
+only a source the [swarm](#swarm) chose to trust. A receiver that verified generically would accept what it could
 not check (the fail-open shape principle 5 forbids at the one field that decides whether a delivery is the
 system's at all) or refuse every scheme it did not know, which is the same failure moved.
 **See:** [`adapters.md#where-inbound-delivery-lands-the-adapter-verifies-and-identifies-it-and-the-records-own-subscriptions-are-not-it`](adapters.md#where-inbound-delivery-lands-the-adapter-verifies-and-identifies-it-and-the-records-own-subscriptions-are-not-it),
@@ -1481,7 +1512,7 @@ inside).
 
 ### business record
 **Definition:** a record an instance keeps about its owner's own business, such as an invoice, a company, a
-receivable, a price list, a policy, or a customer incident, as distinct from the swarm's own records ([tasks](#task),
+receivable, a price list, a policy, or a customer incident, as distinct from the [swarm](#swarm)'s own records ([tasks](#task),
 [batches](#batch), [verdicts](#verdict)) and from an [artifact](#artifact), which an [external system](#external-system) holds.
 A business record is shipped as a type in one of the record's bundles. A [business matter](#business-matter) is one
 kind. Which side of a class of business record is authoritative, the record or an external source, is a field of the source's
@@ -1554,7 +1585,7 @@ records for the ascent.
 
 ### unplanned
 **Definition:** the [derived read](#derived-read) of a [task](#task) whose [ascent](#ascent) is empty — no [planning record](#planning-record) above it — admitted
-through [intake](#intake) like any task and counted where the swarm's instruments are counted.
+through [intake](#intake) like any task and counted where the [swarm](#swarm)'s instruments are counted.
 **See:** [`planning_model.md#upward-context-is-a-declared-read-resolved-along-the-ascent-at-hydration`](planning_model.md#upward-context-is-a-declared-read-resolved-along-the-ascent-at-hydration).
 **Never:** —
 **Not for:** "orphan" for an unplanned task; "uncategorized" as a status; a status value for unplanned; a
@@ -1848,7 +1879,7 @@ task's owner seat or the [operator](#operator), with the stop [read back](#read-
 ## Failure posture (`failure_posture.md`)
 
 ### halt
-**Definition:** the state in which the swarm does no work, while it keeps observing and announces itself
+**Definition:** the state in which the [swarm](#swarm) does no work, while it keeps observing and announces itself
 off-Neotoma.
 Two causes, one state. It is **automatic** when the record is unreachable, since work with no record is
 unaccountable work. It is **operator-invoked** on the [operator](#operator)'s word, at any time and for any
@@ -1985,7 +2016,7 @@ never enterable; it holds the task from [claim](#claim), and its `needed_input` 
 that declared it, and what would satisfy it. Distinct from
 `undetermined_scope`, which asks how widely a [finding](#finding)'s lesson binds
 where this asks what the work is acting on. Distinct from `undeclared_dependency`, which is a read the
-swarm could not **make**: that one may resolve on a retry, and this one resolves only by a [principal](#principal)
+[swarm](#swarm) could not **make**: that one may resolve on a retry, and this one resolves only by a [principal](#principal)
 supplying what is missing. The swarm may carry candidate values as options on the [checkpoint](#checkpoint); it never
 resolves the class by choosing one itself.
 **See:** [`failure_posture.md#a-task-whose-inputs-cannot-be-resolved-is-put-to-the-operator-not-executed-on-a-guess`](failure_posture.md#a-task-whose-inputs-cannot-be-resolved-is-put-to-the-operator-not-executed-on-a-guess),
@@ -1997,7 +2028,7 @@ resolves the class by choosing one itself.
 task's inputs).
 
 ### escalate
-**Definition:** to raise a [checkpoint](#checkpoint) on a [task](#task) the swarm cannot advance, with the [reason class](#reason-class) that says
+**Definition:** to raise a [checkpoint](#checkpoint) on a [task](#task) the [swarm](#swarm) cannot advance, with the [reason class](#reason-class) that says
 why.
 The [watchdog](#watchdog) escalates on repeated lapse; the [engine](#engine) escalates on an unreadable [workflow](#workflow); a bounded loop
 escalates when its rounds are exhausted; a [claim](#claim) predicate escalates on an `assigned_to` nobody can run.
