@@ -357,7 +357,80 @@ def _read_failure_notice(role: str, error: Exception) -> str:
                 handle.truncate()
     except (OSError, ValueError):
         detail += "; the local failure log could not be written"
-    return "Idle stop gate: " + detail + "; task state is unknown."
+    return "Idle stop gate: " + detail + "; task state was not checked and the turn was allowed."
+
+
+def _read_notice_cause(error: Exception) -> str:
+    if isinstance(error, TaskReadError):
+        return error.cause
+    return "timeout" if isinstance(error, TimeoutError) else "unreadable"
+
+
+def _receipt(session_id: str, role: str, owner: str) -> dict:
+    path = si.state_path(session_id + "-idle-stop")
+    try:
+        if path.is_symlink() or path.stat().st_size > 32_000:
+            return {}
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(state, dict) and state.get("session_id") == session_id
+                and state.get("role") == role and state.get("owner") == owner):
+            return state
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _read_notices(session_id: str) -> list[str]:
+    path = si.state_path(session_id + "-idle-stop")
+    try:
+        if path.is_symlink() or path.stat().st_size > 32_000:
+            return []
+        state = json.loads(path.read_text(encoding="utf-8"))
+        notices = state.get("read_notices", []) if isinstance(state, dict) and state.get("session_id") == session_id else []
+        return notices if isinstance(notices, list) and all(isinstance(item, str) for item in notices) else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _write_receipt(path: Path, payload: dict) -> bool:
+    temp_path = None
+    try:
+        fd, name = tempfile.mkstemp(prefix="idle-stop-", dir=path.parent)
+        temp_path = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        return True
+    except OSError:
+        return False
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _allow_read_failure(session_id: str, role: str, owner: str, error: Exception) -> int:
+    cause = _read_notice_cause(error)
+    try:
+        previous = _receipt(session_id, role, owner)
+        notices = _read_notices(session_id)
+    except (OSError, ValueError):
+        previous, notices = {}, []
+    if cause not in notices:
+        notice = _read_failure_notice(role, error)
+        payload = {**previous, "session_id": session_id, "role": role, "owner": owner,
+                   "read_notices": [*notices, cause]}
+        try:
+            recorded = _write_receipt(si.state_path(session_id + "-idle-stop"), payload)
+        except (OSError, ValueError):
+            recorded = False
+        if not recorded:
+            notice += " The notice receipt could not be written."
+        print(json.dumps({"systemMessage": notice}))
+    return 0
 
 
 def _already_refused(session_id: str, role: str, owner: str, identifiers: list[str]) -> bool:
@@ -381,32 +454,16 @@ def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[st
     path = si.state_path(session_id + "-idle-stop")
     payload = {"session_id": session_id, "role": role, "owner": owner,
                "task_ids": identifiers, "at": time.time()}
-    try:
-        previous = json.loads(path.read_text(encoding="utf-8")) if not path.is_symlink() else {}
-        if isinstance(previous, dict) and previous.get("session_id") == session_id:
-            if idle and previous.get("role") == role and previous.get("owner") == owner:
-                payload["task_ids"] = previous.get("task_ids", [])
-                payload["at"] = previous.get("at", 0)
-            if previous.get("role") == role and previous.get("owner") == owner and "idle_at" in previous:
-                payload["idle_at"] = previous["idle_at"]
-    except (OSError, ValueError, TypeError):
-        pass
+    previous = _receipt(session_id, role, owner)
+    if idle and previous:
+        payload["task_ids"] = previous.get("task_ids", [])
+        payload["at"] = previous.get("at", 0)
+    if "idle_at" in previous:
+        payload["idle_at"] = previous["idle_at"]
+    payload["read_notices"] = _read_notices(session_id)
     if idle:
         payload["idle_at"] = time.time()
-    temp_path = None
-    try:
-        fd, name = tempfile.mkstemp(prefix="idle-stop-", dir=path.parent)
-        temp_path = Path(name)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, path)
-        return True
-    except OSError:
-        return False  # Failed persistence cannot turn a refusal into a pass.
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    return _write_receipt(path, payload)  # Failed persistence cannot turn a refusal into a pass.
 
 
 def _credentials_valid(base: str, bearer: str) -> bool:
@@ -478,32 +535,25 @@ def main() -> int:
             return 0
         role = " ".join(role.split())
         owner = task_owner or role + " session"
+        read_succeeded = False
         try:
             base, bearer = neotoma_credentials()
             if not _credentials_valid(base, bearer):
-                return _block(
-                    "Owned task state is unknown: task read could not be made "
-                    "because Neotoma credentials are missing or malformed, or the address is not https."
-                )
-            read_error = None
+                return _allow_read_failure(session_id, role, owner, TaskReadError(
+                    "credentials", "Neotoma credentials are missing or malformed, or the address is not https"))
             try:
                 total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
-            except (TaskReadError, TimeoutError) as exc:
-                read_error = exc
-                total = exc.total if isinstance(exc, TaskReadError) else None
-                movable = exc.movable if isinstance(exc, TaskReadError) else []
-                unknown = ""
-            if read_error and total is None:
-                notice = _read_failure_notice(role, read_error)
-                return _block("Owned task state is unknown: " + notice, notice)
+                if unknown:
+                    return _allow_read_failure(session_id, role, owner, TaskReadError("incomplete", unknown))
+                idle = _within_limit(deadline, lambda: _idle_candidates(
+                    query_runnable_tasks(owner, base, bearer), owner)) if total else []
+            except Exception as exc:  # noqa: BLE001 — no partial read is evidence for a refusal
+                return _allow_read_failure(session_id, role, owner, exc)
+            read_succeeded = True
             if total == 0:
-                advice = ("That name is the task_owner in the role record: check it and correct it."
-                          if task_owner else "That name comes from the role: set task_owner in the role record.")
-                return _block(f"No task is assigned to '{owner}'. {advice}")
+                return 0
             # A turn is refused once, so the one refusal names everything that was found.
             reasons = []
-            if unknown:
-                reasons.append("Owned task state is unknown: " + unknown + ".")
             identifiers = sorted(movable)
             if movable and not _already_refused(session_id, role, owner, identifiers):
                 recorded = _record_refusal(session_id, role, owner, identifiers)
@@ -513,21 +563,6 @@ def main() -> int:
                     movement += (" The refusal receipt could not be written, so another stop may be refused too; "
                                  "move these tasks or record a blocker on each.")
                 reasons.append(movement)
-            notice = None
-            try:
-                if read_error:
-                    raise read_error
-                idle = _within_limit(deadline, lambda: _idle_candidates(
-                    query_runnable_tasks(owner, base, bearer), owner))
-            except Exception as exc:  # noqa: BLE001 — preserve work found before a failed read
-                failures = exc.failures if isinstance(exc, TaskReadError) and exc.failures else [exc]
-                notices = [_read_failure_notice(role, failure) for failure in failures]
-                notice = " ".join(notices)
-                reasons.append("Owned task state is unknown: " + notices[0])
-                try:
-                    idle = _idle_candidates(exc.rows, owner) if isinstance(exc, TaskReadError) else []
-                except ValueError:
-                    idle = []
             try:
                 path = si.state_path(session_id + "-idle-stop")
                 previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not path.is_symlink() else {}
@@ -557,22 +592,14 @@ def main() -> int:
                                    "The refusal receipt could not be written, so another stop may be refused too; "
                                    "dispatch the first task, set blocked_reason, or set status to in_progress.")
             if reasons:
-                return _block(" ".join(reasons), notice)
-            if notice:
-                print(json.dumps({"systemMessage": notice}))
+                return _block(" ".join(reasons))
             return 0
-        except Exception as exc:  # noqa: BLE001 — activated gate cannot trust a partial read
-            detail = str(exc)
-            limit = detail if "limit" in detail else "the stop gate encountered an unexpected error"
-            return _block(
-                "Owned task state is unknown: task read could not be made "
-                "because " + limit + "."
-            )
-    except Exception:  # noqa: BLE001 — role was found, so unknown stays closed
-        return _block(
-            "Owned task state is unknown: task read could not be made "
-            "because the stop gate encountered an unexpected error."
-        )
+        except Exception as exc:  # noqa: BLE001 — completed reads keep the refusal path
+            if read_succeeded:
+                return _block("Owned work was read but the stop gate could not finish its decision.")
+            return _allow_read_failure(session_id, role, owner, exc)
+    except Exception:  # noqa: BLE001 — damaged role state still refuses
+        return _unknown_role()
 
 
 if __name__ == "__main__":
