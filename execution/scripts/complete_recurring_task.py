@@ -5,17 +5,25 @@ Design: docs/foundation/work_model.md, "A recurring task is one live instance,
 and its completion creates the next". The order is the rule: the next task is
 created, linked with FOLLOWS and read back, and only then is this one closed. If
 a step fails, this task stays open and the same command can be run again: it
-finds the next task that is already there and creates no second one.
+finds the next task that is already there and creates no second one. If this task
+turns out to be closed already, because only the last answer was lost, the command
+says so, names the task that follows, and writes nothing.
 
     complete_recurring_task.py ent_...                shows what would happen
     complete_recurring_task.py ent_... --apply        does it
     ... --not-done                                    this occurrence did not happen
 
 Exit codes: 0 done (or shown), 1 refused or failed. Output names ids, dates and
-the rule, never the text of a task. Two kinds of task are refused. A payment task,
-because the payment run moves it. And a task that no person and no session holds:
+the rule, never the text of a task. Two kinds of task are refused. A task about a
+payment, and that includes yoga and therapy, which by a standing rule are never
+closed: the payment run moves its due date. And a task that no person and no session holds:
 the dispatcher starts a new task at once, whatever its due date, so the next one
 would run too early and could go round without end.
+
+This is a command for the tasks of today, which entered no workflow and have no
+`admission_class`. The design wants a task that enters a workflow to be created as
+one unit with its intake batch; nothing in this repository can do that yet. A task
+that has an `admission_class` is therefore refused, and what is created here has none.
 """
 
 from __future__ import annotations
@@ -46,6 +54,8 @@ COPIED = ("title", "description", "recurrence", "domain", "priority", "urgency",
 PAYMENT = ("payment_method", "payment_approved", "payment_event_id", "amount_eur_override",
            "beneficiary_entity_id", "beneficiary_name", "beneficiary_kind")
 _ID = re.compile(r"ent_[0-9a-f]{24}")
+AGAIN = "Run the command again: it says what is done and does the rest."
+MARK = "Next occurrence after {}."  # the first note of a next task: it says which run created it, before the link does
 
 
 class Refused(RuntimeError):
@@ -98,8 +108,26 @@ def link(request: Requester, kind: str, source: str, target: str) -> None:
             raise Refused(f"the {kind} link from {source} to {target} was not read back")
 
 
+def is_about_a_payment(task: dict[str, Any]) -> bool:
+    """A payment field is set, or the dispatcher's own list of words calls it a payment. Yoga and therapy are on that list."""
+    words = " ".join(str(task.get(field) or "") for field in ("title", "description", "domain", "tags"))
+    return any(task.get(field) not in (None, "", False) for field in PAYMENT) or "finance" in routing.infer_tags_from_text(words)
+
+
+def check_next(new: str, wanted: dict[str, Any], request: Requester) -> None:
+    """Refuse a next task that is already there, unless it is open and holds everything that a new one would get."""
+    if not _ID.fullmatch(new):
+        raise Refused("what follows this task has no usable id")
+    fields = read_task(new, request)
+    if not isinstance(fields.get("status"), str) or is_terminal(fields["status"]):
+        raise Refused(f"{new} follows this task but is not open")
+    problems = neotoma_io.mismatches({key: value for key, value in wanted.items() if key not in ("status", "notes")}, fields)
+    if problems:
+        raise Refused(f"{new} follows this task but differs in: " + ", ".join(p.split(":")[0] for p in problems))
+
+
 def find_next(task_id: str, wanted: dict[str, Any], request: Requester) -> str | None:
-    """The next task if an earlier run already created it."""
+    """The next task if it is already there: linked to this one, or created by an earlier run that stopped before the link."""
     found = {str(row.get("source_entity_id")) for row in links(request, "FOLLOWS", target_entity_id=task_id)}
     if not found:  # an earlier run may have stopped between creating the task and linking it
         answer = request("POST", "/entities/query", {
@@ -109,13 +137,14 @@ def find_next(task_id: str, wanted: dict[str, Any], request: Requester) -> str |
         if not isinstance(rows, list) or type(total) is not int or total != len(rows):
             raise Refused("the search for an existing next task was not complete")
         for row in rows:
-            fields = row.get("snapshot") or {}
-            same = all(fields.get(key) == wanted[key] for key in ("title", "due_date", "recurrence"))
-            if not same or is_terminal(fields.get("status")):
-                raise Refused(f"the search found {row.get('entity_id')}, which is not the next task")
+            if not str((row.get("snapshot") or {}).get("notes")).startswith(wanted["notes"]):
+                raise Refused(f"{row.get('entity_id')} has the same title and due date, but no run of this command created it for this task. "
+                              "If it is the next one, link it with FOLLOWS")
             found.add(str(row.get("entity_id")))
     if len(found) > 1:
         raise Refused("more than one task follows this one: " + ", ".join(sorted(found)))
+    for new in found:
+        check_next(new, wanted, request)
     return found.pop() if found else None
 
 
@@ -144,7 +173,21 @@ def close(task_id: str, status: str, closed: date, request: Requester) -> None:
             request("POST", "/correct", {"entity_id": task_id, "entity_type": "task", "field": field, "value": value,
                                          "idempotency_key": f"recurring-close-{task_id}-{field}-{value}"})
             if not right():
-                raise Refused(f"{field} was not read back; {task_id} may still be open")
+                raise Refused(f"{field} was not read back, so {task_id} may be open or closed. {AGAIN}")
+
+
+def already_closed(task_id: str, task: dict[str, Any], closed: date, request: Requester, say: Callable[[str], None]) -> str | None:
+    """Say how a closed task stands. Refused if nothing follows it although its rule goes on. Writes nothing."""
+    followers = sorted({str(row.get("source_entity_id")) for row in links(request, "FOLLOWS", target_entity_id=task_id)} - {task_id})
+    if len(followers) > 1:
+        raise Refused(f"{task_id} is already closed, and more than one task follows it: " + ", ".join(followers))
+    if followers:
+        say(f"{task_id} is already closed as {task['status']}, and {followers[0]} follows it. Nothing is left to do.")
+        return followers[0]
+    if next_due(task.get("recurrence"), day_of(task.get("due_date")), closed) is None:
+        say(f"{task_id} is already closed as {task['status']}, and its rule has ended. Nothing is left to do.")
+        return None
+    raise Refused(f"{task_id} is already closed, and no task follows it. This command does not reopen it: create the next task and link it with FOLLOWS")
 
 
 def complete(task_id: str, *, closed: date, done: bool = True, apply: bool = False,
@@ -154,10 +197,14 @@ def complete(task_id: str, *, closed: date, done: bool = True, apply: bool = Fal
     if not _ID.fullmatch(task_id):
         raise Refused("that is not the id of a task")
     task = read_task(task_id, request)
-    if any(task.get(field) not in (None, "", False) for field in PAYMENT):
-        raise Refused("this is a payment task; the payment run moves it")
-    if not isinstance(task.get("status"), str) or is_terminal(task["status"]):
-        raise Refused("the task is already closed, or has no status; a closed task is never opened again")
+    if task.get("admission_class") is not None:
+        raise Refused("the task was admitted to a workflow; its next one has to be admitted there too, which this command cannot do")
+    if is_about_a_payment(task):
+        raise Refused("this is a payment task, or yoga or therapy; it is never closed here, and the payment run moves its due date")
+    if not isinstance(task.get("status"), str):
+        raise Refused("the task has no status")
+    if is_terminal(task["status"]):
+        return already_closed(task_id, task, closed, request, say)
     if normalize(task["status"]) == TaskStatus.AWAITING_APPROVAL.value:
         raise Refused("the task waits for an approval")
     if holder([], assigned_to=task.get("assigned_to"), owner=task.get("owner")) not in (
@@ -172,7 +219,7 @@ def complete(task_id: str, *, closed: date, done: bool = True, apply: bool = Fal
         say(f"The rule has ended: no task follows {task_id}.")
     else:
         wanted = {key: task[key] for key in COPIED if task.get(key) not in (None, "", [])}
-        wanted.update(status=TaskStatus.PENDING.value, due_date=due.isoformat())
+        wanted.update(status=TaskStatus.PENDING.value, due_date=due.isoformat(), notes=MARK.format(task_id))
         new = find_next(task_id, wanted, request)
         parents = [str(row.get("target_entity_id")) for row in links(request, "PART_OF", source_entity_id=task_id)]
         say(f"Next task: {new or 'to be created'}, due {due.isoformat()}, rule {task['recurrence']!r}, "
@@ -202,9 +249,9 @@ def main(argv: list[str] | None = None) -> int:
     except (Refused, RecurrenceError, neotoma_http.NeotomaConfigError, routing.OperatorIdentityUnavailable) as exc:
         print(f"Refused: {exc}", file=sys.stderr)
     except neotoma_http.NeotomaRequestError as exc:
-        print(f"Neotoma answered HTTP {exc.status}. The task may still be open; run the command again.", file=sys.stderr)
+        print(f"Neotoma answered HTTP {exc.status}. The task may be open or closed. {AGAIN}", file=sys.stderr)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
-        print(f"Neotoma could not be read ({type(exc).__name__}). The task may still be open; run the command again.",
+        print(f"Neotoma could not be read ({type(exc).__name__}). The task may be open or closed. {AGAIN}",
               file=sys.stderr)
     else:
         return 0

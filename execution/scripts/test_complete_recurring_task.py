@@ -80,7 +80,7 @@ def test_the_next_task_is_created_linked_and_read_back_before_this_one_is_closed
     store = Store()
     new, said = run(store)
     assert store.tasks[new] == {"title": "Water the plants", "description": "All of them", "recurrence": "weekly", "priority": "high", "assigned_to": "garden session",
-                                "status": "pending", "due_date": "2027-01-15"}
+                                "status": "pending", "due_date": "2027-01-15", "notes": f"Next occurrence after {TASK}."}
     assert store.tasks[TASK]["status"] == "done" and store.tasks[TASK]["completed_date"] == "2027-01-09" and store.tasks[TASK]["due_date"] == "2027-01-08"
     assert ("FOLLOWS", new, TASK) in store.links and ("PART_OF", new, PLAN) in store.links
     assert store.writes() == ["/store", "/create_relationship", "/create_relationship", "/correct", "/correct"]
@@ -106,8 +106,8 @@ def test_a_run_that_stops_anywhere_can_be_run_again(fail_at, after):
         run(store)
     assert store.lowest == 1
     store.fail_at = None
-    if TASK in store.live():
-        run(store)
+    new, said = run(store)
+    assert [new] == store.live() and (f"Closed {TASK} as done." in said or f"{TASK} is already closed as done, and {new} follows it." in said)
     assert len(store.tasks) == 2 and store.lowest == 1
     assert store.live() == store.followers() and len(store.live()) == 1
     assert store.links.count(("PART_OF", store.live()[0], PLAN)) == 1
@@ -117,6 +117,39 @@ def test_the_run_has_as_many_requests_as_the_test_above_stops_at():
     store = Store()
     run(store)
     assert len(store.calls) == 18
+
+
+@pytest.mark.parametrize("ended", [False, True])
+@pytest.mark.parametrize("lost", ["the answer to the write", "its read-back"])
+def test_when_only_the_last_answer_is_lost_the_next_run_says_that_all_is_done(monkeypatch, capsys, lost, ended):
+    store = Store(recurrence="weekly until 2027-01-10") if ended else Store()
+    whole = Store(recurrence=store.tasks[TASK]["recurrence"])
+    run(whole)
+    complete = command.complete
+    monkeypatch.setattr(command, "complete", lambda *args, **options: complete(*args, request=store.request, **options))
+    store.fail_at, store.after = len(whole.calls) - (lost == "the answer to the write"), True
+    assert command.main([TASK, "--apply"]) == 1
+    assert store.tasks[TASK]["status"] == "done"
+    err = capsys.readouterr().err
+    assert "may be open or closed" in err and "Run the command again" in err and "private" not in err
+    store.fail_at, writes = None, store.writes()
+    assert command.main([TASK, "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert f"{TASK} is already closed as done" in out and "Nothing is left to do" in out and store.writes() == writes
+    assert "its rule has ended" in out if ended else f"{store.live()[0]} follows it" in out
+
+
+@pytest.mark.parametrize("status", ["done", "declined", "cancelled"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_closed_task_is_reported_and_not_changed(status, apply):
+    store = Store(status=status)
+    store.links += [("FOLLOWS", PLAN, TASK), ("FOLLOWS", TASK, TASK)]
+    new, said = run(store, apply=apply)
+    assert new == PLAN and said == f"{TASK} is already closed as {status}, and {PLAN} follows it. Nothing is left to do." and store.writes() == []
+    store.links.append(("FOLLOWS", "ent_" + "d" * 24, TASK))
+    with pytest.raises(command.Refused, match="more than one task follows it"):
+        run(store, apply=apply)
+    assert store.writes() == []
 
 
 def test_an_occurrence_that_did_not_happen_still_creates_the_next_one():
@@ -141,7 +174,7 @@ def test_a_late_task_leaves_the_missed_date_owed():
 
 
 @pytest.mark.parametrize("fields, reason", [
-    ({"status": "done"}, "already closed"), ({"status": "completed"}, "already closed"), ({"status": "cancelled"}, "already closed"), ({"status": None}, "no status"),
+    ({"status": "done"}, "already closed"), ({"status": "completed"}, "already closed"), ({"status": "cancelled"}, "no task follows it"), ({"status": None}, "no status"),
     ({"status": "awaiting_approval"}, "waits for an approval"), ({"title": " "}, "no title"), ({"title": None}, "no title"),
     ({"due_date": None}, "due date"), ({"due_date": "2027-02-30"}, "due date"), ({"due_date": "Friday"}, "due date"), ({"due_date": 20270108}, "due date"),
     *(({"due_date": bad}, "due date") for bad in (
@@ -155,6 +188,19 @@ def test_a_task_that_is_not_certain_is_refused_before_any_write(fields, reason):
     with pytest.raises((command.Refused, RecurrenceError), match=reason):
         run(store)
     assert store.writes() == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"title": "Yoga on Thursday"}, {"title": "THERAPY"}, {"description": "The weekly therapy session"}, {"domain": "yoga"}, {"tags": ["home", "yoga"]},
+    {"title": "Send the invoice"}, {"title": "Pay the rent"},
+])
+@pytest.mark.parametrize("done", [True, False])
+def test_yoga_therapy_and_payments_are_never_closed(fields, done):
+    store = Store(**fields)
+    before = {key: dict(task) for key, task in store.tasks.items()}
+    with pytest.raises(command.Refused, match="never closed here"):
+        run(store, done=done)
+    assert store.writes() == [] and store.tasks == before
 
 
 @pytest.mark.parametrize("fields", [
@@ -183,21 +229,93 @@ def test_a_stored_closing_day_is_read_as_a_whole(stored, same):
     assert command.is_on(stored, "2027-01-09") is same
 
 
-@pytest.mark.parametrize("fields, reason", [
-    ({"recurrence": "monthly"}, "not the next task"), ({"status": "completed"}, "not the next task"), ({}, None),
-])
-def test_a_task_with_the_same_title_and_date_is_taken_only_if_it_is_the_next_one(fields, reason):
+@pytest.mark.parametrize("value", ["workflow_entering", "aggregate_parent", "something else", ""])
+def test_a_task_that_was_admitted_to_a_workflow_is_refused(value):
+    store = Store(admission_class=value)
+    with pytest.raises(command.Refused, match="admitted to a workflow"):
+        run(store)
+    assert store.writes() == []
+
+
+OTHER = "ent_" + "c" * 24
+
+
+def with_another(linked, **fields):
+    """A store with a second task that would do as the next one, except for these fields."""
     store = Store()
-    other = "ent_" + "c" * 24
-    store.tasks[other] = {**store.tasks[TASK], "due_date": "2027-01-15", **fields}
-    store.links.append(("PART_OF", other, "ent_" + "d" * 24))
-    if reason:
-        with pytest.raises(command.Refused, match=reason):
-            run(store)
-        assert store.writes() == []
-    else:
-        assert run(store)[0] == other and "/store" not in store.writes() and store.followers() == [other]
-        assert ("PART_OF", other, PLAN) in store.links
+    store.tasks[OTHER] = {**store.tasks[TASK], "due_date": "2027-01-15", "notes": f"Next occurrence after {TASK}.", **fields}
+    store.links += [("PART_OF", OTHER, "ent_" + "d" * 24)] + [("FOLLOWS", OTHER, TASK)] * linked
+    return store
+
+
+@pytest.mark.parametrize("notes", [None, "", "private note", "Next occurrence after ent_" + "e" * 24 + ".", f"See: Next occurrence after {TASK}."])
+@pytest.mark.parametrize("status", ["pending", "done"])
+def test_a_task_that_only_looks_like_the_next_one_is_not_taken(notes, status):
+    store = with_another(False, notes=notes, status=status)
+    with pytest.raises(command.Refused, match=f"{OTHER} has the same title and due date") as error:
+        run(store)
+    assert store.writes() == [] and TASK in store.live() and "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("linked, fields", [
+    (False, {}), (False, {"notes": f"Next occurrence after {TASK}. And a later note."}), (False, {"status": "in_progress"}),
+    (True, {}), (True, {"notes": "linked by a person"}), (True, {"notes": None}), (True, {"status": "in_progress"}),
+])
+def test_the_next_task_that_is_already_there_is_taken(linked, fields):
+    store = with_another(linked, **fields)
+    before = dict(store.tasks[OTHER])
+    assert run(store)[0] == OTHER and "/store" not in store.writes() and store.followers() == [OTHER]
+    assert ("PART_OF", OTHER, PLAN) in store.links and store.tasks[OTHER] == before and store.live() == [OTHER]
+
+
+@pytest.mark.parametrize("fields, reason", [
+    *(({"status": status}, "is not open") for status in ("done", "completed", "cancelled", "declined", "superseded", None)),
+    *(({field: value}, f"differs in: {field}$") for field, value in (
+        ("recurrence", "monthly"), ("description", "private words"), ("priority", "low"), ("assigned_to", "cicada"))),
+])
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_next_task_that_is_closed_or_different_is_refused(linked, apply, fields, reason):
+    store = with_another(linked, **fields)
+    with pytest.raises(command.Refused, match=f"{OTHER} follows this task but {reason}") as error:
+        run(store, apply=apply)
+    assert store.writes() == [] and store.tasks[TASK]["status"] == "pending" and "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("fields, field", [({"title": "private title"}, "title"), ({"due_date": "2027-01-22"}, "due_date")])
+def test_a_linked_task_of_another_title_or_day_is_refused(fields, field):
+    store = with_another(True, **fields)
+    with pytest.raises(command.Refused, match=f"differs in: {field}$"):
+        run(store)
+    assert store.writes() == []
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ({}, "not read back as a task"), ({"entity_id": OTHER, "entity_type": "note", "snapshot": {"status": "pending"}}, "not read back as a task"),
+])
+def test_a_linked_next_task_that_is_missing_or_no_task_is_refused(answer, reason):
+    store = with_another(True)
+    store.answers[f"/entities/{OTHER}"] = answer
+    with pytest.raises(command.Refused, match=reason):
+        run(store)
+    assert store.writes() == []
+
+
+@pytest.mark.parametrize("source", ["", "ent_1", TASK + "/../x"])
+def test_a_link_from_something_without_a_usable_id_is_refused(source):
+    store = Store()
+    store.links.append(("FOLLOWS", source, TASK))
+    with pytest.raises(command.Refused, match="no usable id"):
+        run(store)
+    assert store.writes() == []
+
+
+def test_a_task_that_follows_itself_has_no_next_one():
+    store = Store()
+    store.links.append(("FOLLOWS", TASK, TASK))
+    with pytest.raises(command.Refused, match="differs in: due_date"):
+        run(store)
+    assert store.writes() == []
 
 
 def test_another_task_due_on_the_same_day_does_not_matter():
@@ -215,7 +333,7 @@ def test_two_next_tasks_are_refused():
 
 
 @pytest.mark.parametrize("dropped, reason", [
-    ("recurrence", "differs in: recurrence"), ("due_date", "differs in: due_date"), ("FOLLOWS", "FOLLOWS link"), ("PART_OF", "PART_OF link"),
+    ("recurrence", "differs in: recurrence"), ("notes", "differs in: notes"), ("due_date", "differs in: due_date"), ("FOLLOWS", "FOLLOWS link"), ("PART_OF", "PART_OF link"),
 ])
 def test_a_write_that_did_not_land_leaves_this_task_open(dropped, reason):
     store = Store()
@@ -230,7 +348,7 @@ def test_a_close_that_did_not_land_is_not_reported_as_done(field):
     store = Store()
     store.not_closed = {field}
     said = []
-    with pytest.raises(command.Refused, match=f"{field} was not read back"):
+    with pytest.raises(command.Refused, match=f"{field} was not read back, so {TASK} may be open or closed. Run the command again"):
         command.complete(TASK, closed=CLOSED, apply=True, request=store.request, say=said.append)
     assert TASK in store.live() and not any(line.startswith("Closed") for line in said)
 
@@ -244,7 +362,7 @@ ITSELF = {"entity_id": TASK, "snapshot": FULL}
         {}, {"relationships": []}, {"relationships": [], "total": 3}, {"relationships": [], "total": False}, {"relationships": None, "total": 0})),
     *(("/entities/query", answer, "search for an existing next task") for answer in (
         {}, {"entities": []}, {"entities": [], "total": 1}, {"entities": [], "total": None}, {"entities": [], "total": False}, {"entities": None, "total": 0})),
-    ("/entities/query", {"entities": [ITSELF], "total": 1}, "not the next task"), ("/entities/query", {"entities": [{"entity_id": PLAN}], "total": 1}, "not the next task"),
+    ("/entities/query", {"entities": [ITSELF], "total": 1}, "no run of this command"), ("/entities/query", {"entities": [{"entity_id": PLAN}], "total": 1}, "no run of this command"),
     *(("/store", answer, "a task of its own") for answer in (
         {}, {"entities": []}, {"entities": [{}]}, {"entities": [{"entity_id": TASK}]}, {"entities": [{"entity_id": "new"}]}, {"entities": [{"entity_id": PLAN}] * 2})),
     *((f"/entities/{TASK}", answer, "not read back as a task") for answer in (
@@ -285,6 +403,7 @@ def test_the_command_ends_with_1_and_names_the_reason_without_private_text(monke
     assert command.main([TASK]) == 1
     err = capsys.readouterr().err
     assert words in err and "private" not in err
+    assert ("may be open or closed. Run the command again" in err) is (not err.startswith("Refused"))
 
 
 @pytest.mark.parametrize("extra, expected", [([], (False, True)), (["--apply"], (True, True)), (["--apply", "--not-done"], (True, False))])
