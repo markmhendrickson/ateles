@@ -111,7 +111,7 @@ def test_a_path_that_cannot_be_looked_at_is_not_reported_as_absent(tmp_path, mon
         monkeypatch.setattr(Path, "read_bytes", unknown)
     found, left, there = files.read_record(tmp_path), files.stopped_write(tmp_path), files.is_there(tmp_path / "x")
     monkeypatch.undo()
-    assert found is None or (written and found == {FIRST})
+    assert found is None
     assert left == tmp_path / PART and there is True
 
 
