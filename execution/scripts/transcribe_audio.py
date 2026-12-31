@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -690,6 +691,10 @@ def _merge_word_events_by_utterance(
         return None
 
     merged = group_utterances(words, gap=_utterance_gap_seconds(), stitch=_utterance_stitch_seconds())
+    words_in = Counter((e["group"], token) for e in words for token in e["text"].split())
+    words_out = Counter((u["group"], token) for u in merged for token in u["text"].split())
+    if words_in != words_out:
+        raise IncompleteTranscriptionResult("ERR_INCOMPLETE_TRANSCRIPTION_RESULT: merged word count mismatch by channel")
 
     parts: list[str] = []
     for u in merged:

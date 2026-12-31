@@ -1332,3 +1332,56 @@ def test_is_cloud_evicted_false_for_real_file(tmp_path):
 
     assert is_cloud_evicted(_write_audio(tmp_path / "rec.m4a")) is False
     assert is_cloud_evicted(tmp_path / "missing.m4a") is False
+
+
+def _guard_events(*rows):
+    return [
+        {"start": float(i), "end": i + 0.2, "group": group, "text": word}
+        for i, (word, group) in enumerate(rows)
+    ]
+
+
+def _guard_patched(monkeypatch, transform):
+    original = ta.group_utterances
+    monkeypatch.setattr(ta, "group_utterances", lambda events, **kw: transform(original(events, **kw)))
+
+
+def test_merge_keeps_every_word_of_a_normal_call():
+    events = _guard_events(("yes", 0), ("yes", 0), ("hello", 1), ("world", 1), ("yes", 1))
+    text = ta._merge_word_events_by_utterance(events, {0: "System", 1: "Mic"})
+    assert text.count("yes") == 3 and "hello world" in text
+
+
+def test_merge_keeps_every_word_of_a_diarized_call():
+    events = _guard_events(("one", "A"), ("two", "B"), ("three", "A"))
+    text = ta._merge_word_events_by_utterance(events, {"A": "Ana", "B": "Bo"})
+    assert "one" in text and "two" in text and "three" in text
+
+
+def test_merge_refuses_a_channel_whose_words_are_lost(monkeypatch):
+    _guard_patched(monkeypatch, lambda utterances: [u for u in utterances if u["group"] != 1])
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)), {0: "System", 1: "Mic"})
+
+
+def test_merge_refuses_one_repeated_word_lost(monkeypatch):
+    def drop_one_yes(utterances):
+        for u in utterances:
+            u["text"] = u["text"].replace("yes yes", "yes", 1)
+        return utterances
+
+    _guard_patched(monkeypatch, drop_one_yes)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("yes", 0), ("yes", 0)), {0: "System", 1: "Mic"})
+
+
+def test_merge_refuses_words_moved_to_the_other_channel(monkeypatch):
+    def move_mic_to_system(utterances):
+        for u in utterances:
+            if u["group"] == 1:
+                u["group"] = 0
+        return utterances
+
+    _guard_patched(monkeypatch, move_mic_to_system)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("remote", 0), ("micword", 1)), {0: "System", 1: "Mic"})
