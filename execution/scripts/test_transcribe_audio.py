@@ -487,6 +487,85 @@ def test_elevenlabs_multichannel_regression_guard():
     assert "Vexcorb" not in text
 
 
+def _two_channel_body(first_words, second_words, *, second_text=None):
+    def channel(words, text):
+        return {"text": text, "language_code": "en", "words": [
+            {"type": "word", "start": i, "end": i + 0.2, "text": word, "channel_index": index}
+            for i, (word, index) in enumerate(words)
+        ]}
+
+    return {"transcripts": [
+        channel(first_words, " ".join(word for word, _ in first_words)),
+        channel(second_words, second_text if second_text is not None else " ".join(word for word, _ in second_words)),
+    ]}
+
+
+def test_multichannel_keeps_both_channels_and_quiet_side():
+    # Separate transcript position remains authoritative if a word carries
+    # a duplicate channel index from the other side.
+    body = _two_channel_body([("remote", 0), ("speaks", 0)], [("yes", 0)])
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[System]\nremote speaks" in text
+    assert "[Mic]\nyes" in text
+    assert "no speech detected" not in text
+
+
+@pytest.mark.parametrize("index", [None, "odd", 7, "1"])
+def test_multichannel_odd_word_channel_index_keeps_words(index):
+    body = _two_channel_body([("remote", 0)], [("micword", index)])
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[Mic]\nmicword" in text
+    assert "[System]\nremote" in text
+
+
+def test_multichannel_empty_and_missing_channels_are_visible():
+    empty = _two_channel_body([("remote", 0)], [])
+    text, _ = ta._parse_elevenlabs_stt_response_raw(empty, "en")
+    assert "channel 1 (mic): no speech detected" in text.lower()
+    missing = {"transcripts": empty["transcripts"][:1]}
+    text, _ = ta._parse_elevenlabs_stt_response_raw(missing, "en")
+    assert "channel 1 (mic): transcript missing" in text.lower()
+
+
+def test_multichannel_text_without_timestamps_is_retained():
+    body = _two_channel_body([("remote", 0)], [], second_text="mic text survives")
+    text, _ = ta._parse_elevenlabs_stt_response_raw(body, "en")
+    assert "[System]\nremote" in text
+    assert "[Mic]\nmic text survives" in text
+
+
+def test_multichannel_merge_refuses_lost_words(monkeypatch):
+    body = _two_channel_body([("remote", 0)], [("micword", 1)])
+    original = ta.group_utterances
+
+    def lose_mic(events, **kwargs):
+        return original([event for event in events if event["group"] != 1], **kwargs)
+
+    monkeypatch.setattr(ta, "group_utterances", lose_mic)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._parse_elevenlabs_stt_response_raw(body, "en")
+
+
+def test_split_multichannel_result_reports_empty_side(tmp_path, monkeypatch):
+    audio = tmp_path / "synthetic.wav"
+    audio.write_bytes(b"synthetic")
+    body = _two_channel_body([("remote", 0)], [])
+    next_body = _two_channel_body([("continued", 0)], [])
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-test-only")
+    monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "1")
+    with patch.object(ta, "get_audio_channel_count", return_value=2), patch.object(
+        ta, "get_audio_duration", return_value=2.0
+    ), patch.object(
+        ta, "_ffmpeg_split_audio_segments", return_value=([audio, audio], tmp_path / "segments")
+    ), patch.object(
+        ta, "prepare_elevenlabs_upload_file", side_effect=lambda path, **kwargs: (path, None)
+    ), patch.object(ta, "_post_elevenlabs_stt_raw", side_effect=[body, next_body]):
+        result = ta.transcribe_with_elevenlabs_speech_to_text(audio)
+    assert "channel 1 (mic): no speech detected" in result["transcription_text"].lower()
+    assert "remote continued" in result["transcription_text"]
+    assert len(result["raw_response"]["segments"]) == 2
+
+
 # ---------------------------------------------------------------------------
 # Content-addressed transcription idempotency (ateles#625)
 #
@@ -622,6 +701,9 @@ def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch):
     """The hash must be persisted, or the lookup has nothing to match against."""
     audio = _write_audio(tmp_path / "rec.m4a")
     captured = {}
+    transcript, _ = ta._parse_elevenlabs_stt_response_raw(
+        _two_channel_body([("remote", 0)], []), "en"
+    )
 
     class _Proc:
         returncode = 0
@@ -646,7 +728,7 @@ def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch):
     ta.save_transcription(
         audio,
         {
-            "transcription_text": "hello",
+            "transcription_text": transcript,
             "language": "en",
             "audio_duration_seconds": 1.0,
             "file_size_bytes": 10,
@@ -656,6 +738,7 @@ def test_stored_entity_records_the_content_hash(tmp_path, monkeypatch):
 
     entity = captured["entities"][0]
     assert entity["audio_content_sha256"] == ta._audio_content_hash(audio)
+    assert "channel 1 (mic): no speech detected" in entity["transcription_text"].lower()
 
 
 def test_stored_entity_records_transcription_engine_and_model(tmp_path, monkeypatch):
