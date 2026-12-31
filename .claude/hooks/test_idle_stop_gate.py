@@ -135,15 +135,25 @@ class TaskRules(GateCase):
         notices = json.loads(self.receipt.read_text())["read_notices"]
         self.assertEqual(set(notices), {"timeout", "http"})
 
-    def test_failed_reads_announce_once_after_role_change(self):
+    def test_failed_reads_announce_once_across_role_and_owner_changes(self):
         self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
         self.assertIn("turn was allowed", self.output["systemMessage"])
         self.role_record("Payments desk", task_owner=OWNER)
         self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
-        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertNotIn("systemMessage", self.output)
         self.assert_refused(MOVE, [task()])
+        self.role_record("Payments desk", task_owner="Another owner")
         self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
         self.assertNotIn("systemMessage", self.output)
+        self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout"])
+
+    def test_failed_reads_announce_once_after_owner_change(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.role_record(task_owner="Another owner")
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertNotIn("systemMessage", self.output)
+        self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout"])
 
     def test_two_failures_of_same_cause_emit_one_notice(self):
         messages = []
@@ -160,6 +170,18 @@ class TaskRules(GateCase):
             self.assertEqual(self.stop(error), (0, ""))
             self.assertIn("turn was allowed", self.output["systemMessage"])
         self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout", "http"])
+
+    def test_new_session_emits_notice_for_same_cause(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        new_session = self.role_path.stem.removesuffix("-role") + "-next"
+        role = json.loads(self.role_path.read_text())
+        role["session_id"] = new_session
+        si.state_path(new_session + "-role").write_text(json.dumps(role))
+        self.assertEqual(self.stop(TimeoutError("slow read"), event={"session_id": new_session}), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertEqual(json.loads(si.state_path(new_session + "-idle-stop").read_text())["read_notices"],
+                         ["timeout"])
 
     def test_unwritable_receipt_announces_on_each_failure(self):
         with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):

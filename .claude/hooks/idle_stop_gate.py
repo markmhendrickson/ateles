@@ -366,18 +366,22 @@ def _read_notice_cause(error: Exception) -> str:
     return "timeout" if isinstance(error, TimeoutError) else "unreadable"
 
 
-def _receipt(session_id: str, role: str, owner: str) -> dict:
+def _session_receipt(session_id: str) -> dict:
     path = si.state_path(session_id + "-idle-stop")
     try:
         if path.is_symlink() or path.stat().st_size > 32_000:
             return {}
         state = json.loads(path.read_text(encoding="utf-8"))
-        if (isinstance(state, dict) and state.get("session_id") == session_id
-                and state.get("role") == role and state.get("owner") == owner):
+        if isinstance(state, dict) and state.get("session_id") == session_id:
             return state
     except (OSError, ValueError, TypeError):
         pass
     return {}
+
+
+def _receipt(session_id: str, role: str, owner: str) -> dict:
+    state = _session_receipt(session_id)
+    return state if state.get("role") == role and state.get("owner") == owner else {}
 
 
 def _read_notices(receipt: dict) -> list[str]:
@@ -410,7 +414,7 @@ def _allow_read_failure(session_id: str, role: str, owner: str, error: Exception
     notice = _read_failure_notice(role, error)
     try:
         previous = _receipt(session_id, role, owner)
-        notices = _read_notices(previous)
+        notices = _read_notices(_session_receipt(session_id))
     except (OSError, ValueError):
         previous, notices = {}, []
     if cause in notices:
@@ -454,7 +458,7 @@ def _record_refusal(session_id: str, role: str, owner: str, identifiers: list[st
         payload["at"] = previous.get("at", 0)
     if "idle_at" in previous:
         payload["idle_at"] = previous["idle_at"]
-    payload["read_notices"] = _read_notices(previous)
+    payload["read_notices"] = _read_notices(_session_receipt(session_id))
     if idle:
         payload["idle_at"] = time.time()
     return _write_receipt(path, payload)  # Failed persistence cannot turn a refusal into a pass.
