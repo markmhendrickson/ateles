@@ -29,6 +29,12 @@ import check_pr_design_basis as design  # noqa: E402
 GOOD = frozenset({"SUCCESS"})
 PATH = re.compile(r"(?<![\w/])[^\s/`\"'<>()\[\]{},;:]+/[^\s`\"'<>()\[\]{},;:#]+(?: [^\s`\"'<>()\[\]{},;:#]+)*\.[A-Za-z0-9]+")
 BACKTICK_FILE = re.compile(r"`([^`\n]+/[^`\n]+\.[A-Za-z0-9]+)`")
+PATH_SHAPED = re.compile(r"(?<![\w/])/?[^\s/`\"'<>()\[\]{},;:]+/[^\n`\"'<>]*\.[A-Za-z0-9]+")
+INTRODUCED_PATH = re.compile(r"(?im)\bchanged\s+([^\n`\"'<>\[\]{};:]*\.[A-Za-z0-9]+)")
+RUN_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "COMPLETED", "WAITING", "REQUESTED", "PENDING"})
+RUN_CONCLUSIONS = frozenset({"SUCCESS", "FAILURE", "NEUTRAL", "CANCELLED", "SKIPPED",
+                             "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"})
+STATUS_CONCLUSIONS = frozenset({"SUCCESS", "FAILURE", "ERROR", "PENDING"})
 MAX_PERCENT_DECODE_PASSES = 4
 
 
@@ -46,6 +52,25 @@ def decoded_body_paths(body: str) -> str:
     return decoded
 
 
+def unvalidated_path_tokens(body: str, named: set[str]) -> list[str]:
+    """Use a permissive scan to refuse path syntax the exact matcher missed."""
+    unaccounted = set()
+    for match in PATH_SHAPED.finditer(body):
+        candidate = match.group()
+        # A file-like extension can be only the first part of a name.
+        if match.end() < len(body) and body[match.end()] in "()+,&":
+            suffix = re.match(r"[^\s`\"'<>\[\]{};:]+", body[match.end():])
+            if suffix and re.search(r"[A-Za-z0-9]", suffix.group()):
+                candidate += suffix.group().rstrip(".")
+        if candidate not in named:
+            unaccounted.add(candidate)
+    for match in INTRODUCED_PATH.finditer(body):
+        candidate = match.group(1).strip()
+        if candidate not in named:
+            unaccounted.add(candidate)
+    return sorted(unaccounted)
+
+
 def _creation_order(check: dict) -> int:
     """Creation order of a check record: GitHub numbers runs and statuses in the order
     they were created, so the newest record has the highest id. A start time is not a
@@ -57,20 +82,39 @@ def _creation_order(check: dict) -> int:
     return value
 
 
+def _validate_check(check: dict) -> tuple[str, str]:
+    """Reject every unreadable row before a newer record can supersede it."""
+    if not isinstance(check, dict):
+        raise ValueError("check row unreadable")
+    name = check.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("check name unreadable")
+    kind = check.get("kind", "check_run")
+    if kind not in ("check_run", "status"):
+        raise ValueError(f"check {name} has unreadable kind")
+    status = check.get("status")
+    if not isinstance(status, str) or status not in RUN_STATUSES:
+        raise ValueError(f"check {name} has unreadable status")
+    if "conclusion" not in check:
+        raise ValueError(f"check {name} has unreadable conclusion")
+    conclusion = check["conclusion"]
+    if status == "COMPLETED":
+        allowed = STATUS_CONCLUSIONS if kind == "status" else RUN_CONCLUSIONS
+        if not isinstance(conclusion, str) or conclusion not in allowed:
+            raise ValueError(f"check {name} has unreadable conclusion")
+    elif conclusion not in (None, ""):
+        raise ValueError(f"check {name} has unreadable conclusion")
+    _creation_order(check)
+    return kind, name
+
+
 def latest_checks(checks: list[dict]) -> dict[tuple[str, str], dict]:
     """The newest record per check, newest by creation order. A malformed row, an
     unreadable id, or two different results with the same id makes the history
     unresolved. A commit status and a check run with the same name are separate checks."""
     latest: dict[tuple[str, str], dict] = {}
     for check in checks:
-        if not isinstance(check, dict):
-            raise ValueError("check row unreadable")
-        name = check.get("name") or check.get("context")
-        if not isinstance(name, str) or not name:
-            raise ValueError("check name unreadable")
-        kind = check.get("kind", "check_run")
-        if kind not in ("check_run", "status"):
-            raise ValueError(f"check {name} has unreadable kind")
+        kind, name = _validate_check(check)
         key = (kind, name)
         order = _creation_order(check)
         if key not in latest:
@@ -131,6 +175,9 @@ def evaluate(pr: dict, *, path_exists, scan_clean, size_limit: int = 1200) -> li
         reasons.append(str(exc))
         decoded_body = body
     named = set(PATH.findall(decoded_body)) | set(BACKTICK_FILE.findall(decoded_body))
+    unaccounted = unvalidated_path_tokens(decoded_body, named)
+    if unaccounted:
+        reasons.append("body path tokens unvalidated: " + ", ".join(unaccounted))
     for value in values:
         for citation in design.check_design_basis(value).citations:
             named.add(citation.split("#", 1)[0])
@@ -183,12 +230,24 @@ def head_checks(repo: str, head: str) -> list[dict]:
         raise ValueError("commit-status pages unreadable")
     if not all(isinstance(row, dict) for page in status_pages for row in page):
         raise ValueError("commit-status rows unreadable")
-    checks = [{"name": row.get("name"), "status": str(row.get("status") or "").upper(),
-               "conclusion": str(row.get("conclusion") or "").upper(), "id": row.get("id")}
-              for row in runs]
-    checks += [{"name": row.get("context"), "status": "COMPLETED" if row.get("state") != "pending" else "PENDING",
-                "conclusion": str(row.get("state") or "").upper(), "id": row.get("id"), "kind": "status"}
-               for page in status_pages for row in page]
+    checks = []
+    for row in runs:
+        if "status" not in row or "conclusion" not in row:
+            raise ValueError("check-run status or conclusion unreadable")
+        status, conclusion = row["status"], row["conclusion"]
+        checks.append({"name": row.get("name"), "status": status.upper() if isinstance(status, str) else status,
+                       "conclusion": conclusion.upper() if isinstance(conclusion, str) else conclusion,
+                       "id": row.get("id")})
+    for page in status_pages:
+        for row in page:
+            state = row.get("state")
+            if not isinstance(state, str) or state.lower() not in {"success", "failure", "error", "pending"}:
+                raise ValueError("commit status state unreadable")
+            checks.append({"name": row.get("context"), "status": "PENDING" if state.lower() == "pending" else "COMPLETED",
+                           "conclusion": None if state.lower() == "pending" else state.upper(),
+                           "id": row.get("id"), "kind": "status"})
+    for check in checks:
+        _validate_check(check)
     return checks
 
 

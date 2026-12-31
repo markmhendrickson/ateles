@@ -495,3 +495,95 @@ def test_check_diagnosis_keeps_state_kind_and_shared_name():
     assert any("failed: status 'ci/build'" in line for line in result)
     assert any("pending: check run 'pytest'" in line for line in result)
     assert any("pending: check run 'ci/build'" in line for line in result)
+
+
+@pytest.mark.parametrize("missing_path", [
+    "/docs/invalid.md",
+    "docs/missing  file.md",
+    "docs/missing(file).md",
+    "docs/missing+file.md",
+    "docs/missing,file.md",
+    "docs/missing&file.md",
+    "docs/missing.py(extra).md",
+    "docs/missing.py(extra)",
+    "my dir/file.py",
+])
+def test_unquoted_invalid_base_path_refuses(tmp_path, capsys, missing_path):
+    data = pr(body=BODY + f"\nChanged {missing_path}.")
+    fake_run, _seen = _runner(tmp_path, data=data)
+
+    def missing(command, **kwargs):
+        if command[:3] == ["git", "cat-file", "-e"] and command[3].endswith(":" + missing_path):
+            return subprocess.CompletedProcess(command, 128, "", "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, missing) == 1
+    out = capsys.readouterr().out
+    assert missing_path in out and "body path" in out and "GATE PASS" not in out
+
+
+def test_unvalidated_path_token_never_passes_for_small_alphabet(tmp_path, capsys):
+    for middle in ("  ", "(", "+", ",", "&", ")"):
+        token = f"docs/a{middle}b.py"
+        data = pr(body=BODY + f"\nChanged {token}.")
+        fake_run, _seen = _runner(tmp_path, data=data)
+        with patch.object(gate, "path_on_base", side_effect=lambda tree, base, path: path != token):
+            result = _main(tmp_path, fake_run)
+        out = capsys.readouterr().out
+        assert result == 1 and token in out and "GATE PASS" not in out
+
+
+def test_complete_dotted_path_remains_valid():
+    body = BODY + "\nChanged docs/release.v2.md."
+    assert reasons(pr(body=body), paths={"docs/foundation/principles.md", "execution/scripts/a.py",
+                                         "docs/release.v2.md"}) == []
+
+
+@pytest.mark.parametrize("kind", ["check-runs", "statuses"])
+@pytest.mark.parametrize("fault", ["missing-status", "unknown-status", "empty-status",
+                                     "missing-conclusion", "missing-name", "non-object"])
+def test_malformed_older_check_record_refuses_before_newer_green(tmp_path, capsys, kind, fault):
+    fake_run, _seen = _runner(tmp_path)
+    if kind == "check-runs":
+        older = {"id": 10, "name": "unit", "status": "completed", "conclusion": "success"}
+        newer = {"id": 20, "name": "unit", "status": "completed", "conclusion": "success"}
+        status_key, conclusion_key = "status", "conclusion"
+    else:
+        older = {"id": 10, "context": "unit", "state": "success"}
+        newer = {"id": 20, "context": "unit", "state": "success"}
+        status_key = conclusion_key = "state"
+    if fault == "non-object":
+        older = None
+    elif fault == "missing-name":
+        older.pop("name" if kind == "check-runs" else "context")
+    elif fault in ("missing-status", "missing-conclusion"):
+        older.pop(status_key if fault == "missing-status" else conclusion_key)
+    elif fault == "unknown-status":
+        older[status_key] = "unknown"
+    else:
+        older[status_key] = ""
+
+    def malformed(command, **kwargs):
+        if command[0] == "gh" and kind in command[2]:
+            value = ([{"total_count": 2, "check_runs": [older, newer]}]
+                     if kind == "check-runs" else [[older, newer]])
+            return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, malformed) == 1
+    out = capsys.readouterr().out
+    assert "checks unreadable" in out and "GATE PASS" not in out
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("fault", ["status", "conclusion", "name", "row"])
+def test_selector_validates_older_rows_before_replacement(kind, fault):
+    older = {"kind": kind, "name": "unit", "status": "COMPLETED",
+             "conclusion": "SUCCESS", "id": 10}
+    newer = {**older, "id": 20}
+    if fault == "row":
+        older = None
+    else:
+        older.pop(fault)
+    state, _details = gate.check_state([older, newer])
+    assert state == "unreadable"
