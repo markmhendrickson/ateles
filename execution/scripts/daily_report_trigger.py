@@ -50,15 +50,20 @@ def _delivered(marker: Path) -> bool | None:
         return None
 
 
-def _alert(notify, day: str, message: str, environ) -> None:
+def send_alert(notify, day: str, message: str, environ, kind: str = "trigger") -> bool:
+    """Whether the alert went out now. One of a kind goes out per day; the notifier holds back a repeat."""
     state = environ.get(STATE_SETTING, "").strip()
     home = environ.get("HOME", os.environ.get("HOME", ""))
     if home and state.startswith(home + os.sep):
         state = "~" + state[len(home):]
     message += (f". Run records: {state or '~/.local/state/ateles/daily-report'}; "
                 "logs: ~/Library/Logs/ateles")
-    if notify(message, priority="critical", handler="daily-report",
-              dedupe_key=f"daily-report:trigger:{day}", retryable=True) is not True:
+    return notify(message, priority="critical", handler="daily-report",
+                  dedupe_key=f"daily-report:{kind}:{day}", retryable=True) is True
+
+
+def _alert(notify, day: str, message: str, environ) -> None:
+    if not send_alert(notify, day, message, environ):
         raise RuntimeError(f"daily report alert not confirmed: {message}")
 
 
