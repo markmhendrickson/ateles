@@ -7410,20 +7410,29 @@ def test_the_fly_budget_still_refuses_a_dispatch_the_mac_gate_would_refuse(
         fly_env, seam, monkeypatch, tmp_path):  # fmt: skip
     import harness_router as hr
 
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     spawned, fake_exec = seam
     monkeypatch.setenv("APIS_USAGE_GATE", "on")
     monkeypatch.setenv("APIS_USAGE_PROBE", "off")
-    monkeypatch.setenv("APIS_USAGE_GATED_PROVIDERS", "claude")
+    monkeypatch.setenv("APIS_HARNESS_PROVIDERS", "codex")
+    monkeypatch.setenv("APIS_USAGE_GATED_PROVIDERS", "codex")
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
+    codex = tmp_path / "codex"
+    codex.write_text("#!/bin/sh\nexit 0\n")
+    codex.chmod(0o755)
+    monkeypatch.setattr(skill_runner, "CODEX_BIN", str(codex))
     monkeypatch.setenv("APIS_HARNESS_USAGE_FILE", str(tmp_path / "usage.json"))
-    hr.record_usage("claude", [{"name": "weekly_all", "used_percent": 95.0,
+    hr.record_usage("codex", [{"name": "weekly_all", "used_percent": 95.0,
                                 "resets_at": hr._iso_from_wall(time.time() + 3 * 86400)}])
-    assert hr.provider_exclusion_reason("claude", {"claude": "/usr/bin/claude-test"})
+    assert hr.provider_exclusion_reason("codex", {"codex": str(codex)})
     fake = FakeFly()
     executor, minted, _ = make_executor(fake, **EXHAUSTING)
     monkeypatch.setattr(fly_runner, "get_executor", lambda: executor)
     with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = asyncio.run(skill_runner.run_skill(
-            "lanius", "check the gates", role="lanius", provider="claude", runner="fly",
+            "lanius", "check the gates", role="lanius", provider="codex", runner="fly",
             repository="owner/repo", github_token=""))  # fmt: skip
     assert not result.ok and "budget" in result.error  # the Fly cap, not the Mac's gate
     assert not fake.calls("POST", "/machines") and spawned == []

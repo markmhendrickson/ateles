@@ -26,7 +26,6 @@ import skill_runner
 from test_fly_runner import (  # noqa: F401 -- fixtures
     Clock,
     FakeFly,
-    _no_network_role,
     fly_env,
     make_executor,
     seam,
@@ -41,6 +40,9 @@ def loop(fly_env, seam, monkeypatch, tmp_path):  # noqa: F811 -- pytest fixtures
     """The provider loop over real Fly-forced attempts. Returns a runner and
     what it observed: attempts, local spawns, cooldowns, Machines API."""
     spawned, fake_exec = seam
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     # These tests are about moving between providers, Cursor among them, so it
     # is turned on here; test_fly_cloud_tool_selection.py covers it being off.
     monkeypatch.setattr(fly_runner, "CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP", True)
@@ -240,13 +242,18 @@ HOST_FULL = (409, "insufficient memory available to fulfill request")
 
 @pytest.fixture
 def unforced(loop, monkeypatch):
-    """``run_skill`` with codex first and claude second, both bound for Fly.
+    """``run_skill`` with codex first and cursor second, both bound for Fly.
     ``claim(handler)`` answers every claim update of a login machine."""
     _, seen = loop
     fake = seen["fake"]
     # Codex can take this job here: what stops it is only its login machine.
     monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-codex")
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "carry_forward_check")
+    # Cursor runs per job here, so a refused Codex login claim can still
+    # reach a permitted Fly provider without opting the task in to Claude.
+    monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset({"codex"}))
+    monkeypatch.setattr(
+        fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"codex", "cursor"}))
     # A Mac that could run anything: an unwanted local fallback would show.
     monkeypatch.setattr(skill_runner, "_local_fallback_refusal", lambda *a, **k: None)
     fake.machines["m-codex"] = {"id": "m-codex", "state": "stopped", "login": True,
@@ -277,7 +284,7 @@ def unforced(loop, monkeypatch):
         executor.client = fly_runner.FlyMachinesClient(
             executor.config, transport=httpx.MockTransport(handler))  # fmt: skip
 
-    def run(candidates=("codex", "claude"), **kw):
+    def run(candidates=("codex", "cursor", "claude"), **kw):
         monkeypatch.setattr(
             skill_runner, "provider_candidates",
             lambda binaries, preferred=None, **k:
@@ -329,11 +336,11 @@ def test_an_unforced_unpinned_run_takes_the_next_provider_after_a_refused_claim(
         claim(lambda machine: _revert(fake, machine) if machine == "m-codex" else None)
     result = run()
     assert result.ok, result.error
-    assert result.provider == "claude"
-    assert result.attempted_providers == ("codex", "claude")
+    assert result.provider == "cursor"
+    assert result.attempted_providers == ("codex", "cursor")
     assert claims == ["m-codex"] * (len(fly_runner.LOGIN_CLAIM_BACKOFF_SECONDS) + 1)
     assert not fake.calls("POST", "/m-codex/start")
-    assert len(fake.calls("POST", "/machines")) == 1  # claude's one Fly launch
+    assert len(fake.calls("POST", "/machines")) == 1  # cursor's one Fly launch
     assert seen["spawned"] == [] and seen["cooled"] == []
     _assert_nothing_left(seen, executor)
 
@@ -343,7 +350,7 @@ def _assert_codex_refusal_ends_it(result, seen):
     assert result.provider == "codex"
     assert result.attempted_providers == ("codex",)
     assert result.cooled_until  # retry later
-    assert not seen["fake"].calls("POST", "/machines")  # claude never launched
+    assert not seen["fake"].calls("POST", "/machines")  # no fallback launched
     assert seen["spawned"] == [] and seen["cooled"] == []
 
 
@@ -355,7 +362,7 @@ def _assert_codex_refusal_ends_it(result, seen):
     {"model": "some-model"},
 ], ids=["provider", "required", "preferred", "forced-fly", "model"])
 def test_a_pinned_or_forced_run_stays_with_its_refused_claim(unforced, monkeypatch, pin):
-    monkeypatch.setattr(skill_runner, "configured_providers", lambda: ("codex", "claude"))
+    monkeypatch.setattr(skill_runner, "configured_providers", lambda: ("codex", "cursor"))
     run, _, _, seen, executor = unforced
     result = run(**pin)
     assert "reason host_memory" in result.error, result.error
@@ -396,24 +403,28 @@ def test_when_the_next_provider_cannot_run_either_the_retry_later_refusal_stands
     run, _, _, seen, executor = unforced
     fake = seen["fake"]
     if second == "ineligible":  # unforced, but after a failover: never the Mac
-        # Claude must give this role its tools, and has no proxy to do it with.
-        _no_network_role(monkeypatch)
-        monkeypatch.setattr(fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset())
+        # This Fly image has no Cursor runner, so the second provider cannot launch.
+        monkeypatch.setattr(
+            fly_runner, "RUNNER_BINARIES",
+            {name: binary for name, binary in fly_runner.RUNNER_BINARIES.items()
+             if name != "cursor"},
+        )
     else:
         fake.create_mode = "refused"
     result = run()
     assert not result.ok
     assert result.provider == "codex" and result.cooled_until
-    assert result.attempted_providers == ("codex", "claude")
+    assert result.attempted_providers == ("codex", "cursor")
     assert "reason host_memory" in result.error
-    assert "claude did not run on Fly either" in result.error
+    assert "cursor did not run on Fly either" in result.error
     assert seen["spawned"] == [] and seen["cooled"] == []
     _assert_nothing_left(seen, executor)
 
 
-def test_a_second_refused_claim_moves_on_again(unforced, monkeypatch):
-    # Codex and cursor both have full hosts; claude then takes the run.
+def test_a_second_refused_claim_does_not_move_to_unnamed_claude(unforced, monkeypatch):
+    # Codex and cursor both have full hosts; unnamed Claude is excluded.
     monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-cursor")
+    monkeypatch.setattr(fly_runner, "LOGIN_PROVIDERS", frozenset({"codex", "cursor"}))
     run, claim, _, seen, executor = unforced
     executor.config.login_machines["cursor"] = "m-cursor"
     fake = seen["fake"]
@@ -423,9 +434,12 @@ def test_a_second_refused_claim_moves_on_again(unforced, monkeypatch):
         fly_runner, "FLY_NEOTOMA_PROXY_PROVIDERS", frozenset({"claude", "codex", "cursor"}))
     claim(lambda m: _refuse(*HOST_FULL) if m in ("m-codex", "m-cursor") else None)
     result = run(("codex", "cursor", "claude"))
-    assert result.ok, result.error
-    assert result.provider == "claude"
-    assert result.attempted_providers == ("codex", "cursor", "claude")
+    assert not result.ok
+    assert result.provider == "codex" and result.cooled_until
+    assert result.attempted_providers == ("codex", "cursor")
+    assert "reason host_memory" in result.error
+    assert "cursor did not run on Fly either" in result.error
+    assert not fake.calls("POST", "/machines")
     assert seen["spawned"] == [] and seen["cooled"] == []
     _assert_nothing_left(seen, executor)
     _assert_nothing_left(seen, executor, "m-cursor")

@@ -196,9 +196,16 @@ def _stub_attempts(monkeypatch, *, on_fly: bool):
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_run_skill_sends_a_gated_provider_to_fly_and_reports_the_exemption(monkeypatch,
                                                                           provider):  # fmt: skip
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     calls = _stub_attempts(monkeypatch, on_fly=True)
+    if provider == "claude":
+        monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
     _reading(provider, "over-ceiling")
-    result = asyncio.run(skill_runner.run_skill("lanius", "task", role="lanius",
+    prompt = ("Use Claude for this Fly usage exemption check"
+              if provider == "claude" else "task")
+    result = asyncio.run(skill_runner.run_skill("lanius", prompt, role="lanius",
                                                 provider=provider, runner="fly",
                                                 required_provider=(
                                                     "claude" if provider == "claude" else None
@@ -385,6 +392,9 @@ def test_unnamed_lens_does_not_select_fly_only_claude_as_a_preference(monkeypatc
 
 
 def test_a_pinned_provider_fly_and_the_mac_both_decline_is_not_failed_over(monkeypatch):
+    async def inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "lens_review:arch")
     monkeypatch.setenv("APIS_FLY_CLAUDE_MACHINE_ID", "m-claude")
     monkeypatch.setattr(skill_runner, "_provider_binaries", lambda: dict(BINARIES))
@@ -398,6 +408,7 @@ def test_a_pinned_provider_fly_and_the_mac_both_decline_is_not_failed_over(monke
 
     monkeypatch.setattr(skill_runner, "_run_skill_once", once)
     result = asyncio.run(skill_runner.run_skill(
-        "waxwing", "review", role="waxwing", model="m", provider="claude",
+        "waxwing", "Use Claude for this pinned Fly review", role="waxwing",
+        model="m", provider="claude", required_provider="claude",
         action_class="lens_review:arch", repository="owner/repo"))  # fmt: skip
     assert calls == ["claude"] and not result.ok and result.fly_local_fallback_refused
