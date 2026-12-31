@@ -23,7 +23,7 @@ zero. Replace the probe when its stall is resolved.
 Neotoma reads go through the shared client in `lib/capabilities`, which never
 follows a redirect, so the token reaches only the configured host. The scan reads
 every task and every checkpoint record, without a filter, in ID order, 500 at a
-time and one request at a time. A filter would hide a record whose value it cannot
+time and one request at a time, and then every `FOLLOWS` link in one request. A filter would hide a record whose value it cannot
 match. The server ends a list with a page that is not full. A checkpoint list
 shorter than the server's own count ends the scan, and so does a list of more than
 100,000 records. For tasks the server counts stored snapshots but lists records, and
@@ -61,6 +61,16 @@ from the task the receipt names, whatever that task's status or priority, otherw
 is `ateles dev`. Receipt times are Unix seconds. The scan takes a fresh time after
 reading the ledger. A later or nonnumeric time and every unknown status make the
 result unknown.
+
+A task with a `recurrence` rule that is closed must have a next task: the next one is
+created and linked to it with `FOLLOWS` before it is closed ([Work
+model](../foundation/work_model.md#a-recurring-task-is-one-live-instance-and-its-completion-creates-the-next)).
+The scan prints one `SERIES` line for each closed one that no record follows, until
+someone settles it: create the next task and link it, or, if the series is over, end
+the rule with `until YYYY-MM-DD`. A rule that has ended is not reported. A closed task
+whose rule or due date cannot be read is reported, because nothing shows that its
+series is over. A task closed as superseded or replaced is left out: another record
+took its place. An incomplete list of links, or one link without two IDs, ends the scan.
 
 Names, IDs and keys are printed on one line without control characters, and with `-`
 for `=`, so a stored text cannot add a line or a field to the report.

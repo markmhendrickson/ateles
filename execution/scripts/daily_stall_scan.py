@@ -7,7 +7,7 @@ server) and NEOTOMA_BEARER_TOKEN. A nonzero exit means a source was unreadable o
 bounded result was truncated, never an all-clear.
 
 The scan reads every task and every approval record, without a filter: a filter would hide a
-record whose value it cannot match. Each record becomes a Task, an Approval or a Receipt before
+record whose value it cannot match. It also reads every FOLLOWS link. Each record becomes a Task, an Approval or a Receipt before
 anything is sorted, skipped or reported, and those three readers check every value the scan
 uses, so an unreadable value ends the scan also where the report would not have shown it.
 """
@@ -23,7 +23,7 @@ import sys
 import time
 import urllib.parse
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib import recurrence  # noqa: E402
 from lib.capabilities import neotoma_http  # noqa: E402
 
 PAGE = 500  # the most the server gives with snapshots
@@ -46,6 +47,8 @@ NOT_APPROVED = frozenset({"rejected", "reject", "declined", "denied", "awaiting_
 # Every spelling lib/daemon_runtime/task_lifecycle.py treats as closed; a test compares them too.
 CLOSED = frozenset({"done", "completed", "complete", "finished", "declined", "cancelled", "canceled",
                     "rejected", "superseded", "replaced"})
+# Another record took the place of a task closed like this, so it is no occurrence of a series.
+REPLACED = frozenset({"superseded", "replaced"})
 PRIORITIES = ("high", "urgent")
 DELIVERY_STATUSES = frozenset({"launching", "opened", "updated", "no_changes", "not_delivered",
                                "push_failed", "pr_failed", "clone_failed", "no_time", "unknown"})
@@ -61,6 +64,8 @@ class Task(NamedTuple):
     priority: str | None
     goals: frozenset
     seen: datetime
+    recurrence: str | None
+    due: object
 
 
 class Approval(NamedTuple):
@@ -133,7 +138,7 @@ def read_task(row, now):
     if any(moment and moment > now for moment in times):
         raise RuntimeError("task has an observation time in the future")
     return Task(entity_id(row), label(next(filter(None, owners), None)), text(fields, "status"),
-                text(fields, "priority"), frozenset(filter(None, goals)), seen)
+                text(fields, "priority"), frozenset(filter(None, goals)), seen, text(fields, "recurrence"), fields.get("due_date"))
 
 
 def read_approval(row):
@@ -227,6 +232,20 @@ def scan_receipts(receipts, tasks):
     return findings
 
 
+def series_ended(task, today):
+    """Whether the rule names a last day and no occurrence is left. What cannot be read has not ended."""
+    try:
+        return recurrence.next_due(task.recurrence, date.fromisoformat(task.due), today) is None
+    except (TypeError, ValueError):  # RecurrenceError is a ValueError
+        return False
+
+
+def scan_series(finished, followed, today):
+    """The next task is created before a recurring one is closed. Without it the series has stopped in silence."""
+    return [f"SERIES {label(task.ident)} owner={task.owner} recurring task closed without a next one"
+            for task in finished if task.ident not in followed and not series_ended(task, today)]
+
+
 class NeotomaRead:
     """Bounded reads through the shared client, which never follows a redirect."""
 
@@ -282,6 +301,22 @@ class NeotomaRead:
                 self.missing += max(0, total - len(records))
                 return records
 
+    def followed(self):
+        """The IDs that another record follows, from one answer: a list of links has no fixed order to page by."""
+        result = self.read("/list_relationships", {"relationship_type": "FOLLOWS", "limit": MAX_ROWS})
+        links, total = (result.get("relationships"), result.get("total")) if isinstance(result, dict) else (None, None)
+        if not isinstance(links, list) or type(total) is not int or total != len(links):
+            raise RuntimeError("Neotoma FOLLOWS list is not complete")
+        found = set()
+        for link_row in links:
+            row = link_row if isinstance(link_row, dict) else {}
+            ends = [row.get("source_entity_id"), row.get("target_entity_id")]
+            if row.get("relationship_type") != "FOLLOWS" or not all(isinstance(end, str) and end.strip() for end in ends):
+                raise RuntimeError("Neotoma FOLLOWS link is unreadable")
+            if ends[0] != ends[1]:
+                found.add(ends[1])
+        return found
+
     def entity(self, ident):
         if not ENTITY_ID.fullmatch(ident):
             raise RuntimeError("invalid probe entity ID")
@@ -321,6 +356,9 @@ def _run(now, probe_task):
     approvals = client.every("checkpoint_brief", read_approval)  # vocab-ok: live record type
     owned = [task for task in tasks if task.priority in PRIORITIES and task.status in OPEN_STATES]
     held = [task for task in tasks if task.status in HOLD_STATES]
+    finished = [task for task in tasks if task.recurrence and (task.status or "").strip().lower() in CLOSED - REPLACED]
+    # After the tasks: the link to the next one is there before a task is closed.
+    followed = client.followed()
     path = receipt_file()
     if not path.exists():
         raise RuntimeError("Fly ledger missing; empty builds cannot be checked")
@@ -333,7 +371,8 @@ def _run(now, probe_task):
 
     sections = (("TASK", scan_owned_tasks(owned, now), owned),
                 ("HOLD", scan_approved_holds(held, approvals), held),
-                ("FLY", scan_receipts(receipts, {task.ident: task for task in tasks}), receipts))
+                ("FLY", scan_receipts(receipts, {task.ident: task for task in tasks}), receipts),
+                ("SERIES", scan_series(finished, followed, madrid.date()), finished))
     if not any(found for _, found, _ in sections):
         if not probe_task:
             raise RuntimeError("zero findings unverified: configure a known stalled task probe")
