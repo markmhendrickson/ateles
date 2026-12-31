@@ -42,6 +42,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -855,9 +856,33 @@ def admit_agent_definition(agent_def: AgentDefinition, agent_name: str) -> Agent
 class _TransportStatus(Exception):
     """The transport returned a status other than the one accepted."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, retry_after_s: "float | None" = None) -> None:
         super().__init__(f"status {status}")
         self.status = status
+        self.retry_after_s = retry_after_s
+
+
+def _retry_after_seconds(headers: object, body: object) -> "float | None":
+    """Read a 503 retry delay without exposing the error response."""
+    header = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if header is not None:
+        value = header.strip() if isinstance(header, str) else None
+        if not value or not value.isascii() or not value.isdigit():
+            return None
+        try:
+            delay = float(value)
+        except (ValueError, OverflowError):
+            return None
+        return delay if math.isfinite(delay) else None
+    details = body.get("details") if isinstance(body, dict) else None
+    value = details.get("retry_after_seconds") if isinstance(details, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        delay = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return delay if math.isfinite(delay) and delay >= 0 else None
 
 
 def _on_worker(fn, deadline: float):
@@ -1054,7 +1079,9 @@ class AgentLoader:
         if isinstance(status, bool) or not isinstance(status, int):
             raise self._unavailable("bad_response")
         if status != SUCCESS_STATUS:
-            raise _TransportStatus(status)
+            raise _TransportStatus(
+                status, _retry_after_seconds(None, data) if status == 503 else None
+            )
         return data
 
     def _bearer_request(self, method: str, url: str, body: "dict | None", deadline: float):
@@ -1073,7 +1100,15 @@ class AgentLoader:
         if isinstance(status, bool) or not isinstance(status, int):
             raise self._unavailable("bad_response")
         if status != SUCCESS_STATUS:
-            raise _TransportStatus(status)
+            hint = None
+            if status == 503:
+                headers = getattr(resp, "headers", None)
+                try:
+                    body = resp.json()
+                except (ValueError, TypeError, UnicodeError):
+                    body = None
+                hint = _retry_after_seconds(headers, body)
+            raise _TransportStatus(status, hint)
         headers = getattr(resp, "headers", None)
         content_type = headers.get("content-type") if hasattr(headers, "get") else None
         if isinstance(content_type, str) and content_type and "json" not in content_type.lower():
@@ -1391,7 +1426,14 @@ class AgentLoader:
                 code = load_failure_code(exc)
                 if code not in _RETRYABLE_LOAD_CODES or attempt >= len(LOAD_BACKOFFS_S):
                     raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
-                delay = LOAD_BACKOFFS_S[attempt]
+                remaining = deadline - _monotonic()
+                hint = (
+                    exc.retry_after_s
+                    if isinstance(exc, _TransportStatus) and exc.status == 503 else None
+                )
+                if hint is not None and hint > remaining:
+                    raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
+                delay = max(LOAD_BACKOFFS_S[attempt], hint or 0)
                 if _monotonic() + delay + MIN_ATTEMPT_TIMEOUT_S > deadline:
                     raise AgentPolicyUnavailable(self.agent_name, stage, code) from None
                 log.warning(
