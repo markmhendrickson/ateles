@@ -120,7 +120,7 @@ class GateCase(unittest.TestCase):
 
 
 class TaskRules(GateCase):
-    def test_failed_reads_allow_once_per_session_and_cause(self):
+    def test_failed_reads_announce_each_stop_per_session_and_cause(self):
         failures = (
             (TimeoutError("slow read"), "timeout"),
             (urllib.error.HTTPError("https://example.test", 502, "bad gateway", {}, None), "http"),
@@ -131,15 +131,19 @@ class TaskRules(GateCase):
                 self.assertEqual((code, reason), (0, ""))
                 self.assertIn("turn was allowed", self.output["systemMessage"])
                 self.assertEqual(self.stop(error), (0, ""))
-                self.assertNotIn("systemMessage", self.output)
+                self.assertIn("turn was allowed", self.output["systemMessage"])
         notices = json.loads(self.receipt.read_text())["read_notices"]
         self.assertEqual(set(notices), {"timeout", "http"})
+
+    def test_failed_reads_announce_each_stop_after_role_change(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
         self.role_record("Payments desk", task_owner=OWNER)
         self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
-        self.assertNotIn("systemMessage", self.output)
+        self.assertIn("turn was allowed", self.output["systemMessage"])
         self.assert_refused(MOVE, [task()])
         self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
-        self.assertNotIn("systemMessage", self.output)
+        self.assertIn("turn was allowed", self.output["systemMessage"])
 
     def test_notice_receipt_write_failure_still_allows_and_announces(self):
         with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):

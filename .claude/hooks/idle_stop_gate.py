@@ -414,13 +414,13 @@ def _write_receipt(path: Path, payload: dict) -> bool:
 
 def _allow_read_failure(session_id: str, role: str, owner: str, error: Exception) -> int:
     cause = _read_notice_cause(error)
+    notice = _read_failure_notice(role, error)
     try:
         previous = _receipt(session_id, role, owner)
         notices = _read_notices(session_id)
     except (OSError, ValueError):
         previous, notices = {}, []
     if cause not in notices:
-        notice = _read_failure_notice(role, error)
         payload = {**previous, "session_id": session_id, "role": role, "owner": owner,
                    "read_notices": [*notices, cause]}
         try:
@@ -429,7 +429,7 @@ def _allow_read_failure(session_id: str, role: str, owner: str, error: Exception
             recorded = False
         if not recorded:
             notice += " The notice receipt could not be written."
-        print(json.dumps({"systemMessage": notice}))
+    print(json.dumps({"systemMessage": notice}))
     return 0
 
 
