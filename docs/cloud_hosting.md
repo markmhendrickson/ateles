@@ -265,10 +265,26 @@ Cursor is off on Fly, because a job's command cannot exclude an MCP server
 declared in Cursor's login volume. The runner refuses every Cursor job, the
 router may try another provider on Fly, and nothing runs on the Mac instead,
 including a build delivery's local path and a task pinned to Cursor
-(shapes that only ever run on the Mac are unchanged). To turn it on, confirm
-that the volume declares no MCP server and set
-`CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = True` in `fly_runner.py` in a
-reviewed change; a Cursor job then runs without `--approve-mcps`.
+(shapes that only ever run on the Mac are unchanged). To enable it:
+
+1. Sign in on each configured Cursor login machine first, then stop it. Use
+   `HOME=/data/cursor cursor-agent login` inside the machine as described in
+   the login-machine plan above.
+2. From the dispatcher checkout with its existing `APIS_FLY_APP` and either
+   `APIS_FLY_CURSOR_MACHINE_ID` or `APIS_FLY_CURSOR_MACHINE_IDS` binding loaded,
+   run `bash execution/scripts/check-cursor-login-no-mcp-fly.sh`. The wrapper
+   starts each configured machine, runs the read-only stdlib check over the Fly
+   console, and stops it. The check inspects Cursor's documented user and
+   project `.cursor/mcp.json` files under `/data/cursor` and the machine home,
+   plus `.config/cursor/mcp.json` under those roots. It prints only a declared
+   server count, matching file names and a final result line. Any unreadable
+   or malformed location fails closed. Continue only if it exits zero and the
+   final line is exactly `RESULT: no-mcp`.
+3. In a separate reviewed PR, quote that result line in the PR description and
+   change only `CURSOR_LOGIN_VOLUME_CONFIRMED_WITHOUT_MCP = False` to `True` in
+   `execution/daemons/apis/fly_runner.py`. A Cursor job then runs without
+   `--approve-mcps`. Repeat the check before enabling after a login-volume
+   change. The runner separately checks project MCP files in job checkouts.
 
 Where tools are given, the job reaches Neotoma through the runner's root-owned
 signing proxy, which signs each request with the role's AAuth key; the child
