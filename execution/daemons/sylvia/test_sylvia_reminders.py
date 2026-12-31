@@ -40,6 +40,17 @@ def test_no_reminder(task):
     assert sylvia.collect_reminders([task]) == []
 
 
+@pytest.mark.parametrize("task, named", [
+    (_task("odd", due_date="next week"), True), (_task("none", due_date=None), True),
+    (_task("good"), False), (_task("ended", "done", due_date=None), False), (_task("agent", audience="agent", due_date=None), False),
+])
+def test_an_open_task_of_the_operator_without_a_readable_date_is_in_the_log(monkeypatch, task, named):
+    lines = []
+    monkeypatch.setattr(sylvia.log, "warning", lines.append)
+    sylvia.collect_reminders([task])
+    assert [task["entity_id"] in line for line in lines] == [True] * named
+
+
 class Neotoma:
     """Answers the one question that Sylvia asks, and keeps every request."""
 
@@ -115,6 +126,32 @@ def test_an_incomplete_answer_is_a_failed_run_and_not_nothing_due(run, answer):
     with pytest.raises(RuntimeError, match="complete list of recurring tasks"):
         sylvia.main()
     assert sent == [] and not sylvia._already_ran_today()
+
+
+def _without(*names):
+    task = _task("damaged")
+    return {**task, "snapshot": {k: v for k, v in task["snapshot"].items() if k not in names}}
+
+
+@pytest.mark.parametrize("task", [
+    {}, {"entity_id": "ent_damaged"}, {**_task("damaged"), "entity_id": None}, {**_task("damaged"), "snapshot": {}},
+    {**_task("damaged"), "snapshot": None}, {**_task("damaged"), "snapshot": "cut off"}, _without("title"), _without("status"),
+    _without("recurrence"), _task("damaged", " "), _task("damaged", recurrence=["weekly"]), _task("open"),
+])
+def test_malformed_recurring_entity_fails_run(run, task):
+    """Also next to a good task, and the last one is the good task a second time."""
+    neotoma, sent = run
+    neotoma.tasks = [_task("open"), task]
+    with pytest.raises(RuntimeError, match="complete list of recurring tasks"):
+        sylvia.main()
+    assert sent == [] and not sylvia._already_ran_today()
+
+
+def test_a_task_without_a_date_or_an_audience_is_not_damaged(run):
+    neotoma, sent = run
+    neotoma.tasks = [{**_without("due_date", "audience"), "entity_id": "ent_bare"}, _task("open")]
+    sylvia.main()
+    assert len(sent) == 1 and "*open* due tomorrow" in sent[0]
 
 
 def test_after_a_failed_read_the_next_start_tries_again(run):

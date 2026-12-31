@@ -178,13 +178,27 @@ def _task_fields(task: dict) -> dict:
     return fields
 
 
+def _is_whole(task: object) -> bool:
+    """
+    Whether this record holds what every recurring task has.
+
+    A due date or an audience is not part of that: many tasks rightly have none.
+    """
+    if not isinstance(task, dict):
+        return False
+    fields = _task_fields(task)
+    needed = (task.get("entity_id"), fields.get("title") or fields.get("name"), fields.get("status"), fields.get("recurrence"))
+    return all(isinstance(value, str) and value.strip() for value in needed)
+
+
 def fetch_recurring_tasks() -> list[dict]:
     """
     Return all Neotoma tasks with a recurrence, or raise.
 
     One request: a filtered list has no cursor, and reading it by offset can lose
     a row when another session writes in between. An answer that does not hold as
-    many tasks as Neotoma counts is an error, never a shorter list.
+    many different tasks as Neotoma counts, or holds a damaged one, is an error,
+    never a shorter list.
     """
     answer = neotoma_io.request("POST", "/entities/query", {
         "entity_type": "task",
@@ -193,7 +207,12 @@ def fetch_recurring_tasks() -> list[dict]:
         "limit": MAX_TASKS,
     })
     tasks = answer.get("entities") if isinstance(answer, dict) and "error" not in answer else None
-    if not isinstance(tasks, list) or answer.get("total") != len(tasks) or not all(isinstance(task, dict) for task in tasks):
+    if (
+        not isinstance(tasks, list)
+        or not all(_is_whole(task) for task in tasks)
+        or answer.get("total") != len(tasks)
+        or len({task["entity_id"] for task in tasks}) != len(tasks)
+    ):
         raise RuntimeError("Neotoma did not return the complete list of recurring tasks")
     log.info(f"Neotoma: {len(tasks)} tasks with recurrence")
     return tasks
@@ -223,6 +242,7 @@ def collect_reminders(tasks: list[dict]) -> list[str]:
         try:
             due_date = date.fromisoformat(due_str)
         except ValueError:
+            log.warning(f"No reminder possible without a readable due date: {task.get('entity_id')}")
             continue
         if today <= due_date <= lookahead:
             days_left = (due_date - today).days
