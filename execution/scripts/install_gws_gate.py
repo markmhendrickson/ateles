@@ -85,23 +85,34 @@ def _read_record(record):
         known = set(contents.decode("ascii").splitlines()[1:-1])
     except (OSError, ValueError):
         return None
-    whole = all(re.fullmatch("[0-9a-f]{64}", line) for line in known) and contents == _record_text(known)
+    whole = known and all(re.fullmatch("[0-9a-f]{64}", line) for line in known) and contents == _record_text(known)
     return known if whole else None
 
 
 def _is_begun_record(path):
-    """Whether this is what a kill leaves of a record that is being written: its first bytes, or all of them."""
+    """Whether this is what a kill leaves of a record that is being written: the beginning of a record, or all of it.
+
+    So a closing line counts only as far as it is right, and only after a fingerprint. One that is cut off is filled up
+    to a possible one.
+    """
     contents = _contents(path)
-    head = RECORD_HEAD.encode() + b"\n"
-    return isinstance(contents, bytes) and (head.startswith(contents) or bool(re.fullmatch(
-        re.escape(head) + rb"([0-9a-f]{64}\n)*([0-9a-f]{0,64}|en|end|end [0-9a-f]{0,64}\n?)", contents)))
+    try:
+        lines = contents.decode("ascii").splitlines()[1:] if isinstance(contents, bytes) else None
+    except ValueError:
+        lines = None
+    if lines is None:
+        return False
+    known = {line for line in lines if re.fullmatch("[0-9a-f]{64}", line)}
+    cut = {line.ljust(64, "f") for line in lines if re.fullmatch("[0-9a-f]{1,63}", line)} or {"f" * 64}
+    return any(_record_text(marks).startswith(contents) for marks in (known, known | cut) if marks)
 
 
 def _leftovers(folder, known):
-    """What a killed run left under a temporary name of ours."""
+    """What a killed run left under a temporary name of ours. A file can be half written; a link is there whole or not at all."""
     begun = folder / (TEMPORARY + "record")
+    named = [(mark, folder / (TEMPORARY + mark)) for mark in sorted(known)]
     return [begun] * _is_begun_record(begun) + [
-        path for path in (folder / (TEMPORARY + mark) for mark in sorted(known)) if path.is_symlink() or path.is_file()]
+        path for mark, path in named if (_fingerprint(_contents(path)) == mark if path.is_symlink() else path.is_file())]
 
 
 def _write(destination, contents, mark, mode=0o755):

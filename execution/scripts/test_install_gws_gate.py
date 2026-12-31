@@ -1,4 +1,5 @@
 """Tests of the installer of the launcher in front of gws. The real gws can neither be found nor started from here."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -441,6 +442,17 @@ def test_a_record_counts_only_as_this_script_writes_it(gate, change, fresh):
     assert _state(gate.bin) == before
 
 
+def test_a_record_that_lists_nothing_is_not_our_record(plain):
+    record = plain.bin / "gws.ateles-installed"
+    record.write_text(NOTHING)
+    before = _state(plain.bin)
+    for args in ([], ["--uninstall"], ["--check"]):
+        result = plain.install(*args)
+        assert result.returncode == 1 and "Nothing was changed" in result.stderr
+        assert args == ["--check"] or record.name in result.stderr
+    assert _state(plain.bin) == before
+
+
 def test_link_in_place_of_the_record_is_not_our_record(gate, tmp_path):
     record = gate.bin / "gws.ateles-installed"
     record.rename(tmp_path / "moved")
@@ -529,21 +541,47 @@ def test_killed_installation_can_be_run_again_or_removed(plain, installer, tmp_p
 HEAD = "Written by execution/scripts/install_gws_gate.py. Fingerprints of the files that it put into this folder:\n"
 
 
+FIRST, LAST = "1" * 64, "1" * 63 + "e"  # they differ at the very end, so a piece of the second fits the first too
+LINES = f"{HEAD}{FIRST}\n{LAST}\n"
+CLOSED = LINES + "end " + hashlib.sha256(LINES.encode()).hexdigest() + "\n"
+NOTHING = HEAD + "end " + hashlib.sha256(HEAD.encode()).hexdigest() + "\n"  # closed as it should be, but it lists nothing
+
+
+def test_a_record_that_is_cut_off_anywhere_is_known_as_ours(plain, installer):
+    left = plain.bin / ".gws-gate-record"
+    assert CLOSED.encode() == installer._record_text({LAST, FIRST})
+    for length in range(len(CLOSED) + 1):
+        left.write_text(CLOSED[:length])
+        assert installer._is_begun_record(left), length
+
+
 @pytest.mark.parametrize("text, ours", [
-    ("", True), (HEAD[:9], True), (HEAD, True), (HEAD + HEX[:5], True), (f"{HEAD}{HEX}\n{HEX}\ne", True), (f"{HEAD}{HEX}\nend", True),
-    (f"{HEAD}{HEX}\nend {HEX[:7]}", True), (f"{HEAD}{HEX}\nend {HEX}\n", True),
-    ("theirs", False), (HEAD + "theirs", False), (f"{HEAD}{HEX}\nend {HEX}\ntheirs", False), (f"{HEAD}{HEX}{HEX}", False), (HEAD[1:], False)])
+    ("", True), (HEAD, True), (LINES + "e", True), (CLOSED[:-9], True), (CLOSED, True),
+    pytest.param(LINES + f"end {HEX}\n", False, id="closed with another fingerprint"),
+    pytest.param(LINES + f"end {HEX}", False, id="closed with another fingerprint, no line end"),
+    pytest.param(LINES + "end " + ("0" if CLOSED[len(LINES) + 4] != "0" else "1"), False, id="closing line begins wrong"),
+    pytest.param(CLOSED.replace(FIRST, "0" * 64), False, id="closed, then a fingerprint changed"),
+    pytest.param(f"{HEAD}{LAST}\n{FIRST}\n", False, id="not in order"),
+    pytest.param(f"{HEAD}{LAST}\n0", False, id="not in order, cut off"),
+    pytest.param(f"{HEAD}{LAST}\n{LAST}\n", False, id="twice the same"),
+    pytest.param(f"{HEAD}{FIRST[:9]}\n{LAST}\n", False, id="short line in the middle"),
+    pytest.param(LINES.replace("\n", "\r\n"), False, id="other line ends"),
+    pytest.param(NOTHING, False, id="lists nothing"),
+    pytest.param(NOTHING[:-9], False, id="lists nothing, cut off"),
+    pytest.param("\u00e9", False, id="not plain text"),
+    pytest.param(HEAD + "\u00e9", False, id="not plain text after the heading"),
+    ("theirs", False), (HEAD + "theirs", False), (CLOSED + "theirs", False), (HEAD + FIRST + LAST, False), (HEAD[1:], False)])
 def test_a_begun_record_is_removed_and_anything_else_under_its_name_is_not_touched(plain, text, ours):
     left = plain.bin / ".gws-gate-record"
     for args in (["--uninstall"], []):
-        left.write_text(text)
+        left.write_bytes(text.encode())
         result = plain.install(*args)
         assert (result.returncode == 0) is ours and left.exists() is not ours
         if ours:
             assert plain.names() == ({"gws"} if args else FILES)
         else:
             assert left.name in result.stderr and "Nothing was changed" in result.stderr
-            assert plain.names() == {"gws", left.name} and left.read_text() == text
+            assert plain.names() == {"gws", left.name} and left.read_bytes() == text.encode()
     for kind in ("folder", "dead link"):
         if left.exists():
             left.unlink()
@@ -575,10 +613,21 @@ def test_a_temporary_file_counts_as_ours_only_with_a_recorded_name(plain, instal
         installer._write(plain.bin / "new", b"ours", marks[0])
     assert recorded.read_text() == "theirs" and not (plain.bin / "new").exists()
     recorded.unlink()
-    for leave in (lambda: recorded.write_text("half"), lambda: recorded.symlink_to("a target that is gone")):
-        leave()
-        assert f"stopped left {recorded.name} behind" in plain.install("--check").stderr
-        assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
+    recorded.write_text("half")
+    assert f"stopped left {recorded.name} behind" in plain.install("--check").stderr
+    assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
+    for target in ("a target that is gone", plain.bin / "gws_gate.py", plain.bin / "gmail_calls.py"):
+        recorded.symlink_to(target)  # a link is never half written, and this is not the one that the name stands for
+        before = _state(plain.bin)
+        for args in ([], ["--uninstall"], ["--check"]):
+            result = plain.install(*args)
+            assert result.returncode == 1 and recorded.name in result.stderr and "Nothing was changed" in result.stderr
+        assert _state(plain.bin) == before
+        recorded.unlink()
+    link = plain.bin / f".gws-gate-{installer._fingerprint(os.readlink(plain.bin / 'gws.ateles-original'))}"
+    link.symlink_to(os.readlink(plain.bin / "gws.ateles-original"))  # this one is
+    assert f"stopped left {link.name} behind" in plain.install("--check").stderr
+    assert plain.install().returncode == 0 and not os.path.lexists(link)
     assert plain.install("--uninstall").returncode == 0 and plain.names() == {"gws", f".gws-gate-{HEX}"}
 
 
