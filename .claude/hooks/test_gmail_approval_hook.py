@@ -117,11 +117,12 @@ def test_an_approval_ends_also_if_its_command_fails(session):
     (f"{YES} {DELETE} --params '{{\"id\": \"1\"}}'", ["drafts delete"]),
     (f"{YES} {G} +reply-all --body x", ["gmail helper send"]),
     (f"{YES} {G} 2>&1 users drafts update", ["drafts update"]),
-    (f"{YES} bash -c '{DELETE}'", ["drafts delete"]),
+    (f"{YES} python3 -c '{DELETE}'", ["drafts delete"]),
     (f"{YES} {G} \\\n users drafts update", ["drafts update"]),
     (f"{YES} {SEND} |& cat", ["messages send"]),
     (f"{YES} python3 send.py", ["any action"]),
-    (f"{YES} python3 send.py > log 2>&1; echo '{DELETE}'", ["any action"]),
+    (f"{YES} python3 send.py 2>&1 | cat; echo '{DELETE}'", ["any action"]),
+    (f"{YES} python3 - <<'END'\npass\nEND", ["any action"]),
     (f"echo '{DELETE}'; {YES} python3 send.py", ["any action"]),
 ])
 def test_an_approval_covers_the_kind_of_call_that_its_command_shows(session, command, actions):
@@ -136,16 +137,17 @@ def test_an_approval_to_delete_sends_nothing(session):
     assert session.setup.approved(["gmail", "users", "drafts", "delete"]).returncode == 0
 
 
+ONE = f"{YES} {SCRIPT} 1"
 APPROVED = [
-    f"env {YES} {SCRIPT} 1", f"A=b {YES} {SCRIPT} 1", f"cd / && {YES} {SCRIPT} 1", f"cd /\n{YES} {SCRIPT} 1", f"({YES} {SCRIPT} 1)",
-    f"{{ {YES} {SCRIPT} 1; }}", f"X=$({YES} {SCRIPT} 1)", f"if true; then {YES} {SCRIPT} 1; fi", f"time {YES} {SCRIPT} 1", f"! {YES} {SCRIPT} 1 && true",
-    f"for n in 1; do {YES} {SCRIPT} $n; done", f"if false; then true; else {YES} {SCRIPT} 1; fi", f"true;{YES} {SCRIPT} 1", f"true | {YES} {SCRIPT} 1",
-    f"{YES} {G} +s" + "end --subject 'Tom & Jerry' --body \"a && b & c; (d)\"", f"{YES} {SEND} > log 2>&1", f"{YES} {SEND} &> log", f"{YES} {SEND} 2>&1 | while read x; do :; done",
-    f"{YES} {BASH} -c '{SEND} 2>&1'", f"{YES} {BASH} <<'END'\n{SCRIPT} 1 &> log && true\nEND", f"{YES} {SEND} --body 'at & bash'",
-    f"{YES} {SEND} --body 'the setting {VAR} is on'", f"read x <<< 'a & b'; {YES} {SCRIPT} 1",
-    f"echo 'a <<b'\n{YES} {SCRIPT} 1", f"read x <<< true\n{YES} {SCRIPT} 1\ntrue",
-    f"while read x; do :; done <<'END'\nit's a & b\n{YES} twice\nEND\n{YES} {SCRIPT} 1",
-    f"while read x; do :; done <<-END\n\tit's a & b\n\tEND\n{YES} {SCRIPT} 1",
+    f"env {ONE}", f"{YES} env {SCRIPT} 1", f"A=b {YES} C=d {SCRIPT} 1", f"cd / && {ONE}", f"cd /\n{ONE}", f"true;{ONE}", f"true | {ONE}", f"# it's a note\n{ONE}\n", f"{ONE} ;\n",
+    f"{YES} \\\n {SCRIPT} \\\n 1", f"{YES} $BIN/{SCRIPT} 1".replace("$BIN/python3", sys.executable), f"time {ONE}", f"! {ONE}",
+    f"{ONE} | cat; echo done", f"{ONE}|cat", f"({ONE} | cat)", f"{{ {ONE} | cat; }}", f"X=$({ONE} | cat); echo done", f"if true; then {ONE} | cat; fi",
+    f"if false; then true; else {ONE} | cat; fi", f"for n in 1; do {YES} {SCRIPT} $n | cat; done", f"{YES} {SEND} 2>&1 | while read x; do :; done",
+    f"{YES} {SEND} > log 2>&1", f"{YES} {SEND} &> log", f"{YES} {SEND} >> log 2>&1 | cat", f"{YES} {SEND} < /dev/null", f"{YES} python3 - 1 <<'END' 2>&1\n{SCRIPT[12:-1]} # it's a & b\nEND\n",
+    f"{YES} {G} +s" + "end --subject 'Tom & Jerry' --body \"a && b & c; (d)\"", f"{YES} {SEND} --body \"$(cat /dev/null)\" --to $HOME --id ${{HOME}} --date $(date '+%F')",
+    f"{YES} {SEND} --body \"it's; (a) & 'b' \\\" \\$(c) $5 #1\" a#b \\& \\#", f"{YES} {SEND} --body 'the setting {VAR} is on' --params '{{\"id\": [1]}}'",
+    f"read x <<< 'a & b'; {ONE}", f"echo 'a <<b'\n{ONE}", f"while read x; do :; done <<'END'\nit's a & b\n{YES} twice\nEND\n{ONE}",
+    f"while read x; do :; done <<-END\n\tit's a & b\n\tEND\n{ONE}", f"# it's a note\n{YES} {SEND} --body 'a & b'",
 ]
 
 
@@ -155,6 +157,39 @@ def test_approved_mail_goes_out_however_the_command_is_written(session, command,
     refusal, result = session.run(command)
     assert not refusal and len(session.setup.started()) == 1, (refusal, result)
     assert not session.records()
+
+
+@pytest.mark.parametrize("text", ["nohup", "tmux", "at", "batch", "'&'", '"&"', "'a & b'", "'#1 & more'", "'bash -c \"sleep 30 &\"'"])
+def test_literal_arguments_do_not_count_as_background(session, text):
+    for option in ("--subject", "--body"):
+        assert session.before(f"{YES} {G} +s" + f"end {option} {text}") == (None, None)
+        assert [record["actions"] for record in session.records()] == [["gmail helper send"]]
+        session.after()
+
+
+NO_FORM = "has to stand directly in front of gws or python3, and that has to be the last command, or be followed by a pipe"
+FORM = [
+    *(f"{ONE}{rest}" for rest in ("; true", " && true", " || true", "\ntrue", " # note", " # note\ntrue", " \\ \ntrue", " > >(cat)", " <(true)", " > log; true", " `true`", " $(echo 'x;')",
+                                  " $'a'", " | cat", " || cat | cat", " 'a\n'\\''b'; true")[:13]),
+    f"({ONE})", f"{{ {ONE}; }}", f"X=$({ONE})", f"if true; then {ONE}; fi", f"for n in 1; do {YES} {SCRIPT} $n; done", f"f() {{ {ONE}; }}; f", f"! {ONE} && true",
+    f"{YES} {BASH} -c '{SEND} 2>&1'", f"{YES} {BASH} <<'END'\n{SCRIPT} 1\nEND", f"{YES} {BASH} send.sh", f"{YES} {BASH} send.sh --subject 'Meet at the screen' --body nohup", f"P=python3; {YES} $P send.py", f"{YES} 'python3' send.py", f"{YES} ./send.py", f"{YES} python3.sh",
+    f"env -i {YES} {SCRIPT} 1", f"{YES} env -i {SCRIPT} 1", f"env env {ONE}", f"{YES} A=$(true) {SCRIPT} 1", f"{YES} > log {SCRIPT} 1", f"{YES} 2>&1 {SCRIPT} 1", f"{YES}\n{SCRIPT} 1", f"{YES} # {SCRIPT} 1",
+    f"{YES} python3 - <<END\n{SCRIPT[12:-1]}\nEND", f"{YES} python3 - <<'END'\npass\nEND\ntrue", f"{YES} python3 - <<'END' 'a\nEND\n'; true", f"{YES} python3 - <<'END'; true\npass\nEND", f"{YES} python3 - <<'END' && true\npass\nEND", f"{YES} python3 - <<'END'\npass", f"{YES} python3 - <<< 'pass'",
+    f"{YES} {SEND} --body 'not closed", f"cat <<'END'\n{ONE}\nEND", f"echo 'a; {ONE}'", f"{YES}0 {SCRIPT} 1", f"{YES[:-2]}=0 {SCRIPT} 1 {YES[:-2]}",
+]
+
+
+@pytest.mark.parametrize("command", FORM)
+def test_any_other_form_opens_no_approval_and_says_what_to_do(session, command, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    if YES not in command:
+        assert session.before(command) == (None, None)
+    else:
+        refusal, note = session.before(command)
+        assert refusal is None and note.startswith("No approval was opened: ") and NO_FORM in note
+    assert not session.state().exists()
+    session.run(command)
+    assert not session.setup.started()
 
 
 TWO, BEHIND, WHOLE = "two approvals in one command", "does not run in the background", "set for this whole session"
@@ -167,6 +202,10 @@ REFUSED = [
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 & wait"}),
     (BEHIND, {"command": f"({YES} {SCRIPT} 1)&"}),
     (BEHIND, {"command": f"sleep 1 & {YES} {SCRIPT} 1"}),
+    (BEHIND, {"command": f"{YES} {SEND} | cat &"}),
+    (BEHIND, {"command": f"{YES} {SEND} | cat; sleep 30 &"}),
+    (BEHIND, {"command": f"{YES} {SEND} 2>&1&"}),
+    (BEHIND, {"command": f"{YES} {SEND} > log&"}),
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 > log 2>&1 &\ntrue"}),
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 &# it's quick"}),
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 a#b &"}),
@@ -175,6 +214,7 @@ REFUSED = [
         "bash -c \"bash -c 'sleep 30 &'\"", "bash <<'END'\nsleep 30 &\nEND", "bash <<< 'sleep 30 &'", "dash -c 'sleep 30 &' 2>&1", "nohup sleep 30",
         "/usr/bin/nohup sleep 30", "env setsid sleep 30", "tmux new -d 'sleep 30'", "screen -dm sleep 30", "at now", "batch")),
     (BEHIND, {"command": f"echo 'sleep 30 &' | {YES} bash"}),
+    (WHOLE, {"command": f"{YES} {SEND} | cat", VAR: "1"}),
     (WHOLE, {"command": f"{YES} {SEND}", VAR: "1"}),
     (WHOLE, {"command": f"{YES} {SCRIPT} 1", VAR: "0"}),
 ]
@@ -190,6 +230,17 @@ def test_what_is_refused_opens_no_approval_and_the_advice_works(session, reason,
     assert session.run(f"{YES} {SEND}")[1].returncode == 0
 
 
+@pytest.mark.parametrize("run", [
+    "env -S \"bash -c 'sleep 30 &'\"", "env -S 'bash -c \"sleep 30 &\"'", "env A=b bash -c 'sleep 30 &'", "/usr/bin/env bash -c 'sleep 30 &'", "command bash -c 'sleep 30 &'",
+    "exec bash -c 'sleep 30 &'", "time bash -c 'sleep 30 &'", "nice bash -c 'sleep 30 &'", "nohup bash -c 'sleep 30'", "xargs -I{} bash -c 'sleep 30 &'", "eval 'sleep 30 &'",
+    "'bash' -c 'sleep 30 &'", "\\bash -c 'sleep 30 &'", "b''ash -c 'sleep 30 &'", "$SHELL -c 'sleep 30 &'", "perl -e 'system(\"sleep 30 &\")'", "fish -c 'sleep 30 &'", "gws.sh 'sleep 30 &'",
+    "env A=b /usr/bin/nohup python3 send.py", "python3x 'sleep 30 &'"])
+def test_wrapped_shell_background_is_refused(session, run):
+    for before in ("", "env ", "A=b ", "true; ", "true | "):
+        refusal, _ = session.before(f"{before}{YES} {run}")
+        assert BEHIND in refusal and NO_FORM in refusal and not session.state().exists()
+
+
 @pytest.mark.parametrize("command", [f"true & {SCRIPT} 1", f"echo {G} & echo", "ls", f"{G} users messages list &"])
 def test_a_command_without_an_approval_is_not_restricted(session, command):
     assert session.before(command, background=True, **{VAR: "1"}) == (None, None) and not session.state().exists()
@@ -198,7 +249,7 @@ def test_a_command_without_an_approval_is_not_restricted(session, command):
 @pytest.mark.parametrize("command", [f"grep -rn {YES} docs", f'git commit -m "needs {YES}"', f'X="$({YES} {SCRIPT} 1)"', f"export {YES}; {SCRIPT} 1"])
 def test_an_approval_that_stands_elsewhere_opens_nothing_and_says_so(session, command):
     refusal, note = session.before(command)
-    assert refusal is None and note.startswith("No approval was opened: ") and f"put {YES} in front of the program" in note
+    assert refusal is None and note.startswith("No approval was opened: ") and NO_FORM in note
     assert not session.state().exists()
 
 
@@ -208,10 +259,13 @@ OUTLIVES = [
     f"{YES} 2>&1 export {VAR}", f"{YES} 2> log export {VAR}", f"{YES} > log export {VAR}", f"{YES} &> log export {VAR}", f"{YES} {{fd}}> log export {VAR}", f"{YES} \\export {VAR}", f"{YES} 'export' {VAR}",
     f"A=b {YES} C=d export {VAR}", f"env {YES} true; {YES[:-2]}=1; export {VAR}", f"f() {{ export {VAR}; }}; {YES} f", f"f () {{ export {VAR}; }}\n{YES} f",
     f"function f {{ export {VAR}; }}; {YES} f", f"{{ {YES} export {VAR}; }}", f"if true; then {YES} export {VAR}; fi", f"{YES} eval 'export {VAR}'", f"{YES} exec 2> log; export {VAR}",
+    f"{YES} # note\nexport {VAR}", f"{YES} # gws gmail\nexport {VAR}", f"{YES} # python3 send.py\nexport {VAR}", f"{YES} \\\n# gws\nexport {VAR}", f"{YES} gws=1\nexport {VAR}",
+    *(f"{defined}{YES} gws{rest}; true" for defined in (f"gws() {{ export {VAR}; }}; ", "source ./functions; ") for rest in ("", " a", " > log", " 2>&1")),
+    f"source ./functions\n{YES} send_it", f"{YES} exported_function",
 ]
 
 
-@pytest.mark.parametrize("before, after", [("; ", "; true"), ("; ", "; {}"), (" | ", " | {}"), ("\n", "\n{}"), ("; (", "); ({})"), ("; A=$(", "); B=$({})"), ("; { ", "; }; { {}; }")])
+@pytest.mark.parametrize("before, after", [("; ", ""), ("; ", " | cat; {}"), (" | ", " | {}"), ("\n", " | cat\n{}"), ("; (", " | cat); ({})"), ("; A=$(", " | cat); B=$({})"), ("; { ", " | cat; }; { {}; }")])
 def test_calls_outside_the_approved_command_are_refused(session, before, after):
     """Calls before it, which find the approval open and unused, and calls after it."""
     last = f"{SCRIPT} 1"
@@ -223,20 +277,26 @@ def test_calls_outside_the_approved_command_are_refused(session, before, after):
 def test_a_setting_that_outlives_its_command_opens_no_approval(session, command, tmp_path, monkeypatch):
     """A later command of the same line would use it. The launcher sends nothing."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "functions").write_text(f"gws() {{ export {VAR}; }}\nsend_it() {{ export {VAR}; }}\n")
+    session.setup.env["BASH_FUNC_exported_function%%"] = f"() {{ export {VAR}; }}"
     refusal, said = session.before(f"{command}; {SCRIPT} 1")
-    assert (refusal and TWO in refusal) or "does not stand directly in front of a program" in said
+    assert (refusal and TWO in refusal) or NO_FORM in said
     assert not session.state().exists()
     session.run(f"{command}; {SCRIPT} 1")
     assert not session.setup.started()
 
 
-@pytest.mark.parametrize("shell, listing", [("bash", "compgen -b"), ("zsh", "print -l ${(k)builtins}")])
-def test_every_builtin_of_the_shells_here_is_known(shell, listing):
-    path = shutil.which(shell)
-    if not path:
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("calls", [1, 2])
+def test_in_the_accepted_form_the_setting_does_not_reach_a_later_command(shell, calls, tmp_path):
+    """Not even if the shell has a function of this name that exports the setting: this is why a pipe may follow and nothing else."""
+    if not shutil.which(shell):
         pytest.skip(f"no {shell} here")
-    found = subprocess.run([path, *(["-f"] if shell == "zsh" else ["--norc"]), "-c", listing], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}).stdout.split()
-    assert len(found) > 40 and not set(found) - gmail_send_gate.BUILTINS
+    (tmp_path / "functions").write_text(f"gws() {{ export {VAR}; echo ran; }}\n")
+    approved = f"{YES} gws a"
+    assert gmail_send_gate._approved_call(f". ./functions; {approved} | cat; env") and not gmail_send_gate._approved_call(f". ./functions; {approved}; env")
+    result = subprocess.run([shutil.which(shell), "-c", f". ./functions; {f'{approved} | cat; ' * calls}env"], cwd=tmp_path, env={"PATH": os.defpath}, capture_output=True, text=True)
+    assert result.stdout.count("ran\n") == calls and VAR not in result.stdout, result
 
 
 def _time(text):
@@ -350,7 +410,7 @@ def test_an_end_without_ids_closes_nothing(session, event):
 
 
 def test_a_long_approved_command_is_checked_quickly(session):
-    for text in ("it's <<a & " * 20000, "a'" * 100001, "<<a\n" * 50000, "(" * 200000):
+    for text in ("it's <<a & " * 20000, "a'" * 100001, "<<a\n" * 50000, "(" * 200000, "a " * 100000, "\"$(a) " * 50000, "\\;" * 100000, "$(a " * 50000, " " * 200000 + "x;", "<<'a'\n" * 30000):
         started = time.monotonic()
         session.before(f"{YES} {SCRIPT} 1 {text}")
         assert time.monotonic() - started < 5

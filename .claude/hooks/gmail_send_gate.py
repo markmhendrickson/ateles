@@ -260,25 +260,27 @@ def find_sending_call(command: str):
     return None
 
 
+# One form of command gets an approval: the override directly in front of gws or python, and behind its arguments nothing
+# more, or a pipe. So the override cannot reach a later command, whatever the shell has under these names: none follows in
+# the same shell, and a shell runs what stands in front of a pipe in a process of its own. This describes that form and
+# nothing else of a shell. What does not match gets no approval, so a spelling that is missing here costs a repetition.
 OVERRIDE = f"{OVERRIDE_ENV}=1"
-PUNCTUATION = "();<>|&\n"
+_GAP = r"(?:[ \t]|\\\n)+"
+_SETTINGS = rf"(?:[A-Za-z_]\w*=[^\s;&|()<>'\"`$\\]*{_GAP})*"
+BEFORE = re.compile(rf"(?:^|[\n;|({{!]|&&|\b(?:then|else|do|time)\b)\s*(?:env{_GAP})?{_SETTINGS}{OVERRIDE}")
+PROGRAM = re.compile(rf"{_GAP}(?:env{_GAP})?{_SETTINGS}(?:[\w.~@+-]*/)*(?:gws|python(?:3(?:\.\d+)?)?)(?=\s|$)")
+ARGUMENTS = re.compile(
+    r"""[ \t]|\\[\s\S]|[^\s;&|()<>'"`$\\#]+|(?<![\s;&|()<>])\#"""  # a gap, or a part of a plain word
+    r"""|'[^']*'|\$\w+|\$\{\w+\}|""" + PLAIN_SUBSTITUTION.pattern
+    + r"""|"(?:[^"\\`$]|\\[\s\S]|\$(?![({])|\$\{\w+\}|""" + PLAIN_SUBSTITUTION.pattern + r""")*\""""
+    r"""|\d?>>?(?:&\d)?(?![&|>])|&>>?(?![&|>])|<(?![<&>])""")  # a file for the input or the output
+TEXT = re.compile(r"""<<[ \t]*(['"])(\w+)\1(?:[\w \t./~-]|>>?(?:&\d)?)*\n(?:[\s\S]*?\n)??\2(?=\n|$)""")  # a heredoc whose text the shell leaves alone
+END = re.compile(r"\s*;?\s*$|[ \t]*\|(?!\|)")
+QUOTED = re.compile(r"""\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*\"""")
 HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
-# What may stand before the override where a command starts.
-BEFORE = re.compile(r"env|time|then|else|do|!|\{|[A-Za-z_]\w*=.*", re.DOTALL)
 BACKGROUND = re.compile(r"(?<![&|<>])&(?![&>])")
-SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh"))  # what these run may stand in a quoted text or a heredoc
-DETACH = frozenset(("at", "batch", "coproc", "launchctl", "nohup", "screen", "setsid", "tmux"))  # made to let a command outlive this one
-# The builtins of bash and zsh. They run in the shell itself, so the override in front of one can
-# stay set after it, as with `export`, and a later command would use the approval.
-BUILTINS = frozenset("""
-- . : [ alias autoload bg bind bindkey break builtin bye caller cd chdir command compadd comparguments compcall compctl
-compdescribe compfiles compgen compgroups complete compopt compquote compset comptags comptry compvalues continue declare
-dirs disable disown echo echotc echoti emulate enable eval exec exit export false fc fg float functions getln getopts hash
-help history integer jobs kill let limit local log logout mapfile nocorrect noglob popd print printf private pushd pushln
-pwd r read readarray readonly rehash return sched set setopt shift shopt source suspend test times trap true ttyctl type
-typeset ulimit umask unalias unfunction unhash unlimit unset unsetopt vared wait whence where which zcompile zformat zle
-zmodload zparseopts zregexparse zstyle
-""".split())
+DETACH = re.compile(rf"{_GAP}(?:env{_GAP})?{_SETTINGS}(?:\S*/)?(?:at|batch|launchctl|nohup|screen|setsid|tmux)(?![^\s;&|()<>])")  # made to let a command outlive this one
+ADVICE = f"{OVERRIDE} has to stand directly in front of gws or python3, and that has to be the last command, or be followed by a pipe."
 
 
 def _without_heredocs(command: str) -> str:
@@ -294,49 +296,26 @@ def _without_heredocs(command: str) -> str:
     return command if end is not None else "\n".join(kept)
 
 
-def _tokens(command: str) -> list:
-    """The command's words without their quotes, and the punctuation between them.
-
-    Quotes that do not pair up, as with an apostrophe in a comment, count as no quotes: more is refused then.
-    """
-    text = _without_heredocs(_join_line_continuations(command))
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
-    lexer.whitespace, lexer.commenters, lexer.whitespace_split = " \t\r", "", True
-    try:
-        return list(lexer)
-    except ValueError:
-        return re.findall(rf"[{PUNCTUATION}]+|[^\s{PUNCTUATION}]+", text)
-
-
-def _starts_program(word, tokens: list) -> bool:
-    """Whether this word starts a program, which takes the override with it when it ends."""
-    if word is None or word.isdigit() or set(word) <= set(PUNCTUATION) or word.startswith("{"):  # nothing, or a redirection first
-        return False
-    functions = {name for name, following in zip(tokens, tokens[1:]) if following.startswith("()")}
-    functions |= {name for before, name in zip(tokens, tokens[1:]) if before == "function"}
-    return word not in BUILTINS and word not in functions
+def _approved_call(command: str) -> str:
+    """The command that the override stands in front of, with its arguments, or nothing if it has not the one form."""
+    for before in BEFORE.finditer(command):
+        found = PROGRAM.match(command, before.end())
+        start = found.start() if found else None
+        while found:
+            at = found.end()
+            found = ARGUMENTS.match(command, at)
+        if start is not None and END.match(command, (text := TEXT.match(command, at)) and text.end() or at):
+            return command[start:at]
+    return ""
 
 
-def _approved_part(tokens: list):
-    """The words of the first part that starts with the override and then a program, or None."""
-    part = []
-    for token in [*tokens, "\n"]:
-        if set(token) <= set(PUNCTUATION) and not {"<", ">"} & set(token):  # a redirection ends no command
-            start = next((at for at, word in enumerate(part) if not BEFORE.fullmatch(word)), len(part))
-            if OVERRIDE in part[:start] and _starts_program(next(iter(part[start:]), None), tokens):
-                return part
-            part = []
-        else:
-            part.append(token)
-    return None
-
-
-def _stays_behind(command: str, tokens: list, part: list) -> bool:
-    """Whether this command starts something in the background, also in what a shell runs for it."""
-    words = {word.rsplit("/", 1)[-1] for word in part}
-    if words & SHELLS and BACKGROUND.search(command):
+def _stays_behind(command: str, approved: str) -> bool:
+    """Whether this command starts something in the background. Nothing says what another program does with its text."""
+    plain = _without_heredocs(command)
+    other = [before.end() for before in BEFORE.finditer(plain) if not PROGRAM.match(plain, before.end())]
+    if other and BACKGROUND.search(command) or any(DETACH.match(plain, at) for at in other):
         return True
-    return bool(words & DETACH) or any(set(token) <= set(PUNCTUATION) and BACKGROUND.search(token) for token in tokens)
+    return bool(BACKGROUND.search(QUOTED.sub("''", _without_heredocs(command.replace(approved, "", 1)))))
 
 
 def note(text: str) -> int:
@@ -349,22 +328,21 @@ def open_for(payload: dict, command: str) -> int:
     """Open the one approval of this session if this command starts with the override, or refuse with advice."""
     if OVERRIDE not in command:
         return 0
-    tokens = _tokens(command)
-    part = _approved_part(tokens)
-    if part is None:
-        return note(f"No approval was opened: {OVERRIDE} does not stand directly in front of a program here. It opens nothing alone, before a "
-                    "shell builtin such as `export`, or before a function of this command, because it could outlive them. If this command makes a "
-                    f"Gmail call that needs an approval, the call is refused; then put {OVERRIDE} in front of the program that makes it.")
     if _without_heredocs(command).count(f"{OVERRIDE_ENV}=") > 1:
         return deny("Refused: two approvals in one command. Run each approved call as a command of its own. "
                     f"If a text in the command names {OVERRIDE_ENV}=, put that text into a file.")
-    if (payload.get("tool_input") or {}).get("run_in_background") or _stays_behind(command, tokens, part):
+    approved = _approved_call(command)
+    if (payload.get("tool_input") or {}).get("run_in_background") or _stays_behind(command, approved):
         return deny("Refused: an approval ends with its command, so an approved command does not run in the background and starts nothing there. "
-                    "Run it in the foreground, without `&` or a program such as `nohup`. If the `&` belongs to a text, put that text into a file.")
+                    "Run it in the foreground, without `&` or a program such as `nohup`. If the `&` belongs to a text, put that text into a file."
+                    + ("" if approved else f" {ADVICE}"))
+    if not approved:
+        return note(f"No approval was opened: {ADVICE} If this command makes a Gmail call that needs an approval, the call is refused; "
+                    "then run that call as a command of its own.")
     if OVERRIDE_ENV in os.environ:
         return deny(f"Refused: {OVERRIDE_ENV} is set for this whole session, so an approval would not end with its command. "
                     "Remove it where it is set (the shell profile or the settings), then start a new session.")
-    text = " ".join(" ".join(part).split())
+    text = " ".join(approved.split())
     shown = [label for words, label, _ in GATED_CALLS if _end(text, words)]
     try:
         open_approval(payload.get("session_id"), payload.get("tool_use_id"), shown or [ANY_ACTION])
@@ -375,7 +353,7 @@ def open_for(payload: dict, command: str) -> int:
             return deny(f"Refused: the approval record of this session is damaged. Run this command again at {until}. "
                         f"Or, if no approved command of this session is running, close the record with {close} and run this command again.")
         return deny("Refused: the approval of an earlier command of this session is still open. Run this command again when that one has ended, "
-                    f"or at {until}. If it was refused or cut off, close its approval with {close} and run this command again.")
+                    f"or at {until}. If it has ended, was refused or was cut off, close its approval with {close} and run this command again.")
     except Exception as exc:  # noqa: BLE001 — the launcher refuses without a record
         return note(f"This approval could not be recorded ({exc}). Where the Gmail launcher is installed, the call is refused.")
     return 0
