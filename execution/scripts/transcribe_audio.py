@@ -713,6 +713,9 @@ def _merge_word_events_by_utterance(
 
 
 _UNKNOWN_CHANNEL = "unknown"
+_SPLIT_NO_SPEECH = "no speech detected"
+_SPLIT_TRANSCRIPT_MISSING = "transcript missing"
+_SPLIT_UNKNOWN_IDENTITY = "Channel identity could not be established in segments"
 
 
 def _multichannel_channel_index(transcript: dict, position: int, total: int) -> int | str:
@@ -859,34 +862,39 @@ def _accepted_multichannel_content(
 
 
 def _render_multichannel_batches(batches: list[tuple[list, float]], *, split: bool) -> str:
-    """Retain complete text; split results make no silence claims.
-
-    Piece B restores split silence statements with evidence states and a
-    truth-table test. This piece reports only uncertain identity and untimed
-    text for split results.
-    """
+    """Retain complete text; name a split channel only from its own segment's evidence."""
     events: list[dict] = []
     untimed: list[tuple[int | str, str]] = []
     seen: set[int | str] = set()
     has_content: set[int | str] = set()
     unknown_segments: list[int] = []
+    segment_states: list[dict[int, str]] = []
     for segment_number, (transcripts, offset) in enumerate(batches, start=1):
-        unknown_in_segment = False
+        segment_seen: set[int | str] = set()
+        segment_content: set[int | str] = set()
         for position, transcript in enumerate(transcripts):
             if not isinstance(transcript, dict):
                 continue
             channel = _multichannel_channel_index(transcript, position, len(transcripts))
             seen.add(channel)
-            if channel == _UNKNOWN_CHANNEL:
-                unknown_in_segment = True
+            segment_seen.add(channel)
             channel_events, fallback = _accepted_multichannel_content(transcript, channel, offset)
             events.extend(channel_events)
             if fallback:
                 untimed.append((channel, fallback))
             if channel_events or fallback:
                 has_content.add(channel)
-        if split and unknown_in_segment:
-            unknown_segments.append(segment_number)
+                segment_content.add(channel)
+        if split:
+            if _UNKNOWN_CHANNEL in segment_seen or not segment_seen:
+                unknown_segments.append(segment_number)
+                segment_states.append({0: "UNKNOWN", 1: "UNKNOWN"})
+            else:
+                segment_states.append({
+                    channel: ("HAS_SPEECH" if channel in segment_content else "EMPTY")
+                    if channel in segment_seen else "MISSING"
+                    for channel in (0, 1)
+                })
 
     labels = _channel_labels()
     labels[_UNKNOWN_CHANNEL] = "Unknown channel"
@@ -897,8 +905,23 @@ def _render_multichannel_batches(batches: list[tuple[list, float]], *, split: bo
         )
     if unknown_segments:
         numbers = ", ".join(str(number) for number in unknown_segments)
-        status.append(f"Channel identity could not be established in segments {numbers}")
-    if not split:
+        status.append(f"{_SPLIT_UNKNOWN_IDENTITY} {numbers}")
+    if split:
+        for channel, name in ((0, "system"), (1, "mic")):
+            states = [segment[channel] for segment in segment_states]
+            if states and all(state == "EMPTY" for state in states):
+                status.append(f"channel {channel} ({name}): {_SPLIT_NO_SPEECH}")
+                continue
+            for segment_number, state in enumerate(states, start=1):
+                if state == "EMPTY":
+                    status.append(
+                        f"channel {channel} ({name}): {_SPLIT_NO_SPEECH} in segment {segment_number}"
+                    )
+                elif state == "MISSING":
+                    status.append(
+                        f"channel {channel} ({name}): {_SPLIT_TRANSCRIPT_MISSING} in segment {segment_number}"
+                    )
+    else:
         for channel, name in ((0, "system"), (1, "mic")):
             if channel not in seen and _UNKNOWN_CHANNEL not in seen:
                 status.append(f"channel {channel} ({name}): transcript missing")

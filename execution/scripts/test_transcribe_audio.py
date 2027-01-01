@@ -616,7 +616,7 @@ def _transcribe_split_bodies(tmp_path, monkeypatch, bodies):
 
 
 @pytest.mark.parametrize("case", ["empty_side", "missing_transcript", "unknown_channel"])
-def test_split_result_keeps_words_without_silence_or_missing_claims(tmp_path, monkeypatch, case):
+def test_split_result_keeps_words_and_reports_segment_status(tmp_path, monkeypatch, case):
     first = _two_channel_body([("remote", 0)], [("reply", 1)])
     if case == "empty_side":
         second = _two_channel_body([("continued", 0)], [])
@@ -630,23 +630,30 @@ def test_split_result_keeps_words_without_silence_or_missing_claims(tmp_path, mo
     rendered = result["transcription_text"]
     for word in ("remote", "reply", "continued" if case != "unknown_channel" else "uncertain"):
         assert rendered.count(word) == 1
-    assert "no speech detected" not in rendered.lower()
-    assert "transcript missing" not in rendered.lower()
+    if case == "empty_side":
+        assert "channel 1 (mic): no speech detected in segment 2" in rendered.lower()
+    elif case == "missing_transcript":
+        assert "channel 1 (mic): transcript missing in segment 2" in rendered.lower()
+    else:
+        assert "no speech detected" not in rendered.lower()
+        assert "transcript missing" not in rendered.lower()
     if case == "unknown_channel":
         assert "channel identity could not be established in segments 2" in rendered.lower()
     ta._validate_transcription_result(result, paired=False)
 
 
 @pytest.mark.parametrize("other_channel", ["empty", "absent"])
-def test_one_segment_split_has_no_silence_or_missing_claim(tmp_path, monkeypatch, other_channel):
+def test_one_segment_split_reports_known_empty_or_missing(tmp_path, monkeypatch, other_channel):
     body = _two_channel_body([("remote", 0)], [])
     if other_channel == "absent":
         body["transcripts"].pop()
     result = _transcribe_split_bodies(tmp_path, monkeypatch, [body])
     rendered = result["transcription_text"]
     assert rendered.count("remote") == 1
-    assert "no speech detected" not in rendered.lower()
-    assert "transcript missing" not in rendered.lower()
+    if other_channel == "empty":
+        assert "channel 1 (mic): no speech detected" in rendered.lower()
+    else:
+        assert "channel 1 (mic): transcript missing in segment 1" in rendered.lower()
     ta._validate_transcription_result(result, paired=False)
 
 
@@ -661,6 +668,82 @@ def test_one_segment_split_reports_unknown_channel_as_segment(tmp_path, monkeypa
     assert "no speech detected" not in rendered
     assert "transcript missing" not in rendered
     ta._validate_transcription_result(result, paired=False)
+
+
+_SPLIT_SEGMENT_STATES = {
+    "SS": ("HAS_SPEECH", "HAS_SPEECH"),
+    "SE": ("HAS_SPEECH", "EMPTY"),
+    "ES": ("EMPTY", "HAS_SPEECH"),
+    "EE": ("EMPTY", "EMPTY"),
+    "SM": ("HAS_SPEECH", "MISSING"),
+    "MS": ("MISSING", "HAS_SPEECH"),
+    "UU": ("UNKNOWN", "UNKNOWN"),
+}
+
+
+def _split_state_segment(shape, number):
+    if shape == "UU":
+        return [{"text": f"unidentified{number}", "words": [
+            {"type": "word", "text": f"unidentified{number}", "start": 0, "end": 0.2}
+        ]}]
+    transcripts = []
+    for channel, state in enumerate(_SPLIT_SEGMENT_STATES[shape]):
+        if state == "MISSING":
+            continue
+        word = f"channel{channel}segment{number}"
+        transcripts.append({"text": word if state == "HAS_SPEECH" else "", "words": [
+            {"type": "word", "text": word, "start": 0, "end": 0.2,
+             "channel_index": channel}
+        ] if state == "HAS_SPEECH" else []})
+    return transcripts
+
+
+def _expected_split_status(shapes):
+    """Independent rule oracle; line wording is shared with the renderer."""
+    states = [_SPLIT_SEGMENT_STATES[shape] for shape in shapes]
+    unknown_numbers = [str(n) for n, pair in enumerate(states, 1) if "UNKNOWN" in pair]
+    lines = []
+    if unknown_numbers:
+        lines.append(f"{ta._SPLIT_UNKNOWN_IDENTITY} {', '.join(unknown_numbers)}")
+    for channel, name in ((0, "system"), (1, "mic")):
+        channel_states = [pair[channel] for pair in states]
+        if all(state == "EMPTY" for state in channel_states):
+            lines.append(f"channel {channel} ({name}): {ta._SPLIT_NO_SPEECH}")
+        else:
+            for number, state in enumerate(channel_states, 1):
+                if state == "EMPTY":
+                    lines.append(
+                        f"channel {channel} ({name}): {ta._SPLIT_NO_SPEECH} in segment {number}"
+                    )
+                elif state == "MISSING":
+                    lines.append(
+                        f"channel {channel} ({name}): {ta._SPLIT_TRANSCRIPT_MISSING} in segment {number}"
+                    )
+    return lines
+
+
+@pytest.mark.parametrize("shapes", [
+    *product(_SPLIT_SEGMENT_STATES, repeat=2),
+    *product(_SPLIT_SEGMENT_STATES, repeat=3),
+])
+def test_split_status_truth_table(shapes):
+    batches = [(_split_state_segment(shape, number), float(number - 1))
+               for number, shape in enumerate(shapes, 1)]
+    rendered = ta._render_multichannel_batches(batches, split=True)
+    status = rendered.partition("Transcription status:\n")[2].split("\n\n", 1)[0]
+    actual = status.splitlines() if status else []
+    assert actual == _expected_split_status(shapes)
+
+
+def test_empty_then_unidentified_then_speech_reports_only_confirmed_segment():
+    shapes = ("ES", "UU", "SS")
+    batches = [(_split_state_segment(shape, number), float(number - 1))
+               for number, shape in enumerate(shapes, 1)]
+    rendered = ta._render_multichannel_batches(batches, split=True)
+    assert f"channel 0 (system): {ta._SPLIT_NO_SPEECH} in segment 1" in rendered
+    assert f"{ta._SPLIT_UNKNOWN_IDENTITY} 2" in rendered
+    assert f"channel 0 (system): {ta._SPLIT_NO_SPEECH}\n" not in rendered
+    assert "in segment 2" not in rendered
 
 
 def test_split_multichannel_result_refuses_conflicting_text_and_words(tmp_path, monkeypatch):
@@ -777,7 +860,10 @@ def test_split_partial_timing_without_other_timed_channel_validates(
     assert rendered.count("[Mic]\nmic text") == 2
     if other_channel == "partial":
         assert rendered.count("[System]\nsystem text") == 2
-    assert "no speech detected" not in rendered.lower()
+    if other_channel == "empty":
+        assert "channel 0 (system): no speech detected" in rendered.lower()
+    else:
+        assert "no speech detected" not in rendered.lower()
     assert "transcript missing" not in rendered.lower()
 
 
@@ -835,9 +921,6 @@ def test_multichannel_content_shape_table(shapes):
             ta._validate_transcription_result(result, paired=False)
     for word in expected_words:
         assert rendered.split().count(word) == 1
-    if len(batches) > 1:
-        assert "no speech detected" not in rendered.lower()
-        assert "transcript missing" not in rendered.lower()
 
 
 @pytest.mark.parametrize("text_present", [False, True])
@@ -866,7 +949,7 @@ def test_split_renderer_and_validator_share_channel_acceptance(text_present, wor
     if expected_text:
         assert expected_text in rendered
     else:
-        assert "channel 1 (mic): no speech detected" not in rendered
+        assert "channel 1 (mic): no speech detected" in rendered
 
 
 def test_split_without_any_timed_evidence_keeps_text():
