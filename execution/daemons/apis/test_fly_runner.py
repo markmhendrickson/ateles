@@ -3720,22 +3720,41 @@ def test_login_read_error_deadline_table(fly_env, monkeypatch, kind, error, tran
 
     executor.client.get = read
     executor._sleep = sleep
+    original_reader = executor._read_login_machine
+    reader_errors = []
+
+    async def observed_reader(machine_id, job, _deadline):
+        try:
+            return await original_reader(machine_id, job, deadline)
+        except Exception as exc:
+            reader_errors.append(exc)
+            raise
+
+    executor._read_login_machine = observed_reader
     expected_type = fly_runner.FlyLoginReadDeadline if after_deadline else before_type
-    with pytest.raises(expected_type) as caught:
-        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), deadline))
-    assert type(caught.value) is expected_type
+    reported_type = (fly_runner.FlyLaunchError if not after_deadline and
+                     issubclass(before_type, (fly_runner.FlyApiError, httpx.HTTPError))
+                     else expected_type)
+    with pytest.raises(reported_type) as reported:
+        asyncio.run(executor.run(_codex_job()))
+    assert type(reported.value) is reported_type
+    assert len(reader_errors) == 1
+    caught = reader_errors[0]
+    assert type(caught) is expected_type
     if after_deadline:
-        assert "run deadline expired" in str(caught.value)
+        assert "run deadline expired" in str(caught)
+        assert "run deadline expired" in str(reported.value)
         assert len(reads) == 1 and waits == []
     elif transient:
-        assert "retry later" in str(caught.value)
+        assert "retry later" in str(caught)
         assert len(reads) == 3 and waits == [1.0, 3.0]
     else:
         assert len(reads) == 1 and waits == []
         if kind in ("api_400", "api_404", "api_500", "read_error", "write_timeout",
                     "http_status"):
-            assert caught.value is error
-            assert not getattr(caught.value, "cooled_until", None)
+            assert caught is error
+            assert str(reported.value) == str(error)
+            assert not getattr(reported.value, "cooled_until", None)
     assert not fake.calls("POST", "/start")
 
 
