@@ -670,11 +670,21 @@ def test_a_series_that_has_ended_is_not_reported_and_one_that_cannot_be_read_is(
     for rule, due, ended in (
             ("weekly until 2026-12-24", "2026-12-20", True), ("weekly until 2026-12-27", "2026-12-20", False),
             ("weekly", "2026-12-20", False), ("each visit", "2026-12-20", False),
-            ("daily until 2026-12-26 skip missed", "2026-12-20", True), ("daily until 2026-12-27 skip missed", "2026-12-20", False),
             ("weekly until 2026-12-24", None, False), ("weekly until 2026-12-24", "soon", False),
             ("weekly until 2026-12-24", 20261220, False), ("weekly until 2026-12-24", ["2026-12-20"], False)):
         lines = series(scan, monkeypatch, tmp_path, capsys, [row("ent_r", status="done", recurrence=rule, due_date=due)])
         assert ("closed without" in lines[0]) is not ended, (rule, due, lines)
+
+
+def test_a_series_is_judged_by_the_day_on_which_its_task_was_closed(scan, monkeypatch, tmp_path, capsys):
+    """With "skip missed" a late closing can end a series. One that was cut off stays in the report after its last day has passed."""
+    for closed, ended in (
+            ("2026-12-20", False), ("2026-12-23", False), ("2026-12-24", True), ("2026-12-26", True),
+            ("2026-12-23T23:00:00+00:00", False), ("2026-12-24T10:00:00+01:00", True),
+            ("2026-12-27", False), ("2027-12-24", False), (None, False), ("", False), ("soon", False), (20261224, False), (["2026-12-24"], False)):
+        lines = series(scan, monkeypatch, tmp_path, capsys, [
+            row("ent_r", status="done", recurrence="daily until 2026-12-24 skip missed", due_date="2026-12-20", completed_date=closed)])
+        assert ("closed without" in lines[0]) is not ended, (closed, lines)
 
 
 def test_an_unreadable_list_of_links_leaves_no_partial_report(scan, monkeypatch, tmp_path, capsys):

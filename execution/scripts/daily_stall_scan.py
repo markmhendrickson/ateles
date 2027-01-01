@@ -66,6 +66,7 @@ class Task(NamedTuple):
     seen: datetime
     recurrence: str | None
     due: object
+    closed: object
 
 
 class Approval(NamedTuple):
@@ -138,7 +139,8 @@ def read_task(row, now):
     if any(moment and moment > now for moment in times):
         raise RuntimeError("task has an observation time in the future")
     return Task(entity_id(row), label(next(filter(None, owners), None)), text(fields, "status"),
-                text(fields, "priority"), frozenset(filter(None, goals)), seen, text(fields, "recurrence"), fields.get("due_date"))
+                text(fields, "priority"), frozenset(filter(None, goals)), seen, text(fields, "recurrence"),
+                fields.get("due_date"), fields.get("completed_date"))
 
 
 def read_approval(row):
@@ -233,9 +235,18 @@ def scan_receipts(receipts, tasks):
 
 
 def series_ended(task, today):
-    """Whether the rule names a last day and no occurrence is left. What cannot be read has not ended."""
+    """Whether the rule names a last day and no occurrence was left when the task was closed. What cannot be read has not ended.
+
+    With "skip missed" that depends on the closing day. Today instead would hide a series that was cut off, as soon as its
+    last day has passed. Without a closing day that can be, only what the rule says for every day counts.
+    """
     try:
-        return recurrence.next_due(task.recurrence, date.fromisoformat(task.due), today) is None
+        due = date.fromisoformat(task.due)
+        try:
+            closed = datetime.fromisoformat(task.closed).date()
+        except (TypeError, ValueError):
+            closed = due
+        return recurrence.next_due(task.recurrence, due, closed if closed <= today else due) is None
     except (TypeError, ValueError):  # RecurrenceError is a ValueError
         return False
 

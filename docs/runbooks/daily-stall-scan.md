@@ -67,9 +67,10 @@ created and linked to it with `FOLLOWS` before it is closed ([Work
 model](../foundation/work_model.md#a-recurring-task-is-one-live-instance-and-its-completion-creates-the-next)).
 The scan prints one `SERIES` line for each closed one that no record follows, until
 someone settles it: create the next task and link it, or, if the series is over, end
-the rule with `until YYYY-MM-DD`. A rule that has ended is not reported. A closed task
-whose rule or due date cannot be read is reported, because nothing shows that its
-series is over. A task closed as superseded or replaced is left out: another record
+the rule with `until YYYY-MM-DD`. A rule that had ended when the task was closed is not
+reported. With `skip missed` that depends on the closing day, `completed_date`. A closed
+task whose rule or due date cannot be read, or whose closing day is missing and would
+decide, is reported, because nothing shows that its series is over. A task closed as superseded or replaced is left out: another record
 took its place. An incomplete list of links, a link without two IDs, or the same link
 twice ends the scan.
 
