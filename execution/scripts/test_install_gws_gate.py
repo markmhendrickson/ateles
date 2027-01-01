@@ -42,26 +42,37 @@ class Setup(launcher_tests.Setup):
 
 
 def follow(setup, error, tmp_path):
-    """Do exactly what the message says. npm is played here as the real one behaves: it does not write over a foreign gws."""
-    away = re.findall(r"(?:Move|delete) (\S+(?: and \S+)*) (?:away|before)", error)
-    assert away, error
+    """Do exactly what the message says; a step that cannot be done fails here.
+
+    npm is played as the real one behaves: it replaces gws only while its package is there.
+    """
+    away = re.findall(r"Move (\S+(?: and \S+)*) away", error)
+    assert len(away) < 2 and re.search("run this script again|next run|without --check|`gws --version`", error), error
     folder = tmp_path / "moved away"
     folder.mkdir(exist_ok=True)
-    for name in away[-1].split(" and "):
+    for name in away[0].split(" and ") if away else []:
         (setup.bin / name).rename(folder / f"{len(list(folder.iterdir()))}")
-    if "`npm install -g @googleworkspace/cli`" in error:
-        setup.program(setup.real, FAKE)
-        setup.manifest()
+    if f"{PART} is" in error:
+        assert "delete it" in error
+        (setup.bin / PART).unlink()
+    if "nstall gws again with `npm install -g @googleworkspace/cli`" in error:
         gws = setup.bin / "gws"
-        if gws.is_symlink() and gws.resolve() == setup.real.resolve():
+        if setup.real.exists() and gws.is_symlink():
             gws.unlink()
         gws.symlink_to(setup.real)
+        setup.program(setup.real, FAKE)
+        setup.manifest()
 
 
-def ends_well(setup, error, tmp_path, mode="install"):
+def ends_well(setup, error, tmp_path, mode="install", messages=1):
     """What the message asks for, done once, leads to a launcher that works or to the original gws alone."""
-    follow(setup, error, tmp_path)
-    result = setup.install(*(["--uninstall"] if mode == "uninstall" else []))
+    assert "  " not in error and "Move away" not in error, "a name is missing in the message"
+    for _ in range(messages):
+        follow(setup, error, tmp_path)
+        result = setup.install(*(["--uninstall"] if mode == "uninstall" else []))
+        error = result.stderr
+        if not result.returncode or "is not installed" in error:
+            break
     if mode == "uninstall":
         assert result.returncode == 0 or "is not installed" in result.stderr, result.stderr
         assert setup.names() == {"gws"} and (setup.bin / "gws").resolve() == setup.real.resolve()
@@ -107,10 +118,12 @@ def _checkout(folder, change=None, text=""):
 def test_installer_never_searches_for_gws(plain, tmp_path):
     """The decoy is on PATH here; the fixture sees whether it was touched."""
     outside = {**plain.env, "PATH": plain.outside}
-    for args in ([], ["--check"], ["--uninstall"], ["--dir", plain.bin.name], ["--dir", str(tmp_path / "home")], ["--dir", str(tmp_path / "none")]):
+    for args in ([], ["--check"], ["--uninstall"], ["--dir", plain.bin.name], ["--dir", str(tmp_path / "home")], ["--dir", str(tmp_path / "none")],
+                 ["--dir", str(plain.bin / "gws")]):
         result = subprocess.run([sys.executable, str(INSTALLER), *args], env=outside, cwd=tmp_path, capture_output=True, text=True)
         assert result.returncode != 0
-        assert "required: --dir" in result.stderr or "is not the full path of a folder that holds gws" in result.stderr
+        assert re.search("required: --dir|is not the full path of a folder. Give the folder where npm|holds no gws.*give that one with --dir", result.stderr)
+        assert "delete" not in result.stderr
     assert plain.names() == {"gws"} and plain.started(version=True) == []
 
 
@@ -283,7 +296,7 @@ def test_a_way_back_that_fails_too_is_said_with_what_to_do(plain, installer, tmp
             raise stop
         unlink(path, **kwargs)
 
-    monkeypatch.setattr(installer, "_problem", lambda *_args: "it does not work")
+    monkeypatch.setattr(installer, "_problem", lambda *_args: _theirs(plain, PART) or "it does not work")
     monkeypatch.setattr(installer.os, "replace", failing_replace)
     monkeypatch.setattr(installer.Path, "unlink", failing_unlink)
     assert installer.run() == 1
@@ -291,6 +304,8 @@ def test_a_way_back_that_fails_too_is_said_with_what_to_do(plain, installer, tmp
     error = capsys.readouterr().err
     assert "was not installed: it does not work" in error
     _says_what_is_unknown(error, stop)
+    assert f"{PART} is left behind: delete it" in error
+    (plain.bin / PART).unlink()
     assert plain.install("--uninstall").returncode == 0 and plain.names() == {"gws"}, "the way out that the message names"
     assert plain.install().returncode == 0 and plain.install("--check").returncode == 0
 
@@ -305,11 +320,93 @@ def test_any_other_stop_says_that_the_state_is_unknown(plain):
     assert plain.install("--check").returncode == 0
 
 
-def test_original_that_does_not_answer_after_the_way_back_is_said(plain, installer, monkeypatch, capsys):
-    answers = iter([b"gws 1.2.3\n", None, None])
-    monkeypatch.setattr(installer, "_version", lambda _program: next(answers))
+def _becomes(setup, state):
+    if state == "gws missing":
+        (setup.bin / "gws").unlink()
+    elif state == "gws silent":
+        setup.program(setup.real, "#!/bin/sh\nexit 1\n")
+    elif state == "package gone":
+        (setup.package / "package.json").unlink()
+        setup.real.unlink()
+
+
+NOT, NO_GWS, SILENT, BACK = "The launcher is not installed at", "holds no gws", "does not answer to --version", "The original gws is back"
+NOT_NPM, LOST = "is not the gws program that npm installs", "is missing or cannot be read"
+SAID = {  # before, state: what the installation, --uninstall and --check say; None is exit code 0
+    (False, "fine"): (None, NOT, NOT),
+    (False, "gws missing"): (NO_GWS, NO_GWS, NO_GWS),
+    (False, "gws silent"): (SILENT, NOT, NOT),
+    (False, "package gone"): (NOT_NPM, NOT_NPM, NOT_NPM),
+    (True, "fine"): (None, None, None),
+    (True, "gws missing"): (NO_GWS, NO_GWS, NO_GWS),
+    (True, "gws silent"): (SILENT, f"{BACK} but {SILENT}", SILENT),
+    (True, "package gone"): (LOST, LOST, LOST),
+}
+
+
+@pytest.mark.parametrize("part", [False, True], ids=["", "part left"])
+@pytest.mark.parametrize("mode", [0, 1, 2], ids=["install", "uninstall", "check"])
+@pytest.mark.parametrize("installed, state", SAID)
+def test_every_mode_in_every_state_says_what_to_do_next(plain, tmp_path, installed, state, mode, part):
+    """Exit code, message, what is left in the folder, and that the steps of the message work."""
+    if installed:
+        assert plain.install().returncode == 0
+    _becomes(plain, state)
+    if part:
+        (plain.bin / PART).write_text("half")
+    before, expected = _state(plain.bin), SAID[installed, state][mode]
+    result = plain.install(*MODES[mode])
+    uninstalled = not part and mode == 1 and installed and state in ("fine", "gws silent")
+    if part:
+        assert result.returncode == 1 and f"{PART} is in the way" in result.stderr and "Nothing was changed" in result.stderr
+    else:
+        assert result.returncode == (1 if expected else 0) and (expected or "") in result.stderr
+        assert uninstalled or not expected or "Nothing was changed" in result.stderr
+    if uninstalled:
+        assert plain.names() == {"gws"} and "No launcher guards Gmail calls now" in result.stdout + result.stderr
+    elif result.returncode:
+        assert _state(plain.bin) == before
+    if (mode, expected) == (1, NOT):  # nothing to take out, so nothing to do but to delete the part
+        if part:
+            follow(plain, result.stderr, tmp_path)
+            assert NOT in plain.install("--uninstall").stderr
+        assert plain.names() == {"gws"}
+    elif result.returncode:
+        ends_well(plain, result.stderr, tmp_path, "uninstall" if mode == 1 else "install", messages=3 if part or expected == NOT else 1)
+
+
+@pytest.mark.parametrize("extra", [None, PART, "gmail_calls.py"])
+@pytest.mark.parametrize("state", ["fine", "gws silent", "package gone"])
+@pytest.mark.parametrize("update", [False, True])
+def test_a_failed_installation_names_steps_that_work_in_the_state_it_leaves(plain, installer, tmp_path, monkeypatch, capsys, update, state, extra):
+    """gws, its package or another file changed while the launcher was tried."""
+    if update:
+        assert plain.install().returncode == 0
+        _newer(installer, monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_problem", lambda *_args: _becomes(plain, state) or (extra and _theirs(plain, extra)) or "it does not work")
     assert installer.run() == 1
-    assert "is back but does not answer" in capsys.readouterr().err
+    monkeypatch.undo()
+    error = capsys.readouterr().err
+    assert f"was not installed: it does not work. {BACK} {'and works' if state == 'fine' else 'but ' + SILENT}. No launcher guards" in error
+    assert plain.names() == {"gws", *([extra] if extra else [])} and (not extra or extra in error)
+    assert state == "fine" or "--check says whether the launcher is in place" in error
+    ends_well(plain, error, tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["install", "uninstall"])
+@pytest.mark.parametrize("names", [[name] for name in FILES] + [["gws", "gws.ateles-original"]], ids=" ".join)
+def test_a_file_that_vanished_in_the_meantime_is_no_dead_end(gate, installer, tmp_path, monkeypatch, capsys, names, mode):
+    """What is gone cannot be moved away, so no message asks for that."""
+    put_back = installer._put_back
+    monkeypatch.setattr(installer, "_problem", lambda *_args: "it does not work")
+    monkeypatch.setattr(installer, "_put_back", lambda *where: [(gate.bin / name).unlink() for name in names] and put_back(*where))
+    code = installer.run(*(["--uninstall"] if mode == "uninstall" else []))
+    monkeypatch.undo()
+    said, lost = capsys.readouterr().err, "gws.ateles-original" in names
+    assert code == (1 if lost or mode == "install" else 0)
+    assert ("gws.ateles-original was changed or removed" in said and "It is unknown whether a launcher" in said) == lost
+    if code:
+        ends_well(gate, said, tmp_path, mode)
 
 
 @pytest.mark.parametrize("installed", [False, True])
@@ -535,7 +632,8 @@ def test_a_path_that_cannot_be_looked_at_is_not_taken_for_a_free_one(plain, inst
             capsys.readouterr()
             assert installer.run(*args) == 1
         said = capsys.readouterr().err
-        assert name in said and "Nothing was changed." in said and "holds gws. Nothing" not in said
+        assert name in said and "Nothing was changed." in said and NO_GWS not in said
+        assert name != PART or ("Repair the access" in said and "delete" not in said), "what cannot be seen cannot be deleted"
         assert _state(plain.bin) == before
 
 
@@ -649,6 +747,34 @@ def test_uninstall_leaves_what_someone_else_wrote_in_the_meantime(gate, installe
     _left_alone(gate, name, said.err, tmp_path, "uninstall")
 
 
+def test_uninstall_is_not_finished_while_another_run_left_a_part_in_the_meantime(gate, installer, monkeypatch, capsys):
+    put_back = installer._put_back
+    monkeypatch.setattr(installer, "_put_back", lambda *where: _theirs(gate, PART) or put_back(*where))
+    assert installer.run("--uninstall") == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out and "is back and works" in said.err and f"{PART} is left behind: delete it" in said.err
+    assert gate.names() == {"gws", PART}
+
+
+@pytest.mark.parametrize("name", [name for name in OURS if name != "gws.ateles-original"])
+def test_uninstall_names_every_file_to_move_if_the_original_does_not_work_either(gate, installer, tmp_path, monkeypatch, capsys, name):
+    put_back = installer._put_back
+
+    def back(*where):
+        _theirs(gate, name)
+        monkeypatch.setattr(installer, "_version", lambda _program: None)
+        return put_back(*where)
+
+    monkeypatch.setattr(installer, "_put_back", back)
+    assert installer.run("--uninstall") == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out and f"{name} changed while this script ran" in said.err and f"Move {name} and gws away" in said.err
+    assert "Then `gws --version` says whether it works" in said.err and "run this script again" not in said.err, "there is no launcher to come back to"
+    _left_alone(gate, name, said.err, tmp_path, "uninstall")
+
+
 def test_an_npm_update_in_the_meantime_is_left_in_place(plain, installer, monkeypatch, capsys):
     def npm(*_args):
         (plain.bin / "gws").unlink()
@@ -752,6 +878,7 @@ def test_a_checkout_without_one_of_the_files_changes_nothing(plain, tmp_path, na
     assert result.returncode == 1 and name in result.stderr and "Nothing was changed" in result.stderr
     assert "not complete" in result.stderr and "Traceback" not in result.stderr
     assert _state(plain.bin) == before
+    assert not update or "not complete" in plain.install("--check", installer=installer).stderr, "to run it without --check would not help"
     if update:
         if name != "gws_gate.py":
             (plain.bin / name).unlink()  # nothing to compare: missing here and there

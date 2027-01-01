@@ -35,7 +35,6 @@ LIBRARY = Path(__file__).resolve().parents[2] / "lib"
 LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py", "gmail_call_check.py")
 ORIGINAL_NAME = "gws.ateles-original"
 PACKAGE = "@googleworkspace/cli"
-# First away with it: npm does not write over a file that is not its own.
 NPM = f"install gws again with `npm install -g {PACKAGE}`"
 MARK = b"Installed in place of gws: asks whether a call may run"
 
@@ -68,15 +67,21 @@ def _version(program):
 
 
 class ChangedMeanwhile(OSError):
-    """Something else wrote this file while this script ran."""
+    """Something else wrote or removed this file while this script ran."""
 
     def __init__(self, path):
-        super().__init__(f"{path.name} was changed by something else while this script ran")
+        super().__init__(f"{path.name} was changed or removed by something else while this script ran")
         self.name = path.name
 
 
-def _afresh(*others):
-    return f"Move {' and '.join([*others, 'gws'])} away, {NPM}, then run this script again."
+def _fresh_gws(folder, *others):
+    """Steps to a gws that works, from any state. First away with what is there: npm does not write over what is not its own."""
+    there = [name for name in dict.fromkeys([*others, "gws"]) if is_there(folder / name)]
+    return f"Move {' and '.join(there)} away, {NPM}" if there else NPM.capitalize()
+
+
+def _afresh(folder, *others):
+    return f"{_fresh_gws(folder, *others)}, then run this script again in the same way. After that, --check says whether the launcher is in place."
 
 
 def _ours(path, known):
@@ -110,9 +115,10 @@ def _put_back(installed, original, copies, known):
     Returns the names of files that are not ours any more and were left alone.
     """
     if not _is_original(installed):  # else the launcher never got there, and there may be no kept original yet
-        for path in (installed, original):
-            if is_there(path) and not _ours(path, known):
-                raise ChangedMeanwhile(path)
+        if is_there(installed) and not _ours(installed, known):
+            raise ChangedMeanwhile(installed)
+        if not _ours(original, known):
+            raise ChangedMeanwhile(original)
         os.replace(original, installed)
     left = []
     for path in [original] + [destination for _, destination in copies[:-1]]:
@@ -128,20 +134,29 @@ def _put_back(installed, original, copies, known):
     return left
 
 
-def _way_back(*where):
-    """Bring the folder back to the original gws alone. Returns whether gws itself is back, and what else there is to say."""
+def _way_back(installed, original, copies, known, uninstall=False):
+    """Bring the folder back to the original gws alone. Returns whether nothing is left to do for a person, and what to say."""
+    folder, done = installed.parent, False
     try:
-        left = _put_back(*where)
+        left = _put_back(installed, original, copies, known)
     except ChangedMeanwhile as exc:
-        others = [exc.name] if exc.name != "gws" else []
-        return False, (f"The original gws was not put back: {exc}, and it was left alone. It is unknown whether a launcher guards Gmail calls "
-                       f"now. {_afresh(*others)}")
+        said = f"The original gws was not put back: {exc}. It is unknown whether a launcher guards Gmail calls now. {_afresh(folder, exc.name)}"
     except (OSError, KeyboardInterrupt) as exc:
-        return False, (f"Putting the original gws back stopped half way ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards "
+        said = (f"Putting the original gws back stopped half way ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards "
                 "Gmail calls now. Repair the cause, then run this script again: with --uninstall to finish putting the original back, or "
                 "without it to install the launcher. After that, --check says whether the launcher is in place.")
-    names = " and ".join(left)
-    return True, (f" {names} changed while this script ran and was left alone. Move {names} away before the next run." if left else "")
+    else:
+        works, names = _version(installed) is not None, " and ".join(left)
+        done = works and not left
+        said = f"The original gws is back {'and works' if works else 'but does not answer to --version'}. No launcher guards Gmail calls now."
+        if left:
+            said += f" {names} changed while this script ran and was left alone."
+        if not works:
+            said += " " + (f"{_fresh_gws(folder, *left)}. Then `gws --version` says whether it works." if uninstall else _afresh(folder, *left))
+        elif left:
+            said += f" Move {names} away before the next run."
+    begun = stopped_write(folder)
+    return done and not begun, said + (f" {begun} is left behind: delete it before the next run." if begun else "")
 
 
 def _fail(message):
@@ -158,12 +173,18 @@ def main(argv=None):
     options = parser.parse_args(argv)
     installed = options.dir / "gws"
     original = installed.with_name(ORIGINAL_NAME)
-    if not options.dir.is_absolute() or not is_there(installed):
-        return _fail(f"{options.dir} is not the full path of a folder that holds gws. Nothing was changed.")
-    begun = stopped_write(options.dir)
+    npm_folder = "the folder where npm puts its commands"
+    if not options.dir.is_absolute() or not options.dir.is_dir():
+        return _fail(f"{options.dir} is not the full path of a folder. Give {npm_folder} with --dir. Nothing was changed.")
+    begun = stopped_write(options.dir)  # asked before anything else about the folder, so that every mode names it in every state
+    if begun and not os.path.lexists(begun):
+        return _fail(f"It cannot be seen whether {begun} is there. Repair the access to the folder, then run this script again. Nothing was changed.")
     if begun:
         return _fail(f"{begun} is in the way. A run of this script that was stopped in the middle of a write leaves such a file; gws does not "
                      "use it. Look at it, delete it, then run this script again. Nothing was changed.")
+    if not is_there(installed):
+        return _fail(f"{options.dir} holds no gws. Nothing was changed. If it is not {npm_folder}, give that one with --dir. If it is: "
+                     + _afresh(options.dir))
     # The launcher comes last: until it is in place, the command starts what it started before.
     sources = [LIBRARY / name for name in LIBRARY_NAMES] + [SOURCE]
     copies = [(contents(path), installed.with_name(path.name)) for path in sources[:-1]] + [(contents(SOURCE), installed)]
@@ -173,7 +194,7 @@ def main(argv=None):
     if not _is_original(program):
         return _fail((f"The launcher is installed at {installed}, but the original gws, {original}, is missing or cannot "
                       "be read." if present else f"{installed} is not the gws program that npm installs, or it cannot be read. This script works "
-                      "only with that one.") + " " + _afresh()
+                      f"only with that one. If {options.dir} is not {npm_folder}, give that one with --dir. If it is:") + " " + _afresh(options.dir)
                      + " Nothing was changed.")
     known = read_record(options.dir)
     ours = [original] + [destination for _, destination in (copies if present else copies[:-1])]
@@ -185,19 +206,23 @@ def main(argv=None):
         # Without the original that it starts, a launcher is of no use, so then both have to go.
         afresh = "gws" in foreign or (present and ORIGINAL_NAME in foreign)
         return _fail(f"{options.dir} holds files that are not as this script wrote them, or that cannot be read. Nothing was changed. "
-                     + (_afresh(*others) if afresh else f"Move {' and '.join(others)} away, then run this script again."))
+                     + (_afresh(options.dir, *others) if afresh else f"Move {' and '.join(others)} away, then run this script again."))
     if not present and (options.check or (options.uninstall and not known)):
         return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed."
                      + (" To install it, run this script without --check." if options.check else ""))
     if options.uninstall:
-        back, said = _way_back(installed, original, copies, known)
-        if not back or said:
-            return _fail(f"The original gws is back at {installed}.{said}" if back else said)
-        print(f"The original gws is back at {installed}.")
+        done, said = _way_back(installed, original, copies, known, uninstall=True)
+        if not done:
+            return _fail(said)
+        print(said)
         return 0
     answer = _version(program)
     if answer is None:
-        return _fail(f"The original gws at {program} does not answer to --version. Nothing was changed. {_afresh()}")
+        return _fail(f"The original gws at {program} does not answer to --version. Nothing was changed. {_afresh(options.dir)}")
+    missing = [str(path) for path, (source, _) in zip(sources, copies) if source is None]
+    if missing:
+        return _fail(f"This checkout is not complete: {' and '.join(missing)} cannot be read. Nothing was changed. "
+                     "Use a complete checkout.")
     outdated = _outdated(copies)
     problem = f"it is not the one of this checkout ({', '.join(outdated)})" if outdated else _problem(installed, answer, copies)
     if options.check and problem:
@@ -205,10 +230,6 @@ def main(argv=None):
     if not problem:
         print(f"The launcher of this checkout is installed at {installed} and works.")
         return 0
-    missing = [str(path) for path, (source, _) in zip(sources, copies) if source is None]
-    if missing:
-        return _fail(f"This checkout is not complete: {' and '.join(missing)} cannot be read. Nothing was changed. "
-                     "Use a complete checkout.")
     before = known
     known = before | {fingerprint(link), *(fingerprint(source) for source, _ in copies)}
     try:
@@ -224,12 +245,8 @@ def main(argv=None):
     except (OSError, KeyboardInterrupt) as exc:
         problem = f"the installation stopped ({type(exc).__name__}: {exc})"
     if problem:
-        back, said = _way_back(installed, original, copies, known)
-        if not back:
-            return _fail(f"The launcher was not installed: {problem}. {said}")
-        state = "is back and works" if _version(installed) == answer else f"is back but does not answer: {NPM}"
-        left = f" {stopped_write(options.dir)} is left behind: delete it before the next run." if stopped_write(options.dir) else ""
-        return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.{said}{left}")
+        done, said = _way_back(installed, original, copies, known)
+        return _fail(f"The launcher was not installed: {problem}. {said}" + (" Repair the cause, then run this script again." if done else ""))
     print(f"The launcher of this checkout is installed at {installed} and works.")
     return 0
 
