@@ -94,7 +94,7 @@ def test_doing_what_it_says_step_by_step_ends_with_nothing_left_to_do(rule, late
         assert [step.split()[0] for step in steps] == [*left, "close"] and "completed_date 2027-01-09" in steps[-1]
         store.links += [link] if link else []
     store.tasks[TASK].update(status="done", completed_date="2027-01-09")
-    assert plan(store, later) == f"{TASK} is already closed as done, and {OTHER} follows it. Nothing is left to do."
+    refused(store, f"{TASK} is already closed as done. This command looks only at open tasks", later)
 
 
 @pytest.mark.parametrize("today, rule, due", [(date(2027, 3, 1), "weekly", "2027-01-15"), (date(2027, 3, 1), SKIP, "2027-03-05")])
@@ -109,7 +109,7 @@ def test_an_ended_rule_leaves_only_the_closing():
 
 
 @pytest.mark.parametrize("fields, reason", [
-    ({"status": "cancelled"}, "already closed, and no task follows it"), ({"status": None}, "no status"),
+    ({"status": "cancelled"}, "already closed as cancelled"), ({"status": None}, "no status"),
     ({"status": "awaiting_approval"}, "waits for an approval"), ({"title": " "}, "no title"), ({"title": None}, "no title"),
     *(({"due_date": bad}, "due date") for bad in (
         None, "", "2027-02-30", "Friday", 20270108, "2027-01-08garbage", "2027-01-08T00:00:00.000Z", "2027-01-08 ", "20270108", "2027-W01-5", ["2027-01-08"])),
@@ -254,32 +254,29 @@ def test_without_a_next_task_only_a_closing_day_that_an_ended_rule_explains_is_k
     assert plan(Store(recurrence=rule, completed_date=stored), today).closed == (command.stored_day(stored) if kept else today)
 
 
-@pytest.mark.parametrize("status", ["done", "completed", "declined", "cancelled"])
-def test_a_closed_task_is_reported(status):
-    store = with_another(True, status="done")  # the next one may be closed as well by now
-    store.tasks[TASK]["status"] = status
-    store.links.append(("FOLLOWS", TASK, TASK))
-    assert plan(store) == f"{TASK} is already closed as {status}, and {OTHER} follows it. Nothing is left to do."
-    store.answers[f"/entities/{OTHER}"] = {}
-    refused(store, "not read back as a task")
+@pytest.mark.parametrize("fields", [{}, {"completed_date": "2027-01-09"}, {"recurrence": ENDED}, {"recurrence": None}], ids=["plain", "with a day", "ended", "no rule"])
+@pytest.mark.parametrize("status", ["done", "completed", "declined", "cancelled", "superseded"])
+@pytest.mark.parametrize("linked", [None, False, True])
+def test_of_a_closed_task_nothing_is_claimed(linked, status, fields):
+    """Neither that it is finished nor what is missing: nothing but the task itself was read."""
+    store = Store() if linked is None else with_another(linked)
+    store.tasks[TASK].update(status=status, **fields)
+    store.calls.clear()
+    with pytest.raises(command.Refused) as said:
+        plan(store)
+    assert str(said.value).startswith(f"{TASK} is already closed as {status}. This command looks only at open tasks")
+    assert len(store.calls) == 1 and "Nothing is left" not in str(said.value)
 
 
-@pytest.mark.parametrize("stored, ended", [("2027-01-20", False), ("2027-02-20", True), (None, True)])
-def test_a_closed_task_with_nothing_after_it_is_judged_by_its_own_closing_day(stored, ended):
-    """Its rule had not ended on the day when it was closed, so a next task is missing, also if the rule has ended by now."""
-    store = Store(status="done", recurrence="weekly until 2027-01-31 skip missed", completed_date=stored)
-    if ended:
-        assert plan(store, date(2027, 3, 1)) == f"{TASK} is already closed as done, and its rule has ended. Nothing is left to do."
-    else:
-        refused(store, "no task follows it. Create the next task and link it with FOLLOWS", date(2027, 3, 1))
-
-
-def test_a_closed_task_whose_next_one_is_not_linked_is_not_reported_as_finished():
-    store = with_another(False)
+@pytest.mark.parametrize("linked", [None, False, True])
+def test_the_command_ends_with_an_error_for_a_closed_task(monkeypatch, capsys, linked):
+    """Also if a next one is linked: whether that one is right was not checked."""
+    store, whole = Store() if linked is None else with_another(linked), command.plan
     store.tasks[TASK]["status"] = "done"
-    refused(store, f"{OTHER} is its next one but is not linked. Link it with FOLLOWS")
-    store.links.append(("FOLLOWS", OTHER, TASK))
-    assert "Nothing is left to do" in plan(store)
+    monkeypatch.setattr(command, "plan", lambda task_id, today: whole(task_id, today=today, request=store.request))
+    code, said = command.main([TASK]), capsys.readouterr()
+    assert (code, said.out) == (1, "")
+    assert said.err.startswith(f"Refused: {TASK} is already closed as done.") and "says nothing about whether a next one is missing" in said.err
 
 
 @pytest.mark.parametrize("linked", [False, True])
@@ -292,11 +289,11 @@ def test_an_ended_rule_with_a_next_task_is_refused(linked):
     assert plan(store).wanted is None
 
 
-@pytest.mark.parametrize("task", [{}, {"status": "done"}, {"recurrence": "weekly until 2027-01-10"}], ids=["open", "closed", "ended"])
+@pytest.mark.parametrize("task", [{}, {"recurrence": "weekly until 2027-01-10"}], ids=["goes on", "ended"])
 @pytest.mark.parametrize("fields", [{}, {"status": "done"}, {"title": "private title", "due_date": "2027-02-02"}], ids=["same", "closed", "other"])
 @pytest.mark.parametrize("first_linked, second_linked", [(True, True), (True, False), (False, False)])
 def test_two_next_tasks_are_refused(first_linked, second_linked, fields, task):
-    """However they are known, whatever became of the second one, and also if this task is closed or its rule has ended."""
+    """However they are known, whatever became of the second one, and also if the rule of this task has ended."""
     store = with_another(first_linked)
     store.tasks[SECOND] = {**store.tasks[OTHER], **fields}
     store.links += [("FOLLOWS", SECOND, TASK)] * second_linked
@@ -373,7 +370,7 @@ def test_something_that_is_no_id_is_refused_without_a_request(bad):
     assert store.calls == []
 
 
-@pytest.mark.parametrize("fields", [{}, {"status": "done"}, {"recurrence": ENDED}], ids=["open", "closed", "ended"])
+@pytest.mark.parametrize("fields", [{}, {"recurrence": ENDED}], ids=["goes on", "ended"])
 def test_a_next_task_that_was_deleted_is_named_with_what_to_do(fields):
     """Running the command again does not help there. Both ways out that it names lead on."""
     store = with_another(True, **{"due_date": "2027-01-15"})
@@ -386,10 +383,7 @@ def test_a_next_task_that_was_deleted_is_named_with_what_to_do(fields):
         assert plan(store).new == OTHER
         del store.tasks[OTHER]
     store.links.remove(("FOLLOWS", OTHER, TASK))
-    if fields == {"status": "done"}:
-        refused(store, "no task follows it")
-    else:
-        assert plan(store).new is None
+    assert plan(store).new is None
 
 
 def test_a_next_task_that_was_created_between_the_two_searches_is_no_lookalike():
@@ -432,7 +426,7 @@ def test_the_command_ends_with_1_and_names_the_reason_without_private_text(monke
     assert ("Run the command again" in said.err) is (not said.err.startswith("Refused"))
 
 
-@pytest.mark.parametrize("task, words", [({}, "Next task: not there yet, due "), ({"status": "done", "recurrence": ENDED, "completed_date": "2027-01-09"}, "Nothing is left to do.")])
+@pytest.mark.parametrize("task, words", [({}, "Next task: not there yet, due "), ({"recurrence": "weekly until 2027-01-10"}, "The rule has ended: no task follows")])
 def test_the_command_shows_ids_dates_and_the_rule_and_never_the_text_of_a_task(monkeypatch, capsys, task, words):
     store, whole = Store(**task), command.plan
     monkeypatch.setattr(command, "plan", lambda task_id, today: whole(task_id, today=TODAY if today == date.today() else None, request=store.request))

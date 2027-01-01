@@ -5,7 +5,7 @@ Design: docs/foundation/work_model.md, "A recurring task is one live instance,
 and its completion creates the next". The next task is created, linked with
 FOLLOWS and read back, and only then is this one closed. This command says which
 task follows, or what to create and in which order, and refuses a task for which
-that is not certain.
+that is not certain. It looks only at open tasks and says nothing about a closed one.
 
     next_recurring_task.py ent_...
 
@@ -225,19 +225,6 @@ def refuse_a_twin(task_id: str, wanted: dict[str, Any], request: Requester) -> N
                       "If it is the next one, link it with FOLLOWS. If not, change its title. Then run the command again")
 
 
-def already_closed(task_id: str, task: dict[str, Any], today: date, request: Requester) -> str:
-    """How a closed task stands. Refused if nothing follows it although its rule goes on."""
-    new, linked = follower(task_id, request)
-    if new:
-        read_task(new, request, task_id)
-        if not linked:
-            raise Refused(f"{task_id} is already closed, and {new} is its next one but is not linked. Link it with FOLLOWS")
-        return f"{task_id} is already closed as {task['status']}, and {new} follows it. Nothing is left to do."
-    if next_due(task.get("recurrence"), day_of(task.get("due_date")), stored_day(task.get("completed_date")) or today) is None:
-        return f"{task_id} is already closed as {task['status']}, and its rule has ended. Nothing is left to do."
-    raise Refused(f"{task_id} is already closed, and no task follows it. Create the next task and link it with FOLLOWS")
-
-
 @dataclass(frozen=True)
 class Plan:
     """What closing an open task means, as Neotoma stands now."""
@@ -269,8 +256,8 @@ class Plan:
 
 
 def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
-         holder: Callable[..., str | None] = routing.resolve_skill) -> Plan | str:
-    """What closing this task means, or how it stands if it is closed already. Refused if that is not certain. Reads only."""
+         holder: Callable[..., str | None] = routing.resolve_skill) -> Plan:
+    """What closing this open task means. Refused if that is not certain. Reads only."""
     if not TASK_ID.fullmatch(task_id):
         raise Refused("that is not the id of a task")
     task = read_task(task_id, request)
@@ -278,7 +265,8 @@ def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
     if why:
         raise Refused(why)
     if is_terminal(task["status"]):
-        return already_closed(task_id, task, today, request)
+        raise Refused(f"{task_id} is already closed as {task['status']}. This command looks only at open tasks, so it says nothing about "
+                      "whether a next one is missing. What follows it is linked to it with FOLLOWS")
     if not isinstance(task.get("title"), str) or not task["title"].strip():
         raise Refused("the task has no title")
     mark = MARK.format(task_id)
@@ -309,8 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("task_id")
     args = parser.parse_args(argv)
     try:
-        found = plan(args.task_id, today=date.today())
-        print(found if isinstance(found, str) else found.text())
+        print(plan(args.task_id, today=date.today()).text())
     except (Refused, RecurrenceError, neotoma_http.NeotomaConfigError, routing.OperatorIdentityUnavailable) as exc:
         print(f"Refused: {exc}", file=sys.stderr)
     except neotoma_http.NeotomaRequestError as exc:
