@@ -157,6 +157,38 @@ def test_no_marker_builds_exactly_what_main_builds(rig):
     assert not rig.work_root.exists()
 
 
+def test_supplementary_skill_guards_contact_and_quote_outputs():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text()
+    assert 'CONTACT-LINK CHECK' in skill
+    assert 'create no contact, no' in skill
+    assert 'verbatim quotes are allowed only for LINKED participants' in skill
+    assert 'Attach the raw source' in skill and 'minimized, role-labeled paraphrase' in skill
+
+
+def test_analyze_neotoma_feedback_unlinked_output_contract():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    participant = skill.split('## Participant data in every output', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('Attach the raw source via', 1)[1].split('### Relationships', 1)[0]
+    assert 'CONTACT-LINK CHECK' in participant
+    assert 'participant edge or sidecar contact reference' in participant
+    assert 'use only a role label' in participant
+    unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
+                  'if known, otherwise source reference>; retry the exact-identifier '
+                  'lookup and relationship/objection read; no contact is created '
+                  'or linked; the feedback analysis is stored with a role label '
+                  'and without a contact link.')
+    report = skill.split('Template:', 1)[1].split('## Step 5:', 1)[0]
+    reply = skill.split('## Step 7: Surface to the user', 1)[1]
+    for section in (participant, report, reply):
+        assert unverified in section
+    assert 'labeled `paraphrase: ...`' in participant
+    assert 'attributed to the role label' in participant
+    assert 'without quote marks or identifying details' in participant
+    assert 'only when it contains no unlinked participant\'s name, identifier, or verbatim speech' in store
+    assert 'minimized, role-labeled paraphrase instead' in store
+    assert 'URL scraper payloads in `api_response_data`' in store
+
+
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
     """No opt-in input is read without a marker: a missing process-meeting
     skill or work root changes nothing for a default recording."""
