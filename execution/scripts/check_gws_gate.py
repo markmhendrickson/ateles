@@ -2,6 +2,7 @@
 """Read every obstacle to using the local gws launcher."""
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -45,7 +46,7 @@ def _is_original(path):
 
 
 def _version(program):
-    """What this very file answers to --version, a call that reads nothing and changes nothing; None if it does not run."""
+    """Run --version after the caller validates the path; None if it does not answer."""
     try:
         result = subprocess.run([str(program), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -70,7 +71,11 @@ def look(folder):
         found.append(Entry(kind, name, step))
 
     def move(*names):
-        fresh = [name for name in names if name not in moved and is_there(folder / name)]
+        if ORIGINAL in names and _is_launcher(folder / "gws"):
+            names = (*names, "gws")
+        if "gws" in names and is_there(folder / ORIGINAL):
+            names = (*names, ORIGINAL)
+        fresh = list(dict.fromkeys(name for name in names if name not in moved and is_there(folder / name)))
         moved.update(fresh)
         if fresh:
             return "move away " + ", ".join(fresh)
@@ -90,7 +95,7 @@ def look(folder):
     elif info.st_uid != os.getuid():
         add("folder owner", str(folder), f"this folder belongs to user {info.st_uid}; use a folder owned by user {os.getuid()}")
     elif info.st_mode & 0o022:
-        add("folder mode", str(folder), f"chmod go-w {folder}")
+        add("folder mode", str(folder), f"chmod go-w {shlex.quote(str(folder))}")
 
     leftover = stopped_write(folder)
     if leftover is not None:
@@ -99,25 +104,26 @@ def look(folder):
     record_path = folder / RECORD_NAME
     record_present = is_there(record_path)
     record = read_record(folder)
-    if record_present and record is None:
-        copied = [name for name in ("gws", *COPIES) if is_there(folder / name)]
-        add("record", RECORD_NAME, move(RECORD_NAME, *copied) +
-            f"; nothing shows whose copied files they are; then npm install -g {PACKAGE}")
-
     launcher_path = folder / "gws"
     original_path = folder / ORIGINAL
     launcher = _is_launcher(launcher_path)
     original = _is_original(original_path)
     npm_link = _is_original(launcher_path)
+    if record_present and record is None:
+        copied = [name for name in (*COPIES, ORIGINAL, *(("gws",) if not npm_link else ())) if is_there(folder / name)]
+        add("record", RECORD_NAME, move(RECORD_NAME, *copied) +
+            "; nothing shows whose copied files they are")
+        for name in COPIES:
+            if not is_there(folder / name):
+                add("copied file", name, "check again after the steps above")
 
     if record is not None:
         for name in (ORIGINAL, *COPIES, *(("gws",) if launcher else ())):
             path = folder / name
+            if name in COPIES and (record_present or launcher) and not is_there(path):
+                add("copied file", name, "check again after the steps above")
             if is_there(path) and fingerprint(contents(path)) not in record:
-                step = move(name)
-                if name == "gws" and not record_present:
-                    step += f", then npm install -g {PACKAGE}"
-                add("fingerprint", name, step)
+                add("fingerprint", name, move(name))
 
     for name in (RECORD_NAME, *COPIES, ORIGINAL, *(("gws",) if launcher else ())):
         path = folder / name
@@ -130,7 +136,7 @@ def look(folder):
         if link_info.st_uid != os.getuid():
             add("file owner", name, move(name) + f"; it belongs to user {link_info.st_uid}")
         elif not stat.S_ISLNK(link_info.st_mode) and link_info.st_mode & 0o022:
-            add("file mode", name, "use the move away step above" if name in moved else f"chmod go-w {path}")
+            add("file mode", name, "use the move away step above" if name in moved else f"chmod go-w {shlex.quote(str(path))}")
         if name == ORIGINAL and stat.S_ISLNK(link_info.st_mode):
             target_info = _mode(path)
             if target_info is None:
@@ -138,25 +144,74 @@ def look(folder):
             elif target_info.st_uid != os.getuid():
                 add("original owner", name, move(name) + f"; its program belongs to user {target_info.st_uid}")
             elif target_info.st_mode & 0o022:
-                add("original mode", name, f"chmod go-w {path.resolve()}")
+                add("original mode", name, f"chmod go-w {shlex.quote(str(path.resolve()))}")
+            if target_info is not None and not target_info.st_mode & 0o111:
+                add("original executable", name, f"chmod +x {shlex.quote(str(path.resolve()))}")
         if name == "gws" and launcher and not (link_info.st_mode & 0o111):
-            add("launcher executable", name, "use the move away step above" if name in moved else f"chmod +x {path}")
+            add("launcher executable", name, "use the move away step above" if name in moved else f"chmod +x {shlex.quote(str(path))}")
 
-    if not is_there(launcher_path) or not (launcher or npm_link) or (launcher and not original):
-        reason = "gws.ateles-original is missing or not npm's link; " if not original and not npm_link else ""
-        add("npm installation", "gws", reason + move("gws", ORIGINAL) + f", then npm install -g {PACKAGE}")
+    # The npm link is the original while the launcher is absent.
+    if npm_link:
+        link_info = _mode(launcher_path, follow=False)
+        if link_info is None:
+            add("file access", "gws", "look at this path, then " + move("gws"))
+        elif link_info.st_uid != os.getuid():
+            add("file owner", "gws", move("gws") + f"; it belongs to user {link_info.st_uid}")
+        target_info = _mode(launcher_path)
+        if target_info is None:
+            add("original access", "gws", "look at the program it leads to, then " + move("gws"))
+        elif target_info.st_uid != os.getuid():
+            add("original owner", "gws", move("gws") + f"; its program belongs to user {target_info.st_uid}")
+        elif target_info.st_mode & 0o022:
+            add("original mode", "gws", f"chmod go-w {shlex.quote(str(launcher_path.resolve()))}")
+        if target_info is not None and not target_info.st_mode & 0o111:
+            add("original executable", "gws", f"chmod +x {shlex.quote(str(launcher_path.resolve()))}")
 
+    needs_npm = not is_there(launcher_path) or not (launcher or npm_link) or (launcher and not original)
+
+    # A probe is execution: neither the link nor the program may be replaced by another user.
+    folder_safe = info is not None and info.st_uid == os.getuid() and not info.st_mode & 0o022
+    def safe_path(path, follow=False):
+        mode = _mode(path, follow)
+        return (mode is not None and mode.st_uid == os.getuid()
+                and (stat.S_ISLNK(mode.st_mode) or not mode.st_mode & 0o022))
+
+    direct_path = original_path if launcher else launcher_path
+    modules_safe = (record is not None and all(
+        safe_path(folder / name) and not (folder / name).is_symlink()
+        and fingerprint(contents(folder / name)) in record for name in COPIES))
+    launcher_info = _mode(launcher_path, follow=False)
+    launcher_safe = (launcher and modules_safe and safe_path(record_path) and safe_path(launcher_path)
+                     and launcher_info is not None and bool(launcher_info.st_mode & 0o111)
+                     and fingerprint(contents(launcher_path)) in record)
+    direct_info = _mode(direct_path)
+    original_safe = (folder_safe and _is_original(direct_path) and safe_path(direct_path)
+                     and safe_path(direct_path, follow=True) and direct_info is not None
+                     and bool(direct_info.st_mode & 0o111) and (not launcher or launcher_safe))
     if launcher and original:
-        direct = _version(original_path)
-        if direct is None:
-            add("original version", ORIGINAL, move("gws", ORIGINAL) + f", then npm install -g {PACKAGE}")
         different = [name for source, name in zip(SOURCES[1:], COPIES) if contents(folder / name) != contents(ROOT / source)]
         for name in different:
-            add("copied file", name, f"run {INSTALLER}")
-        if contents(launcher_path) != contents(ROOT / SOURCES[0]) or (direct is not None and _version(launcher_path) != direct):
-            add("launcher version", "gws", f"run {INSTALLER}")
+            if not any(item.kind == "copied file" and item.name == name for item in found):
+                add("copied file", name, "check again after the steps above")
+        if contents(launcher_path) != contents(ROOT / SOURCES[0]):
+            add("launcher version", "gws", "check again after the steps above")
+        if original_safe:
+            direct = _version(original_path)
+            if direct is None:
+                add("original version", ORIGINAL, move("gws"))
+            elif launcher_safe and "gws" not in moved and _version(launcher_path) != direct:
+                add("launcher version", "gws", "check again after the steps above")
     elif npm_link:
-        add("not installed", "gws", f"not installed: run {INSTALLER}")
+        add("not installed", "gws", "not installed: check again after the steps above")
+
+    if needs_npm or "gws" in moved or not is_there(launcher_path):
+        # npm cannot replace a foreign original. This entry follows every move.
+        preparation = move("gws")
+        add("npm installation", "gws", f"{preparation}, then npm install -g {PACKAGE}" if preparation.startswith("move away ")
+            else f"npm install -g {PACKAGE}")
+    elif found and all(item.kind in {"not installed", "copied file", "launcher version"} for item in found):
+        found = [item._replace(step=f"not installed: run {INSTALLER}" if item.kind == "not installed" else
+                               f"run {INSTALLER}") for item in found]
     return found
 
 
