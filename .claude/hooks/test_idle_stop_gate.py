@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -114,13 +115,120 @@ class GateCase(unittest.TestCase):
 
     def assert_read_failed(self, rows=(), **kwargs):
         code, reason = self.stop(rows, **kwargs)
-        self.assertEqual(code, 2, reason)
-        self.assertIn("task state is unknown", reason)
-        self.assertIn("systemMessage", self.output)
+        self.assertEqual((code, reason), (0, ""))
         self.assertTrue(si.state_path("idle-stop-read-failures").read_text().splitlines())
 
 
 class TaskRules(GateCase):
+    def test_failed_reads_announce_once_per_session_and_cause(self):
+        failures = (
+            (TimeoutError("slow read"), "timeout"),
+            (urllib.error.HTTPError("https://example.test", 502, "bad gateway", {}, None), "http"),
+        )
+        for error, cause in failures:
+            with self.subTest(cause=cause):
+                code, reason = self.stop(error)
+                self.assertEqual((code, reason), (0, ""))
+                self.assertIn("turn was allowed", self.output["systemMessage"])
+                self.assertEqual(self.stop(error), (0, ""))
+                self.assertNotIn("systemMessage", self.output)
+        notices = json.loads(self.receipt.read_text())["read_notices"]
+        self.assertEqual(set(notices), {"timeout", "http"})
+
+    def test_failed_reads_announce_once_across_role_and_owner_changes(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.role_record("Payments desk", task_owner=OWNER)
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertNotIn("systemMessage", self.output)
+        self.assert_refused(MOVE, [task()])
+        self.role_record("Payments desk", task_owner="Another owner")
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertNotIn("systemMessage", self.output)
+        self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout"])
+
+    def test_failed_reads_announce_once_after_owner_change(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.role_record(task_owner="Another owner")
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertNotIn("systemMessage", self.output)
+        self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout"])
+
+    def test_two_failures_of_same_cause_emit_one_notice(self):
+        messages = []
+        for _ in range(2):
+            self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+            if "systemMessage" in self.output:
+                messages.append(self.output["systemMessage"])
+        self.assertEqual(len(messages), 1)
+        self.assertIn("turn was allowed", messages[0])
+
+    def test_two_different_failure_causes_emit_two_notices(self):
+        for error in (TimeoutError("slow read"), urllib.error.HTTPError(
+                "https://example.test", 502, "bad gateway", {}, None)):
+            self.assertEqual(self.stop(error), (0, ""))
+            self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertEqual(json.loads(self.receipt.read_text())["read_notices"], ["timeout", "http"])
+
+    def test_new_session_emits_notice_for_same_cause(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        new_session = self.role_path.stem.removesuffix("-role") + "-next"
+        role = json.loads(self.role_path.read_text())
+        role["session_id"] = new_session
+        si.state_path(new_session + "-role").write_text(json.dumps(role))
+        self.assertEqual(self.stop(TimeoutError("slow read"), event={"session_id": new_session}), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertEqual(json.loads(si.state_path(new_session + "-idle-stop").read_text())["read_notices"],
+                         ["timeout"])
+
+    def test_unwritable_receipt_announces_on_each_failure(self):
+        with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
+            for _ in range(2):
+                self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+                self.assertIn("turn was allowed", self.output["systemMessage"])
+
+    def test_unreadable_receipt_announces_again(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.receipt.write_text("unreadable")
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+
+    def test_readable_movable_tasks_still_refuse_after_read_failure(self):
+        self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertEqual(self.stop([task()])[0], 2)
+        self.assertTrue(self.output["reason"].startswith(MOVE))
+
+    def test_notice_receipt_write_failure_still_allows_and_announces(self):
+        with patch.object(gate.tempfile, "mkstemp", side_effect=OSError("full")):
+            self.assertEqual(self.stop(TimeoutError("slow read")), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertIn("receipt could not be written", self.output["systemMessage"])
+
+    def test_malformed_and_partial_replies_allow_without_refusal(self):
+        row = task(blocked_reason="held")
+        for change in (
+            lambda body, reply: {**reply, "entities": None},
+            lambda body, reply: {**reply, "total": 2},
+        ):
+            with self.subTest(change=change):
+                self.receipt.unlink(missing_ok=True)
+                self.assertEqual(self.stop([row], change=change), (0, ""))
+                self.assertIn("turn was allowed", self.output["systemMessage"])
+
+    def test_later_read_failure_does_not_consume_success_refusal(self):
+        def late_timeout(body, reply):
+            if body["snapshot_filters"].get("status", {}).get("value") == list(gate.WORKING + gate.OTHER):
+                raise TimeoutError("slow read")
+            return reply
+
+        self.assertEqual(self.stop([task()], change=late_timeout), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
+        self.assertIn(MOVE, self.assert_refused(MOVE, [task()]))
+        self.assert_allowed([task(blocked_reason="waiting")])
+
     def test_one_timeout_then_success_uses_the_normal_decision(self):
         attempts = 0
 
@@ -134,11 +242,9 @@ class TaskRules(GateCase):
         self.assertIn("ent_task1", self.assert_refused(MOVE, [task()], change=delayed))
         self.assertGreaterEqual(attempts, 2)
 
-    def test_two_timeouts_refuse_with_visible_notice_and_failure_line(self):
+    def test_two_timeouts_allow_with_visible_notice_and_failure_line(self):
         code, reason = self.stop(TimeoutError("slow read"))
-        self.assertEqual(code, 2, reason)
-        self.assertIn("timed out", reason)
-        self.assertIn("task state is unknown", reason)
+        self.assertEqual((code, reason), (0, ""))
         self.assertIn("timed out twice", self.output["systemMessage"])
         self.assertIn("slow, not down", self.output["systemMessage"])
         lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
@@ -150,7 +256,7 @@ class TaskRules(GateCase):
     def test_log_write_failure_remains_visible(self):
         with patch.object(gate.os, "open", side_effect=OSError("full")):
             code, reason = self.stop(TimeoutError("slow read"))
-        self.assertEqual(code, 2, reason)
+        self.assertEqual((code, reason), (0, ""))
         self.assertIn("local failure log could not be written", self.output["systemMessage"])
 
     def test_failure_log_keeps_only_last_200_lines(self):
@@ -196,15 +302,14 @@ class TaskRules(GateCase):
                 self.assertIn(state, self.assert_refused(IDLE, [task(f"ent_{state}", status=state,
                                                                       priority="urgent")]))
 
-    def test_found_work_still_refuses_if_a_later_read_times_out(self):
+    def test_found_work_allows_if_a_later_read_times_out(self):
         def late_timeout(body, reply):
             if body["snapshot_filters"].get("status", {}).get("value") == list(gate.WORKING + gate.OTHER):
                 raise TimeoutError("slow read")
             return reply
 
         code, reason = self.stop([task()], change=late_timeout)
-        self.assertEqual(code, 2, reason)
-        self.assertIn(MOVE, reason)
+        self.assertEqual((code, reason), (0, ""))
         self.assertIn("timed out twice", self.output["systemMessage"])
 
     def test_eligible_candidate_on_second_page_refuses(self):
@@ -218,29 +323,27 @@ class TaskRules(GateCase):
         self.assertIn("ent_eligible", reason)
         self.assertIn(2, offsets)
 
-    def test_candidate_page_cap_refuses_as_incomplete(self):
+    def test_candidate_page_cap_allows_as_incomplete(self):
         with patch.object(gate, "_LIMIT", 1):
             rows = [task(f"ent_{i:02}", status="ready", priority="high", blocked_reason="held")
                     for i in range(11)]
-            reason = self.assert_refused(UNKNOWN, rows)
-        self.assertIn("incomplete", reason)
+            self.assert_allowed(rows)
+        self.assertIn("incomplete", self.output["systemMessage"])
 
-    def test_malformed_candidate_page_refuses_and_logs(self):
+    def test_malformed_candidate_page_allows_and_logs(self):
         def malformed(body, reply):
             if "priority" in body["snapshot_filters"]:
                 reply["entities"] = [{"entity_id": "ent_task1", "snapshot": "unreadable"}]
             return reply
 
         code, reason = self.stop([task(status="ready", priority="urgent")], change=malformed)
-        self.assertEqual(code, 2, reason)
-        self.assertEqual(self.output["decision"], "block")
-        self.assertIn("task state is unknown", reason)
-        self.assertIn("task state is unknown", self.output["systemMessage"])
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
         lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertIn("incomplete", lines[0])
 
-    def test_partial_candidate_page_keeps_found_work_when_next_page_fails(self):
+    def test_partial_candidate_page_allows_when_next_page_fails(self):
         with patch.object(gate, "_LIMIT", 1):
             rows = [task("ent_first", status="ready", priority="urgent"),
                     task("ent_second", status="ready", priority="urgent")]
@@ -251,11 +354,10 @@ class TaskRules(GateCase):
                 return reply
 
             code, reason = self.stop(rows, change=later)
-        self.assertEqual(code, 2, reason)
-        self.assertIn("task state is unknown", reason)
-        self.assertIn("ent_first", reason)
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("turn was allowed", self.output["systemMessage"])
 
-    def test_candidate_deadline_refuses_with_timeout_notice(self):
+    def test_candidate_deadline_allows_with_timeout_notice(self):
         def delayed(body, reply):
             if "priority" in body["snapshot_filters"]:
                 threading.Event().wait(1)
@@ -264,8 +366,8 @@ class TaskRules(GateCase):
         began = time.monotonic()
         with patch.object(gate, "_HOOK_SECONDS", 0.4):
             code, reason = self.stop([task(status="done")], change=delayed)
-        self.assertEqual(code, 2, reason)
-        self.assertIn("timed out", reason)
+        self.assertEqual((code, reason), (0, ""))
+        self.assertIn("timed out", self.output["systemMessage"])
         self.assertLess(time.monotonic() - began, 1)
 
     def test_failed_candidate_filter_leaves_one_failure_line(self):
@@ -274,7 +376,7 @@ class TaskRules(GateCase):
                 raise TimeoutError("slow read")
             return reply
 
-        self.assert_refused(UNKNOWN, [task(status="done")], change=broken)
+        self.assert_allowed([task(status="done")], change=broken)
         lines = si.state_path("idle-stop-read-failures").read_text().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertTrue(all("timeout" in line for line in lines))
@@ -327,26 +429,27 @@ class TaskRules(GateCase):
         self.receipt.write_text(json.dumps({**state, "idle_at": gate.time.time() - gate._REPEAT_SECONDS - 1}))
         self.assert_refused(IDLE, [row])
 
-    def test_non_lead_allows_but_idle_read_error_refuses(self):
+    def test_non_lead_and_idle_read_error_allow(self):
         self.role_record("builder")
         self.assert_allowed([task(status="ready", priority="urgent")])
         self.role_record()
         # Goes red if an idle-task read error is treated as evidence of runnable work.
         with patch.object(gate, "query_runnable_tasks", side_effect=OSError("offline")):
-            self.assert_refused(UNKNOWN, [task(status="ready", priority="urgent")])
+            self.assert_allowed([task(status="ready", priority="urgent")])
 
-    def test_a_state_outside_the_lists_refuses_on_every_turn(self):
+    def test_a_state_outside_the_lists_allows_with_notice(self):
         resting = task("ent_done", status="done")
         for state in ("someday", "In_Progress", "", None):
             with self.subTest(state=state):
                 rows = [resting, task(status=state)]
-                for _ in range(2):
-                    reason = self.assert_refused(UNKNOWN, rows)
-                    self.assertIn("owns 2 tasks and 1 of them", reason)
+                self.receipt.unlink(missing_ok=True)
+                self.assert_allowed(rows)
+                self.assertIn("owns 2 tasks and 1 of them", self.output["systemMessage"])
 
     def test_a_recent_refusal_does_not_hide_a_state_outside_the_lists(self):
         self.assert_refused(MOVE, [task()])
-        self.assert_refused(UNKNOWN, [task(), task("ent_odd", status="someday")])
+        self.assert_allowed([task(), task("ent_odd", status="someday")])
+        self.assertIn("turn was allowed", self.output["systemMessage"])
 
     def test_state_lists_cover_the_task_lifecycle_once(self):
         every = gate.WORKING + gate.OTHER
@@ -389,37 +492,28 @@ class TaskRules(GateCase):
 
     def test_a_refusal_prints_no_terminal_codes(self):
         self.role_record(task_owner="sites\x1b[2J session")
-        reason = self.assert_refused("No task is assigned to 'sites [2J session'")
+        self.assert_allowed()
         self.assertEqual(self.err.getvalue(), "")
-        self.stop()
-        self.assertEqual(self.err.getvalue(), reason + "\n")
         self.role_record()
-        self.receipt.unlink(missing_ok=True)
         self.assertIn("ent_ [31mred", self.assert_refused(MOVE, [task("ent_\x1b[31mred")]))
+        self.assertNotIn("\x1b", self.err.getvalue())
 
-    def test_owner_without_tasks_refuses_on_every_turn(self):
+    def test_owner_without_tasks_allows_on_every_turn(self):
         for _ in range(2):
-            reason = self.assert_refused("No task is assigned to", [task(assigned_to="Other lead session")])
-            self.assertEqual(reason, f"No task is assigned to '{OWNER}'. That name comes from the role: "
-                                     "set task_owner in the role record.")
+            self.assert_allowed([task(assigned_to="Other lead session")])
         for owner in ("Paymnts lead session", OWNER):  # also when it is the name the role would give
             self.role_record(task_owner=owner)
-            self.assertEqual(self.assert_refused("No task is assigned to"),
-                             f"No task is assigned to '{owner}'. That name is the task_owner in the role record: "
-                             "check it and correct it.")
+            self.assert_allowed()
 
 
 class OneRefusal(GateCase):
     """A turn is refused once, so nothing that was found may be left for a second refusal."""
 
-    def test_one_refusal_names_the_work_and_the_unknown_state(self):
+    def test_unknown_state_does_not_consume_a_later_refusal(self):
         rows = [task(), task("ent_state", status="someday")]
-        reason = self.assert_refused(UNKNOWN, rows)
-        self.assertIn("have a status this gate knows", reason)
-        self.assertIn(MOVE + " ent_task1.", reason)
-        # The task was named, so only the unknown comes back within four hours.
-        for _ in range(2):
-            self.assertNotIn(MOVE, self.assert_refused(UNKNOWN, rows))
+        self.assert_allowed(rows)
+        self.assertIn("have a status this gate knows", self.output["systemMessage"])
+        self.assertIn(MOVE + " ent_task1.", self.assert_refused(MOVE, [task()]))
 
 
 class TimeLimit(unittest.TestCase):
@@ -463,8 +557,8 @@ class TimeLimit(unittest.TestCase):
                         capture_output=True, timeout=15)
                 finally:
                     done.set()
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("timed out", json.loads(result.stdout)["reason"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("timed out", json.loads(result.stdout)["systemMessage"])
                 self.assertLess(time.monotonic() - began, 4.5)
         self.assertEqual(gate._HOOK_SECONDS, 45)
 
@@ -488,7 +582,7 @@ class Reads(GateCase):
             self.assertEqual(body["sort_by"], "entity_id")
             self.assertEqual(body["snapshot_filters"]["assigned_to"], {"op": "eq", "value": OWNER})
 
-    def test_an_unclear_reply_refuses_on_every_turn(self):
+    def test_an_unclear_reply_allows_with_one_notice(self):
         held = [task(f"ent_task{i:02}", blocked_reason="held") for i in range(30)]
 
         def without(name):
@@ -569,22 +663,23 @@ class Reads(GateCase):
                                     (other[1], True, False), (other[1], False, True)):
             with self.subTest(status=row["snapshot"]["status"], all_tasks=among):
                 code, reason = self.stop([done], change=answer(row, among))
-                self.assertEqual(code, 2 if refused else 0, reason)
+                self.assertEqual(code, 0, reason)
                 if refused:
-                    self.assertIn("systemMessage", self.output)
+                    self.assertIn("read_notices", json.loads(self.receipt.read_text()))
 
-    def test_a_failed_read_reports_on_every_turn(self):
+    def test_a_failed_read_allows_on_every_turn(self):
         for _ in range(3):
             self.assert_read_failed(OSError("offline"))
 
-    def test_missing_or_malformed_credentials_refuse_on_every_turn(self):
+    def test_missing_or_malformed_credentials_allow_on_every_turn(self):
         for credentials in (("", ""), ("https://example.test", "\n"),
                             ("https://example.test", ""), ("https://example.test", "a b"),
                             ("https://example.test", "a\x00b"), ("https://example.test", None), (None, "opaque"),
                             ("not-a-url", "opaque"), ("https://[", "opaque")):
             with self.subTest(credentials=credentials):
                 for _ in range(2):
-                    self.assert_refused(UNKNOWN, [task()], credentials=credentials)
+                    self.assert_allowed([task()], credentials=credentials)
+                    self.assertEqual(self.bodies, [])
 
     def test_the_token_goes_to_an_https_address_only(self):
         for base, valid in (
@@ -597,7 +692,7 @@ class Reads(GateCase):
             with self.subTest(base=base):
                 self.assertIs(gate._credentials_valid(base, "opaque"), valid)
                 if not valid:
-                    self.assertIn("not https", self.assert_refused(UNKNOWN, [task()], credentials=(base, "opaque")))
+                    self.assert_allowed([task()], credentials=(base, "opaque"))
                     self.assertEqual(self.bodies, [])
                     for read in (gate.count_owned_tasks, gate.query_owned_tasks, gate.read_owned_state):
                         with patch.object(gate.urllib.request, "build_opener") as build:
@@ -759,7 +854,7 @@ class Roles(GateCase):
                 self.assert_refused(MOVE, [task(assigned_to=owner)])
                 self.stop([task(assigned_to=owner)])
                 self.assertEqual({b["snapshot_filters"]["assigned_to"]["value"] for b in self.bodies}, {owner})
-                self.assert_refused("No task is assigned to", [task(assigned_to=owner.strip() + "x")])
+                self.assert_allowed([task(assigned_to=owner.strip() + "x")])
 
     def test_an_invalid_role_record_is_unknown(self):
         good = {"session_id": "session-one", "role": "Payments lead",
