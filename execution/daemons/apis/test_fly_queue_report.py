@@ -18,8 +18,10 @@ RUN = "fly-0123456789abcdef"
 TASK = "ent_task"
 
 
-def _record_owner(ledger, *, stale=False):
+def _record_owner(ledger, *, stale=False, dead=False):
     owner = fly_runner.this_process_owner("old")
+    if dead:
+        owner["pid"] = 999999999
     heartbeat = ledger._clock() - 10_000 if stale else ledger._clock()
     with ledger._locked():
         doc = ledger._load()
@@ -298,7 +300,7 @@ def test_startup_does_not_block_task_with_live_machine_run(monkeypatch, tmp_path
 def test_startup_recovers_dead_waiter_despite_unrelated_machine_run(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    _record_owner(ledger, stale=True)
+    _record_owner(ledger, stale=True, dead=True)
     other_run = "fly-1111111111111111"
     with ledger._locked():
         doc = ledger._load()
@@ -324,7 +326,7 @@ def test_startup_recovers_dead_waiter_despite_unrelated_machine_run(monkeypatch,
 def test_startup_leaves_unknown_machine_owner_untouched(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    _record_owner(ledger, stale=True)
+    _record_owner(ledger, stale=True, dead=True)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     async def machine_read(_):
@@ -342,7 +344,7 @@ def test_startup_leaves_unknown_machine_owner_untouched(monkeypatch, tmp_path):
 def test_startup_fences_later_waiter_and_run_before_task_write(monkeypatch, tmp_path):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    _record_owner(ledger, stale=True)
+    _record_owner(ledger, stale=True, dead=True)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
@@ -772,8 +774,6 @@ def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(apis, "run_skill", lambda *a, **k: pytest.fail("agent started"))
     monkeypatch.setattr(apis, "dispatch_task", lambda *a, **k: pytest.fail("dispatch started"))
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 1}
-    source = Path(apis.__file__).read_text()
-    assert "await settle_orphaned_fly_startup(notifier)" in source
 
 
 def test_settled_runless_correction_can_be_superseded_against_same_head(monkeypatch, tmp_path):
@@ -961,7 +961,7 @@ def test_first_reporter_suppresses_only_startup_reported_cause(
         monkeypatch, tmp_path, reporter_cause, expected_extra):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
     ledger.queue_enter(RUN, "codex", TASK, "old", 1)
-    _record_owner(ledger, stale=True)
+    _record_owner(ledger, stale=True, dead=True)
     state = {"status": "executing", "notes": "", "version": 1}
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
 

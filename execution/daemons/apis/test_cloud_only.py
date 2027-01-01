@@ -1014,7 +1014,12 @@ def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
         called.add("held_checkpoints")
         return {}, 0
 
-    notifier = _StubNotifier()
+    class AcceptedNotifier(_StubNotifier):
+        def send(self, message, priority=None, handler=None, **kwargs):
+            super().send(message, priority=priority, handler=handler, **kwargs)
+            return True
+
+    notifier = AcceptedNotifier()
     ledger_path = tmp_path / "fly-ledger.json"
     ledger_path.touch()
 

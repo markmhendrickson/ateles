@@ -2930,9 +2930,9 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
     machines_known = not dead and not receipt_candidates
     if dead or receipt_candidates:
         try:
-            providers = (fly_machine_status.PROVIDERS if receipt_candidates else
-                         tuple(sorted({row["provider"] for _, row in dead})))
-            machines = await fly_machine_status.collect(providers)
+            # An unidentified run on any provider can own a task in this
+            # ledger. A partial provider read cannot prove recovery safe.
+            machines = await fly_machine_status.collect(fly_machine_status.PROVIDERS)
             fly_machine_status._check_envelope(machines)
             if not machines["complete"]:
                 raise ValueError("incomplete Fly machine read")
