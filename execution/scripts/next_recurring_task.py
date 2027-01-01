@@ -50,7 +50,7 @@ COPIED = ("title", "description", "recurrence", "domain", "priority", "urgency",
           "action_type", "repository", "tags", "scope", "location")
 PAYMENT = ("payment_method", "payment_approved", "payment_event_id", "amount_eur_override",
            "beneficiary_entity_id", "beneficiary_name", "beneficiary_kind")
-_ID = re.compile(r"ent_[0-9a-f]{24}")
+TASK_ID = re.compile(r"ent_[0-9a-f]{24}")
 MARK = "Next occurrence after {}."  # how the notes of a next task begin: it is known by that before the link is there
 CLOSING = " Closing day: {}."  # and on which day, so that the closing can be finished on a later day
 KNOWN = {status.value for status in TaskStatus} | {"in_progress"}  # the last one is what sessions write
@@ -86,8 +86,15 @@ def stored_day(value: object) -> date | None:
         return None
 
 
-def read_task(task_id: str, request: Requester) -> dict[str, Any]:
-    row = request("GET", f"/entities/{task_id}")
+def read_task(task_id: str, request: Requester, before: str = "") -> dict[str, Any]:
+    """The fields of this task. `before` is the task that it follows, if it was found by its link."""
+    try:
+        row = request("GET", f"/entities/{task_id}")
+    except neotoma_http.NeotomaRequestError as exc:
+        if exc.status != 404:
+            raise
+        raise Refused(f"{task_id} is linked as the next task but was deleted. Restore it, or take away its FOLLOWS link to {before}. "
+                      "Then run the command again" if before else f"Neotoma holds no task {task_id}, or it was deleted") from None
     fields = row.get("snapshot")
     if row.get("entity_id") != task_id or row.get("entity_type") != "task" or not isinstance(fields, dict) or not fields:
         raise Unclear(f"{task_id} was not read back as a task")
@@ -103,7 +110,7 @@ def links(request: Requester, kind: str, **ends: str) -> list[dict[str, Any]]:
     wanted = {"relationship_type": kind, **ends}
     pairs = [(row.get("source_entity_id"), row.get("target_entity_id")) for row in rows
              if isinstance(row, dict) and all(row.get(key) == value for key, value in wanted.items())]
-    if len(pairs) != len(rows) or not all(isinstance(end, str) and _ID.fullmatch(end) for pair in pairs for end in pair) or len(set(pairs)) != len(pairs):
+    if len(pairs) != len(rows) or not all(isinstance(end, str) and TASK_ID.fullmatch(end) for pair in pairs for end in pair) or len(set(pairs)) != len(pairs):
         raise Unclear(f"the list of {kind} links is damaged")
     return rows
 
@@ -124,7 +131,7 @@ def search(request: Requester, filters: dict[str, Any]) -> dict[str, str]:
     found = {}
     for row in rows:
         ident = row.get("entity_id") if isinstance(row, dict) else None
-        if not isinstance(ident, str) or not _ID.fullmatch(ident):
+        if not isinstance(ident, str) or not TASK_ID.fullmatch(ident):
             raise Unclear("the search found a task without a usable id")
         if ident in found:
             raise Unclear("the search found the same task twice")
@@ -209,18 +216,20 @@ def check_next(task_id: str, new: str, fields: dict[str, Any], wanted: dict[str,
         raise Refused(f"{new} follows this task, but this has to be settled first: {why}. Then run the command again")
 
 
-def refuse_a_twin(wanted: dict[str, Any], request: Requester) -> None:
+def refuse_a_twin(task_id: str, wanted: dict[str, Any], request: Requester) -> None:
     """Nothing follows this task. One that only looks like it does is no next task, but a second one beside it might be a mistake."""
-    for ident in search(request, {key: {"op": "eq", "value": wanted[key]} for key in ("title", "due_date")}):
+    for ident, notes in search(request, {key: {"op": "eq", "value": wanted[key]} for key in ("title", "due_date")}).items():
+        if notes.startswith(MARK.format(task_id)):
+            raise Refused(f"{ident} was created as the next task just now. Run the command again")
         raise Refused(f"{ident} has the same title and due date, but neither a link nor its notes say that it follows this task. "
-                      "If it is the next one, link it with FOLLOWS. If not, change its title")
+                      "If it is the next one, link it with FOLLOWS. If not, change its title. Then run the command again")
 
 
 def already_closed(task_id: str, task: dict[str, Any], today: date, request: Requester) -> str:
     """How a closed task stands. Refused if nothing follows it although its rule goes on."""
     new, linked = follower(task_id, request)
     if new:
-        read_task(new, request)
+        read_task(new, request, task_id)
         if not linked:
             raise Refused(f"{task_id} is already closed, and {new} is its next one but is not linked. Link it with FOLLOWS")
         return f"{task_id} is already closed as {task['status']}, and {new} follows it. Nothing is left to do."
@@ -262,7 +271,7 @@ class Plan:
 def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
          holder: Callable[..., str | None] = routing.resolve_skill) -> Plan | str:
     """What closing this task means, or how it stands if it is closed already. Refused if that is not certain. Reads only."""
-    if not _ID.fullmatch(task_id):
+    if not TASK_ID.fullmatch(task_id):
         raise Refused("that is not the id of a task")
     task = read_task(task_id, request)
     why = unfit(task_id, task, holder)
@@ -274,7 +283,7 @@ def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
         raise Refused("the task has no title")
     mark = MARK.format(task_id)
     new, linked = follower(task_id, request)
-    fields = read_task(new, request) if new else {}
+    fields = read_task(new, request, task_id) if new else {}
     if new and isinstance(fields.get("status"), str) and is_terminal(fields["status"]):
         raise Refused(f"{new} follows this task but is not open. If the series went on from there, close this task by hand")
     closed = day_noted(task_id, new, fields, today) if new else day_if_ended(task, today)
@@ -289,7 +298,7 @@ def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
     if new:
         check_next(task_id, new, fields, wanted, holder)
     else:
-        refuse_a_twin(wanted, request)
+        refuse_a_twin(task_id, wanted, request)
     parents = [str(row["target_entity_id"]) for row in links(request, "PART_OF", source_entity_id=task_id)]
     there = {row["target_entity_id"] for row in links(request, "PART_OF", source_entity_id=new)} if new and parents else set()
     return Plan(task_id, task, closed, wanted, new, linked, tuple(parent for parent in parents if parent not in there))

@@ -34,6 +34,8 @@ class Store:
     def read(self, method, path, body):
         if method == "GET":
             key = path.removeprefix("/entities/")
+            if key not in self.tasks:  # deleted: a link to it can still be there
+                raise NeotomaRequestError(404, "private text")
             return {"entity_id": key, "entity_type": "task", "snapshot": dict(self.tasks[key])}
         if path == "/list_relationships":
             rows = [{"relationship_type": kind, "source_entity_id": source, "target_entity_id": target} for kind, source, target in self.links
@@ -369,6 +371,50 @@ def test_something_that_is_no_id_is_refused_without_a_request(bad):
     with pytest.raises(command.Refused, match="not the id"):
         command.plan(bad, today=TODAY, request=store.request)
     assert store.calls == []
+
+
+@pytest.mark.parametrize("fields", [{}, {"status": "done"}, {"recurrence": ENDED}], ids=["open", "closed", "ended"])
+def test_a_next_task_that_was_deleted_is_named_with_what_to_do(fields):
+    """Running the command again does not help there. Both ways out that it names lead on."""
+    store = with_another(True, **{"due_date": "2027-01-15"})
+    store.tasks[TASK].update(fields)
+    gone = store.tasks.pop(OTHER)
+    said = refused(store, "was deleted")
+    assert f"{OTHER} is linked as the next task" in said and f"its FOLLOWS link to {TASK}" in said and "HTTP" not in said
+    if not fields:
+        store.tasks[OTHER] = gone
+        assert plan(store).new == OTHER
+        del store.tasks[OTHER]
+    store.links.remove(("FOLLOWS", OTHER, TASK))
+    if fields == {"status": "done"}:
+        refused(store, "no task follows it")
+    else:
+        assert plan(store).new is None
+
+
+def test_a_next_task_that_was_created_between_the_two_searches_is_no_lookalike():
+    store, seen = with_another(False), []
+
+    def late(body):
+        seen.append(body)
+        return {"entities": [], "total": 0} if len(seen) == 1 else None
+    store.answers["/entities/query"] = late
+    assert refused(store, "just now") == f"{OTHER} was created as the next task just now. Run the command again"
+    assert plan(store).new == OTHER
+
+
+def test_a_task_that_is_not_there_is_refused_and_any_other_failure_is_passed_on():
+    store = Store()
+    del store.tasks[TASK]
+    assert refused(store, "holds no task") == f"Neotoma holds no task {TASK}, or it was deleted"
+
+    def fail(status):
+        def request(*args):
+            raise NeotomaRequestError(status, "private text")
+        return request
+    for status in (400, 401, 403, 409, 500, 503):
+        with pytest.raises(NeotomaRequestError):
+            command.plan(TASK, today=TODAY, request=fail(status))
 
 
 @pytest.mark.parametrize("error, words", [
