@@ -793,6 +793,17 @@ class RejectedEnvironmentCredential(GateCase):
             ("https://example.test/base", "https://[::1]/base"),
             ("https://127.1/base", "https://example.test/base"),
             ("https://example.test/base", "https://2130706433/base"),
+            ("https://0x7f.0x0.0x0.0x1/base", "https://0x7f.0x0.0x0.0x1/base"),
+            ("https://0177.0.0.01/base", "https://0177.0.0.01/base"),
+            ("https://2130706433/base", "https://2130706433/base"),
+            ("https://0x7f000001/base", "https://0x7f000001/base"),
+            ("https://127.1/base", "https://127.1/base"),
+            ("https://example.0x7f/base", "https://example.0x7f/base"),
+            ("https://example.0177/base", "https://example.0177/base"),
+            ("https://example.127/base", "https://example.127/base"),
+            ("https://[::1]/base", "https://[::1]/base"),
+            ("https://example.test/base", "https://::1/base"),
+            ("https://[::ffff:127.0.0.1]/base", "https://[::ffff:127.0.0.1]/base"),
         )
         for env_base, file_base in pairs:
             with self.subTest(env_base=env_base, file_base=file_base):
@@ -800,6 +811,11 @@ class RejectedEnvironmentCredential(GateCase):
                 calls, message = self.run_with_settings(file_base=file_base, env_base=env_base)
                 self.assertEqual([(base, bearer) for base, bearer, _ in calls], [(env_base, "env-token")])
                 self.assertIn("turn was allowed", message["systemMessage"])
+
+        calls, message = self.run_with_settings(file_base="https://localhost/base",
+                                                env_base="https://localhost/base")
+        self.assertEqual([bearer for _, bearer, _ in calls], ["env-token", "file-token"])
+        self.assertIn("settings file", message["systemMessage"])
 
     def test_bad_file_pairs_allow_and_notice_once_per_session(self):
         contents = (
@@ -865,8 +881,10 @@ class RejectedEnvironmentCredential(GateCase):
             return answer
 
         failures = (
+            urllib.error.HTTPError("https://example.test", 401, "rejected", {}, None),
             TimeoutError("slow"), urllib.error.HTTPError("https://example.test", 503, "down", {}, None),
             urllib.error.HTTPError("https://other.test", 302, "redirect", {"Location": "https://other.test"}, None),
+            ConnectionError("disconnected"), RuntimeError("unexpected"),
             {"entities": [], "total": 1, "offset": 0}, ["malformed"],
         )
         for result in failures:
@@ -875,6 +893,7 @@ class RejectedEnvironmentCredential(GateCase):
                 calls, message = self.run_with_settings(answer=failing(result))
                 self.assertEqual([bearer for _, bearer, _ in calls], ["env-token", "file-token"])
                 self.assertIn("turn was allowed", message["systemMessage"])
+                self.assertEqual(message["systemMessage"].count("turn was allowed"), 1)
 
 
 class Receipts(GateCase):

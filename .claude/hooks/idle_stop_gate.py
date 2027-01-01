@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -523,7 +524,16 @@ def _settings_pair() -> tuple[str, str] | None:
 
 
 def _same_dns_endpoint(environment: str, settings: str) -> bool:
-    """Require the same HTTPS origin and path, without canonicalizing IP literals."""
+    """Require the same HTTPS origin and path and a plausible DNS host."""
+    def numeric_label(label: str) -> bool:
+        for base in (8, 10, 16):
+            try:
+                int(label, base)
+            except ValueError:
+                continue
+            return True
+        return False
+
     try:
         left, right = urllib.parse.urlsplit(environment), urllib.parse.urlsplit(settings)
         for host in (left.hostname, right.hostname):
@@ -532,16 +542,25 @@ def _same_dns_endpoint(environment: str, settings: str) -> bool:
             try:
                 ipaddress.ip_address(host)
             except ValueError:
+                pass
+            else:
+                return False
+            for parser in (socket.inet_aton,
+                           lambda value: socket.inet_pton(socket.AF_INET6, value)):
                 try:
-                    ascii_host = host.encode("idna").decode("ascii")
-                except UnicodeError:
-                    return False
-                labels = ascii_host.rstrip(".").split(".")
-                if (len(ascii_host) > 253 or all(label.isdigit() for label in labels) or not all(
+                    parser(host)
+                except (OSError, ValueError):
+                    continue
+                return False
+            try:
+                ascii_host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                return False
+            labels = ascii_host.rstrip(".").split(".")
+            if (len(ascii_host) > 253 or all(numeric_label(label) for label in labels)
+                    or numeric_label(labels[-1]) or not all(
                         1 <= len(label) <= 63 and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
                         for label in labels)):
-                    return False
-            else:
                 return False
         return (left.scheme.lower(), left.hostname.lower(), left.port or 443, left.path.rstrip("/")) == (
             right.scheme.lower(), right.hostname.lower(), right.port or 443, right.path.rstrip("/"))
@@ -612,17 +631,20 @@ def main() -> int:
                 try:
                     total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
                 except FirstRequestUnauthorized:
-                    environment = (os.environ.get("NEOTOMA_BASE_URL", "").strip(),
-                                   os.environ.get(si.BEARER_ENV, "").strip())
-                    settings = (_within_limit(deadline, _settings_pair)
-                                if (base, bearer) == environment else None)
-                    if settings is None or not _same_dns_endpoint(base, settings[0]):
-                        raise TaskReadError("credentials", "the environment credential was rejected; "
-                                            "no safe settings-file fallback is available")
-                    base, bearer = settings
-                    source = "settings file"
-                    total, movable, unknown = read_owned_state(owner, base, bearer, deadline,
-                                                               retry_first=False)
+                    try:
+                        environment = (os.environ.get("NEOTOMA_BASE_URL", "").strip(),
+                                       os.environ.get(si.BEARER_ENV, "").strip())
+                        settings = (_within_limit(deadline, _settings_pair)
+                                    if (base, bearer) == environment else None)
+                        if settings is None or not _same_dns_endpoint(base, settings[0]):
+                            raise TaskReadError("credentials", "the environment credential was rejected; "
+                                                "no safe settings-file fallback is available")
+                        base, bearer = settings
+                        source = "settings file"
+                        total, movable, unknown = read_owned_state(owner, base, bearer, deadline,
+                                                                   retry_first=False)
+                    except Exception as exc:  # noqa: BLE001 — any failed fallback leaves task state unknown
+                        return _allow_read_failure(session_id, role, owner, exc)
                 if unknown:
                     return _allow_read_failure(session_id, role, owner, TaskReadError("incomplete", unknown))
                 idle = _within_limit(deadline, lambda: _idle_candidates(
