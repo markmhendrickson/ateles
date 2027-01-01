@@ -741,6 +741,142 @@ class Reads(GateCase):
                     {"Authorization": "Bearer opaque", "Content-type": "application/json"}))
 
 
+class RejectedEnvironmentCredential(GateCase):
+    def run_with_settings(self, file_base="https://example.test", file_token="file-token",
+                          env_base="https://example.test", contents=None, answer=None):
+        path = self.role_path.parent / "neotoma-settings.env"
+        if contents is None:
+            contents = f"NEOTOMA_BASE_URL={file_base}\nNEOTOMA_BEARER_TOKEN={file_token}\n"
+        if contents is not False:
+            path.write_text(contents)
+        calls = []
+
+        def server(base, bearer, body):
+            calls.append((base, bearer, body))
+            if answer is not None:
+                return answer(base, bearer, body, len(calls))
+            if bearer == "env-token":
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+            return {"entities": [], "total": 0, "offset": 0}
+
+        out = io.StringIO()
+        environment = {"NEOTOMA_BASE_URL": env_base, si.BEARER_ENV: "env-token"}
+        with patch.object(si, "_NEOTOMA_ENV_PATH", path), patch.dict(os.environ, environment), \
+             patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+             patch.object(gate, "_ask", side_effect=server), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main()
+        message = json.loads(out.getvalue()) if out.getvalue() else {}
+        self.assertEqual(code, 0)
+        self.assertNotIn("env-token", out.getvalue())
+        self.assertNotIn("file-token", out.getvalue())
+        return calls, message
+
+    def test_same_dns_endpoint_variants_use_one_file_attempt_and_name_source(self):
+        for env_base, file_base in (
+                ("https://EXAMPLE.test/base", "https://example.test:443/base/"),
+                ("https://example.test/base/", "https://example.test/base")):
+            with self.subTest(env_base=env_base, file_base=file_base):
+                calls, message = self.run_with_settings(file_base=file_base, env_base=env_base)
+                self.assertEqual([(base, bearer) for base, bearer, _ in calls],
+                                 [(env_base, "env-token"), (file_base, "file-token")])
+                self.assertIn("settings file", message["systemMessage"])
+
+    def test_different_origin_port_path_and_ip_literals_never_fallback(self):
+        pairs = (
+            ("https://example.test/base", "https://other.test/base"),
+            ("https://example.test/base", "https://example.test:8443/base"),
+            ("https://example.test/base", "https://example.test/other"),
+            ("https://127.0.0.1/base", "https://example.test/base"),
+            ("https://example.test/base", "https://127.0.0.1/base"),
+            ("https://[::1]/base", "https://example.test/base"),
+            ("https://example.test/base", "https://[::1]/base"),
+            ("https://127.1/base", "https://example.test/base"),
+            ("https://example.test/base", "https://2130706433/base"),
+        )
+        for env_base, file_base in pairs:
+            with self.subTest(env_base=env_base, file_base=file_base):
+                self.receipt.unlink(missing_ok=True)
+                calls, message = self.run_with_settings(file_base=file_base, env_base=env_base)
+                self.assertEqual([(base, bearer) for base, bearer, _ in calls], [(env_base, "env-token")])
+                self.assertIn("turn was allowed", message["systemMessage"])
+
+    def test_bad_file_pairs_allow_and_notice_once_per_session(self):
+        contents = (
+            False, "NEOTOMA_BASE_URL=https://example.test\n", "NEOTOMA_BASE_URL=\nNEOTOMA_BEARER_TOKEN=x\n",
+            "NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN=\n",
+            "NEOTOMA_BASE_URL=https://example.test\nbroken line\nNEOTOMA_BEARER_TOKEN=x\n",
+            "NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN=x\x00y\n",
+        )
+        for content in contents:
+            with self.subTest(content=content):
+                self.receipt.unlink(missing_ok=True)
+                calls, message = self.run_with_settings(contents=content)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("turn was allowed", message["systemMessage"])
+                calls, message = self.run_with_settings(contents=content)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(message, {})
+        self.receipt.unlink(missing_ok=True)
+        settings_dir = self.role_path.parent / "neotoma-settings.env"
+        settings_dir.unlink(missing_ok=True)
+        settings_dir.mkdir()
+        try:
+            calls, message = self.run_with_settings(contents=False)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("turn was allowed", message["systemMessage"])
+        finally:
+            settings_dir.rmdir()
+
+    def test_later_401_does_not_retry_or_restart(self):
+        def answer(base, bearer, body, attempt):
+            if "priority" in body["snapshot_filters"]:
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+            rows = [task(blocked_reason="waiting")]
+            found = [row for row in rows if matches(row, body["snapshot_filters"])]
+            return {"entities": found, "total": len(found), "offset": 0}
+
+        calls, message = self.run_with_settings(answer=answer)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(bearer == "env-token" for _, bearer, _ in calls))
+        self.assertIn("turn was allowed", message["systemMessage"])
+
+    def test_successful_fallback_uses_file_pair_for_all_following_reads(self):
+        def answer(base, bearer, body, attempt):
+            if bearer == "env-token":
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+            rows = [task(blocked_reason="waiting")]
+            found = [row for row in rows if matches(row, body["snapshot_filters"])]
+            return {"entities": found, "total": len(found), "offset": 0}
+
+        calls, _ = self.run_with_settings(answer=answer)
+        self.assertGreater(len(calls), 2)
+        self.assertEqual([bearer for _, bearer, _ in calls],
+                         ["env-token", *(["file-token"] * (len(calls) - 1))])
+
+    def test_fallback_failures_allow_with_notice_after_one_attempt(self):
+        def failing(result):
+            def answer(base, bearer, body, attempt):
+                if bearer == "env-token":
+                    raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return answer
+
+        failures = (
+            TimeoutError("slow"), urllib.error.HTTPError("https://example.test", 503, "down", {}, None),
+            urllib.error.HTTPError("https://other.test", 302, "redirect", {"Location": "https://other.test"}, None),
+            {"entities": [], "total": 1, "offset": 0}, ["malformed"],
+        )
+        for result in failures:
+            with self.subTest(result=result):
+                self.receipt.unlink(missing_ok=True)
+                calls, message = self.run_with_settings(answer=failing(result))
+                self.assertEqual([bearer for _, bearer, _ in calls], ["env-token", "file-token"])
+                self.assertIn("turn was allowed", message["systemMessage"])
+
+
 class Receipts(GateCase):
     def test_same_tasks_pass_for_four_hours_and_a_new_task_refuses(self):
         first, second = task(), task("ent_task2")
