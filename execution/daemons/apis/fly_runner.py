@@ -268,10 +268,10 @@ class FlyPaused(FlyRefusal):
     launched, no token minted and nothing reserved. A refusal, never a local
     fallback; ``cooled_until`` is the pause's end (empty when unknown)."""
 
-    def __init__(self, state: "fly_pause.PauseState"):
+    def __init__(self, state: "fly_pause.PauseState", *, context: str = ""):
         # The summary, never the operator's free-text reason: this text
         # reaches SkillResult.error and every failure classifier after it.
-        super().__init__(state.summary(), state.until_text())
+        super().__init__(state.summary() + context, state.until_text())
         self.state = state
 
 
@@ -4789,37 +4789,49 @@ class FlyExecutor:
                 self._refuse_login_read_deadline(machine_id, job)
             try:
                 record = await asyncio.wait_for(self.client.get(machine_id), remaining)
-            except asyncio.TimeoutError:
-                self._refuse_login_read_deadline(machine_id, job)
-            except FlyPausedError:
-                raise
-            except FlyInvalid as exc:
+            except FlyPausedError as exc:
+                raise FlyPaused(
+                    exc.state,
+                    context=f"; configured login machine {machine_id} read paused; "
+                            "nothing was launched",
+                ) from None
+            except FlyInvalid:
                 if self._clock() >= deadline:
                     self._refuse_login_read_deadline(machine_id, job)
                 raise FlyRefusal(
-                    f"{job.provider} login machine is not free (its answer is incomplete: "
-                    f"{exc}); nothing was changed",
+                    f"configured login machine {machine_id} returned an incomplete "
+                    "answer (FlyInvalid); nothing was launched; "
+                    "retry later",
                     _render_wall(self._clock() + 300),
                 ) from None
-            except (FlyApiError, httpx.HTTPError) as exc:
+            except (FlyApiError, httpx.HTTPError, asyncio.TimeoutError) as exc:
                 if self._clock() >= deadline:
                     self._refuse_login_read_deadline(machine_id, job)
                 transient = (isinstance(exc, FlyApiError) and
                              exc.status in (429, 502, 503, 504)) or isinstance(
                                  exc, (httpx.ConnectError, httpx.RemoteProtocolError,
                                        httpx.ConnectTimeout, httpx.ReadTimeout,
-                                       httpx.PoolTimeout))
+                                       httpx.PoolTimeout, asyncio.TimeoutError))
+                kind = type(exc).__name__
+                if isinstance(exc, FlyApiError):
+                    kind += f" HTTP {exc.status}"
                 if not transient:
-                    raise
+                    raise FlyRefusal(
+                        f"configured login machine {machine_id} could not be read "
+                        f"({kind}); nothing was launched; no further read was attempted",
+                        _render_wall(self._clock() + 300),
+                    ) from None
                 if attempt == 2:
                     raise FlyRefusal(
                         f"configured login machine {machine_id} could not be read "
-                        f"({type(exc).__name__}); nothing was launched; "
-                        "the read will be tried again later",
+                        f"({kind}); nothing was launched; "
+                        "retry later",
                         _render_wall(self._clock() + 300),
                     ) from None
-                await self._sleep(min(LOGIN_READ_BACKOFF_SECONDS[attempt],
-                                      deadline - self._clock()))
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    self._refuse_login_read_deadline(machine_id, job)
+                await self._sleep(min(LOGIN_READ_BACKOFF_SECONDS[attempt], remaining))
                 continue
             if self._clock() >= deadline:
                 self._refuse_login_read_deadline(machine_id, job)
@@ -4839,17 +4851,7 @@ class FlyExecutor:
             if mid == machine_id:
                 record = machine
             else:
-                try:
-                    record = await self._read_login_machine(mid, job, deadline)
-                except FlyPausedError:
-                    raise  # a pause, not a refusal: run() reports it as one
-                except (FlyApiError, httpx.HTTPError) as exc:
-                    raise FlyRefusal(
-                        f"configured login machine {mid} could not be read "
-                        f"({type(exc).__name__}); nothing was launched; "
-                        "the read will be tried again later",
-                        _render_wall(self._clock() + 300),
-                    ) from None
+                record = await self._read_login_machine(mid, job, deadline)
             for volume in _login_machine_volumes(mid, record):
                 if volume in owner:
                     raise FlyRefusal(
