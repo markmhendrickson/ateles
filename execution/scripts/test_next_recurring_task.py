@@ -228,7 +228,7 @@ def test_a_next_task_has_to_say_on_which_day_the_closing_began(linked, notes, ru
     store.tasks[TASK].update(recurrence=rule, completed_date=stored)
     error = refused(store, f"{OTHER} follows this task, but its notes do not say on which day {TASK} counts as closed", today)
     first = re.search('"(.*)" Then run the command again', error)[1]
-    assert first == f"{MARK} Closing day: YYYY-MM-DD."
+    assert first == f"{MARK} Closing day: YYYY-MM-DD." and f"If a command created {OTHER}, it is the day on which {OTHER} was created." in error
     store.tasks[OTHER]["notes"] = f"{first.replace('YYYY-MM-DD', '2027-01-09')} {notes}"
     for later in (today, date(2027, 6, 1)):
         found = plan(store, later)

@@ -200,8 +200,8 @@ def day_noted(task_id: str, new: str, fields: dict[str, Any], today: date) -> da
     found = re.match(re.escape(mark + CLOSING).replace(r"\{\}", "([0-9-]{10})"), str(fields.get("notes") or ""))
     noted = stored_day(found[1]) if found else None
     if not noted or noted > today:
-        raise Refused(f"{new} follows this task, but its notes do not say on which day {task_id} counts as closed. Put this in front of them, with that "
-                      f"day, which is not after today: \"{mark}{CLOSING.format('YYYY-MM-DD')}\" Then run the command again")
+        raise Refused(f"{new} follows this task, but its notes do not say on which day {task_id} counts as closed. If a command created {new}, "
+                      f"it is the day on which {new} was created. Put this in front of the notes, with that day, which is not after today: \"{mark}{CLOSING.format('YYYY-MM-DD')}\" Then run the command again")
     return noted
 
 
