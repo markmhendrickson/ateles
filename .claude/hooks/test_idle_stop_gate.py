@@ -687,7 +687,8 @@ class Reads(GateCase):
                 ("http://example.test", False), ("HTTP://example.test", False), ("http://10.0.0.5", False),
                 ("http://localhost:3080", False), ("http://127.0.0.1:3080", False), ("http://[::1]:3080", False),
                 ("ftp://localhost", False), ("//localhost", False), ("httpsx://example.test", False),
-                ("https://", False), ("https://example.test:0", False), ("https://name@example.test", False),
+                ("https://", False), ("https://example.test:0", False), ("https://example.test:", False),
+                ("https://name@example.test", False),
                 ("https://:word@example.test", False), ("https://example.test/?a=b", False), ("https://example.test/#a", False)):
             with self.subTest(base=base):
                 self.assertIs(gate._credentials_valid(base, "opaque"), valid)
@@ -775,7 +776,12 @@ class RejectedEnvironmentCredential(GateCase):
     def test_same_dns_endpoint_variants_use_one_file_attempt_and_name_source(self):
         for env_base, file_base in (
                 ("https://EXAMPLE.test/base", "https://example.test:443/base/"),
-                ("https://example.test/base/", "https://example.test/base")):
+                ("https://example.test/base/", "https://example.test/base"),
+                ("https://example.cafe/base", "https://example.cafe/base"),
+                ("https://123.example/base", "https://123.example/base"),
+                ("https://example.127/base", "https://example.127/base"),
+                ("https://example.0x7f/base", "https://example.0x7f/base"),
+                ("https://example.0177/base", "https://example.0177/base")):
             with self.subTest(env_base=env_base, file_base=file_base):
                 calls, message = self.run_with_settings(file_base=file_base, env_base=env_base)
                 self.assertEqual([(base, bearer) for base, bearer, _ in calls],
@@ -798,9 +804,9 @@ class RejectedEnvironmentCredential(GateCase):
             ("https://2130706433/base", "https://2130706433/base"),
             ("https://0x7f000001/base", "https://0x7f000001/base"),
             ("https://127.1/base", "https://127.1/base"),
-            ("https://example.0x7f/base", "https://example.0x7f/base"),
-            ("https://example.0177/base", "https://example.0177/base"),
-            ("https://example.127/base", "https://example.127/base"),
+            ("https://example.test/base", "https://example.0x7f/base"),
+            ("https://example.test/base", "https://example.0177/base"),
+            ("https://example.test/base", "https://example.127/base"),
             ("https://[::1]/base", "https://[::1]/base"),
             ("https://example.test/base", "https://::1/base"),
             ("https://[::ffff:127.0.0.1]/base", "https://[::ffff:127.0.0.1]/base"),
@@ -816,6 +822,25 @@ class RejectedEnvironmentCredential(GateCase):
                                                 env_base="https://localhost/base")
         self.assertEqual([bearer for _, bearer, _ in calls], ["env-token", "file-token"])
         self.assertIn("settings file", message["systemMessage"])
+
+    def test_explicit_ports_use_the_effective_https_port(self):
+        for file_base, fallback in (
+                ("https://example.test:0/base", False),
+                ("https://example.test:443/base", True),
+                ("https://example.test:8443/base", False),
+                ("https://example.test:65536/base", False),
+                ("https://example.test:words/base", False),
+                ("https://example.test:/base", False)):
+            with self.subTest(file_base=file_base):
+                self.receipt.unlink(missing_ok=True)
+                calls, message = self.run_with_settings(file_base=file_base,
+                                                        env_base="https://example.test/base")
+                expected = [("https://example.test/base", "env-token")]
+                if fallback:
+                    expected.append((file_base, "file-token"))
+                self.assertEqual([(base, bearer) for base, bearer, _ in calls], expected)
+                self.assertIs(gate._same_dns_endpoint("https://example.test/base", file_base), fallback)
+                self.assertIn("settings file" if fallback else "turn was allowed", message["systemMessage"])
 
     def test_bad_file_pairs_allow_and_notice_once_per_session(self):
         contents = (
@@ -841,6 +866,7 @@ class RejectedEnvironmentCredential(GateCase):
                 self.assertEqual([(base, bearer) for base, bearer, _ in calls],
                                  [("https://example.test", "env-token")])
                 self.assertIn("turn was allowed", message["systemMessage"])
+                self.assertEqual(message["systemMessage"].count("turn was allowed"), 1)
                 calls, message = self.run_with_settings(contents=content)
                 self.assertEqual([(base, bearer) for base, bearer, _ in calls],
                                  [("https://example.test", "env-token")])
@@ -877,10 +903,12 @@ class RejectedEnvironmentCredential(GateCase):
             found = [row for row in rows if matches(row, body["snapshot_filters"])]
             return {"entities": found, "total": len(found), "offset": 0}
 
-        calls, _ = self.run_with_settings(answer=answer)
+        env_base = "https://EXAMPLE.test/base"
+        file_base = "HTTPS://example.test:443/base/"
+        calls, _ = self.run_with_settings(answer=answer, env_base=env_base, file_base=file_base)
         self.assertGreater(len(calls), 2)
-        self.assertEqual([bearer for _, bearer, _ in calls],
-                         ["env-token", *(["file-token"] * (len(calls) - 1))])
+        self.assertEqual([(base, bearer) for base, bearer, _ in calls],
+                         [(env_base, "env-token"), *([(file_base, "file-token")] * (len(calls) - 1))])
 
     def test_fallback_failures_allow_with_notice_after_one_attempt(self):
         def failing(result):

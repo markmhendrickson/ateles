@@ -493,7 +493,8 @@ def _credentials_valid(base: str, bearer: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    return (bool(host) and parsed.scheme == "https" and (port is None or port > 0)
+    return (bool(host) and parsed.scheme == "https" and not parsed.netloc.endswith(":")
+            and (port is None or port > 0)
             and not parsed.username and not parsed.password and not parsed.query
             and not parsed.fragment)
 
@@ -532,22 +533,23 @@ def _settings_pair() -> tuple[str, str] | None:
 
 def _same_dns_endpoint(environment: str, settings: str) -> bool:
     """Require the same HTTPS origin and path and a plausible DNS host."""
-    def numeric_label(label: str) -> bool:
-        for base in (8, 10, 16):
-            try:
-                int(label, base)
-            except ValueError:
-                continue
-            return True
-        return False
-
     try:
         left, right = urllib.parse.urlsplit(environment), urllib.parse.urlsplit(settings)
-        for host in (left.hostname, right.hostname):
+        endpoints = []
+        for parsed in (left, right):
+            host = parsed.hostname
             if host is None:
                 return False
+            port = parsed.port
+            if (parsed.scheme.lower() != "https" or parsed.netloc.endswith(":")
+                    or (port is not None and not 1 <= port <= 65535)):
+                return False
             try:
-                ipaddress.ip_address(host)
+                ascii_host = host.encode("idna").decode("ascii").rstrip(".").lower()
+            except UnicodeError:
+                return False
+            try:
+                ipaddress.ip_address(ascii_host)
             except ValueError:
                 pass
             else:
@@ -555,22 +557,18 @@ def _same_dns_endpoint(environment: str, settings: str) -> bool:
             for parser in (socket.inet_aton,
                            lambda value: socket.inet_pton(socket.AF_INET6, value)):
                 try:
-                    parser(host)
+                    parser(ascii_host)
                 except (OSError, ValueError):
                     continue
                 return False
-            try:
-                ascii_host = host.encode("idna").decode("ascii")
-            except UnicodeError:
-                return False
-            labels = ascii_host.rstrip(".").split(".")
-            if (len(ascii_host) > 253 or all(numeric_label(label) for label in labels)
-                    or numeric_label(labels[-1]) or not all(
+            labels = ascii_host.split(".")
+            if (len(ascii_host) > 253 or not all(
                         1 <= len(label) <= 63 and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
                         for label in labels)):
                 return False
-        return (left.scheme.lower(), left.hostname.lower(), left.port or 443, left.path.rstrip("/")) == (
-            right.scheme.lower(), right.hostname.lower(), right.port or 443, right.path.rstrip("/"))
+            endpoints.append((parsed.scheme.lower(), ascii_host, 443 if port is None else port,
+                              parsed.path.rstrip("/")))
+        return endpoints[0] == endpoints[1]
     except ValueError:
         return False
 
