@@ -3321,6 +3321,559 @@ def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
     assert not fake.calls("POST", "/start")
 
 
+@pytest.mark.parametrize("outcome, expected_reads, waits, launched, message", [
+    ("ok", 3, [], True, None),
+    ("late_ok", 1, [], False, "codex run deadline expired while checking machine "
+     "m-codex; nothing was launched"),
+    ("retry_ok", 5, [1.0, 3.0], True, None),
+    ("exhausted", 3, [1.0, 3.0], False,
+     "configured login machine m-codex could not be read (ConnectError); "
+     "nothing was launched; retry later"),
+    ("permanent", 1, [], False, "Fly API HTTP 400: private error text"),
+    ("transient_then_permanent", 2, [1.0], False,
+     "Fly API HTTP 400: private error text"),
+    ("deadline_first", 0, [], False, "codex run deadline expired while checking machine "
+     "m-codex; nothing was launched"),
+    ("deadline_between", 1, [1.0], False,
+     "codex run deadline expired while checking machine m-codex; nothing was launched"),
+])
+def test_login_read_outcome(fly_env, monkeypatch, outcome, expected_reads, waits,
+                            launched, message):
+    clock = Clock(start=1_800_000_000.0)
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    job = _codex_job()
+    get = executor.client.get
+    reads = []
+    slept = []
+
+    async def read(machine_id):
+        if fake.calls("POST", "/start"):
+            return await get(machine_id)  # settlement is a separate read path
+        reads.append(machine_id)
+        if (outcome in ("retry_ok", "exhausted", "deadline_between") and
+                (outcome == "exhausted" or len(reads) <= 2)) or (
+                outcome == "transient_then_permanent" and len(reads) == 1):
+            raise httpx.ConnectError("private error text must not appear in a refusal")
+        if outcome in ("permanent", "transient_then_permanent"):
+            raise fly_runner.FlyApiError(400, "private error text")
+        result = await get(machine_id)
+        if outcome == "late_ok":
+            clock.now += 100_000
+        return result
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        clock.now += 100_000 if outcome == "deadline_between" else seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    if outcome == "deadline_first":
+        async def reconcile(*args):
+            clock.now += 100_000
+        executor._reconcile_login = reconcile
+
+    if launched:
+        assert asyncio.run(executor.run(job))[0] == 0
+    else:
+        expected_type = (fly_runner.FlyLaunchError if outcome in
+                         ("permanent", "transient_then_permanent") else fly_runner.FlyRefusal)
+        with pytest.raises(expected_type) as exc:
+            asyncio.run(executor.run(job))
+        if outcome in ("late_ok", "deadline_first", "deadline_between"):
+            message += ("; the task never launched and is not retried automatically: "
+                        f"refile it (run {job.run_id}, machine m-codex)")
+        assert str(exc.value) == message
+        assert "sharing a volume" not in str(exc.value)
+        if expected_type is fly_runner.FlyRefusal:
+            assert "private error text" not in str(exc.value)
+            assert exc.value.cooled_until
+        else:
+            assert not getattr(exc.value, "cooled_until", None)
+    assert len(reads) == expected_reads
+    assert slept == waits
+    assert len(fake.calls("POST", "/start")) == int(launched)
+    if outcome == "retry_ok":
+        # Two failed pre-check attempts, then volume/claim/start checks.
+        assert reads == ["m-codex"] * 5
+
+
+def test_login_peer_read_retries_without_claiming_volume_sharing(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-peer")
+    fake = _codex_fake(monkeypatch)
+    fake.machines["m-peer"] = {"id": "m-peer", "state": "stopped", "instance_id": "v1",
+                                "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, clock=clock)
+    get = executor.client.get
+    peer_reads = []
+    waits = []
+
+    async def read(machine_id):
+        if machine_id == "m-peer":
+            peer_reads.append(machine_id)
+            raise httpx.ReadTimeout("private error text")
+        return await get(machine_id)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor.run(_codex_job()))
+    assert len(peer_reads) == 3 and waits == [1.0, 3.0]
+    assert "m-peer could not be read (ReadTimeout)" in str(exc.value)
+    assert "private error text" not in str(exc.value)
+    assert "sharing a volume" not in str(exc.value)
+    assert not fake.calls("POST", "/start")
+
+
+def test_login_peer_incomplete_answer_names_peer_without_claiming_busy(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-peer")
+    fake = _codex_fake(monkeypatch)
+    fake.machines["m-peer"] = {"id": "m-peer", "state": "stopped", "instance_id": "v1",
+                                "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake)
+    get = executor.client.get
+    reads = []
+
+    async def read(machine_id):
+        if machine_id == "m-peer":
+            reads.append(machine_id)
+            raise fly_runner.FlyInvalid("machine", "state is missing")
+        return await get(machine_id)
+
+    executor.client.get = read
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor.run(_codex_job()))
+    assert str(exc.value) == ("configured login machine m-peer returned an incomplete "
+                              "answer (FlyInvalid); nothing was launched; "
+                              "retry later")
+    assert reads == ["m-peer"]
+    assert not fake.calls("POST", "/start")
+
+
+def test_early_client_timeout_retries_and_reports_read_failure(fly_env, monkeypatch):
+    fake = _codex_fake(monkeypatch)
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    reads = []
+    waits = []
+
+    async def read(machine_id):
+        reads.append(machine_id)
+        raise asyncio.TimeoutError("client timeout while run has time")
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor.run(_codex_job()))
+    assert str(exc.value) == ("configured login machine m-codex could not be read "
+                              "(TimeoutError); nothing was launched; "
+                              "retry later")
+    assert reads == ["m-codex"] * 3 and waits == [1.0, 3.0]
+    assert not fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("remaining, read_advance, expected_reads, expected_waits", [
+    (0.5, 0.0, 1, [0.5]),
+    (1.5, 0.0, 2, [1.0, 0.5]),
+    (0.5, 0.5, 1, []),
+    (0.0, 0.0, 0, []),
+])
+def test_login_read_backoff_never_reads_past_deadline(fly_env, monkeypatch, remaining,
+                                                      read_advance, expected_reads,
+                                                      expected_waits):
+    fake = _codex_fake(monkeypatch)
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    reads = []
+    waits = []
+    deadline = clock.now + remaining
+
+    async def read(machine_id):
+        reads.append((machine_id, clock.now))
+        clock.now += read_advance
+        raise httpx.ConnectError("transport unavailable")
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    job = _codex_job()
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor._read_login_machine("m-codex", job, deadline))
+    assert str(exc.value) == ("codex run deadline expired while checking machine "
+                              "m-codex; nothing was launched; "
+                              "the task never launched and is not retried automatically: "
+                              f"refile it (run {job.run_id}, machine m-codex)")
+    assert len(reads) == expected_reads and all(at < deadline for _, at in reads)
+    assert waits == expected_waits
+    assert not fake.calls("POST", "/start")
+
+
+def test_pending_login_read_is_cancelled_at_deadline(fly_env, monkeypatch):
+    fake = _codex_fake(monkeypatch)
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    reads = []
+    cancelled = []
+    real_wait_for = asyncio.wait_for
+
+    async def pending(machine_id):
+        reads.append(machine_id)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(machine_id)
+            raise
+
+    async def at_deadline(coro, timeout):
+        assert timeout == 2.0
+        task = asyncio.create_task(coro)
+        await asyncio.sleep(0)
+        clock.now += timeout
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        raise asyncio.TimeoutError
+
+    executor.client.get = pending
+    monkeypatch.setattr(fly_runner.asyncio, "wait_for", at_deadline)
+    job = _codex_job()
+    try:
+        with pytest.raises(fly_runner.FlyRefusal) as exc:
+            asyncio.run(executor._read_login_machine("m-codex", job, clock.now + 2))
+    finally:
+        monkeypatch.setattr(fly_runner.asyncio, "wait_for", real_wait_for)
+    assert str(exc.value) == ("codex run deadline expired while checking machine "
+                              "m-codex; nothing was launched; "
+                              "the task never launched and is not retried automatically: "
+                              f"refile it (run {job.run_id}, machine m-codex)")
+    assert reads == cancelled == ["m-codex"]
+    assert not fake.calls("POST", "/start")
+
+
+def test_login_peer_read_recovers_and_launches(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-peer")
+    fake = _codex_fake(monkeypatch)
+    fake.machines["m-peer"] = {"id": "m-peer", "state": "stopped", "instance_id": "v1",
+                                "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    get = executor.client.get
+    peer_reads = []
+    waits = []
+
+    async def read(machine_id):
+        if machine_id == "m-peer":
+            peer_reads.append(machine_id)
+            if len(peer_reads) == 1:
+                raise httpx.ConnectError("private error text")
+        return await get(machine_id)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert len(peer_reads) == 3 and waits == [1.0]
+    assert len(fake.calls("POST", "/start")) == 1
+
+
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError("private error text"),
+    httpx.RemoteProtocolError("private error text"),
+    httpx.ConnectTimeout("private error text"),
+    httpx.ReadTimeout("private error text"),
+    httpx.PoolTimeout("private error text"),
+    fly_runner.FlyApiError(429, "private error text"),
+    fly_runner.FlyApiError(502, "private error text"),
+    fly_runner.FlyApiError(503, "private error text"),
+    fly_runner.FlyApiError(504, "private error text"),
+])
+def test_each_transient_login_read_error_is_retried(fly_env, monkeypatch, error):
+    clock = Clock(start=1_800_000_000.0)
+    executor, _, _ = make_executor(_codex_fake(monkeypatch), clock=clock)
+    calls = []
+    waits = []
+
+    async def read(machine_id):
+        calls.append(machine_id)
+        if len(calls) == 1:
+            raise error
+        return {"id": machine_id}
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    assert asyncio.run(executor._read_login_machine(
+        "m-codex", _codex_job(), clock.now + 60)) == {"id": "m-codex"}
+    assert calls == ["m-codex", "m-codex"] and waits == [1.0]
+
+
+def test_exhausted_http_login_reads_name_status_and_machine(fly_env, monkeypatch):
+    fake = _codex_fake(monkeypatch)
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    calls = []
+    waits = []
+
+    async def read(machine_id):
+        calls.append(machine_id)
+        raise fly_runner.FlyApiError(503, "provider text is not for the refusal")
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), clock.now + 60))
+    assert str(exc.value) == ("configured login machine m-codex could not be read "
+                              "(FlyApiError HTTP 503); nothing was launched; "
+                              "retry later")
+    assert calls == ["m-codex"] * 3 and waits == [1.0, 3.0]
+    assert not fake.calls("POST", "/start")
+
+
+def test_pause_during_login_read_is_not_retried(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, clock=clock)
+    calls = []
+
+    state = fly_runner.fly_pause.PauseState(paused=True)
+
+    async def read(machine_id):
+        calls.append(machine_id)
+        raise fly_runner.FlyPausedError(state)
+
+    executor.client.get = read
+    with pytest.raises(fly_runner.FlyPaused) as exc:
+        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), clock.now + 60))
+    assert calls == ["m-codex"]
+    assert str(exc.value) == (state.summary() + "; configured login machine m-codex "
+                              "read paused; nothing was launched")
+    assert not fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("kind, error, transient, before_type", [
+    ("invalid", fly_runner.FlyInvalid("machine", "state is missing"), False,
+     fly_runner.FlyRefusal),
+    ("api_400", fly_runner.FlyApiError(400, "bad request"), False,
+     fly_runner.FlyApiError),
+    ("api_404", fly_runner.FlyApiError(404, "missing"), False,
+     fly_runner.FlyApiError),
+    ("api_500", fly_runner.FlyApiError(500, "server error"), False,
+     fly_runner.FlyApiError),
+    ("api_429", fly_runner.FlyApiError(429, "busy"), True,
+     fly_runner.FlyRefusal),
+    ("api_502", fly_runner.FlyApiError(502, "gateway"), True,
+     fly_runner.FlyRefusal),
+    ("api_503", fly_runner.FlyApiError(503, "unavailable"), True,
+     fly_runner.FlyRefusal),
+    ("api_504", fly_runner.FlyApiError(504, "timeout"), True,
+     fly_runner.FlyRefusal),
+    ("connect", httpx.ConnectError("connect"), True, fly_runner.FlyRefusal),
+    ("remote_protocol", httpx.RemoteProtocolError("protocol"), True,
+     fly_runner.FlyRefusal),
+    ("connect_timeout", httpx.ConnectTimeout("connect timeout"), True,
+     fly_runner.FlyRefusal),
+    ("read_timeout", httpx.ReadTimeout("read timeout"), True,
+     fly_runner.FlyRefusal),
+    ("pool_timeout", httpx.PoolTimeout("pool timeout"), True,
+     fly_runner.FlyRefusal),
+    ("read_error", httpx.ReadError("read error"), False, httpx.ReadError),
+    ("write_timeout", httpx.WriteTimeout("write timeout"), False,
+     httpx.WriteTimeout),
+    ("http_status", httpx.HTTPStatusError(
+        "bad status", request=httpx.Request("GET", "https://example.invalid"),
+        response=httpx.Response(400)), False, httpx.HTTPStatusError),
+    ("async_timeout", asyncio.TimeoutError(), True, fly_runner.FlyRefusal),
+    ("pause", fly_runner.FlyPausedError(fly_runner.fly_pause.PauseState(paused=True)),
+     False, fly_runner.FlyPaused),
+])
+@pytest.mark.parametrize("after_deadline", [False, True], ids=["before", "after"])
+def test_login_read_error_deadline_table(fly_env, monkeypatch, kind, error, transient,
+                                         before_type, after_deadline):
+    clock = Clock()
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, clock=clock)
+    deadline = clock.now + 60
+    reads = []
+    waits = []
+
+    async def read(machine_id):
+        reads.append(machine_id)
+        if after_deadline:
+            clock.now = deadline + 0.001
+        raise error
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    original_reader = executor._read_login_machine
+    reader_errors = []
+
+    async def observed_reader(machine_id, job, _deadline):
+        try:
+            return await original_reader(machine_id, job, deadline)
+        except Exception as exc:
+            reader_errors.append(exc)
+            raise
+
+    executor._read_login_machine = observed_reader
+    expected_type = fly_runner.FlyLoginReadDeadline if after_deadline else before_type
+    reported_type = (fly_runner.FlyLaunchError if not after_deadline and
+                     issubclass(before_type, (fly_runner.FlyApiError, httpx.HTTPError))
+                     else expected_type)
+    with pytest.raises(reported_type) as reported:
+        asyncio.run(executor.run(_codex_job()))
+    assert type(reported.value) is reported_type
+    assert len(reader_errors) == 1
+    caught = reader_errors[0]
+    assert type(caught) is expected_type
+    if after_deadline:
+        assert "run deadline expired" in str(caught)
+        assert "run deadline expired" in str(reported.value)
+        assert len(reads) == 1 and waits == []
+    elif transient:
+        assert "retry later" in str(caught)
+        assert len(reads) == 3 and waits == [1.0, 3.0]
+    else:
+        assert len(reads) == 1 and waits == []
+        if kind in ("api_400", "api_404", "api_500", "read_error", "write_timeout",
+                    "http_status"):
+            assert caught is error
+            assert str(reported.value) == str(error)
+            assert not getattr(reported.value, "cooled_until", None)
+    assert not fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("offset, deadline_wins", [
+    (-0.001, False),
+    (0.0, True),
+    (0.001, True),
+])
+def test_login_read_pause_deadline_boundary(fly_env, monkeypatch, offset,
+                                            deadline_wins):
+    clock = Clock()
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, clock=clock)
+    deadline = clock.now + 60
+    reads = []
+
+    async def read(machine_id):
+        reads.append(machine_id)
+        clock.now = deadline + offset
+        raise fly_runner.FlyPausedError(
+            fly_runner.fly_pause.PauseState(paused=True))
+
+    executor.client.get = read
+    expected_type = (fly_runner.FlyLoginReadDeadline if deadline_wins
+                     else fly_runner.FlyPaused)
+    with pytest.raises(expected_type) as caught:
+        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), deadline))
+    assert type(caught.value) is expected_type
+    assert ("run deadline expired" in str(caught.value)) is deadline_wins
+    assert reads == ["m-codex"]
+    assert not fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("kind, error, reads_before_error, after_deadline", [
+    ("permanent", fly_runner.FlyApiError(400, "bad request"), 1, False),
+    ("permanent", fly_runner.FlyApiError(400, "bad request"), 1, True),
+    ("exhausted", httpx.ConnectError("connect"), 3, False),
+    ("exhausted", httpx.ConnectError("connect"), 3, True),
+])
+def test_login_read_final_error_deadline_boundary(fly_env, monkeypatch, kind, error,
+                                                  reads_before_error, after_deadline):
+    clock = Clock()
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, clock=clock)
+    deadline = clock.now + 60
+    reads = []
+    waits = []
+
+    async def read(machine_id):
+        reads.append(machine_id)
+        if after_deadline and len(reads) == reads_before_error:
+            clock.now = deadline + 0.001
+        raise error
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    expected_type = (fly_runner.FlyLoginReadDeadline if after_deadline else
+                     fly_runner.FlyRefusal if kind == "exhausted" else
+                     fly_runner.FlyApiError)
+    with pytest.raises(expected_type) as caught:
+        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), deadline))
+    assert type(caught.value) is expected_type
+    assert ("run deadline expired" in str(caught.value)) is after_deadline
+    assert len(reads) == reads_before_error
+    assert waits == ([1.0, 3.0] if kind == "exhausted" else [])
+    assert not fake.calls("POST", "/start")
+
+
+@pytest.mark.parametrize("offset, deadline_wins", [
+    (-0.001, False),
+    (0.0, True),
+    (0.001, True),
+])
+def test_login_read_pause_reported_with_deadline_precedence(fly_env, monkeypatch,
+                                                             offset, deadline_wins):
+    clock = Clock()
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, clock=clock)
+    original_reader = executor._read_login_machine
+    deadline = None
+    reads = []
+
+    async def timed_reader(machine_id, job, read_deadline):
+        nonlocal deadline
+        deadline = read_deadline
+        return await original_reader(machine_id, job, read_deadline)
+
+    async def paused_read(machine_id):
+        reads.append(machine_id)
+        clock.now = deadline + offset
+        raise fly_runner.FlyPausedError(
+            fly_runner.fly_pause.PauseState(paused=True))
+
+    executor._read_login_machine = timed_reader
+    executor.client.get = paused_read
+    expected_type = (fly_runner.FlyLoginReadDeadline if deadline_wins
+                     else fly_runner.FlyPaused)
+    with pytest.raises(expected_type) as caught:
+        asyncio.run(executor.run(_codex_job()))
+    assert type(caught.value) is expected_type
+    assert ("run deadline expired" in str(caught.value)) is deadline_wins
+    assert reads == ["m-codex"]
+    assert not fake.calls("POST", "/start")
+
+
 def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
     fake = FakeFly()
     for mid, vols in volumes.items():
@@ -5974,8 +6527,11 @@ def test_an_incompletely_known_login_machine_is_refused_with_no_writes(
     else:
         machine["config"] = None
     executor, _, revoked = make_executor(fake)
-    with pytest.raises(fly_runner.FlyRefusal, match="not free") as exc:
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
         asyncio.run(executor.run(_codex_job()))
+    assert str(exc.value) == ("configured login machine m-codex returned an incomplete "
+                              "answer (FlyInvalid); nothing was launched; "
+                              "retry later")
     assert exc.value.cooled_until
     assert _machine_writes(fake) == [] and fake.lease_log == []
     assert executor.ledger.snapshot()["in_flight"] == {}
@@ -7839,13 +8395,19 @@ def test_refile_action_names_a_missing_login_machine_as_missing(fly_env):
     assert "machine m-" not in text
 
 
-def _past_deadline_refusal(executor, job, fake, claims, *, sent: int):
+def _past_deadline_refusal(executor, job, fake, claims, *, sent: int,
+                           read_deadline: bool = False):
     """Run *job* to its deadline refusal, then assert what every such refusal
     leaves: *sent* claim updates, no start, the job config cleared, and the
     reservation and lease released."""
-    with pytest.raises(fly_runner.FlyRefusal, match="reached the run's deadline") as exc:
+    expected = ("run deadline expired while checking machine m-claude" if read_deadline
+                else "reached the run's deadline")
+    with pytest.raises(fly_runner.FlyRefusal, match=expected) as exc:
         asyncio.run(executor.run(job))
     assert exc.value.cooled_until
+    if read_deadline:
+        assert str(exc.value).startswith(
+            "claude run deadline expired while checking machine m-claude; nothing was launched")
     _assert_names_refile(str(exc.value), job)
     assert len(claims) == sent
     assert not fake.calls("POST", "/start")
@@ -7901,7 +8463,7 @@ def test_a_deadline_passing_in_the_retry_read_stops_the_claim(fly_env, claude_lo
             return answer
 
     executor.client = SlowReads(executor.config, transport=routed._transport)
-    _past_deadline_refusal(executor, _job(), fake, claims, sent=1)
+    _past_deadline_refusal(executor, _job(), fake, claims, sent=1, read_deadline=True)
 
 
 def test_a_deadline_passing_after_the_claim_update_prevents_the_start(fly_env, claude_login,

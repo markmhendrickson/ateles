@@ -1016,7 +1016,9 @@ def failure_note(tmp_path, attempt=1):
 
 
 def test_a_refused_dispatch_keeps_its_reason_and_run_id_privately(tmp_path, capsys):
-    reason = f"fly runner refused: login machine is not free ({CANARY})"
+    reason = ("fly runner refused: configured login machine m-codex returned an "
+              "incomplete answer (FlyInvalid); nothing was launched; "
+              f"retry later ({CANARY})")
     rc, posts = run(tmp_path, Script(refused_env(reason, stderr=f"child said {CANARY}")),
                     "--post")
     assert rc == 3
