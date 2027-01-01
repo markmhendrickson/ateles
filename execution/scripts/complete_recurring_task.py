@@ -190,18 +190,21 @@ def unfit(task_id: str, task: dict[str, Any], holder: Callable[..., str | None])
 
 
 def closing_day(task: dict[str, Any], fields: dict[str, Any], mark: str, today: date) -> date:
-    """The day on which this task counts as closed: today, or the day of an earlier run that created the next task and then stopped.
+    """The day on which this task counts as closed: today, or the day of an earlier run that stopped on the way.
 
     With "skip missed" the next due date depends on it, so a later run has to use the same day. The first note of the next task holds it.
     A next task that a person linked has no such note. If its date does not fit today, the closing day that is stored already may explain it.
+    Without a next task, only a run that found the rule ended wrote a closing day. One before the due date may be of an earlier time.
     """
+    due, stored = day_of(task.get("due_date")), stored_day(task.get("completed_date"))
+    if not fields:
+        return stored if stored and due <= stored <= today and next_due(task.get("recurrence"), due, stored) is None else today
     found = re.match(re.escape(mark + CLOSING).replace(r"\{\}", "([0-9-]{10})"), str(fields.get("notes") or ""))
     noted = stored_day(found[1]) if found else None
     if noted and noted <= today:
         return noted
-    stored = stored_day(task.get("completed_date"))
     for day in (today, stored):
-        following = next_due(task.get("recurrence"), day_of(task.get("due_date")), day) if day and day <= today else None
+        following = next_due(task.get("recurrence"), due, day) if day and day <= today else None
         if following and following.isoformat() == fields.get("due_date"):
             return day
     return today
@@ -286,10 +289,9 @@ def complete(task_id: str, *, closed: date, done: bool = True, apply: bool = Fal
     mark = MARK.format(task_id)
     new, _ = follower(task_id, request)
     fields = read_task(new, request) if new else {}
-    if new:
-        today, closed = closed, closing_day(task, fields, mark, closed)
-        if closed != today:
-            say(f"An earlier run began this on {closed}, so that is the closing day.")
+    today, closed = closed, closing_day(task, fields, mark, closed)
+    if closed != today:
+        say(f"An earlier run began this on {closed}, so that is the closing day.")
     due = next_due(task.get("recurrence"), day_of(task.get("due_date")), closed)
     status = TaskStatus.DONE.value if done else TaskStatus.DECLINED.value
     if due is None:

@@ -417,6 +417,42 @@ def test_a_closing_day_that_explains_nothing_is_not_used(stored):
     assert run(store, closed=date(2027, 3, 1))[0] == OTHER and store.tasks[TASK]["completed_date"] == "2027-03-01"
 
 
+ENDED = "weekly until 2027-01-09"  # the next one would be due on January 15th
+
+
+@pytest.mark.parametrize("later", [CLOSED, date(2027, 1, 10), date(2027, 3, 1)])
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("fail_at", range(1, 12))
+def test_a_run_on_an_ended_rule_that_stops_anywhere_can_be_run_again(fail_at, after, later):
+    store = Store(recurrence=ENDED)
+    store.fail_at, store.after = fail_at, after
+    with pytest.raises((NeotomaRequestError, TimeoutError)):
+        run(store)
+    began = store.tasks[TASK].get("completed_date")
+    store.fail_at = None
+    assert run(store, closed=later)[0] is None and len(store.tasks) == 1
+    assert store.tasks[TASK]["status"] == "done" and store.tasks[TASK]["completed_date"] == (began or later.isoformat())
+
+
+def test_the_run_on_an_ended_rule_has_as_many_requests_as_the_test_above_stops_at():
+    store = Store(recurrence=ENDED)
+    run(store)
+    assert len(store.calls) == 11
+
+
+@pytest.mark.parametrize("stored, rule, kept", [
+    ("2027-01-08", ENDED, True), ("2027-01-09T10:00:00+00:00", ENDED, True), ("2027-01-10", ENDED, True),
+    ("2027-01-07", ENDED, False), ("2026-06-01", ENDED, False), ("2027-01-11", ENDED, False), ("soon", ENDED, False), (None, ENDED, False),
+    ("2027-01-08", "weekly until 2027-01-15 skip missed", False)])
+def test_without_a_next_task_only_a_closing_day_that_an_ended_rule_explains_is_kept(stored, rule, kept):
+    """Not one before the due date, which can be of an earlier time, not one to come, and not one on which the rule still went on."""
+    store = Store(recurrence=rule)
+    store.tasks[TASK]["completed_date"] = stored
+    today = date(2027, 1, 10) if rule == ENDED else date(2027, 1, 20)
+    run(store, closed=today)
+    assert store.tasks[TASK]["completed_date"] == (stored if kept else today.isoformat()) and store.tasks[TASK]["status"] == "done"
+
+
 def test_an_old_closing_day_does_not_replace_today():
     """A task that was moved on by hand for years can still hold the closing day of an earlier time."""
     store = with_another(True, notes=None)
