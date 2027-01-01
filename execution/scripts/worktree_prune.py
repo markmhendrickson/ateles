@@ -86,6 +86,11 @@ DEFAULT_ALERT_REARM_GIB = 10.0
 CRITICAL_FREE_GIB = 5.0
 # A file or directory with this name at a worktree's root marks it as kept: no tier ever touches it.
 KEEP_MARKER = ".ateles-keep"
+KEEP_LIST_HEADER = "# ateles worktree prune keep list v1"
+KEEP_LIST_NAME = "keep-list.txt"
+KEEP_SEED_NAME = "keep-list.seeded"
+KEEP_LIST_ACTIVE = False
+KEEP_LIST_ERROR = ""
 ERR_ABORT_RATIO = 0.20
 ERR_MIN_CALLS = 20
 # Deployment checkouts the swarm's daemons run from (documented in the repo's CLAUDE.md). Never touched,
@@ -254,6 +259,9 @@ def configure(env=None, cli=None):
     The hold fails closed: prefixes with no (or an unreadable) expiry date hold indefinitely.
     Returns a list of warning strings (also logged once the log is open).
     """
+    global KEEP_LIST_ACTIVE, KEEP_LIST_ERROR
+    KEEP_LIST_ACTIVE = False
+    KEEP_LIST_ERROR = ""
     global \
         H, \
         REPOS_DIRS, \
@@ -581,7 +589,80 @@ def is_kept(wt):
     return os.path.lexists(os.path.join(wt, KEEP_MARKER))
 
 
+def private_keep_paths():
+    """Read the private daily keep list. A damaged list is never treated as empty."""
+    path = os.path.join(BASE, KEEP_LIST_NAME)
+    try:
+        if os.path.islink(path):
+            return None, "keep-list-symlink"
+        with open(path, encoding="utf-8") as source:
+            lines = source.read().splitlines()
+    except FileNotFoundError:
+        return None, "keep-list-missing"
+    except (OSError, UnicodeError):
+        return None, "keep-list-unreadable"
+    if not lines or lines[0] != KEEP_LIST_HEADER:
+        return None, "keep-list-header-invalid"
+    paths = []
+    for line in lines[1:]:
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if item != line or not (item.startswith("~/") or os.path.isabs(item)):
+            return None, "keep-list-malformed"
+        paths.append(os.path.realpath(os.path.expanduser(item)))
+    return paths, ""
+
+
+def initialise_private_keep_list():
+    """Seed once, then require both the list and marker to read back before any cleanup."""
+    listing = os.path.join(BASE, KEEP_LIST_NAME)
+    marker = os.path.join(BASE, KEEP_SEED_NAME)
+    if not os.path.lexists(marker) and not os.path.lexists(listing):
+        try:
+            with open(listing, "x", encoding="utf-8") as target:
+                target.write(
+                    KEEP_LIST_HEADER
+                    + "\n# One absolute path or ~/path per line.\n"
+                    + "\n".join(DEFAULT_NEVER_TOUCH)
+                    + "\n"
+                )
+            with open(marker, "x", encoding="utf-8") as target:
+                target.write("seeded\n")
+        except OSError:
+            return "keep-list-seed-failed"
+        paths, reason = private_keep_paths()
+        try:
+            with open(marker, encoding="utf-8") as source:
+                marker_ok = source.read() == "seeded\n"
+        except (OSError, UnicodeError):
+            marker_ok = False
+        return reason or (
+            "initialised"
+            if marker_ok and paths is not None
+            else "keep-list-seed-failed"
+        )
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return "keep-list-seed-marker-invalid"
+    try:
+        with open(marker, encoding="utf-8") as source:
+            if source.read() != "seeded\n":
+                return "keep-list-seed-marker-invalid"
+    except (OSError, UnicodeError):
+        return "keep-list-seed-marker-invalid"
+    return private_keep_paths()[1]
+
+
 def never_touch(wt):
+    global KEEP_LIST_ERROR
+    if KEEP_LIST_ACTIVE:
+        paths, reason = private_keep_paths()
+        if reason:
+            KEEP_LIST_ERROR = reason
+            return True
+        rw = os.path.realpath(wt)
+        if any(rw == p or rw.startswith(p + os.sep) for p in paths):
+            return True
     rw = os.path.realpath(wt)
     if held(wt):
         return True
@@ -592,6 +673,14 @@ def never_touch(wt):
     if rw.startswith(H + "/Library") or wt.startswith(H + "/Library"):
         return True
     return not rw.startswith(H + "/")
+
+
+def keep_refusal(wt, recheck=False):
+    if KEEP_LIST_ACTIVE and KEEP_LIST_ERROR:
+        return KEEP_LIST_ERROR
+    if never_touch(wt):
+        return KEEP_LIST_ERROR or ("recheck-never-touch" if recheck else "never-touch")
+    return ""
 
 
 _slug = {}
@@ -606,6 +695,51 @@ def slug_of(main):
 
 
 _merged = {}
+
+
+def merged_heads_for_detached(e):
+    """Exact merged PR heads only; an ancestor is never evidence for a detached checkout."""
+    main = e["main"]
+    slug = slug_of(main)
+    if not slug:
+        return set()
+    rc, output, _ = run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "-R",
+            slug,
+            "--state",
+            "merged",
+            "--limit",
+            "1000",
+            "--json",
+            "headRefOid",
+        ],
+        timeout=90,
+    )
+    if rc != 0:
+        return set()
+    try:
+        return {pr["headRefOid"] for pr in json.loads(output) if pr.get("headRefOid")}
+    except (ValueError, TypeError, KeyError):
+        STATS.note(False)
+        return set()
+
+
+def detached_at_default_head(e, head):
+    for ref in (
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ):
+        rc, output, _ = run(
+            git_cmd(e["wt"], "rev-parse", "--verify", ref), count=False, ok_rcs=(0, 128)
+        )
+        if rc == 0 and output.strip() == head:
+            return True
+    return False
 
 
 def merged_heads(main, branch):
@@ -715,6 +849,14 @@ def removal_basis(e, head):
     Base rule: HEAD is on an origin ref or is (an ancestor of) a merged PR head. In merged-only mode (daily)
     a commit that is merely pushed to some non-default origin ref is NOT enough: it must be merged.
     """
+    if DAILY["merged_only"] and not e.get("branch"):
+        if detached_at_default_head(e, head):
+            return None, "detached-no-merged-pr"
+        return (
+            ("merged-PR-head", "")
+            if head in merged_heads_for_detached(e)
+            else (None, "detached-no-merged-pr")
+        )
     pv = pushed_via(e, head)
     if not pv:
         return None, ("unpushed" if e.get("branch") else "detached-unreachable")
@@ -814,8 +956,9 @@ def analyze(e, want_size):
     if "prunable" in e["flags"]:
         e["status"] = "prunable"
         return e
-    if never_touch(wt):
-        e["status"] = "never-touch"
+    refusal = keep_refusal(wt)
+    if refusal:
+        e["status"] = refusal
         return e
     if not os.path.isdir(wt):
         e["status"] = "missing"
@@ -918,7 +1061,10 @@ def ignored_removable_strict(wt, entry, main=None):
 def final_check_and_remove(e, apply_, protect_ignored):
     """Fresh re-check of EVERY condition, then (if apply_) remove. Returns a status string."""
     wt = e["wt"]
-    if never_touch(wt) or not os.path.isdir(wt) or not is_linked_worktree(e):
+    refusal = keep_refusal(wt, recheck=True)
+    if refusal:
+        return refusal
+    if not os.path.isdir(wt) or not is_linked_worktree(e):
         return "recheck-never-touch"
     if is_kept(wt):
         return "keep-marked"
@@ -970,6 +1116,9 @@ def final_check_and_remove(e, apply_, protect_ignored):
     e["kb"] = e.get("kb") or du_kb(wt)
     if not apply_:
         return "WOULD-REMOVE"
+    refusal = keep_refusal(wt, recheck=True)
+    if refusal:
+        return refusal
     rc, o, err = run(
         git_cmd(e["main"], "worktree", "remove", wt), timeout=600
     )  # no --force; git re-checks the tree itself, under the same safe config
@@ -1130,8 +1279,9 @@ def strip_gate(e, hours, full):
     wt = e["wt"]
     if STATS.aborted:
         return "aborted-error-ratio"
-    if never_touch(wt):
-        return "never-touch"
+    refusal = keep_refusal(wt)
+    if refusal:
+        return refusal
     if not os.path.isdir(wt):
         return "missing"
     if not is_linked_worktree(e):
@@ -1158,7 +1308,11 @@ def strip_gate(e, hours, full):
     c = status_clean(wt)
     if not c:
         return "dirty" if c is False else "status-error"
-    if not pushed_via(e, e["head"]):
+    if DAILY["merged_only"] and not e.get("branch"):
+        _, reason = removal_basis(e, e["head"])
+        if reason:
+            return reason
+    elif not pushed_via(e, e["head"]):
         return "unpushed" if e.get("branch") else "detached-unreachable"
     if full:
         rc, cw = cwdset()
@@ -1223,6 +1377,10 @@ def strip_flow(e, apply_):
         return "WOULD-STRIP"
     freed, done, failed = 0, [], False
     for d, nbytes in plan:
+        refusal = keep_refusal(wt, recheck=True)
+        if refusal:
+            e["strip_dirs"], e["strip_bytes"] = done, freed
+            return refusal
         if not node_modules_contained(wt, d):
             refused.append("%s:not-contained" % os.path.relpath(d, wt))
             continue
@@ -1291,6 +1449,12 @@ def write_summary(d):
 # ----------------------------------------------------------------------------------------------
 # Plain-language reasons: no git flags, no HEAD/origin wording. The key is the reason code used everywhere else.
 REASON_TEXT = {
+    "detached-no-merged-pr": "This detached checkout is not the exact head of a merged pull request.",
+    "keep-list-missing": "The private keep list is missing; cleanup stopped.",
+    "keep-list-unreadable": "The private keep list cannot be read; cleanup stopped.",
+    "keep-list-header-invalid": "The private keep list header is invalid; cleanup stopped.",
+    "keep-list-malformed": "The private keep list has a malformed path; cleanup stopped.",
+    "keep-list-symlink": "The private keep list is a symbolic link; cleanup stopped.",
     "keep-marked": "You marked this folder to keep (a %s file is inside it)."
     % KEEP_MARKER,
     "locked": "You locked this work folder, so it is kept.",
@@ -1322,6 +1486,7 @@ REASON_TEXT = {
 }
 # Reasons that mean the work exists only on this Mac (or may): shown first, with a warning.
 ONLY_HERE_REASONS = (
+    "detached-no-merged-pr",
     "dirty",
     "unpushed",
     "detached-unreachable",
@@ -1893,7 +2058,7 @@ def main(argv=None):
 
 
 def _main(argv):
-    global FRESH_HOURS, LOGF
+    global FRESH_HOURS, LOGF, KEEP_LIST_ACTIVE, KEEP_LIST_ERROR
     parser = build_parser()
     reject_removed_options(parser, sys.argv[1:] if argv is None else list(argv))
     a = parser.parse_args(argv)
@@ -1954,6 +2119,33 @@ def _main(argv):
             pass
 
     LOGF = open_private("%s/%s.log" % (LOGDIR, datetime.date.today().isoformat()), "a")
+    if a.daily:
+        keep_state = initialise_private_keep_list()
+        if keep_state:
+            status = "initialised" if keep_state == "initialised" else "keep-list-error"
+            summary = {
+                "ts": ts,
+                "mode": mode,
+                "daily": True,
+                "status": status,
+                "keep_list_error": "" if status == "initialised" else keep_state,
+                "removed": 0,
+                "stripped_worktrees": 0,
+                "kept": {},
+                "strip_kept": {},
+            }
+            write_summary(summary)
+            print(json.dumps(summary, sort_keys=True))
+            print(
+                (
+                    "initialised; review the keep list; cleanup starts next run"
+                    if status == "initialised"
+                    else "cleanup stopped: " + keep_state
+                ),
+                file=sys.stderr,
+            )
+            return 0 if status == "initialised" else 2
+        KEEP_LIST_ACTIVE = True
     for w in warnings:
         log("WARN " + w)
     rotate_logs()
@@ -2044,6 +2236,7 @@ def _main(argv):
             if (
                 not STRIP["enabled"]
                 or res in REMOVAL_RESULTS
+                or res.startswith("keep-list-")
                 or st in STRIP_SKIP_STATUS
             ):
                 continue
@@ -2070,6 +2263,8 @@ def _main(argv):
                 (stripped if sres == "STRIPPED" else would_strip).append(e)
             else:
                 strip_reasons[sres] += 1
+                if DAILY["approval"] and sres.startswith("keep-list-"):
+                    note_approval(e, sres)
                 if sres not in ("no-node-modules", "never-touch"):
                     log(
                         "KEEP-STRIP %-18s %s %s refused=%s"
@@ -2084,6 +2279,8 @@ def _main(argv):
         ex.shutdown(wait=False, cancel_futures=True)
 
     status = "ok"
+    if KEEP_LIST_ERROR:
+        status = "keep-list-error"
     if STATS.aborted:
         status = "aborted-error-ratio"
         log(
@@ -2120,13 +2317,13 @@ def _main(argv):
     free1 = dfree_gb()
     strip_done = stripped if a.apply else would_strip
     approval_path = None
-    if DAILY["approval"] and not STRIP["only"] and status == "ok":
+    if DAILY["approval"] and not STRIP["only"] and status in ("ok", "keep-list-error"):
         try:
             approval_path = write_approval_list(APPROVAL, ts, mode, a.workers)
         except OSError as ex:
             log("WARN approval list not written: %s" % ex)
     alert = {"severity": 0, "state": "off"}
-    if DAILY["alert"]:
+    if DAILY["alert"] and status == "ok":
         try:
             waiting, waiting_kb = decision_summary(APPROVAL if approval_path else [])
             alert = evaluate_alert(
@@ -2148,6 +2345,12 @@ def _main(argv):
         "ts": ts,
         "mode": mode,
         "status": status,
+        "keep_list_error": KEEP_LIST_ERROR,
+        "keep_list_skipped": sum(
+            reasons[r] + strip_reasons[r]
+            for r in REASON_TEXT
+            if r.startswith("keep-list-")
+        ),
         "discovered": len(entries),
         "removed": removed,
         "would_remove": len(eligible),
@@ -2220,6 +2423,8 @@ def _main(argv):
                 % (escape_text(e["wt"]), e.get("strip_bytes", 0) / 1048576)
             )
     print(json.dumps(summ, sort_keys=True))
+    if KEEP_LIST_ERROR:
+        print("cleanup stopped: " + KEEP_LIST_ERROR, file=sys.stderr)
     return 0 if status == "ok" else 2
 
 

@@ -23,8 +23,11 @@ nothing.
 `--daily` alone (or with `--dry-run`) only reports, like every mode of this script. It turns on the settings
 below together and never does anything outside them:
 
-1. **Whole removal of linked worktrees that are merged and clean**, and nothing else. Merged means HEAD is in
-   origin's default branch, or is (an ancestor of) the head of a merged pull request for the branch. A commit
+1. **Whole removal of linked worktrees that are merged and clean**, and nothing else. For a named branch,
+   merged means HEAD is in origin's default branch, or is (an ancestor of) the head of a merged pull request
+   for that branch. A detached checkout requires its HEAD to equal the exact head of a merged pull request;
+   an ancestor of that head and a detached checkout at the current default branch head stay put
+   (`detached-no-merged-pr`). A commit
    that is only pushed to some other origin branch is **not** enough (`pushed-not-merged`). Clean means
    `git status` is empty. Immediately before removal, any file under the worktree that a running process holds
    open or mapped keeps it (`in-use`), and so does a failed open-file scan. `--protect-ignored` is on and, in daily mode, strict: a worktree is removed with
@@ -60,12 +63,25 @@ The pieces are also available separately for ad-hoc use: `--require-merged`, `--
 
 ### Keep marks
 
-Two things keep a worktree out of every tier (removal, cache deletion):
+Three things keep a worktree out of every daily tier (removal, cache deletion):
 
+- A path in the private `<state dir>/keep-list.txt`. The first line must be exactly
+  `# ateles worktree prune keep list v1`. Add one absolute path or `~/` path per line below it;
+  blank lines and lines beginning with `#` are allowed. The file stays in the private state directory,
+  not the repository. The operator's scan trees are protected by entries in the operator's own private list.
 - `git worktree lock <path>` (already honored);
 - a file or directory named **`.ateles-keep`** at the worktree root (`touch <worktree>/.ateles-keep`). It need
   not be committed. A kept worktree is listed as kept on purpose (reason `keep-marked`), not as waiting for a
   decision.
+
+On the first daily run with neither keep list nor seed marker, the job creates a generic header and
+instructions in the private list and `<state dir>/keep-list.seeded`, reads both back, then stops with
+`initialised; review the keep list; cleanup starts next run`. It removes no tree or cache on that run.
+Edit the list before the next scheduled run. After seeding, a missing, unreadable, headerless or malformed
+list stops cleanup with a nonzero exit and a named `keep-list-*` reason. The checked-in defaults never
+replace it. Immediately before every removal and every cache strip, the job reads and validates the list
+again. If it has become invalid, the action is refused; the summary and approval list identify eligible
+worktrees skipped for that reason. No change notice is part of this job.
 
 ### Approval list
 
@@ -297,6 +313,8 @@ Each run appends one line to `runs.jsonl` whose `status` is one of:
 | `skipped-manual-cleanup-active` | 0 | `--yield-to-file` named a file changed in the last 30 minutes |
 | `aborted-error-ratio` | 2 | more than 20% of git and gh calls failed; no further deletion happened |
 | `crashed` | 1 | an unexpected exception; the line carries a truncated `error` |
+| `initialised` | 0 | private keep list seeded; review it before the next run; no cleanup |
+| `keep-list-error` | 2 | private keep list invalid or unreadable; no further cleanup |
 
 ## Reasons a worktree was kept
 
@@ -313,6 +331,8 @@ alone. The node_modules tier has its own map, `strip_kept`.
 | `head-moved` | HEAD changed between the check and the action |
 | `has-ignored-files` | `--protect-ignored` and non-regenerable ignored files are present |
 | `keep-marked` | the worktree root holds a `.ateles-keep` marker |
+| `detached-no-merged-pr` | detached HEAD is not the exact head of a merged pull request, or is at the default branch head |
+| `keep-list-*` | the private keep list failed validation; eligible worktrees skipped are counted in `keep_list_skipped` |
 | `in-use-by-process` | cache tier: a running process has a file open inside that cache directory |
 | `pushed-not-merged` | `--require-merged` / `--daily`: pushed to a non-default origin ref but not merged |
 | `has-submodules` | an initialized submodule is present; git would refuse removal and this job never forces |
