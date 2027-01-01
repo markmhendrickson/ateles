@@ -36,6 +36,7 @@ _VALID_EL = [
     {'words': [_WORD]}, {'text': None, 'words': [_WORD]},
     {'transcripts': [_CHANNEL, {'text': '', 'words': []}]},
     {'transcripts': [{'text': 'Synthetic.'}]},
+    {'segments': [{'transcripts': [{'text': 'not timestamped'}]}]},
     {'segments': [{'transcripts': [_CHANNEL]}, {'transcripts': [{'text': '', 'words': []}]}]},
 ]
 _BAD_EL = [
@@ -45,7 +46,7 @@ _BAD_EL = [
     {'transcripts': [{'text': 'unchanged', 'words': 7}]},
     {'segments': []}, {'segments': [{}]}, {'segments': [{'transcripts': 7}]},
     {'segments': [{'transcripts': [_CHANNEL, {'words': 7}]}]},
-    {'segments': [{'transcripts': [{'text': 'not timestamped'}]}]},
+    {'segments': [{'transcripts': [{'text': 'Synthetic.'}], 'segments': []}]},
     {'words': [7]}, {'text': 'unchanged', 'words': [{}]}, {'words': [{'text': 7, 'start': 0}]},
     {'words': [{'text': 'word', 'start': []}]},
     {'words': [{'text': 'word', 'start': 1, 'end': 0}]},
@@ -176,6 +177,10 @@ def test_actual_elevenlabs_constructor_shapes_validate(tmp_path, monkeypatch, ra
     result = ta.transcribe_with_elevenlabs_speech_to_text(audio)
     ta._validate_transcription_result(result, paired=False)
     assert result['raw_response'] == raw
+    if raw == {'segments': [{'transcripts': [{'text': 'not timestamped'}]}]}:
+        assert result['transcription_text'].count('not timestamped') == 1
+        assert 'no speech detected' not in result['transcription_text']
+        assert 'transcript missing' not in result['transcription_text']
 
 
 def test_actual_fluid_multichannel_constructor_validates(tmp_path, monkeypatch):
