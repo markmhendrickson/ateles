@@ -59,6 +59,8 @@ DAMAGED = [{}, {**GOOD, "target_entity_id": None}, {**GOOD, "target_entity_id": 
 
 @pytest.mark.parametrize("path, answer, told", [
     *(("/list_relationships", {"relationships": rows, "total": len(rows)}, f"damaged link of the record {_id(1)}") for row in DAMAGED for rows in ([row], [GOOD, row])),
+    *(("/list_relationships", {"relationships": rows, "total": len(rows)}, f"damaged link of the record {_id(1)}") for rows in (
+        [GOOD, GOOD], [GOOD, _link(_id(1), _id(8)), {**GOOD, "relationship_key": "another"}])),
     *(("/list_relationships", answer, "complete list of relationships") for answer in (
         {}, None, [], {"relationships": [GOOD], "total": 2}, {"relationships": [GOOD], "total": True}, {"relationships": None, "total": 0}, {"relationships": [STORED], "total": 1},
         {"relationships": [], "total": 0, "error": STORED})),

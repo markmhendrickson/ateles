@@ -26,12 +26,12 @@ MOST_LINKS = 1000  # of one report; more is an error
 
 
 def _targets(ask, record: str) -> set[str]:
-    """Everything that a report refers to."""
+    """Everything that a report refers to. Neotoma holds a link once: a repeated one may stand in for another that is missing."""
     wanted = {"source_entity_id": record, "relationship_type": "REFERS_TO"}
     rows = complete_rows(ask("POST", "/list_relationships", {**wanted, "limit": MOST_LINKS}), "relationships")
     targets = [row.get("target_entity_id") for row in rows]
     if not all(isinstance(target, str) and ENTITY_ID.fullmatch(target) for target in targets) or not all(
-            row.get(field) == value for row in rows for field, value in wanted.items()):
+            row.get(field) == value for row in rows for field, value in wanted.items()) or len(set(targets)) != len(targets):
         raise ReadError(f"Neotoma returned a damaged link of the record {record}")
     return set(targets)
 
