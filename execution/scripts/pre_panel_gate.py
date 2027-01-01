@@ -63,18 +63,19 @@ def _validate_check(check: dict) -> tuple[str, str]:
 
 def latest_checks(checks: list[dict]) -> dict[tuple[str, str], dict]:
     """The newest record per check, newest by creation order. A malformed row, an
-    unreadable id, or two different results with the same id makes the history
-    unresolved. A commit status and a check run with the same name are separate checks."""
+    unreadable id, or conflicting content for one (kind, id) makes the history
+    unresolved. A commit status and a check run have separate id namespaces."""
     latest: dict[tuple[str, str], dict] = {}
-    seen: dict[tuple[str, str], dict[int, tuple[str, str | None]]] = {}
+    seen: dict[tuple[str, int], tuple[str, str, str | None]] = {}
     for check in checks:
         kind, name = _validate_check(check)
         key = (kind, name)
         order = _creation_order(check)
-        result = (check["status"], check["conclusion"])
-        previous = seen.setdefault(key, {}).setdefault(order, result)
-        if previous != result:
-            raise ValueError(f"check {name} has conflicting results for the same record")
+        identity = (kind, order)
+        content = (name, check["status"], check["conclusion"])
+        if identity in seen and seen[identity] != content:
+            raise ValueError(f"check {name} has conflicting content for the same record")
+        seen[identity] = content
         if key not in latest:
             latest[key] = check
             continue

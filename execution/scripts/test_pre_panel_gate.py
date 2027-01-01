@@ -152,6 +152,69 @@ def test_same_record_conflicting_status_before_newest_refuses(kind):
     assert any("checks unreadable" in reason for reason in reasons(pr(rows)))
 
 
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("case,second,expected", [
+    ("identical", {}, "green"),
+    ("different-name", {"name": "build"}, "unreadable"),
+    ("different-status", {"status": "QUEUED"}, "unreadable"),
+    ("different-conclusion", {"conclusion": "FAILURE"}, "unreadable"),
+    ("name-and-result", {"name": "build", "conclusion": "FAILURE"}, "unreadable"),
+    ("different-kind", {"kind": "other"}, "green"),
+    ("different-id", {"id": 20}, "green"),
+    ("older-red", {"id": 20}, "green"),
+    ("newer-red", {"id": 20, "conclusion": "FAILURE"}, "red"),
+])
+def test_record_identity_relationships(kind, case, second, expected):
+    first = {**check(id=10), "kind": kind}
+    if case == "different-status":
+        first.update(status="IN_PROGRESS", conclusion="")
+    next_row = {**first, **second}
+    if case == "different-kind":
+        next_row["kind"] = "status" if kind == "check_run" else "check_run"
+        next_row["name"] = "build"
+    if case == "older-red":
+        first["conclusion"] = "FAILURE"
+    rows = [first, next_row]
+    if case == "newer-red":
+        rows.reverse()
+    state, _details = gate.check_state(rows)
+    assert state == expected
+    result = reasons(pr(rows))
+    if expected == "green":
+        assert result == []
+    else:
+        assert any(reason.startswith(f"checks {expected}") for reason in result)
+
+
+def test_same_id_different_name_and_result_refuses():
+    rows = [
+        {**check(id=10, conclusion="FAILURE"), "name": "unit"},
+        {**check(id=10), "name": "build"},
+        {**check(id=20), "name": "unit"},
+    ]
+    state, details = gate.check_state(rows)
+    assert state == "unreadable"
+    assert details == ["check build has conflicting content for the same record"]
+    assert any(reason.startswith("checks unreadable") for reason in reasons(pr(rows)))
+
+
+def test_same_check_run_id_with_two_successful_names_refuses():
+    rows = [{**check(id=10), "name": "unit", "kind": "check_run"},
+            {**check(id=10), "name": "build", "kind": "check_run"}]
+    assert gate.check_state(rows)[0] == "unreadable"
+    assert any(reason.startswith("checks unreadable") for reason in reasons(pr(rows)))
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("ids", [[10, 10, 20], [10, 20, 10], [20, 10, 10]])
+def test_conflicting_name_before_or_after_newer_record_refuses(kind, ids):
+    rows = [{**check(id=record_id), "kind": kind} for record_id in ids]
+    duplicate_positions = [index for index, row in enumerate(rows) if row["id"] == 10]
+    rows[duplicate_positions[1]]["name"] = "build"
+    assert gate.check_state(rows)[0] == "unreadable"
+    assert any(reason.startswith("checks unreadable") for reason in reasons(pr(rows)))
+
+
 @pytest.mark.parametrize("field,bad", [
     ("headRefOid", "missing"), ("headRefOid", None), ("headRefOid", 42),
     ("statusCheckRollup", "missing"), ("statusCheckRollup", None),
