@@ -49,8 +49,12 @@ Before writing or linking a participant, apply the **CONTACT-LINK CHECK** in
 Only a participant who passes is LINKED. Otherwise create no contact, no
 participant edge or sidecar contact reference, and use only a role label in the
 report, stored entities, filenames, tasks, website proposals, aggregate output,
-and reply. An objection stops further enrichment. A failed or unavailable check
-fails closed. Never read or copy a calendar event title.
+and reply. An objection stops further enrichment. A complete check with a
+negative result is not linked. If the exact-identifier lookup fails or returns
+an unreadable or partial record, report `UNVERIFIED`, not `no recorded
+relationship`, and use this complete line in the report and reply:
+`Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
+Never read or copy a calendar event title.
 
 For participant speech, verbatim quotes are allowed only for LINKED participants.
 For every other participant, store and display a labeled `paraphrase: ...`
@@ -104,7 +108,7 @@ These files are consulted only to ground the "Proposed website changes" section 
 ## Step 2: Resolve the source + extract verbatim quotes
 
 1. Resolve per input mode above and capture the raw content.
-2. Resolve a participant by exact identifier and apply the CONTACT-LINK CHECK before retaining their name or `entity_id`. If it fails, retain only a role label; do not create a contact in Step 5.
+2. Resolve a participant by exact identifier and apply the CONTACT-LINK CHECK before retaining their name or `entity_id`. If a complete check finds the participant ineligible, retain only a role label; do not create a contact in Step 5. If lookup fails or the record is unreadable or partial, mark `UNVERIFIED` and carry the id and retry action in the report and reply.
 3. Identify any pre-existing `product_feedback` or `conversation` entity for this item via `retrieve_entity_by_identifier` / `retrieve_entities`. Reuse if present.
 4. Pull verbatim quotes only from LINKED participants; otherwise use labeled paraphrases. Never paraphrase into quote syntax.
 
@@ -182,6 +186,7 @@ Template:
 **Input mode:** text | file | URL | entity
 **Analyst turn:** <conversation_id>:<turn_id>
 **Related entities:** contact=<id only if LINKED>, product_feedback=<id>, conversation=<id>
+**Contact-link status:** LINKED | not linked: <no exact identifier | no recorded relationship | objection recorded> | UNVERIFIED
 
 ## Summary
 
@@ -190,6 +195,7 @@ Template:
 ## Contact + ICP fit
 
 - Contact: name only if LINKED; otherwise role label, channel.
+- Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link. (Only when lookup fails or returns an unreadable or partial record.)
 - Mapped against `docs/icp/primary_icp.md` archetype and tier.
 - If outside the primary ICP archetype, state that up front — positioning resonance and solution efficacy below are weighted accordingly.
 
@@ -316,7 +322,7 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
 2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`.
 3. `feedback_analysis` (or the reused type from the entity-type check) with these fields — axes not covered are empty arrays, not omitted, so cross-item queries are reliable:
    - `title`
-   - `contact_name`
+   - `contact_name` (name only when LINKED; otherwise role label)
    - `source_type` (text | file | url | entity)
    - `source_reference` (path, URL, or entity_id)
    - `report_path` (absolute path of the written markdown file)
@@ -362,7 +368,7 @@ Batch in the same `store_structured` call via `relationships` when possible:
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
 - `REFERS_TO`: `feedback_analysis` → `product_feedback`.
-- `REFERS_TO`: `feedback_analysis` → `contact`.
+- `REFERS_TO`: `feedback_analysis` → `contact` (only when the CONTACT-LINK CHECK passed; omit for ineligible or UNVERIFIED participants).
 - `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation).
 - `EMBEDS`: `agent_message` → file asset returned by the unstructured path (call `create_relationship` after the combined store, using `unstructured.asset_entity_id`).
 
@@ -380,6 +386,7 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 Reply with:
 - One-line headline (strongest signal in this feedback).
 - Top 3 follow-up actions; link to the contact only when the CONTACT-LINK CHECK passed.
+- Contact-link status by role label. For an unavailable, unreadable or partial lookup, include the complete recovery line: `Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
 - Absolute report path.
 - Any proposed ICP or positioning doc edits.
 - Memetic shortlist: up to 3 phrases/frames, quoted only for LINKED participants, + the single surface to ship each on next (empty list if the source yielded no memetic signal).

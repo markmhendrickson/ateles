@@ -222,15 +222,44 @@ def test_analyze_meeting_person_data_fail_closed_contract():
     assert 'do not link it, do not edit or delete it, leave `calendar_event_entity_id` null' in checks
     assert 'eligibility UNVERIFIED' in checks
     assert 'retry the read' in checks
-    assert 'until then no attendee is linked and nothing is stored' in checks
+    calendar_read = ('Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; '
+                     'retry the read; no attendee or calendar-event data from that match '
+                     'is stored or linked by this run; the meeting analysis is stored '
+                     'without the calendar link.')
+    ineligible_attendee = ('Calendar event not linked: stored attendee ineligible; '
+                           'eligibility for reuse UNVERIFIED; event id <entity_id>; '
+                           'retry the eligibility check after reviewing the stored attendee '
+                           'record; no attendee or calendar-event data from that match is '
+                           'stored or linked by this run; the meeting analysis is stored '
+                           'without the calendar link.')
+    contact_unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
+                          'if known, otherwise source reference>; retry the exact-identifier '
+                          'lookup and relationship/objection read; no contact is created '
+                          'or linked; the meeting analysis is stored with a role label '
+                          'and without a contact link.')
+    attendee_unverified = ('Attendee eligibility UNVERIFIED: event id '
+                           '<calendar_event_id or entity_id>; retry the exact-identifier '
+                           'lookup and relationship/objection read; no data for the affected '
+                           'attendee is stored or linked by this run; the meeting analysis '
+                           'is stored without that attendee.')
+    calendar_lookup_unverified = ('Calendar lookup UNVERIFIED: source id <ref>; retry the '
+                                  'calendar search; no attendee or calendar-event data from '
+                                  'that lookup is stored or linked by this run; the meeting '
+                                  'analysis is stored without a calendar link.')
+    for sentence in (calendar_read, ineligible_attendee, contact_unverified):
+        assert sentence in checks
+        assert sentence in report
+        assert sentence in reply
+    for sentence in (attendee_unverified, calendar_lookup_unverified):
+        assert sentence in report
+        assert sentence in reply
     assert 'stored attendee data predates the checks' not in skill
     for reason in ('no recorded relationship', 'objection on record',
                    'missing identifier', 'check could not complete'):
         assert reason in checks
         assert reason in report
         assert reason in reply
-    assert 'Calendar read failed: eligibility UNVERIFIED' in report
-    assert 'Calendar read failed: eligibility UNVERIFIED' in reply
+    assert 'no exact identifier | no recorded relationship | objection recorded | UNVERIFIED' in report
 
 
 def test_analyze_meeting_derived_output_contract():
@@ -242,6 +271,11 @@ def test_analyze_meeting_derived_output_contract():
     assert 'matched @ <start_time>' in report
     assert 'calendar title' not in report.lower()
     assert 'calendar_event_entity_id' in store
+    assert ('`person_data_checks` (object: `attendees_stored`, '
+            '`attendees_not_stored`, `participants_linked`, '
+            '`participants_not_linked` as counts') in store
+    assert ('`not_linked` as array of `{ label, reason }` with role labels only; '
+            'use `UNVERIFIED` for an unavailable, unreadable or incomplete lookup') in store
     assert 'no title' in store
     assert '`decisions` (array of `{ what, who }` — paraphrase' in store
     assert '`recap_message` per LINKED participant' in store
@@ -257,7 +291,15 @@ def test_analyze_neotoma_feedback_unlinked_output_contract():
     assert 'CONTACT-LINK CHECK' in participant
     assert 'participant edge or sidecar contact reference' in participant
     assert 'use only a role label' in participant
-    assert 'A failed or unavailable check\nfails closed' in participant
+    unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
+                  'if known, otherwise source reference>; retry the exact-identifier '
+                  'lookup and relationship/objection read; no contact is created '
+                  'or linked; the feedback analysis is stored with a role label '
+                  'and without a contact link.')
+    report = skill.split('Template:', 1)[1].split('## Step 5:', 1)[0]
+    reply = skill.split('## Step 7: Surface to the user', 1)[1]
+    for section in (participant, report, reply):
+        assert unverified in section
     assert 'labeled `paraphrase: ...`' in participant
     assert 'attributed to the role label' in participant
     assert 'without quote marks or identifying details' in participant
