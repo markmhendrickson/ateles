@@ -1350,7 +1350,21 @@ def _guard_patched(monkeypatch, transform):
 def test_merge_keeps_every_word_of_a_normal_call():
     events = _guard_events(("yes", 0), ("yes", 0), ("hello", 1), ("world", 1), ("yes", 1))
     text = ta._merge_word_events_by_utterance(events, {0: "System", 1: "Mic"})
-    assert text.count("yes") == 3 and "hello world" in text
+    assert text == "[System]\nyes yes\n\n[Mic]\nhello world yes"
+
+
+def test_merge_without_usable_words_falls_back():
+    events = [
+        {"start": 0.0, "end": 0.2, "group": 0, "text": "  "},
+        {"start": 1.0, "end": 1.2, "group": None, "text": "unassigned"},
+    ]
+    assert ta._merge_word_events_by_utterance(events) is None
+
+
+def test_merge_accepts_words_arriving_out_of_start_order():
+    events = _guard_events(("second", 0), ("first", 0))
+    events[0]["start"], events[1]["start"] = events[1]["start"], events[0]["start"]
+    assert ta._merge_word_events_by_utterance(events) == "[0]\nfirst second"
 
 
 def test_merge_keeps_every_word_of_a_diarized_call():
@@ -1374,6 +1388,39 @@ def test_merge_refuses_one_repeated_word_lost(monkeypatch):
     _guard_patched(monkeypatch, drop_one_yes)
     with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
         ta._merge_word_events_by_utterance(_guard_events(("yes", 0), ("yes", 0)), {0: "System", 1: "Mic"})
+
+
+def test_merge_refuses_lost_word_offset_by_identical_duplicate(monkeypatch):
+    def lose_and_duplicate(utterances):
+        utterances[0]["text"] = "yes yes other"
+        return utterances
+
+    _guard_patched(monkeypatch, lose_and_duplicate)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("yes", 0), ("other", 0), ("yes", 0)))
+
+
+def test_merge_refuses_identical_words_exchanged_between_channels(monkeypatch):
+    def exchange_words(utterances):
+        for utterance in utterances:
+            utterance["text"] = "other yes" if utterance["group"] == 0 else "yes later"
+        return utterances
+
+    _guard_patched(monkeypatch, exchange_words)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(
+            _guard_events(("yes", 0), ("other", 0), ("later", 1), ("yes", 1))
+        )
+
+
+def test_merge_refuses_different_words_swapped_in_one_channel(monkeypatch):
+    def swap_words(utterances):
+        utterances[0]["text"] = "second first"
+        return utterances
+
+    _guard_patched(monkeypatch, swap_words)
+    with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        ta._merge_word_events_by_utterance(_guard_events(("first", 0), ("second", 0)))
 
 
 def test_merge_refuses_a_duplicated_word(monkeypatch):
@@ -1419,7 +1466,7 @@ def test_merge_refuses_words_moved_to_the_other_channel(monkeypatch):
 
 
 @pytest.mark.parametrize("route", ["multichannel", "diarized_mono", "split_multichannel"])
-def test_lossy_merge_from_cli_never_stores(tmp_path, monkeypatch, route):
+def test_lossy_merge_from_cli_never_stores(tmp_path, monkeypatch, capsys, route):
     audio = _write_audio(tmp_path / "synthetic.wav")
     monkeypatch.setattr(sys, "argv", ["transcribe_audio.py", str(audio), "--backend", "elevenlabs"])
     monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-key")
@@ -1455,7 +1502,13 @@ def test_lossy_merge_from_cli_never_stores(tmp_path, monkeypatch, route):
     with patch.object(ta, "save_transcription") as store, patch.object(
         ta, "_write_pending_store"
     ) as pending:
-        with pytest.raises(ta.IncompleteTranscriptionResult, match="word count"):
+        with pytest.raises(SystemExit) as exit_info:
             ta.main()
+    assert exit_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "ERR_INCOMPLETE_TRANSCRIPTION_RESULT: merged word count mismatch by channel" in stderr
+    assert "remote" not in stderr
+    assert "micword" not in stderr
     store.assert_not_called()
     pending.assert_not_called()
+    assert {path.name for path in tmp_path.iterdir() if path.is_file()} == {audio.name}

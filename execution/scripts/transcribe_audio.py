@@ -38,7 +38,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -688,11 +687,18 @@ def _merge_word_events_by_utterance(
         if str(e.get("text", "")).strip() and e.get("group") is not None
     ]
     if not words:
+        # No usable word can be lost here; the caller retains its fallback.
         return None
 
     merged = group_utterances(words, gap=_utterance_gap_seconds(), stitch=_utterance_stitch_seconds())
-    words_in = Counter((e["group"], token) for e in words for token in e["text"].split())
-    words_out = Counter((u["group"], token) for u in merged for token in u["text"].split())
+    words_in: dict = {}
+    # group_utterances sorts each group's input by start; Python's stable sort
+    # also preserves the original order of words with equal start times.
+    for event in sorted(words, key=lambda item: item["start"]):
+        words_in.setdefault(event["group"], []).extend(event["text"].split())
+    words_out: dict = {}
+    for utterance in merged:
+        words_out.setdefault(utterance["group"], []).extend(utterance["text"].split())
     if words_in != words_out:
         raise IncompleteTranscriptionResult("ERR_INCOMPLETE_TRANSCRIPTION_RESULT: merged word count mismatch by channel")
 
