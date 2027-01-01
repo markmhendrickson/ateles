@@ -4832,8 +4832,10 @@ class FlyExecutor:
                             _render_wall(self._clock() + 300),
                         ) from None
                     remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        self._refuse_login_read_deadline(machine_id, job)
                     await self._sleep(min(LOGIN_READ_BACKOFF_SECONDS[attempt],
-                                          max(0, remaining)))
+                                          remaining))
                     continue
                 return record
         finally:
@@ -4853,7 +4855,13 @@ class FlyExecutor:
             if mid == machine_id:
                 record = machine
             else:
-                record = await self._read_login_machine(mid, job, deadline)
+                try:
+                    record = await self._read_login_machine(mid, job, deadline)
+                except (FlyApiError, httpx.HTTPError) as exc:
+                    raise FlyRefusal(
+                        f"configured login machine {mid} could not be read "
+                        f"({type(exc).__name__}); nothing was launched", "",
+                    ) from None
             for volume in _login_machine_volumes(mid, record):
                 if volume in owner:
                     raise FlyRefusal(
