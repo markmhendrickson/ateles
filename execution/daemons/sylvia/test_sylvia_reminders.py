@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import runpy
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -16,6 +17,7 @@ from lib.daemon_runtime import checkout_identity  # noqa: E402
 from lib.recurring_tasks import IncompleteRead, recurring_tasks  # noqa: E402
 
 TODAY = date.today()
+SENDER = sylvia._telegram_send  # the real one; most tests replace it
 
 
 def _task(task, status="pending", days=1, **fields):
@@ -57,6 +59,7 @@ def run(monkeypatch, tmp_path):
     monkeypatch.setattr(sylvia.subprocess, "run", no_program)
     monkeypatch.setattr(sylvia.neotoma_io, "request", neotoma)
     monkeypatch.setattr(sylvia, "_telegram_send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(sylvia, "SEND_REMINDERS", True)
     monkeypatch.setattr(sylvia, "_notify", lambda message, priority: notices.append((priority, message)))
     monkeypatch.setattr(sylvia, "STATE_FILE", tmp_path / "last_run")
     monkeypatch.setattr(checkout_identity, "enforce_deploy_checkout", lambda *_a, **_k: None)
@@ -160,39 +163,91 @@ def test_failed_send_does_not_consume_daily_run(run, monkeypatch, failure):
     assert len(sent) == 2 and "open due tomorrow" in sent[1] and sylvia._already_ran_today()
 
 
+@pytest.mark.parametrize("value, sends", [("1", True), (None, False), ("", False), ("0", False), ("true", False), ("1 ", False), ("11", False)])
+def test_it_sends_only_when_the_setting_is_exactly_1(monkeypatch, value, sends):
+    (monkeypatch.delenv("SYLVIA_SEND_REMINDERS", raising=False) if value is None else monkeypatch.setenv("SYLVIA_SEND_REMINDERS", value))
+    monkeypatch.setattr(Path, "exists", lambda self: False)  # no settings file of this machine
+    assert runpy.run_path(sylvia.__file__, run_name="sylvia_again")["SEND_REMINDERS"] is sends
+
+
+@pytest.fixture
+def switched_off(run, monkeypatch):
+    """The whole daemon with its own sender, switched off. A program that is started fails the test."""
+    monkeypatch.setattr(sylvia, "_telegram_send", SENDER)
+    monkeypatch.setattr(sylvia, "SEND_REMINDERS", False)
+    monkeypatch.setattr(sylvia.shutil, "which", lambda name: name)
+    lines = []
+    for level in ("info", "warning", "exception"):
+        monkeypatch.setattr(sylvia.log, level, lines.append)
+    return lines
+
+
+def test_switched_off_it_counts_what_is_due_and_sends_nothing(run, switched_off, monkeypatch):
+    neotoma, sent = run
+    assert sylvia.run() == 0
+    assert sent == [] and "1 reminder(s) due, none sent: SYLVIA_SEND_REMINDERS is not 1" in switched_off
+    assert not any("open" in line for line in switched_off), "a title is in the log"
+    assert not sylvia._already_ran_today()
+    monkeypatch.setattr(sylvia, "SEND_REMINDERS", True)
+    monkeypatch.setattr(sylvia, "_telegram_send", lambda text: sent.append(text) or True)
+    assert sylvia.run() == 0
+    assert len(sent) == 1 and sylvia._already_ran_today()
+
+
+def test_switched_off_with_nothing_due_is_a_finished_day(run, switched_off):
+    run[0].tasks = []
+    assert sylvia.run() == 0 and sylvia._already_ran_today()
+    assert SENDER("text") is False and not any("none sent" in line for line in switched_off)
+
+
+def test_switched_off_a_failed_read_still_fails_and_sends_no_alert(run, switched_off):
+    neotoma, sent = run
+    neotoma.answer = lambda: {"entities": [{}], "total": 1}
+    assert sylvia.run() == 1
+    assert sent == [] and "Nothing sent to Telegram: SYLVIA_SEND_REMINDERS is not 1" in switched_off
+    assert [priority for priority, _ in neotoma.notices] == ["info", "blocker"]
+
+
 TEXT = "📌 call_back *the plumber due tomorrow"
 
 
-@pytest.mark.parametrize("found, results, used, sent", [
-    (["node", "telegram-send"], {"node": 0}, ["node"], True),
-    (["node", "telegram-send"], {"node": 1, "telegram-send": 0}, ["node", "telegram-send"], True),
-    (["node", "telegram-send"], {"node": sylvia.subprocess.TimeoutExpired(TEXT, 15), "telegram-send": 0}, ["node", "telegram-send"], True),
-    (["node", "telegram-send"], {"node": 1, "telegram-send": OSError(TEXT)}, ["node", "telegram-send"], False),
-    (["node"], {"node": 1}, ["node"], False), (["telegram-send"], {"telegram-send": 0}, ["telegram-send"], True), ([], {}, [], False),
+BOTH, SETTINGS = ["node", "telegram-send"], ("token", "chat")
+
+
+@pytest.mark.parametrize("found, settings, result, used, sent", [
+    (BOTH, SETTINGS, 0, "node", True), (["node"], SETTINGS, 0, "node", True), (["telegram-send"], SETTINGS, 0, "telegram-send", True),
+    *((BOTH, lacking, 0, "telegram-send", True) for lacking in (("", ""), ("token", ""), ("", "chat"))),
+    # A program that failed can have sent it, so there is no second one.
+    *((BOTH, settings, bad, used, False) for settings, used in ((SETTINGS, "node"), (("", ""), "telegram-send"))
+      for bad in (1, sylvia.subprocess.TimeoutExpired(TEXT, 15), OSError(TEXT))),
+    (["node"], ("", ""), 0, None, False), ([], SETTINGS, 0, None, False),
 ])
-def test_a_message_counts_as_sent_only_when_a_program_says_so(monkeypatch, found, results, used, sent):
+def test_a_message_goes_out_once_and_counts_only_when_the_program_says_so(monkeypatch, found, settings, result, used, sent):
     started, lines = [], []
 
     def program(command, **_options):
         started.append(command)
-        result = results[command[0]]
         if isinstance(result, Exception):
             raise result
         return sylvia.subprocess.CompletedProcess(command, result)
 
+    monkeypatch.setattr(sylvia, "SEND_REMINDERS", True)
+    monkeypatch.setattr(sylvia, "TELEGRAM_BOT_TOKEN", settings[0])
+    monkeypatch.setattr(sylvia, "TELEGRAM_CHAT_ID", settings[1])
     monkeypatch.setattr(sylvia.shutil, "which", lambda name: name if name in found else None)
     monkeypatch.setattr(sylvia.subprocess, "run", program)
     monkeypatch.setattr(sylvia.log, "warning", lines.append)
     assert sylvia._telegram_send(TEXT) is sent
-    assert [command[0] for command in started] == used
+    assert [command[0] for command in started] == ([used] if used else [])
     assert all(TEXT in command and ("--plain" in command) == (command[0] == "node") for command in started)
-    assert len(lines) == len(used) - sent and not any(TEXT in line for line in lines)
+    assert len(lines) == (not sent) and not any(TEXT in line for line in lines)
 
 
 @pytest.mark.parametrize("topic, words", [("", []), ("12", ["--topic", "12"])])
 def test_a_topic_goes_to_the_sender_under_the_name_it_knows(monkeypatch, topic, words):
     started = []
-    monkeypatch.setattr(sylvia, "TELEGRAM_TOPIC_SYLVIA", topic)
+    for name, value in (("SEND_REMINDERS", True), ("TELEGRAM_BOT_TOKEN", "token"), ("TELEGRAM_CHAT_ID", "chat"), ("TELEGRAM_TOPIC_SYLVIA", topic)):
+        monkeypatch.setattr(sylvia, name, value)
     monkeypatch.setattr(sylvia.shutil, "which", lambda name: name if name == "node" else None)
     monkeypatch.setattr(sylvia.subprocess, "run", lambda command, **_options: started.append(command) or sylvia.subprocess.CompletedProcess(command, 0))
     assert sylvia._telegram_send("text")

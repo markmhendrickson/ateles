@@ -5,6 +5,8 @@ Named after Sylvia (warblers) — tireless, methodical, foraging daily without m
 
 Runs once daily via launchd StartCalendarInterval. It reads the tasks that carry
 a `recurrence` rule and reminds the operator of those of theirs that are due soon.
+It sends nothing unless SYLVIA_SEND_REMINDERS is 1: a reminder holds task titles,
+and the operator decides whether they may go out.
 
 It writes nothing: not to Neotoma, not to a calendar. A finished recurring task
 stays finished. The next one is a new task, made when the current one is
@@ -82,6 +84,9 @@ TELEGRAM_TOPIC_SYLVIA = os.environ.get("TELEGRAM_TOPIC_SYLVIA", "") or os.enviro
     "TELEGRAM_TOPIC_TASKS", ""
 )
 
+# Off unless it is exactly 1. Off means that nothing goes to Telegram, a failure alert included.
+SEND_REMINDERS = os.environ.get("SYLVIA_SEND_REMINDERS", "") == "1"
+
 # How many days ahead to check for upcoming due dates when sending reminders.
 REMINDER_LOOKAHEAD_DAYS = int(os.environ.get("SYLVIA_REMINDER_LOOKAHEAD_DAYS", "2"))
 
@@ -122,26 +127,32 @@ def _telegram_send(text: str) -> bool:
 
     As plain text: a title can hold signs that Telegram would take for markup,
     and it refuses a message whose markup does not add up.
+
+    With one program and one try: a program that fails or runs out of time can
+    have sent the message already, and a second one would send it again.
     """
-    commands = []
+    if not SEND_REMINDERS:
+        log.info("Nothing sent to Telegram: SYLVIA_SEND_REMINDERS is not 1")
+        return False
     node = shutil.which("node")
     send_script = PROJECT_ROOT / "execution" / "lib" / "telegram" / "send.mjs"
-    if node and send_script.exists():
-        topic = ["--topic", TELEGRAM_TOPIC_SYLVIA] if TELEGRAM_TOPIC_SYLVIA else []
-        commands.append([node, str(send_script), "--plain", "--text", text, *topic])
     telegram_cmd = shutil.which("telegram-send")
-    if telegram_cmd:
-        commands.append([telegram_cmd, text])
+    if node and send_script.exists() and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        topic = ["--topic", TELEGRAM_TOPIC_SYLVIA] if TELEGRAM_TOPIC_SYLVIA else []
+        command = [node, str(send_script), "--plain", "--text", text, *topic]
+    elif telegram_cmd:
+        command = [telegram_cmd, text]
+    else:
+        log.warning("No program is set up to send Telegram messages")
+        return False
 
-    for command in commands:
-        try:
-            code = subprocess.run(command, timeout=15, capture_output=True, env=os.environ).returncode
-        except (OSError, subprocess.SubprocessError) as exc:
-            code = type(exc).__name__  # its text would hold the whole message
-        if code == 0:
-            return True
-        log.warning(f"Telegram message not sent by {Path(command[0]).name}: {code}")
-    return False
+    try:
+        code = subprocess.run(command, timeout=15, capture_output=True, env=os.environ).returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        code = type(exc).__name__  # its text would hold the whole message
+    if code != 0:
+        log.warning(f"Telegram message not confirmed by {Path(command[0]).name}: {code}")
+    return code == 0
 
 
 # ---------------------------------------------------------------------------
@@ -187,12 +198,16 @@ def main() -> None:
     tasks = recurring_tasks(neotoma_io.request)
     log.info(f"Neotoma: {len(tasks)} tasks with recurrence")
     reminders = collect_reminders(tasks)
+    if reminders and not SEND_REMINDERS:
+        # The day does not count as done, so a start after switching it on still reminds.
+        log.info(f"{len(reminders)} reminder(s) due, none sent: SYLVIA_SEND_REMINDERS is not 1")
+        return
     if reminders:
         msg = "\n".join(
             ["🗓️ Sylvia — upcoming tasks requiring your attention:", ""] + reminders
         )
         if not _telegram_send(msg):
-            raise RuntimeError(f"{len(reminders)} reminder(s) could not be sent")
+            raise RuntimeError(f"{len(reminders)} reminder(s) not confirmed as sent")
         log.info(f"Sent {len(reminders)} reminder(s) via Telegram")
     else:
         log.info("No human-audience reminders to send today")
