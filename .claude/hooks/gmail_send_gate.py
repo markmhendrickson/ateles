@@ -51,56 +51,43 @@ the session, which is the "approval carries forward" failure this gate exists to
 close. Approval is per message, so the override is re-typed per command, and it
 covers one gated call: the one its own command makes.
 
-The gate checks the command line only. It does not read the files a command runs.
+For an approved command this hook opens the session's one approval (lib/gmail_approval.py),
+which the launcher in front of gws asks for; gmail_pass_cleanup.py closes it when the command
+ends. So that it ends there, three things are refused: two approvals in one command, an
+approved command in the background, and an approval while another is open or while the
+override is set for the whole session.
+
+The gate checks the command line only. It does not read the files a command runs; the
+launcher checks the calls themselves.
 
 Fail-open: any error or unparseable input → exit 0 (never block a session on our
-own bug).
+own bug). One exception: while the list of gated calls cannot be loaded, commands that
+name gws and gmail, or the override, are refused.
 """
 import json
+import os
 import re
+import shlex
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+try:
+    from gmail_approval import ANY_ACTION, ApprovalOpen, open_approval  # noqa: E402
+    from gmail_calls import GATED_CALLS  # noqa: E402
+    BROKEN = None
+except Exception as exc:  # noqa: BLE001 — without the list no call can be told apart
+    GATED_CALLS, BROKEN = (), exc
+
 OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
-# The words of each gated call, in order, with anything between them. They are searched
-# one after the other in a whitespace-normalized segment: one pattern joined with `.*`
-# takes minutes on a long command that repeats the first words.
-GATED_CALLS = [
-    (
-        ("gws", "gmail", "users", "drafts", "update"),
-        "drafts update",
-        "`drafts update` can CONSUME the draft and send it — this is the call that "
-        "delivered an unapproved reply on 2026-07-31. Operator ruling 2026-09-25: "
-        "updating a staged draft in place (same id) is allowed once the operator has "
-        "approved THIS message — re-run with the override prefixed inline, exactly as "
-        "below. An exported/ambient override does not count.",
-    ),
-    (
-        ("gws", "gmail", "users", "drafts", "send"),
-        "drafts send",
-        "This delivers the draft.",
-    ),
-    (
-        ("gws", "gmail", "users", "drafts", "delete"),
-        "drafts delete",
-        "The draft does not go to the trash and cannot be restored.",
-    ),
-    (
-        ("gws", "gmail", "users", "messages", "send"),
-        "messages send",
-        "This delivers a message.",
-    ),
-    (
-        ("gws", "gmail", "+"),
-        "gmail helper send",
-        "The `+send`/`+reply`/`+reply-all`/`+forward` helpers deliver mail.",
-    ),
-]
-
+# The words of each gated call stand in lib/gmail_calls.py, in order, with anything between them.
+# They are searched one after the other in a whitespace-normalized segment: one pattern joined
+# with `.*` takes minutes on a long command that repeats the first words.
 WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
 WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
 
@@ -261,6 +248,97 @@ def find_sending_call(command: str):
     return None
 
 
+OVERRIDE = f"{OVERRIDE_ENV}=1"
+PUNCTUATION = "();<>|&\n"
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
+# What may stand before the override where a command starts.
+BEFORE = re.compile(r"env|time|then|else|do|!|\{|[A-Za-z_]\w*=.*", re.DOTALL)
+BACKGROUND = re.compile(r"(?<![&|<>])&(?![&>])")
+
+
+def _without_heredocs(command: str) -> str:
+    """The command without the texts it hands over as heredocs, or as it is if one has no end."""
+    kept, end = [], None
+    for line in command.split("\n"):
+        if end is not None:
+            end = None if line.strip() == end else end
+            continue
+        kept.append(line)
+        found = HEREDOC.search(line)
+        end = found[2] if found else None
+    return command if end is not None else "\n".join(kept)
+
+
+def _tokens(command: str) -> list:
+    """The command's words without their quotes, and the punctuation between them.
+
+    Quotes that do not pair up, as with an apostrophe in a comment, count as no quotes: more is refused then.
+    """
+    text = _without_heredocs(_join_line_continuations(command))
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCTUATION)
+    lexer.whitespace, lexer.commenters, lexer.whitespace_split = " \t\r", "", True
+    try:
+        return list(lexer)
+    except ValueError:
+        return re.findall(rf"[{PUNCTUATION}]+|[^\s{PUNCTUATION}]+", text)
+
+
+def _approved_part(tokens: list):
+    """The words of the first part that starts with the override, or None."""
+    part = []
+    for token in [*tokens, "\n"]:
+        if set(token) <= set(PUNCTUATION) and not {"<", ">"} & set(token):  # a redirection ends no command
+            start = next((at for at, word in enumerate(part) if not BEFORE.fullmatch(word)), len(part))
+            if OVERRIDE in part[:start]:
+                return part
+            part = []
+        else:
+            part.append(token)
+    return None
+
+
+def note(text: str) -> int:
+    """Let the command run, and tell the session what to expect."""
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    return 0
+
+
+def open_for(payload: dict, command: str) -> int:
+    """Open the one approval of this session if this command starts with the override, or refuse with advice."""
+    if OVERRIDE not in command:
+        return 0
+    tokens = _tokens(command)
+    part = _approved_part(tokens)
+    if part is None:
+        return note(f"No approval was opened: {OVERRIDE} does not stand at the start of a command here. If this command makes a Gmail call "
+                    f"that needs an approval, the call is refused; then put {OVERRIDE} in front of the command that makes it.")
+    if _without_heredocs(command).count(f"{OVERRIDE_ENV}=") > 1:
+        return deny("Refused: two approvals in one command. Run each approved call as a command of its own. "
+                    f"If a text in the command names {OVERRIDE_ENV}=, put that text into a file.")
+    if (payload.get("tool_input") or {}).get("run_in_background") or any(
+            set(token) <= set(PUNCTUATION) and BACKGROUND.search(token) for token in tokens):
+        return deny("Refused: an approval ends with its command, so an approved command does not run in the background and starts nothing there. "
+                    "Run it in the foreground, without `&`. If the `&` belongs to a text, put that text into a file.")
+    if OVERRIDE_ENV in os.environ:
+        return deny(f"Refused: {OVERRIDE_ENV} is set for this whole session, so an approval would not end with its command. "
+                    "Remove it where it is set (the shell profile or the settings), then start a new session.")
+    text = " ".join(" ".join(part).split())
+    shown = [label for words, label, _ in GATED_CALLS if _end(text, words)]
+    try:
+        open_approval(payload.get("session_id"), payload.get("tool_use_id"), shown or [ANY_ACTION])
+    except ApprovalOpen as exc:
+        until = time.strftime("%H:%M", time.localtime(exc.ends_at + 60))  # the next full minute
+        close = f"`python3 {shlex.quote(str(Path(__file__).resolve().with_name('gmail_pass_cleanup.py')))} --close`"
+        if exc.damaged:
+            return deny(f"Refused: the approval record of this session is damaged. Run this command again at {until}. "
+                        f"Or, if no approved command of this session is running, close the record with {close} and run this command again.")
+        return deny("Refused: the approval of an earlier command of this session is still open. Run this command again when that one has ended, "
+                    f"or at {until}. If it was refused or cut off, close its approval with {close} and run this command again.")
+    except Exception as exc:  # noqa: BLE001 — the launcher refuses without a record
+        return note(f"This approval could not be recorded ({exc}). Where the Gmail launcher is installed, the call is refused.")
+    return 0
+
+
 def main() -> int:
     payload = read_hook_input()  # shared helper; fail-open to {} on any error
 
@@ -268,8 +346,13 @@ def main() -> int:
         return 0
 
     command = (payload.get("tool_input") or {}).get("command")
-    if not isinstance(command, str) or "gmail" not in command:
+    if not isinstance(command, str) or ("gmail" not in command and OVERRIDE_ENV not in command):
         return 0
+    if BROKEN is not None:
+        if "gws" not in command and OVERRIDE_ENV not in command:
+            return 0
+        return deny(f"Refused: the list of Gmail calls that need an approval cannot be loaded ({BROKEN}), so this command "
+                    "cannot be checked. Repair lib/gmail_calls.py and lib/gmail_approval.py in the checkout of this session.")
 
     # The inline form (ATELES_ALLOW_GMAIL_SEND=1 gws ...) is the ONLY approval
     # path, evaluated per segment inside find_sending_call so it vouches solely
@@ -282,7 +365,7 @@ def main() -> int:
     # must be re-typed per command.
     hit = find_sending_call(command)
     if hit is None:
-        return 0
+        return open_for(payload, command)
 
     label, why = hit
     log(f"blocking {label}")

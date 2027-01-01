@@ -62,6 +62,8 @@ delete a draft. One approval, the prefix `ATELES_ALLOW_GMAIL_SEND=1` typed in
 front of one command, gives the right to one gated call, also when a script
 makes that call. The PreToolUse Bash hook opens the approval; PostToolUse and
 PostToolUseFailure close it when the command ends. Ten minutes is the limit.
+Where a harness runs only the hook before a command, as in the Claude runs that
+a daemon starts, an approval ends after ten minutes or by hand.
 
 A session has one open approval at a time, so no command can use the approval
 of another. The hook refuses a second approval while one is open, two approvals
