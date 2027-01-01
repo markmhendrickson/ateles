@@ -369,7 +369,7 @@ def test_prelaunch_refusal_is_the_only_local_fallback(monkeypatch):
 def test_blocker_refuses_every_launched_status_whatever_the_setting(
     monkeypatch, status, opted_in
 ):
-    """No receipt status is retryable and none lets a new reservation through."""
+    """A launched or unknown receipt never lets a new reservation through."""
     if opted_in:
         monkeypatch.setenv("APIS_FLY_RUNNER_CLASSES", "open_or_merge_pr")
     plan = delivery.FlyDeliveryPlan(REPO, BRANCH, "main", REPO + "#123", 123)

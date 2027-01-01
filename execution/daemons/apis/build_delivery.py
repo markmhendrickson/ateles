@@ -812,7 +812,9 @@ def worktree_instructions(wt: BuildWorktree) -> str:
 # interrupted issue pipeline, the task watchdog) reaches the builder through
 # ``run_fly_delivery``, which refuses while any record exists for the key.
 #
-# Every status that reaches the receipt is terminal, with no exception:
+# A receipt for an exhausted transient login read is ``retry_later``: nothing
+# launched, and the same task may replace it after its wall. Every other status
+# that reaches the receipt is terminal:
 # ``launching``, ``unknown`` and ``unreported`` (the outcome is not known), and
 # every status the runner reports (``opened``, ``updated``, ``no_changes``,
 # ``clone_failed``, ``not_delivered``, ``push_failed``, ``pr_failed``,
@@ -837,7 +839,8 @@ FLY_DELIVERY_BASE_BRANCH = "main"
 FLY_DELIVERY_AUTHOR = ("cicada (ateles swarm)", "cicada@ateles-swarm.invalid")
 # Same ledger and lock as executor admission, accounting, and reaping.
 FLY_DELIVERY_REGISTRY_ENV = "APIS_FLY_LEDGER_FILE"
-# No receipt status is retryable: see the note above (and its one exception).
+# An admission-only login read failure records retry_later with a wall. It is
+# replaceable only by the same task after that wall; other outcomes still hold.
 
 
 @dataclass(frozen=True)
@@ -1132,11 +1135,12 @@ _PARENT_TASK_STATUSES = frozenset({"opened", "updated"})
 # A receipt naming a PR with any other status, or a non-string one, makes that
 # PR's origin unknown in ``fly_delivered_pr``: it is never read as "not Fly".
 _RECOGNIZED_RECEIPT_STATUSES = frozenset({
-    "launching", "unknown", "unreported", "opened", "updated", "no_changes",
+    "launching", "unknown", "unreported", "retry_later", "opened", "updated", "no_changes",
     "clone_failed", "not_delivered", "push_failed", "pr_failed", "no_time"})
-# Statuses of a receipt whose outcome has not settled yet: a delivery's effect
-# (a pushed branch, an opened PR) can come before its receipt records it.
-_UNSETTLED_RECEIPT_STATUSES = frozenset({"launching", "unknown", "unreported"})
+# Statuses that cannot establish an opened PR. For launching/unknown/unreported,
+# a pushed branch or opened PR may precede the receipt. retry_later proves no
+# launch, but its own branch is not evidence that a PR was delivered.
+_UNSETTLED_RECEIPT_STATUSES = frozenset({"launching", "unknown", "unreported", "retry_later"})
 # Statuses whose outcome has settled. A first-delivery receipt on this PR's
 # repository that names the PR or sits on its head branch with any status
 # outside this set (unsettled, unrecognized, empty, missing or non-string)
@@ -1592,7 +1596,8 @@ def fly_delivery_blocker(key: str) -> str:
             + fly_delivery_recovery(key, existing_pr=isinstance(entry.get("existing_pr"), dict)))
 
 
-def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=None) -> str:
+def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=None,
+                                 task_id: str = "") -> str:
     """``fly_delivery_blocker`` for a dispatch entrance, with the one exception
     ``run_fly_delivery`` admits: a further correction of an existing PR whose
     settled receipt passes ``supersedable_correction`` proceeds (an empty
@@ -1603,7 +1608,25 @@ def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=Non
     an association, must be that one qualifying receipt; any other receipt, an
     unknown outcome, or a ledger that cannot be read keeps the refusal."""
     reason = fly_delivery_blocker(key)
-    if not reason or target is None or not receipt_key:
+    if not reason:
+        return reason
+    # A read-only admission failure proved no launch. Keep its receipt during
+    # the wall, then let the same task replace it atomically on its next try.
+    try:
+        receipts = _delivery_ledger().delivery_receipts()
+        found = _stored_receipt(canonical_key(receipt_key or key), receipts)
+        if (found and found[0] == canonical_key(receipt_key or key)
+                and task_id and found[1].get("task_id") == task_id
+                and _retry_receipt_ready(found[1], target=target)):
+            wanted = {canonical_key(key), canonical_key(receipt_key or key)}
+            matches = [stored for stored, entry in receipts.items()
+                       if wanted & {canonical_key(stored),
+                                    *(canonical_key(a) for a in entry.get("associated_keys", []))}]
+            if matches == [found[0]]:
+                return ""
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    if target is None or not receipt_key:
         return reason
     import fly_runner
 
@@ -1644,6 +1667,45 @@ def _reserve_delivery(plan: FlyDeliveryPlan) -> str:
     except fly_runner.FlyLedgerError as exc:
         raise ValueError(str(exc)) from None
     return token if reserved else ""
+
+
+def _retry_receipt_ready(entry: dict, *, target=None) -> bool:
+    """Only a complete, matured no-launch receipt qualifies for replacement."""
+    if entry.get("status") != "retry_later" or not entry.get("task_id"):
+        return False
+    retry_at = entry.get("retry_at")
+    if (not isinstance(retry_at, (int, float)) or isinstance(retry_at, bool)
+            or not math.isfinite(retry_at) or time.time() < retry_at):
+        return False
+    previous = entry.get("existing_pr")
+    if target is None:
+        return previous is None
+    return (isinstance(previous, dict)
+            and previous.get("pr_number") == str(target.number)
+            and previous.get("head_sha") == target.head_sha
+            and previous.get("branch") == target.branch
+            and previous.get("base_branch") == target.base_branch)
+
+
+def _supersede_retry_receipt(plan: FlyDeliveryPlan) -> str | None:
+    """Swap this task's matured no-launch receipt for a fresh reservation."""
+    import fly_runner
+
+    ledger = _delivery_ledger()
+    try:
+        found = _stored_receipt(canonical_key(plan.key), ledger.delivery_receipts())
+        if found is None:
+            return None
+        stored, expected = found
+        if (stored != canonical_key(plan.key) or expected.get("task_id") != plan.task_id
+                or not _retry_receipt_ready(expected, target=plan.target)):
+            return None
+        token = _new_token()
+        won = ledger.supersede_delivery(stored, expected, stored,
+                                        _reservation_entry(plan, token))
+    except fly_runner.FlyLedgerError as exc:
+        raise ValueError(str(exc)) from None
+    return token if won else ""
 
 
 def _task_fields(plan: FlyDeliveryPlan) -> dict:
@@ -1750,7 +1812,9 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
     reason = fly_delivery_blocker(plan.key)
     if reason:
         try:
-            token = _supersede_settled_correction(plan)
+            token = _supersede_retry_receipt(plan)
+            if token is None:
+                token = _supersede_settled_correction(plan)
         except (OSError, ValueError):
             return blocked("the settled correction receipt could not be replaced with certainty; "
                            "not launching. " + reason)
@@ -1781,6 +1845,33 @@ async def run_fly_delivery(plan: FlyDeliveryPlan, launch, blocked):
     launched = bool(result.fly_delivery_status or result.remote_run_id
                     or result.remote_outcome_unknown)
     if not launched:
+        if (getattr(result, "fly_retry_login_read", False)
+                and result.fly_nothing_launched and result.cooled_until and plan.task_id):
+            # The executor proved no machine started. Retain the existing
+            # receipt, marked for this same task's later attempt, until the
+            # wall passes. A failed write/read-back leaves the original
+            # launching receipt in an unknown state and never schedules a run.
+            try:
+                wall = datetime.fromisoformat(result.cooled_until)
+                if wall.tzinfo is None:
+                    raise ValueError("retry wall lacks timezone")
+                retry_at = wall.timestamp() + 60  # minute-rendered wall, never early
+                if not math.isfinite(retry_at):
+                    raise ValueError("retry wall is not finite")
+                saved = _settle_delivery(plan, token, {
+                    "status": "retry_later", "branch": plan.branch, "run_id": "",
+                    "cooled_until": result.cooled_until, "retry_at": retry_at,
+                    "reason": str(result.error),
+                })
+            except (OSError, ValueError):
+                saved = False
+            if not saved:
+                result.fly_delivery_status = "unknown"
+                result.fly_delivery_reason = "login read retry receipt could not be confirmed; hold and reconcile"
+                return result
+            result.fly_delivery_not_launched = True
+            result.fly_delivery_cleanup = "retained"
+            return result
         # Nothing reached Fly: this dispatch's own reservation is removed. Only a
         # release that RETURNS success lets the local path run. A release that
         # raised left the ledger in an unknown state (the removal may have

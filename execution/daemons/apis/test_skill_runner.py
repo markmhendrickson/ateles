@@ -7094,3 +7094,39 @@ def test_queued_skip_from_the_executor_is_reported_and_never_runs_locally(
     assert result.fly_queue_skipped is True and not result.ok
     assert result.cooled_until == "" and not result.fly_claim_failover
     assert spawned == []  # no local fallback
+
+
+def test_login_read_retry_refusal_reaches_dispatcher_with_wall(
+    fly_env, seam, monkeypatch,
+):
+    spawned, fake_exec = seam
+
+    class RefusingExecutor:
+        async def run(self, job):
+            raise fly_runner.FlyRefusal(
+                "configured login machine could not be read", "2027-01-01T00:05+00:00",
+                retry_login_read=True)
+
+    monkeypatch.setattr(fly_runner, "get_executor", lambda: RefusingExecutor())
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = test_fly_runner._once(runner="fly", repository="owner/repo", github_token="")
+    assert not result.ok and result.fly_nothing_launched and result.fly_retry_login_read
+    assert result.cooled_until == "2027-01-01T00:05+00:00"
+    assert spawned == []
+
+
+def test_login_read_retry_wall_ends_provider_loop_without_other_launch(monkeypatch):
+    seen = []
+
+    async def attempt(selected, **kwargs):
+        seen.append(selected)
+        return skill_runner.SkillResult(
+            "cicada", False, None, "", "", provider=selected,
+            cooled_until="2027-01-01T00:05+00:00", fly_nothing_launched=True,
+            fly_retry_login_read=True)
+
+    result = asyncio.run(skill_runner._run_provider_attempts(
+        "cicada", attempt, binaries={"claude": "/x/claude", "codex": "/x/codex"},
+        retry_safe=True))
+    assert seen == ["claude"]
+    assert result.fly_retry_login_read and result.cooled_until == "2027-01-01T00:05+00:00"

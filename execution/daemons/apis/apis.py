@@ -1170,7 +1170,7 @@ async def _spawn_harness_skill(
                 ),
                 receipt_key=(build_delivery.fly_delivery_key(repository, target.number)
                              if target else ""),
-                target=target,
+                target=target, task_id=entity_id,
             )
             if blocker:
                 return SkillResult(skill, False, None, "", "", error=blocker,
@@ -1626,6 +1626,19 @@ def _fly_receipt_names_other_task(snapshot: dict, entity_id: str) -> bool:
 def _watchdog_fly_guard(entity_id: str, snapshot: dict) -> bool:
     """The watchdog's guard: refuse to touch a task whose Fly run is in flight
     or unknown (an unreadable ledger), before any watchdog state write."""
+    # A proved no-launch read refusal is a FAILED task for the watchdog, but
+    # its retained receipt must keep that retry asleep until the wall matures.
+    try:
+        receipts = build_delivery._delivery_ledger().delivery_receipts()
+        key = _fly_receipt_key(snapshot, entity_id)
+        entry = build_delivery._receipt_for(build_delivery.canonical_key(key), receipts) if key else None
+        if (entry is not None and entry.get("status") == "retry_later"
+                and entry.get("task_id") == entity_id):
+            retry_at = entry.get("retry_at")
+            return (not isinstance(retry_at, (int, float)) or isinstance(retry_at, bool)
+                    or not math.isfinite(retry_at) or time.time() < retry_at)
+    except Exception:
+        return True
     return _fly_run_refuses_dispatch(snapshot, entity_id, "watchdog")
 
 

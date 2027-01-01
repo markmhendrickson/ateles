@@ -173,9 +173,10 @@ def _command_too_large(provider: str, size: int) -> "FlyConfigInvalid":
 class FlyRefusal(Exception):
     """A cost or queue cap refused the launch; ``cooled_until`` says when."""
 
-    def __init__(self, reason: str, cooled_until: str):
+    def __init__(self, reason: str, cooled_until: str, *, retry_login_read: bool = False):
         super().__init__(reason)
         self.cooled_until = cooled_until
+        self.retry_login_read = retry_login_read
 
 
 class FlyQueuedSkip(FlyRefusal):
@@ -1428,10 +1429,9 @@ class FlyLedger:
         written; if it raises, nothing changes. An exception raised from the
         write may come after the file was replaced: the outcome is uncertain.
 
-        Called only for a settled existing-PR correction that the new
-        correction was declared against (``build_delivery``'s
-        ``_supersede_settled_correction`` decides that); it is the one path
-        that replaces a receipt without the operator's clear."""
+        Called for a qualified settled existing-PR correction, or for this
+        task's matured retry_later receipt after a proved no-launch read
+        refusal. The caller decides eligibility before this atomic swap."""
         if not isinstance(entry.get("status"), str):
             raise FlyLedgerError("delivery receipt has no status")
         import build_delivery
@@ -4721,12 +4721,12 @@ class FlyExecutor:
                     await self._reconcile_login(login_id, job.run_id)
                     # Cheap pre-check: an incomplete or busy machine is refused
                     # before even a lease is asked for.
-                    pre = await self._read_login_machine(login_id, job)
+                    pre = await self._read_login_machine(login_id, job, deadline)
                     if pre is not None:
                         pre = await self._settle_login_machine(pre)
                     if pre is None:
                         raise FlyApiError(404, f"{job.provider} login machine not found")
-                    await self._refuse_shared_login_volume(login_id, pre)
+                    await self._refuse_shared_login_volume(login_id, pre, deadline)
                     self._refuse_unless_free(pre, job)
                     self._refuse_if_halted(job)
                     nonce, expires = await self._acquire_lease(login_id, job, deadline)
@@ -4772,11 +4772,21 @@ class FlyExecutor:
         )
         return FlyHandle(job, machine_id, instance_id, started, deadline)
 
-    async def _get_login_machine_with_retry(self, machine_id: str) -> dict | None:
+    async def _get_login_machine_with_retry(self, machine_id: str,
+                                            deadline: float | None = None) -> dict | None:
         """Retry only transient transport failures while reading a login machine."""
+        def deferred(error: Exception) -> FlyRefusal:
+            return FlyRefusal(
+                f"configured login machine {machine_id} could not be read "
+                f"({type(error).__name__}); treated as sharing a volume",
+                _render_wall(self._clock() + 300), retry_login_read=True)
+
         for attempt in range(3):
             try:
-                return await self.client.get(machine_id)
+                record = await self.client.get(machine_id)
+                if deadline is not None and self._clock() >= deadline:
+                    raise deferred(TimeoutError())
+                return record
             except FlyPausedError:
                 raise
             except (FlyApiError, httpx.HTTPError) as exc:
@@ -4788,22 +4798,20 @@ class FlyExecutor:
                 )
                 if not transient:
                     raise
-                if attempt == 2:
-                    raise FlyRefusal(
-                        f"configured login machine {machine_id} could not be read "
-                        f"({type(exc).__name__}); treated as sharing a volume",
-                        _render_wall(self._clock() + 300),
-                    ) from None
+                if attempt == 2 or (deadline is not None and
+                                    self._clock() + LOGIN_READ_BACKOFF_SECONDS[attempt] >= deadline):
+                    raise deferred(exc) from None
                 log.warning("[fly] login machine %s read retry attempt=%s error=%s",
                             machine_id, attempt + 2, type(exc).__name__)
                 await self._sleep(LOGIN_READ_BACKOFF_SECONDS[attempt])
         raise AssertionError("login machine read retry bound exhausted")
 
-    async def _read_login_machine(self, machine_id: str, job: FlyJob) -> dict | None:
+    async def _read_login_machine(self, machine_id: str, job: FlyJob,
+                                  deadline: float | None = None) -> dict | None:
         """The login machine for admission. An incomplete answer is never
         availability: it is a retry-later refusal, with nothing written."""
         try:
-            return await self._get_login_machine_with_retry(machine_id)
+            return await self._get_login_machine_with_retry(machine_id, deadline)
         except FlyInvalid as exc:
             raise FlyRefusal(
                 f"{job.provider} login machine is not free (its answer is incomplete: "
@@ -4811,7 +4819,8 @@ class FlyExecutor:
                 _render_wall(self._clock() + 300),
             ) from None
 
-    async def _refuse_shared_login_volume(self, machine_id: str, machine: dict) -> None:
+    async def _refuse_shared_login_volume(self, machine_id: str, machine: dict,
+                                          deadline: float | None = None) -> None:
         """Never admit a job while ANY two configured login machines (of any
         provider, the selected one included or not) mount the same volume.
 
@@ -4826,7 +4835,7 @@ class FlyExecutor:
                 record = machine
             else:
                 try:
-                    record = await self._get_login_machine_with_retry(mid)
+                    record = await self._get_login_machine_with_retry(mid, deadline)
                 except FlyRefusal:
                     raise
                 except FlyPausedError:

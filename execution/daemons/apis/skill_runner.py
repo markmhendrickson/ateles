@@ -2177,6 +2177,9 @@ class SkillResult:
     # Fly refused or failed this attempt with nothing run (an eligibility,
     # cost, queue or claim refusal, or a launch that provably did not start).
     fly_nothing_launched: bool = False
+    # A transient login-machine read exhausted its bounded retry before launch.
+    # The delivery receipt stays until a later attempt can replace it.
+    fly_retry_login_read: bool = False
     fly_queue_skipped: bool = False
     # The host-wide Fly pause (fly_pause) refused this attempt: nothing ran,
     # here or on Fly. A structured signal that ends the whole dispatch BEFORE
@@ -4757,6 +4760,7 @@ async def _run_skill_once(
                         skill, False, None, "", "", error=msg, provider=provider,
                         cooled_until=exc.cooled_until, fly_run_id=_fly_job.run_id,
                         fly_nothing_launched=True,
+                        fly_retry_login_read=exc.retry_login_read,
                         fly_queue_skipped=isinstance(exc, fly_runner.FlyQueuedSkip),
                         # Not for a forced Fly run (a delivery is one).
                         fly_claim_failover=(
@@ -6246,6 +6250,8 @@ async def _run_provider_attempts(
         if result.remote_outcome_unknown:
             return result
         if result.fly_queue_skipped:
+            return result
+        if result.fly_retry_login_read:
             return result
         # The host-wide Fly pause: a structured refusal, ended here BEFORE any
         # classification, so no reason text can cool or fail over a provider.

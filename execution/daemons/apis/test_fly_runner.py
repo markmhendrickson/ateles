@@ -35,7 +35,9 @@ for _p in (str(_REPO_ROOT), str(_DAEMON_DIR)):
 
 import fly_runner  # noqa: E402
 import apis  # noqa: E402
+import build_delivery  # noqa: E402
 import skill_runner  # noqa: E402
+import task_watchdog  # noqa: E402
 from lib.daemon_runtime import AgentDefinition  # noqa: E402
 from lib.daemon_runtime.action_type import (  # noqa: E402
     QUOTED_RECORDS_START,
@@ -3324,7 +3326,7 @@ def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
 def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
     fake = FakeFly()
     for mid, vols in volumes.items():
-        fake.machines[mid] = {"id": mid, "state": "stopped", "instance_id": "v1",
+        fake.machines[mid] = {"id": mid, "state": "stopped", "login": True, "instance_id": "v1",
                               "config": {"mounts": [{"volume": v, "path": "/data"}
                                                     for v in vols]}}  # fmt: skip
     return fake
@@ -3444,6 +3446,208 @@ def test_selected_login_machine_read_retries_transient_error(fly_env, monkeypatc
     assert asyncio.run(executor._read_login_machine("m-one", _codex_job()))["id"] == "m-one"
     assert reads == ["m-one", "m-one"]
     assert delays == [1]
+
+
+def test_recovered_peer_read_launches_once(fly_env, monkeypatch, caplog):
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(fly_env / "launch-ledger.json"))
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake, record={"stdout": "finished"})
+    real_get = executor.client.get
+    reads, delays = [], []
+
+    async def get(mid):
+        if mid == "m-two":
+            reads.append(mid)
+            if len(reads) == 1:
+                raise httpx.ConnectError("private-marker")
+            if len(reads) == 2:
+                raise httpx.RemoteProtocolError("private-marker")
+        return await real_get(mid)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    executor.client.get = get
+    executor._sleep = sleep
+    plan = build_delivery.FlyDeliveryPlan(
+        "owner/repo", "cicada/recovered", "main", "owner/repo#task:ent_launch", None,
+        task_id="ent_launch")
+
+    async def launch():
+        ran = await executor.run(_codex_job())
+        assert ran[0] == 0 and ran[1] == b"finished"
+        return skill_runner.SkillResult(
+            "cicada", True, 0, "", "", fly_delivery_status="no_changes",
+            remote_run_id="inert-run")
+
+    asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: pytest.fail(reason)))
+    assert reads == ["m-two"] * 3 and delays == [1, 3]
+    assert len(fake.calls("POST", "/start")) == 1
+    assert executor.ledger.snapshot()["in_flight"] == {}
+    assert executor.ledger.delivery_receipts()[plan.key]["status"] == "no_changes"
+    assert "private-marker" not in caplog.text
+
+
+def test_selected_login_read_exhaustion_refuses_after_three_attempts(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-one")
+    fake = _volume_fake({"m-one": ["one"]})
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    reads, delays = [], []
+
+    async def get(mid):
+        reads.append(mid)
+        raise httpx.RemoteProtocolError("private-marker")
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    executor.client.get = get
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as raised:
+        asyncio.run(executor._read_login_machine("m-one", _codex_job()))
+    assert reads == ["m-one"] * 3 and delays == [1, 3]
+    assert raised.value.retry_login_read
+    assert raised.value.cooled_until == fly_runner._render_wall(clock.now + 300)
+
+
+def test_login_read_retry_stays_inside_run_deadline(fly_env, monkeypatch):
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_ID", "m-one")
+    fake = _volume_fake({"m-one": ["one"]})
+    clock = Clock()
+    executor, _, _ = make_executor(fake, clock=clock)
+    reads, delays = [], []
+
+    async def get(mid):
+        reads.append(clock.now)
+        clock.now += 2
+        raise httpx.ConnectError("private-marker")
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = get
+    executor._sleep = sleep
+    deadline = clock.now + 5
+    with pytest.raises(fly_runner.FlyRefusal) as raised:
+        asyncio.run(executor._read_login_machine("m-one", _codex_job(), deadline))
+    assert raised.value.retry_login_read
+    assert len(reads) == 2
+    assert delays == [1]
+    assert clock.now <= deadline
+
+
+def test_exhausted_read_keeps_receipt_and_watchdog_retries_after_wall(
+    fly_env, monkeypatch, caplog,
+):
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(fly_env / "retry-ledger.json"))
+    monkeypatch.delenv("APIS_FLY_CODEX_MACHINE_ID", raising=False)
+    monkeypatch.setenv("APIS_FLY_CODEX_MACHINE_IDS", "m-one,m-two")
+    clock = Clock()
+    monkeypatch.setattr(build_delivery.time, "time", clock)
+    fake = _volume_fake({"m-one": ["one"], "m-two": ["two"]})
+    executor, _, _ = make_executor(fake, clock=clock, record={"stdout": "finished"})
+    real_get = executor.client.get
+    reads = []
+
+    async def get(mid):
+        if mid == "m-two":
+            reads.append(mid)
+            if len(reads) <= 3:
+                raise httpx.ConnectError("private-marker")
+        return await real_get(mid)
+
+    async def sleep(seconds):
+        clock.now += seconds
+
+    executor.client.get = get
+    executor._sleep = sleep
+    plan = build_delivery.FlyDeliveryPlan(
+        "owner/repo", "cicada/retry", "main", "owner/repo#task:ent_retry", None,
+        task_id="ent_retry")
+    attempts = []
+
+    async def launch():
+        attempts.append(clock.now)
+        try:
+            await executor.run(_codex_job())
+        except fly_runner.FlyRefusal as exc:
+            return skill_runner.SkillResult(
+                "cicada", False, None, "", "", error=str(exc),
+                cooled_until=exc.cooled_until, fly_nothing_launched=True,
+                fly_retry_login_read=exc.retry_login_read)
+        return skill_runner.SkillResult(
+            "cicada", True, 0, "", "", fly_delivery_status="no_changes",
+            remote_run_id="inert-run")
+
+    async def dispatch(*args):
+        await build_delivery.run_fly_delivery(plan, launch, lambda reason: pytest.fail(reason))
+
+    first = asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: pytest.fail(reason)))
+    ledger = build_delivery._delivery_ledger()
+    receipt = ledger.delivery_receipts()[plan.key]
+    assert first.fly_delivery_cleanup == "retained"
+    assert first.cooled_until == fly_runner._render_wall(clock.now + 300)
+    assert "private-marker" not in first.error + caplog.text
+    assert reads == ["m-two"] * 3 and not fake.calls("POST", "/start")
+    assert receipt["status"] == "retry_later" and receipt["cooled_until"] == first.cooled_until
+    assert receipt["retry_at"] >= clock.now + 300
+    assert ledger.snapshot()["in_flight"] == {}
+
+    snapshot = {"status": "failed", "repository": "owner/repo"}
+    monkeypatch.setattr(task_watchdog, "_query_tasks", lambda limit: [("ent_retry", snapshot)])
+    monkeypatch.setattr(task_watchdog, "set_task_status", lambda *a, **k: None)
+    watchdog = task_watchdog.TaskWatchdog(fly_in_flight_guard=apis._watchdog_fly_guard)
+    before = asyncio.run(watchdog.sweep(None, dispatch))
+    assert before["retried"] == 0 and len(attempts) == 1
+    assert ledger.delivery_receipts()[plan.key] == receipt
+
+    clock.now = receipt["retry_at"] + 1
+    after = asyncio.run(watchdog.sweep(None, dispatch))
+    assert after["retried"] == 1 and len(attempts) == 2
+    assert len(fake.calls("POST", "/start")) == 1
+    assert ledger.delivery_receipts()[plan.key]["status"] == "no_changes"
+
+
+def test_retry_receipt_write_failure_keeps_unknown_launching_hold(
+    fly_env, monkeypatch,
+):
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(fly_env / "failed-retry-ledger.json"))
+    plan = build_delivery.FlyDeliveryPlan(
+        "owner/repo", "cicada/retry", "main", "owner/repo#task:ent_retry", None,
+        task_id="ent_retry")
+    monkeypatch.setattr(build_delivery, "_settle_delivery", lambda *a, **k: False)
+
+    async def launch():
+        return skill_runner.SkillResult(
+            "cicada", False, None, "", "", error="login read refused",
+            cooled_until="2027-01-01T00:05+00:00", fly_nothing_launched=True,
+            fly_retry_login_read=True)
+
+    result = asyncio.run(build_delivery.run_fly_delivery(
+        plan, launch, lambda reason: pytest.fail(reason)))
+    assert result.fly_delivery_status == "unknown"
+    assert build_delivery._delivery_ledger().delivery_receipts()[plan.key]["status"] == "launching"
+
+
+@pytest.mark.parametrize("retry_at", [None, "later", True])
+def test_malformed_retry_receipt_never_authorizes_replacement(
+    fly_env, monkeypatch, retry_at,
+):
+    monkeypatch.setenv("APIS_FLY_LEDGER_FILE", str(fly_env / "bad-retry-ledger.json"))
+    key = "owner/repo#task:ent_retry"
+    ledger = build_delivery._delivery_ledger()
+    assert ledger.reserve_delivery(key, {
+        "status": "retry_later", "branch": "cicada/retry", "run_id": "",
+        "token": "inert-token", "task_id": "ent_retry", "retry_at": retry_at})
+    assert build_delivery.fly_delivery_entrance_blocker(
+        key, task_id="ent_retry")
+    assert apis._watchdog_fly_guard("ent_retry", {"repository": "owner/repo"})
 
 
 def test_paused_peer_read_propagates_without_retry(fly_env, monkeypatch):
