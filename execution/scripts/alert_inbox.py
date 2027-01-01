@@ -45,6 +45,10 @@ class MalformedRecord(InboxError):
     pass
 
 
+def _field_reason(field: str, problem: str) -> str:
+    return f"{problem} escalation {field}"
+
+
 class SeenStateError(InboxError):
     pass
 
@@ -74,70 +78,74 @@ def _layers(row: dict[str, Any]) -> list[dict[str, Any]]:
         ]
         if not wrappers:
             break
-        if len(wrappers) != 1 or len(layers) >= 8:
-            raise MalformedRecord("malformed escalation record")
+        if len(wrappers) != 1:
+            raise MalformedRecord(_field_reason("/".join(wrappers), "conflicting"))
+        if len(layers) >= 8:
+            raise MalformedRecord(_field_reason(wrappers[0], "malformed"))
         child = layers[-1][wrappers[0]]
         if not isinstance(child, dict):
-            raise MalformedRecord("malformed escalation record")
+            raise MalformedRecord(_field_reason(wrappers[0], "malformed"))
         layers.append(child)
     return layers
 
 
 def _record(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
     layers = _layers(row)
-    if any(layer.get("entity_type") != "escalation" for layer in layers):
-        raise MalformedRecord("malformed escalation record type")
+    if any("entity_type" not in layer for layer in layers):
+        raise MalformedRecord(_field_reason("entity_type", "missing"))
+    if any(layer["entity_type"] != "escalation" for layer in layers):
+        raise MalformedRecord(_field_reason("entity_type", "malformed"))
     ids = [
         layer[key] for layer in layers for key in ("entity_id", "id") if key in layer
     ]
-    if not ids or any(
-        not isinstance(value, str) or not ID_RE.fullmatch(value) for value in ids
-    ):
-        raise MalformedRecord("invalid escalation id")
+    if not ids:
+        raise MalformedRecord(_field_reason("entity_id", "missing"))
+    if any(not isinstance(value, str) or not ID_RE.fullmatch(value) for value in ids):
+        raise MalformedRecord(_field_reason("entity_id", "malformed"))
     entity_id = ids[0]
     if any(value != entity_id for value in ids):
-        raise MalformedRecord("conflicting entity_id across record layers")
+        raise MalformedRecord(_field_reason("entity_id", "conflicting"))
     id_presence = ["entity_id" in layer or "id" in layer for layer in layers]
     if 1 < sum(id_presence) < len(layers):
-        raise MalformedRecord("missing escalation id")
+        raise MalformedRecord(_field_reason("entity_id", "missing"))
     snap = dict(layers[-1])
     for field in ("status", "tags", "level", "title", "created_at", "updated_at"):
         present = [field in layer for layer in layers]
         if not any(present):
             if field in ("status", "tags", "title"):
-                raise MalformedRecord(f"malformed escalation {field}")
+                raise MalformedRecord(_field_reason(field, "missing"))
             continue
         # A field may live at one layer, or be repeated consistently at every
         # layer. A partial repetition cannot establish which value is current.
         if 1 < sum(present) < len(layers):
-            raise MalformedRecord(f"missing escalation {field}")
+            raise MalformedRecord(_field_reason(field, "missing"))
         values = [layer[field] for layer in layers if field in layer]
         if field == "tags":
             if any(not isinstance(value, list) or not all(
                 isinstance(tag, str) for tag in value
             ) for value in values):
-                raise MalformedRecord("malformed escalation tags")
+                raise MalformedRecord(_field_reason(field, "malformed"))
             normalized = [sorted(value) for value in values]
         elif field in ("status", "title", "level"):
             if any(not isinstance(value, str) for value in values):
-                raise MalformedRecord(f"malformed escalation {field}")
+                raise MalformedRecord(_field_reason(field, "malformed"))
             normalized = values
         else:
             if any(not isinstance(value, str) for value in values):
-                raise MalformedRecord(f"malformed escalation {field}")
+                raise MalformedRecord(_field_reason(field, "malformed"))
             normalized = values
         if any(value != normalized[0] for value in normalized[1:]):
-            raise MalformedRecord(f"mismatched escalation {field}")
+            raise MalformedRecord(_field_reason(field, "mismatched"))
         snap[field] = values[-1]
     if snap.get("level") is not None and snap["level"] != _level(snap):
-        raise MalformedRecord("mismatched escalation level")
+        raise MalformedRecord(_field_reason("level", "mismatched"))
     return snap, entity_id
 
 
 def _level(snap: dict[str, Any]) -> str:
     levels = [tag[6:] for tag in snap["tags"] if tag.startswith("level:")]
     if len(levels) != 1 or levels[0] not in sink.LEVEL_RANK:
-        raise MalformedRecord("malformed notify level")
+        raise MalformedRecord(_field_reason("level", "malformed"))
     return levels[0]
 
 
@@ -191,10 +199,10 @@ def _open_alerts(min_level: str) -> list[dict[str, Any]]:
     for row in batch:
         snap, entity_id = _record(row)
         if entity_id in seen:
-            raise MalformedRecord("duplicate escalation id")
+            raise MalformedRecord(_field_reason("entity_id", "duplicate"))
         seen.add(entity_id)
         if snap["status"] != "open":
-            raise MalformedRecord("listed escalation is not open")
+            raise MalformedRecord(_field_reason("status", "malformed"))
         if "notify" in snap["tags"]:
             level = _level(snap)
             if sink.LEVEL_RANK[level] >= sink.LEVEL_RANK[min_level]:

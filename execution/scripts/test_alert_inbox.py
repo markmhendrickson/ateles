@@ -247,10 +247,15 @@ def test_every_layer_refuses_inconsistent_fields_before_output(
     assert inbox.main([command]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "alert inbox error:" in captured.err
-    assert field in captured.err or (
-        field == "entity_type" and "record type" in captured.err
-    )
+    if fault == "missing":
+        problem = "missing"
+    elif fault == "malformed" or field == "entity_type":
+        problem = "malformed"
+    elif field == "entity_id":
+        problem = "conflicting"
+    else:
+        problem = "mismatched"
+    assert captured.err == f"alert inbox error: {problem} escalation {field}\n"
 
 
 def test_resolved_outer_open_inner_is_refused(monkeypatch, capsys):
@@ -294,7 +299,7 @@ def test_list_rejects_conflict_at_every_layer_before_any_output(
     query(monkeypatch, {"entities": [row(1), nested_record(2, types)], "total": 2})
     assert inbox.main(["list"]) == 1
     captured = capsys.readouterr()
-    assert captured.out == "" and "malformed escalation record type" in captured.err
+    assert captured.out == "" and "malformed escalation entity_type" in captured.err
 
 
 @pytest.mark.parametrize(
