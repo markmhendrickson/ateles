@@ -12,7 +12,9 @@ back at once.
 A file is overwritten or deleted only if gws.ateles-installed holds the
 fingerprint of its present contents, because this script wrote them. Anything
 else under one of our names is someone else's: then nothing is changed. The one
-exception is npm's own link gws, which is kept as gws.ateles-original.
+exception is npm's own link gws, which is kept as gws.ateles-original. This is
+asked at the start and again right before each change, also on the way back: what
+someone else put there in the meantime stays.
 
 A run that is killed in the middle of a write leaves a file under a temporary
 name. This script does not judge it: every run, also --check and --uninstall,
@@ -33,6 +35,8 @@ LIBRARY = Path(__file__).resolve().parents[2] / "lib"
 LIBRARY_NAMES = ("gmail_calls.py", "gmail_approval.py", "gmail_call_check.py")
 ORIGINAL_NAME = "gws.ateles-original"
 PACKAGE = "@googleworkspace/cli"
+# First away with it: npm does not write over a file that is not its own.
+NPM = f"install gws again with `npm install -g {PACKAGE}`"
 MARK = b"Installed in place of gws: asks whether a call may run"
 
 
@@ -63,34 +67,81 @@ def _version(program):
     return result.stdout if result.returncode == 0 else None
 
 
-def _problem(installed, answer):
+class ChangedMeanwhile(OSError):
+    """Something else wrote this file while this script ran."""
+
+    def __init__(self, path):
+        super().__init__(f"{path.name} was changed by something else while this script ran")
+        self.name = path.name
+
+
+def _afresh(*others):
+    return f"Move {' and '.join([*others, 'gws'])} away, {NPM}, then run this script again."
+
+
+def _ours(path, known):
+    return fingerprint(contents(path)) in known
+
+
+def _write(destination, what, known):
+    """Put this into place, but only where nothing stands or what this script wrote."""
+    if is_there(destination) and not _ours(destination, known):
+        raise ChangedMeanwhile(destination)
+    put(destination, what)
+
+
+def _outdated(copies):
+    return [destination.name for source, destination in copies if source is None or contents(destination) != source]
+
+
+def _problem(installed, answer, copies):
     """Why the launcher in place does not do its work, or None."""
     if not os.access(installed, os.X_OK):
         return "it cannot be started: the file is not executable"
     if _version(installed) != answer:
         return "gws --version does not give the same answer through it as without it"
-    return None
+    changed = _outdated(copies)
+    return f"{' and '.join(changed)} changed while the launcher was tried" if changed else None
 
 
-def _put_back(installed, original, copies, record, known):
-    """Bring the folder back to the original gws alone. The record goes last, so that a stop on the way can be repaired."""
+def _put_back(installed, original, copies, known):
+    """Bring the folder back to the original gws alone. The record goes last, so that a stop on the way can be repaired.
+
+    Returns the names of files that are not ours any more and were left alone.
+    """
     if not _is_original(installed):  # else the launcher never got there, and there may be no kept original yet
+        for path in (installed, original):
+            if is_there(path) and not _ours(path, known):
+                raise ChangedMeanwhile(path)
         os.replace(original, installed)
+    left = []
     for path in [original] + [destination for _, destination in copies[:-1]]:
-        if fingerprint(contents(path)) in known:
+        if _ours(path, known):
             path.unlink()
-    record.unlink(missing_ok=True)
+        elif is_there(path):
+            left.append(path.name)
+    record = installed.with_name(RECORD_NAME)
+    if (read_record(installed.parent) or {None}) <= known:
+        record.unlink()
+    elif is_there(record):
+        left.append(record.name)
+    return left
 
 
-def _stopped_on_the_way_back(*where):
-    """Bring the folder back to the original gws alone. Returns None, or what to say if that did not work to the end."""
+def _way_back(*where):
+    """Bring the folder back to the original gws alone. Returns whether gws itself is back, and what else there is to say."""
     try:
-        _put_back(*where)
+        left = _put_back(*where)
+    except ChangedMeanwhile as exc:
+        others = [exc.name] if exc.name != "gws" else []
+        return False, (f"The original gws was not put back: {exc}, and it was left alone. It is unknown whether a launcher guards Gmail calls "
+                       f"now. {_afresh(*others)}")
     except (OSError, KeyboardInterrupt) as exc:
-        return (f"Putting the original gws back stopped half way ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards "
+        return False, (f"Putting the original gws back stopped half way ({type(exc).__name__}: {exc}). It is unknown whether a launcher guards "
                 "Gmail calls now. Repair the cause, then run this script again: with --uninstall to finish putting the original back, or "
                 "without it to install the launcher. After that, --check says whether the launcher is in place.")
-    return None
+    names = " and ".join(left)
+    return True, (f" {names} changed while this script ran and was left alone. Move {names} away before the next run." if left else "")
 
 
 def _fail(message):
@@ -118,33 +169,37 @@ def main(argv=None):
     copies = [(contents(path), installed.with_name(path.name)) for path in sources[:-1]] + [(contents(SOURCE), installed)]
     present = _is_launcher(installed)
     program = original if present else installed
+    link = contents(program)  # read before it is judged and tried: what comes later is not the original
     if not _is_original(program):
         return _fail((f"The launcher is installed at {installed}, but the original gws, {original}, is missing or cannot "
-                      "be read. Install gws again with npm, then run this script again." if present
-                      else f"{installed} is not the gws program that npm installs, or it cannot be read.")
+                      "be read." if present else f"{installed} is not the gws program that npm installs, or it cannot be read. This script works "
+                      "only with that one.") + " " + _afresh()
                      + " Nothing was changed.")
-    record = installed.with_name(RECORD_NAME)
     known = read_record(options.dir)
     ours = [original] + [destination for _, destination in (copies if present else copies[:-1])]
     foreign = [path.name for path in ours if is_there(path) and fingerprint(contents(path)) not in (known or ())]
     if known is None:
         foreign.append(RECORD_NAME)
     if foreign:
-        return _fail(f"{options.dir} holds {' and '.join(foreign)}, but not as this script wrote it, or it cannot be read. "
-                     "Move it away first; if it is gws itself, then install gws again with npm. Nothing was changed.")
+        others = [name for name in foreign if name != "gws"]
+        # Without the original that it starts, a launcher is of no use, so then both have to go.
+        afresh = "gws" in foreign or (present and ORIGINAL_NAME in foreign)
+        return _fail(f"{options.dir} holds files that are not as this script wrote them, or that cannot be read. Nothing was changed. "
+                     + (_afresh(*others) if afresh else f"Move {' and '.join(others)} away, then run this script again."))
     if not present and (options.check or (options.uninstall and not known)):
-        return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed.")
+        return _fail(f"The launcher is not installed at {installed}: never installed, or replaced by an npm update. Nothing was changed."
+                     + (" To install it, run this script without --check." if options.check else ""))
     if options.uninstall:
-        stopped = _stopped_on_the_way_back(installed, original, copies, record, known)
-        if stopped:
-            return _fail(stopped)
+        back, said = _way_back(installed, original, copies, known)
+        if not back or said:
+            return _fail(f"The original gws is back at {installed}.{said}" if back else said)
         print(f"The original gws is back at {installed}.")
         return 0
     answer = _version(program)
     if answer is None:
-        return _fail(f"The original gws at {program} does not answer to --version. Repair it first. Nothing was changed.")
-    outdated = [destination.name for source, destination in copies if source is None or contents(destination) != source]
-    problem = f"it is not the one of this checkout ({', '.join(outdated)})" if outdated else _problem(installed, answer)
+        return _fail(f"The original gws at {program} does not answer to --version. Nothing was changed. {_afresh()}")
+    outdated = _outdated(copies)
+    problem = f"it is not the one of this checkout ({', '.join(outdated)})" if outdated else _problem(installed, answer, copies)
     if options.check and problem:
         return _fail(f"The launcher at {installed} is not in order: {problem}. Run this script without --check.")
     if not problem:
@@ -152,26 +207,29 @@ def main(argv=None):
         return 0
     missing = [str(path) for path, (source, _) in zip(sources, copies) if source is None]
     if missing:
-        return _fail(f"This checkout is not complete: {' and '.join(missing)} cannot be read. Nothing was changed.")
-    link = contents(program)
-    known |= {fingerprint(link), *(fingerprint(source) for source, _ in copies)}
+        return _fail(f"This checkout is not complete: {' and '.join(missing)} cannot be read. Nothing was changed. "
+                     "Use a complete checkout.")
+    before = known
+    known = before | {fingerprint(link), *(fingerprint(source) for source, _ in copies)}
     try:
         # Recorded before they are written: a stop at any point leaves only files that are known as ours.
+        if read_record(options.dir) != before:
+            raise ChangedMeanwhile(installed.with_name(RECORD_NAME))
         write_record(options.dir, known)
         if not present:
-            put(original, link)
+            _write(original, link, known)
         for source, destination in copies:
-            put(destination, source)
-        problem = _problem(installed, answer)
+            _write(destination, source, known)
+        problem = _problem(installed, answer, copies)
     except (OSError, KeyboardInterrupt) as exc:
         problem = f"the installation stopped ({type(exc).__name__}: {exc})"
     if problem:
-        stopped = _stopped_on_the_way_back(installed, original, copies, record, known)
-        if stopped:
-            return _fail(f"The launcher was not installed: {problem}. {stopped}")
-        state = "is back and works" if _version(installed) == answer else "is back but does not answer: install gws again with npm"
+        back, said = _way_back(installed, original, copies, known)
+        if not back:
+            return _fail(f"The launcher was not installed: {problem}. {said}")
+        state = "is back and works" if _version(installed) == answer else f"is back but does not answer: {NPM}"
         left = f" {stopped_write(options.dir)} is left behind: delete it before the next run." if stopped_write(options.dir) else ""
-        return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.{left}")
+        return _fail(f"The launcher was not installed: {problem}. The original gws {state}. No launcher guards Gmail calls now.{said}{left}")
     print(f"The launcher of this checkout is installed at {installed} and works.")
     return 0
 

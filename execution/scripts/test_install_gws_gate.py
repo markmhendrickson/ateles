@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,36 @@ class Setup(launcher_tests.Setup):
     def started(self, version=False):
         """The calls that reached gws; the installer's own --version only on request."""
         return [call for call in super().started() if version or call != ["--version"]]
+
+
+def follow(setup, error, tmp_path):
+    """Do exactly what the message says. npm is played here as the real one behaves: it does not write over a foreign gws."""
+    away = re.findall(r"(?:Move|delete) (\S+(?: and \S+)*) (?:away|before)", error)
+    assert away, error
+    folder = tmp_path / "moved away"
+    folder.mkdir(exist_ok=True)
+    for name in away[-1].split(" and "):
+        (setup.bin / name).rename(folder / f"{len(list(folder.iterdir()))}")
+    if "`npm install -g @googleworkspace/cli`" in error:
+        setup.program(setup.real, FAKE)
+        setup.manifest()
+        gws = setup.bin / "gws"
+        if gws.is_symlink() and gws.resolve() == setup.real.resolve():
+            gws.unlink()
+        gws.symlink_to(setup.real)
+
+
+def ends_well(setup, error, tmp_path, mode="install"):
+    """What the message asks for, done once, leads to a launcher that works or to the original gws alone."""
+    follow(setup, error, tmp_path)
+    result = setup.install(*(["--uninstall"] if mode == "uninstall" else []))
+    if mode == "uninstall":
+        assert result.returncode == 0 or "is not installed" in result.stderr, result.stderr
+        assert setup.names() == {"gws"} and (setup.bin / "gws").resolve() == setup.real.resolve()
+    else:
+        assert result.returncode == 0 and setup.install("--check").returncode == 0, result.stderr
+        assert setup.names() == FILES
+    assert setup.call(["drive"]).stdout == "fake-output\n"
 
 
 @pytest.fixture
@@ -281,11 +312,16 @@ def test_original_that_does_not_answer_after_the_way_back_is_said(plain, install
     assert "is back but does not answer" in capsys.readouterr().err
 
 
-def test_gws_that_does_not_run_is_left_alone(plain):
+@pytest.mark.parametrize("installed", [False, True])
+def test_gws_that_does_not_run_is_left_alone(plain, tmp_path, installed):
+    if installed:
+        assert plain.install().returncode == 0
     plain.program(plain.real, "#!/bin/sh\nexit 1\n")
+    before = _state(plain.bin)
     result = plain.install()
     assert result.returncode == 1 and "does not answer to --version" in result.stderr
-    assert plain.names() == {"gws"}
+    assert _state(plain.bin) == before
+    ends_well(plain, result.stderr, tmp_path)
 
 
 def test_missing_or_locked_part_is_noticed_and_repaired(gate):
@@ -302,22 +338,25 @@ def test_npm_update_replaces_the_launcher_and_a_new_run_brings_it_back(gate):
     (gate.bin / "gws").unlink()
     (gate.bin / "gws").symlink_to(gate.real)
     check = gate.install("--check")
-    assert check.returncode == 1 and "npm update" in check.stderr
+    assert check.returncode == 1 and "npm update" in check.stderr and "run this script without --check" in check.stderr
     assert gate.install().returncode == 0
     assert gate.install("--check").returncode == 0
     refused(gate.call(), "needs its own approval")
 
 
 @pytest.mark.parametrize("args", [(), ("--check",), ("--uninstall",)])
-def test_launcher_without_its_original_is_reported_and_left_alone(gate, args):
-    (gate.bin / "gws.ateles-original").unlink()
-    before = {path.name: path.read_bytes() for path in gate.bin.iterdir()}
+@pytest.mark.parametrize("package", ["there", "gone"])
+def test_launcher_without_its_original_is_reported_and_left_alone(gate, tmp_path, args, package):
+    if package == "there":
+        (gate.bin / "gws.ateles-original").unlink()
+    else:
+        (gate.package / "package.json").unlink()
+        gate.real.unlink()  # the kept original now leads nowhere
+    before = _state(gate.bin)
     result = gate.install(*args)
-    assert result.returncode == 1 and "Install gws again with npm" in result.stderr
-    assert {path.name: path.read_bytes() for path in gate.bin.iterdir()} == before
-    (gate.bin / "gws").unlink()
-    (gate.bin / "gws").symlink_to(gate.real)  # what npm does
-    assert gate.install().returncode == 0 and gate.install("--check").returncode == 0, "the way back that the message names"
+    assert result.returncode == 1 and "is missing or cannot be read" in result.stderr
+    assert _state(gate.bin) == before
+    ends_well(gate, result.stderr, tmp_path, "uninstall" if "--uninstall" in args else "install")
 
 
 @pytest.mark.parametrize("case", ["script", "node script", "copy", "other folder", "other package", "other program", "no manifest", "bad manifest"])
@@ -346,6 +385,7 @@ def test_gws_that_npm_did_not_install_is_left_alone_and_not_started(plain, tmp_p
     assert result.returncode == 1 and "not the gws program" in result.stderr
     assert plain.names() == {"gws"} and (gws.is_symlink(), gws.read_bytes()) == before
     assert plain.started(version=True) == []
+    ends_well(plain, result.stderr, tmp_path)
 
 
 def test_the_folder_of_the_package_is_not_the_folder_of_the_command(plain):
@@ -389,13 +429,20 @@ def test_files_of_someone_else_are_never_touched(plain, tmp_path, name, kind):
         for args in ([], ["--uninstall"], ["--check"]):
             result = plain.install(*args)
             assert result.returncode == 1 and "Nothing was changed" in result.stderr
-            assert name in result.stderr and "not as this script wrote it" in result.stderr
+            assert name in result.stderr and "not as this script wrote them" in result.stderr
         assert _state(plain.bin) == before
     assert plain.started(version=True) == []
+    for _ in range(2):  # theirs, and the original that this test put there
+        follow(plain, result.stderr, tmp_path)
+        result = plain.install()
+        if not result.returncode:
+            break
+    assert plain.names() == FILES and plain.install("--check").returncode == 0
 
 
+@pytest.mark.parametrize("mode", ["install", "uninstall"])
 @pytest.mark.parametrize("name, npm_update", [("gws", False)] + [(name, update) for name in OURS for update in (False, True)])
-def test_file_changed_after_the_installation_is_never_touched(gate, name, npm_update):
+def test_file_changed_after_the_installation_is_never_touched(gate, tmp_path, name, npm_update, mode):
     if npm_update:
         (gate.bin / "gws").unlink()
         (gate.bin / "gws").symlink_to(gate.real)
@@ -413,6 +460,7 @@ def test_file_changed_after_the_installation_is_never_touched(gate, name, npm_up
         assert result.returncode == 1 and "Nothing was changed" in result.stderr
         assert name in result.stderr
     assert _state(gate.bin) == before
+    ends_well(gate, result.stderr, tmp_path, mode)
 
 
 def _refused_by_name(setup, name):
@@ -427,7 +475,8 @@ def _refused_by_name(setup, name):
 
 @pytest.mark.parametrize("damage", [lambda _: b"", lambda whole: whole[:-9], lambda whole: whole + b"theirs\n", lambda _: b"\xff\xfe"])
 @pytest.mark.parametrize("fresh", [False, True])
-def test_a_damaged_record_is_refused_by_name(gate, damage, fresh):
+@pytest.mark.parametrize("mode", ["install", "uninstall"])
+def test_a_damaged_record_is_refused_by_name(gate, tmp_path, damage, fresh, mode):
     """Also where no other file of ours is there. What counts as damaged is tested with gws_gate_files.py."""
     record = gate.bin / "gws.ateles-installed"
     whole = record.read_bytes()
@@ -435,10 +484,18 @@ def test_a_damaged_record_is_refused_by_name(gate, damage, fresh):
         assert gate.install("--uninstall").returncode == 0
     record.write_bytes(damage(whole))
     _refused_by_name(gate, record.name)
+    ends_well(gate, gate.install().stderr, tmp_path, mode)
+
+
+def test_a_damaged_record_that_alone_was_moved_away_is_no_dead_end(gate, tmp_path):
+    """The rest is then nobody's any more, and the next message names all of it."""
+    (gate.bin / "gws.ateles-installed").unlink()
+    _refused_by_name(gate, "gws.ateles-original and gmail_calls.py and gmail_approval.py and gmail_call_check.py")
+    ends_well(gate, gate.install().stderr, tmp_path)
 
 
 @pytest.mark.parametrize("fresh", [False, True])
-def test_unreadable_installed_record_fails_closed(gate, installer, monkeypatch, capsys, fresh):
+def test_unreadable_installed_record_fails_closed(gate, installer, tmp_path, monkeypatch, capsys, fresh):
     if fresh:  # an npm update has replaced the launcher
         (gate.bin / "gws").unlink()
         (gate.bin / "gws").symlink_to(gate.real)
@@ -455,6 +512,7 @@ def test_unreadable_installed_record_fails_closed(gate, installer, monkeypatch, 
     for code, error in codes:
         assert code == 1 and "gws.ateles-installed" in error and "cannot be read" in error and "Nothing was changed" in error
     assert _state(gate.bin) == before
+    ends_well(gate, codes[0][1], tmp_path)
 
 
 @pytest.mark.parametrize("error", [PermissionError, OSError])
@@ -510,16 +568,97 @@ def test_a_failed_write_that_cannot_be_cleaned_up_says_what_is_left(plain, insta
     assert plain.names() == {"gws", PART}
 
 
-def test_the_way_back_leaves_what_someone_else_wrote_in_the_meantime(plain, installer, monkeypatch, capsys):
-    """After the check at the start and before the way back."""
-    def changed(*_args):
-        (plain.bin / "gmail_calls.py").write_text("theirs")
+THEIRS = "#!/bin/sh\necho theirs\n"
+
+
+def _theirs(setup, name):
+    """Something else puts its own file there, while the installer runs."""
+    path = setup.bin / name
+    path.unlink(missing_ok=True)
+    setup.program(path, THEIRS)
+
+
+def _left_alone(setup, name, error, tmp_path, mode="install"):
+    assert (setup.bin / name).read_text() == THEIRS, "their file is as they wrote it"
+    assert re.search(rf"{re.escape(name)}( and \S+)* (was )?changed", error), error
+    unknown = name in ("gws", "gws.ateles-original")
+    assert ("It is unknown whether a launcher guards Gmail calls now" in error) >= (name == "gws"), error
+    assert unknown or "The original gws is back" in error
+    ends_well(setup, error, tmp_path, mode)
+
+
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize("name", ["gws", *OURS])
+def test_the_way_back_leaves_what_someone_else_wrote_in_the_meantime(plain, installer, tmp_path, monkeypatch, capsys, name, update):
+    """After the launcher got there and before the way back."""
+    if update:
+        assert plain.install().returncode == 0
+        _newer(installer, monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_problem", lambda *_args: _theirs(plain, name) or "it does not work")
+    assert installer.run() == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out and "was not installed: it does not work" in said.err
+    _left_alone(plain, name, said.err, tmp_path)
+
+
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize("name", ["gws", *OURS])
+def test_an_installation_writes_over_nothing_that_came_in_the_meantime(plain, installer, tmp_path, monkeypatch, capsys, name, update):
+    """After the check at the start, while gws is asked for its version, and before the first write."""
+    if update:
+        assert plain.install().returncode == 0
+        _newer(installer, monkeypatch, tmp_path)
+    if update and name == "gws.ateles-original":
+        return  # an update does not write the original again; the way back is tested above
+    monkeypatch.setattr(installer, "_version", lambda _program: _theirs(plain, name) or b"gws 1.2.3\n")
+    assert installer.run() == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out and "the installation stopped (ChangedMeanwhile" in said.err
+    _left_alone(plain, name, said.err, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["gws", "gmail_calls.py"])
+def test_a_launcher_that_was_replaced_while_it_was_tried_does_not_count_as_installed(plain, installer, tmp_path, monkeypatch, capsys, name):
+    """Whatever stands there now may give the same answer."""
+    tried = []
+
+    def version(program):
+        tried.append(program)
+        if len(tried) == 2:
+            _theirs(plain, name)
+        return b"gws 1.2.3\n"
+
+    monkeypatch.setattr(installer, "_version", version)
+    assert installer.run() == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out and f"{name} changed while the launcher was tried" in said.err
+    _left_alone(plain, name, said.err, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["gws", *OURS])
+def test_uninstall_leaves_what_someone_else_wrote_in_the_meantime(gate, installer, tmp_path, monkeypatch, capsys, name):
+    put_back = installer._put_back
+    monkeypatch.setattr(installer, "_put_back", lambda *where: _theirs(gate, name) or put_back(*where))
+    assert installer.run("--uninstall") == 1
+    monkeypatch.undo()
+    said = capsys.readouterr()
+    assert not said.out
+    _left_alone(gate, name, said.err, tmp_path, "uninstall")
+
+
+def test_an_npm_update_in_the_meantime_is_left_in_place(plain, installer, monkeypatch, capsys):
+    def npm(*_args):
+        (plain.bin / "gws").unlink()
+        (plain.bin / "gws").symlink_to(f"{plain.package}/../cli/run-gws.js")
         return "it does not work"
 
-    monkeypatch.setattr(installer, "_problem", changed)
+    monkeypatch.setattr(installer, "_problem", npm)
     assert installer.run() == 1
     assert "is back and works" in capsys.readouterr().err
-    assert plain.names() == {"gws", "gmail_calls.py"} and (plain.bin / "gmail_calls.py").read_text() == "theirs"
+    assert plain.names() == {"gws"} and os.readlink(plain.bin / "gws").endswith("/../cli/run-gws.js")
 
 
 def test_uninstall_after_an_npm_update_removes_what_is_left(gate):

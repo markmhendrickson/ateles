@@ -43,7 +43,7 @@ def _ask(args):
 
 def _cannot_start(reason, used=False):
     again = " The approval of this call is used up: after the repair, ask the operator for a new one." if used else ""
-    print(f"The original gws program cannot be started ({reason}). Install gws again with npm. Then: {REINSTALL}{again}", file=sys.stderr)
+    print(f"The original gws program cannot be started ({reason}). Move {HERE / 'gws'} away and install gws again with `npm install -g @googleworkspace/cli`. Then: {REINSTALL}{again}", file=sys.stderr)
     return 127
 
 

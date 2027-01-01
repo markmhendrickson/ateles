@@ -232,7 +232,7 @@ def test_missing_gws_is_reported_and_keeps_the_approval(gate):
     original.rename(gate.bin / "aside")
     for result in (gate.approved(), gate.call(), gate.approved(CLAUDE_CODE_SESSION_ID=None), gate.call(["drive"])):
         assert result.returncode == 127 and result.stderr.count("\n") == 1
-        assert "Install gws again with npm" in result.stderr and reinstall(gate) in result.stderr
+        assert f"Move {gate.bin / 'gws'} away and install gws again with `npm install -g @googleworkspace/cli`" in result.stderr and reinstall(gate) in result.stderr
     (gate.bin / "aside").rename(original)
     assert gate.approved().returncode == 0
 
@@ -241,7 +241,7 @@ def test_gws_that_cannot_be_started_is_reported_without_a_traceback(gate):
     gate.program(gate.real, "#!/nowhere/node\n")
     result = gate.call(["drive"])
     assert result.returncode == 127 and result.stderr.count("\n") == 1
-    assert "cannot be started" in result.stderr and "Install gws again with npm" in result.stderr
+    assert "cannot be started" in result.stderr and "install gws again with `npm install" in result.stderr
 
 
 def test_approved_call_that_cannot_be_started_says_that_its_approval_is_gone(gate):
