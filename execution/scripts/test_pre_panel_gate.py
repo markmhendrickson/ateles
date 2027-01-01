@@ -122,3 +122,74 @@ def test_selector_validates_older_rows_before_replacement(kind, fault):
         older.pop(fault)
     state, _details = gate.check_state([older, newer])
     assert state == "unreadable"
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("rows", [
+    [check(id=10), check(id=20), check(conclusion="FAILURE", id=10)],
+    [check(id=10), check(conclusion="FAILURE", id=10), check(id=20)],
+    [check(id=10), check(id=20), check(id=30), check(conclusion="FAILURE", id=10)],
+], ids=["after-newest", "before-newest", "far-apart"])
+def test_nonlatest_same_record_conflict_refuses(kind, rows):
+    rows = [{**row, "kind": kind} for row in rows]
+    assert gate.check_state(rows)[0] == "unreadable"
+    assert any("checks unreadable" in reason for reason in reasons(pr(rows)))
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("ids", [[10, 20, 10], [10, 10, 20], [10, 20, 30, 10]])
+def test_identical_nonlatest_duplicate_is_fine(kind, ids):
+    rows = [{**check(id=record_id), "kind": kind} for record_id in ids]
+    assert gate.check_state(rows)[0] == "green"
+    assert reasons(pr(rows)) == []
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+def test_same_record_conflicting_status_before_newest_refuses(kind):
+    rows = [{**check(status="IN_PROGRESS", conclusion="", id=10), "kind": kind},
+            {**check(id=10), "kind": kind}, {**check(id=20), "kind": kind}]
+    assert gate.check_state(rows)[0] == "unreadable"
+    assert any("checks unreadable" in reason for reason in reasons(pr(rows)))
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("headRefOid", "missing"), ("headRefOid", None), ("headRefOid", 42),
+    ("statusCheckRollup", "missing"), ("statusCheckRollup", None),
+    ("statusCheckRollup", (check(),)), ("statusCheckRollup", {"rows": [check()]}),
+    ("body", "missing"), ("body", None), ("body", [BODY]),
+    ("additions", "missing"), ("additions", None), ("additions", "10"),
+    ("deletions", "missing"), ("deletions", None), ("deletions", "2"),
+])
+def test_missing_null_or_wrong_type_input_refuses(field, bad):
+    data = pr()
+    if bad == "missing":
+        data.pop(field)
+    else:
+        data[field] = bad
+    result = reasons(data)
+    assert result
+    if field == "statusCheckRollup":
+        assert any("checks unreadable" in reason for reason in result)
+    assert reasons(pr()) == []
+
+
+@pytest.mark.parametrize("scan_clean", [None, "not callable", lambda: None, lambda: "clean"])
+def test_unreadable_scan_result_refuses(scan_clean):
+    assert gate.evaluate(pr(), scan_clean=scan_clean)
+
+
+def test_scan_exception_refuses():
+    def broken_scan():
+        raise RuntimeError("scan failed")
+
+    assert any("scan" in reason for reason in gate.evaluate(pr(), scan_clean=broken_scan))
+
+
+@pytest.mark.parametrize("bad", [None, "1200", True, -1])
+def test_unreadable_size_limit_refuses(bad):
+    assert any("size limit unreadable" in reason for reason in reasons(pr(), limit=bad))
+
+
+@pytest.mark.parametrize("data", [None, [], "not a pull request"])
+def test_unreadable_pull_request_refuses(data):
+    assert gate.evaluate(data, scan_clean=lambda: True)

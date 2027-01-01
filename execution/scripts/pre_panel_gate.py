@@ -66,25 +66,27 @@ def latest_checks(checks: list[dict]) -> dict[tuple[str, str], dict]:
     unreadable id, or two different results with the same id makes the history
     unresolved. A commit status and a check run with the same name are separate checks."""
     latest: dict[tuple[str, str], dict] = {}
+    seen: dict[tuple[str, str], dict[int, tuple[str, str | None]]] = {}
     for check in checks:
         kind, name = _validate_check(check)
         key = (kind, name)
         order = _creation_order(check)
+        result = (check["status"], check["conclusion"])
+        previous = seen.setdefault(key, {}).setdefault(order, result)
+        if previous != result:
+            raise ValueError(f"check {name} has conflicting results for the same record")
         if key not in latest:
             latest[key] = check
             continue
         earlier = _creation_order(latest[key])
-        if order == earlier:
-            same = (check.get("status"), check.get("conclusion")) == (
-                latest[key].get("status"), latest[key].get("conclusion"))
-            if not same:
-                raise ValueError(f"check {name} has conflicting results for the same record")
-        elif order > earlier:
+        if order > earlier:
             latest[key] = check
     return latest
 
 
 def check_state(checks: list[dict]) -> tuple[str, list[str]]:
+    if not isinstance(checks, list):
+        return "unreadable", ["check list unreadable"]
     try:
         latest = latest_checks(checks)
     except (AttributeError, TypeError, ValueError) as exc:
@@ -106,27 +108,37 @@ def _count(pr: dict, key: str) -> int | None:
 
 def evaluate(pr: dict, *, scan_clean, size_limit: int = 1200) -> list[str]:
     """Return every reason this head cannot start the requested review."""
+    if not isinstance(pr, dict):
+        return ["pull request unreadable"]
     reasons: list[str] = []
-    head = pr.get("headRefOid") or ""
-    if not re.fullmatch(r"[0-9a-f]{40}", head):
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
         reasons.append("head unreadable")
-    if pr.get("statusCheckRollup") is not None:  # None: the read failed and is reported by the caller
-        state, names = check_state(pr["statusCheckRollup"])
-        if state != "green":
-            reasons.append(f"checks {state}: {', '.join(names)}")
-    body = pr.get("body") or ""
-    values = design.design_basis_lines(body)
-    if not values:
-        reasons.append("Design basis: line missing")
+    state, names = check_state(pr.get("statusCheckRollup"))
+    if state != "green":
+        reasons.append(f"checks {state}: {', '.join(names)}")
+    body = pr.get("body")
+    if not isinstance(body, str):
+        reasons.append("Design basis: body unreadable")
     else:
-        judged = [design.judge_value(value) for value in values]
-        if not any(ok for ok, _ in judged):
-            reasons.append("Design basis: " + "; ".join(why for _, why in judged))
+        values = design.design_basis_lines(body)
+        if not values:
+            reasons.append("Design basis: line missing")
+        else:
+            judged = [design.judge_value(value) for value in values]
+            if not any(ok for ok, _ in judged):
+                reasons.append("Design basis: " + "; ".join(why for _, why in judged))
     additions, deletions = _count(pr, "additions"), _count(pr, "deletions")
     if additions is None or deletions is None:
         reasons.append("changed-line counts unreadable")
+    elif type(size_limit) is not int or size_limit < 0:
+        reasons.append("size limit unreadable")
     elif additions + deletions > size_limit:
         reasons.append(f"size {additions + deletions} exceeds {size_limit} changed lines")
-    if not scan_clean():
+    try:
+        scan_passed = scan_clean() is True
+    except Exception:
+        scan_passed = False
+    if not scan_passed:
         reasons.append("secret and personal-data scan failed or unreadable")
     return reasons
