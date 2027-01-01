@@ -49,8 +49,8 @@ below together and never does anything outside them:
    (`not-git-ignored`) and listed. A cache directory with any file open or mapped by a running process (a
    virtualenv in use, for example, even when that process works elsewhere) is kept (`in-use-by-process`), and
    if the open-file scan itself fails every cache is kept. It does not touch user-level or system caches.
-3. **A same-day change notice** through the free-space alert's existing notifier, one line per worktree
-   removed or cache-stripped, naming the tree, tier and reason. A run with no changes sends no notice.
+3. **A same-day change notice** stored as a Neotoma `escalation` through `lib/notify/neotoma_sink.py`,
+   one line per changed tree. A run with no changes stores no notice.
 4. **A free-space alert** (see below).
 5. **An approval list** of everything it did not act on (see below).
 
@@ -68,8 +68,10 @@ The pieces are also available separately for ad-hoc use: `--require-merged`, `--
 Three things keep a worktree out of every tier (removal, cache deletion):
 
 - a path in `<state dir>/never_touch.txt`, one absolute or `~`-relative path per line. The first run copies
-  `execution/scripts/worktree_prune_keep.txt` into the state directory; later runs preserve operator edits.
-  The shipped configuration names the two review scan trees. `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` and
+  the generic `execution/scripts/worktree_prune_keep.txt` into the state directory and writes a seed marker.
+  Add this host's paths to the private copy by hand. Later runs never recreate a missing private copy:
+  a missing, unreadable or malformed list stops both removal and cache deletion and reports
+  `keep list missing or unreadable: nothing was removed`. `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` and
   `--never-touch` add paths to the same guard. Kept trees appear on the approval list as kept on purpose;
 - `git worktree lock <path>` (already honored);
 - a file or directory named **`.ateles-keep`** at the worktree root (`touch <worktree>/.ateles-keep`). It need
@@ -97,30 +99,19 @@ be attempted (notifier unavailable) or was not reported as sent does **not** dis
 again on the next run (so, if the notifier holds the message for later and also reports not-sent, a later run
 may send it again). Free space below 5 GiB is critical severity. State is `<state dir>/alert_state.json`.
 
-The text is written for someone reading it on a phone: a plain first sentence with free space in GB; what this
+The text starts with a plain sentence giving free space in GB; what this
 run already cleared or removed and about how much it freed (or "freed nothing"); that nothing else was
 deleted, with the count and size of items waiting for a decision; the next step (optional and safe, urgent
 wording when critical); how to keep a folder; and the list's path last.
 
 Each attempt is written to `<state dir>/alerts.jsonl` (the durable record, with `delivered`, written whether
 or not delivery works), and every run's `runs.jsonl` line carries `alert` and `alert_severity` (0 = fine,
-1 = below threshold, 2 = critical), also while the alert is suppressed. Delivery goes through the repo's
-existing operator notifier, `lib/notify` (`Notifier.send`, Apprise/Telegram-backed, called with
-`email_eligible=False`), imported lazily; this job adds no credentials, transport or scheduler. The notifier
-also sends the change notice after an applying run, using the same transport. Its delivery result appears in
-`runs.jsonl` as `change_notice`, and the attempt is recorded in `alerts.jsonl` as `worktree-changes`.
-The notifier needs an interpreter with its dependencies and its own transport settings in the job's environment: the
-daemon venv (`~/ateles-rc-src/.venv`, from `execution/scripts/daemon-requirements.txt`) has `httpx` but
-not `apprise`, which the notifier needs to send at all (without it the notifier only logs). This change does
-**not** touch that requirements file: adding a notifier transport to the shared deployment venv would switch on
-real alert delivery for the other daemons that use the same notifier too, which changes how the swarm
-notifies the operator and is a separate operator decision. Until that is decided, an alert is recorded
-durably in `alerts.jsonl` with `delivered: false` and retried on every run; nothing is lost and nothing is
-silently dropped. Real delivery also needs the transport settings in the job's environment, and stays
-**unproven until it is activated and verified on the host**. If it cannot deliver, the record says so (`delivered: false`) and the next run retries.
-
-The job is scheduled at **08:30**, outside the notifier's 22:00 to 08:00 silence window, so a warn-level alert
-is delivered instead of being held until some other process drains the held queue.
+1 = below threshold, 2 = critical), also while the alert is suppressed. The change notice uses the existing Neotoma sink directly. Set `ATELES_NOTIFY_NEOTOMA_SINK=on` and
+provide the sink's existing Neotoma connection settings in the job environment. The notice uses blocker
+level so the sink's minimum-level filter includes it. `runs.jsonl` and `alerts.jsonl` report whether the
+record was stored and read back, stored without read-back, the sink was off, or storage failed. A delivery
+failure does not conceal or undo cleanup; the run summary prints a warning. A run with no changes stores
+no change notice.
 
 ## The tiers
 
@@ -342,11 +333,10 @@ development clone. Review the flags in the template first: it runs `--daily --ap
 `--protect-ignored`, 24 hours idle for the cache tier, the alert and the approval list) and caps a run at
 `--max 200`. It does not enable any archive tier and does not reference any script outside the repo. It
 uses the daemon convention for the interpreter, `{{CHECKOUT}}/.venv/bin/python3` (the deployment checkout,
-`~/ateles-rc-src`, as `docs/daemon_rc_autodeploy.md` prescribes), not `/usr/bin/python3`. It runs at 08:30
-local time, and a Mac that is asleep then runs it on wake. For the alert to be delivered, the notifier's
-transport settings must be in `EnvironmentVariables` and the interpreter's venv must have a notifier
-transport (the deployment venv does not today; that is a separate operator decision); otherwise alerts are
-only recorded in `alerts.jsonl` (`delivered: false`) and retried on each run.
+as `docs/daemon_rc_autodeploy.md` prescribes), not `/usr/bin/python3`. It runs at 08:30
+local time, and a Mac that is asleep then runs it on wake. The local alert journal records each
+free-space attempt and its delivery result. The change notice uses only the Neotoma sink and requires
+`ATELES_NOTIFY_NEOTOMA_SINK=on` in the scheduled job's environment.
 
 ```
 CHECKOUT=/path/to/a/clean/ateles/checkout
@@ -389,18 +379,16 @@ rm -f "$HOME/Library/LaunchAgents/com.ateles.worktree-prune-strip.plist"
 ```
 
 Verify: `launchctl list | grep worktree-prune` shows exactly one job, its `ProgramArguments` contain `--daily`
-and no path outside the checkout, and a `--daily` dry run writes `approval_list.md`. Verify the alert with
-dry runs and one test message, never with an applying run:
+and no path outside the checkout, and a `--daily` dry run writes `approval_list.md`. Verify the
+free-space alert wording with a dry run, then inspect notice status from a scheduled applying run:
 
 ```
 # 1. the wording and the firing logic: a dry run with a high threshold reports "would-fire" and shows the
 #    message in runs.jsonl / the printed summary; it sends and writes nothing and deletes nothing
 ATELES_WORKTREE_PRUNE_ALERT_GIB=100000 "$CHECKOUT/.venv/bin/python3" \
   "$CHECKOUT/execution/scripts/worktree_prune.py" --daily
-# 2. delivery: send one plain test message through the same notifier, with the same interpreter and the
-#    environment the job uses; True means the notifier reports it sent, and a phone must show it arrive
-"$CHECKOUT/.venv/bin/python3" -c "import sys; sys.path.insert(0, '$CHECKOUT/execution/scripts'); \
-import worktree_prune as w; print(w.send_notification('Worktree prune: delivery test, please ignore.', 1))"
+# 2. inspect an applying run's change_notice delivery state in runs.jsonl and the matching
+#    worktree-changes record in alerts.jsonl; stored-read-back includes a Neotoma entity id.
 ```
 
 Keep the old off-repo script and its archives until the operator has reviewed them; deleting them is a

@@ -1529,7 +1529,7 @@ def test_daily_keep_file_protects_both_tiers_and_lists_the_worktree(repo):
     sh("git", "worktree", "lock", locked, cwd=repo.main)
     state = repo.home + "/state"
     os.makedirs(state)
-    open(state + "/never_touch.txt", "w").write(w + "\n")
+    open(state + "/never_touch.txt", "w").write(wp.KEEP_HEADER + "\n" + w + "\n")
     code, summ = run_main(repo, "--daily", "--apply")
     assert code == 0 and summ["removed"] == summ["stripped_worktrees"] == 0
     assert os.path.isfile(w + "/node_modules/pkg/index.js")
@@ -1542,49 +1542,186 @@ def test_daily_seeds_an_editable_private_keep_file_once(repo):
     code, summ = run_main(repo, "--daily", "--dry-run")
     path = repo.home + "/state/never_touch.txt"
     assert code == 0 and os.path.isfile(path) and _mode(path) == 0o600
-    assert "ateles-wt-1916" in open(path).read()
-    open(path, "w").write("# operator edit\n")
+    assert open(path).read() == Path(wp.DEFAULT_KEEP_FILE).read_text()
+    assert open(repo.home + "/state/" + wp.KEEP_SEEDED_NAME).read() == "seeded\n"
+    open(path, "w").write(wp.KEEP_HEADER + "\n# operator edit\n")
     run_main(repo, "--daily", "--dry-run")
-    assert open(path).read() == "# operator edit\n"
+    assert open(path).read() == wp.KEEP_HEADER + "\n# operator edit\n"
+
+
+def test_daily_adopts_existing_legacy_keep_file_without_overwriting(repo):
+    w = repo.add_wt("legacy-keep")
+    state = repo.home + "/state"
+    os.makedirs(state)
+    path = state + "/never_touch.txt"
+    original = "# Default keep list, copied to private state\n" + w + "\n"
+    Path(path).write_text(original)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 0
+    assert Path(path).read_text() == original
+    assert Path(state + "/" + wp.KEEP_SEEDED_NAME).read_text() == "seeded\n"
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable", "malformed"])
+def test_daily_damaged_private_keep_list_stops_both_tiers(repo, monkeypatch, damage):
+    w = repo.add_wt("protected")
+    run_main(repo, "--daily", "--dry-run")
+    path = repo.home + "/state/never_touch.txt"
+    with open(path, "a") as f:
+        f.write(w + "\n")
+    if damage == "missing":
+        os.unlink(path)
+    elif damage == "malformed":
+        Path(path).write_text("no header\n" + w + "\n")
+    else:
+        real_open = os.open
+
+        def refuse_keep(file, *args, **kwargs):
+            if os.fspath(file) == path:
+                raise PermissionError("keep list unreadable")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(wp.os, "open", refuse_keep)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 2 and summ["status"] == "keep-list-error"
+    assert summ["reason"] == "keep list missing or unreadable: nothing was removed"
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert summ["change_notice"]["lines"] == 1
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+    if damage == "missing":
+        assert not os.path.lexists(path)
+
+
+def test_daily_detached_evidence_withdrawn_before_action_keeps_tree_and_cache(repo, monkeypatch):
+    w = repo.add_wt("evidence-withdrawn")
+    head = sh("git", "rev-parse", "HEAD", cwd=w)
+    sh("git", "checkout", "-q", "--detach", cwd=w)
+    age(w)
+    original_analyze = wp.analyze
+    analyzed = []
+    monkeypatch.setattr(wp, "cwdset", lambda: (0, set()))
+    monkeypatch.setattr(wp, "open_file_paths", lambda: (True, set()))
+
+    def analyze_then_withdraw(entry, full):
+        result = original_analyze(entry, full)
+        if entry["wt"] == w:
+            assert result["status"] == "ELIGIBLE"
+            analyzed.append(True)
+        return result
+
+    monkeypatch.setattr(wp, "merged_heads", lambda main, branch: {head} if not analyzed else set())
+    monkeypatch.setattr(wp, "analyze", analyze_then_withdraw)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and analyzed
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
 
 
 def test_daily_notices_each_changed_tree_once_and_none_on_idle_run(repo, monkeypatch):
+    from lib.notify import neotoma_sink
+
     removed = repo.add_wt("notice-removed")
     stripped = repo.add_wt("notice-stripped", old=30)
-    sent = []
-    monkeypatch.setattr(
-        wp,
-        "send_notification",
-        lambda msg, sev: sent.append((msg, sev))
-        or {"available": True, "returned": True, "error": ""},
-    )
+    stored = []
+    monkeypatch.setenv(neotoma_sink.MODE_ENV, "on")
+    monkeypatch.setenv(neotoma_sink.MIN_LEVEL_ENV, "warn")
+    monkeypatch.setattr(neotoma_sink, "_credentials", lambda: ("https://example.invalid", "test-token"))
+
+    def post(url, token, payload):
+        assert url.endswith("/store")
+        stored.append(payload["entities"][0])
+        return {"entities": [{"entity_id": "ent_test"}]}
+
+    monkeypatch.setattr(neotoma_sink, "_http_post", post)
+    monkeypatch.setattr(neotoma_sink, "_http_get", lambda url, token: {"snapshot": stored[-1]})
+    monkeypatch.setattr(wp, "send_notification", lambda *a, **k: pytest.fail("external transport reached"))
     monkeypatch.setattr(wp, "dfree_gb", lambda: 100.0)
     code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
     assert code == 0 and summ["removed"] == 1 and summ["stripped_worktrees"] == 1
-    assert len(sent) == 1
-    lines = sent[0][0].splitlines()
+    assert len(stored) == 1
+    assert stored[0]["entity_type"] == "escalation"
+    assert "level:blocker" in stored[0]["tags"]
+    lines = stored[0]["body"].splitlines()[1:]
     assert len(lines) == 2
     assert any("plain" in line and "reason=" in line for line in lines)
     assert any("strip" in line and "reason=" in line for line in lines)
     assert any(removed in line for line in lines)
     assert any(stripped in line for line in lines)
-    sent.clear()
+    assert summ["change_notice"]["state"] == "stored-read-back"
+    assert summ["change_notice"]["delivery"]["entity_id"] == "ent_test"
+    stored.clear()
     code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
-    assert code == 0 and sent == []
+    assert code == 0 and stored == []
 
 
 def test_daily_records_an_undelivered_change_notice(repo, monkeypatch):
+    import types
+
     w = repo.add_wt("notice-undelivered")
     monkeypatch.setattr(wp, "dfree_gb", lambda: 100.0)
-    monkeypatch.setattr(
-        wp, "send_notification",
-        lambda msg, sev: {"available": True, "returned": False, "error": ""},
-    )
+    fake = types.ModuleType("lib.notify")
+    fake.neotoma_sink = SimpleNamespace(store_verified_notice=lambda **kw: {"state": "sink-off", "reason": "setting not on"})
+    monkeypatch.setitem(sys.modules, "lib.notify", fake)
+    monkeypatch.setattr(wp, "send_notification", lambda *a, **k: pytest.fail("external transport reached"))
     code, summ = run_main(repo, "--daily", "--apply")
     assert code == 0 and not os.path.exists(w)
-    assert summ["change_notice"]["state"] == "undelivered"
+    assert summ["change_notice"]["state"] == "sink-off"
     record = json.loads(open(repo.home + "/state/alerts.jsonl").read().splitlines()[-1])
     assert record["kind"] == "worktree-changes" and record["delivered"] is False
+    assert record["delivery"]["reason"] == "setting not on"
+
+
+def test_daily_partial_cache_deletion_records_one_notice_line(repo, monkeypatch):
+    import types
+
+    w = repo.add_wt("partial-cache", old=30)
+    original_rmtree = shutil.rmtree
+    stored = []
+
+    def remove_part_then_fail(path, *args, **kwargs):
+        if path == w + "/node_modules":
+            os.unlink(path + "/pkg/index.js")
+            raise OSError("partial deletion")
+        return original_rmtree(path, *args, **kwargs)
+
+    fake = types.ModuleType("lib.notify")
+    fake.neotoma_sink = SimpleNamespace(
+        store_verified_notice=lambda **kw: stored.append(kw) or {"state": "stored-read-back", "entity_id": "ent_partial"}
+    )
+    monkeypatch.setitem(sys.modules, "lib.notify", fake)
+    monkeypatch.setattr(wp, "cwdset", lambda: (0, set()))
+    monkeypatch.setattr(wp, "open_file_paths", lambda: (True, set()))
+    monkeypatch.setattr(wp.shutil, "rmtree", remove_part_then_fail)
+    monkeypatch.setattr(wp, "dfree_gb", lambda: 100.0)
+    code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
+    assert code == 0 and summ["removed"] == 0
+    assert summ["stripped_worktrees"] == 1 and summ["strip_bytes_freed"] > 0
+    assert summ["change_notice"]["state"] == "stored-read-back"
+    assert summ["change_notice"]["lines"] == 1 and len(stored) == 1
+    assert stored[0]["message"].splitlines() == [
+        w + " tier=strip reason=partial-cache-removal dirs="
+    ]
+
+
+def test_change_notice_sink_reports_failed_and_unverified_stores(monkeypatch):
+    from lib.notify import neotoma_sink
+
+    monkeypatch.setenv(neotoma_sink.MODE_ENV, "on")
+    monkeypatch.setenv(neotoma_sink.MIN_LEVEL_ENV, "warn")
+    monkeypatch.setattr(neotoma_sink, "_credentials", lambda: ("https://example.invalid", "test-token"))
+    monkeypatch.setattr(neotoma_sink, "_http_post", lambda *a: {"entities": [{"entity_id": "ent_test"}]})
+    monkeypatch.setattr(neotoma_sink, "_http_get", lambda *a: {"snapshot": {"title": "wrong"}})
+    monkeypatch.setattr(neotoma_sink.time, "sleep", lambda seconds: None)
+    result = neotoma_sink.store_verified_notice(message="changed", level="blocker", handler="worktree-prune")
+    assert result["state"] == "stored-unverified" and result["entity_id"] == "ent_test"
+
+    def fail_store(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(neotoma_sink, "_http_post", fail_store)
+    result = neotoma_sink.store_verified_notice(message="changed", level="blocker", handler="worktree-prune")
+    assert result["state"] == "failed" and "storage unavailable" in result["reason"]
 
 
 def test_daily_dry_run_flag_deletes_nothing(repo):

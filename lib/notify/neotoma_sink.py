@@ -474,6 +474,74 @@ def _http_get(url: str, token: str) -> Any:
     return resp.json()
 
 
+def store_verified_notice(
+    *, message: str, level: str, handler: str, notice_key: str | None = None
+) -> dict[str, Any]:
+    """Store a one-off notice with this sink's escalation mapping and verify its record.
+
+    This synchronous path lets a batch job report delivery honestly. It does not
+    enqueue a transport notification or claim that a spool entry was delivered.
+    """
+    if mode() != "on":
+        return {"state": "sink-off", "reason": f"{MODE_ENV} is not on"}
+    if level not in LEVEL_RANK or LEVEL_RANK[level] < LEVEL_RANK[min_level()]:
+        return {"state": "sink-off", "reason": f"{MIN_LEVEL_ENV} excludes {level}"}
+    base, token = _credentials()
+    if not base or not token:
+        return {"state": "failed", "reason": "Neotoma sink credentials unavailable"}
+    daemon = sanitize_daemon(handler)
+    key = notice_key or derive_key(handler, message)
+    skey = f"{level}\0{key}"
+    title = build_title(daemon, level, readable_text(message), shape=title_shape(skey))
+    entity = build_entity(
+        daemon=daemon, level=level, title=title, message=message, skey=skey
+    )
+    # Batch notices must preserve every changed-tree line; the ordinary alert
+    # body cap would silently truncate a busy prune run.
+    entity["body"] = f"{UNTRUSTED_MARKER}\n{scrub(message)}"
+    try:
+        data = _http_post(
+            f"{base}/store",
+            token,
+            {
+                "idempotency_key": str(uuid.uuid4()),
+                "observation_source": "workflow_state",
+                "entities": [entity],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "failed", "reason": f"{type(exc).__name__}: {exc}"[:200]}
+    entity_id = None
+    if isinstance(data, dict):
+        entity_id = next(
+            (
+                row["entity_id"]
+                for row in (data.get("entities") or [])
+                if isinstance(row, dict) and row.get("entity_id")
+            ),
+            None,
+        )
+    if not entity_id:
+        return {"state": "stored-unverified", "reason": "store returned no entity id"}
+    for attempt in range(3):
+        try:
+            snapshot = _http_get(f"{base}/entities/{entity_id}", token)
+            row = snapshot.get("snapshot") if isinstance(snapshot, dict) else None
+            if (
+                isinstance(row, dict)
+                and row.get("title") == title
+                and row.get("body") == entity["body"]
+            ):
+                return {"state": "stored-read-back", "entity_id": entity_id}
+        except Exception as exc:  # noqa: BLE001
+            reason = f"read-back {type(exc).__name__}: {exc}"[:200]
+        else:
+            reason = "read-back did not identify stored entity"
+        if attempt < 2:
+            time.sleep(0.1)
+    return {"state": "stored-unverified", "entity_id": entity_id, "reason": reason}
+
+
 # ── public API ───────────────────────────────────────────────────────────────
 
 

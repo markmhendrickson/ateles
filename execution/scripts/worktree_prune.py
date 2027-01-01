@@ -98,6 +98,9 @@ ERR_MIN_CALLS = 20
 # whatever the configuration says; ATELES_WORKTREE_PRUNE_NEVER_TOUCH adds to this list.
 DEFAULT_NEVER_TOUCH = ("~/ateles-rc-src", "~/neotoma-rc-src")
 KEEP_FILE_NAME = "never_touch.txt"
+KEEP_SEEDED_NAME = "never_touch.seeded"
+KEEP_HEADER = "# Worktree prune keep list"
+LEGACY_KEEP_HEADER_PREFIX = "# Default keep list, copied to "
 DEFAULT_KEEP_FILE = os.path.join(os.path.dirname(__file__), "worktree_prune_keep.txt")
 
 # Resolved by configure(); module-level so the helpers below stay simple.
@@ -225,6 +228,10 @@ class ConfigError(ValueError):
     """A configuration value that would silently do the wrong thing; the run stops before doing anything."""
 
 
+class KeepListError(ConfigError):
+    """The private keep list cannot be trusted; no cleanup tier may run."""
+
+
 def _path_list(value, label):
     """os.pathsep-separated paths -> absolute, ~-expanded, de-duplicated list (empty entries dropped).
 
@@ -262,43 +269,64 @@ def read_keep_file(path):
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
-            raise ConfigError("keep list %s is not a regular file" % path)
+            raise KeepListError("keep list %s is not a regular file" % path)
         with os.fdopen(fd) as f:
             lines = f.readlines()
     except (OSError, UnicodeError) as ex:
-        raise ConfigError("cannot read keep list %s: %s" % (path, ex)) from ex
+        raise KeepListError("cannot read keep list %s: %s" % (path, ex)) from ex
+    if not lines or not (
+        lines[0].strip() == KEEP_HEADER
+        or lines[0].startswith(LEGACY_KEEP_HEADER_PREFIX)
+    ):
+        raise KeepListError("keep list %s has no valid header" % path)
     out = []
     for number, line in enumerate(lines, 1):
         value = line.strip()
         if not value or value.startswith("#"):
             continue
-        paths = _path_list(value, "%s:%d" % (path, number))
+        try:
+            paths = _path_list(value, "%s:%d" % (path, number))
+        except ConfigError as ex:
+            raise KeepListError(str(ex)) from ex
         if len(paths) != 1:
-            raise ConfigError("%s:%d: expected one path per line" % (path, number))
+            raise KeepListError("%s:%d: expected one path per line" % (path, number))
         if paths[0] not in out:
             out.append(paths[0])
     return out
 
 
 def install_keep_file():
-    """Seed the editable state-dir keep list once; never overwrite operator edits."""
+    """Seed once, then record and verify that the private list owns its future state."""
     path = os.path.join(BASE, KEEP_FILE_NAME)
-    if os.path.lexists(path):
-        return
-    with open(DEFAULT_KEEP_FILE) as source:
-        data = source.read()
-    fd, temporary = tempfile.mkstemp(prefix=".never_touch-", dir=BASE)
+    marker = os.path.join(BASE, KEEP_SEEDED_NAME)
+    if not os.path.lexists(marker):
+        if not os.path.lexists(path):
+            with open(DEFAULT_KEEP_FILE) as source:
+                data = source.read()
+            fd, temporary = tempfile.mkstemp(prefix=".never_touch-", dir=BASE)
+            try:
+                with os.fdopen(fd, "w") as target:
+                    target.write(data)
+                    target.flush()
+                    os.fsync(target.fileno())
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    pass
+            finally:
+                os.unlink(temporary)
+        read_keep_file(path)
+        with open_private(marker, "a") as f:
+            f.write("seeded\n")
+            f.flush()
+            os.fsync(f.fileno())
     try:
-        with os.fdopen(fd, "w") as target:
-            target.write(data)
-            target.flush()
-            os.fsync(target.fileno())
-        try:
-            os.link(temporary, path)  # publish a complete file, without replacing an operator edit
-        except FileExistsError:
-            pass
-    finally:
-        os.unlink(temporary)
+        with open(marker) as f:
+            if f.read() != "seeded\n":
+                raise KeepListError("keep list seed marker is malformed")
+    except OSError as ex:
+        raise KeepListError("cannot read keep list seed marker: %s" % ex) from ex
+    return read_keep_file(path)
 
 
 def configure(env=None, cli=None):
@@ -344,11 +372,6 @@ def configure(env=None, cli=None):
     never = [
         os.path.join(H, p[2:]) for p in DEFAULT_NEVER_TOUCH
     ]  # entries are '~/<name>'
-    keep_path = os.path.join(BASE, KEEP_FILE_NAME)
-    keep_source = keep_path if os.path.lexists(keep_path) else DEFAULT_KEEP_FILE
-    for p in read_keep_file(keep_source):
-        if p not in never:
-            never.append(p)
     for p in _path_list(
         env.get(ENV_PREFIX + "NEVER_TOUCH"), ENV_PREFIX + "NEVER_TOUCH"
     ) + _path_list(os.pathsep.join(cli.get("never_touch") or []), "--never-touch"):
@@ -1727,26 +1750,48 @@ def send_notification(message, severity):
 
 
 def deliver_change_notice(lines, ts):
-    """Send one same-day notice for actual changes, using the free-space alert's notifier."""
+    """Store one same-day change notice as a verified Neotoma escalation."""
     if not lines:
         return {"state": "none", "lines": 0}
     message = "\n".join(lines)
-    delivery = send_notification(message, 1)
-    delivered = bool(delivery.get("available") and delivery.get("returned"))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from lib.notify import neotoma_sink  # noqa: PLC0415
+
+        delivery = neotoma_sink.store_verified_notice(
+            message=message,
+            level="blocker",
+            handler="worktree-prune",
+            notice_key="worktree-changes:" + ts,
+        )
+    except Exception as ex:  # noqa: BLE001
+        delivery = {
+            "state": "failed",
+            "reason": ("%s: %s" % (type(ex).__name__, ex))[:200],
+        }
     record = {
         "ts": ts,
         "kind": "worktree-changes",
         "message": message,
         "delivery": delivery,
-        "delivered": delivered,
+        "delivered": delivery["state"] == "stored-read-back",
     }
-    with open_private(_alert_path("alerts.jsonl"), "a") as f:
-        f.write(json.dumps(record, sort_keys=True) + "\n")
-    return {
-        "state": "sent" if delivered else "undelivered",
+    journal_error = ""
+    try:
+        with open_private(_alert_path("alerts.jsonl"), "a") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError as ex:
+        journal_error = str(ex)[:200]
+    result = {
+        "state": delivery["state"],
         "lines": len(lines),
         "delivery": delivery,
     }
+    if journal_error:
+        result["journal_error"] = journal_error
+    return result
 
 
 def evaluate_alert(free_gb, apply_, run=None):
@@ -2050,7 +2095,6 @@ def _main(argv):
     STRIP["idle_hours"] = idle_windows(a.idle_hours)
 
     ensure_private_dir(BASE)
-    install_keep_file()
     ensure_private_dir(LOGDIR)
     t0 = time.time()
     ts = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -2062,6 +2106,36 @@ def _main(argv):
     except OSError:
         write_summary({"ts": ts, "mode": mode, "status": "skipped-locked"})
         return 0
+    try:
+        for path in install_keep_file():
+            if path not in NEVER:
+                NEVER.append(path)
+    except (KeepListError, OSError) as ex:
+        reason = "keep list missing or unreadable: nothing was removed"
+        notice = {"state": "none", "lines": 0}
+        if a.apply:
+            try:
+                notice = deliver_change_notice([reason], ts)
+            except OSError as notice_error:
+                notice = {
+                    "state": "failed",
+                    "lines": 1,
+                    "delivery": {"state": "failed", "reason": str(notice_error)[:200]},
+                }
+        summary = {
+            "ts": ts,
+            "mode": mode,
+            "status": "keep-list-error",
+            "reason": reason,
+            "detail": str(ex)[:200],
+            "removed": 0,
+            "stripped_worktrees": 0,
+            "strip_bytes_freed": 0,
+            "change_notice": notice,
+        }
+        write_summary(summary)
+        print(reason + "; " + str(ex), file=sys.stderr)
+        return 2
     if (
         a.apply and MANUAL_PROGRESS
     ):  # a dry run is read-only, so only apply yields to a manual cleanup
@@ -2289,8 +2363,22 @@ def _main(argv):
         try:
             notice = deliver_change_notice(notice_lines, ts)
         except OSError as ex:
-            notice = {"state": "error", "lines": len(notice_lines), "error": str(ex)[:200]}
+            notice = {
+                "state": "failed",
+                "lines": len(notice_lines),
+                "delivery": {"state": "failed", "reason": str(ex)[:200]},
+            }
             log("WARN change notice not recorded: %s" % ex)
+    if notice["state"] in ("sink-off", "failed", "stored-unverified"):
+        detail = notice.get("delivery", {}).get("reason", "")
+        log("WARN change notice delivery %s: %s" % (notice["state"], detail))
+        print(
+            "WARNING: change notice delivery %s: %s" % (notice["state"], detail),
+            file=sys.stderr,
+        )
+    if notice.get("journal_error"):
+        log("WARN change notice journal not written: %s" % notice["journal_error"])
+        print("WARNING: change notice journal not written: %s" % notice["journal_error"], file=sys.stderr)
     summ = {
         "ts": ts,
         "mode": mode,
