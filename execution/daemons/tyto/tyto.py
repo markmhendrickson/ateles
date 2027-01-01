@@ -780,11 +780,12 @@ to query events in a **±90-minute window** around this timestamp. Do this for E
 detected meeting segment (if multiple), using the segment's approximate start time.
 
 For each matched calendar event:
-- Extract title, attendees (name + email), start/end time.
-- Cross-reference attendees with speaker labels in the transcript to resolve real names
-  for diarized [Speaker_0], [Speaker_1], etc. labels.
-- Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
-- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
+- Follow /analyze-meeting's Person-data checks exactly before retaining any attendee,
+  resolving a speaker from an attendee, storing a `calendar_event`, linking a
+  participant, or using an email in a recap draft. Only eligible attendees may
+  be used; only participants passing the CONTACT-LINK CHECK may be named or linked.
+  Never read, copy, or store the calendar event title. If a check cannot be
+  confirmed, follow the skill's restrictive branch and use role labels.
 
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.

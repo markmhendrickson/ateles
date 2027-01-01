@@ -105,11 +105,16 @@ def arg(cmd, flag):
 # ── Default-path guarantee ──
 #
 # The values below were built by origin/main's tyto.py (before this opt-in
-# existed) from this same fixture: the prompt with the recording path replaced
-# by <REC>, hashed, and the exact job_launch keyword arguments with the
-# fixture folders replaced by placeholders. With no marker, today's build must
-# match them exactly.
+# existed) from this same fixture. Restore only the reviewed calendar block
+# before hashing, so every other byte stays pinned to main.
 MAIN_DEFAULT_PROMPT_SHA256 = 'cd55dcb6035a3737132d2e61154a4a9d18887e0d6a3982549b4dcbfb155ca85f'
+MAIN_CALENDAR_BLOCK = '''For each matched calendar event:
+- Extract title, attendees (name + email), start/end time.
+- Cross-reference attendees with speaker labels in the transcript to resolve real names
+  for diarized [Speaker_0], [Speaker_1], etc. labels.
+- Store a `calendar_event` entity and link it to the `meeting_analysis` via REFERS_TO.
+- Use attendee emails to stage Gmail recap drafts (per Step 5 of the skill).
+'''
 MAIN_DEFAULT_LAUNCH = {
     'allowed': (
         'Read(/<REC_DIR>/**)', 'Read(/<REPO>/**)', 'Read(/<NEOTOMA>/**)',
@@ -143,9 +148,11 @@ def default_build(rig, module):
         return rule
 
     launch = {**kwargs, 'allowed': tuple(norm(rule) for rule in kwargs['allowed'])}
-    digest = hashlib.sha256(
-        prompt.replace(str(rig.recording), '<REC>').encode('utf-8')
-    ).hexdigest()
+    normalized = prompt.replace(str(rig.recording), '<REC>')
+    start = normalized.index('For each matched calendar event:\n')
+    end = normalized.index('If no calendar event matches', start)
+    baseline = normalized[:start] + MAIN_CALENDAR_BLOCK + '\n' + normalized[end:]
+    digest = hashlib.sha256(baseline.encode('utf-8')).hexdigest()
     return digest, launch
 
 
@@ -155,6 +162,134 @@ def test_no_marker_builds_exactly_what_main_builds(rig):
     assert launch == MAIN_DEFAULT_LAUNCH
     assert digest == MAIN_DEFAULT_PROMPT_SHA256
     assert not rig.work_root.exists()
+
+
+def test_default_prompt_defers_person_data_to_skill_checks(rig):
+    prompt = run(rig)
+    instructions = prompt.split('## Tyto pre-analysis instructions', 1)[1].split(
+        '## Invocation', 1
+    )[0]
+    assert 'Person-data checks' in instructions
+    assert 'CONTACT-LINK CHECK' in instructions
+    assert 'Never read, copy, or store the calendar event title' in instructions
+    assert 'If a check cannot be' in instructions
+    for conflicting_instruction in (
+        'Extract title, attendees',
+        'Cross-reference attendees with speaker labels',
+        'Store a `calendar_event` entity and link it',
+        'Use attendee emails to stage Gmail recap drafts',
+    ):
+        assert conflicting_instruction not in instructions
+
+
+def test_analyze_meeting_raw_source_exception_is_narrow():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    checks = skill.split('## Person-data checks', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    for section in (checks, store):
+        assert 'raw transcript' in section
+        assert 'stored once' in section
+        assert 'unmodified' in section
+        assert 'source attachment only' in section
+        assert 'CONTACT-LINK CHECK' in section
+        assert 'role labels' in section
+        assert 'never copied into a contact profile or a derived output' in section
+    assert 'This exception covers only that source attachment' in store
+    assert 'do not gate the attachment on the CONTACT-LINK CHECK' in store
+    assert 'Every derived output' in store
+    assert 'raw transcript attachment is gated by the CONTACT-LINK CHECK' not in skill
+
+
+def test_analyze_meeting_person_data_fail_closed_contract():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    checks = skill.split('## Person-data checks', 1)[1].split('## Step 1:', 1)[0]
+    report = skill.split('## Step 7:', 1)[0].split('## Person-data checks\n', 1)[-1]
+    reply = skill.split('## Step 11: Surface to the user', 1)[1]
+    assert 'exact email or other exact identifier match' in checks
+    assert 'entity records a relationship to the operator' in checks
+    assert 'no objection or stop-tracking marker' in checks
+    assert 'BEFORE the `calendar_event` is stored' in checks
+    assert 'Before creating any `REFERS_TO` edge' in checks
+    assert 'retrieval error, partial read, unknown shape' in checks
+    assert 'do not link it, do not edit or delete it, leave `calendar_event_entity_id` null' in checks
+    assert 'eligibility UNVERIFIED' in checks
+    assert 'retry the read' in checks
+    calendar_read = ('Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; '
+                     'retry the read; no attendee or calendar-event data from that match '
+                     'is stored or linked by this run; the meeting analysis is stored '
+                     'without the calendar link.')
+    ineligible_attendee = ('Calendar event not linked: stored attendee ineligible; '
+                           'eligibility for reuse UNVERIFIED; event id <entity_id>; '
+                           'retry the eligibility check after reviewing the stored attendee '
+                           'record; no attendee or calendar-event data from that match is '
+                           'stored or linked by this run; the meeting analysis is stored '
+                           'without the calendar link.')
+    contact_unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
+                          'if known, otherwise source reference>; retry the exact-identifier '
+                          'lookup and relationship/objection read; no contact is created '
+                          'or linked; the meeting analysis is stored with a role label '
+                          'and without a contact link.')
+    attendee_unverified = ('Attendee eligibility UNVERIFIED: event id '
+                           '<calendar_event_id or entity_id>; retry the exact-identifier '
+                           'lookup and relationship/objection read; no data for the affected '
+                           'attendee is stored or linked by this run; the meeting analysis '
+                           'is stored without that attendee.')
+    calendar_lookup_unverified = ('Calendar lookup UNVERIFIED: source id <ref>; retry the '
+                                  'calendar search; no attendee or calendar-event data from '
+                                  'that lookup is stored or linked by this run; the meeting '
+                                  'analysis is stored without a calendar link.')
+    for sentence in (calendar_read, ineligible_attendee, contact_unverified):
+        assert sentence in checks
+        assert sentence in report
+        assert sentence in reply
+    for sentence in (attendee_unverified, calendar_lookup_unverified):
+        assert sentence in report
+        assert sentence in reply
+    assert 'stored attendee data predates the checks' not in skill
+    for reason in ('no recorded relationship', 'objection on record',
+                   'missing identifier', 'check could not complete'):
+        assert reason in checks
+        assert reason in report
+        assert reason in reply
+    assert 'no exact identifier | no recorded relationship | objection recorded | UNVERIFIED' in report
+
+
+def test_analyze_meeting_derived_output_contract():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    report = skill.split('Template:', 1)[1].split('## Step 7:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    assert 'The calendar event\'s title is never read, copied or stored' in skill
+    assert 'NO verbatim quotes' in skill
+    assert 'matched @ <start_time>' in report
+    assert 'calendar title' not in report.lower()
+    assert 'calendar_event_entity_id' in store
+    assert ('`person_data_checks` (object: `attendees_stored`, '
+            '`attendees_not_stored`, `participants_linked`, '
+            '`participants_not_linked` as counts') in store
+    assert ('`not_linked` as array of `{ label, reason }` with role labels only; '
+            'use `UNVERIFIED` for an unavailable, unreadable or incomplete lookup') in store
+    assert 'no title' in store
+    assert '`decisions` (array of `{ what, who }` — paraphrase' in store
+    assert '`recap_message` per LINKED participant' in store
+    assert '`backed_by` (paraphrase — private)' in store
+    assert '`quote`' not in store
+    assert '`calendar_title`' not in store
+
+
+def test_analyze_meeting_identity_uses_transcript_text_in_every_source_mode():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    provenance = skill.split('**Opaque provenance.**', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    idempotency = skill.split('### Idempotency', 1)[1].split('## Step 8:', 1)[0]
+    for section in (provenance, idempotency):
+        assert 'SHA-256 of the transcript text exactly as stored' in section
+        assert 'first 12 hex characters' in section
+        assert 'file, pasted text, or transcription entity' in section
+        assert 'transcription entity id' in section
+        assert 'never part of the key' in section
+    assert '`transcription_entity_id`' in store
+    assert 'sha256(<ref>)' not in skill
+    assert 'derived from the transcription entity id or the transcript content' not in skill
 
 
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
