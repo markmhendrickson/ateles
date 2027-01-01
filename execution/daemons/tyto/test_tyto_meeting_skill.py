@@ -9,6 +9,7 @@ final process start is stubbed.
 """
 import hashlib
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -155,6 +156,128 @@ def test_no_marker_builds_exactly_what_main_builds(rig):
     assert launch == MAIN_DEFAULT_LAUNCH
     assert digest == MAIN_DEFAULT_PROMPT_SHA256
     assert not rig.work_root.exists()
+
+
+def test_supplementary_skill_guards_contact_and_quote_outputs():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text()
+    assert 'CONTACT-LINK CHECK' in skill
+    assert 'create no contact, no' in skill
+    assert 'verbatim quotes are allowed only for LINKED participants' in skill
+    assert 'Attach the raw source' in skill and 'minimized, role-labeled paraphrase' in skill
+
+
+def test_analyze_neotoma_feedback_unlinked_output_contract():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    participant = skill.split('## Participant data in every output', 1)[1].split('## Step 1:', 1)[0]
+    report = skill.split('Template:', 1)[1].split('## Step 5:', 1)[0]
+    reply = skill.split('## Step 7: Surface to the user', 1)[1].split('## Behavior rules', 1)[0]
+    retry = ('Contact lookup UNVERIFIED: <role label>; if source_reference is a hash, '
+             're-run the skill with the same source; the hash lets you confirm it is '
+             'the same content; if source_reference is unavailable, re-provide the '
+             'source (paste or point to it) and re-run; no contact is created or '
+             'linked; no source entity id is shown.')
+    safe_reference = ('For unlinked/UNVERIFIED participants, use '
+                      '`source_reference = sha256:<first 12 hex chars of the '
+                      'source content SHA-256>` when source content is available; '
+                      'otherwise use `source_reference = unavailable`; never '
+                      'store or display the original path, URL, entity id, or basename.')
+    for section in (participant, report, reply):
+        assert retry in section
+        assert safe_reference in section
+    assert 'LINKED: contact=<id>, product_feedback=<id>, conversation=<id>; unlinked/UNVERIFIED: show only the opaque source reference' in report
+    assert 'never a contact or source entity id' in report
+    assert 'For LINKED participants, source entity ids may be shown under Created or Retrieved.' in reply
+    assert 'omit created or retrieved source entities and source relationships from the closing section' in reply
+    assert 'labeled `paraphrase: ...`' in participant
+    assert 'without quote marks or identifying details' in participant
+
+
+def test_analyze_neotoma_feedback_step5_sink_sweep():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+
+    def verify(text):
+        participant = text.split('## Participant data in every output', 1)[1].split('## Step 1:', 1)[0]
+        step5 = text.split('## Step 5:', 1)[1].split('## Step 6:', 1)[0]
+        report = text.split('Template:', 1)[1].split('## Step 5:', 1)[0]
+        reply = text.split('## Step 7: Surface to the user', 1)[1].split('## Behavior rules', 1)[0]
+        sweep = step5.split('### Sink sweep', 1)[1].split('### Relationships', 1)[0]
+        rows = [line for line in sweep.splitlines() if line.startswith('| ')][2:]
+        expected = {
+            '`conversation` title and current user `agent_message`': 'role-label the title and store only a minimized paraphrase',
+            '`feedback_analysis` fields (`contact_name`, axes, `source_reference`, `source_file`, `data_source`, `report_path`)': 'use the opaque reference or `unavailable`',
+            'new `product_feedback` and follow-up tasks': 'never link a contact',
+            'report `Source:`, `Related entities`, Step 7 reply and closing `Neotoma` section': 'never a source entity id or original locator',
+            'raw-source `file_path` / `file_content` attachment, scraper `api_response_data`, and `EMBEDS` asset': 'embed only that minimized asset',
+            'sidecar contact ids and contact relationships': 'write no contact id, create no contact and omit contact relationships',
+            'source `conversation` and existing `product_feedback` relationships': 'never persist a source entity id',
+            '`file_idempotency_key` and report filename': 'never a participant name or source basename',
+            'closing assistant `agent_message`': 'never the raw source locator or speech',
+        }
+        parsed = {row.split('|')[1].strip(): row for row in rows}
+        assert len(rows) == len(parsed) == len(expected) == 9
+        assert set(parsed) == set(expected)
+        for sink, rule in expected.items():
+            assert 'LINKED:' in parsed[sink] and 'unlinked/UNVERIFIED:' in parsed[sink]
+            assert rule in parsed[sink]
+        # Inventory real instructions outside the treatment table. An added numbered
+        # store target, relationship, or display target needs an explicit rule.
+        targets = re.findall(r'^\d+\. `([^`]+)`', step5, re.M)
+        assert targets == ['conversation', 'agent_message', 'feedback_analysis',
+                           'product_feedback', 'contact', 'follow-up tasks']
+        target_rules = {
+            'conversation': '`conversation` title and current user `agent_message`',
+            'agent_message': '`conversation` title and current user `agent_message`',
+            'feedback_analysis': '`feedback_analysis` fields (`contact_name`, axes, `source_reference`, `source_file`, `data_source`, `report_path`)',
+            'product_feedback': 'new `product_feedback` and follow-up tasks',
+            'contact': 'sidecar contact ids and contact relationships',
+            'follow-up tasks': 'new `product_feedback` and follow-up tasks',
+        }
+        assert all(target_rules[target] in parsed for target in targets)
+        assert 'Write a contact id into this sidecar only after the CONTACT-LINK CHECK passes.' in step5
+        assert 'Attach the raw source via `file_path`' in step5
+        assert 'URL scraper payloads in `api_response_data`' in step5
+        assert '`EMBEDS`: `agent_message` → file asset' in step5
+        assert '`file_idempotency_key`' in step5
+        relationships = re.findall(r'^- `(?:PART_OF|REFERS_TO|EMBEDS)`:.*$', step5, re.M)
+        assert len(relationships) == 6
+        for target in ('`product_feedback`', '`conversation`'):
+            source_rule = next(row for row in relationships if '`feedback_analysis` → '+target in row)
+            assert 'only for LINKED participants' in source_rule
+            assert 'for unlinked/UNVERIFIED participants omit it' in source_rule
+        display = ('**Source:**', '**Related entities:**', 'Render the `Neotoma` section')
+        assert all(item in report + reply for item in display)
+        assert 'never a contact or source entity id' in report
+        assert 'never a source entity id; omit created or retrieved source entities' in reply
+        failure = ('On a failed exact-identifier lookup or an unreadable or partial record, '
+                   'create no contact, write no contact relationship, and attach no raw asset; '
+                   'apply the unlinked/UNVERIFIED rules to every sink.')
+        assert failure in participant and failure in step5
+
+    verify(skill)
+    # Mutation probes prove each sink rule and each failure branch is watched.
+    sweep = skill.split('### Sink sweep', 1)[1].split('### Relationships', 1)[0]
+    rows = [line for line in sweep.splitlines() if line.startswith('| ')][2:]
+    for row in rows:
+        with pytest.raises(AssertionError):
+            verify(skill.replace(row + '\n', '', 1))
+    failure = 'On a failed exact-identifier lookup or an unreadable or partial record, create no contact, write no contact relationship, and attach no raw asset; apply the unlinked/UNVERIFIED rules to every sink.'
+    with pytest.raises(AssertionError):
+        verify(skill.replace(failure, '', 1))
+    with pytest.raises(AssertionError):
+        before, separator, after = skill.rpartition(failure)
+        assert separator
+        verify(before + after)
+    with pytest.raises(AssertionError):
+        verify(skill.replace('### Sink sweep', '7. `fake_sink` — new write target\n\n### Sink sweep', 1))
+
+
+def test_analyze_neotoma_feedback_pasted_message_is_minimized():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    store = skill.split('### Store', 1)[1].split('### Relationships', 1)[0]
+    assert ('For pasted feedback from an unlinked/UNVERIFIED participant, store '
+            'only a minimized, role-labeled paraphrase in the current user '
+            '`agent_message`, or `feedback text not stored: participant not '
+            'linked`; never store the raw user message.') in store
 
 
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):

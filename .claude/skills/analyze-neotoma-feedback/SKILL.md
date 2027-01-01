@@ -42,6 +42,32 @@ For per-item, `<source>` is auto-detected:
 
 If the resolution is ambiguous (e.g. the string matches multiple entities), list the top 3 candidates and ask the user to pick one.
 
+## Participant data in every output
+
+Before writing or linking a participant, apply the **CONTACT-LINK CHECK** in
+[`analyze-meeting`](../analyze-meeting/SKILL.md#person-data-checks-run-before-any-attendee-is-stored-or-any-participant-is-linked).
+Only a participant who passes is LINKED. Otherwise create no contact, no
+participant edge or sidecar contact reference, and use only a role label in the
+report, stored entities, filenames, tasks, website proposals, aggregate output,
+and reply. An objection stops further enrichment. A complete check with a
+negative result is not linked. If the exact-identifier lookup fails or returns
+an unreadable or partial record, report `UNVERIFIED`, not `no recorded
+relationship`, and use this complete line in the report and reply:
+For source entity references in reports and replies, LINKED participants may show the source id; unlinked/UNVERIFIED participants show only the opaque source reference or `unavailable`, never a source entity id.
+`Contact lookup UNVERIFIED: <role label>; if source_reference is a hash, re-run the skill with the same source; the hash lets you confirm it is the same content; if source_reference is unavailable, re-provide the source (paste or point to it) and re-run; no contact is created or linked; no source entity id is shown.`
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
+On a failed exact-identifier lookup or an unreadable or partial record, create no contact, write no contact relationship, and attach no raw asset; apply the unlinked/UNVERIFIED rules to every sink.
+Never read or copy a calendar event title.
+
+For participant speech, verbatim quotes are allowed only for LINKED participants.
+For every other participant, store and display a labeled `paraphrase: ...`
+attributed to the role label, without quote marks or identifying details. This
+rule covers axis evidence, `vocabulary_quotes`, `memetic_ideas.verbatim`,
+`memetic_shortlist.verbatim`, `proposed_website_changes.backed_by.quote`,
+aggregate representative quotes and outliers, titles, and free text. Existing
+site-copy excerpts and the operator's own words may remain verbatim. Apply this
+rule wherever the template below says “quote” or “verbatim.”
+
 ## Step 1: Load canonical context
 
 Read once per invocation, cite in the report where referenced. Skip any missing file with a `[gap: <path>]` note instead of failing.
@@ -85,21 +111,21 @@ These files are consulted only to ground the "Proposed website changes" section 
 ## Step 2: Resolve the source + extract verbatim quotes
 
 1. Resolve per input mode above and capture the raw content.
-2. Identify the contact: name, channel, date. If the contact exists as a `contact` or `person` in Neotoma, capture their `entity_id`; otherwise plan to create one in Step 5.
+2. Resolve a participant by exact identifier and apply the CONTACT-LINK CHECK before retaining their name or `entity_id`. If a complete check finds the participant ineligible, retain only a role label; do not create a contact in Step 5. If lookup fails or the record is unreadable or partial, mark `UNVERIFIED` and carry the non-identifying retry reference and retry action in the report and reply.
 3. Identify any pre-existing `product_feedback` or `conversation` entity for this item via `retrieve_entity_by_identifier` / `retrieve_entities`. Reuse if present.
-4. Pull verbatim quotes from the source. Never paraphrase into quote syntax — paraphrased content must be labeled as such.
+4. Pull verbatim quotes only from LINKED participants; otherwise use labeled paraphrases. Never paraphrase into quote syntax.
 
 ## Step 3: Score axes
 
 Canonical axes. Evaluate only those the feedback substantively touches. Emit the non-covered ones as explicit skip markers so the report shape stays stable across items and cross-item queries are reliable.
 
-Each covered axis produces: short synthesis + at least one verbatim quote (when the source contains one) + explicit action (report-only note, proposed doc edit with file path and replacement language, or a follow-up task).
+Each covered axis produces: short synthesis + verbatim evidence from LINKED participants when available, otherwise a labeled paraphrase + explicit action (report-only note, proposed doc edit with file path and replacement language, or a follow-up task).
 
 1. **Need validation** — does the person exhibit the chronic/acute pain Neotoma addresses? Look for stated need, revealed behavior, workarounds.
 2. **Positioning resonance** — how Neotoma's current messaging landed vs. confused them; note which specific phrases they reacted to.
 3. **Solution efficacy** — for users who actually ran Neotoma: did it solve the need; friction points; where it fell short.
 4. **ICP fit + ICP updates** — map to `primary_icp.md` archetype/tier; propose concrete edits to ICP docs when signal warrants (additions, sharpening, disqualifications).
-5. **Vocabulary in their own words** — direct quotes for how they describe their problem, Neotoma itself, and the category.
+5. **Vocabulary in their own words** — direct quotes only for LINKED participants; otherwise role-labeled paraphrases of how they describe their problem, Neotoma itself, and the category.
 6. **Adoption triggers** — what would concretely motivate them to start using Neotoma (demo, benchmark, peer signal, integration with X tool).
 7. **Activation conditions** — what they need from Neotoma or surrounding tooling to succeed post-install (docs, integration, specific schema, specific agent).
 8. **Content marketing ideas** — questions they raised that deserve scalable answers (blog post, landing page, FAQ item, comparison page).
@@ -107,8 +133,8 @@ Each covered axis produces: short synthesis + at least one verbatim quote (when 
 10. **Confidence delta + evidence to raise confidence** — does this feedback increase or decrease confidence in (a) the problem and (b) the solution; what specific additional evidence would raise confidence further. Mirrors `process-feedback`'s evidence-threshold field.
 11. **Communication efficacy** — REQUIRED when the source is an exchange involving the user (transcript of a live conversation, email thread, DM exchange). What framings and answers landed well; what to tighten or cut; specific drop-in replacements.
 12. **Memetic ideas / narrative reinforcement** — sticky, compressible, reusable ideas surfaced by the source that can reinforce Neotoma's narrative. This is a narrative-harvesting axis, distinct from Vocabulary (which captures how *this* person describes things) and Content marketing ideas (which captures questions worth scalable answers). For each meme, capture:
-    - **Kind**: `phrase` (tight verbatim turn of phrase worth quoting verbatim) · `frame` (how they framed the problem or the solution in their head) · `metaphor` / `analogy` (e.g. "it's like X but Y") · `contrast` (binary opposition that sharpens the story, e.g. "memory vs truth", "scratchpad vs ledger") · `story` / `scenario` (short narrative hook that dramatizes pain or fix) · `coined_term` (a new label they invented or adopted).
-    - **Verbatim source**: exact quote from the feedback (required) — never invent or smooth out.
+    - **Kind**: `phrase` (tight turn of phrase, quoted only when LINKED) · `frame` (how they framed the problem or the solution in their head) · `metaphor` / `analogy` (e.g. "it's like X but Y") · `contrast` (binary opposition that sharpens the story, e.g. "memory vs truth", "scratchpad vs ledger") · `story` / `scenario` (short narrative hook that dramatizes pain or fix) · `coined_term` (a new label they invented or adopted).
+    - **Source**: exact quote only from a LINKED participant; otherwise a labeled paraphrase attributed to the role label — never invent or smooth out.
     - **Compression**: one-sentence distillation of what the meme encodes.
     - **Narrative alignment**: which existing Neotoma narrative beat it reinforces, sharpens, or challenges — cite the specific file and section in `docs/foundation/product_positioning.md`, `docs/foundation/core_identity.md`, `docs/foundation/problem_statement.md`, or `docs/foundation/developer_release_principles.md`. If it does not align with any existing beat but is strong signal, flag it as a candidate *new* narrative beat.
     - **Proposed reuse**: concrete surface where the meme could live — tagline, landing hero, landing section header, FAQ answer, blog post title, social post hook, intro paragraph of a positioning doc, or a specific replacement line in an existing foundation doc (with file path and before/after language when a direct edit is warranted).
@@ -152,17 +178,18 @@ If the feedback implies no concrete site change, the section is an explicit empt
 
 Output location: `/Users/markmhendrickson/repos/neotoma/docs/private/customer-development/<slug>_feedback_analysis.md`
 
-`<slug>` = lowercased, underscore-separated, derived from contact + short topic (for example `dick_hardt_readme_robot_written`, `evaluator_call_2026_04_21_activation`). If the directory does not yet exist, create it — it is a new sibling to the existing `docs/private/insights/`, `docs/private/icp/`, `docs/private/strategy/`. The report-first format matches the shape of items already in `docs/private/insights/`.
+`<slug>` = lowercased, underscore-separated, derived from a role label + short topic, never a participant name or calendar title (for example `evaluator_call_2026_04_21_activation`). If the directory does not yet exist, create it — it is a new sibling to the existing `docs/private/insights/`, `docs/private/icp/`, `docs/private/strategy/`. The report-first format matches the shape of items already in `docs/private/insights/`.
 
 Template:
 
 ```markdown
 # Feedback Analysis: <short title>
 
-**Source:** <type> — <who / when / where>
+**Source:** <type> — LINKED: <who / when / where>; unlinked/UNVERIFIED: <role label> + <opaque source reference or `unavailable`> (never the original locator or source entity id; use the UNVERIFIED retry step below when needed)
 **Input mode:** text | file | URL | entity
 **Analyst turn:** <conversation_id>:<turn_id>
-**Related entities:** contact=<id>, product_feedback=<id>, conversation=<id>
+**Related entities:** LINKED: contact=<id>, product_feedback=<id>, conversation=<id>; unlinked/UNVERIFIED: show only the opaque source reference (or `unavailable`), never a contact or source entity id.
+**Contact-link status:** LINKED | not linked: <no exact identifier | no recorded relationship | objection recorded> | UNVERIFIED
 
 ## Summary
 
@@ -170,40 +197,41 @@ Template:
 
 ## Contact + ICP fit
 
-- Contact: name, role, channel.
+- Contact: name only if LINKED; otherwise role label, channel.
+- Contact lookup UNVERIFIED: <role label>; if source_reference is a hash, re-run the skill with the same source; the hash lets you confirm it is the same content; if source_reference is unavailable, re-provide the source (paste or point to it) and re-run; no contact is created or linked; no source entity id is shown. (Only when lookup fails or returns an unreadable or partial record.)
 - Mapped against `docs/icp/primary_icp.md` archetype and tier.
 - If outside the primary ICP archetype, state that up front — positioning resonance and solution efficacy below are weighted accordingly.
 
 ## Axis analysis
 
 ### Need validation
-<synthesis + verbatim quote(s) + action>
+<synthesis + source evidence under Participant data rule + action>
 
 ### Positioning resonance
-<synthesis + verbatim quote(s) + action>
+<synthesis + source evidence under Participant data rule + action>
 
 ### Solution efficacy
-<synthesis + verbatim quote(s) + action>
+<synthesis + source evidence under Participant data rule + action>
 
 ### ICP fit and proposed ICP updates
-<synthesis + verbatim quote(s) + concrete doc edits>
+<synthesis + source evidence under Participant data rule + concrete doc edits>
 
 ### Vocabulary in their own words
-- Problem: "<quote>"
-- Neotoma: "<quote>"
-- Category: "<quote>"
+- Problem: <quote if LINKED; otherwise role-labeled paraphrase>
+- Neotoma: <quote if LINKED; otherwise role-labeled paraphrase>
+- Category: <quote if LINKED; otherwise role-labeled paraphrase>
 
 ### Adoption triggers
-<synthesis + verbatim quote(s) + action>
+<synthesis + source evidence under Participant data rule + action>
 
 ### Activation conditions
-<synthesis + verbatim quote(s) + action>
+<synthesis + source evidence under Participant data rule + action>
 
 ### Content marketing ideas
-- Question they raised: "<quote>" → proposed asset: <post | landing page | FAQ | comparison>
+- Question they raised: <quote if LINKED; otherwise role-labeled paraphrase> → proposed asset: <post | landing page | FAQ | comparison>
 
 ### Market / technology insights
-<synthesis + verbatim quote(s)>
+<synthesis + source evidence under Participant data rule>
 
 ### Confidence delta + evidence to raise confidence
 - Problem confidence delta: + / - / 0 — <why>
@@ -215,7 +243,7 @@ Template:
 - What to tighten: "<quote from me>" → drop-in replacement: "<revised>"
 
 ### Memetic ideas / narrative reinforcement
-- **<kind>** — "<verbatim quote>" — compression: <one-sentence distillation>
+- **<kind>** — <quote if LINKED; otherwise role-labeled paraphrase> — compression: <one-sentence distillation>
   - Reinforces / sharpens / challenges: `<file>` § <section>
   - Proposed reuse: <tagline | landing hero | section header | FAQ | blog title | social hook | doc edit with file path + before/after>
   - Stickiness: <short rationale, omit if not obvious>
@@ -240,7 +268,7 @@ One entry per proposal. If no concrete site change is warranted, render `_No web
   - Proposed:
     - before → after (for copy edits), OR
     - full concrete spec (title, slug, sections, CTAs, key lines) for structural changes
-  - Backed by: <axis> — "<verbatim feedback quote>" (contact=<entity_id>)
+  - Backed by: <axis> — <quote if LINKED; otherwise role-labeled paraphrase> (contact=<entity_id only if LINKED>)
 - **<surface_type>** — ...
 
 ## Memetic shortlist
@@ -249,8 +277,10 @@ One entry per proposal. If no concrete site change is warranted, render `_No web
 
 ## Follow-up tasks
 
-- At most 3 highest-leverage actions. Each links to the contact.
+- At most 3 highest-leverage actions. Link to the contact only when the CONTACT-LINK CHECK passed; otherwise use the role label.
 ```
+
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
 
 Axes not substantively covered render as:
 
@@ -278,12 +308,14 @@ the audio **before** stop/transcribe (or set env in ``.env``) so
 ``transcribe_audio.py`` can attach ``REFERS_TO`` from the new ``transcription`` to
 the evaluator ``contact`` and the ``feedback_analysis`` row for that call:
 
+Write a contact id into this sidecar only after the CONTACT-LINK CHECK passes.
+
 - File: ``<stem>_neotoma_relations.json`` beside the ``.wav`` (see ``record_meeting`` skill).
 - Example keys: ``relate_contact_entity_ids``, ``relate_feedback_analysis_entity_id``.
 
 ### Retrieve first
 
-- `contact` / `person` by name or email.
+- `contact` / `person` by exact identifier only, followed by the CONTACT-LINK CHECK.
 - Any pre-existing `product_feedback` for this item (by identifier or recent listing).
 - `conversation` entity if the source is a chat, meeting, or email thread that is already stored.
 
@@ -292,12 +324,12 @@ the evaluator ``contact`` and the ``feedback_analysis`` row for that call:
 Single `store_structured` call when batchable. Entities (in order of typical indices):
 
 1. `conversation` — the current chat conversation (per turn lifecycle).
-2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`.
+2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`. For pasted feedback from an unlinked/UNVERIFIED participant, store only a minimized, role-labeled paraphrase in the current user `agent_message`, or `feedback text not stored: participant not linked`; never store the raw user message.
 3. `feedback_analysis` (or the reused type from the entity-type check) with these fields — axes not covered are empty arrays, not omitted, so cross-item queries are reliable:
    - `title`
-   - `contact_name`
+   - `contact_name` (name only when LINKED; otherwise role label)
    - `source_type` (text | file | url | entity)
-   - `source_reference` (path, URL, or entity_id)
+   - `source_reference` (original path, URL, or entity id only for LINKED participants; otherwise the opaque source reference rule below)
    - `report_path` (absolute path of the written markdown file)
    - `need_validation`
    - `positioning_resonance`
@@ -316,8 +348,8 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
    - `proposed_website_changes` (array; each item: `{ surface_type, route, source_files: [], change_kind, current: { excerpt?, description? }, proposed: { before?, after?, spec? }, backed_by: { axes: [], quote, contact_entity_id? }, effort, confidence }` — empty array when the feedback warrants none)
    - `other_axes` (object with `wtp`, `referral`, `objections`, `valence`, `trust`, `competitors`)
    - `axes_not_covered` (array of axis names)
-   - `data_source` (for tool- or URL-sourced data per `[PROVENANCE]`)
-   - `source_file` (basename when a file is involved)
+   - `data_source` (for tool- or URL-sourced data per `[PROVENANCE]`; for unlinked/UNVERIFIED participants use only the generic source type, never a URL or locator)
+   - `source_file` (basename when a file is involved and the participant is LINKED; otherwise leave empty)
    - `source_quality` — enum: `full_transcript_diarized` | `full_transcript_no_diarization` | `partial_transcript` | `notes_only` | `recall_only`. Set based on what the source actually provides, not what was hoped for.
    - **Gate-evidence fields** (developer release exit gates; set based on what the feedback directly evidences — omit / null when not evidenced):
      - `gate1_weekly_usage_signal` — `observed` | `not_observed` | `unknown`; is this person storing observations weekly?
@@ -330,9 +362,29 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
      - `gate4_trust_barrier` — `blocked` | `friction` | `resolved` | `not_applicable`; supply-chain / security concerns blocked or slowed adoption?
      - `gate4_prior_bad_experience` — `blocked` | `friction` | `resolved` | `not_applicable`; prior bad experience with fuzzy / native memory created distrust?
 4. `product_feedback` — create only if none exists; reuse the retrieved one otherwise.
-5. `contact` — create only if the contact does not exist.
+5. `contact` — never create for a participant who fails the CONTACT-LINK CHECK; this skill does not create a new participant contact.
+6. `follow-up tasks` — create only with the participant treatment in the sink sweep.
 
-Attach the raw source via `file_path` (for file input) or `file_content` + `mime_type` (for pasted text) on the combined store path, so the raw artifact is preserved per `[PROVENANCE]`. URLs capture the scraper response payload in `api_response_data` or as a saved scrape artifact passed via `file_path`.
+Attach the raw source via `file_path` (for file input) or `file_content` + `mime_type` (for pasted text) on the combined store path only when it contains no unlinked participant's name, identifier, or verbatim speech. Otherwise attach a minimized, role-labeled paraphrase instead. Apply the same rule to URL scraper payloads in `api_response_data` or saved scrape artifacts. Preserve provenance without storing the excluded person data.
+
+### Sink sweep
+
+Apply the participant rule to every write and display sink below. For unlinked/UNVERIFIED sources, derive the opaque reference from the source content in memory before minimizing it; if no content is available, use `unavailable`. Do not persist the original locator in another field as a substitute.
+
+| Sink | Treatment |
+| --- | --- |
+| `conversation` title and current user `agent_message` | LINKED: current message may be stored per turn lifecycle; unlinked/UNVERIFIED: role-label the title and store only a minimized paraphrase or fixed placeholder for pasted feedback, never the raw message. |
+| `feedback_analysis` fields (`contact_name`, axes, `source_reference`, `source_file`, `data_source`, `report_path`) | LINKED: name, quotes and original locator may be retained; unlinked/UNVERIFIED: role-label all free text, paraphrase speech, use the opaque reference or `unavailable`, leave `source_file` empty, keep `data_source` generic, and use a role-derived report path. |
+| new `product_feedback` and follow-up tasks | LINKED: eligible name and quote may be used; unlinked/UNVERIFIED: role-label and paraphrase every stored title, description, evidence field and task message; never link a contact. |
+| report `Source:`, `Related entities`, Step 7 reply and closing `Neotoma` section | LINKED: source entity ids may be shown; unlinked/UNVERIFIED: show only the opaque source reference or `unavailable`, never a source entity id or original locator. |
+| raw-source `file_path` / `file_content` attachment, scraper `api_response_data`, and `EMBEDS` asset | LINKED: raw source may be attached; unlinked/UNVERIFIED: attach or save only minimized, role-labeled paraphrase, including saved scrape artifacts, and embed only that minimized asset. |
+| sidecar contact ids and contact relationships | LINKED: write contact id and permitted relationship; unlinked/UNVERIFIED: write no contact id, create no contact and omit contact relationships. |
+| source `conversation` and existing `product_feedback` relationships | LINKED: relate existing source entities; unlinked/UNVERIFIED: omit source relationships and retain only the opaque source reference or `unavailable`; never persist a source entity id. |
+| `file_idempotency_key` and report filename | LINKED: source-derived slug may be used; unlinked/UNVERIFIED: derive slug from role label plus topic or opaque reference, never a participant name or source basename. |
+| closing assistant `agent_message` | LINKED: store the reply per turn lifecycle; unlinked/UNVERIFIED: store only the role-labeled, paraphrased reply with safe retry reference, never the raw source locator or speech. |
+
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
+On a failed exact-identifier lookup or an unreadable or partial record, create no contact, write no contact relationship, and attach no raw asset; apply the unlinked/UNVERIFIED rules to every sink.
 
 ### Relationships
 
@@ -340,15 +392,15 @@ Batch in the same `store_structured` call via `relationships` when possible:
 
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
-- `REFERS_TO`: `feedback_analysis` → `product_feedback`.
-- `REFERS_TO`: `feedback_analysis` → `contact`.
-- `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation).
+- `REFERS_TO`: `feedback_analysis` → `product_feedback` only for LINKED participants; for unlinked/UNVERIFIED participants omit it and retain only the opaque source reference or `unavailable`.
+- `REFERS_TO`: `feedback_analysis` → `contact` (only when the CONTACT-LINK CHECK passed; omit for ineligible or UNVERIFIED participants).
+- `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation, only for LINKED participants; for unlinked/UNVERIFIED participants omit it and retain only the opaque source reference or `unavailable`).
 - `EMBEDS`: `agent_message` → file asset returned by the unstructured path (call `create_relationship` after the combined store, using `unstructured.asset_entity_id`).
 
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-feedback-{timestamp_ms}`.
-- Optional `file_idempotency_key`: `file-<short-slug-of-source>`.
+- Optional `file_idempotency_key`: `file-<short-slug-of-source>` for LINKED participants; for unlinked/UNVERIFIED participants use a role-label/topic slug or the opaque source reference, never a source basename or participant identifier.
 
 ## Step 6: Close the turn
 
@@ -358,25 +410,27 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 
 Reply with:
 - One-line headline (strongest signal in this feedback).
-- Top 3 follow-up actions, each linked to the contact.
+- Top 3 follow-up actions; link to the contact only when the CONTACT-LINK CHECK passed.
+- Contact-link status by role label. For an unavailable, unreadable or partial lookup, include the complete recovery line: `Contact lookup UNVERIFIED: <role label>; if source_reference is a hash, re-run the skill with the same source; the hash lets you confirm it is the same content; if source_reference is unavailable, re-provide the source (paste or point to it) and re-run; no contact is created or linked; no source entity id is shown.`
+- For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
 - Absolute report path.
 - Any proposed ICP or positioning doc edits.
-- Memetic shortlist: up to 3 verbatim phrases/frames + the single surface to ship each on next (empty list if the source yielded no memetic signal).
+- Memetic shortlist: up to 3 phrases/frames, quoted only for LINKED participants, + the single surface to ship each on next (empty list if the source yielded no memetic signal).
 - Proposed website changes: up to 3 highest-leverage site changes — each as `<surface_type> @ <route>` with the exact source file and a one-line change summary (empty list if none warranted).
 
-Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule, listing the `feedback_analysis` and any created `product_feedback` / `contact` entities under Created (plus any retrieved entities under Retrieved).
+Render the `Neotoma` section per the `[COMMUNICATION & DISPLAY]` display rule. For LINKED participants, source entity ids may be shown under Created or Retrieved. For unlinked/UNVERIFIED participants, show only the opaque source reference or `unavailable`, never a source entity id; omit created or retrieved source entities and source relationships from the closing section.
 
 ## Behavior rules
 
-- **No invented quotes — in the report or in stored entity fields.** Every quote block in the markdown report AND every quote string stored in `vocabulary_quotes`, `memetic_ideas`, or any other entity field MUST be verbatim from the source. Paraphrase is labeled `paraphrase: ...` in both the report and the stored field. Never smooth out, clean up, or reconstruct a quote — use the raw text or label it explicitly. If the source contains no direct quotes (e.g. recall_only or notes_only), every axis that would normally carry a verbatim quote MUST carry a `paraphrase: ...` label instead.
+- **No invented quotes — in the report or in stored entity fields.** A participant quote may be verbatim only when that participant is LINKED. For unlinked participants and sources without direct quotes, use `paraphrase: ...` with the role label in every report and stored field. Never smooth out, clean up, or reconstruct a quote.
 - **Concrete doc edits.** Proposed ICP / positioning edits MUST cite the exact file path and propose concrete replacement language, not a vague "update ICP".
 - **Communication efficacy is required for exchanges.** If the source is a conversation involving the user, the Communication efficacy axis is REQUIRED, not optional.
 - **Flag non-ICP signal.** If the feedback is from someone clearly outside the primary ICP archetype in `primary_icp.md`, explicitly note that before scoring positioning resonance / solution efficacy. This prevents over-weighting non-ICP signal and stays consistent with `process-feedback`'s `addressability_timing` bucket.
 - **Bounded action list.** Surface at most 3 highest-leverage follow-up actions at the bottom. Everything else lives in the body of the report.
 - **Stable shape.** Emit uncovered axes as explicit skip markers in the report AND as empty arrays in the stored entity, so future aggregation queries are reliable.
-- **Memes must be sourced.** Every entry in the Memetic axis MUST have a verbatim quote from the feedback, or be explicitly labeled `paraphrase` when only a paraphrased recap exists. Do not mint memes the source did not express, even if they sound on-brand. Do not promote a meme into the shortlist without naming a specific surface (tagline, landing hero, section header, FAQ, blog title, social hook, or a concrete before/after doc edit).
+- **Memes must be sourced.** Every entry in the Memetic axis MUST have a verbatim quote from a LINKED participant or a labeled paraphrase attributed to an unlinked participant's role. Do not mint memes the source did not express, even if they sound on-brand. Do not promote a meme into the shortlist without naming a specific surface (tagline, landing hero, section header, FAQ, blog title, social hook, or a concrete before/after doc edit).
 - **Memes cite existing narrative.** Every meme entry must name the specific foundation doc + section it reinforces, sharpens, or challenges — or explicitly flag itself as a candidate new narrative beat. No ungrounded "on-brand" claims.
-- **Website changes are grounded in current site state.** Every "Proposed website changes" entry MUST (a) cite the exact absolute file path(s) in `../neotoma/frontend/src/...`, `../neotoma/site_pages/...`, or `../neotoma/frontend/src/i18n/locales/...`; (b) cite the public route; (c) for copy edits, quote the existing site text verbatim (open the file if you have not yet read it — do not guess) before proposing the replacement; (d) cite at least one backing axis and a verbatim feedback quote. Never propose a site change the feedback did not motivate, even if it would improve the site on general principle. A proposal without a current-state excerpt (copy) or current-state description (structural) is not a proposal — cut it.
+- **Website changes are grounded in current site state.** Every "Proposed website changes" entry MUST (a) cite the exact absolute file path(s) in `../neotoma/frontend/src/...`, `../neotoma/site_pages/...`, or `../neotoma/frontend/src/i18n/locales/...`; (b) cite the public route; (c) for copy edits, quote the existing site text verbatim (open the file if you have not yet read it — do not guess) before proposing the replacement; (d) cite at least one backing axis and feedback evidence, verbatim only for a LINKED participant and otherwise a role-labeled paraphrase. Never propose a site change the feedback did not motivate, even if it would improve the site on general principle. A proposal without a current-state excerpt (copy) or current-state description (structural) is not a proposal — cut it.
 - **No speculative ship claims.** The skill proposes changes; it does not edit the site or claim anything has shipped. Follow-up task verbs stay at the "propose / draft / ship" boundary.
 
 ## Aggregate Mode
