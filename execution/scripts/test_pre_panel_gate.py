@@ -2,8 +2,11 @@
 
 import sys
 import json
+import os
+import signal
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Barrier
@@ -109,8 +112,14 @@ def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=H
 
 
 def _main(tmp_path, fake_run, capsys=None):
+    def fake_gate_run(command, **kwargs):
+        result = fake_run(command, **kwargs)
+        if result.returncode:
+            raise RuntimeError(f"{command[0]} failed (exit {result.returncode})")
+        return result.stdout
+
     with patch.dict("os.environ", {"ATELES_GH_TOKEN": "synthetic-test-value"}), \
-         patch.object(gate.subprocess, "run", fake_run):
+         patch.object(gate, "run", fake_gate_run):
         return gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path),
                           "--expected-head", HEAD])
 
@@ -203,8 +212,8 @@ def test_status_name_suffix_cannot_collide_with_check_run():
 
 def test_expected_head_mismatch_refuses_and_names_both(tmp_path, capsys):
     fake_run, _seen = _runner(tmp_path)
-    with patch.dict("os.environ", {"ATELES_GH_TOKEN": "synthetic-test-value"}), \
-         patch.object(gate.subprocess, "run", fake_run):
+    with patch.object(gate, "run", lambda command, **kwargs: fake_run(command, **kwargs).stdout), \
+         patch.dict("os.environ", {"ATELES_GH_TOKEN": "synthetic-test-value"}):
         result = gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path),
                             "--expected-head", BASE])
     out = capsys.readouterr().out
@@ -329,7 +338,7 @@ def test_incomplete_changed_line_counts_exit_one(tmp_path, capsys):
 
 def test_unset_token_exits_one_with_its_reason_and_no_pass(tmp_path, capsys):
     fake_run, _seen = _runner(tmp_path)
-    with patch.dict("os.environ", {}, clear=True), patch.object(gate.subprocess, "run", fake_run):
+    with patch.dict("os.environ", {}, clear=True), patch.object(gate, "run", fake_run):
         assert gate.main(["4", "--repo", "owner/repo", "--scan-tree", str(tmp_path),
                           "--expected-head", HEAD]) == 1
     out = capsys.readouterr().out
@@ -621,3 +630,143 @@ def test_selector_validates_older_rows_before_replacement(kind, fault):
         older.pop(fault)
     state, _details = gate.check_state([older, newer])
     assert state == "unreadable"
+
+
+def _wait_for(path, process):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        if process.poll() is not None:
+            raise AssertionError(f"gate exited before {path.name}: {process.communicate()}")
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path.name}")
+
+
+def _signal_gate(tmp_path, phase, signum):
+    remote, _source, scan, _base, head = _local_scan(tmp_path / "fixture")
+    before = _scan_snapshot(scan)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    real_git = shutil.which("git")
+    (shims / "git").write_text('''#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:3] == ["remote", "get-url", "origin"]:
+    print("https://github.com/owner/repo.git")
+    sys.exit(0)
+if args and args[0] == "fetch":
+    if os.environ["BLOCK_PHASE"] == "fetch":
+        Path(os.environ["PHASE_MARKER"]).write_text(str(os.getpid()))
+        signal.pause()
+    args = [os.environ["LOCAL_REMOTE"] if a == "https://github.com/owner/repo.git" else a for a in args]
+os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
+''')
+    (shims / "gh").write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ["pr", "view"] and "body,additions" in args[-1]:
+    if os.environ["BLOCK_PHASE"] == "startup":
+        Path(os.environ["PHASE_MARKER"]).write_text(str(os.getpid()))
+        import signal
+        signal.pause()
+    value = {"headRefOid": os.environ["TEST_HEAD"], "baseRefName": "main",
+             "body": "Design basis: docs/foundation/principles.md#purpose", "additions": 1, "deletions": 1}
+elif args[:2] == ["pr", "view"]:
+    value = {"headRefOid": os.environ["TEST_HEAD"]}
+elif "check-runs" in args[1]:
+    value = [{"total_count": 1, "check_runs": [{"name": "unit", "status": "completed",
+              "conclusion": "success", "id": 20}]}]
+else:
+    value = [[]]
+print(json.dumps(value))
+''')
+    (shims / "gitleaks").write_text('''#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+assert "synthetic" in Path(sys.argv[sys.argv.index("--config") + 1]).read_text()
+if os.environ["BLOCK_PHASE"] == "scan":
+    Path(os.environ["PHASE_MARKER"]).write_text(str(os.getpid()))
+    signal.pause()
+''')
+    for shim in shims.iterdir():
+        shim.chmod(0o755)
+    marker = tmp_path / "phase"
+    gh_shim = shims / "gh"
+    gh_shim.write_text(gh_shim.read_text().replace('os.environ["TEST_HEAD"]', repr(head))
+                       .replace('os.environ["BLOCK_PHASE"]', repr(phase))
+                       .replace('os.environ["PHASE_MARKER"]', repr(str(marker))))
+    env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}", "TMPDIR": str(scratch),
+           "ATELES_GH_TOKEN": "synthetic-test-value", "BLOCK_PHASE": phase,
+           "PHASE_MARKER": str(marker), "LOCAL_REMOTE": str(remote),
+           "REAL_GIT": real_git, "TEST_HEAD": head}
+    process = subprocess.Popen(
+        [sys.executable, str(Path(gate.__file__)), "4", "--repo", "owner/repo",
+         "--scan-tree", str(scan), "--expected-head", head],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        _wait_for(marker, process)
+        child_pid = int(marker.read_text())
+        process.send_signal(signum)
+        stdout, stderr = process.communicate(timeout=20)
+        assert process.returncode != 0
+        assert "interrupted" in stdout.lower()
+        assert "GATE PASS" not in stdout
+        assert "Traceback" not in stdout + stderr
+        assert not list(scratch.glob(f"{gate.SCAN_TEMP_PREFIX}*"))
+        if phase != "startup":
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        assert _scan_snapshot(scan) == before
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
+        if marker.exists() and phase != "startup":
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+@pytest.mark.parametrize("phase", ["fetch", "scan"])
+def test_signal_stops_child_and_removes_scan_repository(tmp_path, phase, signum):
+    _signal_gate(tmp_path, phase, signum)
+
+
+def test_signal_before_temporary_directory_exists(tmp_path):
+    _signal_gate(tmp_path, "startup", signal.SIGTERM)
+
+
+def test_uncatchable_boundary_is_documented():
+    assert gate.SCAN_TEMP_PREFIX in gate.__doc__
+    assert "SIGKILL" in gate.__doc__
+    assert "power loss" in gate.__doc__
+
+
+def test_signal_during_scan_directory_removal_finishes_cleanup(tmp_path, monkeypatch, capsys):
+    fake_run, _seen = _runner(tmp_path)
+    prior_handlers = {signum: signal.getsignal(signum) for signum in gate.TERMINATION_SIGNALS}
+    original = gate.tempfile.TemporaryDirectory
+    removed = []
+
+    class SignalledDirectory(original):
+        def cleanup(self):
+            if self.name.endswith(gate.SCAN_TEMP_PREFIX) or gate.SCAN_TEMP_PREFIX in self.name:
+                removed.append(Path(self.name))
+                signal.raise_signal(signal.SIGTERM)
+            super().cleanup()
+
+    monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", SignalledDirectory)
+    assert _main(tmp_path, fake_run) != 0
+    output = capsys.readouterr()
+    assert "interrupted" in output.out.lower()
+    assert "GATE PASS" not in output.out
+    assert "Traceback" not in output.out + output.err
+    assert removed and all(not path.exists() for path in removed)
+    assert {signum: signal.getsignal(signum) for signum in gate.TERMINATION_SIGNALS} == prior_handlers

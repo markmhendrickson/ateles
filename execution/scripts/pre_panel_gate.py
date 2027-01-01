@@ -7,7 +7,13 @@ exactly the configured repository on github.com. Exit 0 and "GATE PASS <sha>" me
 every check passed; any other exit is a refusal with its reasons on stdout. This
 command only reports: a launcher that starts a review panel must itself treat a
 non-zero exit as a refusal. It does not count or limit panels. No credential
-lookup occurs here. Paths named in the pull request body are NOT checked by this command.
+lookup occurs here. Normal completion creates no persistent state. Paths named in the
+pull request body are NOT checked by this command.
+Catchable termination signals stop the running child and remove the disposable scan
+repository. SIGKILL and power loss cannot run cleanup: they may leave one
+pre-panel-scan- directory under the system temporary directory until the operating
+system's temporary-file cleanup removes it. That directory holds only objects of
+pull requests already public in this repository, and no credentials.
 """
 
 from __future__ import annotations
@@ -17,9 +23,11 @@ from contextlib import contextmanager
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+from threading import current_thread, main_thread
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemons" / "apis"))
@@ -30,6 +38,63 @@ RUN_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "COMPLETED", "WAITING", "REQU
 RUN_CONCLUSIONS = frozenset({"SUCCESS", "FAILURE", "NEUTRAL", "CANCELLED", "SKIPPED",
                              "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"})
 STATUS_CONCLUSIONS = frozenset({"SUCCESS", "FAILURE", "ERROR", "PENDING"})
+SCAN_TEMP_PREFIX = "pre-panel-scan-"
+TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+class Interrupted(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+
+
+@contextmanager
+def termination_handlers():
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = {signum: signal.getsignal(signum) for signum in TERMINATION_SIGNALS}
+    interrupted = False
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise Interrupted(signum)
+
+    try:
+        for signum in TERMINATION_SIGNALS:
+            signal.signal(signum, interrupt)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextmanager
+def defer_termination():
+    """Finish child creation or temporary-directory removal before handling a signal."""
+    if current_thread() is main_thread() and hasattr(signal, "pthread_sigmask"):
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    else:
+        yield
+
+
+@contextmanager
+def scan_directory():
+    directory = None
+    try:
+        with defer_termination():
+            directory = tempfile.TemporaryDirectory(prefix=SCAN_TEMP_PREFIX)
+            path = directory.__enter__()
+        yield path
+    finally:
+        if directory is not None:
+            with defer_termination():
+                directory.__exit__(*sys.exc_info())
 
 
 def _creation_order(check: dict) -> int:
@@ -140,11 +205,28 @@ def evaluate(pr: dict, *, scan_clean, size_limit: int = 1200) -> list[str]:
     return reasons
 
 
-def run(command: list[str], *, cwd: Path | None = None, env: dict | None = None) -> str:
-    result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, check=False)
-    if result.returncode:
-        raise RuntimeError(f"{command[0]} failed (exit {result.returncode})")
-    return result.stdout
+def run(command: list[str], *, cwd: Path | None = None, env: dict | None = None,
+        pass_fds: tuple[int, ...] = ()) -> str:
+    process = None
+    finished = False
+    try:
+        with defer_termination():
+            process = subprocess.Popen(command, cwd=cwd, env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True, pass_fds=pass_fds)
+        stdout, _stderr = process.communicate()
+        finished = True
+        if process.returncode:
+            raise RuntimeError(f"{command[0]} failed (exit {process.returncode})")
+        return stdout
+    finally:
+        if process is not None and not finished:
+            with defer_termination():
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
 
 
 def github_env() -> dict:
@@ -221,7 +303,7 @@ def fetch_scan_refs(tree: Path, repo: str, number: int, base: str):
         raise ValueError("scan tree object directory missing")
     base_ref = f"refs/pre-panel/base/{number}"
     head_ref = f"refs/pre-panel/head/{number}"
-    with tempfile.TemporaryDirectory(prefix="pre-panel-scan-") as scratch:
+    with scan_directory() as scratch:
         scan_repo = Path(scratch) / "repo.git"
         run(["git", "init", "--bare", str(scan_repo)])
         alternate = scan_repo / "objects" / "info" / "alternates"
@@ -244,11 +326,13 @@ def scan_commits(tree: Path, base_ref: str, head_ref: str, head: str) -> bool:
         raise ValueError("gitleaks configuration missing on base") from None
     if not configuration.strip():
         raise ValueError("gitleaks configuration empty on base")
-    with tempfile.TemporaryDirectory() as scratch:
-        config = Path(scratch) / "gitleaks.toml"
-        config.write_text(configuration)
-        run(["gitleaks", "git", str(tree), "--config", str(config),
-             f"--log-opts={common}..{head_ref}", "--no-banner", "--redact"])
+    # An unlinked file cannot survive process death as a second temporary directory.
+    with tempfile.TemporaryFile(mode="w+t") as config:
+        config.write(configuration)
+        config.flush()
+        run(["gitleaks", "git", str(tree), "--config", f"/proc/self/fd/{config.fileno()}",
+             f"--log-opts={common}..{head_ref}", "--no-banner", "--redact"],
+            pass_fds=(config.fileno(),))
     return True
 
 
@@ -258,6 +342,15 @@ class RefusingArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        with termination_handlers():
+            return _main(argv)
+    except Interrupted as exc:
+        print(f"run interrupted by {signal.Signals(exc.signum).name}")
+        return 128 + exc.signum
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = RefusingArgumentParser(description=__doc__)
     parser.add_argument("pr", type=int)
     parser.add_argument("--repo", required=True)
@@ -315,6 +408,10 @@ def main(argv: list[str] | None = None) -> int:
             print(reason)
         return 1
     print(f"GATE PASS {args.expected_head}")
+    print("No persistent state remains after normal completion.")
+    print(f"SIGKILL or power loss may leave one {SCAN_TEMP_PREFIX} directory under the system "
+          "temporary directory until operating-system temporary-file cleanup; it contains "
+          "only already-public pull request objects and no credentials.")
     print("Paths named in the pull request body are NOT checked by this command.")
     return 0
 
