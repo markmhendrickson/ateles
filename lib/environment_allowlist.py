@@ -368,6 +368,7 @@ DAEMON_CONFIG_NAMES: frozenset[str] = frozenset(
         "PHOENICURUS_STALE_RELEASE_BLOCK_DAYS",
         "PHOENICURUS_STALE_RELEASE_REESCALATE_HOURS",
         "PICULET_MAX_IMPORTS_PER_POLL",  # most new voice memos piculet imports in one poll, newest first (default 5)
+        "PICULET_SETTLE_SECONDS",  # seconds the memo watcher waits for a recording to stop growing (not a credential)
         "PORT",  # listen port of the console service
         "PRIORITY_RUBRIC_ENTITY_ID",
         "PYTHONPATH",
