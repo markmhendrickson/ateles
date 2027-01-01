@@ -53,7 +53,8 @@ and reply. An objection stops further enrichment. A complete check with a
 negative result is not linked. If the exact-identifier lookup fails or returns
 an unreadable or partial record, report `UNVERIFIED`, not `no recorded
 relationship`, and use this complete line in the report and reply:
-`Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
+`Contact lookup UNVERIFIED: <role label>; retry reference <role label> + <opaque source reference if available, otherwise "no safe reference available; re-open source privately">; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
 Never read or copy a calendar event title.
 
 For participant speech, verbatim quotes are allowed only for LINKED participants.
@@ -108,7 +109,7 @@ These files are consulted only to ground the "Proposed website changes" section 
 ## Step 2: Resolve the source + extract verbatim quotes
 
 1. Resolve per input mode above and capture the raw content.
-2. Resolve a participant by exact identifier and apply the CONTACT-LINK CHECK before retaining their name or `entity_id`. If a complete check finds the participant ineligible, retain only a role label; do not create a contact in Step 5. If lookup fails or the record is unreadable or partial, mark `UNVERIFIED` and carry the id and retry action in the report and reply.
+2. Resolve a participant by exact identifier and apply the CONTACT-LINK CHECK before retaining their name or `entity_id`. If a complete check finds the participant ineligible, retain only a role label; do not create a contact in Step 5. If lookup fails or the record is unreadable or partial, mark `UNVERIFIED` and carry the non-identifying retry reference and retry action in the report and reply.
 3. Identify any pre-existing `product_feedback` or `conversation` entity for this item via `retrieve_entity_by_identifier` / `retrieve_entities`. Reuse if present.
 4. Pull verbatim quotes only from LINKED participants; otherwise use labeled paraphrases. Never paraphrase into quote syntax.
 
@@ -182,7 +183,7 @@ Template:
 ```markdown
 # Feedback Analysis: <short title>
 
-**Source:** <type> — <who / when / where>
+**Source:** <type> — LINKED: <who / when / where>; unlinked/UNVERIFIED: <role label> + <opaque source reference if available, otherwise "no safe reference available; re-open source privately"> (never the original locator)
 **Input mode:** text | file | URL | entity
 **Analyst turn:** <conversation_id>:<turn_id>
 **Related entities:** contact=<id only if LINKED>, product_feedback=<id>, conversation=<id>
@@ -195,7 +196,7 @@ Template:
 ## Contact + ICP fit
 
 - Contact: name only if LINKED; otherwise role label, channel.
-- Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link. (Only when lookup fails or returns an unreadable or partial record.)
+- Contact lookup UNVERIFIED: <role label>; retry reference <role label> + <opaque source reference if available, otherwise "no safe reference available; re-open source privately">; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link. (Only when lookup fails or returns an unreadable or partial record.)
 - Mapped against `docs/icp/primary_icp.md` archetype and tier.
 - If outside the primary ICP archetype, state that up front — positioning resonance and solution efficacy below are weighted accordingly.
 
@@ -277,6 +278,8 @@ One entry per proposal. If no concrete site change is warranted, render `_No web
 - At most 3 highest-leverage actions. Link to the contact only when the CONTACT-LINK CHECK passed; otherwise use the role label.
 ```
 
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
+
 Axes not substantively covered render as:
 
 ```markdown
@@ -319,12 +322,12 @@ Write a contact id into this sidecar only after the CONTACT-LINK CHECK passes.
 Single `store_structured` call when batchable. Entities (in order of typical indices):
 
 1. `conversation` — the current chat conversation (per turn lifecycle).
-2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`.
+2. `agent_message` — the current user message, `turn_key: "{conversation_id}:{turn_id}"`. For pasted feedback from an unlinked/UNVERIFIED participant, store only a minimized, role-labeled paraphrase in the current user `agent_message`, or `feedback text not stored: participant not linked`; never store the raw user message.
 3. `feedback_analysis` (or the reused type from the entity-type check) with these fields — axes not covered are empty arrays, not omitted, so cross-item queries are reliable:
    - `title`
    - `contact_name` (name only when LINKED; otherwise role label)
    - `source_type` (text | file | url | entity)
-   - `source_reference` (path, URL, or entity_id)
+   - `source_reference` (original path, URL, or entity id only for LINKED participants; otherwise the opaque source reference rule below)
    - `report_path` (absolute path of the written markdown file)
    - `need_validation`
    - `positioning_resonance`
@@ -343,8 +346,8 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
    - `proposed_website_changes` (array; each item: `{ surface_type, route, source_files: [], change_kind, current: { excerpt?, description? }, proposed: { before?, after?, spec? }, backed_by: { axes: [], quote, contact_entity_id? }, effort, confidence }` — empty array when the feedback warrants none)
    - `other_axes` (object with `wtp`, `referral`, `objections`, `valence`, `trust`, `competitors`)
    - `axes_not_covered` (array of axis names)
-   - `data_source` (for tool- or URL-sourced data per `[PROVENANCE]`)
-   - `source_file` (basename when a file is involved)
+   - `data_source` (for tool- or URL-sourced data per `[PROVENANCE]`; for unlinked/UNVERIFIED participants use only the generic source type, never a URL or locator)
+   - `source_file` (basename when a file is involved and the participant is LINKED; otherwise leave empty)
    - `source_quality` — enum: `full_transcript_diarized` | `full_transcript_no_diarization` | `partial_transcript` | `notes_only` | `recall_only`. Set based on what the source actually provides, not what was hoped for.
    - **Gate-evidence fields** (developer release exit gates; set based on what the feedback directly evidences — omit / null when not evidenced):
      - `gate1_weekly_usage_signal` — `observed` | `not_observed` | `unknown`; is this person storing observations weekly?
@@ -361,21 +364,39 @@ Single `store_structured` call when batchable. Entities (in order of typical ind
 
 Attach the raw source via `file_path` (for file input) or `file_content` + `mime_type` (for pasted text) on the combined store path only when it contains no unlinked participant's name, identifier, or verbatim speech. Otherwise attach a minimized, role-labeled paraphrase instead. Apply the same rule to URL scraper payloads in `api_response_data` or saved scrape artifacts. Preserve provenance without storing the excluded person data.
 
+### Sink sweep
+
+Apply the participant rule to every write and display sink below. For unlinked/UNVERIFIED sources, derive the opaque reference from the source content in memory before minimizing it; if no content is available, use `unavailable`. Do not persist the original locator in another field as a substitute.
+
+| Sink | Treatment |
+| --- | --- |
+| `conversation` title and current user `agent_message` | LINKED: current message may be stored per turn lifecycle; unlinked/UNVERIFIED: role-label the title and store only a minimized paraphrase or fixed placeholder for pasted feedback, never the raw message. |
+| `feedback_analysis` fields (`contact_name`, axes, `source_reference`, `source_file`, `data_source`, `report_path`) | LINKED: name, quotes and original locator may be retained; unlinked/UNVERIFIED: role-label all free text, paraphrase speech, use the opaque reference or `unavailable`, leave `source_file` empty, keep `data_source` generic, and use a role-derived report path. |
+| new `product_feedback` and follow-up tasks | LINKED: eligible name and quote may be used; unlinked/UNVERIFIED: role-label and paraphrase every stored title, description, evidence field and task message; never link a contact. |
+| report `Source:` line and Step 7 reply | LINKED: who/when/where and original locator may be shown; unlinked/UNVERIFIED: show role label plus opaque reference, or role label plus recovery state if unavailable; never show original locator. |
+| raw-source `file_path` / `file_content` attachment, scraper `api_response_data`, and `EMBEDS` asset | LINKED: raw source may be attached; unlinked/UNVERIFIED: attach or save only minimized, role-labeled paraphrase, including saved scrape artifacts, and embed only that minimized asset. |
+| sidecar contact ids and contact relationships | LINKED: write contact id and permitted relationship; unlinked/UNVERIFIED: write no contact id, create no contact and omit contact relationships. |
+| source `conversation` and existing `product_feedback` relationships | LINKED: relate existing source entities; unlinked/UNVERIFIED: relate only if the target has no identifying participant data, otherwise omit the relationship and retain the opaque source reference. |
+| `file_idempotency_key` and report filename | LINKED: source-derived slug may be used; unlinked/UNVERIFIED: derive slug from role label plus topic or opaque reference, never a participant name or source basename. |
+| closing assistant `agent_message` | LINKED: store the reply per turn lifecycle; unlinked/UNVERIFIED: store only the role-labeled, paraphrased reply with safe retry reference, never the raw source locator or speech. |
+
+For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
+
 ### Relationships
 
 Batch in the same `store_structured` call via `relationships` when possible:
 
 - `PART_OF`: `agent_message` → `conversation`.
 - `REFERS_TO`: `agent_message` → `feedback_analysis`.
-- `REFERS_TO`: `feedback_analysis` → `product_feedback`.
+- `REFERS_TO`: `feedback_analysis` → `product_feedback` only if the target has no identifying data for an unlinked/UNVERIFIED participant; otherwise omit it and retain the opaque source reference.
 - `REFERS_TO`: `feedback_analysis` → `contact` (only when the CONTACT-LINK CHECK passed; omit for ineligible or UNVERIFIED participants).
-- `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation).
+- `REFERS_TO`: `feedback_analysis` → `conversation` (the source conversation if distinct from the current chat conversation, only if it has no identifying data for an unlinked/UNVERIFIED participant; otherwise omit it and retain the opaque source reference).
 - `EMBEDS`: `agent_message` → file asset returned by the unstructured path (call `create_relationship` after the combined store, using `unstructured.asset_entity_id`).
 
 ### Idempotency
 
 - Turn idempotency key: `conversation-{conversation_id}-{turn_id}-analyze-feedback-{timestamp_ms}`.
-- Optional `file_idempotency_key`: `file-<short-slug-of-source>`.
+- Optional `file_idempotency_key`: `file-<short-slug-of-source>` for LINKED participants; for unlinked/UNVERIFIED participants use a role-label/topic slug or the opaque source reference, never a source basename or participant identifier.
 
 ## Step 6: Close the turn
 
@@ -386,7 +407,8 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 Reply with:
 - One-line headline (strongest signal in this feedback).
 - Top 3 follow-up actions; link to the contact only when the CONTACT-LINK CHECK passed.
-- Contact-link status by role label. For an unavailable, unreadable or partial lookup, include the complete recovery line: `Contact lookup UNVERIFIED: <role label>; id <contact entity id if known, otherwise source reference>; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
+- Contact-link status by role label. For an unavailable, unreadable or partial lookup, include the complete recovery line: `Contact lookup UNVERIFIED: <role label>; retry reference <role label> + <opaque source reference if available, otherwise "no safe reference available; re-open source privately">; retry the exact-identifier lookup and relationship/objection read; no contact is created or linked; the feedback analysis is stored with a role label and without a contact link.`
+- For unlinked/UNVERIFIED participants, use `source_reference = sha256:<first 12 hex chars of the source content SHA-256>` when source content is available; otherwise use `source_reference = unavailable`; never store or display the original path, URL, entity id, or basename.
 - Absolute report path.
 - Any proposed ICP or positioning doc edits.
 - Memetic shortlist: up to 3 phrases/frames, quoted only for LINKED participants, + the single surface to ship each on next (empty list if the source yielded no memetic signal).

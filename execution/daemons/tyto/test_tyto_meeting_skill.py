@@ -172,21 +172,60 @@ def test_analyze_neotoma_feedback_unlinked_output_contract():
     assert 'CONTACT-LINK CHECK' in participant
     assert 'participant edge or sidecar contact reference' in participant
     assert 'use only a role label' in participant
-    unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
-                  'if known, otherwise source reference>; retry the exact-identifier '
-                  'lookup and relationship/objection read; no contact is created '
-                  'or linked; the feedback analysis is stored with a role label '
-                  'and without a contact link.')
+    unverified = ('Contact lookup UNVERIFIED: <role label>; retry reference '
+                  '<role label> + <opaque source reference if available, otherwise '
+                  '"no safe reference available; re-open source privately">; '
+                  'retry the exact-identifier lookup and relationship/objection '
+                  'read; no contact is created or linked; the feedback analysis '
+                  'is stored with a role label and without a contact link.')
+    safe_reference = ('For unlinked/UNVERIFIED participants, use '
+                      '`source_reference = sha256:<first 12 hex chars of the '
+                      'source content SHA-256>` when source content is available; '
+                      'otherwise use `source_reference = unavailable`; never '
+                      'store or display the original path, URL, entity id, or basename.')
     report = skill.split('Template:', 1)[1].split('## Step 5:', 1)[0]
     reply = skill.split('## Step 7: Surface to the user', 1)[1]
     for section in (participant, report, reply):
         assert unverified in section
+        assert safe_reference in section
     assert 'labeled `paraphrase: ...`' in participant
     assert 'attributed to the role label' in participant
     assert 'without quote marks or identifying details' in participant
     assert 'only when it contains no unlinked participant\'s name, identifier, or verbatim speech' in store
     assert 'minimized, role-labeled paraphrase instead' in store
     assert 'URL scraper payloads in `api_response_data`' in store
+
+
+def test_analyze_neotoma_feedback_step5_sink_sweep():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    sweep = skill.split('### Sink sweep', 1)[1].split('### Relationships', 1)[0]
+    sinks = {
+        '`conversation` title and current user `agent_message`': 'role-label the title and store only a minimized paraphrase or fixed placeholder for pasted feedback, never the raw message',
+        '`feedback_analysis` fields (`contact_name`, axes, `source_reference`, `source_file`, `data_source`, `report_path`)': 'role-label all free text, paraphrase speech, use the opaque reference or `unavailable`, leave `source_file` empty, keep `data_source` generic, and use a role-derived report path',
+        'new `product_feedback` and follow-up tasks': 'role-label and paraphrase every stored title, description, evidence field and task message; never link a contact',
+        'report `Source:` line and Step 7 reply': 'show role label plus opaque reference, or role label plus recovery state if unavailable; never show original locator',
+        'raw-source `file_path` / `file_content` attachment, scraper `api_response_data`, and `EMBEDS` asset': 'attach or save only minimized, role-labeled paraphrase, including saved scrape artifacts, and embed only that minimized asset',
+        'sidecar contact ids and contact relationships': 'write no contact id, create no contact and omit contact relationships',
+        'source `conversation` and existing `product_feedback` relationships': 'relate only if the target has no identifying participant data, otherwise omit the relationship and retain the opaque source reference',
+        '`file_idempotency_key` and report filename': 'derive slug from role label plus topic or opaque reference, never a participant name or source basename',
+        'closing assistant `agent_message`': 'store only the role-labeled, paraphrased reply with safe retry reference, never the raw source locator or speech',
+    }
+    rows = [line for line in sweep.splitlines() if line.startswith('| `') or line.startswith('| new ') or line.startswith('| report ') or line.startswith('| raw-') or line.startswith('| sidecar ') or line.startswith('| source ') or line.startswith('| closing ')]
+    for sink, treatment in sinks.items():
+        matching = [row for row in rows if row.split('|')[1].strip() == sink]
+        assert len(matching) == 1, sink
+        assert 'LINKED:' in matching[0], sink
+        assert f'unlinked/UNVERIFIED: {treatment}' in matching[0], sink
+        assert len(matching[0].split('|')) == 4, sink
+
+
+def test_analyze_neotoma_feedback_pasted_message_is_minimized():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    store = skill.split('### Store', 1)[1].split('### Relationships', 1)[0]
+    assert ('For pasted feedback from an unlinked/UNVERIFIED participant, store '
+            'only a minimized, role-labeled paraphrase in the current user '
+            '`agent_message`, or `feedback text not stored: participant not '
+            'linked`; never store the raw user message.') in store
 
 
 def test_no_marker_with_missing_process_skill_still_runs_default(rig):
