@@ -68,7 +68,9 @@ a daemon starts, an approval ends after ten minutes or by hand.
 A session has one open approval at a time, so no command can use the approval
 of another. The hook refuses a second approval while one is open, two approvals
 in one command, an approved command in the background, and an approval while
-the variable is exported. The record is one file per session. It holds the time,
+the variable is exported. Where the prefix does not stand directly in front of a
+program, such as alone or before a shell builtin, no approval opens: it could
+outlive that command and reach a later one of the same line. The record is one file per session. It holds the time,
 the session and tool-use ids, the kind of action the command shows and whether
 its call was used, never command text. It is read and changed only under a lock,
 so an approval that was closed or replaced gives no call. The launcher takes the

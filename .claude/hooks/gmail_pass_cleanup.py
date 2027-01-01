@@ -5,6 +5,7 @@ By hand, with --close, it ends the approval of this session whatever its state:
 for an approved command that was refused or cut off, which no hook reports.
 """
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -30,7 +31,8 @@ def main(args):
         if payload.get("tool_name") == "Bash" and payload.get("tool_use_id"):  # without an id it would close any
             close_approval(payload.get("session_id"), payload["tool_use_id"])
     except Exception as exc:  # noqa: BLE001 — never disturb a command that already ran; the approval ends after ten minutes
-        print(f"[gmail_pass_cleanup] the approval was not closed: {exc}", file=sys.stderr)
+        print(f"[gmail_pass_cleanup] the approval was not closed: {exc}. It ends ten minutes after it was opened. To end it now, run "
+              f"`python3 {shlex.quote(str(Path(__file__).resolve()))} --close` while no approved command of this session is running.", file=sys.stderr)
     return 0
 
 

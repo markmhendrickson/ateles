@@ -75,21 +75,33 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _session_integrity import read_hook_input  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-try:
-    from gmail_approval import ANY_ACTION, ApprovalOpen, open_approval  # noqa: E402
-    from gmail_calls import GATED_CALLS  # noqa: E402
-    BROKEN = None
-except Exception as exc:  # noqa: BLE001 — without the list no call can be told apart
-    GATED_CALLS, BROKEN = (), exc
 
-OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
+def _patterns(calls):
+    """The pattern of each word of the gated calls. An error if this is not such a list."""
+    if not calls:
+        raise ValueError("GATED_CALLS in lib/gmail_calls.py is not a list of calls")
+    for words, label, why in calls:
+        if not isinstance(words, tuple) or not words or not all(isinstance(text, str) and text for text in (*words, label, why)):
+            raise ValueError("an entry of GATED_CALLS in lib/gmail_calls.py is damaged")
+    found = {word: re.compile(rf"\b{word}\b") for words, _, _ in calls for word in words if word != "+"}
+    found["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
+    return found
+
 
 # The words of each gated call stand in lib/gmail_calls.py, in order, with anything between them.
 # They are searched one after the other in a whitespace-normalized segment: one pattern joined
 # with `.*` takes minutes on a long command that repeats the first words.
-WORD = {word: re.compile(rf"\b{word}\b") for words, _, _ in GATED_CALLS for word in words if word != "+"}
-WORD["+"] = re.compile(r"\+(?:send|reply-all|reply|forward)\b")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+try:
+    from gmail_approval import ANY_ACTION, ApprovalOpen, open_approval  # noqa: E402
+    from gmail_calls import GATED_CALLS  # noqa: E402
+    WORD, BROKEN = _patterns(GATED_CALLS), None
+    if not callable(open_approval) or not issubclass(ApprovalOpen, Exception):
+        raise ValueError("lib/gmail_approval.py is damaged")
+except (Exception, SystemExit) as exc:  # noqa: BLE001 — without the list no call can be told apart
+    GATED_CALLS, WORD, BROKEN = (), {}, f"{type(exc).__name__}: {exc}"
+
+OVERRIDE_ENV = "ATELES_ALLOW_GMAIL_SEND"
 
 SEGMENT_SPLIT = re.compile(r"&&|[;\n|]")
 
@@ -254,6 +266,19 @@ HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
 # What may stand before the override where a command starts.
 BEFORE = re.compile(r"env|time|then|else|do|!|\{|[A-Za-z_]\w*=.*", re.DOTALL)
 BACKGROUND = re.compile(r"(?<![&|<>])&(?![&>])")
+SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh"))  # what these run may stand in a quoted text or a heredoc
+DETACH = frozenset(("at", "batch", "coproc", "launchctl", "nohup", "screen", "setsid", "tmux"))  # made to let a command outlive this one
+# The builtins of bash and zsh. They run in the shell itself, so the override in front of one can
+# stay set after it, as with `export`, and a later command would use the approval.
+BUILTINS = frozenset("""
+- . : [ alias autoload bg bind bindkey break builtin bye caller cd chdir command compadd comparguments compcall compctl
+compdescribe compfiles compgen compgroups complete compopt compquote compset comptags comptry compvalues continue declare
+dirs disable disown echo echotc echoti emulate enable eval exec exit export false fc fg float functions getln getopts hash
+help history integer jobs kill let limit local log logout mapfile nocorrect noglob popd print printf private pushd pushln
+pwd r read readarray readonly rehash return sched set setopt shift shopt source suspend test times trap true ttyctl type
+typeset ulimit umask unalias unfunction unhash unlimit unset unsetopt vared wait whence where which zcompile zformat zle
+zmodload zparseopts zregexparse zstyle
+""".split())
 
 
 def _without_heredocs(command: str) -> str:
@@ -283,18 +308,35 @@ def _tokens(command: str) -> list:
         return re.findall(rf"[{PUNCTUATION}]+|[^\s{PUNCTUATION}]+", text)
 
 
+def _starts_program(word, tokens: list) -> bool:
+    """Whether this word starts a program, which takes the override with it when it ends."""
+    if word is None or word.isdigit() or set(word) <= set(PUNCTUATION) or word.startswith("{"):  # nothing, or a redirection first
+        return False
+    functions = {name for name, following in zip(tokens, tokens[1:]) if following.startswith("()")}
+    functions |= {name for before, name in zip(tokens, tokens[1:]) if before == "function"}
+    return word not in BUILTINS and word not in functions
+
+
 def _approved_part(tokens: list):
-    """The words of the first part that starts with the override, or None."""
+    """The words of the first part that starts with the override and then a program, or None."""
     part = []
     for token in [*tokens, "\n"]:
         if set(token) <= set(PUNCTUATION) and not {"<", ">"} & set(token):  # a redirection ends no command
             start = next((at for at, word in enumerate(part) if not BEFORE.fullmatch(word)), len(part))
-            if OVERRIDE in part[:start]:
+            if OVERRIDE in part[:start] and _starts_program(next(iter(part[start:]), None), tokens):
                 return part
             part = []
         else:
             part.append(token)
     return None
+
+
+def _stays_behind(command: str, tokens: list, part: list) -> bool:
+    """Whether this command starts something in the background, also in what a shell runs for it."""
+    words = {word.rsplit("/", 1)[-1] for word in part}
+    if words & SHELLS and BACKGROUND.search(command):
+        return True
+    return bool(words & DETACH) or any(set(token) <= set(PUNCTUATION) and BACKGROUND.search(token) for token in tokens)
 
 
 def note(text: str) -> int:
@@ -310,15 +352,15 @@ def open_for(payload: dict, command: str) -> int:
     tokens = _tokens(command)
     part = _approved_part(tokens)
     if part is None:
-        return note(f"No approval was opened: {OVERRIDE} does not stand at the start of a command here. If this command makes a Gmail call "
-                    f"that needs an approval, the call is refused; then put {OVERRIDE} in front of the command that makes it.")
+        return note(f"No approval was opened: {OVERRIDE} does not stand directly in front of a program here. It opens nothing alone, before a "
+                    "shell builtin such as `export`, or before a function of this command, because it could outlive them. If this command makes a "
+                    f"Gmail call that needs an approval, the call is refused; then put {OVERRIDE} in front of the program that makes it.")
     if _without_heredocs(command).count(f"{OVERRIDE_ENV}=") > 1:
         return deny("Refused: two approvals in one command. Run each approved call as a command of its own. "
                     f"If a text in the command names {OVERRIDE_ENV}=, put that text into a file.")
-    if (payload.get("tool_input") or {}).get("run_in_background") or any(
-            set(token) <= set(PUNCTUATION) and BACKGROUND.search(token) for token in tokens):
+    if (payload.get("tool_input") or {}).get("run_in_background") or _stays_behind(command, tokens, part):
         return deny("Refused: an approval ends with its command, so an approved command does not run in the background and starts nothing there. "
-                    "Run it in the foreground, without `&`. If the `&` belongs to a text, put that text into a file.")
+                    "Run it in the foreground, without `&` or a program such as `nohup`. If the `&` belongs to a text, put that text into a file.")
     if OVERRIDE_ENV in os.environ:
         return deny(f"Refused: {OVERRIDE_ENV} is set for this whole session, so an approval would not end with its command. "
                     "Remove it where it is set (the shell profile or the settings), then start a new session.")

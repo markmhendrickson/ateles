@@ -15,6 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "execution/scripts"), str(ROOT / "lib")]
+import gmail_send_gate  # noqa: E402
 import install_codex_hooks  # noqa: E402
 import test_gws_gate as launcher_tests  # noqa: E402
 
@@ -140,6 +141,7 @@ APPROVED = [
     f"{{ {YES} {SCRIPT} 1; }}", f"X=$({YES} {SCRIPT} 1)", f"if true; then {YES} {SCRIPT} 1; fi", f"time {YES} {SCRIPT} 1", f"! {YES} {SCRIPT} 1 && true",
     f"for n in 1; do {YES} {SCRIPT} $n; done", f"if false; then true; else {YES} {SCRIPT} 1; fi", f"true;{YES} {SCRIPT} 1", f"true | {YES} {SCRIPT} 1",
     f"{YES} {G} +s" + "end --subject 'Tom & Jerry' --body \"a && b & c; (d)\"", f"{YES} {SEND} > log 2>&1", f"{YES} {SEND} &> log", f"{YES} {SEND} 2>&1 | while read x; do :; done",
+    f"{YES} {BASH} -c '{SEND} 2>&1'", f"{YES} {BASH} <<'END'\n{SCRIPT} 1 &> log && true\nEND", f"{YES} {SEND} --body 'at & bash'",
     f"{YES} {SEND} --body 'the setting {VAR} is on'", f"read x <<< 'a & b'; {YES} {SCRIPT} 1",
     f"echo 'a <<b'\n{YES} {SCRIPT} 1", f"read x <<< true\n{YES} {SCRIPT} 1\ntrue",
     f"while read x; do :; done <<'END'\nit's a & b\n{YES} twice\nEND\n{YES} {SCRIPT} 1",
@@ -168,6 +170,11 @@ REFUSED = [
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 > log 2>&1 &\ntrue"}),
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 &# it's quick"}),
     (BEHIND, {"command": f"{YES} {SCRIPT} 1 a#b &"}),
+    *((BEHIND, {"command": f"{YES} {run}"}) for run in (
+        "bash -c 'sleep 30 >/dev/null 2>&1 &'", "sh -c 'sleep 30 &'", "/bin/bash -lc 'sleep 30& true'", "env bash -c 'sleep 30 &'", "nice -n 5 zsh -c 'sleep 30 &'",
+        "bash -c \"bash -c 'sleep 30 &'\"", "bash <<'END'\nsleep 30 &\nEND", "bash <<< 'sleep 30 &'", "dash -c 'sleep 30 &' 2>&1", "nohup sleep 30",
+        "/usr/bin/nohup sleep 30", "env setsid sleep 30", "tmux new -d 'sleep 30'", "screen -dm sleep 30", "at now", "batch")),
+    (BEHIND, {"command": f"echo 'sleep 30 &' | {YES} bash"}),
     (WHOLE, {"command": f"{YES} {SEND}", VAR: "1"}),
     (WHOLE, {"command": f"{YES} {SCRIPT} 1", VAR: "0"}),
 ]
@@ -178,7 +185,7 @@ def test_what_is_refused_opens_no_approval_and_the_advice_works(session, reason,
     refusal, _ = session.before(**call)
     assert refusal.startswith("Refused: ") and reason in refusal
     assert not session.state().exists() and not session.setup.started()
-    advice = {TWO: "as a command of its own", BEHIND: "in the foreground, without `&`", WHOLE: "start a new session"}[reason]
+    advice = {TWO: "as a command of its own", BEHIND: "in the foreground, without `&` or a program such as `nohup`", WHOLE: "start a new session"}[reason]
     assert advice in refusal
     assert session.run(f"{YES} {SEND}")[1].returncode == 0
 
@@ -191,8 +198,45 @@ def test_a_command_without_an_approval_is_not_restricted(session, command):
 @pytest.mark.parametrize("command", [f"grep -rn {YES} docs", f'git commit -m "needs {YES}"', f'X="$({YES} {SCRIPT} 1)"', f"export {YES}; {SCRIPT} 1"])
 def test_an_approval_that_stands_elsewhere_opens_nothing_and_says_so(session, command):
     refusal, note = session.before(command)
-    assert refusal is None and note.startswith("No approval was opened: ") and f"put {YES} in front of the command" in note
+    assert refusal is None and note.startswith("No approval was opened: ") and f"put {YES} in front of the program" in note
     assert not session.state().exists()
+
+
+OUTLIVES = [
+    f"{YES} export {VAR}", f"{YES} command export {VAR}", f"{YES} builtin export {VAR}", f"{YES} declare -x {VAR}", f"{YES} typeset -x {VAR}", f"{YES} readonly {VAR}",
+    f"{YES}; export {VAR}", f"{YES}\nexport {VAR}", f"set -a; {YES}", f"set -a && {YES} && true", f"{YES} > log; export {VAR}", f"set -o posix; {YES} :",
+    f"{YES} 2>&1 export {VAR}", f"{YES} 2> log export {VAR}", f"{YES} > log export {VAR}", f"{YES} &> log export {VAR}", f"{YES} {{fd}}> log export {VAR}", f"{YES} \\export {VAR}", f"{YES} 'export' {VAR}",
+    f"A=b {YES} C=d export {VAR}", f"env {YES} true; {YES[:-2]}=1; export {VAR}", f"f() {{ export {VAR}; }}; {YES} f", f"f () {{ export {VAR}; }}\n{YES} f",
+    f"function f {{ export {VAR}; }}; {YES} f", f"{{ {YES} export {VAR}; }}", f"if true; then {YES} export {VAR}; fi", f"{YES} eval 'export {VAR}'", f"{YES} exec 2> log; export {VAR}",
+]
+
+
+@pytest.mark.parametrize("before, after", [("; ", "; true"), ("; ", "; {}"), (" | ", " | {}"), ("\n", "\n{}"), ("; (", "); ({})"), ("; A=$(", "); B=$({})"), ("; { ", "; }; { {}; }")])
+def test_calls_outside_the_approved_command_are_refused(session, before, after):
+    """Calls before it, which find the approval open and unused, and calls after it."""
+    last = f"{SCRIPT} 1"
+    session.run(f"{last}{before}{YES} {SCRIPT.replace('str(n)', repr('approved'))} 1{after.replace('{}', last)}")
+    assert [call[-1] for call in session.setup.started()] == ["approved"] and not session.records()
+
+
+@pytest.mark.parametrize("command", OUTLIVES)
+def test_a_setting_that_outlives_its_command_opens_no_approval(session, command, tmp_path, monkeypatch):
+    """A later command of the same line would use it. The launcher sends nothing."""
+    monkeypatch.chdir(tmp_path)
+    refusal, said = session.before(f"{command}; {SCRIPT} 1")
+    assert (refusal and TWO in refusal) or "does not stand directly in front of a program" in said
+    assert not session.state().exists()
+    session.run(f"{command}; {SCRIPT} 1")
+    assert not session.setup.started()
+
+
+@pytest.mark.parametrize("shell, listing", [("bash", "compgen -b"), ("zsh", "print -l ${(k)builtins}")])
+def test_every_builtin_of_the_shells_here_is_known(shell, listing):
+    path = shutil.which(shell)
+    if not path:
+        pytest.skip(f"no {shell} here")
+    found = subprocess.run([path, *(["-f"] if shell == "zsh" else ["--norc"]), "-c", listing], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}).stdout.split()
+    assert len(found) > 40 and not set(found) - gmail_send_gate.BUILTINS
 
 
 def _time(text):
@@ -263,17 +307,28 @@ def test_an_approval_that_cannot_be_recorded_is_said_and_sends_nothing(session):
     assert refusal is None and "needs the ids of its session and its command" in note and not session.records()
 
 
-@pytest.mark.parametrize("broken", ["missing", "damaged"])
-@pytest.mark.parametrize("name", ["gmail_calls.py", "gmail_approval.py"])
-def test_without_the_shared_list_relevant_commands_are_refused(tmp_path, monkeypatch, name, broken):
+LIST, APPROVAL = "gmail_calls.py", "gmail_approval.py"
+
+
+@pytest.mark.parametrize("name, text", [
+    *((name, text) for name in (LIST, APPROVAL) for text in (None, "(", "", "raise SystemExit(0)")),
+    *((LIST, f"GATED_CALLS = {value}") for value in (
+        "None", "()", "1", "'gws'", "[]", "{}", "(None,)", "((),)", "(('gws', 'send'),)", "('abc',)", "((None, 'send', 'why'),)", "(((), 'send', 'why'),)",
+        "(('gws', 'send', 'why'),)", "((('gws', None), 'send', 'why'),)", "((('gws', ''), 'send', 'why'),)", "((('gws', '('), 'send', 'why'),)",
+        "((('gws',), None, 'why'),)", "((('gws',), 'send', None),)", "((('gws',), 'send', ''),)")),
+    *((APPROVAL, f"ANY_ACTION = 'any'\n{rest}") for rest in (
+        "open_approval = None\nclass ApprovalOpen(Exception): pass", "def open_approval(*args): pass\nApprovalOpen = None",
+        "def open_approval(*args): pass\nclass ApprovalOpen: pass"))])
+def test_without_the_shared_list_relevant_commands_are_refused(tmp_path, monkeypatch, name, text):
+    """The list is missing, cannot be read, or loads and is not such a list."""
     checkout = tmp_path / "checkout"
     shutil.copytree(ROOT / ".claude/hooks", checkout / ".claude/hooks")
     (checkout / "lib").mkdir()
     for module in ("gmail_calls.py", "gmail_approval.py"):
         shutil.copy(ROOT / "lib" / module, checkout / "lib")
     (checkout / "lib" / name).unlink()
-    if broken == "damaged":
-        (checkout / "lib" / name).write_text("(")
+    if text is not None:
+        (checkout / "lib" / name).write_text(text)
     (tmp_path / "gws").mkdir()
     for setup in launcher_tests.isolated(launcher_tests.Setup(tmp_path / "gws"), monkeypatch):
         session = Session(setup, checkout / ".claude/hooks")
@@ -284,7 +339,7 @@ def test_without_the_shared_list_relevant_commands_are_refused(tmp_path, monkeyp
             assert session.before(command) == (None, None)
         closed = session.hook("gmail_pass_cleanup.py", {"tool_name": "Bash", "session_id": "session-a", "tool_use_id": "use-1"})
         assert closed.returncode == 0, "a command that already ran is not disturbed"
-        assert ("the approval was not closed" in closed.stderr) == (name == "gmail_approval.py")
+        assert ("the approval was not closed" in closed.stderr) == (name == APPROVAL and text != "raise SystemExit(0)")
 
 
 @pytest.mark.parametrize("event", ["", "[]", {"tool_name": "Bash"}, {"tool_name": "Bash", "session_id": "session-a"},
