@@ -4721,12 +4721,12 @@ class FlyExecutor:
                     await self._reconcile_login(login_id, job.run_id)
                     # Cheap pre-check: an incomplete or busy machine is refused
                     # before even a lease is asked for.
-                    pre = await self._read_login_machine(login_id, job)
+                    pre = await self._read_login_machine(login_id, job, deadline)
                     if pre is not None:
                         pre = await self._settle_login_machine(pre)
                     if pre is None:
                         raise FlyApiError(404, f"{job.provider} login machine not found")
-                    await self._refuse_shared_login_volume(login_id, pre)
+                    await self._refuse_shared_login_volume(login_id, pre, job, deadline)
                     self._refuse_unless_free(pre, job)
                     self._refuse_if_halted(job)
                     nonce, expires = await self._acquire_lease(login_id, job, deadline)
@@ -4772,26 +4772,67 @@ class FlyExecutor:
         )
         return FlyHandle(job, machine_id, instance_id, started, deadline)
 
-    async def _read_login_machine(self, machine_id: str, job: FlyJob) -> dict | None:
+    def _refuse_login_read_deadline(self, machine_id: str, job: FlyJob) -> None:
+        raise FlyRefusal(
+            f"{job.provider} run deadline expired while checking machine {machine_id}; "
+            "nothing was launched",
+            _render_wall(self._clock() + 300),
+        )
+
+    async def _read_login_machine(self, machine_id: str, job: FlyJob,
+                                  deadline: float) -> dict | None:  # fmt: skip
         """The login machine for admission. An incomplete answer is never
         availability: it is a retry-later refusal, with nothing written."""
-        try:
-            return await self.client.get(machine_id)
-        except FlyInvalid as exc:
-            raise FlyRefusal(
-                f"{job.provider} login machine is not free (its answer is incomplete: "
-                f"{exc}); nothing was changed",
-                _render_wall(self._clock() + 300),
-            ) from None
+        for attempt in range(3):
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                self._refuse_login_read_deadline(machine_id, job)
+            try:
+                record = await asyncio.wait_for(self.client.get(machine_id), remaining)
+            except asyncio.TimeoutError:
+                self._refuse_login_read_deadline(machine_id, job)
+            except FlyPausedError:
+                raise
+            except FlyInvalid as exc:
+                if self._clock() >= deadline:
+                    self._refuse_login_read_deadline(machine_id, job)
+                raise FlyRefusal(
+                    f"{job.provider} login machine is not free (its answer is incomplete: "
+                    f"{exc}); nothing was changed",
+                    _render_wall(self._clock() + 300),
+                ) from None
+            except (FlyApiError, httpx.HTTPError) as exc:
+                if self._clock() >= deadline:
+                    self._refuse_login_read_deadline(machine_id, job)
+                transient = (isinstance(exc, FlyApiError) and
+                             exc.status in (429, 502, 503, 504)) or isinstance(
+                                 exc, (httpx.ConnectError, httpx.RemoteProtocolError,
+                                       httpx.ConnectTimeout, httpx.ReadTimeout,
+                                       httpx.PoolTimeout))
+                if not transient:
+                    raise
+                if attempt == 2:
+                    raise FlyRefusal(
+                        f"configured login machine {machine_id} could not be read "
+                        f"({type(exc).__name__}); nothing was launched; "
+                        "the read will be tried again later",
+                        _render_wall(self._clock() + 300),
+                    ) from None
+                await self._sleep(min(LOGIN_READ_BACKOFF_SECONDS[attempt],
+                                      deadline - self._clock()))
+                continue
+            if self._clock() >= deadline:
+                self._refuse_login_read_deadline(machine_id, job)
+            return record
 
-    async def _refuse_shared_login_volume(self, machine_id: str, machine: dict) -> None:
+    async def _refuse_shared_login_volume(self, machine_id: str, machine: dict,
+                                          job: FlyJob, deadline: float) -> None:  # fmt: skip
         """Never admit a job while ANY two configured login machines (of any
         provider, the selected one included or not) mount the same volume.
 
         Every configured machine is read and every pair compared, not only
         the selected machine against its peers. A record that cannot be read,
-        is absent, or is not the shape expected is treated as possibly
-        shared: admission is refused, naming the machine and the reason."""
+        is absent, or is not the shape expected refuses admission."""
         ids = sorted(configured_login_ids(self.config) | {machine_id})
         owner: dict[str, str] = {}
         for mid in ids:
@@ -4799,13 +4840,15 @@ class FlyExecutor:
                 record = machine
             else:
                 try:
-                    record = await self.client.get(mid)
+                    record = await self._read_login_machine(mid, job, deadline)
                 except FlyPausedError:
                     raise  # a pause, not a refusal: run() reports it as one
                 except (FlyApiError, httpx.HTTPError) as exc:
                     raise FlyRefusal(
                         f"configured login machine {mid} could not be read "
-                        f"({type(exc).__name__}); treated as sharing a volume", "",
+                        f"({type(exc).__name__}); nothing was launched; "
+                        "the read will be tried again later",
+                        _render_wall(self._clock() + 300),
                     ) from None
             for volume in _login_machine_volumes(mid, record):
                 if volume in owner:
@@ -5142,7 +5185,7 @@ class FlyExecutor:
         the read and settle are bounded by the time left before *deadline*;
         on every attempt the deadline is checked again just before the update."""
         async def read() -> dict | None:
-            machine = await self._read_login_machine(machine_id, job)  # re-read under the lease
+            machine = await self._read_login_machine(machine_id, job, deadline)  # re-read under the lease
             if machine is not None:
                 machine = await self._settle_login_machine(machine)
             return machine
@@ -5154,7 +5197,7 @@ class FlyExecutor:
         if machine is None:
             raise FlyApiError(404, f"{job.provider} login machine not found")
         # The config written below carries these mounts: check them again.
-        await self._refuse_shared_login_volume(machine_id, machine)
+        await self._refuse_shared_login_volume(machine_id, machine, job, deadline)
         self._refuse_unless_free(machine, job)
         cfg = copy.deepcopy(machine["config"])
         cfg["image"] = self.config.image
@@ -6064,6 +6107,7 @@ LOGIN_SETTLE_POLL_SECONDS = 1.0
 # each wait. A wait that would reach the run's deadline is not started. An
 # update Fly accepted and the machine then did not keep follows the same waits.
 LOGIN_CLAIM_BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0, 60.0, 120.0)
+LOGIN_READ_BACKOFF_SECONDS = (1.0, 3.0)
 # Fly can refuse the clean-up update of a stopped login machine (409/412, e.g.
 # "insufficient memory available to fulfill request" while the host has no
 # room for the machine's reservation); a later attempt can succeed. A run's
@@ -6101,17 +6145,17 @@ def _login_machine_volumes(machine_id: str, record: object) -> set[str]:
     an unknown is never "shares nothing"."""
     if record is None:
         raise FlyRefusal(f"configured login machine {machine_id} is absent; "
-                         f"treated as sharing a volume", "")
+                         "nothing was launched", "")
     if not isinstance(record, dict) or "id" not in record:
         raise FlyRefusal(f"configured login machine {machine_id} answered with a "
-                         f"record with no machine id; treated as sharing a volume", "")
+                         "record with no machine id; nothing was launched", "")
     if record["id"] != machine_id:
         raise FlyRefusal(f"configured login machine {machine_id} answered with an "
-                         f"unexpected record; treated as sharing a volume", "")
+                         "unexpected record; nothing was launched", "")
     config = record.get("config")
     if not isinstance(config, dict):
         raise FlyRefusal(f"configured login machine {machine_id} has no readable "
-                         f"configuration; treated as sharing a volume", "")
+                         "configuration; nothing was launched", "")
     if "mounts" not in config:
         return set()  # a machine with no mounts shares no volume
     mounts = config["mounts"]
@@ -6119,7 +6163,7 @@ def _login_machine_volumes(machine_id: str, record: object) -> set[str]:
             not isinstance(m, dict) or not isinstance(m.get("volume"), str)
             or not m["volume"] for m in mounts):
         raise FlyRefusal(f"configured login machine {machine_id} volume mounts are "
-                         f"unreadable; treated as sharing a volume", "")
+                         "unreadable; nothing was launched", "")
     return {m["volume"] for m in mounts}
 
 

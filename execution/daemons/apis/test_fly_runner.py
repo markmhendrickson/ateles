@@ -3321,6 +3321,179 @@ def test_multiple_login_machines_refuse_shared_volume(fly_env, monkeypatch):
     assert not fake.calls("POST", "/start")
 
 
+@pytest.mark.parametrize("outcome, expected_reads, waits, launched, message", [
+    ("ok", 2, [], True, None),
+    ("late_ok", 1, [], False, "run deadline expired while checking machine m-codex"),
+    ("retry_ok", 4, [1.0, 3.0], True, None),
+    ("exhausted", 3, [1.0, 3.0], False, "could not be read (ConnectError)"),
+    ("permanent", 1, [], False, "HTTP 400"),
+    ("deadline_first", 0, [], False, "run deadline expired while checking machine m-codex"),
+    ("deadline_between", 1, [1.0], False,
+     "run deadline expired while checking machine m-codex"),
+])
+def test_login_read_outcome(fly_env, monkeypatch, outcome, expected_reads, waits,
+                            launched, message):
+    clock = Clock(start=1_800_000_000.0)
+    fake = _codex_fake(monkeypatch)
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    get = executor.client.get
+    reads = []
+    slept = []
+
+    async def read(machine_id):
+        if fake.calls("POST", "/start"):
+            return await get(machine_id)  # settlement is a separate read path
+        reads.append(machine_id)
+        if outcome in ("retry_ok", "exhausted", "deadline_between") and (
+                outcome == "exhausted" or len(reads) <= 2):
+            raise httpx.ConnectError("private error text must not appear in a refusal")
+        if outcome == "permanent":
+            raise fly_runner.FlyApiError(400, "private error text")
+        result = await get(machine_id)
+        if outcome == "late_ok":
+            clock.now += 100_000
+        return result
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        clock.now += 100_000 if outcome == "deadline_between" else seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    if outcome == "deadline_first":
+        async def reconcile(*args):
+            clock.now += 100_000
+        executor._reconcile_login = reconcile
+
+    if launched:
+        assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    else:
+        with pytest.raises((fly_runner.FlyRefusal, fly_runner.FlyLaunchError)) as exc:
+            asyncio.run(executor.run(_codex_job()))
+        assert message in str(exc.value)
+        assert "private error text" not in str(exc.value) or outcome == "permanent"
+        assert "sharing a volume" not in str(exc.value)
+        if outcome != "permanent":
+            assert isinstance(exc.value, fly_runner.FlyRefusal)
+            assert exc.value.cooled_until
+    assert len(reads) == expected_reads
+    assert slept == waits
+    assert len(fake.calls("POST", "/start")) == int(launched)
+    if outcome == "retry_ok":
+        # The fourth read is the separate claim re-read after the lease.
+        assert reads[:3] == ["m-codex"] * 3
+
+
+def test_login_peer_read_retries_without_claiming_volume_sharing(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-peer")
+    fake = _codex_fake(monkeypatch)
+    fake.machines["m-peer"] = {"id": "m-peer", "state": "stopped", "instance_id": "v1",
+                                "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, clock=clock)
+    get = executor.client.get
+    peer_reads = []
+    waits = []
+
+    async def read(machine_id):
+        if machine_id == "m-peer":
+            peer_reads.append(machine_id)
+            raise httpx.ReadTimeout("private error text")
+        return await get(machine_id)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
+        asyncio.run(executor.run(_codex_job()))
+    assert len(peer_reads) == 3 and waits == [1.0, 3.0]
+    assert "m-peer could not be read (ReadTimeout)" in str(exc.value)
+    assert "private error text" not in str(exc.value)
+    assert "sharing a volume" not in str(exc.value)
+    assert not fake.calls("POST", "/start")
+
+
+def test_login_peer_read_recovers_and_launches(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    monkeypatch.setenv("APIS_FLY_CURSOR_MACHINE_ID", "m-peer")
+    fake = _codex_fake(monkeypatch)
+    fake.machines["m-peer"] = {"id": "m-peer", "state": "stopped", "instance_id": "v1",
+                                "config": {"mounts": []}}
+    executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    get = executor.client.get
+    peer_reads = []
+    waits = []
+
+    async def read(machine_id):
+        if machine_id == "m-peer":
+            peer_reads.append(machine_id)
+            if len(peer_reads) == 1:
+                raise httpx.ConnectError("private error text")
+        return await get(machine_id)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    assert asyncio.run(executor.run(_codex_job()))[0] == 0
+    assert len(peer_reads) == 3 and waits == [1.0]
+    assert len(fake.calls("POST", "/start")) == 1
+
+
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError("private error text"),
+    httpx.RemoteProtocolError("private error text"),
+    httpx.ConnectTimeout("private error text"),
+    httpx.ReadTimeout("private error text"),
+    httpx.PoolTimeout("private error text"),
+    fly_runner.FlyApiError(429, "private error text"),
+    fly_runner.FlyApiError(502, "private error text"),
+    fly_runner.FlyApiError(503, "private error text"),
+    fly_runner.FlyApiError(504, "private error text"),
+])
+def test_each_transient_login_read_error_is_retried(fly_env, monkeypatch, error):
+    clock = Clock(start=1_800_000_000.0)
+    executor, _, _ = make_executor(_codex_fake(monkeypatch), clock=clock)
+    calls = []
+    waits = []
+
+    async def read(machine_id):
+        calls.append(machine_id)
+        if len(calls) == 1:
+            raise error
+        return {"id": machine_id}
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+
+    executor.client.get = read
+    executor._sleep = sleep
+    assert asyncio.run(executor._read_login_machine(
+        "m-codex", _codex_job(), clock.now + 60)) == {"id": "m-codex"}
+    assert calls == ["m-codex", "m-codex"] and waits == [1.0]
+
+
+def test_pause_during_login_read_is_not_retried(fly_env, monkeypatch):
+    clock = Clock(start=1_800_000_000.0)
+    executor, _, _ = make_executor(_codex_fake(monkeypatch), clock=clock)
+    calls = []
+
+    async def read(machine_id):
+        calls.append(machine_id)
+        raise fly_runner.FlyPausedError(fly_runner.fly_pause.PauseState(paused=True))
+
+    executor.client.get = read
+    with pytest.raises(fly_runner.FlyPausedError):
+        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), clock.now + 60))
+    assert calls == ["m-codex"]
+
+
 def _volume_fake(volumes: dict[str, list[str]]) -> FakeFly:
     fake = FakeFly()
     for mid, vols in volumes.items():
