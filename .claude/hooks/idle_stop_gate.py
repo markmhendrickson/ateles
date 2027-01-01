@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Stop an assigned lead or desk once when owned work needs movement or dispatch."""
 
+import ipaddress
 import json
 from datetime import datetime, timezone
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -151,7 +153,8 @@ def _fields(row: object, owner: str, states: tuple[str, ...] | None) -> dict:
 
 
 def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, limit: int,
-           offset: int, extra: dict | None = None) -> tuple[list, int]:
+           offset: int, extra: dict | None = None, *, first_request: bool = False,
+           retry: bool = True) -> tuple[list, int]:
     """One page of the owner's tasks and the total, or an error if either is unclear."""
     filters = {} if states is None else {"status": {"op": "in", "value": list(states)}}
     body = {
@@ -159,21 +162,27 @@ def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, l
         "limit": limit, "offset": offset, "sort_by": "entity_id",
         "snapshot_filters": {"assigned_to": {"op": "eq", "value": owner}, **filters, **(extra or {})},
     }
-    for attempt in range(2):
+    attempts = 2 if retry else 1
+    for attempt in range(attempts):
         try:
             data = _ask(base, bearer, body)
             break
         except urllib.error.HTTPError as exc:
-            if attempt == 0:
+            if first_request and exc.code == 401:
+                raise FirstRequestUnauthorized() from exc
+            if exc.code == 401:
+                raise TaskReadError("http", "the task read returned HTTP 401") from exc
+            if attempt + 1 < attempts:
                 continue
-            raise TaskReadError("http", f"the task read returned HTTP {exc.code} twice") from exc
+            raise TaskReadError("http", f"the task read returned HTTP {exc.code}") from exc
         except OSError as exc:
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 continue
             timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
             raise TaskReadError("timeout" if timed_out else "connection",
-                                "the task read timed out twice; the store is slow, not down" if timed_out
-                                else "the task read failed twice due to a connection error") from exc
+                                "the task read timed out twice; the store is slow, not down" if timed_out and retry
+                                else "the task read timed out" if timed_out
+                                else "the task read failed due to a connection error") from exc
     page, total, at = data.get("entities"), data.get("total"), data.get("offset")
     if (not isinstance(page, list) or type(total) is not int or total < 0
             or type(at) is not int or at != offset
@@ -205,9 +214,14 @@ class TaskReadError(Exception):
         self.failures = failures or []
 
 
+class FirstRequestUnauthorized(Exception):
+    """The environment pair was rejected before any task result was read."""
+
+
 def count_owned_tasks(owner: str, base: str, bearer: str,
-                      states: tuple[str, ...] | None = None) -> int:
-    return _query(owner, base, bearer, states, 1, 0)[1]
+                      states: tuple[str, ...] | None = None, *, first_request: bool = False,
+                      retry: bool = True) -> int:
+    return _query(owner, base, bearer, states, 1, 0, first_request=first_request, retry=retry)[1]
 
 
 def query_owned_tasks(owner: str, base: str, bearer: str) -> list[dict]:
@@ -289,7 +303,7 @@ def _movable(row: dict, owner: str) -> bool:
 
 
 def read_owned_state(owner: str, base: str, bearer: str,
-                     deadline: float | None = None) -> tuple[int, list[str], str]:
+                     deadline: float | None = None, *, retry_first: bool = True) -> tuple[int, list[str], str]:
     """Everything the decision needs: all tasks, the movable ones, and what stays unknown.
 
     The reads share no snapshot: a task that changes state between two of them can be
@@ -303,13 +317,16 @@ def read_owned_state(owner: str, base: str, bearer: str,
         return _within_limit(deadline, read) if deadline is not None else read()
 
     try:
-        total = limited(lambda: count_owned_tasks(owner, base, bearer))
+        total = limited(lambda: count_owned_tasks(owner, base, bearer, first_request=True,
+                                                 retry=retry_first))
         if total == 0:
             return total, [], ""
         movable = [row["entity_id"] for row in limited(lambda: query_owned_tasks(owner, base, bearer))
                    if _movable(row, owner)]
         listed = limited(lambda: count_owned_tasks(owner, base, bearer, WORKING + OTHER))
     except Exception as exc:
+        if isinstance(exc, FirstRequestUnauthorized):
+            raise
         if isinstance(exc, TaskReadError):
             raise TaskReadError(exc.cause, str(exc), total, movable) from exc
         if isinstance(exc, TimeoutError):
@@ -476,9 +493,84 @@ def _credentials_valid(base: str, bearer: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    return (bool(host) and parsed.scheme == "https" and (port is None or port > 0)
+    return (bool(host) and parsed.scheme == "https" and not parsed.netloc.endswith(":")
+            and (port is None or port > 0)
             and not parsed.username and not parsed.password and not parsed.query
             and not parsed.fragment)
+
+
+def _settings_pair() -> tuple[str, str] | None:
+    """Read one complete pair from the settings file, rejecting ambiguous input."""
+    try:
+        if si._NEOTOMA_ENV_PATH.stat().st_size > 65_536:
+            return None
+        raw = si._NEOTOMA_ENV_PATH.read_text(encoding="utf-8")
+        if any(unicodedata.category(char) == "Cc" and char not in "\r\n" for char in raw):
+            return None
+        values = {}
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if not separator or key in values:
+                return None
+            if key in ("NEOTOMA_BASE_URL", si.BEARER_ENV):
+                value = value.strip()
+                if value.startswith(("'", '"')) and value.endswith(value[0]) and len(value) >= 2:
+                    value = value[1:-1]
+                    if value != value.strip():
+                        return None
+                if "'" in value or '"' in value:
+                    return None
+                values[key] = value
+        pair = values.get("NEOTOMA_BASE_URL", ""), values.get(si.BEARER_ENV, "")
+        return pair if _credentials_valid(*pair) else None
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _same_dns_endpoint(environment: str, settings: str) -> bool:
+    """Require the same HTTPS origin and path and a plausible DNS host."""
+    try:
+        left, right = urllib.parse.urlsplit(environment), urllib.parse.urlsplit(settings)
+        endpoints = []
+        for parsed in (left, right):
+            host = parsed.hostname
+            if host is None:
+                return False
+            port = parsed.port
+            if (parsed.scheme.lower() != "https" or parsed.netloc.endswith(":")
+                    or (port is not None and not 1 <= port <= 65535)):
+                return False
+            try:
+                ascii_host = host.encode("idna").decode("ascii").rstrip(".").lower()
+            except UnicodeError:
+                return False
+            try:
+                ipaddress.ip_address(ascii_host)
+            except ValueError:
+                pass
+            else:
+                return False
+            for parser in (socket.inet_aton,
+                           lambda value: socket.inet_pton(socket.AF_INET6, value)):
+                try:
+                    parser(ascii_host)
+                except (OSError, ValueError):
+                    continue
+                return False
+            labels = ascii_host.split(".")
+            if (len(ascii_host) > 253 or not all(
+                        1 <= len(label) <= 63 and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+                        for label in labels)):
+                return False
+            endpoints.append((parsed.scheme.lower(), ascii_host, 443 if port is None else port,
+                              parsed.path.rstrip("/")))
+        return endpoints[0] == endpoints[1]
+    except ValueError:
+        return False
 
 
 def _unknown_role() -> int:
@@ -536,11 +628,28 @@ def main() -> int:
         read_succeeded = False
         try:
             base, bearer = neotoma_credentials()
+            source = "environment"
             if not _credentials_valid(base, bearer):
                 return _allow_read_failure(session_id, role, owner, TaskReadError(
                     "credentials", "Neotoma credentials are missing or malformed, or the address is not https"))
             try:
-                total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
+                try:
+                    total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
+                except FirstRequestUnauthorized:
+                    try:
+                        environment = (os.environ.get("NEOTOMA_BASE_URL", "").strip(),
+                                       os.environ.get(si.BEARER_ENV, "").strip())
+                        settings = (_within_limit(deadline, _settings_pair)
+                                    if (base, bearer) == environment else None)
+                        if settings is None or not _same_dns_endpoint(base, settings[0]):
+                            raise TaskReadError("credentials", "the environment credential was rejected; "
+                                                "no safe settings-file fallback is available")
+                        base, bearer = settings
+                        source = "settings file"
+                        total, movable, unknown = read_owned_state(owner, base, bearer, deadline,
+                                                                   retry_first=False)
+                    except Exception as exc:  # noqa: BLE001 — any failed fallback leaves task state unknown
+                        return _allow_read_failure(session_id, role, owner, exc)
                 if unknown:
                     return _allow_read_failure(session_id, role, owner, TaskReadError("incomplete", unknown))
                 idle = _within_limit(deadline, lambda: _idle_candidates(
@@ -549,6 +658,9 @@ def main() -> int:
                 return _allow_read_failure(session_id, role, owner, exc)
             read_succeeded = True
             if total == 0:
+                if source == "settings file":
+                    print(json.dumps({"systemMessage": "Idle stop gate: no owned tasks found using the "
+                                              "Neotoma settings file credential."}))
                 return 0
             # A turn is refused once, so the one refusal names everything that was found.
             reasons = []
