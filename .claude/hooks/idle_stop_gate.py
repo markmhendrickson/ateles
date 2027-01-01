@@ -484,10 +484,12 @@ def _credentials_valid(base: str, bearer: str) -> bool:
 
 
 def _same_origin(first: str, second: str) -> bool:
-    """Whether two validated HTTPS addresses identify the same server origin."""
+    """Whether two validated HTTPS addresses identify the same instance path."""
     left, right = urllib.parse.urlsplit(first), urllib.parse.urlsplit(second)
-    return ((left.scheme.casefold(), left.hostname.casefold(), left.port or 443)
-            == (right.scheme.casefold(), right.hostname.casefold(), right.port or 443))
+    return ((left.scheme.casefold(), left.hostname.casefold(), left.port or 443,
+             left.path.rstrip("/"))
+            == (right.scheme.casefold(), right.hostname.casefold(), right.port or 443,
+                right.path.rstrip("/")))
 
 
 def _read_with_credentials(owner: str, base: str, bearer: str,

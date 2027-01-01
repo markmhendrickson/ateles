@@ -2,6 +2,7 @@
 
 import contextlib
 from datetime import timedelta
+import email.message
 import io
 import json
 import os
@@ -13,6 +14,8 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path
 from unittest.mock import patch
 
@@ -221,12 +224,13 @@ class TaskRules(GateCase):
             self.assertIn("https://env.example.test/", calls)
 
     def test_fallback_requires_the_same_instance(self):
-        env = ("https://env.example.test", "env-token")
+        env = ("https://env.example.test/tenant", "env-token")
         variants = (
             ("https://other.example.test", False),
             ("https://env.example.test:8443", False),
-            ("https://ENV.EXAMPLE.TEST/", True),
-            ("https://env.example.test:443/", True),
+            ("https://env.example.test/other", False),
+            ("https://ENV.EXAMPLE.TEST/tenant/", True),
+            ("https://env.example.test:443/tenant/", True),
         )
         for file_base, same in variants:
             with self.subTest(file_base=file_base):
@@ -322,6 +326,55 @@ class TaskRules(GateCase):
                 self.assertEqual(code, 0)
                 self.assertTrue(calls)
                 self.assertEqual(set(calls), expected)
+                if answer is rejected_then_empty:
+                    self.assertIn("file credentials answered", payload["systemMessage"])
+
+    def test_bad_file_pair_after_environment_401_allows_with_one_notice(self):
+        env = ("https://env.example.test", "env-token")
+        cases = {
+            "missing file": None,
+            "unreadable file": "NEOTOMA_BASE_URL=https://env.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n",
+            "empty file": "",
+            "malformed file": "this is not an env assignment\n",
+            "missing base": "NEOTOMA_BEARER_TOKEN=file-token\n",
+            "missing bearer": "NEOTOMA_BASE_URL=https://env.example.test\n",
+            "control character": "NEOTOMA_BASE_URL=https://env.example.test\nNEOTOMA_BEARER_TOKEN=file\x00token\n",
+        }
+        for kind, contents in cases.items():
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                self.receipt.unlink(missing_ok=True)
+                path = Path(directory) / "settings.env"
+                if contents is not None:
+                    path.write_text(contents)
+                calls = []
+
+                def rejected(base, bearer, body):
+                    calls.append((base, bearer))
+                    raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+
+                def file_read(original, *args, **kwargs):
+                    if original == path:
+                        raise PermissionError("settings file unreadable")
+                    return real_read_text(original, *args, **kwargs)
+
+                real_read_text = Path.read_text
+                read_patch = patch.object(Path, "read_text", file_read) if kind == "unreadable file" else contextlib.nullcontext()
+                with patch.dict(os.environ, {"NEOTOMA_BASE_URL": env[0], si.BEARER_ENV: env[1]}, clear=True), \
+                     patch.object(si, "_NEOTOMA_ENV_PATH", path), read_patch, \
+                     patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+                     patch.object(gate, "_ask", side_effect=rejected):
+                    notices = []
+                    for _ in range(2):
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            self.assertEqual(gate.main(), 0)
+                        notices.append(json.loads(out.getvalue()) if out.getvalue() else {})
+                self.assertEqual(calls, [env, env])
+                self.assertIn("no valid complete file pair", notices[0]["systemMessage"])
+                self.assertIn("turn was allowed", notices[0]["systemMessage"])
+                self.assertNotIn("systemMessage", notices[1])
+                self.assertNotIn("env-token", json.dumps(notices))
+                self.assertNotIn("file-token", json.dumps(notices))
 
     def test_failed_reads_announce_once_per_session_and_cause(self):
         failures = (
@@ -923,6 +976,24 @@ class Reads(GateCase):
             server.join(5)
         self.assertTrue(seen[0].startswith(b"CONNECT example.test:443 "))
         self.assertNotIn(b"opaque", b"".join(seen))
+
+    def test_fallback_request_refuses_cross_origin_redirect(self):
+        sent = []
+
+        class RedirectingEndpoint(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                sent.append((request.full_url, request.get_header("Authorization")))
+                headers = email.message.Message()
+                headers["Location"] = "https://other.example.test/receive"
+                response = urllib.response.addinfourl(io.BytesIO(b""), headers, request.full_url, code=302)
+                response.msg = "Found"
+                return response
+
+        opener = urllib.request.build_opener(si._NoRedirectHandler, RedirectingEndpoint)
+        with patch.object(gate.urllib.request, "build_opener", return_value=opener), \
+             self.assertRaises(si._RedirectRefused):
+            gate._ask("https://example.test/base", "file-token", {})
+        self.assertEqual(sent, [("https://example.test/base/entities/query", "Bearer file-token")])
 
     def test_the_request_and_the_response_size_limit(self):
         for size, accepted in ((gate._MAX_BYTES - 10, True), (gate._MAX_BYTES + 1, False)):
