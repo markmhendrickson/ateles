@@ -24,7 +24,7 @@ POPEN = subprocess.Popen
 
 
 def done():
-    return sylvia._recorded() == TODAY.isoformat()
+    return sylvia.STATE_FILE.exists() and sylvia.STATE_FILE.read_text().strip() == TODAY.isoformat()
 
 
 def _task(task, status="pending", days=1, **fields):
@@ -151,7 +151,7 @@ def test_a_failed_read_ends_with_an_alert_and_exit_code_1(run):
 
 
 def alerts(sent):
-    return [text for text in sent if "fatal error" in text]
+    return [text for text in sent if text.startswith("🔴 Sylvia: ")]
 
 
 def test_a_reminder_that_is_not_confirmed_is_not_sent_again_and_the_alert_says_what_to_do(run, monkeypatch):
@@ -160,7 +160,7 @@ def test_a_reminder_that_is_not_confirmed_is_not_sent_again_and_the_alert_says_w
     def unconfirmed(text, starting=lambda: None):
         starting()
         sent.append(text)
-        return "fatal error" in text
+        return "🔴" in text
 
     monkeypatch.setattr(sylvia, "_telegram_send", unconfirmed)
     assert [sylvia.run(), sylvia.run()] == [1, 0]
@@ -169,6 +169,29 @@ def test_a_reminder_that_is_not_confirmed_is_not_sent_again_and_the_alert_says_w
     sylvia.STATE_FILE.unlink()  # what the alert says
     sylvia.run()
     assert "open due tomorrow" in sent[2]
+
+
+@pytest.mark.parametrize("later", [0, 1])
+def test_while_telegram_is_down_the_doubt_stays_and_every_start_tries_to_tell_it(run, calendar, monkeypatch, later):
+    """Also on a later day, and no reminder goes out before the operator knows. Then that day gets its own."""
+    neotoma, sent = run
+    works = sylvia._telegram_send
+
+    def down(text, starting=lambda: None):
+        starting()
+        sent.append(text)
+        return False
+
+    monkeypatch.setattr(sylvia, "_telegram_send", down)
+    assert sylvia.run() == 1
+    calendar.append(TODAY + timedelta(days=later))
+    assert sylvia.run() == 1
+    assert len(sent) == 3 and len(alerts(sent)) == 2 and sylvia.STATE_FILE.read_text() == f"{TODAY} sending"
+    monkeypatch.setattr(sylvia, "_telegram_send", works)
+    assert [sylvia.run(), sylvia.run()] == ([0, 0] if later else [1, 0])
+    assert len(alerts(sent)) == 3 and len(sent) == 4 + later and sylvia.STATE_FILE.read_text() == calendar[-1].isoformat()
+    assert all("may have arrived or not" in alert for alert in alerts(sent))
+    assert (f"The reminder of {TODAY:%A, %B} {TODAY.day}, {TODAY.year} may" in alerts(sent)[-1]) is bool(later)
 
 
 def test_without_a_program_to_send_nothing_went_out_and_the_next_start_tries_again(run, monkeypatch):
@@ -226,7 +249,7 @@ def test_when_the_day_cannot_be_recorded(run, monkeypatch, nth, old, reminders, 
         assert sylvia.run() == 1
         (alert,) = alerts(sent)
         assert ("Today's reminder was sent, but the day could not be recorded (OSError)" in alert) is bool(reminders)
-    assert sylvia._recorded() == old and len(sent) - len(alerts(sent)) == reminders
+    assert (sylvia.STATE_FILE.read_text() if sylvia.STATE_FILE.exists() else "") == old and len(sent) - len(alerts(sent)) == reminders
     while not done():
         sylvia.run()
     assert len(sent) - len(alerts(sent)) == 1 and sylvia.run() == 0
@@ -286,9 +309,9 @@ def test_a_process_that_is_killed_leaves_no_lock(run, tmp_path):
     assert sylvia.run() == 0 and len(run[1]) == 1
 
 
-def test_a_run_over_midnight_belongs_to_the_day_on_which_it_began(run, monkeypatch):
-    """Otherwise the next day would count as done, and its reminder would never come."""
-    neotoma, sent = run
+@pytest.fixture
+def calendar(monkeypatch):
+    """The days that Sylvia sees. The last one is today."""
     days = [TODAY]
 
     class Calendar(date):
@@ -297,17 +320,106 @@ def test_a_run_over_midnight_belongs_to_the_day_on_which_it_began(run, monkeypat
             return days[-1]
 
     monkeypatch.setattr(sylvia, "date", Calendar)
+    return days
+
+
+def test_a_run_over_midnight_belongs_to_the_day_on_which_it_began(run, calendar):
+    """Otherwise the next day would count as done, and its reminder would never come."""
+    neotoma, sent = run
     answer = neotoma.answer
-    neotoma.answer = lambda: days.append(TODAY + timedelta(days=1)) or answer()
+    neotoma.answer = lambda: calendar.append(TODAY + timedelta(days=1)) or answer()
     assert sylvia.run() == 0
-    assert "open due tomorrow" in sent[0] and sylvia._recorded() == TODAY.isoformat()
+    assert "open due tomorrow" in sent[0] and sylvia.STATE_FILE.read_text() == TODAY.isoformat()
     assert sylvia.run() == 0 and "open due today" in sent[1]
 
 
-@pytest.mark.parametrize("state", ["", "2026-01-01", "2026-01-01 sending", "garbage"])
-def test_the_state_of_another_day_does_not_matter(run, state):
-    sylvia.STATE_FILE.write_text(state)
-    assert sylvia.run() == 0 and len(run[1]) == 1 and done()
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("later", [0, 1, 9])
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("kill_at", range(1, 7))
+def test_a_run_that_is_killed_anywhere_sends_no_second_reminder_and_loses_no_doubt(run, calendar, monkeypatch, kill_at, after, later, confirmed):
+    """Killed at each thing it does, before or after that took effect. The next start is on the same day, the next one, or after a gap."""
+    neotoma, sent = run
+    steps, state = [], sylvia.STATE_FILE
+
+    def step(does):
+        def counted(*args, **kwargs):
+            steps.append(1)
+            if len(steps) == kill_at and not after:
+                raise Killed
+            result = does(*args, **kwargs)
+            if len(steps) == kill_at:
+                raise Killed
+            return result
+        return counted
+
+    def send(text, starting=lambda: None):
+        starting()
+        step(sent.append)(text)
+        return confirmed or "🔴" in text or len(steps) > kill_at
+
+    monkeypatch.setattr(sylvia, "_telegram_send", send)
+    monkeypatch.setattr(sylvia.neotoma_io, "request", step(neotoma))
+    monkeypatch.setattr(sylvia.os, "replace", step(sylvia.os.replace))
+    works = 4 if confirmed else 5  # read, mark, send, (alert,) record
+    if kill_at > works:
+        assert sylvia.run() == (not confirmed) and len(steps) == works
+        return
+    with pytest.raises(Killed):
+        sylvia.run()
+    doubt = state.exists() and state.read_text() == f"{TODAY} sending"
+    told = len(alerts(sent))
+    calendar.append(TODAY + timedelta(days=later))
+    sylvia.run()
+    of_that_day = [text for text in sent if "open due tomorrow" in text]
+    assert len(of_that_day) <= 1 and "sending" not in state.read_text()
+    new = alerts(sent)[told:]
+    assert [f"The reminder of {TODAY:%A, %B}" in text for text in new if "may have arrived or not" in text][:1] == ([bool(later)] if doubt else [])
+    before = len(sent)
+    assert sylvia.run() == 0 and len(sent) == before
+
+
+@pytest.mark.parametrize("state, late", [("2026-01-01", 0), ("2026-01-01\n", 0), ("2026-01-01 sending", 1), (None, 0)])
+def test_an_earlier_day_or_no_file_does_not_hold_today_back(run, state, late):
+    if state:
+        sylvia.STATE_FILE.write_text(state)
+    assert sylvia.run() == 0 and done()
+    assert len(alerts(run[1])) == late and "open due tomorrow" in run[1][-1] and len(run[1]) == 1 + late
+    assert all("The reminder of Thursday, January 1, 2026 may have arrived or not, and none went out after it" in text for text in alerts(run[1]))
+
+
+DAMAGED = ["", " ", "garbage", "2026-01-0", "2026-13-01", "2026-01-01 sent", "2026-01-01 sendin", "x2026-01-01", "2026-01-01\n2026-01-02", "٢٠٢٦-٠١-٠١",
+           TODAY.isoformat()[:9], f"{TODAY} sending sending", str(TODAY + timedelta(days=1)), f"{TODAY + timedelta(days=1)} sending", b"\xff\xfe"]
+
+
+@pytest.mark.parametrize("state", DAMAGED)
+def test_a_state_that_says_nothing_is_a_failed_run_without_a_reminder(run, state):
+    """It may stand for a reminder that went out today. The file stays as it is, so every start says so until a person has looked."""
+    neotoma, sent = run
+    raw = state if isinstance(state, bytes) else state.encode()
+    sylvia.STATE_FILE.write_bytes(raw)
+    assert [sylvia.run(), sylvia.run()] == [1, 1]
+    assert sent == alerts(sent) and len(sent) == 2 and neotoma.asked == [] and sylvia.STATE_FILE.read_bytes() == raw
+    assert "not known whether today's reminder went out" in sent[0] and "delete that file and start Sylvia" in sent[0] and f"write {TODAY} into" in sent[0]
+    sylvia.STATE_FILE.write_text(TODAY.isoformat())
+    assert sylvia.run() == 0 and len(sent) == 2
+    sylvia.STATE_FILE.unlink()
+    assert sylvia.run() == 0 and "open due tomorrow" in sent[2]
+
+
+def test_a_state_that_cannot_be_read_is_a_failed_run_without_a_reminder(run):
+    sylvia.STATE_FILE.mkdir()
+    assert sylvia.run() == 1
+    (alert,) = run[1]
+    assert "not known whether today's reminder went out" in alert
+
+
+def test_switched_off_a_doubt_is_in_the_log_and_the_notifier_once(run, switched_off):
+    neotoma, sent = run
+    sylvia.STATE_FILE.write_text(f"{TODAY} sending")
+    assert [sylvia.run(), sylvia.run()] == [1, 0]
+    assert sent == [] and len([line for line in switched_off if "Today's reminder may have arrived or not" in str(line)]) == 1
+    assert [priority for priority, _ in neotoma.notices] == ["info", "blocker", "info", "info"] and done()
 
 
 @pytest.mark.parametrize("value, sends", [("1", True), (None, False), ("", False), ("0", False), ("true", False), ("1 ", False), ("11", False)])
@@ -324,7 +436,7 @@ def switched_off(run, monkeypatch):
     monkeypatch.setattr(sylvia, "SEND_REMINDERS", False)
     monkeypatch.setattr(sylvia.shutil, "which", lambda name: name)
     lines = []
-    for level in ("info", "warning", "exception"):
+    for level in ("info", "warning", "error", "exception"):
         monkeypatch.setattr(sylvia.log, level, lines.append)
     return lines
 

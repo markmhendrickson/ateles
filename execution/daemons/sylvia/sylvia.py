@@ -7,8 +7,8 @@ Runs once daily via launchd StartCalendarInterval. It reads the tasks that carry
 a `recurrence` rule and reminds the operator of those of theirs that are due soon.
 It sends nothing unless SYLVIA_SEND_REMINDERS is 1: a reminder holds task titles,
 and the operator decides whether they may go out. It sends them at most once a
-day: if it is not certain that a message arrived, an alert says so and how to send
-it again, and it is not repeated.
+day: if it is not certain that a message arrived, or what was done today, an alert
+says so and what to do, and nothing is repeated.
 
 It writes nothing: not to Neotoma, not to a calendar. A finished recurring task
 stays finished. The next one is a new task, made when the current one is
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -111,13 +112,29 @@ log = configure_daemon_logging("sylvia", also_stdout=True)
 # ---------------------------------------------------------------------------
 
 
-# The state file holds the day that is done. While the reminders of a day go out, it
-# holds that day and the word "sending". So a start that finds the word knows that an
-# earlier one stopped in the middle, and that the message may have arrived.
+# The state file holds the last day that is done. From right before the reminder of a day
+# goes out, it holds that day and the word "sending", until it is certain that the message
+# arrived or the operator was told that it is not. Anything else in it is no state: then
+# nothing is known about today, so nothing is sent.
 
 
-def _recorded() -> str:
-    return STATE_FILE.read_text().strip() if STATE_FILE.exists() else ""
+class Told(Exception):
+    """The run failed, and the operator was told already."""
+
+
+def _recorded(today: date) -> tuple[date | None, bool]:
+    """The last day on record, and whether it is open if its reminder arrived. Without a file there is no such day."""
+    try:
+        found = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2})( sending)?", STATE_FILE.read_text().strip())
+        day = date.fromisoformat(found[1]) if found else None
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError):  # not readable, no text, or no day of the calendar
+        day = None
+    if day is None or day > today:
+        raise RuntimeError(f"{STATE_FILE.name} beside sylvia.py holds no day up to today, so it is not known whether today's reminder went out. "
+                           f"None is sent. If it did not arrive, delete that file and start Sylvia. If it did, write {today} into the file")
+    return day, bool(found[2])
 
 
 def _record(text: str) -> None:
@@ -226,14 +243,12 @@ def main() -> None:
 def _remind(today: date) -> None:
     """Read, send and record, for the day on which this run began, also if it ends after midnight."""
     day = today.isoformat()
-    again = f"It is not sent again today. To send it again, delete {STATE_FILE.name} beside sylvia.py and start Sylvia"
-    recorded = _recorded()
-    if recorded == day:
+    last, in_doubt = _recorded(today)
+    if in_doubt:
+        _tell_the_doubt(last, today)
+    elif last == today:
         log.info("Already ran today — exiting.")
         return
-    if recorded.startswith(day):
-        _record(day)
-        raise RuntimeError(f"an earlier start stopped while it sent today's reminder, so it may have arrived or not. {again}")
 
     # A read that fails ends the run, and the day does not count as done.
     tasks = recurring_tasks(neotoma_io.request)
@@ -248,9 +263,8 @@ def _remind(today: date) -> None:
             ["🗓️ Sylvia — upcoming tasks requiring your attention:", ""] + reminders
         )
         sent = _telegram_send(msg, starting=lambda: _record(f"{day} sending"))
-        if not sent and _recorded().startswith(day):
-            _record(day)
-            raise RuntimeError(f"today's reminder was not confirmed as sent, so it may have arrived or not. {again}")
+        if not sent and _recorded(today) == (today, True):
+            _tell_the_doubt(today, today)
         if not sent:  # no program is set up, so nothing can have arrived and a later start may try
             raise RuntimeError(f"{len(reminders)} reminder(s) not sent: no program is set up to send them")
         log.info(f"Sent {len(reminders)} reminder(s) via Telegram")
@@ -265,15 +279,41 @@ def _remind(today: date) -> None:
     log.info("Sylvia run complete.")
 
 
+def _tell_the_doubt(day: date, today: date) -> None:
+    """Say that the reminder of this day may have arrived or not. Ends the run, unless the day is over and the operator knows.
+
+    The doubt stays on record until the message about it is confirmed. So a stop in between, or a Telegram that is down,
+    leaves it to the next start, also on a later day. Switched off, the log and the notifier are all there is.
+    """
+    if day == today:
+        text = (f"Today's reminder may have arrived or not. It is not sent again today. "
+                f"To send it again, delete {STATE_FILE.name} beside sylvia.py and start Sylvia")
+    else:
+        text = (f"The reminder of {day:%A, %B} {day.day}, {day.year} may have arrived or not, and none went out after it. "
+                f"A task that was due by now is not listed again, so look at those yourself")
+    if _alert(text) or not SEND_REMINDERS:
+        _record(day.isoformat())
+        if day < today:
+            return
+    raise Told(text)
+
+
+def _alert(text: str) -> bool:
+    log.error(f"Sylvia: {text}")
+    _notify(f"sylvia: {text}", priority="blocker")
+    return _telegram_send(f"🔴 Sylvia: {text}")
+
+
 def run() -> int:
     """One start of the daemon. Returns its exit code; a failed run sends an alert."""
     _notify("sylvia started", priority="info")
     try:
         main()
+    except Told:
+        return 1
     except Exception as exc:
-        log.exception(f"Sylvia fatal error: {exc}")
-        _notify(f"sylvia fatal error: {exc}", priority="blocker")
-        _telegram_send(f"🔴 Sylvia fatal error: {exc}")
+        log.exception("Sylvia failed")
+        _alert(f"fatal error: {exc}")
         return 1
     _notify("sylvia run complete", priority="info")
     return 0
