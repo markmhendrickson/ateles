@@ -360,7 +360,8 @@ def test_startup_fences_later_waiter_and_run_before_task_write(monkeypatch, tmp_
             injected = True
             with ledger._locked():
                 held = ledger._load()
-                held["owners"]["new"] = fly_runner.this_process_owner("new")
+                held["owners"]["new"] = {**fly_runner.this_process_owner("new"),
+                                          "heartbeat": ledger._clock()}
                 held["queue_waiters"][later_run] = {
                     "provider": "codex", "task_id": TASK, "owner": "new",
                     "entered_at": 4, "updated_at": 4, "review": False}

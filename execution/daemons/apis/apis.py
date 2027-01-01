@@ -3099,7 +3099,7 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
                 if not machines_known or any("machine" in why and "unknown" in why
                                              for why in untouched.values()):
                     reported_unknown.add("machine")
-                if current is None or any("ledger" in why and "unknown" in why
+                if current is None or any(why == "ledger evidence unknown"
                                           for why in untouched.values()):
                     reported_unknown.add("ledger")
         except Exception:  # noqa: BLE001 — startup must still report locally
