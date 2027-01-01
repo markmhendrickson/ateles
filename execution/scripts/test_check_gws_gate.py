@@ -1,0 +1,338 @@
+"""The checker observes an isolated npm stand-in and never changes its folder."""
+import itertools
+import os
+import stat
+import subprocess
+import sys
+from types import SimpleNamespace
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import check_gws_gate as check  # noqa: E402
+import gws_gate_files as files  # noqa: E402
+
+PROGRAM = f"#!{sys.executable}\nimport sys\nif sys.argv[1:] == ['--version']:\n print('gws 1.2.3')\nelse:\n sys.exit(2)\n"
+
+
+class StandIn:
+    def __init__(self, base):
+        self.base = base
+        self.bin = base / "npm bin"
+        self.bin.mkdir()
+        package = base / "node_modules/@googleworkspace/cli"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name":"@googleworkspace/cli","bin":{"gws":"run.py"}}')
+        self.program = package / "run.py"
+        self.program.write_text(PROGRAM)
+        self.program.chmod(0o755)
+        self.home = base / "home"
+        self.home.mkdir()
+        self.tools = base / "tools"
+        self.tools.mkdir()
+        (self.tools / "python3").symlink_to(sys.executable)
+        self.decoy = self.tools / "gws"
+        self.decoy.write_text("never run")
+        self.decoy.chmod(0o755)
+        self.env = {"HOME": str(self.home), "PATH": str(self.tools), "PYTHONDONTWRITEBYTECODE": "1"}
+        self.npm()
+
+    def npm(self):
+        for name in ("gws", check.ORIGINAL):
+            (self.bin / name).unlink(missing_ok=True)
+        self.program.write_text(PROGRAM)
+        self.program.chmod(0o755)
+        (self.bin / "gws").symlink_to(self.program)
+
+    def install(self):
+        (self.bin / "gws").unlink(missing_ok=True)
+        (self.bin / check.ORIGINAL).unlink(missing_ok=True)
+        (self.bin / check.ORIGINAL).symlink_to(self.program)
+        for source in check.SOURCES:
+            path = self.bin / ("gws" if source.endswith("gws_gate.py") else Path(source).name)
+            path.write_bytes((check.ROOT / source).read_bytes())
+            path.chmod(0o755)
+        known = {files.fingerprint(files.contents(self.bin / name)) for name in ("gws", check.ORIGINAL, *check.COPIES)}
+        files.write_record(self.bin, known)
+
+    def run(self):
+        return subprocess.run([sys.executable, str(HERE / "check_gws_gate.py"), "--dir", str(self.bin)],
+                              env=self.env, capture_output=True, text=True)
+
+
+@pytest.fixture
+def stand(tmp_path, monkeypatch):
+    setup = StandIn(tmp_path)
+    for name, value in setup.env.items():
+        monkeypatch.setenv(name, value)
+    return setup
+
+
+def snapshot(folder):
+    """Contents, modes and times of every path, including the directory."""
+    paths = [folder, *sorted(folder.iterdir())]
+    return [(path.name, os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None,
+             stat.S_IMODE(path.lstat().st_mode), path.lstat().st_atime_ns,
+             path.lstat().st_mtime_ns, path.lstat().st_ctime_ns)
+            for path in paths]
+
+
+def checked(stand):
+    # Warm the read paths so a filesystem with relatime has already recorded first access.
+    stand.run()
+    before = snapshot(stand.bin)
+    result = stand.run()
+    assert snapshot(stand.bin) == before
+    assert stand.decoy.read_text() == "never run"
+    assert result.stdout == ""
+    assert result.returncode == bool(result.stderr)
+    assert result.stderr.count("\n") == len(check.look(stand.bin))
+    return result
+
+
+def test_installed_launcher_is_clean(stand):
+    stand.install()
+    result = checked(stand)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+def test_npm_link_says_only_not_installed(stand):
+    result = checked(stand)
+    assert result.stderr == f"not installed: gws; not installed: run {check.INSTALLER}\n"
+
+
+@pytest.mark.parametrize("folder", ["relative", "/no/such/folder"])
+def test_folder_must_be_full_path_of_folder(folder):
+    assert [(item.kind, item.step) for item in check.look(folder)] == [("folder", "give the folder where npm puts its commands")]
+
+
+@pytest.mark.parametrize("source", check.SOURCES)
+def test_each_unreadable_checkout_file_is_named(stand, monkeypatch, source):
+    root = stand.base / "checkout"
+    for path in check.SOURCES:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if path != source:
+            target.write_bytes(b"copy")
+    monkeypatch.setattr(check, "ROOT", root)
+    problems = check.look(stand.bin)
+    assert ("checkout", source, "use a complete checkout") in problems
+    assert any(problem.kind == "not installed" for problem in problems)
+
+
+def test_folder_mode_and_owner(stand, monkeypatch):
+    stand.bin.chmod(0o777)
+    assert any(item.step == f"chmod go-w {stand.bin}" for item in check.look(stand.bin))
+    stand.bin.chmod(0o755)
+    real = check._mode
+    monkeypatch.setattr(check, "_mode", lambda path, follow=True: real(path, follow) if path != stand.bin else
+                        os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 0, os.getuid() + 1, 0, 0, 0, 0, 0)))
+    assert any(item.kind == "folder owner" and "belongs to user" in item.step for item in check.look(stand.bin))
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_stopped_write_is_named(stand, kind):
+    part = stand.bin / files.TEMPORARY_NAME
+    part.write_bytes(b"part") if kind == "file" else part.symlink_to("gone")
+    assert any(item.kind == "stopped write" and item.step == f"look at {part.name}, then delete it" for item in check.look(stand.bin))
+
+
+def test_bad_record_and_missing_gws_are_both_named(stand):
+    stand.install()
+    (stand.bin / files.RECORD_NAME).write_text("bad")
+    (stand.bin / "gws").unlink()
+    result = checked(stand)
+    assert "record: gws.ateles-installed" in result.stderr
+    assert "npm installation: gws" in result.stderr
+    assert result.returncode == 1
+
+
+def test_missing_record_cannot_prove_the_launcher_is_ours(stand):
+    stand.install()
+    (stand.bin / files.RECORD_NAME).unlink()
+    result = checked(stand)
+    assert "fingerprint: gws; move away gws, then npm install -g @googleworkspace/cli" in result.stderr
+    follow_printed_steps(stand, result.stderr)
+    assert stand.run().stderr == f"not installed: gws; not installed: run {check.INSTALLER}\n"
+
+
+@pytest.mark.parametrize("name", [check.ORIGINAL, *check.COPIES, "gws"])
+def test_each_unrecorded_content_is_named(stand, name):
+    stand.install()
+    path = stand.bin / name
+    if path.is_symlink():
+        path.unlink()
+        path.symlink_to("elsewhere")
+    else:
+        path.write_bytes(path.read_bytes() + b"\nchanged")
+    result = checked(stand)
+    assert f"fingerprint: {name}; move away {name}" in result.stderr
+
+
+@pytest.mark.parametrize("name", [files.RECORD_NAME, *check.COPIES, "gws"])
+def test_each_group_writable_copy_or_record_is_named(stand, name):
+    stand.install()
+    path = stand.bin / name
+    path.chmod(0o775)
+    result = checked(stand)
+    assert f"file mode: {name}; chmod go-w {path}" in result.stderr
+
+
+def test_original_link_checks_program_mode(stand):
+    stand.install()
+    stand.program.chmod(0o775)
+    assert any(item.kind == "original mode" and item.step == f"chmod go-w {stand.program}" for item in check.look(stand.bin))
+
+
+def test_other_user_owns_a_copy_or_original_program(stand, monkeypatch):
+    stand.install()
+    real = check._mode
+    target = stand.bin / check.COPIES[0]
+    monkeypatch.setattr(check, "_mode", lambda path, follow=True: SimpleNamespace(st_uid=os.getuid() + 1,
+                        st_mode=stat.S_IFREG | 0o755) if path == target or path == stand.bin / check.ORIGINAL and follow
+                        else real(path, follow))
+    problems = check.look(stand.bin)
+    assert any(item.kind == "file owner" and item.name == target.name and "move away" in item.step for item in problems)
+    assert any(item.kind == "original owner" and item.name == check.ORIGINAL for item in problems)
+
+
+def test_launcher_executable(stand):
+    stand.install()
+    (stand.bin / "gws").chmod(0o644)
+    assert any(item.kind == "launcher executable" and item.step == f"chmod +x {stand.bin / 'gws'}" for item in check.look(stand.bin))
+
+
+@pytest.mark.parametrize("fault", ["missing", "foreign", "bad original"])
+def test_npm_repair_cases(stand, fault):
+    stand.install()
+    if fault == "missing":
+        (stand.bin / "gws").unlink()
+    elif fault == "foreign":
+        (stand.bin / "gws").write_bytes(b"foreign")
+    else:
+        (stand.bin / check.ORIGINAL).unlink()
+    assert "npm installation: gws" in checked(stand).stderr
+
+
+def test_original_must_answer_version(stand):
+    stand.install()
+    stand.program.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n")
+    assert "original version: gws.ateles-original" in checked(stand).stderr
+
+
+@pytest.mark.parametrize("name", [*check.COPIES, "gws"])
+def test_each_stale_copy_requires_installer(stand, name):
+    stand.install()
+    (stand.bin / name).write_bytes((stand.bin / name).read_bytes() + b"\n# stale")
+    result = checked(stand)
+    assert f"{name}; run {check.INSTALLER}" in result.stderr
+
+
+def test_launcher_version_must_match(stand, monkeypatch):
+    stand.install()
+    original = check._version
+    monkeypatch.setattr(check, "_version", lambda path: b"other" if path.name == "gws" else original(path))
+    assert any(item.kind == "launcher version" for item in check.look(stand.bin))
+
+
+def test_unreadable_paths_are_not_passes(stand, monkeypatch):
+    stand.install()
+    for name in (files.RECORD_NAME, *check.COPIES, check.ORIGINAL, "gws", files.TEMPORARY_NAME):
+        real = files.os.lstat
+
+        def blocked(path, *args, **kwargs):
+            if Path(path) == stand.bin / name:
+                raise PermissionError(name)
+            return real(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(files.os, "lstat", blocked)
+            assert check.look(stand.bin), name
+
+
+@pytest.mark.parametrize("name", [files.RECORD_NAME, *check.COPIES, "gws", "original program"])
+def test_unreadable_path_exits_one(stand, name):
+    if os.geteuid() == 0:
+        pytest.skip("root can read files regardless of their mode")
+    stand.install()
+    path = stand.program if name == "original program" else stand.bin / name
+    path.chmod(0)
+    try:
+        result = stand.run()
+        assert result.returncode == 1 and (name in result.stderr or name == "original program" and "original version" in result.stderr)
+    finally:
+        path.chmod(0o755)
+
+
+FAULTS = ("folder mode", "part", "bad record", "foreign module", "writable module", "missing gws", "bad original", "stale copy")
+
+
+def follow_printed_steps(stand, report):
+    """Apply the instructions in the printed order using only this test's fake npm and installer."""
+    names = (files.RECORD_NAME, files.TEMPORARY_NAME, check.ORIGINAL, *check.COPIES, "gws")
+    for line in report.splitlines():
+        step = line.split("; ", 1)[1]
+        if "look at .gws-gate-part, then delete it" in step:
+            (stand.bin / files.TEMPORARY_NAME).unlink()
+        if "move away " in step:
+            listed = step.split("move away ", 1)[1].split(";", 1)[0].split(", then", 1)[0]
+            for name in listed.split(", "):
+                if name in names:
+                    (stand.bin / name).unlink(missing_ok=True)
+        if "chmod go-w " in step:
+            path = Path(step.split("chmod go-w ", 1)[1].split(";", 1)[0])
+            path.chmod(path.stat().st_mode & ~0o022)
+        if "chmod +x " in step:
+            path = Path(step.split("chmod +x ", 1)[1].split(";", 1)[0])
+            path.chmod(path.stat().st_mode | 0o111)
+        if "npm install -g" in step:
+            stand.npm()
+        if f"run {check.INSTALLER}" in step and "not installed:" not in step:
+            stand.install()
+
+
+def inject(stand, fault):
+    path = stand.bin
+    if fault == "folder mode":
+        path.chmod(0o777)
+    elif fault == "part":
+        (path / files.TEMPORARY_NAME).write_text("part")
+    elif fault == "bad record":
+        (path / files.RECORD_NAME).write_text("bad")
+    elif fault == "foreign module":
+        (path / check.COPIES[0]).write_text("foreign")
+    elif fault == "writable module":
+        (path / check.COPIES[1]).chmod(0o775)
+    elif fault == "missing gws":
+        (path / "gws").unlink()
+    elif fault == "bad original":
+        (path / check.ORIGINAL).unlink()
+    elif fault == "stale copy":
+        (path / check.COPIES[2]).write_text("stale")
+
+
+EXPECTED = {"folder mode": ("folder mode", "npm bin"), "part": ("stopped write", files.TEMPORARY_NAME),
+            "bad record": ("record", files.RECORD_NAME), "foreign module": (None, check.COPIES[0]),
+            "writable module": ("file mode", check.COPIES[1]), "missing gws": ("npm installation", "gws"),
+            "bad original": (None, check.ORIGINAL), "stale copy": (None, check.COPIES[2])}
+
+
+@pytest.mark.parametrize("faults", [*itertools.combinations(FAULTS, 2),
+                                     *(triple for triple in itertools.combinations(FAULTS, 3)
+                                       if set(triple) & {"bad record", "missing gws"})])
+def test_combined_faults_are_all_reported(stand, faults):
+    stand.install()
+    for fault in faults:
+        inject(stand, fault)
+    problems = check.look(stand.bin)
+    report = "\n".join(f"{item.kind}: {item.name}; {item.step}" for item in problems)
+    for fault in faults:
+        kind, name = EXPECTED[fault]
+        assert name in report and (kind is None or any(item.kind == kind for item in problems)), (faults, problems)
+    result = checked(stand)
+    assert result.returncode == 1
+    follow_printed_steps(stand, result.stderr)
+    remaining = stand.run()
+    assert remaining.returncode == 0 or remaining.stderr == f"not installed: gws; not installed: run {check.INSTALLER}\n", (faults, remaining.stderr)
