@@ -483,6 +483,13 @@ def _credentials_valid(base: str, bearer: str) -> bool:
             and not parsed.fragment)
 
 
+def _same_origin(first: str, second: str) -> bool:
+    """Whether two validated HTTPS addresses identify the same server origin."""
+    left, right = urllib.parse.urlsplit(first), urllib.parse.urlsplit(second)
+    return ((left.scheme.casefold(), left.hostname.casefold(), left.port or 443)
+            == (right.scheme.casefold(), right.hostname.casefold(), right.port or 443))
+
+
 def _read_with_credentials(owner: str, base: str, bearer: str,
                            deadline: float) -> tuple[int, list[str], str, list[tuple[str, str, int]]]:
     total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
@@ -566,6 +573,9 @@ def main() -> int:
                 if not _credentials_valid(file_base, file_bearer):
                     return _allow_read_failure(session_id, role, owner, TaskReadError(
                         "credentials", "environment credentials were rejected; no valid complete file pair is available"))
+                if not _same_origin(base, file_base):
+                    return _allow_read_failure(session_id, role, owner, TaskReadError(
+                        "credentials", "environment credentials were rejected; the settings-file pair belongs to a different instance"))
                 try:
                     total, movable, unknown, idle = _read_with_credentials(owner, file_base, file_bearer, deadline)
                 except TaskReadError as fallback_error:

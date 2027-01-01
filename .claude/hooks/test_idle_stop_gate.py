@@ -120,15 +120,38 @@ class GateCase(unittest.TestCase):
 
 
 class TaskRules(GateCase):
-    def test_rejected_environment_pair_uses_complete_file_pair(self):
+    def run_credential_pairs(self, env_pair, file_pair, answer):
+        """Run the real credential selection with a fake task endpoint."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.env"
-            path.write_text("NEOTOMA_BASE_URL=https://file.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            path.write_text("".join(f"{key}={value}\n" for key, value in zip(
+                ("NEOTOMA_BASE_URL", si.BEARER_ENV), file_pair) if value))
             calls = []
 
             def server(base, bearer, body):
                 calls.append((base, bearer))
-                if base == "https://env.example.test":
+                return answer(base, bearer, body)
+
+            out = io.StringIO()
+            env = {key: value for key, value in zip(
+                ("NEOTOMA_BASE_URL", si.BEARER_ENV), env_pair) if value}
+            with patch.dict(os.environ, env, clear=True), patch.object(si, "_NEOTOMA_ENV_PATH", path), \
+                 patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+                 patch.object(gate, "_ask", side_effect=server), contextlib.redirect_stdout(out):
+                code = gate.main()
+            lines = out.getvalue().splitlines()
+            self.assertLessEqual(len(lines), 1)
+            return code, json.loads(lines[0]) if lines else {}, calls
+
+    def test_rejected_environment_pair_uses_complete_file_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.env"
+            path.write_text("NEOTOMA_BASE_URL=https://env.example.test/\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            calls = []
+
+            def server(base, bearer, body):
+                calls.append((base, bearer))
+                if bearer == "env-token":
                     raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
                 rows = [task()]
                 found = [row for row in rows if matches(row, body["snapshot_filters"])]
@@ -149,7 +172,7 @@ class TaskRules(GateCase):
             self.assertNotIn("env-token", out.getvalue())
             self.assertNotIn("file-token", out.getvalue())
             self.assertEqual(calls.count(("https://env.example.test", "env-token")), 1)
-            self.assertIn(("https://file.example.test", "file-token"), calls)
+            self.assertIn(("https://env.example.test/", "file-token"), calls)
 
     def test_file_pair_alone_answers_task_read(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -172,7 +195,7 @@ class TaskRules(GateCase):
     def test_both_pairs_rejected_announce_credential_cause_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.env"
-            path.write_text("NEOTOMA_BASE_URL=https://file.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            path.write_text("NEOTOMA_BASE_URL=https://env.example.test/\nNEOTOMA_BEARER_TOKEN=file-token\n")
             calls = []
 
             def server(base, bearer, body):
@@ -195,7 +218,110 @@ class TaskRules(GateCase):
             self.assertNotIn("env-token", notices[0]["systemMessage"])
             self.assertNotIn("file-token", notices[0]["systemMessage"])
             self.assertNotIn("systemMessage", notices[1])
-            self.assertIn("https://file.example.test", calls)
+            self.assertIn("https://env.example.test/", calls)
+
+    def test_fallback_requires_the_same_instance(self):
+        env = ("https://env.example.test", "env-token")
+        variants = (
+            ("https://other.example.test", False),
+            ("https://env.example.test:8443", False),
+            ("https://ENV.EXAMPLE.TEST/", True),
+            ("https://env.example.test:443/", True),
+        )
+        for file_base, same in variants:
+            with self.subTest(file_base=file_base):
+                self.receipt.unlink(missing_ok=True)
+
+                def answer(base, bearer, body):
+                    if bearer == "env-token":
+                        raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+                    rows = [task()]
+                    found = [row for row in rows if matches(row, body["snapshot_filters"])]
+                    at = body["offset"]
+                    return {"entities": found[at:at + body["limit"]],
+                            "total": len(found), "offset": at}
+
+                code, payload, calls = self.run_credential_pairs(
+                    env, (file_base, "file-token"), answer)
+                self.assertEqual(calls[0], env)
+                if same:
+                    self.assertEqual(code, 2)
+                    self.assertTrue(payload["reason"].startswith(MOVE))
+                    self.assertIn("file credentials answered", payload["systemMessage"])
+                    self.assertIn((file_base, "file-token"), calls)
+                else:
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("reason", payload)
+                    self.assertEqual(calls, [env])
+                    self.assertIn("different instance", payload["systemMessage"])
+                    self.assertIn("turn was allowed", payload["systemMessage"])
+                self.assertNotIn("env-token", json.dumps(payload))
+                self.assertNotIn("file-token", json.dumps(payload))
+
+    def test_fallback_read_failures_allow_with_one_notice(self):
+        env = ("https://env.example.test", "env-token")
+        file = ("https://env.example.test/", "file-token")
+
+        def result(kind, base, bearer, body):
+            if bearer == "env-token":
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+            if kind == "timeout":
+                raise TimeoutError("slow read")
+            if kind == "http":
+                raise urllib.error.HTTPError(base, 503, "unavailable", {}, None)
+            if kind == "incomplete":
+                return {"entities": [], "total": 1, "offset": body["offset"]}
+            return {"entities": None, "total": 0, "offset": body["offset"]}
+
+        for kind in ("timeout", "http", "incomplete", "malformed"):
+            with self.subTest(kind=kind):
+                self.receipt.unlink(missing_ok=True)
+                code, payload, calls = self.run_credential_pairs(
+                    env, file, lambda base, bearer, body: result(kind, base, bearer, body))
+                self.assertEqual(code, 0)
+                self.assertNotIn("reason", payload)
+                self.assertIn("turn was allowed", payload["systemMessage"])
+                self.assertIn((file[0], file[1]), calls)
+                self.assertEqual({pair for pair in calls}, {env, file})
+
+    def test_partial_file_pair_never_mixes_credentials(self):
+        env = ("https://env.example.test", "env-token")
+        for file in (("https://env.example.test/", ""), ("", "file-token")):
+            with self.subTest(file=file[0] or "token only"):
+                self.receipt.unlink(missing_ok=True)
+
+                def rejected(base, bearer, body):
+                    raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+
+                code, payload, calls = self.run_credential_pairs(env, file, rejected)
+                self.assertEqual((code, calls), (0, [env]))
+                self.assertNotIn("reason", payload)
+                self.assertIn("no valid complete file pair", payload["systemMessage"])
+
+    def test_every_request_uses_one_complete_source_pair(self):
+        env = ("https://env.example.test", "env-token")
+        file = ("https://env.example.test/", "file-token")
+
+        def empty(base, bearer, body):
+            return {"entities": [], "total": 0, "offset": body["offset"]}
+
+        def rejected_then_empty(base, bearer, body):
+            if bearer == env[1]:
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+            return empty(base, bearer, body)
+
+        for source_env, source_file, answer, expected in (
+            (env, file, empty, {env}),
+            (("", ""), file, empty, {file}),
+            (env, file, rejected_then_empty, {env, file}),
+            ((env[0], ""), file, empty, {file}),
+        ):
+            with self.subTest(expected=expected):
+                self.receipt.unlink(missing_ok=True)
+                code, payload, calls = self.run_credential_pairs(source_env, source_file, answer)
+                self.assertEqual(code, 0)
+                self.assertTrue(calls)
+                self.assertEqual(set(calls), expected)
 
     def test_failed_reads_announce_once_per_session_and_cause(self):
         failures = (
