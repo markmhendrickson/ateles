@@ -1582,7 +1582,18 @@ class FlyLedger:
             dead = [(run_id, row) for run_id, row in snap.queue_waiters.items()
                     if expected is None or expected.get(run_id) == row
                     if row["task_id"] not in keep_tasks
-                    if owner_provably_dead(snap.owners.get(row["owner"]))]
+                    if owner_provably_dead(snap.owners.get(row["owner"]))
+                    if not any(other["task_id"] == row["task_id"] and
+                               (other.get("review") or not owner_provably_dead(
+                                   snap.owners.get(other["owner"])))
+                               for other in snap.queue_waiters.values())
+                    if not any(entry.get("task_id") == row["task_id"]
+                               for entry in snap.entries.values())
+                    if not any(entry.get("task_id") == row["task_id"] and
+                               (entry.get("status") in {"opened", "updated", "pr_failed"}
+                                or entry.get("run_id") not in (None, "")
+                                or entry.get("commit") not in (None, ""))
+                               for entry in snap.deliveries.values())]
             if not dead:
                 return []
             doc = snap.document()
