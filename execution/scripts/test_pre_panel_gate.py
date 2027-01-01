@@ -1,0 +1,124 @@
+"""Synthetic coverage for the pre-panel gate decision rules (no network, no credentials)."""
+
+import sys
+
+import pytest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import pre_panel_gate as gate  # noqa: E402
+
+HEAD = "a" * 40
+BASE = "b" * 40
+BODY = "Design basis: docs/foundation/principles.md#purpose\nChanged `execution/scripts/a.py`."
+
+
+def pr(checks=None, body=BODY, additions=10, deletions=2):
+    return {"headRefOid": HEAD, "baseRefName": "main", "body": body,
+            "additions": additions, "deletions": deletions, "statusCheckRollup": checks if checks is not None else
+            [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 20}]}
+
+
+def check(status="COMPLETED", conclusion="SUCCESS", id=20):
+    return {"name": "unit", "status": status, "conclusion": conclusion, "id": id}
+
+
+def reasons(data, *, scan=True, limit=1200):
+    return gate.evaluate(data, scan_clean=lambda: scan, size_limit=limit)
+
+
+def test_superseded_failure_and_clean_pass():
+    assert reasons(pr([check(conclusion="FAILURE", id=10), check()])) == []
+
+
+def test_pending_and_no_checks_refuse():
+    assert any("pending" in x for x in reasons(pr([check(status="IN_PROGRESS", conclusion="")])))
+    assert any("checks" in x for x in reasons(pr([])))
+    assert any("red" in x for x in reasons(pr([check(conclusion="SKIPPED")])))
+
+
+def test_missing_and_invalid_design_basis():
+    assert any("Design basis" in x for x in reasons(pr(body="Changed `execution/scripts/a.py`.")))
+    assert any("Design basis" in x for x in reasons(pr(body="Design basis: docs/foundation/missing.md#x")))
+
+
+def test_size_and_scan_fail_closed():
+    assert any("1200" in x for x in reasons(pr(additions=1201)))
+    assert any("scan" in x for x in reasons(pr(), scan=False))
+
+
+@pytest.mark.parametrize("field", ["additions", "deletions"])
+@pytest.mark.parametrize("bad", [None, "missing", "12", -1, True, 1.5])
+def test_unreadable_changed_line_counts_refuse(field, bad):
+    data = pr()
+    if bad == "missing":
+        data.pop(field)
+    else:
+        data[field] = bad
+    assert any("counts unreadable" in x for x in reasons(data))
+
+
+@pytest.mark.parametrize("rows", [
+    [None], ["text"], [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": "later"}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 0}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": True}],
+    [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"}],
+    [{"name": 5, "status": "COMPLETED", "conclusion": "SUCCESS", "id": 20}],
+    [check(), check(conclusion="FAILURE")],  # two different results for the same record
+], ids=["null-row", "text-row", "no-id", "text-id", "zero-id", "bool-id", "start-time-only", "bad-name",
+        "same-record-conflict"])
+def test_malformed_or_unresolved_check_history_never_passes(rows):
+    state, _names = gate.check_state(rows)
+    assert state == "unreadable"
+    assert any(x.startswith("checks unreadable") for x in reasons(pr(rows)))
+
+
+def test_identical_duplicate_results_for_the_same_record_are_fine():
+    assert reasons(pr([check(), check()])) == []
+
+
+def test_newest_record_wins_by_creation_order_not_by_list_position():
+    assert reasons(pr([check(id=30), check(conclusion="FAILURE", id=20)])) == []
+    assert any("red" in x for x in reasons(pr([check(id=20), check(conclusion="FAILURE", id=30)])))
+
+
+def test_a_status_and_a_check_run_with_the_same_name_are_separate_checks():
+    status = {"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE", "id": 5, "kind": "status"}
+    assert any("red" in x for x in reasons(pr([check(id=99), status])))
+
+
+def test_status_name_suffix_cannot_collide_with_check_run():
+    status = {"name": "unit", "status": "COMPLETED", "conclusion": "FAILURE", "id": 5,
+              "kind": "status"}
+    run = {"name": "unit [status]", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 99}
+    assert any("checks red" in reason for reason in reasons(pr([status, run])))
+
+def test_check_diagnosis_keeps_state_kind_and_shared_name():
+    rows = [
+        {"kind": "status", "name": "ci/build", "status": "COMPLETED",
+         "conclusion": "FAILURE", "id": 1},
+        {"kind": "check_run", "name": "pytest", "status": "IN_PROGRESS",
+         "conclusion": "", "id": 2},
+        {"kind": "check_run", "name": "ci/build", "status": "IN_PROGRESS",
+         "conclusion": "", "id": 3},
+    ]
+    result = reasons(pr(rows))
+    assert any("failed: status 'ci/build'" in line for line in result)
+    assert any("pending: check run 'pytest'" in line for line in result)
+    assert any("pending: check run 'ci/build'" in line for line in result)
+
+
+
+@pytest.mark.parametrize("kind", ["check_run", "status"])
+@pytest.mark.parametrize("fault", ["status", "conclusion", "name", "row"])
+def test_selector_validates_older_rows_before_replacement(kind, fault):
+    older = {"kind": kind, "name": "unit", "status": "COMPLETED",
+             "conclusion": "SUCCESS", "id": 10}
+    newer = {**older, "id": 20}
+    if fault == "row":
+        older = None
+    else:
+        older.pop(fault)
+    state, _details = gate.check_state([older, newer])
+    assert state == "unreadable"
