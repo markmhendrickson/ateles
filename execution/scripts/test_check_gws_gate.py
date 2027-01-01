@@ -23,12 +23,14 @@ class StandIn:
         self.base = base
         self.bin = base / "npm bin"
         self.bin.mkdir()
-        package = base / "node_modules/@googleworkspace/cli"
+        package = base / "npm lib/node_modules/@googleworkspace/cli"
         package.mkdir(parents=True)
         (package / "package.json").write_text('{"name":"@googleworkspace/cli","bin":{"gws":"run.py"}}')
         self.program = package / "run.py"
         self.program.write_text(PROGRAM)
         self.program.chmod(0o755)
+        for folder in (self.bin, package, package.parent, package.parent.parent):  # whatever the umask is
+            folder.chmod(0o755)
         self.home = base / "home"
         self.home.mkdir()
         self.tools = base / "tools"
@@ -202,7 +204,7 @@ def test_each_group_writable_copy_or_record_is_named(stand, name):
 def test_original_link_checks_program_mode(stand):
     stand.install()
     stand.program.chmod(0o775)
-    assert any(item.kind == "original mode" and item.step == f"chmod go-w {stand.program}" for item in check.look(stand.bin))
+    assert any(item.kind == "original mode" and item.step == f"chmod go-w {shlex.quote(str(stand.program))}" for item in check.look(stand.bin))
 
 
 def test_npm_link_checks_program_mode(stand):
@@ -216,7 +218,7 @@ def test_nonexecutable_program_is_reported_without_starting(stand):
     stand.install()
     stand.program.chmod(0o600)
     problems = check.look(stand.bin)
-    assert any(item.kind == "original executable" and item.name == check.ORIGINAL for item in problems)
+    assert ("original executable", check.ORIGINAL, f"chmod +x {shlex.quote(str(stand.program))}") in problems
     assert not any(item.kind == "original version" for item in problems)
 
 
@@ -231,7 +233,86 @@ def test_version_program_starts_only_after_safe_paths(stand, monkeypatch, fault)
     if fault:
         inject(stand, fault, monkeypatch)
     check.look(stand.bin)
-    assert marker.exists() == (fault is None), fault
+    assert marker.exists() == (fault not in ("folder mode", "writable program")), fault
+
+
+@pytest.mark.parametrize("answer", [b"1", None])
+@pytest.mark.parametrize("fault", ["bad record", "changed module", "changed launcher", "writable module", "launcher not executable", "missing module"])
+def test_the_launcher_is_started_only_if_it_and_its_modules_are_known(stand, monkeypatch, fault, answer):
+    """The original is asked all the same: it does not need them, and its own fault has to show now."""
+    stand.install()
+    inject(stand, fault, monkeypatch)
+    asked = []
+    monkeypatch.setattr(check, "_version", lambda program: asked.append(Path(program).name) or answer)
+    found = check.look(stand.bin)
+    assert asked == [check.ORIGINAL] and ("original version" in [item.kind for item in found]) is (answer is None)
+
+
+def places(stand):
+    """Everything that decides what the command starts."""
+    return {"folder": stand.bin, "record": stand.bin / files.RECORD_NAME, "launcher": stand.bin / "gws", "module": stand.bin / check.COPIES[1],
+            "program": stand.program, "package": stand.program.parent, "scope": stand.program.parents[1], "node_modules": stand.program.parents[2]}
+
+
+@pytest.mark.parametrize("installed, what", [
+    *((True, what) for what in ("folder", "record", "launcher", "module", "program", "package", "scope", "node_modules")),
+    *((False, what) for what in ("folder", "program", "package", "scope", "node_modules"))])
+def test_nothing_is_started_while_someone_else_could_change_it_and_that_is_said(stand, monkeypatch, installed, what):
+    if installed:
+        stand.install()
+    path, asked = places(stand)[what], []
+    path.chmod(0o775)
+    monkeypatch.setattr(check, "_version", lambda program: asked.append(program) or b"1")
+    first = check.look(stand.bin)
+    link = check.ORIGINAL if installed else "gws"
+    assert asked == ([stand.bin / link] if what in ("record", "launcher", "module") else []) and first[-1] == ("version", link, "was not asked for, since something above is not in order: run this check again after these steps")
+    assert f"chmod go-w {shlex.quote(str(path))}" in [item.step for item in first]
+    path.chmod(0o755)
+    again = check.look(stand.bin)
+    assert asked and [item.kind for item in again] == ([] if installed else ["not installed"])
+
+
+@pytest.mark.parametrize("what", ["folder", "package", "scope", "node_modules"])
+def test_nothing_is_started_in_a_folder_of_another_user(stand, monkeypatch, what):
+    stand.install()
+    path, real, asked = places(stand)[what], check._mode, []
+    monkeypatch.setattr(check, "_version", lambda program: asked.append(program) or b"1")
+    monkeypatch.setattr(check, "_mode", lambda at, follow=True: SimpleNamespace(st_uid=os.getuid() + 1, st_mode=stat.S_IFDIR | 0o755)
+                        if Path(at) == path else real(at, follow))
+    found = check.look(stand.bin)
+    assert asked == [] and any(item.name == str(path) for item in found)
+    assert ("npm installation" in [item.kind for item in found]) is (what != "folder")
+
+
+def test_a_module_that_is_a_link_is_never_trusted_to_start(stand, monkeypatch):
+    """Also if the record knows the link: what it leads to can change without it."""
+    stand.install()
+    module, copy, asked = stand.bin / check.COPIES[0], stand.base / "elsewhere.py", []
+    copy.write_bytes(module.read_bytes())
+    module.unlink()
+    module.symlink_to(copy)
+    files.write_record(stand.bin, files.read_record(stand.bin) | {files.fingerprint(files.contents(module))})
+    monkeypatch.setattr(check, "_version", lambda program: asked.append(program) or b"1")
+    assert check.look(stand.bin) and asked == [stand.bin / check.ORIGINAL]
+
+
+def test_a_program_that_does_not_answer_is_seen_without_the_launcher_too(stand):
+    stand.program.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n")
+    found = check.look(stand.bin)
+    assert [(item.kind, item.step) for item in found] == [
+        ("not installed", "not installed: check again after the steps above"), ("original version", "move away gws"),
+        ("npm installation", f"npm install -g {check.PACKAGE}, then run this check again, which looks at the new program")]
+
+
+def test_a_damaged_record_leaves_the_link_of_npm_where_it_is(stand):
+    stand.install()
+    (stand.bin / "gws").unlink()
+    stand.npm()
+    (stand.bin / files.RECORD_NAME).write_text("bad")
+    found = check.look(stand.bin)
+    assert not any(item.kind == "npm installation" for item in found), found
+    follow_printed_steps(stand, "\n".join(f"{item.kind}: {item.name}; {item.step}" for item in found))
+    assert [item.kind for item in check.look(stand.bin)] == ["not installed"]
 
 
 def test_other_owner_link_never_starts_program(stand, monkeypatch):
@@ -308,6 +389,16 @@ def test_each_stale_copy_requires_installer(stand, name):
     follow_printed_steps(stand, result.stderr)
     expected = "not installed" if name == "gws" else "copied file"
     assert any(item.kind == expected for item in check.look(stand.bin))
+
+
+@pytest.mark.parametrize("name", [*check.COPIES, "gws"])
+def test_an_older_version_that_works_asks_only_for_the_installer(stand, monkeypatch, name):
+    stand.install()
+    path = stand.bin / name
+    path.write_bytes(path.read_bytes() + b"\n# older")
+    files.write_record(stand.bin, files.read_record(stand.bin) | {files.fingerprint(files.contents(path))})
+    monkeypatch.setattr(check, "_version", lambda program: b"1")
+    assert check.look(stand.bin) == [("launcher version" if name == "gws" else "copied file", name, f"run {check.INSTALLER}")]
 
 
 def test_launcher_version_must_match(stand, monkeypatch):
@@ -440,11 +531,9 @@ def compatible(faults):
     choices = ({"missing gws", "foreign gws", "changed launcher", "launcher not executable"},
                {"missing module", "changed module"},
                {"missing original", "writable program", "program does not answer"})
-    # A non-answer can only be observed by starting the program. These faults forbid that probe.
+    # A non-answer can only be observed by starting the program. These faults forbid that probe, or npm replaces the program.
     hidden_version = "program does not answer" in faults and bool(set(faults) & {
-        "folder mode", "bad record", "changed module", "changed launcher", "writable module",
-        "launcher not executable", "missing gws", "foreign gws", "missing module",
-        "module from another checkout"})
+        "folder mode", "missing gws", "foreign gws"})
     return not hidden_version and all(len(set(faults) & group) <= 1 for group in choices)
 
 
@@ -455,11 +544,11 @@ COMBINATIONS = [group for size in (1, 2, 3) for group in itertools.combinations(
 
 @pytest.mark.parametrize("faults", COMBINATIONS)
 def test_combined_faults_are_all_reported(stand, faults, monkeypatch):
+    # Keep the combinatorial check bounded; separate tests exercise real subprocesses.
+    monkeypatch.setattr(check, "_version", lambda path: None if stand.program.read_text() != PROGRAM else b"gws 1.2.3\n")
     stand.install()
     for fault in faults:
         inject(stand, fault, monkeypatch)
-    # Keep the combinatorial check bounded; separate tests exercise real subprocesses.
-    monkeypatch.setattr(check, "_version", lambda path: None if stand.program.read_text() != PROGRAM else b"gws 1.2.3\n")
     problems = check.look(stand.bin)
     report = "\n".join(f"{item.kind}: {item.name}; {item.step}" for item in problems)
     for fault in faults:

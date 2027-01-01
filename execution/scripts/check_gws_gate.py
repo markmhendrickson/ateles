@@ -61,6 +61,13 @@ def _mode(path, follow=True):
         return None
 
 
+def _package_folders(program):
+    """The folders from this program up to node_modules. None for a program that is not inside one."""
+    parents = list(program.parents)
+    names = [parent.name for parent in parents]
+    return parents[:names.index("node_modules") + 1] if "node_modules" in names else []
+
+
 def look(folder):
     """Return every independently observed problem in repair order."""
     folder = Path(folder)
@@ -80,6 +87,26 @@ def look(folder):
         if fresh:
             return "move away " + ", ".join(fresh)
         return "use the move away step above" if any(name in moved for name in names) else "nothing to move away"
+
+    def look_at_program(name):
+        """The program that the link of this name leads to, and its folders up to node_modules: who may write there can replace it."""
+        info = _mode(folder / name)
+        if info is None:
+            add("original access", name, "look at the program it leads to, then " + move(name))
+            return
+        program = (folder / name).resolve()
+        if info.st_uid != os.getuid():
+            add("original owner", name, move(name) + f"; its program belongs to user {info.st_uid}")
+        elif info.st_mode & 0o022:
+            add("original mode", name, f"chmod go-w {shlex.quote(str(program))}")
+        if not info.st_mode & 0o111:
+            add("original executable", name, f"chmod +x {shlex.quote(str(program))}")
+        for parent in _package_folders(program):
+            info = _mode(parent)
+            if info is None or info.st_uid != os.getuid():
+                add("package folder", str(parent), move(name) + "; this folder cannot be looked at or belongs to another user")
+            elif info.st_mode & 0o022:
+                add("package folder", str(parent), f"chmod go-w {shlex.quote(str(parent))}")
 
     if not folder.is_absolute() or not folder.is_dir():
         add("folder", str(folder), "give the folder where npm puts its commands")
@@ -138,15 +165,7 @@ def look(folder):
         elif not stat.S_ISLNK(link_info.st_mode) and link_info.st_mode & 0o022:
             add("file mode", name, "use the move away step above" if name in moved else f"chmod go-w {shlex.quote(str(path))}")
         if name == ORIGINAL and stat.S_ISLNK(link_info.st_mode):
-            target_info = _mode(path)
-            if target_info is None:
-                add("original access", name, "look at the program it leads to, then " + move(name))
-            elif target_info.st_uid != os.getuid():
-                add("original owner", name, move(name) + f"; its program belongs to user {target_info.st_uid}")
-            elif target_info.st_mode & 0o022:
-                add("original mode", name, f"chmod go-w {shlex.quote(str(path.resolve()))}")
-            if target_info is not None and not target_info.st_mode & 0o111:
-                add("original executable", name, f"chmod +x {shlex.quote(str(path.resolve()))}")
+            look_at_program(name)
         if name == "gws" and launcher and not (link_info.st_mode & 0o111):
             add("launcher executable", name, "use the move away step above" if name in moved else f"chmod +x {shlex.quote(str(path))}")
 
@@ -157,15 +176,7 @@ def look(folder):
             add("file access", "gws", "look at this path, then " + move("gws"))
         elif link_info.st_uid != os.getuid():
             add("file owner", "gws", move("gws") + f"; it belongs to user {link_info.st_uid}")
-        target_info = _mode(launcher_path)
-        if target_info is None:
-            add("original access", "gws", "look at the program it leads to, then " + move("gws"))
-        elif target_info.st_uid != os.getuid():
-            add("original owner", "gws", move("gws") + f"; its program belongs to user {target_info.st_uid}")
-        elif target_info.st_mode & 0o022:
-            add("original mode", "gws", f"chmod go-w {shlex.quote(str(launcher_path.resolve()))}")
-        if target_info is not None and not target_info.st_mode & 0o111:
-            add("original executable", "gws", f"chmod +x {shlex.quote(str(launcher_path.resolve()))}")
+        look_at_program("gws")
 
     needs_npm = not is_there(launcher_path) or not (launcher or npm_link) or (launcher and not original)
 
@@ -187,7 +198,8 @@ def look(folder):
     direct_info = _mode(direct_path)
     original_safe = (folder_safe and _is_original(direct_path) and safe_path(direct_path)
                      and safe_path(direct_path, follow=True) and direct_info is not None
-                     and bool(direct_info.st_mode & 0o111) and (not launcher or launcher_safe))
+                     and bool(direct_info.st_mode & 0o111)
+                     and all(safe_path(parent) for parent in _package_folders(direct_path.resolve())))
     if launcher and original:
         different = [name for source, name in zip(SOURCES[1:], COPIES) if contents(folder / name) != contents(ROOT / source)]
         for name in different:
@@ -195,21 +207,24 @@ def look(folder):
                 add("copied file", name, "check again after the steps above")
         if contents(launcher_path) != contents(ROOT / SOURCES[0]):
             add("launcher version", "gws", "check again after the steps above")
-        if original_safe:
-            direct = _version(original_path)
-            if direct is None:
-                add("original version", ORIGINAL, move("gws"))
-            elif launcher_safe and "gws" not in moved and _version(launcher_path) != direct:
-                add("launcher version", "gws", "check again after the steps above")
     elif npm_link:
         add("not installed", "gws", "not installed: check again after the steps above")
+    if original_safe:
+        direct = _version(direct_path)
+        if direct is None:
+            add("original version", direct_path.name, move("gws"))
+        elif launcher_safe and _version(launcher_path) != direct:
+            add("launcher version", "gws", "check again after the steps above")
 
     if needs_npm or "gws" in moved or not is_there(launcher_path):
         # npm cannot replace a foreign original. This entry follows every move.
         preparation = move("gws")
-        add("npm installation", "gws", f"{preparation}, then npm install -g {PACKAGE}" if preparation.startswith("move away ")
-            else f"npm install -g {PACKAGE}")
-    elif found and all(item.kind in {"not installed", "copied file", "launcher version"} for item in found):
+        add("npm installation", "gws", (f"{preparation}, then " if preparation.startswith("move away ") else "") +
+            f"npm install -g {PACKAGE}, then run this check again, which looks at the new program")
+    elif any(item.kind not in {"not installed", "copied file", "launcher version"} for item in found):
+        if not original_safe or launcher and not launcher_safe:  # said, because a fault of the program itself shows only then
+            add("version", direct_path.name, "was not asked for, since something above is not in order: run this check again after these steps")
+    elif found:
         found = [item._replace(step=f"not installed: run {INSTALLER}" if item.kind == "not installed" else
                                f"run {INSTALLER}") for item in found]
     return found
