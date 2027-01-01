@@ -377,6 +377,7 @@ DAEMON_CONFIG_NAMES: frozenset[str] = frozenset(
         "RIPARIA_POLL_INTERVAL",
         "SOPS_AGE_KEY_FILE",
         "SYLVIA_REMINDER_LOOKAHEAD_DAYS",
+        "SYLVIA_SEND_REMINDERS",  # 1 lets sylvia send; anything else keeps it silent (default)
         "TELEGRAM_ALLOWED_USER_ID",
         "TELEGRAM_CHAT_ID",
         "TELEGRAM_TOPIC_COTINGA",
