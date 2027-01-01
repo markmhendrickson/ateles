@@ -661,6 +661,7 @@ def test_a_finished_recurring_task_without_a_next_one_is_reported(scan, monkeypa
         assert lines(recurrence=rule) == none
     assert lines([follows("ent_next", "ent_r")]) == clean
     assert lines([follows("ent_r", "ent_r"), follows("ent_next", "ent_r")]) == clean
+    assert lines([follows("ent_later", "ent_r"), follows("ent_next", "ent_r")]) == clean
     for links in ([follows("ent_r", "ent_before")], [follows("ent_next", "ent_other")], [follows("ent_r", "ent_r")]):
         assert lines(links) == found, links
 
@@ -680,10 +681,12 @@ def test_an_unreadable_list_of_links_leaves_no_partial_report(scan, monkeypatch,
     good = follows("ent_b", "ent_a")
     bad = [None, [], {}, {"relationships": [good]}, {"total": 1}, {"relationships": [good], "total": 2},
            {"relationships": [good], "total": 0}, {"relationships": [good], "total": True},
-           {"relationships": [good], "total": 1.0}, {"relationships": {}, "total": 0}]
+           {"relationships": [good], "total": 1.0}, {"relationships": {}, "total": 0},
+           {"relationships": [good, good], "total": 2},
+           {"relationships": [good, follows("ent_c", "ent_a"), dict(good, relationship_key="other")], "total": 3}]
     bad += [{"relationships": [good, one], "total": 2} for one in (
         None, "text", [], {}, follows("ent_b", None), follows(None, "ent_a"), follows("", "ent_a"), follows("ent_b", " "),
-        follows(7, "ent_a"), follows("ent_b", ["ent_a"]), follows("ent_b", "ent_a", "PART_OF"), follows("ent_b", "ent_a", None),
+        follows(7, "ent_a"), follows("ent_b", ["ent_a"]), follows("ent_c", "ent_a", "PART_OF"), follows("ent_c", "ent_a", None),
         *(follows(bad_id, "ent_r") for bad_id in ("not-an-id", "ent_", " ent_b", "ent_b\n", "ent-b", "x ent_b")),
         *(follows("ent_b", bad_id) for bad_id in ("not-an-id", "ent_", " ent_a", "ent_a\n", "ent-a", "x ent_a")))]
     clean = fake_server

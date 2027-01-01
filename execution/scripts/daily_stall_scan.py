@@ -302,17 +302,23 @@ class NeotomaRead:
                 return records
 
     def followed(self):
-        """The IDs that another record follows, from one answer: a list of links has no fixed order to page by."""
+        """The IDs that another record follows, from one answer: a list of links has no fixed order to page by.
+
+        The server holds a link once. One that comes twice may stand in for another that is missing.
+        """
         result = self.read("/list_relationships", {"relationship_type": "FOLLOWS", "limit": MAX_ROWS})
         links, total = (result.get("relationships"), result.get("total")) if isinstance(result, dict) else (None, None)
         if not isinstance(links, list) or type(total) is not int or total != len(links):
             raise RuntimeError("Neotoma FOLLOWS list is not complete")
-        found = set()
+        seen, found = set(), set()
         for link_row in links:
             row = link_row if isinstance(link_row, dict) else {}
             ends = [row.get("source_entity_id"), row.get("target_entity_id")]
             if row.get("relationship_type") != "FOLLOWS" or not all(isinstance(end, str) and ENTITY_ID.fullmatch(end) for end in ends):
                 raise RuntimeError("Neotoma FOLLOWS link is unreadable")
+            if tuple(ends) in seen:
+                raise RuntimeError("Neotoma FOLLOWS list has the same link twice")
+            seen.add(tuple(ends))
             if ends[0] != ends[1]:
                 found.add(ends[1])
         return found

@@ -70,7 +70,8 @@ someone settles it: create the next task and link it, or, if the series is over,
 the rule with `until YYYY-MM-DD`. A rule that has ended is not reported. A closed task
 whose rule or due date cannot be read is reported, because nothing shows that its
 series is over. A task closed as superseded or replaced is left out: another record
-took its place. An incomplete list of links, or one link without two IDs, ends the scan.
+took its place. An incomplete list of links, a link without two IDs, or the same link
+twice ends the scan.
 
 Names, IDs and keys are printed on one line without control characters, and with `-`
 for `=`, so a stored text cannot add a line or a field to the report.
