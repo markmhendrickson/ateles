@@ -599,7 +599,7 @@ def _transcribe_split_bodies(tmp_path, monkeypatch, bodies):
     monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-test-only")
     monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "1")
     with patch.object(ta, "get_audio_channel_count", return_value=2), patch.object(
-        ta, "get_audio_duration", return_value=float(len(bodies))
+        ta, "get_audio_duration", return_value=float(max(2, len(bodies)))
     ), patch.object(
         ta, "_ffmpeg_split_audio_segments", return_value=([audio] * len(bodies), tmp_path / "segments")
     ), patch.object(
@@ -633,6 +633,32 @@ def test_split_result_keeps_words_without_silence_or_missing_claims(tmp_path, mo
     assert "transcript missing" not in rendered.lower()
     if case == "unknown_channel":
         assert "channel identity could not be established in segments 2" in rendered.lower()
+    ta._validate_transcription_result(result, paired=False)
+
+
+@pytest.mark.parametrize("other_channel", ["empty", "absent"])
+def test_one_segment_split_has_no_silence_or_missing_claim(tmp_path, monkeypatch, other_channel):
+    body = _two_channel_body([("remote", 0)], [])
+    if other_channel == "absent":
+        body["transcripts"].pop()
+    result = _transcribe_split_bodies(tmp_path, monkeypatch, [body])
+    rendered = result["transcription_text"]
+    assert rendered.count("remote") == 1
+    assert "no speech detected" not in rendered.lower()
+    assert "transcript missing" not in rendered.lower()
+    ta._validate_transcription_result(result, paired=False)
+
+
+def test_one_segment_split_reports_unknown_channel_as_segment(tmp_path, monkeypatch):
+    body = {"transcripts": [{"text": "uncertain", "words": [
+        {"type": "word", "text": "uncertain", "start": 0.1, "end": 0.3}
+    ]}]}
+    result = _transcribe_split_bodies(tmp_path, monkeypatch, [body])
+    rendered = result["transcription_text"].lower()
+    assert "channel identity could not be established in segments 1" in rendered
+    assert "one transcript's channel could not be identified" not in rendered
+    assert "no speech detected" not in rendered
+    assert "transcript missing" not in rendered
     ta._validate_transcription_result(result, paired=False)
 
 
@@ -791,7 +817,7 @@ def test_multichannel_content_shape_table(shapes):
                 expected_words.extend((prefix, suffix))
         batches.append((transcripts, float(segment_index)))
 
-    rendered = ta._render_multichannel_batches(batches)
+    rendered = ta._render_multichannel_batches(batches, split=len(batches) > 1)
     result = {
         "backend": ta.BACKEND_ELEVENLABS, "transcription_engine": "elevenlabs_stt",
         "transcription_model": "synthetic-model", "transcription_text": rendered,
@@ -827,7 +853,7 @@ def test_split_renderer_and_validator_share_channel_acceptance(text_present, wor
         }[word_shape]
     system = _two_channel_body([("remote", 0)], [])["transcripts"][0]
     batches = [([system, mic], 0.0), ([system, {"text": "", "words": []}], 1.0)]
-    rendered = ta._render_multichannel_batches(batches)
+    rendered = ta._render_multichannel_batches(batches, split=True)
     result = {
         "backend": ta.BACKEND_ELEVENLABS, "transcription_engine": "elevenlabs_stt",
         "transcription_model": "synthetic-model", "transcription_text": rendered,
@@ -844,7 +870,7 @@ def test_split_renderer_and_validator_share_channel_acceptance(text_present, wor
 
 def test_split_without_any_timed_evidence_keeps_text():
     raw = {"segments": [{"transcripts": [{"text": "not timestamped"}]}]}
-    rendered = ta._render_multichannel_batches([(raw["segments"][0]["transcripts"], 0.0)])
+    rendered = ta._render_multichannel_batches([(raw["segments"][0]["transcripts"], 0.0)], split=True)
     assert "not timestamped" in rendered
     result = {
         "backend": ta.BACKEND_ELEVENLABS, "transcription_engine": "elevenlabs_stt",

@@ -819,7 +819,7 @@ def _format_multichannel_transcripts_chronologically(transcripts: list) -> str:
     Merge per-channel transcripts into one readable dialogue by utterance.
     Untimed channel text is retained after the timed dialogue.
     """
-    return _render_multichannel_batches([(transcripts, 0.0)])
+    return _render_multichannel_batches([(transcripts, 0.0)], split=False)
 
 
 def _accepted_multichannel_content(
@@ -847,7 +847,7 @@ def _accepted_multichannel_content(
     return channel_events, ""
 
 
-def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
+def _render_multichannel_batches(batches: list[tuple[list, float]], *, split: bool) -> str:
     """Retain complete text; split results make no silence claims.
 
     Piece B restores split silence statements with evidence states and a
@@ -874,20 +874,20 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
                 untimed.append((channel, fallback))
             if channel_events or fallback:
                 has_content.add(channel)
-        if len(batches) > 1 and unknown_in_segment:
+        if split and unknown_in_segment:
             unknown_segments.append(segment_number)
 
     labels = _channel_labels()
     labels[_UNKNOWN_CHANNEL] = "Unknown channel"
     status = []
-    if len(batches) == 1 and _UNKNOWN_CHANNEL in seen:
+    if not split and _UNKNOWN_CHANNEL in seen:
         status.append(
             "One transcript's channel could not be identified; channels may be swapped or merged"
         )
     if unknown_segments:
         numbers = ", ".join(str(number) for number in unknown_segments)
         status.append(f"Channel identity could not be established in segments {numbers}")
-    if len(batches) == 1:
+    if not split:
         for channel, name in ((0, "system"), (1, "mic")):
             if channel not in seen and _UNKNOWN_CHANNEL not in seen:
                 status.append(f"channel {channel} ({name}): transcript missing")
@@ -1210,6 +1210,8 @@ def _check_elevenlabs_raw_body(body: object) -> None:
     """
     if not isinstance(body, dict):
         raise ValueError("ElevenLabs body must be an object")
+    if "segments" in body:
+        raise ValueError("ElevenLabs segment cannot contain nested segments")
     if "transcripts" in body:
         transcripts = body["transcripts"]
         if not isinstance(transcripts, list):
@@ -1466,7 +1468,7 @@ def transcribe_with_elevenlabs_speech_to_text(
             shutil.rmtree(split_dir, ignore_errors=True)
 
         transcription_text = _postprocess_transcript(
-            _render_multichannel_batches(batches)
+            _render_multichannel_batches(batches, split=True)
         )
         return {
             "transcription_text": transcription_text,
