@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -64,9 +65,15 @@ def _layers(row: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(row, dict):
         raise MalformedRecord("malformed escalation record")
     layers = [row]
-    while "snapshot" in layers[-1]:
-        child = layers[-1]["snapshot"]
-        if not isinstance(child, dict) or len(layers) >= 3:
+    while True:
+        wrappers = [key for key in ("snapshot", "observation", "fields")
+                    if key in layers[-1]]
+        if not wrappers:
+            break
+        if len(wrappers) != 1 or len(layers) >= 8:
+            raise MalformedRecord("malformed escalation record")
+        child = layers[-1][wrappers[0]]
+        if not isinstance(child, dict):
             raise MalformedRecord("malformed escalation record")
         layers.append(child)
     return layers
@@ -76,10 +83,7 @@ def _record(
     row: dict[str, Any], *, requested_id: str | None = None
 ) -> tuple[dict[str, Any], str]:
     layers = _layers(row)
-    kinds = [layer["entity_type"] for layer in layers if "entity_type" in layer]
-    if len(set(map(str, kinds))) > 1:
-        raise MalformedRecord("conflicting escalation record types")
-    if not kinds or any(kind != "escalation" for kind in kinds):
+    if any(layer.get("entity_type") != "escalation" for layer in layers):
         raise MalformedRecord("malformed escalation record type")
     ids = [
         layer[key] for layer in layers for key in ("entity_id", "id") if key in layer
@@ -187,7 +191,9 @@ def list_alerts(min_level: str) -> None:
     for row in rows:
         print(_line(row, now))
     counts = Counter(_level(_record(row)[0]) for row in rows)
-    print("counts " + " ".join(f"{level}={counts[level]}" for level in sink.LEVEL_RANK))
+    print(f"counts matching min-level={min_level} " + " ".join(
+        f"{level}={counts[level]}" for level in sink.LEVEL_RANK
+    ))
 
 
 def _state_path() -> Path:
@@ -274,7 +280,7 @@ def _correct(entity_id: str, field: str, value: Any) -> None:
 
 
 def ack(entity_id: str, note: str | None = None) -> None:
-    if not ID_RE.fullmatch(entity_id):
+    if not isinstance(entity_id, str) or not ID_RE.fullmatch(entity_id):
         raise MalformedRecord("invalid escalation id")
     snap, _ = _record(_request("GET", f"/entities/{entity_id}"), requested_id=entity_id)
     if "notify" not in snap["tags"]:
@@ -288,22 +294,37 @@ def ack(entity_id: str, note: str | None = None) -> None:
     note_line = (
         f"[acknowledgement] {sink._one_line(sink.scrub(note), 500)}" if note else None
     )
-    if note_line and note_line not in str(snap.get("body", "")).splitlines():
-        _correct(entity_id, "body", f"{snap.get('body', '')}\n{note_line}")
+    if note_line and not isinstance(snap.get("body"), str):
+        raise MalformedRecord("malformed escalation body")
+    if note_line and note_line not in snap["body"].splitlines():
+        _correct(entity_id, "body", f"{snap['body']}\n{note_line}")
+    resolved_at = None
     if not acknowledged:
         if "resolution:acknowledged" not in snap["tags"]:
             _correct(entity_id, "tags", [*snap["tags"], "resolution:acknowledged"])
-        _correct(entity_id, "resolved_at", datetime.now(timezone.utc).isoformat())
+        resolved_at = datetime.now(timezone.utc).isoformat()
+        _correct(entity_id, "resolved_at", resolved_at)
         _correct(entity_id, "status", "resolved")
     actual, _ = _record(
         _request("GET", f"/entities/{entity_id}"), requested_id=entity_id
     )
-    if (
-        actual["status"] != "resolved"
-        or "resolution:acknowledged" not in actual["tags"]
-        or (note_line and note_line not in str(actual.get("body", "")).splitlines())
+    if actual["status"] != "resolved":
+        raise MalformedRecord("acknowledgement readback missing resolved status")
+    if "notify" not in actual["tags"]:
+        raise MalformedRecord("acknowledgement readback missing notify tag")
+    try:
+        _level(actual)
+    except MalformedRecord:
+        raise MalformedRecord("acknowledgement readback missing valid level tag") from None
+    if "resolution:acknowledged" not in actual["tags"]:
+        raise MalformedRecord("acknowledgement readback missing acknowledgement tag")
+    if resolved_at is not None and actual.get("resolved_at") != resolved_at:
+        raise MalformedRecord("acknowledgement readback missing resolved_at value")
+    if note_line and (
+        not isinstance(actual.get("body"), str)
+        or note_line not in actual["body"].splitlines()
     ):
-        raise MalformedRecord("acknowledgement readback did not match")
+        raise MalformedRecord("acknowledgement readback missing requested note")
     print(f"{entity_id} status=resolved resolution:acknowledged")
 
 
@@ -323,8 +344,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list":
             list_alerts(args.min_level)
         elif args.command == "watch":
-            if args.interval <= 0:
-                parser.error("--interval must be positive")
+            if not math.isfinite(args.interval) or args.interval <= 0:
+                parser.error("--interval must be finite and positive")
             watch(args.min_level, args.interval)
         else:
             ack(args.entity_id, args.note)

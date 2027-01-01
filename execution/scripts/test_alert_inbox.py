@@ -47,8 +47,16 @@ def test_list_orders_newest_first_and_counts_only_open_notify(monkeypatch, capsy
     lines = capsys.readouterr().out.splitlines()
     assert eid(2) in lines[0] and lines[0].startswith("BLOCKER")
     assert eid(1) in lines[1] and lines[1].startswith("WARN")
-    assert lines[2] == "counts info=0 warn=1 operator_decision=0 blocker=1 critical=0"
+    assert lines[2] == "counts matching min-level=warn info=0 warn=1 operator_decision=0 blocker=1 critical=0"
     assert len(calls) == 1
+
+
+def test_list_info_filter_counts_info_alert(monkeypatch, capsys):
+    query(monkeypatch, {"entities": [row(1, "info")], "total": 1})
+    assert inbox.main(["list", "--min-level", "info"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2 and lines[0].startswith("WARN info")
+    assert lines[1].startswith("counts matching min-level=info info=1 ")
 
 
 @pytest.mark.parametrize("metadata", [
@@ -75,6 +83,58 @@ def nested_record(number, types):
     return item
 
 
+def wrapped_record(number):
+    item = row(number)
+    leaf = item["snapshot"]
+    item["snapshot"] = {
+        "entity_type": "escalation",
+        "observation": {"entity_type": "escalation", "fields": leaf},
+    }
+    return item
+
+
+@pytest.mark.parametrize("layer", range(3))
+@pytest.mark.parametrize("bad_type", [None, "task"])
+def test_each_record_layer_requires_escalation_for_list_and_ack(
+    monkeypatch, capsys, layer, bad_type
+):
+    data = nested_record(1, ("escalation",) * 3)
+    target = [data, data["snapshot"], data["snapshot"]["snapshot"]][layer]
+    if bad_type is None:
+        target.pop("entity_type")
+    else:
+        target["entity_type"] = bad_type
+    query(monkeypatch, {"entities": [data], "total": 1})
+    assert inbox.main(["list"]) == 1
+    assert capsys.readouterr().out == ""
+    calls = ack_world(monkeypatch, data)
+    assert inbox.main(["ack", eid(1)]) == 1
+    assert [method for method, _, _ in calls] == ["GET"]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("layer", range(4))
+@pytest.mark.parametrize("bad_type", [None, "task"])
+def test_snapshot_observation_and_fields_each_require_type(
+    monkeypatch, capsys, layer, bad_type
+):
+    data = wrapped_record(1)
+    targets = [data]
+    for key in ("snapshot", "observation", "fields"):
+        targets.append(targets[-1][key])
+    if bad_type is None:
+        targets[layer].pop("entity_type")
+    else:
+        targets[layer]["entity_type"] = bad_type
+    query(monkeypatch, {"entities": [data], "total": 1})
+    assert inbox.main(["list"]) == 1
+    assert capsys.readouterr().out == ""
+    calls = ack_world(monkeypatch, data)
+    assert inbox.main(["ack", eid(1)]) == 1
+    assert [method for method, _, _ in calls] == ["GET"]
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize("types", [
     ("task", "escalation", "escalation"),
     ("escalation", "task", "escalation"),
@@ -84,7 +144,7 @@ def test_list_rejects_conflict_at_every_layer_before_any_output(monkeypatch, cap
     query(monkeypatch, {"entities": [row(1), nested_record(2, types)], "total": 2})
     assert inbox.main(["list"]) == 1
     captured = capsys.readouterr()
-    assert captured.out == "" and "conflicting" in captured.err
+    assert captured.out == "" and "malformed escalation record type" in captured.err
 
 
 @pytest.mark.parametrize("types", [
@@ -184,6 +244,62 @@ def test_ack_corrects_and_reads_back(monkeypatch, capsys):
     assert fields[-1] == "status" and "body" in fields and "tags" in fields
     assert "reviewed" in data["snapshot"]["body"]
     assert "status=resolved" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body", [12, ["message"], None])
+def test_ack_rejects_non_string_body_before_post(monkeypatch, capsys, body):
+    data = row(1)
+    data["snapshot"]["body"] = body
+    calls = ack_world(monkeypatch, data)
+    assert inbox.main(["ack", eid(1), "--note", "reviewed"]) == 1
+    assert [method for method, _, _ in calls] == ["GET"]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("missing,field,message", [
+    ("status", "status", "resolved status"),
+    ("notify", "tags", "notify tag"),
+    ("level", "tags", "valid level tag"),
+    ("acknowledgement", "tags", "acknowledgement tag"),
+    ("resolved_at", "resolved_at", "resolved_at value"),
+    ("note", "body", "requested note"),
+])
+def test_ack_requires_each_effect_on_readback(monkeypatch, capsys, missing, field, message):
+    data = row(1)
+    calls = ack_world(monkeypatch, data, ignored=field if missing in {"status", "resolved_at", "note"} else None)
+    if missing in {"notify", "level", "acknowledgement"}:
+        original_request = inbox._request
+        reads = 0
+
+        def altered_request(method, path, payload=None):
+            nonlocal reads
+            result = original_request(method, path, payload)
+            if method == "GET":
+                reads += 1
+                if reads == 2:
+                    result = deepcopy(result)
+                    tag = {"notify": "notify", "level": "level:warn",
+                           "acknowledgement": "resolution:acknowledged"}[missing]
+                    result["snapshot"]["tags"].remove(tag)
+            return result
+
+        monkeypatch.setattr(inbox, "_request", altered_request)
+    assert inbox.main(["ack", eid(1), "--note", "reviewed"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"acknowledgement readback missing {message}" in captured.err
+    assert calls[-1][0] == "GET"
+
+
+@pytest.mark.parametrize("interval", ["nan", "inf", "0", "-1"])
+def test_watch_rejects_invalid_interval_before_start(monkeypatch, capsys, interval):
+    monkeypatch.setattr(inbox, "watch", lambda *_: pytest.fail("watch started"))
+    with pytest.raises(SystemExit) as exc:
+        inbox.main(["watch", "--interval", interval])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--interval must be finite and positive" in captured.err
 
 
 def test_ack_already_acknowledged_writes_and_verifies_new_note(monkeypatch, capsys):
