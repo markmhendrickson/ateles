@@ -23,8 +23,11 @@ nothing.
 `--daily` alone (or with `--dry-run`) only reports, like every mode of this script. It turns on the settings
 below together and never does anything outside them:
 
-1. **Whole removal of linked worktrees that are merged and clean**, and nothing else. Merged means HEAD is in
-   origin's default branch, or is (an ancestor of) the head of a merged pull request for the branch. A commit
+1. **Whole removal of linked worktrees that are merged and clean**, and nothing else. For an attached branch,
+   merged means HEAD is in origin's default branch, or is (an ancestor of) the head of a merged pull request
+   for that branch. For a detached HEAD, containment in origin's default branch is insufficient: a local
+   branch must point at that exact commit and a merged pull request for that branch must have that exact head.
+   A detached checkout merely parked at main is kept (`detached-no-merged-pr`). A commit
    that is only pushed to some other origin branch is **not** enough (`pushed-not-merged`). Clean means
    `git status` is empty. Immediately before removal, any file under the worktree that a running process holds
    open or mapped keeps it (`in-use`), and so does a failed open-file scan. `--protect-ignored` is on and, in daily mode, strict: a worktree is removed with
@@ -46,8 +49,10 @@ below together and never does anything outside them:
    (`not-git-ignored`) and listed. A cache directory with any file open or mapped by a running process (a
    virtualenv in use, for example, even when that process works elsewhere) is kept (`in-use-by-process`), and
    if the open-file scan itself fails every cache is kept. It does not touch user-level or system caches.
-3. **A free-space alert** (see below).
-4. **An approval list** of everything it did not act on (see below).
+3. **A same-day change notice** through the free-space alert's existing notifier, one line per worktree
+   removed or cache-stripped, naming the tree, tier and reason. A run with no changes sends no notice.
+4. **A free-space alert** (see below).
+5. **An approval list** of everything it did not act on (see below).
 
 It never removes uncommitted, untracked or local-only work, never passes `--force` to anything, and leaves
 worktrees with initialized submodules (which git refuses to remove without force) for approval. Detached
@@ -60,8 +65,12 @@ The pieces are also available separately for ad-hoc use: `--require-merged`, `--
 
 ### Keep marks
 
-Two things keep a worktree out of every tier (removal, cache deletion):
+Three things keep a worktree out of every tier (removal, cache deletion):
 
+- a path in `<state dir>/never_touch.txt`, one absolute or `~`-relative path per line. The first run copies
+  `execution/scripts/worktree_prune_keep.txt` into the state directory; later runs preserve operator edits.
+  The shipped configuration names the two review scan trees. `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` and
+  `--never-touch` add paths to the same guard. Kept trees appear on the approval list as kept on purpose;
 - `git worktree lock <path>` (already honored);
 - a file or directory named **`.ateles-keep`** at the worktree root (`touch <worktree>/.ateles-keep`). It need
   not be committed. A kept worktree is listed as kept on purpose (reason `keep-marked`), not as waiting for a
@@ -98,7 +107,9 @@ or not delivery works), and every run's `runs.jsonl` line carries `alert` and `a
 1 = below threshold, 2 = critical), also while the alert is suppressed. Delivery goes through the repo's
 existing operator notifier, `lib/notify` (`Notifier.send`, Apprise/Telegram-backed, called with
 `email_eligible=False`), imported lazily; this job adds no credentials, transport or scheduler. The notifier
-needs an interpreter with its dependencies and its own transport settings in the job's environment: the
+also sends the change notice after an applying run, using the same transport. Its delivery result appears in
+`runs.jsonl` as `change_notice`, and the attempt is recorded in `alerts.jsonl` as `worktree-changes`.
+The notifier needs an interpreter with its dependencies and its own transport settings in the job's environment: the
 daemon venv (`~/ateles-rc-src/.venv`, from `execution/scripts/daemon-requirements.txt`) has `httpx` but
 not `apprise`, which the notifier needs to send at all (without it the notifier only logs). This change does
 **not** touch that requirements file: adding a notifier transport to the shared deployment venv would switch on
@@ -239,7 +250,7 @@ default.
 |---|---|---|---|
 | `ATELES_WORKTREE_PRUNE_STATE_DIR` | `--state-dir` | `~/.ateles-work/worktree-prune` | lock, `runs.jsonl`, `logs/` |
 | `ATELES_WORKTREE_PRUNE_REPOS_DIRS` | `--repos-dir` (repeatable) | `~/repos` | directories whose children are the clones to scan (`os.pathsep`-separated in the variable) |
-| `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` | `--never-touch` (repeatable) | none, on top of the two deployment checkouts | extra directories never touched (`os.pathsep`-separated) |
+| `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` | `--never-touch` (repeatable) | state-dir `never_touch.txt` plus two deployment checkouts | extra directories never touched (`os.pathsep`-separated) |
 | `ATELES_WORKTREE_PRUNE_HOLD_PREFIXES` | `--hold-prefix` (repeatable) | none | worktree directory-name prefixes to hold (comma-separated in the variable) |
 | `ATELES_WORKTREE_PRUNE_HOLD_UNTIL` | `--hold-until` | none | `YYYY-MM-DD` the hold lapses on |
 | `ATELES_WORKTREE_PRUNE_YIELD_TO_FILE` | `--yield-to-file` | none (never yields) | skip `--apply` while this file changed in the last 30 minutes |

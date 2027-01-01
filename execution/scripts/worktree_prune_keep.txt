@@ -1,0 +1,4 @@
+# Default keep list, copied to ~/.ateles-work/worktree-prune/never_touch.txt on first run.
+# One absolute or ~-relative worktree path per line. Edit the state-dir copy for this host.
+~/repos/ateles-wt-1916
+~/repos/ateles-wt-pre-panel-scan

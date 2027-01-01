@@ -1498,6 +1498,95 @@ def test_daily_removes_a_merged_clean_worktree_and_nothing_else(repo):
     assert "b-merged" in sh("git", "branch", "--list", "b-merged", cwd=repo.main)
 
 
+def test_daily_keeps_a_clean_detached_worktree_at_main(repo):
+    w = repo.add_wt("parked-main")
+    sh("git", "checkout", "-q", "--detach", cwd=w)
+    age(w)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 0 and summ["stripped_worktrees"] == 0
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+    assert approval_by_path(repo)[w]["reason"] == "detached-no-merged-pr"
+
+
+def test_daily_detached_finished_pr_head_needs_exact_pr_evidence(repo, monkeypatch):
+    w = repo.add_wt("finished-pr", node_modules=False)
+    head = sh("git", "rev-parse", "HEAD", cwd=w)
+    sh("git", "checkout", "-q", "--detach", cwd=w)
+    age(w)
+    monkeypatch.setattr(
+        wp,
+        "merged_heads",
+        lambda main, branch: {head} if branch == "b-finished-pr" else set(),
+    )
+    wp.DAILY["merged_only"] = True
+    entry = wp.analyze(repo.entry(w), False)
+    assert entry["status"] == "ELIGIBLE" and entry["pushed_via"] == "merged-PR-head"
+
+
+def test_daily_keep_file_protects_both_tiers_and_lists_the_worktree(repo):
+    w = repo.add_wt("scan")
+    locked = repo.add_wt("locked-full")
+    sh("git", "worktree", "lock", locked, cwd=repo.main)
+    state = repo.home + "/state"
+    os.makedirs(state)
+    open(state + "/never_touch.txt", "w").write(w + "\n")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+    assert os.path.isfile(locked + "/node_modules/pkg/index.js")
+    assert approval_by_path(repo)[w]["reason"] == "never-touch"
+    assert approval_by_path(repo)[locked]["reason"] == "locked"
+
+
+def test_daily_seeds_an_editable_private_keep_file_once(repo):
+    code, summ = run_main(repo, "--daily", "--dry-run")
+    path = repo.home + "/state/never_touch.txt"
+    assert code == 0 and os.path.isfile(path) and _mode(path) == 0o600
+    assert "ateles-wt-1916" in open(path).read()
+    open(path, "w").write("# operator edit\n")
+    run_main(repo, "--daily", "--dry-run")
+    assert open(path).read() == "# operator edit\n"
+
+
+def test_daily_notices_each_changed_tree_once_and_none_on_idle_run(repo, monkeypatch):
+    removed = repo.add_wt("notice-removed")
+    stripped = repo.add_wt("notice-stripped", old=30)
+    sent = []
+    monkeypatch.setattr(
+        wp,
+        "send_notification",
+        lambda msg, sev: sent.append((msg, sev))
+        or {"available": True, "returned": True, "error": ""},
+    )
+    monkeypatch.setattr(wp, "dfree_gb", lambda: 100.0)
+    code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
+    assert code == 0 and summ["removed"] == 1 and summ["stripped_worktrees"] == 1
+    assert len(sent) == 1
+    lines = sent[0][0].splitlines()
+    assert len(lines) == 2
+    assert any("plain" in line and "reason=" in line for line in lines)
+    assert any("strip" in line and "reason=" in line for line in lines)
+    assert any(removed in line for line in lines)
+    assert any(stripped in line for line in lines)
+    sent.clear()
+    code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
+    assert code == 0 and sent == []
+
+
+def test_daily_records_an_undelivered_change_notice(repo, monkeypatch):
+    w = repo.add_wt("notice-undelivered")
+    monkeypatch.setattr(wp, "dfree_gb", lambda: 100.0)
+    monkeypatch.setattr(
+        wp, "send_notification",
+        lambda msg, sev: {"available": True, "returned": False, "error": ""},
+    )
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and not os.path.exists(w)
+    assert summ["change_notice"]["state"] == "undelivered"
+    record = json.loads(open(repo.home + "/state/alerts.jsonl").read().splitlines()[-1])
+    assert record["kind"] == "worktree-changes" and record["delivered"] is False
+
+
 def test_daily_dry_run_flag_deletes_nothing(repo):
     w = repo.add_wt("dry")
     code, summ = run_main(repo, "--daily", "--dry-run")
@@ -1761,7 +1850,7 @@ def _alert_run(repo, monkeypatch, free, *args):
         ),
     )
     code, summ = run_main(repo, "--daily", "--apply", *args)
-    return summ, sent
+    return summ, [item for item in sent if item[0].startswith(("Your Mac", "URGENT:"))]
 
 
 def test_free_space_alert_fires_below_threshold_dedupes_and_rearms(repo, monkeypatch):

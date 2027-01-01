@@ -28,8 +28,8 @@ re-checks every condition immediately before it acts.
    that is a symlink or a mount point, or spans a device boundary, is refused), when ALL
    of these hold, each re-checked immediately before deleting:
      a) `git status --porcelain` is empty
-     b) HEAD is contained in an origin/* ref or is (an ancestor of) a merged PR head
-        for the branch (same rule as the plain tier)
+     b) for an attached branch, HEAD is contained in an origin/* ref or is (an ancestor
+        of) a merged PR head; for a detached HEAD, exact merged PR head evidence is required
      c) no file modified within the idle window outside node_modules/.git/dist/build
      d) no process has its cwd inside the worktree
      e) not locked
@@ -41,15 +41,20 @@ re-checks every condition immediately before it acts.
 A tier that archives work before removing it is deliberately not part of this module.
 
 Daily mode (`--daily`) bundles the safe automatic subset for one scheduled job, and nothing else:
-  - whole removal of linked worktrees that are MERGED (HEAD in origin's default branch or a merged PR head)
+  - whole removal of linked worktrees that are MERGED (an attached branch's HEAD in origin's
+    default branch or a merged PR head; detached HEAD needs exact merged PR head evidence)
+  - one same-day notifier message with a line for each tree actually removed or cache-stripped;
     and clean, with --protect-ignored on, no --force, and submodule worktrees left for approval;
   - deleting regenerable cache directories (the REGEN_ANY_DEPTH directory names: node_modules, .venv,
     dist, build, ...) that git ignores and does not track, inside worktrees that pass the strip gate;
   - a free-space alert when the home volume drops below ATELES_WORKTREE_PRUNE_ALERT_GIB (default 25);
   - an approval list (approval_list.json and approval_list.md in the state dir) of every worktree or cache
     candidate it did NOT act on, with size and the exact reason. It takes no action on those.
-A worktree holding a keep marker (a `.ateles-keep` file at its root) or locked by `git worktree lock` is
-never touched by any tier; it appears on the approval list as kept.
+A worktree on the state-dir keep list, holding a `.ateles-keep` marker, or locked by
+`git worktree lock` is never touched by any tier; it appears on the approval list as kept.
+For a detached HEAD, origin/default containment alone never proves merged work: only an
+exact merged PR head, evidenced by a local branch pointing at HEAD and a matching merged
+PR for that branch, is eligible. A detached tree merely parked at main is kept.
 
 Operator-specific values are configuration, never code. Each can be set by environment
 variable or CLI flag (flag wins); the defaults are relative to the user's home directory:
@@ -74,6 +79,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -91,6 +97,8 @@ ERR_MIN_CALLS = 20
 # Deployment checkouts the swarm's daemons run from (documented in the repo's CLAUDE.md). Never touched,
 # whatever the configuration says; ATELES_WORKTREE_PRUNE_NEVER_TOUCH adds to this list.
 DEFAULT_NEVER_TOUCH = ("~/ateles-rc-src", "~/neotoma-rc-src")
+KEEP_FILE_NAME = "never_touch.txt"
+DEFAULT_KEEP_FILE = os.path.join(os.path.dirname(__file__), "worktree_prune_keep.txt")
 
 # Resolved by configure(); module-level so the helpers below stay simple.
 H = os.path.expanduser("~")
@@ -248,6 +256,51 @@ def _parse_hold_until(text):
     return (d.year, d.month, d.day)
 
 
+def read_keep_file(path):
+    """Read one absolute or ~-relative path per line; malformed/unreadable config stops the run."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ConfigError("keep list %s is not a regular file" % path)
+        with os.fdopen(fd) as f:
+            lines = f.readlines()
+    except (OSError, UnicodeError) as ex:
+        raise ConfigError("cannot read keep list %s: %s" % (path, ex)) from ex
+    out = []
+    for number, line in enumerate(lines, 1):
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        paths = _path_list(value, "%s:%d" % (path, number))
+        if len(paths) != 1:
+            raise ConfigError("%s:%d: expected one path per line" % (path, number))
+        if paths[0] not in out:
+            out.append(paths[0])
+    return out
+
+
+def install_keep_file():
+    """Seed the editable state-dir keep list once; never overwrite operator edits."""
+    path = os.path.join(BASE, KEEP_FILE_NAME)
+    if os.path.lexists(path):
+        return
+    with open(DEFAULT_KEEP_FILE) as source:
+        data = source.read()
+    fd, temporary = tempfile.mkstemp(prefix=".never_touch-", dir=BASE)
+    try:
+        with os.fdopen(fd, "w") as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        try:
+            os.link(temporary, path)  # publish a complete file, without replacing an operator edit
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(temporary)
+
+
 def configure(env=None, cli=None):
     """(Re)resolve every module-level setting. Precedence: CLI value, then environment, then default.
 
@@ -291,6 +344,11 @@ def configure(env=None, cli=None):
     never = [
         os.path.join(H, p[2:]) for p in DEFAULT_NEVER_TOUCH
     ]  # entries are '~/<name>'
+    keep_path = os.path.join(BASE, KEEP_FILE_NAME)
+    keep_source = keep_path if os.path.lexists(keep_path) else DEFAULT_KEEP_FILE
+    for p in read_keep_file(keep_source):
+        if p not in never:
+            never.append(p)
     for p in _path_list(
         env.get(ENV_PREFIX + "NEVER_TOUCH"), ENV_PREFIX + "NEVER_TOUCH"
     ) + _path_list(os.pathsep.join(cli.get("never_touch") or []), "--never-touch"):
@@ -585,7 +643,15 @@ def never_touch(wt):
     rw = os.path.realpath(wt)
     if held(wt):
         return True
-    for n in NEVER:
+    # Re-read before each action so a keep-list edit during a run takes effect.
+    # NEVER retains the values loaded at run start if the file disappears.
+    try:
+        path = os.path.join(BASE, KEEP_FILE_NAME)
+        source = path if os.path.lexists(path) else DEFAULT_KEEP_FILE
+        current_keep = read_keep_file(source)
+    except ConfigError:
+        return True
+    for n in NEVER + current_keep:
         rn = os.path.realpath(n)
         if wt == n or rw == rn or rw.startswith(rn + "/") or wt.startswith(n + "/"):
             return True
@@ -682,6 +748,22 @@ def merged_pr_via(e, head):
     return None
 
 
+def detached_merged_pr_via(e, head):
+    """Evidence for a detached finished PR: a local branch at HEAD with a merged PR at the same oid."""
+    rc, names, _ = run(
+        git_cmd(
+            e["wt"], "for-each-ref", "--points-at", head,
+            "--format=%(refname:short)", "refs/heads/",
+        )
+    )
+    if rc != 0:
+        return None
+    for branch in names.splitlines():
+        if head in merged_heads(e["main"], branch):
+            return "merged-PR-head"
+    return None
+
+
 def merged_into_default(e, head):
     """True if HEAD is an ancestor of origin's default branch (origin/HEAD, else origin/main or origin/master)."""
     wt = e["wt"]
@@ -712,9 +794,18 @@ def merged_into_default(e, head):
 def removal_basis(e, head):
     """(via, why): why is '' when whole-worktree removal is justified, else the keep reason.
 
-    Base rule: HEAD is on an origin ref or is (an ancestor of) a merged PR head. In merged-only mode (daily)
-    a commit that is merely pushed to some non-default origin ref is NOT enough: it must be merged.
+    For attached branches, HEAD is on an origin ref or is (an ancestor of) a merged PR head.
+    In merged-only mode (daily), a commit merely pushed to a non-default origin ref is not enough.
+    Detached HEADs need exact merged PR head evidence in every mode.
     """
+    if not e.get("branch"):
+        pv = detached_merged_pr_via(e, head)
+        if pv:
+            return pv, ""
+        return (
+            None,
+            "detached-no-merged-pr" if pushed_via(e, head) else "detached-unreachable",
+        )
     pv = pushed_via(e, head)
     if not pv:
         return None, ("unpushed" if e.get("branch") else "detached-unreachable")
@@ -1158,8 +1249,12 @@ def strip_gate(e, hours, full):
     c = status_clean(wt)
     if not c:
         return "dirty" if c is False else "status-error"
-    if not pushed_via(e, e["head"]):
-        return "unpushed" if e.get("branch") else "detached-unreachable"
+    if not e.get("branch"):
+        _, basis_reason = removal_basis(e, e["head"])
+        if basis_reason:
+            return basis_reason
+    elif not pushed_via(e, e["head"]):
+        return "unpushed"
     if full:
         rc, cw = cwdset()
         if rc != 0 and not cw:
@@ -1291,6 +1386,8 @@ def write_summary(d):
 # ----------------------------------------------------------------------------------------------
 # Plain-language reasons: no git flags, no HEAD/origin wording. The key is the reason code used everywhere else.
 REASON_TEXT = {
+    "never-touch": "This folder is on the keep list and will not be cleaned.",
+    "detached-no-merged-pr": "This folder is detached, with no matching finished pull request head.",
     "keep-marked": "You marked this folder to keep (a %s file is inside it)."
     % KEEP_MARKER,
     "locked": "You locked this work folder, so it is kept.",
@@ -1325,15 +1422,15 @@ ONLY_HERE_REASONS = (
     "dirty",
     "unpushed",
     "detached-unreachable",
+    "detached-no-merged-pr",
     "pushed-not-merged",
     "has-ignored-files",
 )
 # The operator already decided these: listed for completeness, not counted as waiting for a decision.
-KEPT_ON_PURPOSE = ("keep-marked", "locked")
+KEPT_ON_PURPOSE = ("keep-marked", "locked", "never-touch")
 # Statuses that are not approval candidates: not a usable linked worktree, off-limits by configuration, or
 # simply deferred to the next run by the per-run cap.
 APPROVAL_EXCLUDE = (
-    "never-touch",
     "recheck-never-touch",
     "prunable",
     "missing",
@@ -1627,6 +1724,29 @@ def send_notification(message, severity):
             "returned": None,
             "error": ("%s: %s" % (type(ex).__name__, ex))[:200],
         }
+
+
+def deliver_change_notice(lines, ts):
+    """Send one same-day notice for actual changes, using the free-space alert's notifier."""
+    if not lines:
+        return {"state": "none", "lines": 0}
+    message = "\n".join(lines)
+    delivery = send_notification(message, 1)
+    delivered = bool(delivery.get("available") and delivery.get("returned"))
+    record = {
+        "ts": ts,
+        "kind": "worktree-changes",
+        "message": message,
+        "delivery": delivery,
+        "delivered": delivered,
+    }
+    with open_private(_alert_path("alerts.jsonl"), "a") as f:
+        f.write(json.dumps(record, sort_keys=True) + "\n")
+    return {
+        "state": "sent" if delivered else "undelivered",
+        "lines": len(lines),
+        "delivery": delivery,
+    }
 
 
 def evaluate_alert(free_gb, apply_, run=None):
@@ -1930,6 +2050,7 @@ def _main(argv):
     STRIP["idle_hours"] = idle_windows(a.idle_hours)
 
     ensure_private_dir(BASE)
+    install_keep_file()
     ensure_private_dir(LOGDIR)
     t0 = time.time()
     ts = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1990,6 +2111,7 @@ def _main(argv):
     stripped = []  # applied: worktrees whose node_modules were deleted
     would_strip = []  # dry run: worktrees whose node_modules would be deleted
     eligible = []  # dry run: confirmed would-remove entries
+    notice_lines = []  # one line per worktree actually changed
     ex = ThreadPoolExecutor(a.workers)
     futs = [ex.submit(analyze, e, not a.apply and not STRIP["only"]) for e in entries]
     try:
@@ -2026,6 +2148,10 @@ def _main(argv):
                         )
                         if res == "REMOVED":
                             removed += 1
+                            notice_lines.append(
+                                "%s tier=plain reason=via-%s"
+                                % (escape_text(e["wt"]), escape_text(e["pushed_via"]))
+                            )
                         else:
                             e["tier"] = "plain"
                             eligible.append(e)
@@ -2068,8 +2194,22 @@ def _main(argv):
                 )
                 e["tier"] = "strip"
                 (stripped if sres == "STRIPPED" else would_strip).append(e)
+                if sres == "STRIPPED":
+                    notice_lines.append(
+                        "%s tier=strip reason=idle-regenerable-cache dirs=%s"
+                        % (escape_text(e["wt"]), escape_text(",".join(e["strip_dirs"])))
+                    )
             else:
                 strip_reasons[sres] += 1
+                if sres == "strip-failed" and e.get("strip_bytes", 0):
+                    stripped.append(e)
+                    notice_lines.append(
+                        "%s tier=strip reason=partial-cache-removal dirs=%s"
+                        % (
+                            escape_text(e["wt"]),
+                            escape_text(",".join(e.get("strip_dirs", []))),
+                        )
+                    )
                 if sres not in ("no-node-modules", "never-touch"):
                     log(
                         "KEEP-STRIP %-18s %s %s refused=%s"
@@ -2144,6 +2284,13 @@ def _main(argv):
         except Exception as ex:  # an alert problem must not hide the run's own result
             alert = {"severity": 0, "state": "error", "error": str(ex)[:200]}
             log("WARN alert check failed: %s" % ex)
+    notice = {"state": "none", "lines": 0}
+    if a.apply:
+        try:
+            notice = deliver_change_notice(notice_lines, ts)
+        except OSError as ex:
+            notice = {"state": "error", "lines": len(notice_lines), "error": str(ex)[:200]}
+            log("WARN change notice not recorded: %s" % ex)
     summ = {
         "ts": ts,
         "mode": mode,
@@ -2162,6 +2309,7 @@ def _main(argv):
         "low_disk": 0 <= free1 < 5,
         "daily": bool(a.daily),
         "alert": alert,
+        "change_notice": notice,
         "alert_severity": alert.get("severity", 0),
         "approval_items": len(APPROVAL) if approval_path else 0,
         "approval_list": approval_path,
