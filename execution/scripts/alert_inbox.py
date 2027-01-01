@@ -137,7 +137,8 @@ def _record(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
         if any(value != normalized[0] for value in normalized[1:]):
             raise MalformedRecord(_field_reason(field, "mismatched"))
         snap[field] = values[-1]
-    if snap.get("level") is not None and snap["level"] != _level(snap):
+    level = _level(snap)
+    if snap.get("level") is not None and snap["level"] != level:
         raise MalformedRecord(_field_reason("level", "mismatched"))
     return snap, entity_id
 
@@ -203,8 +204,8 @@ def _open_alerts(min_level: str) -> list[dict[str, Any]]:
         seen.add(entity_id)
         if snap["status"] != "open":
             raise MalformedRecord(_field_reason("status", "malformed"))
+        level = _level(snap)
         if "notify" in snap["tags"]:
-            level = _level(snap)
             if sink.LEVEL_RANK[level] >= sink.LEVEL_RANK[min_level]:
                 rows.append(row)
     return rows
@@ -212,14 +213,16 @@ def _open_alerts(min_level: str) -> list[dict[str, Any]]:
 
 def _when(row: dict[str, Any]) -> datetime | None:
     snap, _ = _record(row)
-    raw = row.get("updated_at") or row.get("created_at") or snap.get("created_at")
-    try:
+    for raw in (snap.get("updated_at"), snap.get("created_at")):
         if not isinstance(raw, str):
-            return None
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
-    except ValueError:
-        return None
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo:
+            return parsed.astimezone(timezone.utc)
+    return None
 
 
 def _sort_when(row: dict[str, Any]) -> datetime:
@@ -317,11 +320,15 @@ def watch_once(min_level: str) -> None:
 
 def watch(min_level: str, interval: float) -> None:
     started = False
+    reported_malformed = set()
     while True:
         try:
             watch_once(min_level)
-        except MalformedRecord:
-            raise
+        except MalformedRecord as exc:
+            reason = str(exc)
+            if reason not in reported_malformed:
+                print(f"alert inbox error: {reason}; retrying", file=sys.stderr, flush=True)
+                reported_malformed.add(reason)
         except Exception as exc:
             if isinstance(exc, IncompletePage):
                 reason = "incomplete query"

@@ -24,9 +24,13 @@ It requests the open inbox in one bounded query of at most 500 records. It
 accepts only `entities` and `total` response keys, with `total` equal to the
 returned count; any extra key or incomplete result is refused. It validates
 every row, outer snapshot and nested snapshot type, each record ID
-(`ent_` followed by 24 lowercase hexadecimal characters), status, and tags
-before listing. Titles and daemon names are scrubbed and printed on one line.
-Watch keeps retrying after errors and reports a safe reason for an
-incomplete query, malformed record, unreadable seen-state file or unavailable
-connection without printing raw exception text. If seen-state persistence fails,
-watch reports a fixed reason and retries the same alert on its next poll.
+(`ent_` followed by 24 lowercase hexadecimal characters), status, tags, and
+exactly one recognised level tag on both notify and other rows before printing
+any line from the page. Titles and daemon names are scrubbed and printed on one line.
+Watch refuses a malformed page without printing its alerts, reports each distinct
+malformed cause once to stderr, and polls again at the next interval. Other
+failures report a safe reason for an incomplete query, unreadable seen-state
+file or unavailable connection without printing raw exception text. If
+seen-state persistence fails,
+watch reports a fixed reason; the alert line has already printed and may print
+again on the next poll. The alert is not lost when saving its ID fails.

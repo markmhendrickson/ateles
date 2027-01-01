@@ -372,14 +372,59 @@ def test_watch_reports_safe_specific_reason_and_retries(
     assert marker not in out and "access_token" not in out
 
 
-def test_watch_refuses_malformed_first_page_without_stdout(monkeypatch, capsys):
+def test_watch_retries_malformed_page_then_prints_valid_page(monkeypatch, tmp_path, capsys):
     bad, layers = layered_record(2)
     layers[0]["status"] = "resolved"
-    query(monkeypatch, {"entities": [row(1), bad], "total": 2})
-    monkeypatch.setattr(inbox, "_read_seen", lambda: set())
-    assert inbox.main(["watch", "--interval", "1"]) == 1
+    pages = iter([
+        {"entities": [row(1), bad], "total": 2},
+        {"entities": [row(3)], "total": 1},
+    ])
+    calls = []
+    monkeypatch.setattr(inbox, "_query", lambda _: (calls.append(1), next(pages))[1])
+    monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
+
+    def sleep(_interval):
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(inbox.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        inbox.watch("warn", 1)
     captured = capsys.readouterr()
-    assert captured.out == "" and "mismatched escalation status" in captured.err
+    assert len(calls) == 2
+    assert eid(1) not in captured.out
+    assert eid(3) in captured.out
+    assert captured.err == "alert inbox error: mismatched escalation status; retrying\n"
+
+
+def test_watch_reports_each_malformed_cause_once(monkeypatch, capsys):
+    bad_status, layers = layered_record(2)
+    layers[0]["status"] = "resolved"
+    bad_level = row(3)
+    bad_level["snapshot"]["tags"] = ["notify", "level:unknown"]
+    pages = iter([bad_status, bad_status, bad_level])
+    calls = []
+
+    def request(_payload):
+        calls.append(1)
+        return {"entities": [row(1), next(pages)], "total": 2}
+
+    monkeypatch.setattr(inbox, "_query", request)
+    monkeypatch.setattr(inbox, "_read_seen", lambda: set())
+
+    def sleep(_interval):
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(inbox.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        inbox.watch("warn", 1)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        "alert inbox error: mismatched escalation status; retrying",
+        "alert inbox error: malformed escalation level; retrying",
+    ]
 
 
 def test_watch_truncated_page_keeps_seen_file_untouched(monkeypatch, tmp_path, capsys):
@@ -416,7 +461,7 @@ def test_watch_state_write_ignores_planted_temporary_name_and_symlink(
     assert inbox._read_seen() == {eid(1)}
 
 
-def test_watch_state_write_failure_reports_safe_reason_and_retries(
+def test_watch_state_write_failure_reports_safe_reason_and_may_repeat_alert(
     monkeypatch, tmp_path, capsys
 ):
     monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
@@ -450,6 +495,64 @@ def test_watch_state_write_failure_reports_safe_reason_and_retries(
     assert out.count(eid(1)) == 4  # each printed attempt contains title and ID
     assert marker not in captured.out + captured.err
     assert inbox._read_seen() == {eid(1)}
+
+
+@pytest.mark.parametrize("command", ["list", "watch"])
+@pytest.mark.parametrize("notify", [True, False])
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "unrecognised", "malformed_tags"])
+def test_every_row_level_tag_refuses_whole_page_before_output(
+    monkeypatch, capsys, command, notify, problem
+):
+    bad = row(2, notify=notify)
+    tags = bad["snapshot"]["tags"]
+    if problem == "missing":
+        tags.remove("level:warn")
+    elif problem == "duplicate":
+        tags.append("level:blocker")
+    elif problem == "unrecognised":
+        tags[tags.index("level:warn")] = "level:unknown"
+    else:
+        tags.append(17)
+    query(monkeypatch, {"entities": [row(1), bad], "total": 2})
+    if command == "watch":
+        monkeypatch.setattr(inbox, "watch", lambda level, interval: inbox.watch_once(level))
+        monkeypatch.setattr(inbox, "_read_seen", lambda: set())
+    assert inbox.main([command]) == 1
+    captured = capsys.readouterr()
+    field = "tags" if problem == "malformed_tags" else "level"
+    assert captured.out == ""
+    assert captured.err == f"alert inbox error: malformed escalation {field}\n"
+
+
+def test_layered_snapshot_updated_at_controls_age_and_sort(monkeypatch, capsys):
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    recent = row(1)
+    recent["created_at"] = (now - timedelta(days=3)).isoformat()
+    recent["snapshot"]["updated_at"] = (now - timedelta(minutes=2)).isoformat()
+    older = row(2)
+    older["created_at"] = (now - timedelta(hours=1)).isoformat()
+    created_only = row(3)
+    created_only["created_at"] = (now - timedelta(minutes=30)).isoformat()
+    invalid_update = row(4)
+    invalid_update["created_at"] = (now - timedelta(minutes=45)).isoformat()
+    invalid_update["snapshot"]["updated_at"] = "broken"
+    query(
+        monkeypatch,
+        {"entities": [older, recent, created_only, invalid_update], "total": 4},
+    )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(inbox, "datetime", Clock)
+    assert inbox.main(["list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert eid(1) in lines[0] and lines[0].endswith("2m")
+    assert eid(3) in lines[1] and lines[1].endswith("30m")
+    assert eid(4) in lines[2] and lines[2].endswith("45m")
+    assert eid(2) in lines[3] and lines[3].endswith("60m")
 
 
 def test_credentials_never_appear_in_output(monkeypatch, capsys):
