@@ -598,9 +598,9 @@ def _transcribe_split_bodies(tmp_path, monkeypatch, bodies):
     monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic-test-only")
     monkeypatch.setenv("ELEVENLABS_STT_MULTICHANNEL_MAX_SECONDS", "1")
     with patch.object(ta, "get_audio_channel_count", return_value=2), patch.object(
-        ta, "get_audio_duration", return_value=2.0
+        ta, "get_audio_duration", return_value=float(len(bodies))
     ), patch.object(
-        ta, "_ffmpeg_split_audio_segments", return_value=([audio, audio], tmp_path / "segments")
+        ta, "_ffmpeg_split_audio_segments", return_value=([audio] * len(bodies), tmp_path / "segments")
     ), patch.object(
         ta, "prepare_elevenlabs_upload_file", side_effect=lambda path, **kwargs: (path, None)
     ), patch.object(ta, "_post_elevenlabs_stt_raw", side_effect=bodies), patch.object(
@@ -630,6 +630,106 @@ def test_split_lone_uncertain_transcript_is_unknown_and_validates(tmp_path, monk
     assert "[Mic]\nfirst second" not in rendered
     assert "transcript missing in segment 1" not in rendered
     ta._validate_transcription_result(result, paired=False)
+
+
+_SEGMENT_STATES = (
+    "both_speak", "system_speaks", "mic_speaks", "both_empty",
+    "mic_missing", "system_missing", "unknown_speaks", "unknown_empty",
+)
+
+
+def _channel_evidence(state, channel):
+    evidence = {
+        "both_speak": ("HAS_SPEECH", "HAS_SPEECH"),
+        "system_speaks": ("HAS_SPEECH", "EMPTY"),
+        "mic_speaks": ("EMPTY", "HAS_SPEECH"),
+        "both_empty": ("EMPTY", "EMPTY"),
+        "mic_missing": ("HAS_SPEECH", "MISSING"),
+        "system_missing": ("MISSING", "HAS_SPEECH"),
+        "unknown_speaks": ("UNKNOWN", "UNKNOWN"),
+        "unknown_empty": ("UNKNOWN", "UNKNOWN"),
+    }
+    return evidence[state][channel]
+
+
+def _state_body(state, number):
+    def transcript(channel, speak):
+        word = f"speech{number}{'system' if channel == 0 else 'mic'}"
+        return {"text": word if speak else "", "language_code": "en", "words": [
+            {"type": "word", "start": 0.1, "end": 0.3, "text": word, "channel_index": channel}
+        ] if speak else []}
+
+    if state.startswith("unknown"):
+        word = f"speech{number}unknown"
+        return {"transcripts": [{"text": word if state == "unknown_speaks" else "",
+                                 "language_code": "en", "words": [
+            {"type": "word", "start": 0.1, "end": 0.3, "text": word}
+        ] if state == "unknown_speaks" else []}]}, [word] if state == "unknown_speaks" else []
+    evidence = [_channel_evidence(state, channel) for channel in (0, 1)]
+    transcripts = [transcript(channel, item == "HAS_SPEECH") for channel, item in enumerate(evidence)
+                   if item != "MISSING"]
+    words = [item["text"] for channel in transcripts for item in channel["words"]]
+    return {"transcripts": transcripts}, words
+
+
+def _expected_channel_lines(states, channel):
+    name = "system" if channel == 0 else "mic"
+    prefix = f"channel {channel} ({name}): "
+    evidence = [_channel_evidence(state, channel) for state in states]
+    lines = {prefix + f"transcript missing in segment {i}"
+             for i, item in enumerate(evidence, 1) if item == "MISSING"}
+    if "UNKNOWN" not in evidence:
+        if all(item == "EMPTY" for item in evidence):
+            lines.add(prefix + "no speech detected")
+        elif "EMPTY" in evidence:
+            lines.update(prefix + f"no speech detected in segment {i}"
+                         for i, item in enumerate(evidence, 1) if item == "EMPTY")
+    return lines
+
+
+def _assert_split_evidence(tmp_path, monkeypatch, states):
+    bodies, word_groups = zip(*(_state_body(state, i) for i, state in enumerate(states, 1)))
+    result = _transcribe_split_bodies(tmp_path, monkeypatch, list(bodies))
+    rendered = result["transcription_text"]
+    status_lines = set(rendered.lower().splitlines())
+    for channel in (0, 1):
+        name = "system" if channel == 0 else "mic"
+        actual = {line for line in status_lines if line.startswith(f"channel {channel} ({name}):")}
+        assert actual == _expected_channel_lines(states, channel)
+    uncertain = [i for i, state in enumerate(states, 1) if state.startswith("unknown")]
+    identity_lines = [line for line in status_lines if "channel identity could not be established" in line]
+    assert len(identity_lines) == (1 if uncertain else 0)
+    if uncertain:
+        assert all(f"{i}" in identity_lines[0] for i in uncertain)
+        assert "silence of the named channels cannot be claimed" in identity_lines[0]
+    if "unknown_speaks" in states:
+        assert "[Unknown channel]" in rendered
+    for word in (word for group in word_groups for word in group):
+        assert rendered.count(word) == 1
+    # The raw-result validator must agree with the rendered split, including
+    # fully empty but identified segments.
+    ta._validate_transcription_result(result, paired=False)
+
+
+@pytest.mark.parametrize("first", _SEGMENT_STATES)
+@pytest.mark.parametrize("second", _SEGMENT_STATES)
+def test_split_channel_evidence_truth_table(tmp_path, monkeypatch, first, second):
+    _assert_split_evidence(tmp_path, monkeypatch, (first, second))
+
+
+def test_split_unknown_segment_does_not_claim_mic_silence(tmp_path, monkeypatch):
+    _assert_split_evidence(tmp_path, monkeypatch,
+                           ("system_speaks", "unknown_speaks", "both_speak"))
+
+
+def test_split_unknown_segment_does_not_claim_system_silence(tmp_path, monkeypatch):
+    _assert_split_evidence(tmp_path, monkeypatch,
+                           ("mic_speaks", "unknown_speaks", "both_speak"))
+
+
+def test_split_unidentified_only_segment_does_not_claim_named_silence(tmp_path, monkeypatch):
+    _assert_split_evidence(tmp_path, monkeypatch,
+                           ("both_empty", "unknown_empty", "both_empty"))
 
 
 def test_split_multichannel_result_reports_empty_side(tmp_path, monkeypatch):

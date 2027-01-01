@@ -848,14 +848,22 @@ def _accepted_multichannel_content(
 
 
 def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
-    """Retain complete channel text when word coverage or timing is partial."""
+    """Retain complete text and report only channel states supported by evidence.
+
+    In each split segment, a named channel is HAS_SPEECH (identified with text
+    or words), EMPTY (identified transcript without speech), MISSING (absent
+    while another transcript has established identity), or UNKNOWN (a lone
+    transcript has no reliable channel identity). Silence is global only when
+    every segment is EMPTY; otherwise silence is scoped to identified empty
+    segments. Missing is reported only for MISSING segments. UNKNOWN prevents
+    silence claims for that channel and gets one segment-numbered disclosure.
+    """
     events: list[dict] = []
     untimed: list[tuple[int | str, str]] = []
     seen: set[int | str] = set()
     has_content: set[int | str] = set()
-    missing_channels: set[int] = set()
-    empty_in_segment: dict[int, list[int]] = {0: [], 1: []}
-    missing_in_segment: list[str] = []
+    evidence: dict[int, list[str]] = {0: [], 1: []}
+    unknown_segments: list[int] = []
     for segment_number, (transcripts, offset) in enumerate(batches, start=1):
         present_in_segment: set[int | str] = set()
         content_in_segment: set[int | str] = set()
@@ -873,36 +881,56 @@ def _render_multichannel_batches(batches: list[tuple[list, float]]) -> str:
                 has_content.add(channel)
                 content_in_segment.add(channel)
         if len(batches) > 1:
-            for channel, name in ((0, "system"), (1, "mic")):
-                if channel not in present_in_segment and _UNKNOWN_CHANNEL not in present_in_segment:
-                    missing_channels.add(channel)
-                    missing_in_segment.append(
-                        f"channel {channel} ({name}): transcript missing in segment {segment_number}"
-                    )
-                elif channel not in content_in_segment:
-                    empty_in_segment[channel].append(segment_number)
+            if _UNKNOWN_CHANNEL in present_in_segment:
+                unknown_segments.append(segment_number)
+            for channel in (0, 1):
+                if _UNKNOWN_CHANNEL in present_in_segment:
+                    state = "UNKNOWN"
+                elif channel not in present_in_segment:
+                    state = "MISSING"
+                elif channel in content_in_segment:
+                    state = "HAS_SPEECH"
+                else:
+                    state = "EMPTY"
+                evidence[channel].append(state)
 
     labels = _channel_labels()
     labels[_UNKNOWN_CHANNEL] = "Unknown channel"
     status = []
-    if _UNKNOWN_CHANNEL in seen:
+    if len(batches) == 1 and _UNKNOWN_CHANNEL in seen:
         status.append(
             "One transcript's channel could not be identified; channels may be swapped or merged"
         )
+    if unknown_segments:
+        numbers = ", ".join(str(number) for number in unknown_segments)
+        status.append(
+            f"Channel identity could not be established in segments {numbers}; "
+            "silence of the named channels cannot be claimed for them"
+        )
     for channel, name in ((0, "system"), (1, "mic")):
-        if channel not in seen and _UNKNOWN_CHANNEL not in seen:
-            status.append(f"channel {channel} ({name}): transcript missing")
-        elif channel in seen and channel not in has_content:
-            if channel in missing_channels:
-                for segment_number in empty_in_segment[channel]:
-                    status.append(
-                        f"channel {channel} ({name}): no speech detected in segment {segment_number}"
-                    )
-            else:
+        if len(batches) == 1:
+            if channel not in seen and _UNKNOWN_CHANNEL not in seen:
+                status.append(f"channel {channel} ({name}): transcript missing")
+            elif channel in seen and channel not in has_content:
                 status.append(f"channel {channel} ({name}): no speech detected")
+            continue
+        states = evidence[channel]
+        for segment_number, state in enumerate(states, start=1):
+            if state == "MISSING":
+                status.append(
+                    f"channel {channel} ({name}): transcript missing in segment {segment_number}"
+                )
+        if "UNKNOWN" not in states:
+            if all(state == "EMPTY" for state in states):
+                status.append(f"channel {channel} ({name}): no speech detected")
+            else:
+                for segment_number, state in enumerate(states, start=1):
+                    if state == "EMPTY":
+                        status.append(
+                            f"channel {channel} ({name}): no speech detected in segment {segment_number}"
+                        )
     if untimed:
         status.append("Some channel text has no or partial word timing; shown after timed dialogue")
-    status.extend(missing_in_segment)
 
     parts = []
     if status:
@@ -3201,9 +3229,21 @@ def _validate_transcription_result(result: object, *, paired: bool) -> None:
                             channel_transcript, channel, 0.0
                         )
                         events.extend(timed)
-                # With no timed evidence in any segment, a fabricated split
-                # result cannot be distinguished from an incomplete one.
-                require(bool(events), "raw_response.segments content")
+                # Empty transcripts are valid no-word evidence. A text-only
+                # split with no timing still cannot establish a
+                # complete result and remains refused.
+                explicitly_empty = all(
+                    segment["transcripts"] and all(
+                        not str(channel_transcript.get("text") or "").strip()
+                        and not any(
+                            isinstance(word, dict) and str(word.get("text") or "").strip()
+                            for word in channel_transcript.get("words") or []
+                        )
+                        for channel_transcript in segment["transcripts"]
+                    )
+                    for segment in raw["segments"]
+                )
+                require(bool(events) or explicitly_empty, "raw_response.segments content")
             else:
                 parsed, _language = _parse_elevenlabs_stt_response_raw(raw, result["language"])
                 require(text(parsed), "raw_response content")
