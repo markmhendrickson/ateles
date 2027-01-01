@@ -90,10 +90,16 @@ def read_task(task_id: str, request: Requester) -> dict[str, Any]:
 
 
 def links(request: Requester, kind: str, **ends: str) -> list[dict[str, Any]]:
+    """All links of this kind at this end. Neotoma holds a link once, so a repeated one may stand in for another that is missing."""
     answer = request("POST", "/list_relationships", {"relationship_type": kind, "limit": 100, **ends})
     rows, total = answer.get("relationships"), answer.get("total")
     if not isinstance(rows, list) or type(total) is not int or total != len(rows):
         raise Refused(f"the {kind} links were not listed in full")
+    wanted = {"relationship_type": kind, **ends}
+    pairs = [(row.get("source_entity_id"), row.get("target_entity_id")) for row in rows
+             if isinstance(row, dict) and all(row.get(key) == value for key, value in wanted.items())]
+    if len(pairs) != len(rows) or not all(isinstance(end, str) and _ID.fullmatch(end) for pair in pairs for end in pair) or len(set(pairs)) != len(pairs):
+        raise Refused(f"the list of {kind} links is damaged")
     return rows
 
 
@@ -117,7 +123,7 @@ def is_about_a_payment(task: dict[str, Any]) -> bool:
 def check_next(new: str, wanted: dict[str, Any], request: Requester) -> None:
     """Refuse a next task that is already there, unless it is open and holds everything that a new one would get."""
     if not _ID.fullmatch(new):
-        raise Refused("what follows this task has no usable id")
+        raise Refused("the search found a task without a usable id")
     fields = read_task(new, request)
     if not isinstance(fields.get("status"), str) or is_terminal(fields["status"]):
         raise Refused(f"{new} follows this task but is not open")
@@ -141,6 +147,8 @@ def find_next(task_id: str, wanted: dict[str, Any], request: Requester) -> str |
                 raise Refused(f"{row.get('entity_id')} has the same title and due date, but no run of this command created it for this task. "
                               "If it is the next one, link it with FOLLOWS")
             found.add(str(row.get("entity_id")))
+        if len(found) != len(rows):
+            raise Refused("the search found the same task twice")
     if len(found) > 1:
         raise Refused("more than one task follows this one: " + ", ".join(sorted(found)))
     for new in found:
@@ -182,6 +190,7 @@ def already_closed(task_id: str, task: dict[str, Any], closed: date, request: Re
     if len(followers) > 1:
         raise Refused(f"{task_id} is already closed, and more than one task follows it: " + ", ".join(followers))
     if followers:
+        read_task(followers[0], request)
         say(f"{task_id} is already closed as {task['status']}, and {followers[0]} follows it. Nothing is left to do.")
         return followers[0]
     if next_due(task.get("recurrence"), day_of(task.get("due_date")), closed) is None:

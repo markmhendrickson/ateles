@@ -143,9 +143,13 @@ def test_when_only_the_last_answer_is_lost_the_next_run_says_that_all_is_done(mo
 @pytest.mark.parametrize("apply", [False, True])
 def test_a_closed_task_is_reported_and_not_changed(status, apply):
     store = Store(status=status)
-    store.links += [("FOLLOWS", PLAN, TASK), ("FOLLOWS", TASK, TASK)]
+    store.tasks[OTHER] = {**store.tasks[TASK], "status": "done"}  # the next one may be closed as well by now
+    store.links += [("FOLLOWS", OTHER, TASK), ("FOLLOWS", TASK, TASK)]
     new, said = run(store, apply=apply)
-    assert new == PLAN and said == f"{TASK} is already closed as {status}, and {PLAN} follows it. Nothing is left to do." and store.writes() == []
+    assert new == OTHER and said == f"{TASK} is already closed as {status}, and {OTHER} follows it. Nothing is left to do." and store.writes() == []
+    store.answers[f"/entities/{OTHER}"] = {}
+    with pytest.raises(command.Refused, match="not read back as a task"):
+        run(store, apply=apply)
     store.links.append(("FOLLOWS", "ent_" + "d" * 24, TASK))
     with pytest.raises(command.Refused, match="more than one task follows it"):
         run(store, apply=apply)
@@ -301,11 +305,35 @@ def test_a_linked_next_task_that_is_missing_or_no_task_is_refused(answer, reason
     assert store.writes() == []
 
 
-@pytest.mark.parametrize("source", ["", "ent_1", TASK + "/../x"])
-def test_a_link_from_something_without_a_usable_id_is_refused(source):
+GOOD = {"relationship_type": "FOLLOWS", "source_entity_id": OTHER, "target_entity_id": TASK}
+
+
+@pytest.mark.parametrize("bad", [
+    GOOD, {**GOOD, "relationship_key": "another"}, None, "private text", {}, {**GOOD, "relationship_type": "PART_OF", "source_entity_id": PLAN}, {**GOOD, "target_entity_id": PLAN},
+    *({**GOOD, "source_entity_id": source} for source in (None, "", "ent_1", 7, [OTHER], PLAN + "/../x", PLAN + "\n", PLAN.upper())),
+])
+def test_a_damaged_or_repeated_link_is_refused(bad):
+    store = with_another(True)
+    store.answers["/list_relationships"] = {"relationships": [GOOD, bad], "total": 2}
+    with pytest.raises(command.Refused, match="list of FOLLOWS links is damaged"):
+        run(store)
+    assert store.writes() == []
+
+
+@pytest.mark.parametrize("target", [None, "", "ent_1", PLAN])
+def test_a_damaged_or_repeated_plan_link_is_not_copied(target):
     store = Store()
-    store.links.append(("FOLLOWS", source, TASK))
-    with pytest.raises(command.Refused, match="no usable id"):
+    store.links.append(("PART_OF", TASK, target))
+    with pytest.raises(command.Refused, match="list of PART_OF links is damaged"):
+        run(store)
+    assert store.writes() == []
+
+
+@pytest.mark.parametrize("ids, reason", [((OTHER, OTHER), "the same task twice"), (("ent_1",), "without a usable id"), ((None,), "without a usable id")])
+def test_a_damaged_search_is_refused(ids, reason):
+    store = with_another(False)
+    store.answers["/entities/query"] = {"entities": [{"entity_id": key, "snapshot": store.tasks[OTHER]} for key in ids], "total": len(ids)}
+    with pytest.raises(command.Refused, match=reason):
         run(store)
     assert store.writes() == []
 
