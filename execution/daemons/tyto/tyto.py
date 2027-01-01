@@ -786,6 +786,11 @@ For each matched calendar event:
   be used; only participants passing the CONTACT-LINK CHECK may be named or linked.
   Never read, copy, or store the calendar event title. If a check cannot be
   confirmed, follow the skill's restrictive branch and use role labels.
+  Treat a completed ineligible stored-attendee check as REJECTED, not UNVERIFIED;
+  use the matched calendar_event_id if the stored event has no retrieved entity id.
+  Paraphrase every derived output without quote marks, including the report,
+  stored fields and reply. Keep the transcript stem only in the watcher's
+  completion marker; use the opaque reference for the report and stored fields.
 
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.

@@ -9,6 +9,7 @@ final process start is stubbed.
 """
 import hashlib
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -173,6 +174,10 @@ def test_default_prompt_defers_person_data_to_skill_checks(rig):
     assert 'CONTACT-LINK CHECK' in instructions
     assert 'Never read, copy, or store the calendar event title' in instructions
     assert 'If a check cannot be' in instructions
+    assert 'completed ineligible stored-attendee check as REJECTED' in instructions
+    assert 'matched calendar_event_id if the stored event has no retrieved entity id' in instructions
+    assert 'Paraphrase every derived output without quote marks' in instructions
+    assert "Keep the transcript stem only in the watcher's" in instructions
     for conflicting_instruction in (
         'Extract title, attendees',
         'Cross-reference attendees with speaker labels',
@@ -214,14 +219,15 @@ def test_analyze_meeting_person_data_fail_closed_contract():
     assert 'do not link it, do not edit or delete it, leave `calendar_event_entity_id` null' in checks
     assert 'eligibility UNVERIFIED' in checks
     assert 'retry the read' in checks
-    calendar_read = ('Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; '
+    calendar_read = ('Calendar read failed: eligibility UNVERIFIED; event id '
+                     '<entity_id if retrieved, otherwise calendar_event_id>; '
                      'retry the read; no attendee or calendar-event data from that match '
                      'is stored or linked by this run; the meeting analysis is stored '
                      'without the calendar link.')
-    ineligible_attendee = ('Calendar event not linked: stored attendee ineligible; '
-                           'eligibility for reuse UNVERIFIED; event id <entity_id>; '
-                           'retry the eligibility check after reviewing the stored attendee '
-                           'record; no attendee or calendar-event data from that match is '
+    ineligible_attendee = ('Calendar event not linked: stored attendee ineligible '
+                           '(check completed); event id <calendar_event_id or entity_id>; '
+                           'review the stored attendee record; no attendee or calendar-event '
+                           'data from that match is '
                            'stored or linked by this run; the meeting analysis is stored '
                            'without the calendar link.')
     contact_unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
@@ -238,13 +244,12 @@ def test_analyze_meeting_person_data_fail_closed_contract():
                                   'calendar search; no attendee or calendar-event data from '
                                   'that lookup is stored or linked by this run; the meeting '
                                   'analysis is stored without a calendar link.')
-    for sentence in (calendar_read, ineligible_attendee, contact_unverified):
-        assert sentence in checks
-        assert sentence in report
-        assert sentence in reply
-    for sentence in (attendee_unverified, calendar_lookup_unverified):
-        assert sentence in report
-        assert sentence in reply
+    for sentence in (calendar_read, ineligible_attendee, contact_unverified,
+                     attendee_unverified, calendar_lookup_unverified):
+        for section in (checks, report, reply):
+            assert sentence in section
+    assert 'eligibility for reuse UNVERIFIED' not in skill
+    assert 'stored attendee ineligible (check completed)' in checks
     assert 'stored attendee data predates the checks' not in skill
     for reason in ('no recorded relationship', 'objection on record',
                    'missing identifier', 'check could not complete'):
@@ -259,7 +264,7 @@ def test_analyze_meeting_derived_output_contract():
     report = skill.split('Template:', 1)[1].split('## Step 7:', 1)[0]
     store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
     assert 'The calendar event\'s title is never read, copied or stored' in skill
-    assert 'NO verbatim quotes' in skill
+    assert 'no verbatim transcript text appears in derived output' in skill
     assert 'matched @ <start_time>' in report
     assert 'calendar title' not in report.lower()
     assert 'calendar_event_entity_id' in store
@@ -274,6 +279,42 @@ def test_analyze_meeting_derived_output_contract():
     assert '`backed_by` (paraphrase — private)' in store
     assert '`quote`' not in store
     assert '`calendar_title`' not in store
+    checks = skill.split('**Free text.**', 1)[1].split('**Raw-source exception.**', 1)[0]
+    reply = skill.split('## Step 11: Surface to the user', 1)[1]
+    for section in (checks, report, store, reply):
+        assert 'All derived text is paraphrased without quote marks' in section
+        assert 'attributed by role label unless the participant is linked' in section
+    assert 'short quotes of LINKED participants' not in skill
+    assert 'direct quotes recorded privately' not in skill
+
+
+def test_analyze_meeting_report_and_watcher_marker_provenance():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    provenance = skill.split('**Opaque provenance.**', 1)[1].split('## Step 1:', 1)[0]
+    step_6 = skill.split('## Step 6: Write the report', 1)[1].split('## Step 7:', 1)[0]
+    promise = ('The report file and every stored field use opaque <YYYY-MM-DD>_<ref12> '
+               'provenance; only the watcher completion marker keeps the transcript file '
+               'stem as supplied, and that stem is never copied into the report, a stored '
+               'field or the reply.')
+    for section in (provenance, step_6):
+        assert promise in section
+    stem = 'Speaker Example - Private Meeting'
+    ref12 = hashlib.sha256(b'fixture transcript').hexdigest()[:12]
+    report_template = re.search(r'Output location, for every source type: `([^`]+)`', step_6).group(1)
+    marker_template = re.search(r'completion marker at `([^`]+)`', step_6).group(1)
+    report_path = report_template.replace('<YYYY-MM-DD>', '2026-12-20').replace('<ref12>', ref12)
+    marker_path = marker_template.replace('<transcript_dir>', '/recordings').replace(
+        '<transcript_stem>', stem
+    )
+    assert report_path == f'data/imports/audio/2026-12-20_{ref12}_meeting_analysis.md'
+    assert marker_path == f'/recordings/{stem}_meeting_analysis.md'
+    assert stem not in report_path
+    assert stem in marker_path
+    assert step_6.count('<transcript_stem>') == 1
+    assert 'Its only content is `Analysis written: <ref12>`' in step_6
+    assert stem not in f'Analysis written: {ref12}'
+    assert 'report paths and stored keys use the opaque provenance reference' in skill
+    assert 'The watcher completion marker alone keeps the supplied transcript stem' in skill
 
 
 def test_analyze_meeting_identity_uses_transcript_text_in_every_source_mode():
