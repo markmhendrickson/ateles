@@ -96,7 +96,7 @@ def _record(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
         raise MalformedRecord("invalid escalation id")
     entity_id = ids[0]
     if any(value != entity_id for value in ids):
-        raise MalformedRecord("mismatched escalation id")
+        raise MalformedRecord("conflicting entity_id across record layers")
     id_presence = ["entity_id" in layer or "id" in layer for layer in layers]
     if 1 < sum(id_presence) < len(layers):
         raise MalformedRecord("missing escalation id")
