@@ -763,7 +763,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -2802,12 +2801,44 @@ _STARTUP_RECEIPT_AUDIT_LOST = (
     "audit line was not written (%s). Check that the receipt and the audit file agree.")
 
 
-async def settle_orphaned_fly_startup() -> dict[str, int]:
+def _record_dropped_fly_task(task_id: str, marker: str, reason: str) -> bool:
+    """Leave a dated task note and block a stranded executing task, with read-back."""
+    try:
+        fresh = fetch_task_snapshot(task_id)
+        if not isinstance(fresh, dict):
+            return False
+        status = normalize_status(fresh.get("status"))
+        if status == TaskStatus.BLOCKED.value:
+            return marker in (fresh.get("notes") or "")
+        if status not in {state.value for state in TaskStatus}:
+            return False
+        if status != TaskStatus.EXECUTING.value:
+            return True  # another worker has already moved this task
+        previous = fresh.get("notes")
+        if previous is None:
+            previous = ""
+        if not isinstance(previous, str):
+            return False
+        line = (f"Fly build interrupted by dispatcher restart ({marker}): {reason}. "
+                "No automatic retry was started; inspect the receipt and branch before refiling.")
+        dated = datetime.now(timezone.utc).isoformat(timespec="seconds") + ": " + line
+        notes = previous if marker in previous else previous + ("\n" if previous else "") + dated
+        outcome = _conditional_recovery_write(
+            task_id, TaskStatus.EXECUTING.value,
+            [("notes", notes), ("blocked_reason", line),
+             ("status", TaskStatus.BLOCKED.value)],
+            f"startup-dropped-{marker}", evidence=_recovery_evidence(fresh))
+        return bool(outcome)
+    except Exception:  # noqa: BLE001 — task read/write failure must reach the alert
+        log.exception("[%s] Fly startup task %s could not be recorded", DAEMON_NAME, task_id)
+        return False
+
+
+async def settle_orphaned_fly_startup(notifier: Notifier | None = None) -> dict[str, int]:
     """Settle only a Fly launch receipt whose pre-start owner or launch is no longer live.
 
     This runs once before the dispatcher accepts events, including in cloud-only
-    mode. It never dispatches, starts a local process, removes a receipt or writes
-    a task: a task left executing by a dead owner is not settled here.
+    mode. Dead queued work is blocked for operator reconciliation, not retried.
     """
     import fly_delivery_receipt
 
@@ -2895,6 +2926,75 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
         except Exception as exc:  # noqa: BLE001 — uncertain writes stay visible for inspection
             log.error("[%s] Fly startup settlement: receipt %s uncertain (%s)",
                       DAEMON_NAME, key, type(exc).__name__)
+    # Include receipts settled on a previous startup whose task write was lost
+    # to a crash. A receipt without the startup marker is another run's result.
+    try:
+        current = await asyncio.to_thread(ledger.snapshot)
+    except Exception as exc:  # noqa: BLE001 — alert an unknown cleanup outcome
+        log.error("[%s] Fly startup queue cleanup unknown (%s)",
+                  DAEMON_NAME, type(exc).__name__)
+        current = doc
+        cleanup_unknown = True
+    else:
+        cleanup_unknown = False
+    dead_waiters = [(run_id, row) for run_id, row in current.get("queue_waiters", {}).items()
+                    if fly_runner.owner_provably_dead(current["owners"].get(row["owner"]))]
+    affected: dict[str, tuple[str, str]] = {}
+    for key, entry in current.get("deliveries", {}).items():
+        if (entry.get("status") == "not_delivered" and "orphaned_at" in entry
+                and _exact_text(entry.get("task_id")) and entry.get("run_id") == ""
+                and entry.get("commit") in (None, "")):
+            affected[entry["task_id"]] = (
+                key, "startup receipt says not_delivered and push not started; "
+                "the remote branch state was not independently verified")
+    for run_id, row in dead_waiters:
+        if row.get("review", False):
+            continue
+        task_id = row["task_id"]
+        receipts = [(key, entry) for key, entry in current.get("deliveries", {}).items()
+                    if entry.get("task_id") == task_id]
+        if (run_id in current.get("in_flight", {})
+                or any(entry.get("status") in {"opened", "updated", "pr_failed"}
+                       or entry.get("run_id") not in (None, "")
+                       or entry.get("commit") not in (None, "")
+                       for _, entry in receipts)
+                or (machines_known and machines is not None
+                    and any(run_id in (machine.get("run_id"), machine.get("job_run_id"))
+                            for machine in machines.get("machines", [])))):
+            continue
+        if task_id not in affected:
+            affected[task_id] = (
+                run_id, "the former dispatcher owned a queued waiter; delivery evidence "
+                "is incomplete and the remote branch state is unknown")
+    failed = []
+    for task_id, (marker, reason) in affected.items():
+        if not await asyncio.to_thread(_record_dropped_fly_task, task_id, marker, reason):
+            failed.append(task_id)
+    try:
+        # A waiter-only task must be recorded before its last durable queue
+        # evidence is removed. Keep failed writes for a later startup retry.
+        await asyncio.to_thread(ledger.remove_dead_waiters,
+                                expected=dict(dead_waiters),
+                                keep_tasks=frozenset(failed))
+    except Exception as exc:  # noqa: BLE001 — read-back or write is uncertain
+        log.error("[%s] Fly startup queue cleanup unknown (%s)",
+                  DAEMON_NAME, type(exc).__name__)
+        cleanup_unknown = True
+    if notifier is not None and (affected or cleanup_unknown):
+        tasks = ", ".join(sorted(affected)) or "unknown"
+        message = (f"Fly dispatcher restart affected {len(affected)} queued build task(s): "
+                   f"{tasks}. Tasks were blocked for reconciliation; "
+                   "no queued build was automatically resumed.")
+        if failed or cleanup_unknown:
+            message += (f" Task updates unconfirmed: {', '.join(sorted(failed)) or 'none'}; "
+                        f"ledger cleanup unknown: {cleanup_unknown}.")
+        try:
+            sent = notifier.send(message, priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                                 dedupe_key=f"fly-startup-dropped:{started_at}", retryable=True)
+            if not sent:
+                log.error("[%s] Fly startup alert was not accepted", DAEMON_NAME)
+        except Exception:  # noqa: BLE001 — startup must still report locally
+            log.exception("[%s] Fly startup alert could not be sent", DAEMON_NAME)
     log.info("[%s] Fly startup settlement: receipts=%d", DAEMON_NAME, counts["receipts"])
     return counts
 # [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
@@ -8739,7 +8839,7 @@ async def main() -> None:
 
     # One bounded settlement before the event loop accepts new work. This is
     # read/write housekeeping, so it also runs when catch-up is off.
-    await settle_orphaned_fly_startup()
+    await settle_orphaned_fly_startup(notifier)
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),

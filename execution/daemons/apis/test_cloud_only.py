@@ -1029,6 +1029,10 @@ def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
                 raise fly_runner.FlyLedgerError("unreadable ledger")
             return {"owners": {}, "queue_waiters": {}}
 
+        def remove_dead_waiters(self, *, expected, keep_tasks):
+            assert expected == {} and keep_tasks == frozenset()
+            return []
+
     async def empty_machines(_):
         return {"complete": True, "machines": []}
 

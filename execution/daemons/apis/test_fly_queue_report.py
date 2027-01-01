@@ -138,7 +138,7 @@ def test_unreadable_ledger_blocks_all_task_notes(monkeypatch):
     assert len(notices.messages) == 1 and "unknown" in notices.messages[0]
 
 
-def test_startup_settles_an_empty_launching_receipt_and_leaves_the_task_and_waiter(
+def test_startup_settles_an_empty_launching_receipt_and_records_task_and_clears_waiter(
     monkeypatch, tmp_path
 ):
     ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
@@ -154,13 +154,105 @@ def test_startup_settles_an_empty_launching_receipt_and_leaves_the_task_and_wait
     monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
     monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
     _task_writes(monkeypatch, state)
-    counts = asyncio.run(apis.settle_orphaned_fly_startup())
+    notices = Notices()
+    counts = asyncio.run(apis.settle_orphaned_fly_startup(notices))
     assert counts == {"receipts": 1}
-    # the task is not written and the dead owner's waiter is not removed here
-    assert state["status"] == "executing" and state["notes"] == ""
-    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert state["status"] == "blocked"
+    assert "not_delivered and push not started" in state["notes"]
+    assert "remote branch state was not independently verified" in state["blocked_reason"]
+    assert RUN not in ledger.snapshot()["queue_waiters"]
+    assert len(notices.messages) == 1 and TASK in notices.messages[0]
     assert ledger.delivery_receipts()[key]["status"] == "not_delivered"
     assert "settle_delivery_receipt" in (tmp_path / "ledger.json.audit.jsonl").read_text()
+
+
+def test_startup_reports_two_dropped_builds_once_and_leaves_delivered_task_alone(
+    monkeypatch, tmp_path
+):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    tasks = {TASK: {"status": "executing", "notes": "", "version": 1},
+             "ent_second": {"status": "executing", "notes": "", "version": 1},
+             "ent_delivered": {"status": "executing", "notes": "", "version": 1},
+             "ent_changed": {"status": "executing", "notes": "", "version": 1}}
+    for index, task_id in enumerate(tasks):
+        run_id = f"fly-{index + 1:016x}"
+        ledger.queue_enter(run_id, "codex", task_id, "old", 1)
+        key = "owner/repo#task:" + task_id
+        entry = {"status": "launching", "run_id": "", "commit": "",
+                 "task_id": task_id, "recorded_at": 1, "branch": "branch", "token": task_id}
+        if task_id == "ent_delivered":
+            entry.update(status="opened", run_id=run_id, commit="a" * 40)
+        elif task_id == "ent_changed":
+            entry["commit"] = "b" * 40
+        assert ledger.reserve_delivery(key, entry)
+    _record_owner(ledger, stale=True)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    monkeypatch.setattr(apis, "fetch_task_snapshot", lambda task_id: dict(tasks[task_id]))
+    monkeypatch.setattr(apis, "fetch_task_snapshot_and_version",
+                        lambda task_id: (dict(tasks[task_id]), str(tasks[task_id]["version"])))
+
+    def write(task_id, field, value, *, expected_version, **_kw):
+        state = tasks[task_id]
+        assert expected_version == str(state["version"])
+        state[field] = value
+        state["version"] += 1
+        return SimpleNamespace(ok=True, version=str(state["version"]))
+
+    monkeypatch.setattr(apis, "set_task_field_if_version", write)
+    notices = Notices()
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices)) == {"receipts": 2}
+    assert all(tasks[task_id]["status"] == "blocked" for task_id in (TASK, "ent_second"))
+    assert tasks["ent_delivered"]["status"] == "executing"
+    assert tasks["ent_changed"]["status"] == "executing"
+    assert ledger.snapshot()["queue_waiters"] == {}
+    assert len(notices.messages) == 1
+    assert "2 queued build task(s)" in notices.messages[0]
+    assert TASK in notices.messages[0] and "ent_second" in notices.messages[0]
+    assert "ent_delivered" not in notices.messages[0]
+
+
+def test_startup_keeps_waiter_for_retry_when_task_write_fails(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    monkeypatch.setattr(apis.fly_machine_status, "_check_envelope", lambda _: None)
+    _task_writes(monkeypatch, state)
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *args, **kwargs: SimpleNamespace(ok=False))
+    notices = Notices()
+
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices)) == {"receipts": 0}
+    assert state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert len(notices.messages) == 1
+    assert "Task updates unconfirmed: " + TASK in notices.messages[0]
+
+
+def test_startup_does_not_block_task_with_live_machine_run(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_runner, "owner_provably_dead", lambda _: True)
+
+    async def active_machines(_):
+        return _machine_status(run_id=RUN)
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", active_machines)
+    _task_writes(monkeypatch, state)
+    notices = Notices()
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices)) == {"receipts": 0}
+    assert state["status"] == "executing" and state["notes"] == ""
+    assert RUN not in ledger.snapshot()["queue_waiters"]
+    assert notices.messages == []
 
 
 def test_startup_receipt_ledger_write_failure_keeps_launching_receipt_and_logs_uncertain(
@@ -293,6 +385,8 @@ def test_startup_leaves_launched_receipt_with_dead_waiter(monkeypatch, tmp_path)
     _task_writes(monkeypatch, state)
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 0}
     assert ledger.delivery_receipts()[key]["status"] == "launching"
+    assert state["status"] == "executing"
+    assert RUN not in ledger.snapshot()["queue_waiters"]
 
 
 @pytest.mark.parametrize("machine_answer", ["raises", "incomplete"])
@@ -313,8 +407,9 @@ def test_startup_leaves_dead_waiter_when_machine_read_fails_or_is_incomplete(
     monkeypatch.setattr(apis.fly_machine_status, "collect", machine_read)
     _task_writes(monkeypatch, state)
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 0}
-    assert state["status"] == "executing"
-    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert state["status"] == "blocked"
+    assert "evidence is incomplete" in state["notes"]
+    assert RUN not in ledger.snapshot()["queue_waiters"]
 
 
 @pytest.mark.parametrize("owner_dead", [False, None])
@@ -461,7 +556,7 @@ def test_present_empty_waiter_document_settles_after_absent_one_refuses(
     _task_writes(monkeypatch, state)
 
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 1}
-    assert state["status"] == "executing"
+    assert state["status"] == "blocked"
     assert ledger.delivery_receipts()[key]["status"] == "not_delivered"
 
 
@@ -478,7 +573,7 @@ def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(apis, "dispatch_task", lambda *a, **k: pytest.fail("dispatch started"))
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 1}
     source = Path(apis.__file__).read_text()
-    assert "await settle_orphaned_fly_startup()" in source
+    assert "await settle_orphaned_fly_startup(notifier)" in source
 
 
 def test_settled_runless_correction_can_be_superseded_against_same_head(monkeypatch, tmp_path):

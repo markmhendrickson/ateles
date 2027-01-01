@@ -1569,6 +1569,31 @@ class FlyLedger:
                 if run_id in self._snapshot(self._clock()).queue_waiters:
                     raise FlyLedgerError("queue removal did not read back")
 
+    def remove_dead_waiters(self, *, expected: dict[str, dict] | None = None,
+                            keep_tasks: frozenset[str] = frozenset()
+                            ) -> list[tuple[str, dict]]:
+        """Remove only waiters whose recorded process is provably dead.
+
+        Decide and write under one lock so a concurrent owner update cannot
+        turn a stale startup snapshot into a removal of a live waiter.
+        """
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            dead = [(run_id, row) for run_id, row in snap.queue_waiters.items()
+                    if expected is None or expected.get(run_id) == row
+                    if row["task_id"] not in keep_tasks
+                    if owner_provably_dead(snap.owners.get(row["owner"]))]
+            if not dead:
+                return []
+            doc = snap.document()
+            for run_id, _ in dead:
+                del doc["queue_waiters"][run_id]
+            self._save(doc)
+            remaining = self._snapshot(self._clock()).queue_waiters
+            if any(run_id in remaining for run_id, _ in dead):
+                raise FlyLedgerError("dead queue waiters did not read back as removed")
+            return dead
+
     def queue_snapshot(self, provider: str, now: float) -> tuple[list[dict], float | None]:
         """Active waiters and mean of the last five completed runs."""
         with self._locked():
