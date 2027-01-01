@@ -4781,7 +4781,7 @@ class FlyExecutor:
     def _refuse_login_read_deadline(self, machine_id: str, job: FlyJob) -> None:
         raise FlyLoginReadDeadline(
             f"{job.provider} run deadline expired while checking machine {machine_id}; "
-            "nothing was launched",
+            f"nothing was launched; {self._refile_action(job, machine_id)}",
             _render_wall(self._clock() + 300),
         )
 

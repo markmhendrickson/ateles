@@ -3342,6 +3342,7 @@ def test_login_read_outcome(fly_env, monkeypatch, outcome, expected_reads, waits
     clock = Clock(start=1_800_000_000.0)
     fake = _codex_fake(monkeypatch)
     executor, _, _ = make_executor(fake, record={"exit_code": 0}, clock=clock)
+    job = _codex_job()
     get = executor.client.get
     reads = []
     slept = []
@@ -3373,12 +3374,15 @@ def test_login_read_outcome(fly_env, monkeypatch, outcome, expected_reads, waits
         executor._reconcile_login = reconcile
 
     if launched:
-        assert asyncio.run(executor.run(_codex_job()))[0] == 0
+        assert asyncio.run(executor.run(job))[0] == 0
     else:
         expected_type = (fly_runner.FlyLaunchError if outcome in
                          ("permanent", "transient_then_permanent") else fly_runner.FlyRefusal)
         with pytest.raises(expected_type) as exc:
-            asyncio.run(executor.run(_codex_job()))
+            asyncio.run(executor.run(job))
+        if outcome in ("late_ok", "deadline_first", "deadline_between"):
+            message += ("; the task never launched and is not retried automatically: "
+                        f"refile it (run {job.run_id}, machine m-codex)")
         assert str(exc.value) == message
         assert "sharing a volume" not in str(exc.value)
         if expected_type is fly_runner.FlyRefusal:
@@ -3504,10 +3508,13 @@ def test_login_read_backoff_never_reads_past_deadline(fly_env, monkeypatch, rema
 
     executor.client.get = read
     executor._sleep = sleep
+    job = _codex_job()
     with pytest.raises(fly_runner.FlyRefusal) as exc:
-        asyncio.run(executor._read_login_machine("m-codex", _codex_job(), deadline))
+        asyncio.run(executor._read_login_machine("m-codex", job, deadline))
     assert str(exc.value) == ("codex run deadline expired while checking machine "
-                              "m-codex; nothing was launched")
+                              "m-codex; nothing was launched; "
+                              "the task never launched and is not retried automatically: "
+                              f"refile it (run {job.run_id}, machine m-codex)")
     assert len(reads) == expected_reads and all(at < deadline for _, at in reads)
     assert waits == expected_waits
     assert not fake.calls("POST", "/start")
@@ -3541,13 +3548,16 @@ def test_pending_login_read_is_cancelled_at_deadline(fly_env, monkeypatch):
 
     executor.client.get = pending
     monkeypatch.setattr(fly_runner.asyncio, "wait_for", at_deadline)
+    job = _codex_job()
     try:
         with pytest.raises(fly_runner.FlyRefusal) as exc:
-            asyncio.run(executor._read_login_machine("m-codex", _codex_job(), clock.now + 2))
+            asyncio.run(executor._read_login_machine("m-codex", job, clock.now + 2))
     finally:
         monkeypatch.setattr(fly_runner.asyncio, "wait_for", real_wait_for)
     assert str(exc.value) == ("codex run deadline expired while checking machine "
-                              "m-codex; nothing was launched")
+                              "m-codex; nothing was launched; "
+                              "the task never launched and is not retried automatically: "
+                              f"refile it (run {job.run_id}, machine m-codex)")
     assert reads == cancelled == ["m-codex"]
     assert not fake.calls("POST", "/start")
 
@@ -8396,10 +8406,9 @@ def _past_deadline_refusal(executor, job, fake, claims, *, sent: int,
         asyncio.run(executor.run(job))
     assert exc.value.cooled_until
     if read_deadline:
-        assert str(exc.value) == ("claude run deadline expired while checking machine "
-                                  "m-claude; nothing was launched")
-    else:
-        _assert_names_refile(str(exc.value), job)
+        assert str(exc.value).startswith(
+            "claude run deadline expired while checking machine m-claude; nothing was launched")
+    _assert_names_refile(str(exc.value), job)
     assert len(claims) == sent
     assert not fake.calls("POST", "/start")
     assert not fly_runner._has_job_config(fake.machines["m-claude"]["config"])
