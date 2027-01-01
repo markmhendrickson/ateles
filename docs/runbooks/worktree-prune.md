@@ -68,7 +68,8 @@ The pieces are also available separately for ad-hoc use: `--require-merged`, `--
 Three things keep a worktree out of every tier (removal, cache deletion):
 
 - a path in `<state dir>/never_touch.txt`, one absolute or `~`-relative path per line. The first run copies
-  the generic `execution/scripts/worktree_prune_keep.txt` into the state directory and writes a seed marker.
+  the generic `execution/scripts/worktree_prune_keep.txt` into the state directory and writes a seed marker,
+  then stops cleanup so the private list can be reviewed before the next run.
   Add this host's paths to the private copy by hand. Later runs never recreate a missing private copy:
   a missing, unreadable or malformed list stops both removal and cache deletion and reports
   `keep list missing or unreadable: nothing was removed`. `ATELES_WORKTREE_PRUNE_NEVER_TOUCH` and
@@ -112,6 +113,8 @@ level so the sink's minimum-level filter includes it. `runs.jsonl` and `alerts.j
 record was stored and read back, stored without read-back, the sink was off, or storage failed. A delivery
 failure does not conceal or undo cleanup; the run summary prints a warning. A run with no changes stores
 no change notice.
+Keep-list configuration failures use the separate `worktree-keep-list-error` kind, recorded at most once
+per cause per day in `alerts.jsonl`; they never produce a `worktree-changes` notice.
 
 ## The tiers
 
@@ -336,7 +339,8 @@ uses the daemon convention for the interpreter, `{{CHECKOUT}}/.venv/bin/python3`
 as `docs/daemon_rc_autodeploy.md` prescribes), not `/usr/bin/python3`. It runs at 08:30
 local time, and a Mac that is asleep then runs it on wake. The local alert journal records each
 free-space attempt and its delivery result. The change notice uses only the Neotoma sink and requires
-`ATELES_NOTIFY_NEOTOMA_SINK=on` in the scheduled job's environment.
+`ATELES_NOTIFY_NEOTOMA_SINK=on` in the scheduled job's environment. The checked-in template sets this
+value; the sink still reports an undelivered attempt if its existing connection settings are unavailable.
 
 ```
 CHECKOUT=/path/to/a/clean/ateles/checkout

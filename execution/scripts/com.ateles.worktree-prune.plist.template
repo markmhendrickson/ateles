@@ -60,6 +60,8 @@
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key>
     <string>{{HOME}}</string>
+    <key>ATELES_NOTIFY_NEOTOMA_SINK</key>
+    <string>on</string>
   </dict>
 
   <key>StandardOutPath</key>

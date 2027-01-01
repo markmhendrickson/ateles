@@ -20,6 +20,7 @@ import inspect
 import io
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -106,6 +107,8 @@ def repo(tmp_path, monkeypatch):
     saved_daily = dict(wp.DAILY)
     monkeypatch.setenv("HOME", str(home))
     wp.configure(env={}, cli={})
+    os.makedirs(wp.BASE, exist_ok=True)
+    Path(wp.BASE, wp.KEEP_FILE_NAME).write_text(Path(wp.DEFAULT_KEEP_FILE).read_text())
     wp.GIT_ENV = dict(wp.GIT_ENV, **GIT_IDENTITY)
     wp.STATS.calls = wp.STATS.errors = 0
     wp.STATS.aborted = False
@@ -965,9 +968,17 @@ def test_a_device_change_appearing_after_planning_is_refused_at_delete_time(
     assert os.path.isfile(nested + "/index.js")
 
 
-def run_main(repo, *args):
+def run_main(repo, *args, seed_keep=True):
     """Run the CLI end to end against the temp HOME; return (exit code, last runs.jsonl line)."""
     state = repo.home + "/state"
+    if seed_keep:
+        os.makedirs(state, exist_ok=True)
+        path = state + "/" + wp.KEEP_FILE_NAME
+        marker = state + "/" + wp.KEEP_SEEDED_NAME
+        if not os.path.lexists(path) and not os.path.lexists(marker):
+            Path(path).write_text(Path(wp.DEFAULT_KEEP_FILE).read_text())
+        if not os.path.lexists(marker):
+            Path(marker).write_text("seeded\n")
     code = wp.main(
         [
             "--state-dir",
@@ -1523,6 +1534,22 @@ def test_daily_detached_finished_pr_head_needs_exact_pr_evidence(repo, monkeypat
     assert entry["status"] == "ELIGIBLE" and entry["pushed_via"] == "merged-PR-head"
 
 
+def test_daily_apply_removes_exact_finished_pr_head_and_strips_idle_cache(repo, monkeypatch):
+    finished = repo.add_wt("finished-pr-apply")
+    cache = repo.add_wt("cache-apply", old=30)
+    head = sh("git", "rev-parse", "HEAD", cwd=finished)
+    sh("git", "checkout", "-q", "--detach", cwd=finished)
+    age(finished)
+    monkeypatch.setattr(
+        wp, "merged_heads",
+        lambda main, branch: {head} if branch == "b-finished-pr-apply" else set(),
+    )
+    code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "72")
+    assert code == 0 and summ["removed"] == 1 and not os.path.exists(finished)
+    assert summ["stripped_worktrees"] == 1
+    assert os.path.isdir(cache) and not os.path.exists(cache + "/node_modules")
+
+
 def test_daily_keep_file_protects_both_tiers_and_lists_the_worktree(repo):
     w = repo.add_wt("scan")
     locked = repo.add_wt("locked-full")
@@ -1539,14 +1566,86 @@ def test_daily_keep_file_protects_both_tiers_and_lists_the_worktree(repo):
 
 
 def test_daily_seeds_an_editable_private_keep_file_once(repo):
-    code, summ = run_main(repo, "--daily", "--dry-run")
+    code, summ = run_main(repo, "--daily", "--dry-run", seed_keep=False)
     path = repo.home + "/state/never_touch.txt"
-    assert code == 0 and os.path.isfile(path) and _mode(path) == 0o600
+    assert code == 0 and summ["status"] == "keep-list-initialized"
+    assert os.path.isfile(path) and _mode(path) == 0o600
     assert open(path).read() == Path(wp.DEFAULT_KEEP_FILE).read_text()
     assert open(repo.home + "/state/" + wp.KEEP_SEEDED_NAME).read() == "seeded\n"
     open(path, "w").write(wp.KEEP_HEADER + "\n# operator edit\n")
     run_main(repo, "--daily", "--dry-run")
     assert open(path).read() == wp.KEEP_HEADER + "\n# operator edit\n"
+
+
+def test_daily_first_apply_seeds_and_stops_before_both_tiers(repo):
+    removable = repo.add_wt("first-run-removable")
+    strippable = repo.add_wt("first-run-strip", old=30)
+    code, summ = run_main(repo, "--daily", "--apply", seed_keep=False)
+    assert code == 0 and summ["status"] == "keep-list-initialized"
+    assert summ["reason"] == "initialised; review the list; cleanup starts next run"
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isdir(removable)
+    assert os.path.isfile(strippable + "/node_modules/pkg/index.js")
+    assert summ["change_notice"]["lines"] == 0
+    assert not Path(repo.home, "state", "alerts.jsonl").exists()
+
+
+def test_scheduled_prune_enables_neotoma_sink():
+    template = Path(wp.__file__).with_name(
+        "com.ateles.worktree-prune.plist.template"
+    ).read_text()
+    installed = template.replace("{{HOME}}", "/Users/example").replace(
+        "{{CHECKOUT}}", "/opt/example/ateles"
+    )
+    job = plistlib.loads(installed.encode())
+    assert job["EnvironmentVariables"]["ATELES_NOTIFY_NEOTOMA_SINK"] == "on"
+
+
+def test_private_keep_list_vanishes_before_action_and_refuses_removal(repo, monkeypatch):
+    w = repo.add_wt("vanishing-keep")
+    state = Path(repo.home, "state")
+    state.mkdir()
+    keep = state / wp.KEEP_FILE_NAME
+    keep.write_text(wp.KEEP_HEADER + "\n")
+    original_analyze = wp.analyze
+
+    def analyze_then_remove_list(entry, full):
+        result = original_analyze(entry, full)
+        if entry["wt"] == w and result["status"] == "ELIGIBLE":
+            keep.unlink()
+        return result
+
+    monkeypatch.setattr(wp, "analyze", analyze_then_remove_list)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+    assert "keep list action refused" in "\n".join(
+        p.read_text() for p in (state / "logs").glob("*.log")
+    )
+
+
+def test_seed_marker_with_missing_keep_list_stops_cleanup(repo):
+    w = repo.add_wt("missing-after-seed")
+    state = Path(repo.home, "state")
+    state.mkdir()
+    (state / wp.KEEP_SEEDED_NAME).write_text("seeded\n")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 2 and summ["status"] == "keep-list-error"
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
+
+
+def test_bad_notice_journal_refuses_duplicate_error_delivery(repo):
+    w = repo.add_wt("bad-notice-journal")
+    state = Path(repo.home, "state")
+    state.mkdir()
+    (state / wp.KEEP_SEEDED_NAME).write_text("seeded\n")
+    (state / "alerts.jsonl").write_text("malformed row\n")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 2 and summ["keep_list_notice"]["state"] == "failed"
+    assert summ["change_notice"]["lines"] == 0
+    assert (state / "alerts.jsonl").read_text() == "malformed row\n"
+    assert os.path.isfile(w + "/node_modules/pkg/index.js")
 
 
 def test_daily_adopts_existing_legacy_keep_file_without_overwriting(repo):
@@ -1564,7 +1663,7 @@ def test_daily_adopts_existing_legacy_keep_file_without_overwriting(repo):
 
 
 @pytest.mark.parametrize("damage", ["missing", "unreadable", "malformed"])
-def test_daily_damaged_private_keep_list_stops_both_tiers(repo, monkeypatch, damage):
+def test_daily_damaged_private_keep_list_stops_both_tiers(repo, monkeypatch, capsys, damage):
     w = repo.add_wt("protected")
     run_main(repo, "--daily", "--dry-run")
     path = repo.home + "/state/never_touch.txt"
@@ -1586,8 +1685,19 @@ def test_daily_damaged_private_keep_list_stops_both_tiers(repo, monkeypatch, dam
     code, summ = run_main(repo, "--daily", "--apply")
     assert code == 2 and summ["status"] == "keep-list-error"
     assert summ["reason"] == "keep list missing or unreadable: nothing was removed"
+    assert summ["reason"] in capsys.readouterr().err
     assert summ["removed"] == summ["stripped_worktrees"] == 0
-    assert summ["change_notice"]["lines"] == 1
+    assert summ["change_notice"]["lines"] == 0
+    assert summ["keep_list_notice"]["lines"] == 1
+    records = [
+        json.loads(line)
+        for line in Path(repo.home, "state", "alerts.jsonl").read_text().splitlines()
+    ]
+    assert len(records) == 1 and records[0]["kind"] == "worktree-keep-list-error"
+    assert not any(record["kind"] == "worktree-changes" for record in records)
+    again_code, again = run_main(repo, "--daily", "--apply")
+    assert again_code == 2 and again["keep_list_notice"]["state"] == "already-recorded"
+    assert len(Path(repo.home, "state", "alerts.jsonl").read_text().splitlines()) == 1
     assert os.path.isfile(w + "/node_modules/pkg/index.js")
     if damage == "missing":
         assert not os.path.lexists(path)

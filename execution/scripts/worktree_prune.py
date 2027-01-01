@@ -232,6 +232,10 @@ class KeepListError(ConfigError):
     """The private keep list cannot be trusted; no cleanup tier may run."""
 
 
+class KeepListInitialized(KeepListError):
+    """The first private list needs operator review before cleanup."""
+
+
 def _path_list(value, label):
     """os.pathsep-separated paths -> absolute, ~-expanded, de-duplicated list (empty entries dropped).
 
@@ -299,8 +303,9 @@ def install_keep_file():
     """Seed once, then record and verify that the private list owns its future state."""
     path = os.path.join(BASE, KEEP_FILE_NAME)
     marker = os.path.join(BASE, KEEP_SEEDED_NAME)
+    first_seed = not os.path.lexists(marker) and not os.path.lexists(path)
     if not os.path.lexists(marker):
-        if not os.path.lexists(path):
+        if first_seed:
             with open(DEFAULT_KEEP_FILE) as source:
                 data = source.read()
             fd, temporary = tempfile.mkstemp(prefix=".never_touch-", dir=BASE)
@@ -326,7 +331,10 @@ def install_keep_file():
                 raise KeepListError("keep list seed marker is malformed")
     except OSError as ex:
         raise KeepListError("cannot read keep list seed marker: %s" % ex) from ex
-    return read_keep_file(path)
+    paths = read_keep_file(path)
+    if first_seed:
+        raise KeepListInitialized("initialised; review the list; cleanup starts next run")
+    return paths
 
 
 def configure(env=None, cli=None):
@@ -667,12 +675,11 @@ def never_touch(wt):
     if held(wt):
         return True
     # Re-read before each action so a keep-list edit during a run takes effect.
-    # NEVER retains the values loaded at run start if the file disappears.
     try:
         path = os.path.join(BASE, KEEP_FILE_NAME)
-        source = path if os.path.lexists(path) else DEFAULT_KEEP_FILE
-        current_keep = read_keep_file(source)
-    except ConfigError:
+        current_keep = read_keep_file(path)
+    except KeepListError as ex:
+        log("WARN keep list action refused: %s" % ex)
         return True
     for n in NEVER + current_keep:
         rn = os.path.realpath(n)
@@ -1749,10 +1756,65 @@ def send_notification(message, severity):
         }
 
 
-def deliver_change_notice(lines, ts):
-    """Store one same-day change notice as a verified Neotoma escalation."""
+def deliver_change_notice(lines, ts, kind="worktree-changes", cause=""):
+    """Store a same-day notice as a verified Neotoma escalation."""
     if not lines:
         return {"state": "none", "lines": 0}
+    journal = _alert_path("alerts.jsonl")
+    day = ts[:10]
+    reserved_prefix = None
+    if kind == "worktree-keep-list-error":
+        try:
+            with open_private(journal, "a+") as f:
+                f.seek(0)
+                reserved_prefix = f.read()
+        except (OSError, UnicodeError) as ex:
+            return {
+                "state": "failed", "lines": 0,
+                "reason": "cannot check notice journal: %s" % ex,
+            }
+        try:
+            records = [
+                json.loads(line) for line in reserved_prefix.splitlines() if line.strip()
+            ]
+            if not all(
+                isinstance(record, dict)
+                and isinstance(record.get("ts"), str)
+                and isinstance(record.get("kind"), str)
+                for record in records
+            ):
+                raise ValueError("notice journal contains a malformed row")
+        except ValueError as ex:
+            return {
+                "state": "failed", "lines": 0,
+                "reason": "cannot check notice journal: %s" % ex,
+            }
+        if any(
+            record.get("kind") == kind
+            and record.get("cause") == cause
+            and record.get("ts", "")[:10] == day
+            for record in records
+        ):
+            return {"state": "already-recorded", "lines": 0}
+        if reserved_prefix and not reserved_prefix.endswith("\n"):
+            return {
+                "state": "failed", "lines": 0,
+                "reason": "notice journal has an incomplete row",
+            }
+        pending = {
+            "ts": ts, "kind": kind, "cause": cause, "delivered": False,
+            "delivery": {"state": "pending"},
+        }
+        try:
+            with open_private(journal, "a") as f:
+                f.write(json.dumps(pending, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as ex:
+            return {
+                "state": "failed", "lines": 0,
+                "reason": "cannot reserve notice journal: %s" % ex,
+            }
     message = "\n".join(lines)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if root not in sys.path:
@@ -1764,7 +1826,7 @@ def deliver_change_notice(lines, ts):
             message=message,
             level="blocker",
             handler="worktree-prune",
-            notice_key="worktree-changes:" + ts,
+            notice_key=kind + ":" + (day + ":" + cause if cause else ts),
         )
     except Exception as ex:  # noqa: BLE001
         delivery = {
@@ -1773,15 +1835,29 @@ def deliver_change_notice(lines, ts):
         }
     record = {
         "ts": ts,
-        "kind": "worktree-changes",
+        "kind": kind,
         "message": message,
         "delivery": delivery,
         "delivered": delivery["state"] == "stored-read-back",
     }
+    if cause:
+        record["cause"] = cause
     journal_error = ""
     try:
-        with open_private(_alert_path("alerts.jsonl"), "a") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
+        if reserved_prefix is None:
+            with open_private(journal, "a") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+        else:
+            fd, temporary = tempfile.mkstemp(prefix=".alerts-", dir=BASE)
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(reserved_prefix + json.dumps(record, sort_keys=True) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary, journal)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
     except OSError as ex:
         journal_error = str(ex)[:200]
     result = {
@@ -1792,6 +1868,15 @@ def deliver_change_notice(lines, ts):
     if journal_error:
         result["journal_error"] = journal_error
     return result
+
+
+def keep_list_error_cause(ex):
+    detail = str(ex).lower()
+    if "no such file" in detail or "missing" in detail:
+        return "missing"
+    if "header" in detail or "malformed" in detail or "expected one path" in detail:
+        return "malformed"
+    return "unreadable"
 
 
 def evaluate_alert(free_gb, apply_, run=None):
@@ -2110,16 +2195,36 @@ def _main(argv):
         for path in install_keep_file():
             if path not in NEVER:
                 NEVER.append(path)
+    except KeepListInitialized as ex:
+        reason = str(ex)
+        summary = {
+            "ts": ts,
+            "mode": mode,
+            "status": "keep-list-initialized",
+            "reason": reason,
+            "removed": 0,
+            "stripped_worktrees": 0,
+            "strip_bytes_freed": 0,
+            "change_notice": {"state": "none", "lines": 0},
+        }
+        write_summary(summary)
+        print(reason, file=sys.stderr)
+        return 0
     except (KeepListError, OSError) as ex:
         reason = "keep list missing or unreadable: nothing was removed"
         notice = {"state": "none", "lines": 0}
         if a.apply:
             try:
-                notice = deliver_change_notice([reason], ts)
+                notice = deliver_change_notice(
+                    [reason + "; " + str(ex)],
+                    ts,
+                    kind="worktree-keep-list-error",
+                    cause=keep_list_error_cause(ex),
+                )
             except OSError as notice_error:
                 notice = {
                     "state": "failed",
-                    "lines": 1,
+                    "lines": 0,
                     "delivery": {"state": "failed", "reason": str(notice_error)[:200]},
                 }
         summary = {
@@ -2131,7 +2236,8 @@ def _main(argv):
             "removed": 0,
             "stripped_worktrees": 0,
             "strip_bytes_freed": 0,
-            "change_notice": notice,
+            "change_notice": {"state": "none", "lines": 0},
+            "keep_list_notice": notice,
         }
         write_summary(summary)
         print(reason + "; " + str(ex), file=sys.stderr)
