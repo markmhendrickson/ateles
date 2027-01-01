@@ -6314,8 +6314,11 @@ def test_an_incompletely_known_login_machine_is_refused_with_no_writes(
     else:
         machine["config"] = None
     executor, _, revoked = make_executor(fake)
-    with pytest.raises(fly_runner.FlyRefusal, match="not free") as exc:
+    with pytest.raises(fly_runner.FlyRefusal) as exc:
         asyncio.run(executor.run(_codex_job()))
+    assert str(exc.value) == ("configured login machine m-codex returned an incomplete "
+                              "answer (FlyInvalid); nothing was launched; "
+                              "retry later")
     assert exc.value.cooled_until
     assert _machine_writes(fake) == [] and fake.lease_log == []
     assert executor.ledger.snapshot()["in_flight"] == {}
