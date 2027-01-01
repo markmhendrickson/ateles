@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Read every obstacle to using the local gws launcher."""
+"""Name every obstacle to using the local gws launcher, and what to do about it.
+
+It only looks at files: it changes none of them and starts no program. Whether gws
+answers is asked by the installer, which can put things back if it does not.
+"""
 import json
 import os
 import shlex
 import stat
-import subprocess
 import sys
 from collections import namedtuple
 from pathlib import Path
@@ -45,15 +48,6 @@ def _is_original(path):
         return False
 
 
-def _version(program):
-    """Run --version after the caller validates the path; None if it does not answer."""
-    try:
-        result = subprocess.run([str(program), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout if result.returncode == 0 else None
-
-
 def _mode(path, follow=True):
     try:
         return path.stat() if follow else path.lstat()
@@ -89,7 +83,10 @@ def look(folder):
         return "use the move away step above" if any(name in moved for name in names) else "nothing to move away"
 
     def look_at_program(name):
-        """The program that the link of this name leads to, and its folders up to node_modules: who may write there can replace it."""
+        """The program that the link of this name leads to, and its folders up to node_modules: who may write there can replace it.
+
+        The launcher will start this program. Here it is not started.
+        """
         info = _mode(folder / name)
         if info is None:
             add("original access", name, "look at the program it leads to, then " + move(name))
@@ -180,26 +177,6 @@ def look(folder):
 
     needs_npm = not is_there(launcher_path) or not (launcher or npm_link) or (launcher and not original)
 
-    # A probe is execution: neither the link nor the program may be replaced by another user.
-    folder_safe = info is not None and info.st_uid == os.getuid() and not info.st_mode & 0o022
-    def safe_path(path, follow=False):
-        mode = _mode(path, follow)
-        return (mode is not None and mode.st_uid == os.getuid()
-                and (stat.S_ISLNK(mode.st_mode) or not mode.st_mode & 0o022))
-
-    direct_path = original_path if launcher else launcher_path
-    modules_safe = (record is not None and all(
-        safe_path(folder / name) and not (folder / name).is_symlink()
-        and fingerprint(contents(folder / name)) in record for name in COPIES))
-    launcher_info = _mode(launcher_path, follow=False)
-    launcher_safe = (launcher and modules_safe and safe_path(record_path) and safe_path(launcher_path)
-                     and launcher_info is not None and bool(launcher_info.st_mode & 0o111)
-                     and fingerprint(contents(launcher_path)) in record)
-    direct_info = _mode(direct_path)
-    original_safe = (folder_safe and _is_original(direct_path) and safe_path(direct_path)
-                     and safe_path(direct_path, follow=True) and direct_info is not None
-                     and bool(direct_info.st_mode & 0o111)
-                     and all(safe_path(parent) for parent in _package_folders(direct_path.resolve())))
     if launcher and original:
         different = [name for source, name in zip(SOURCES[1:], COPIES) if contents(folder / name) != contents(ROOT / source)]
         for name in different:
@@ -209,22 +186,12 @@ def look(folder):
             add("launcher version", "gws", "check again after the steps above")
     elif npm_link:
         add("not installed", "gws", "not installed: check again after the steps above")
-    if original_safe:
-        direct = _version(direct_path)
-        if direct is None:
-            add("original version", direct_path.name, move("gws"))
-        elif launcher_safe and _version(launcher_path) != direct:
-            add("launcher version", "gws", "check again after the steps above")
-
     if needs_npm or "gws" in moved or not is_there(launcher_path):
         # npm cannot replace a foreign original. This entry follows every move.
         preparation = move("gws")
         add("npm installation", "gws", (f"{preparation}, then " if preparation.startswith("move away ") else "") +
             f"npm install -g {PACKAGE}, then run this check again, which looks at the new program")
-    elif any(item.kind not in {"not installed", "copied file", "launcher version"} for item in found):
-        if not original_safe or launcher and not launcher_safe:  # said, because a fault of the program itself shows only then
-            add("version", direct_path.name, "was not asked for, since something above is not in order: run this check again after these steps")
-    elif found:
+    elif all(item.kind in {"not installed", "copied file", "launcher version"} for item in found):
         found = [item._replace(step=f"not installed: run {INSTALLER}" if item.kind == "not installed" else
                                f"run {INSTALLER}") for item in found]
     return found
