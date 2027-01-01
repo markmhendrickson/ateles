@@ -22,7 +22,7 @@ def _link(source, target, **fields):
 
 
 class Neotoma:
-    """Pages and links in memory. `damage` replaces the answer of one path."""
+    """Pages and links in memory. `damage` replaces the answer of one path, or raises it at the n-th request."""
 
     def __init__(self, page_ids=(), links=()):
         self.page_ids, self.links, self.damage, self.asked = page_ids, links, {}, []
@@ -32,10 +32,12 @@ class Neotoma:
         self.asked.append(path)
         if path in self.damage:
             return self.damage[path]
+        if len(self.asked) == self.damage.get("request"):
+            raise self.damage["error"]
         if path == "/entities/query":
             assert body["entity_type"] == "rendered_page" and "snapshot_filters" not in body
             return {"entities": [{"entity_id": i, "canonical_name": STORED, "entity_version": f"{i} 1"} for i in self.page_ids], "total": len(self.page_ids)}
-        assert path == "/list_relationships" and body["relationship_type"] == "REFERS_TO" and body["limit"] == pages.MOST_LINKS
+        assert path == "/list_relationships" and body["relationship_type"] == "REFERS_TO" and body["limit"] == 1000
         rows = [_link(source, target) for source, target in self.links if source == body["source_entity_id"]]
         return {"relationships": rows, "total": len(rows)}
 
@@ -87,6 +89,39 @@ def test_a_failed_read_ends_with_an_error_and_no_list(monkeypatch, capsys, error
     assert pages.main() == 1
     out, err = capsys.readouterr()
     assert out == "" and told in err and STORED not in err
+
+
+@pytest.fixture
+def command(monkeypatch, capsys):
+    """Runs the command for two reports on this Neotoma. Gives its exit code, output and error."""
+    def run(neotoma):
+        monkeypatch.setattr(pages, "required_reading", lambda: [_entry(1), _entry(2)])
+        monkeypatch.setattr(pages.with_pages, "__defaults__", (neotoma,))
+        return pages.main(), *capsys.readouterr()
+    return run
+
+
+@pytest.mark.parametrize("nth, path", [(1, "/entities/query"), (2, "/list_relationships"), (3, "/list_relationships")])
+@pytest.mark.parametrize("error", [OSError(STORED), TimeoutError(STORED), ValueError(STORED)], ids=lambda error: type(error).__name__)
+def test_a_request_that_fails_ends_with_an_error_and_no_list(command, nth, path, error):
+    """At the pages, at the links of the first report, and at those of the second, when one report is complete already."""
+    neotoma = Neotoma([_id(9)], [(_id(1), _id(9)), (_id(2), _id(9))])
+    neotoma.damage = {"request": nth, "error": error}
+    assert command(neotoma) == (1, "", f"Required reading could not be listed: {type(error).__name__}\n")
+    assert len(neotoma.asked) == nth and neotoma.asked[-1] == path
+
+
+@pytest.mark.parametrize("more", [0, 1])
+def test_a_report_with_more_links_than_one_answer_holds_is_an_error(command, more):
+    links = [_link(_id(1), _id(n)) for n in range(1000, 2000)]
+    neotoma = Neotoma([_id(1000), _id(1999)])
+    answer = {"relationships": links, "total": 1000 + more}
+    neotoma.damage = {"/list_relationships": answer}
+    if more:
+        code, out, err = command(neotoma)
+        assert (code, out) == (1, "") and "complete list of relationships" in err and STORED not in err
+    else:
+        assert pages.with_pages([_entry(1)], neotoma) == [{**_entry(1), "pages": [_id(1000), _id(1999)]}]
 
 
 def test_the_command_prints_the_count_and_no_stored_text(monkeypatch, capsys):
