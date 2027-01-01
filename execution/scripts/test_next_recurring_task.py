@@ -254,7 +254,21 @@ def test_without_a_next_task_only_a_closing_day_that_an_ended_rule_explains_is_k
     assert plan(Store(recurrence=rule, completed_date=stored), today).closed == (command.stored_day(stored) if kept else today)
 
 
-@pytest.mark.parametrize("fields", [{}, {"completed_date": "2027-01-09"}, {"recurrence": ENDED}, {"recurrence": None}], ids=["plain", "with a day", "ended", "no rule"])
+WOULD_BE_REFUSED = [  # an open task with one of these is refused for another reason; being closed comes first
+    {"admission_class": "standard"}, {"admission_class": ""}, {"payment_method": "x"}, {"payment_approved": True}, {"amount_eur_override": 5},
+    {"title": "Yoga on Thursday"}, {"tags": ["therapy"]}, {"assigned_to": None, "owner": None}, {"assigned_to": "cicada", "owner": None},
+    {"title": None}, {"due_date": None}, {"due_date": "Friday"}, {"recurrence": None}, {"recurrence": "each visit"},
+]
+
+
+@pytest.mark.parametrize("fields", WOULD_BE_REFUSED, ids=str)
+def test_an_open_task_like_these_is_refused_for_another_reason(fields):
+    with pytest.raises((command.Refused, RecurrenceError)) as said:
+        plan(Store(**fields))
+    assert "already closed" not in str(said.value)
+
+
+@pytest.mark.parametrize("fields", [{}, {"completed_date": "2027-01-09"}, {"recurrence": ENDED}, *WOULD_BE_REFUSED], ids=str)
 @pytest.mark.parametrize("status", ["done", "completed", "declined", "cancelled", "superseded"])
 @pytest.mark.parametrize("linked", [None, False, True])
 def test_of_a_closed_task_nothing_is_claimed(linked, status, fields):

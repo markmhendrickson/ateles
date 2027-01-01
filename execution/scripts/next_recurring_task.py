@@ -170,8 +170,6 @@ def unfit(task_id: str, task: dict[str, Any], holder: Callable[..., str | None])
         return f"{task_id} is a payment task, or yoga or therapy; it is never closed this way, and the payment run moves its due date"
     if not isinstance(task.get("status"), str):
         return f"{task_id} has no status, such as pending"
-    if is_terminal(task["status"]):
-        return None
     if normalize(task["status"]) == TaskStatus.AWAITING_APPROVAL.value:
         return f"{task_id} waits for an approval"
     if normalize(task["status"]) not in KNOWN:
@@ -261,12 +259,13 @@ def plan(task_id: str, *, today: date, request: Requester = neotoma_io.request,
     if not TASK_ID.fullmatch(task_id):
         raise Refused("that is not the id of a task")
     task = read_task(task_id, request)
+    # Before every other rule: what those say is about closing an open task.
+    if isinstance(task.get("status"), str) and is_terminal(task["status"]):
+        raise Refused(f"{task_id} is already closed as {task['status']}. This command looks only at open tasks, so it says nothing about "
+                      "whether a next one is missing. What follows it is linked to it with FOLLOWS")
     why = unfit(task_id, task, holder)
     if why:
         raise Refused(why)
-    if is_terminal(task["status"]):
-        raise Refused(f"{task_id} is already closed as {task['status']}. This command looks only at open tasks, so it says nothing about "
-                      "whether a next one is missing. What follows it is linked to it with FOLLOWS")
     if not isinstance(task.get("title"), str) or not task["title"].strip():
         raise Refused("the task has no title")
     mark = MARK.format(task_id)
