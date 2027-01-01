@@ -6,7 +6,9 @@ Named after Sylvia (warblers) — tireless, methodical, foraging daily without m
 Runs once daily via launchd StartCalendarInterval. It reads the tasks that carry
 a `recurrence` rule and reminds the operator of those of theirs that are due soon.
 It sends nothing unless SYLVIA_SEND_REMINDERS is 1: a reminder holds task titles,
-and the operator decides whether they may go out.
+and the operator decides whether they may go out. It sends them at most once a
+day: if it is not certain that a message arrived, an alert says so and how to send
+it again, and it is not repeated.
 
 It writes nothing: not to Neotoma, not to a calendar. A finished recurring task
 stays finished. The next one is a new task, made when the current one is
@@ -17,10 +19,13 @@ would make a second live task.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -106,14 +111,35 @@ log = configure_daemon_logging("sylvia", also_stdout=True)
 # ---------------------------------------------------------------------------
 
 
-def _already_ran_today() -> bool:
-    if STATE_FILE.exists():
-        return STATE_FILE.read_text().strip() == date.today().isoformat()
-    return False
+# The state file holds the day that is done. While the reminders of a day go out, it
+# holds that day and the word "sending". So a start that finds the word knows that an
+# earlier one stopped in the middle, and that the message may have arrived.
 
 
-def _mark_ran_today() -> None:
-    STATE_FILE.write_text(date.today().isoformat())
+def _recorded() -> str:
+    return STATE_FILE.read_text().strip() if STATE_FILE.exists() else ""
+
+
+def _record(text: str) -> None:
+    """Replace the state as a whole: a stop in the middle leaves the old one, not half a line."""
+    part = STATE_FILE.with_name(f".part_{STATE_FILE.name}")
+    part.write_text(text)
+    os.replace(part, STATE_FILE)
+
+
+@contextmanager
+def _only_one() -> Iterator[bool]:
+    """Whether this is the only Sylvia that runs now. The system takes the lock back when a process ends, however it ends."""
+    folder = os.open(STATE_FILE.parent, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(folder)
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +147,7 @@ def _mark_ran_today() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _telegram_send(text: str) -> bool:
+def _telegram_send(text: str, starting: Callable[[], None] = lambda: None) -> bool:
     """
     Send a message and say whether it went out.
 
@@ -130,6 +156,7 @@ def _telegram_send(text: str) -> bool:
 
     With one program and one try: a program that fails or runs out of time can
     have sent the message already, and a second one would send it again.
+    `starting` is called right before the program starts, when nothing can have gone out.
     """
     if not SEND_REMINDERS:
         log.info("Nothing sent to Telegram: SYLVIA_SEND_REMINDERS is not 1")
@@ -146,6 +173,7 @@ def _telegram_send(text: str) -> bool:
         log.warning("No program is set up to send Telegram messages")
         return False
 
+    starting()
     try:
         code = subprocess.run(command, timeout=15, capture_output=True, env=os.environ).returncode
     except (OSError, subprocess.SubprocessError) as exc:
@@ -160,9 +188,8 @@ def _telegram_send(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def collect_reminders(tasks: list[RecurringTask]) -> list[str]:
+def collect_reminders(tasks: list[RecurringTask], today: date) -> list[str]:
     """One line for each open task of the operator that is due soon. The ones that cannot be judged go to the log."""
-    today = date.today()
     soon, unclear = due_soon(tasks, today, REMINDER_LOOKAHEAD_DAYS)
     for task_id, field in unclear:
         log.warning(f"No reminder possible without a readable {field}: {task_id}")
@@ -189,15 +216,29 @@ def main() -> None:
     )
 
     log.info("Sylvia starting.")
+    with _only_one() as alone:
+        if alone:
+            _remind(date.today())
+        else:
+            log.info("Another Sylvia is running — exiting.")
 
-    if _already_ran_today():
+
+def _remind(today: date) -> None:
+    """Read, send and record, for the day on which this run began, also if it ends after midnight."""
+    day = today.isoformat()
+    again = f"It is not sent again today. To send it again, delete {STATE_FILE.name} beside sylvia.py and start Sylvia"
+    recorded = _recorded()
+    if recorded == day:
         log.info("Already ran today — exiting.")
         return
+    if recorded.startswith(day):
+        _record(day)
+        raise RuntimeError(f"an earlier start stopped while it sent today's reminder, so it may have arrived or not. {again}")
 
-    # A read or a message that fails ends the run, and the day does not count as done.
+    # A read that fails ends the run, and the day does not count as done.
     tasks = recurring_tasks(neotoma_io.request)
     log.info(f"Neotoma: {len(tasks)} tasks with recurrence")
-    reminders = collect_reminders(tasks)
+    reminders = collect_reminders(tasks, today)
     if reminders and not SEND_REMINDERS:
         # The day does not count as done, so a start after switching it on still reminds.
         log.info(f"{len(reminders)} reminder(s) due, none sent: SYLVIA_SEND_REMINDERS is not 1")
@@ -206,13 +247,21 @@ def main() -> None:
         msg = "\n".join(
             ["🗓️ Sylvia — upcoming tasks requiring your attention:", ""] + reminders
         )
-        if not _telegram_send(msg):
-            raise RuntimeError(f"{len(reminders)} reminder(s) not confirmed as sent")
+        sent = _telegram_send(msg, starting=lambda: _record(f"{day} sending"))
+        if not sent and _recorded().startswith(day):
+            _record(day)
+            raise RuntimeError(f"today's reminder was not confirmed as sent, so it may have arrived or not. {again}")
+        if not sent:  # no program is set up, so nothing can have arrived and a later start may try
+            raise RuntimeError(f"{len(reminders)} reminder(s) not sent: no program is set up to send them")
         log.info(f"Sent {len(reminders)} reminder(s) via Telegram")
     else:
         log.info("No human-audience reminders to send today")
 
-    _mark_ran_today()
+    try:
+        _record(day)
+    except OSError as exc:
+        what = "Today's reminder was sent" if reminders else "Nothing was due"
+        raise RuntimeError(f"{what}, but the day could not be recorded ({type(exc).__name__})") from exc
     log.info("Sylvia run complete.")
 
 

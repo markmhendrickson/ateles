@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import runpy
+import subprocess
 import sys
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -18,6 +20,11 @@ from lib.recurring_tasks import IncompleteRead, recurring_tasks  # noqa: E402
 
 TODAY = date.today()
 SENDER = sylvia._telegram_send  # the real one; most tests replace it
+POPEN = subprocess.Popen
+
+
+def done():
+    return sylvia._recorded() == TODAY.isoformat()
 
 
 def _task(task, status="pending", days=1, **fields):
@@ -29,7 +36,7 @@ def _task(task, status="pending", days=1, **fields):
 
 def test_a_reminder_says_when_the_task_is_due_and_the_soonest_comes_first():
     tasks = recurring_tasks(Neotoma([_task("Third", days=2), _task("First", days=0), _task("Second", days=1), _task("Far", days=3)]))
-    assert sylvia.collect_reminders(tasks) == [
+    assert sylvia.collect_reminders(tasks, TODAY) == [
         "📌 First due today", "📌 Second due tomorrow", f"📌 Third due in 2 days ({TODAY + timedelta(days=2)})"]
 
 
@@ -58,7 +65,7 @@ def run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sylvia.subprocess, "run", no_program)
     monkeypatch.setattr(sylvia.neotoma_io, "request", neotoma)
-    monkeypatch.setattr(sylvia, "_telegram_send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(sylvia, "_telegram_send", lambda text, starting=lambda: None: starting() or sent.append(text) or True)
     monkeypatch.setattr(sylvia, "SEND_REMINDERS", True)
     monkeypatch.setattr(sylvia, "_notify", lambda message, priority: notices.append((priority, message)))
     monkeypatch.setattr(sylvia, "STATE_FILE", tmp_path / "last_run")
@@ -88,7 +95,7 @@ def test_nothing_due_is_a_good_run_without_a_message(run):
     neotoma, sent = run
     neotoma.tasks = []
     sylvia.main()
-    assert sent == [] and sylvia._already_ran_today()
+    assert sent == [] and done()
 
 
 @pytest.mark.parametrize("answer", [None, {"entities": [], "total": 1}, {"entities": [{}], "total": 1}, {"entities": [_task("a"), _task("a")], "total": 2}])
@@ -97,7 +104,7 @@ def test_an_incomplete_or_damaged_answer_is_a_failed_run_and_not_nothing_due(run
     neotoma.answer = lambda: answer
     with pytest.raises(IncompleteRead):
         sylvia.main()
-    assert sent == [] and not sylvia._already_ran_today()
+    assert sent == [] and not done()
 
 
 def test_a_task_that_cannot_be_judged_is_in_the_log_and_holds_nothing_back(run, monkeypatch):
@@ -121,7 +128,7 @@ def test_after_a_failed_read_the_next_start_tries_again(run):
     neotoma.answer = down
     with pytest.raises(IncompleteRead):
         sylvia.main()
-    assert sent == [] and not sylvia._already_ran_today()
+    assert sent == [] and not done()
     neotoma.answer = good
     sylvia.main()
     assert len(sent) == 1
@@ -140,27 +147,167 @@ def test_a_failed_read_ends_with_an_alert_and_exit_code_1(run):
     (alert,) = sent
     assert "fatal error" in alert and "without a usable id" in alert
     assert [priority for priority, _ in neotoma.notices] == ["info", "blocker"]
-    assert not sylvia._already_ran_today()
+    assert not done()
 
 
-@pytest.mark.parametrize("failure", ["says so", "raises"])
-def test_failed_send_does_not_consume_daily_run(run, monkeypatch, failure):
+def alerts(sent):
+    return [text for text in sent if "fatal error" in text]
+
+
+def test_a_reminder_that_is_not_confirmed_is_not_sent_again_and_the_alert_says_what_to_do(run, monkeypatch):
+    neotoma, sent = run
+
+    def unconfirmed(text, starting=lambda: None):
+        starting()
+        sent.append(text)
+        return "fatal error" in text
+
+    monkeypatch.setattr(sylvia, "_telegram_send", unconfirmed)
+    assert [sylvia.run(), sylvia.run()] == [1, 0]
+    reminder, alert = sent
+    assert "open due tomorrow" in reminder and "may have arrived or not" in alert and "delete last_run beside sylvia.py and start Sylvia" in alert
+    sylvia.STATE_FILE.unlink()  # what the alert says
+    sylvia.run()
+    assert "open due tomorrow" in sent[2]
+
+
+def test_without_a_program_to_send_nothing_went_out_and_the_next_start_tries_again(run, monkeypatch):
+    neotoma, sent = run
+    works = sylvia._telegram_send
+    monkeypatch.setattr(sylvia, "_telegram_send", SENDER)
+    monkeypatch.setattr(sylvia.shutil, "which", lambda name: None)
+    assert sylvia.run() == 1
+    assert "no program is set up" in neotoma.notices[-1][1] and not done()
+    monkeypatch.setattr(sylvia, "_telegram_send", works)
+    assert sylvia.run() == 0 and len(sent) == 1 and done()
+
+
+class Killed(BaseException):
+    """Ends the run like a kill: the daemon catches no such thing, and the system takes the lock back."""
+
+
+@pytest.mark.parametrize("when, arrived", [("before the message", 0), ("after the message", 1)])
+def test_a_start_after_a_kill_while_sending_says_so_and_does_not_send_again(run, monkeypatch, when, arrived):
     neotoma, sent = run
     works = sylvia._telegram_send
 
-    def fails_for_reminders(text):
-        if "fatal error" in text:
-            return works(text)
-        if failure == "raises":
-            raise OSError("no connection")
-        return False
+    def killed(text, starting=lambda: None):
+        starting()
+        sent.extend([text] * arrived)
+        raise Killed
 
-    monkeypatch.setattr(sylvia, "_telegram_send", fails_for_reminders)
-    assert sylvia.run() == 1
-    assert len(sent) == 1 and "fatal error" in sent[0] and not sylvia._already_ran_today()
+    monkeypatch.setattr(sylvia, "_telegram_send", killed)
+    with pytest.raises(Killed):
+        sylvia.run()
     monkeypatch.setattr(sylvia, "_telegram_send", works)
+    assert [sylvia.run(), sylvia.run()] == [1, 0]
+    (alert,) = alerts(sent)
+    assert len(sent) == arrived + 1 and "may have arrived or not" in alert and "start Sylvia" in alert and done()
+
+
+@pytest.mark.parametrize("nth, old, reminders", [(1, "", 0), (2, f"{TODAY} sending", 1)])
+@pytest.mark.parametrize("error", [OSError("disk full"), Killed()], ids=["fails", "killed"])
+def test_when_the_day_cannot_be_recorded(run, monkeypatch, nth, old, reminders, error):
+    """The first record comes before the message, the second after it. Neither leaves half a line, and no reminder goes out twice."""
+    neotoma, sent = run
+    replace, calls = sylvia.os.replace, []
+
+    def fails(*names):
+        calls.append(names)
+        if len(calls) == nth:
+            raise error
+        replace(*names)
+
+    monkeypatch.setattr(sylvia.os, "replace", fails)
+    if isinstance(error, Killed):
+        with pytest.raises(Killed):
+            sylvia.run()
+    else:
+        assert sylvia.run() == 1
+        (alert,) = alerts(sent)
+        assert ("Today's reminder was sent, but the day could not be recorded (OSError)" in alert) is bool(reminders)
+    assert sylvia._recorded() == old and len(sent) - len(alerts(sent)) == reminders
+    while not done():
+        sylvia.run()
+    assert len(sent) - len(alerts(sent)) == 1 and sylvia.run() == 0
+
+
+def test_when_nothing_was_due_and_the_day_cannot_be_recorded(run, monkeypatch):
+    neotoma, sent = run
+    neotoma.tasks = []
+    monkeypatch.setattr(sylvia.os, "replace", lambda *_names: (_ for _ in ()).throw(PermissionError("private")))
+    assert sylvia.run() == 1
+    assert len(sent) == 1 and "Nothing was due, but the day could not be recorded (PermissionError)" in sent[0]
+
+
+@pytest.mark.parametrize("pause_at", ["the read", "the message", "the record"])
+def test_two_starts_at_the_same_time_send_one_reminder(run, monkeypatch, pause_at):
+    """The first one waits after it has looked at the state. The second one starts, ends, and the first goes on."""
+    neotoma, sent = run
+    here, go_on = threading.Event(), threading.Event()
+    answer, send, replace = neotoma.answer, sylvia._telegram_send, sylvia.os.replace
+
+    def pausing(works, name):
+        def paused(*args, **kwargs):
+            if name == pause_at and threading.current_thread() is first:
+                here.set()
+                assert go_on.wait(20)
+            return works(*args, **kwargs)
+        return paused
+
+    neotoma.answer = pausing(answer, "the read")
+    monkeypatch.setattr(sylvia, "_telegram_send", pausing(send, "the message"))
+    monkeypatch.setattr(sylvia.os, "replace", pausing(replace, "the record"))
+    first = threading.Thread(target=sylvia.run)
+    first.start()
+    try:
+        assert here.wait(20)
+        asked = len(neotoma.asked)
+        assert sylvia.run() == 0
+        assert sent == [] and len(neotoma.asked) == asked, "the second start did something"
+    finally:
+        go_on.set()
+        first.join(20)
+    assert len(sent) == 1 and "open due tomorrow" in sent[0] and done()
+    assert sylvia.run() == 0 and len(sent) == 1
+
+
+def test_a_process_that_is_killed_leaves_no_lock(run, tmp_path):
+    """A real second process holds the lock. It is refused to this one as long as that runs, and given when it is killed."""
+    code = "import fcntl, os, sys, time; f = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"
+    other = POPEN([sys.executable, "-c", code, str(sylvia.STATE_FILE.parent)], stdout=-1, text=True)
+    try:
+        assert other.stdout.readline() == "held\n"
+        assert sylvia.run() == 0 and run[1] == [] and not done()
+    finally:
+        other.kill()
+        other.wait()
+        other.stdout.close()
+    assert sylvia.run() == 0 and len(run[1]) == 1
+
+
+def test_a_run_over_midnight_belongs_to_the_day_on_which_it_began(run, monkeypatch):
+    """Otherwise the next day would count as done, and its reminder would never come."""
+    neotoma, sent = run
+    days = [TODAY]
+
+    class Calendar(date):
+        @classmethod
+        def today(cls):
+            return days[-1]
+
+    monkeypatch.setattr(sylvia, "date", Calendar)
+    answer = neotoma.answer
+    neotoma.answer = lambda: days.append(TODAY + timedelta(days=1)) or answer()
     assert sylvia.run() == 0
-    assert len(sent) == 2 and "open due tomorrow" in sent[1] and sylvia._already_ran_today()
+    assert "open due tomorrow" in sent[0] and sylvia._recorded() == TODAY.isoformat()
+    assert sylvia.run() == 0 and "open due today" in sent[1]
+
+
+@pytest.mark.parametrize("state", ["", "2026-01-01", "2026-01-01 sending", "garbage"])
+def test_the_state_of_another_day_does_not_matter(run, state):
+    sylvia.STATE_FILE.write_text(state)
+    assert sylvia.run() == 0 and len(run[1]) == 1 and done()
 
 
 @pytest.mark.parametrize("value, sends", [("1", True), (None, False), ("", False), ("0", False), ("true", False), ("1 ", False), ("11", False)])
@@ -187,16 +334,16 @@ def test_switched_off_it_counts_what_is_due_and_sends_nothing(run, switched_off,
     assert sylvia.run() == 0
     assert sent == [] and "1 reminder(s) due, none sent: SYLVIA_SEND_REMINDERS is not 1" in switched_off
     assert not any("open" in line for line in switched_off), "a title is in the log"
-    assert not sylvia._already_ran_today()
+    assert not done()
     monkeypatch.setattr(sylvia, "SEND_REMINDERS", True)
-    monkeypatch.setattr(sylvia, "_telegram_send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(sylvia, "_telegram_send", lambda text, starting: starting() or sent.append(text) or True)
     assert sylvia.run() == 0
-    assert len(sent) == 1 and sylvia._already_ran_today()
+    assert len(sent) == 1 and done()
 
 
 def test_switched_off_with_nothing_due_is_a_finished_day(run, switched_off):
     run[0].tasks = []
-    assert sylvia.run() == 0 and sylvia._already_ran_today()
+    assert sylvia.run() == 0 and done()
     assert SENDER("text") is False and not any("none sent" in line for line in switched_off)
 
 
@@ -223,9 +370,10 @@ BOTH, SETTINGS = ["node", "telegram-send"], ("token", "chat")
     (["node"], ("", ""), 0, None, False), ([], SETTINGS, 0, None, False),
 ])
 def test_a_message_goes_out_once_and_counts_only_when_the_program_says_so(monkeypatch, found, settings, result, used, sent):
-    started, lines = [], []
+    started, lines, recorded = [], [], []
 
     def program(command, **_options):
+        assert recorded == [True], "the record has to come first, and once"
         started.append(command)
         if isinstance(result, Exception):
             raise result
@@ -237,7 +385,8 @@ def test_a_message_goes_out_once_and_counts_only_when_the_program_says_so(monkey
     monkeypatch.setattr(sylvia.shutil, "which", lambda name: name if name in found else None)
     monkeypatch.setattr(sylvia.subprocess, "run", program)
     monkeypatch.setattr(sylvia.log, "warning", lines.append)
-    assert sylvia._telegram_send(TEXT) is sent
+    assert sylvia._telegram_send(TEXT, lambda: recorded.append(True)) is sent
+    assert len(recorded) == len(started)
     assert [command[0] for command in started] == ([used] if used else [])
     assert all(TEXT in command and ("--plain" in command) == (command[0] == "node") for command in started)
     assert len(lines) == (not sent) and not any(TEXT in line for line in lines)
