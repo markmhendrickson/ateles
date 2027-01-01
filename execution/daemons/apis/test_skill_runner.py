@@ -3510,7 +3510,6 @@ class TestDispatchFailureDiagnostics:
                 stderr=f"x {disguised}", blocked_by_agent=blocked,
             )
         body = Path(path).read_text(encoding="utf-8")
-        stripped = "".join(ch for ch in body if ord(ch) > 0x2ff or ch.isascii()).casefold()
         assert disguised not in body
         assert fake_value.casefold() not in body.casefold()
         assert "keep this line" in body and "and this one" in body  # other lines are kept
@@ -7097,9 +7096,13 @@ def test_queued_skip_from_the_executor_is_reported_and_never_runs_locally(
 
 
 def test_login_read_retry_refusal_reaches_dispatcher_with_wall(
-    fly_env, seam, monkeypatch,
+    fly_env, seam, claude_login, monkeypatch,
 ):
     spawned, fake_exec = seam
+    async def inline_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline_thread)
 
     class RefusingExecutor:
         async def run(self, job):

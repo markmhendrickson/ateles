@@ -4775,6 +4775,11 @@ class FlyExecutor:
     async def _get_login_machine_with_retry(self, machine_id: str,
                                             deadline: float | None = None) -> dict | None:
         """Retry only transient transport failures while reading a login machine."""
+        def expired() -> FlyRefusal:
+            return FlyRefusal(
+                f"run deadline expired while checking configured login machine {machine_id}; "
+                "nothing was launched", "")
+
         def deferred(error: Exception) -> FlyRefusal:
             return FlyRefusal(
                 f"configured login machine {machine_id} could not be read "
@@ -4782,10 +4787,12 @@ class FlyExecutor:
                 _render_wall(self._clock() + 300), retry_login_read=True)
 
         for attempt in range(3):
+            if deadline is not None and self._clock() >= deadline:
+                raise expired()
             try:
                 record = await self.client.get(machine_id)
                 if deadline is not None and self._clock() >= deadline:
-                    raise deferred(TimeoutError())
+                    raise expired()
                 return record
             except FlyPausedError:
                 raise
@@ -4798,9 +4805,13 @@ class FlyExecutor:
                 )
                 if not transient:
                     raise
-                if attempt == 2 or (deadline is not None and
-                                    self._clock() + LOGIN_READ_BACKOFF_SECONDS[attempt] >= deadline):
+                if deadline is not None and self._clock() >= deadline:
+                    raise expired() from None
+                if attempt == 2:
                     raise deferred(exc) from None
+                if (deadline is not None and self._clock()
+                        + LOGIN_READ_BACKOFF_SECONDS[attempt] >= deadline):
+                    raise expired() from None
                 log.warning("[fly] login machine %s read retry attempt=%s error=%s",
                             machine_id, attempt + 2, type(exc).__name__)
                 await self._sleep(LOGIN_READ_BACKOFF_SECONDS[attempt])

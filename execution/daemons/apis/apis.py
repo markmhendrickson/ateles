@@ -763,7 +763,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -1635,8 +1634,9 @@ def _watchdog_fly_guard(entity_id: str, snapshot: dict) -> bool:
         if (entry is not None and entry.get("status") == "retry_later"
                 and entry.get("task_id") == entity_id):
             retry_at = entry.get("retry_at")
-            return (not isinstance(retry_at, (int, float)) or isinstance(retry_at, bool)
-                    or not math.isfinite(retry_at) or time.time() < retry_at)
+            if (not isinstance(retry_at, (int, float)) or isinstance(retry_at, bool)
+                    or not math.isfinite(retry_at) or time.time() < retry_at):
+                return True
     except Exception:
         return True
     return _fly_run_refuses_dispatch(snapshot, entity_id, "watchdog")

@@ -1610,6 +1610,8 @@ def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=Non
     reason = fly_delivery_blocker(key)
     if not reason:
         return reason
+    import fly_runner
+
     # A read-only admission failure proved no launch. Keep its receipt during
     # the wall, then let the same task replace it atomically on its next try.
     try:
@@ -1624,11 +1626,10 @@ def fly_delivery_entrance_blocker(key: str, *, receipt_key: str = "", target=Non
                                     *(canonical_key(a) for a in entry.get("associated_keys", []))}]
             if matches == [found[0]]:
                 return ""
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, fly_runner.FlyLedgerError):
         pass
     if target is None or not receipt_key:
         return reason
-    import fly_runner
 
     wanted = {canonical_key(key), canonical_key(receipt_key)}
     try:
