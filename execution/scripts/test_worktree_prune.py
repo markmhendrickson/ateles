@@ -59,6 +59,8 @@ CONFIG_NAMES = (
     "ALERT_REARM_GIB",
     "GIT_ENV",
     "LOGF",
+    "KEEP_LIST_ACTIVE",
+    "KEEP_LIST_ERROR",
 )
 
 
@@ -106,6 +108,10 @@ def repo(tmp_path, monkeypatch):
     saved_daily = dict(wp.DAILY)
     monkeypatch.setenv("HOME", str(home))
     wp.configure(env={}, cli={})
+    state = home / "state"
+    state.mkdir()
+    (state / wp.KEEP_LIST_NAME).write_text(wp.KEEP_LIST_HEADER + "\n")
+    (state / wp.KEEP_SEED_NAME).write_text("seeded\n")
     wp.GIT_ENV = dict(wp.GIT_ENV, **GIT_IDENTITY)
     wp.STATS.calls = wp.STATS.errors = 0
     wp.STATS.aborted = False
@@ -1498,6 +1504,214 @@ def test_daily_removes_a_merged_clean_worktree_and_nothing_else(repo):
     assert "b-merged" in sh("git", "branch", "--list", "b-merged", cwd=repo.main)
 
 
+def test_daily_first_run_seeds_and_stops_before_removal_or_strip(repo, capsys):
+    w = repo.add_wt("seed")
+    os.remove(repo.home + "/state/" + wp.KEEP_LIST_NAME)
+    os.remove(repo.home + "/state/" + wp.KEEP_SEED_NAME)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["status"] == "initialised"
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isdir(w + "/node_modules")
+    assert wp.private_keep_paths() == (
+        [
+            str(Path(repo.home) / "ateles-rc-src"),
+            str(Path(repo.home) / "neotoma-rc-src"),
+        ],
+        "",
+    )
+    assert (Path(repo.home) / "state" / wp.KEEP_SEED_NAME).read_text() == "seeded\n"
+    assert "cleanup starts next run" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "damage,reason",
+    [
+        ("missing", "keep-list-missing"),
+        ("header", "keep-list-header-invalid"),
+        ("malformed", "keep-list-malformed"),
+        ("unreadable", "keep-list-unreadable"),
+        ("symlink", "keep-list-symlink"),
+    ],
+)
+def test_daily_damaged_private_list_stops_cleanup(repo, capsys, damage, reason):
+    w = repo.add_wt("damaged")
+    path = Path(repo.home) / "state" / wp.KEEP_LIST_NAME
+    if damage == "missing":
+        path.unlink()
+    elif damage == "header":
+        path.write_text("# wrong\n")
+    elif damage == "malformed":
+        path.write_text(wp.KEEP_LIST_HEADER + "\nrelative/path\n")
+    elif damage == "symlink":
+        path.unlink()
+        target = Path(repo.home) / "elsewhere.txt"
+        target.write_text(wp.KEEP_LIST_HEADER + "\n")
+        path.symlink_to(target)
+    else:
+        path.write_bytes(b"\xff")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code != 0 and summ["keep_list_error"] == reason
+    assert summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isdir(w + "/node_modules")
+    assert reason in capsys.readouterr().err
+
+
+def test_daily_private_list_protects_tree_and_cache(repo):
+    w = repo.add_wt("private")
+    path = Path(repo.home) / "state" / wp.KEEP_LIST_NAME
+    path.write_text(wp.KEEP_LIST_HEADER + "\n" + w + "\n")
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isdir(w + "/node_modules")
+
+
+def test_daily_action_rechecks_private_list_for_removal_and_strip(repo):
+    listing = Path(repo.home) / "state" / wp.KEEP_LIST_NAME
+    w = repo.add_wt("late-private")
+    wp.configure(env={}, cli={"state_dir": repo.home + "/state"})
+    wp.KEEP_LIST_ACTIVE = True
+    wp.DAILY["merged_only"] = True
+    e = wp.analyze(repo.entry(w), False)
+    assert e["status"] == "ELIGIBLE"
+    listing.write_text(wp.KEEP_LIST_HEADER + "\n" + w + "\n")
+    assert wp.final_check_and_remove(e, True, True) == "recheck-never-touch"
+    assert os.path.isdir(w + "/node_modules")
+    listing.write_text(wp.KEEP_LIST_HEADER + "\n")
+    strip = repo.add_wt("late-strip")
+    e = wp.analyze(repo.entry(strip), False)
+    assert e["status"] == "ELIGIBLE"
+    listing.write_text(wp.KEEP_LIST_HEADER + "\n" + strip + "\n")
+    assert wp.strip_flow(e, True) == "never-touch"
+    assert os.path.isdir(strip + "/node_modules")
+
+
+def test_daily_exact_detached_pr_head_removes_tree_and_strip_tier_cache(
+    repo, monkeypatch
+):
+    monkeypatch.setattr(wp, "cwdset", lambda: (0, set()))
+    monkeypatch.setattr(wp, "open_file_paths", lambda: (True, set()))
+    exact = repo.add_wt("exact-head", node_modules=False)
+    sh("git", "checkout", "-q", "--detach", cwd=exact)
+    open(exact + "/e.txt", "w").write("merged PR head\n")
+    sh("git", "add", ".", cwd=exact)
+    sh("git", "commit", "-qm", "exact", cwd=exact)
+    head = sh("git", "rev-parse", "HEAD", cwd=exact)
+    age(exact)
+    monkeypatch.setattr(wp, "merged_heads_for_detached", lambda e: {head})
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == 1 and not os.path.exists(exact)
+
+    cache = repo.add_wt("exact-cache")
+    sh("git", "checkout", "-q", "--detach", cwd=cache)
+    open(cache + "/e.txt", "w").write("merged PR head\n")
+    sh("git", "add", ".", cwd=cache)
+    sh("git", "commit", "-qm", "exact cache", cwd=cache)
+    cache_head = sh("git", "rev-parse", "HEAD", cwd=cache)
+    age(cache)
+    monkeypatch.setattr(wp, "merged_heads_for_detached", lambda e: {cache_head})
+    code, summ = run_main(repo, "--daily", "--apply", "--fresh-hours", "200")
+    assert code == 0 and summ["stripped_worktrees"] == 1
+    assert os.path.isdir(cache) and not os.path.exists(cache + "/node_modules")
+
+
+def test_daily_detached_ancestor_and_default_head_keep_tree_and_cache(
+    repo, monkeypatch
+):
+    ancestor = repo.add_wt("ancestor")
+    sh("git", "checkout", "-q", "--detach", cwd=ancestor)
+    open(ancestor + "/a.txt", "a").write("ancestor\n")
+    sh("git", "commit", "-qam", "ancestor", cwd=ancestor)
+    ancestor_head = sh("git", "rev-parse", "HEAD", cwd=ancestor)
+    open(ancestor + "/a.txt", "a").write("later\n")
+    sh("git", "commit", "-qam", "later", cwd=ancestor)
+    later_head = sh("git", "rev-parse", "HEAD", cwd=ancestor)
+    sh("git", "checkout", "-q", "--detach", ancestor_head, cwd=ancestor)
+    age(ancestor)
+    default = repo.add_wt("default-detached")
+    sh("git", "checkout", "-q", "--detach", cwd=default)
+    age(default)
+    monkeypatch.setattr(wp, "merged_heads_for_detached", lambda e: {later_head})
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code == 0 and summ["removed"] == summ["stripped_worktrees"] == 0
+    assert os.path.isdir(ancestor + "/node_modules") and os.path.isdir(
+        default + "/node_modules"
+    )
+    assert approval_by_path(repo)[ancestor]["reason"] == "detached-no-merged-pr"
+    assert approval_by_path(repo)[default]["reason"] == "detached-no-merged-pr"
+
+
+@pytest.mark.parametrize(
+    "damage,reason",
+    [
+        ("missing", "keep-list-missing"),
+        ("malformed", "keep-list-malformed"),
+        ("unreadable", "keep-list-unreadable"),
+    ],
+)
+def test_daily_bad_list_at_removal_time_reports_skipped_candidate(
+    repo, monkeypatch, capsys, damage, reason
+):
+    w = repo.add_wt("late-missing", node_modules=False)
+    listing = Path(repo.home) / "state" / wp.KEEP_LIST_NAME
+    original_act = wp.act
+
+    def remove_list_then_act(e, apply_, protect_ignored):
+        if damage == "missing":
+            listing.unlink()
+        elif damage == "malformed":
+            listing.write_text(wp.KEEP_LIST_HEADER + "\nrelative/path\n")
+        else:
+            listing.write_bytes(b"\xff")
+        return original_act(e, apply_, protect_ignored)
+
+    monkeypatch.setattr(wp, "act", remove_list_then_act)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code != 0 and summ["status"] == "keep-list-error"
+    assert summ["keep_list_error"] == reason
+    assert summ["keep_list_skipped"] >= 1 and summ["removed"] == 0
+    assert os.path.isdir(w) and approval_by_path(repo)[w]["reason"] == reason
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "damage,reason",
+    [
+        ("missing", "keep-list-missing"),
+        ("malformed", "keep-list-malformed"),
+        ("unreadable", "keep-list-unreadable"),
+    ],
+)
+def test_daily_bad_list_at_strip_time_reports_skipped_cache(
+    repo, monkeypatch, capsys, damage, reason
+):
+    monkeypatch.setattr(wp, "cwdset", lambda: (0, set()))
+    w = repo.add_wt("strip-missing")
+    os.makedirs(w + "/data_backups")
+    open(w + "/data_backups/db.bak", "w").write("keep")
+    age(w)
+    listing = Path(repo.home) / "state" / wp.KEEP_LIST_NAME
+
+    def remove_list_during_scan():
+        if damage == "missing":
+            listing.unlink()
+        elif damage == "malformed":
+            listing.write_text(wp.KEEP_LIST_HEADER + "\nrelative/path\n")
+        else:
+            listing.write_bytes(b"\xff")
+        return True, set()
+
+    monkeypatch.setattr(wp, "open_file_paths", remove_list_during_scan)
+    code, summ = run_main(repo, "--daily", "--apply")
+    assert code != 0 and summ["status"] == "keep-list-error"
+    assert summ["keep_list_error"] == reason
+    assert summ["keep_list_skipped"] >= 1 and summ["stripped_worktrees"] == 0
+    assert os.path.isdir(w + "/node_modules")
+    assert any(
+        i["reason"] == reason for i in state_json(repo, "approval_list.json")["items"]
+    )
+    assert reason in capsys.readouterr().err
+
+
 def test_daily_dry_run_flag_deletes_nothing(repo):
     w = repo.add_wt("dry")
     code, summ = run_main(repo, "--daily", "--dry-run")
@@ -2233,7 +2447,9 @@ def test_the_low_disk_alert_reaches_the_neotoma_sink(monkeypatch):
     assert len(rows) == 1
     ent = rows[0]["entity"]
     assert ent["body"].endswith("Your Mac is low on disk space: 9 GB free.")
-    assert ent["title"].startswith("[worktree-prune/critical] Your Mac is low on disk space: # GB free.")
+    assert ent["title"].startswith(
+        "[worktree-prune/critical] Your Mac is low on disk space: # GB free."
+    )
     assert ent["severity"] == "critical"
     assert {"notify", "level:critical", "daemon:worktree-prune"} <= set(ent["tags"])
 
