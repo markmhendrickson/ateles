@@ -52,7 +52,7 @@ See CLAUDE.md "People-data processing" and the "Data minimization" section below
 - (a) it is the operator, OR
 - (b) it resolves to an existing `contact` / `person` entity by an exact email or other exact identifier match (a name-only or fuzzy match does not count), AND that entity records a relationship to the operator, AND it carries no objection or stop-tracking marker.
 
-Run it in Step 1.4, BEFORE the `calendar_event` is stored and before any attendee email is cross-referenced onto a participant. Only eligible attendees' names and emails are stored in the `calendar_event` `attendees` or used anywhere else. For every other attendee store nothing, and record only a count in the report: `N other attendees, not stored: no recorded relationship`. Never put an ineligible attendee's name or email in the analysis, the `meeting_analysis` entity, tasks, recap drafts, issue drafts or the reply. An attendee with an objection marker is also surfaced to the operator (Step 11), by role label, not by name.
+Run it in Step 1.4, BEFORE the `calendar_event` is stored and before any attendee email is cross-referenced onto a participant. Only eligible attendees' names and emails are stored in the `calendar_event` `attendees` or used anywhere else. For every other attendee store nothing, and count exclusions by the actual reason: no recorded relationship; objection on record; missing identifier; check could not complete. Report counts only, without excluded identities. Never put an ineligible attendee's name or email in the analysis, the `meeting_analysis` entity, tasks, recap drafts, issue drafts or the reply. An attendee with an objection marker is also surfaced to the operator (Step 11), by role label, not by name.
 
 **CONTACT-LINK CHECK (participants).** Before creating any `REFERS_TO` edge from a `transcription` or the `meeting_analysis` to a `contact` / `person`, confirm in order:
 1. The participant resolved by an exact identifier — email, phone, or an existing speaker mapping — not by a first name or a diarization label alone.
@@ -61,7 +61,7 @@ Run it in Step 1.4, BEFORE the `calendar_event` is stored and before any attende
 
 If any step fails: do NOT create the edge, and do NOT create a new `contact` for that participant. List the participant in the report as `not linked: <reason>` (`no exact identifier`, `no recorded relationship`, or `objection recorded`), identified by a role or diarization label (`Speaker 2`, `an evaluator`), never by name. Surface an objection to the operator (Step 11) and do not enrich that entity further. A participant who passes is LINKED and still gets only the minimized facts the "Data minimization" section allows. This skill never creates a `contact`.
 
-**Reused calendar event.** A `calendar_event` already stored under the matched `calendar_event_id` may predate these checks. READ it and run its stored `attendees` through the ELIGIBILITY CHECK before linking it. If it holds an ineligible attendee, or it cannot be read (retrieval error, partial read, unknown shape): do not link it, do not edit or delete it, leave `calendar_event_entity_id` null, write `_Calendar: matched event not linked: stored attendee data predates the checks._` in the report, and list its entity id (never its title) for the operator in the report and the Step 11 reply.
+**Reused calendar event.** A `calendar_event` already stored under the matched `calendar_event_id` may predate these checks. READ it and run its stored `attendees` through the ELIGIBILITY CHECK before linking it. If it holds an ineligible attendee, do not link it or edit or delete it; leave `calendar_event_entity_id` null and report that the event id was not linked because an attendee failed eligibility, without identifying that attendee. If it cannot be read (retrieval error, partial read, unknown shape): do not link it, do not edit or delete it, leave `calendar_event_entity_id` null, and report `Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; retry the read; until then no attendee is linked and nothing is stored.` Put this operator-visible status and next action in both the report and the Step 11 reply. Never include the event title.
 
 **Free text.** Free text that names an ineligible attendee or an unlinked participant uses the role label; when unsure, paraphrase or omit. The calendar event's title is never read, copied or stored. Structured outputs and stored fields carry NO verbatim quotes: decisions, issue citations and action items are paraphrases, attributed by role label when the speaker is not linked. The report may keep short quotes of LINKED participants only.
 
@@ -219,9 +219,9 @@ Template:
 **Meeting type:** customer_call | partner_call | 1_on_1 | internal | interview | other
 **Source:** <ref>
 **Transcription entity:** ent_… (or `_not linked_`)
-**Calendar event:** matched @ <start_time> (ent_…), or `_not found_`, or `_matched event not linked: stored attendee data predates the checks_`
+**Calendar event:** matched @ <start_time> (ent_…), or `_not found_`, or `_not linked: attendee failed eligibility; event id <entity_id>_`, or `Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; retry the read; until then no attendee is linked and nothing is stored.`
 **Participants:** Name <email or _unknown_> (LINKED participants only), <role label> (unlinked), …
-**Person-data checks:** attendees stored: N, not stored: M (no recorded relationship); participants linked: X, not linked: Y
+**Person-data checks:** attendees stored: N, not stored: M (counts by reason: no recorded relationship; objection on record; missing identifier; check could not complete); participants linked: X, not linked: Y
 **Analyst turn:** <conversation_id>:<turn_id>
 
 ## Summary
@@ -285,7 +285,8 @@ One block per participant (or participant group).
 
 ## Person-data checks
 
-- Calendar attendees: N stored (eligible), M other attendees, not stored: no recorded relationship
+- Calendar attendees: N stored (eligible), M not stored (counts by reason: no recorded relationship; objection on record; missing identifier; check could not complete; omit identities)
+- Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; retry the read; until then no attendee is linked and nothing is stored. (Only when the reused event read fails, is partial, or has an unknown shape.)
 - Participants linked: <names of LINKED participants>
 - Not linked: <role label>: <no exact identifier | no recorded relationship | objection recorded> (one line each)
 - Objections and exceptions surfaced to the operator: <role labels for objections; entity id of a calendar event not linked; or `_None._`>
@@ -418,7 +419,7 @@ After producing the user-visible reply, store the assistant `agent_message` per 
 
 Reply with:
 - One-line headline (e.g. `Meeting with Alice and Bob — 3 decisions, 4 of my action items, 2 issue drafts.`), naming LINKED participants only.
-- **Person-data checks** — one line: `attendees stored N / not stored M; participants linked X / not linked Y`. Surface any objection by role label, stating that enrichment on that entity was stopped, and the entity id of a calendar event not linked.
+- **Person-data checks** — one line: `attendees stored N / not stored M (no recorded relationship A; objection on record B; missing identifier C; check could not complete D); participants linked X / not linked Y`. Use the actual counts for each reason without excluded identities. Surface any objection by role label, stating that enrichment on that entity was stopped, and the entity id of a calendar event not linked. If the reused event read failed, was partial, or had an unknown shape, add a separate line: `Calendar read failed: eligibility UNVERIFIED; event id <entity_id>; retry the read; until then no attendee is linked and nothing is stored.`
 - **My action items** as a short numbered list (max 5) with due dates.
 - **Recap messages** — only when `--recap` was passed: one line per message: `→ <Name> — email: <staged|failed> | message: pending_manual_send`. When not opted in, state once: `Recap: not drafted (pass --recap to draft).`
 - **Proposed issues** — one line per issue: `<owner/repo>: <title> — <opened-URL | draft>`.

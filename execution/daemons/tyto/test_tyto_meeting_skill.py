@@ -208,6 +208,64 @@ def test_analyze_meeting_raw_source_exception_is_narrow():
     assert 'raw transcript attachment is gated by the CONTACT-LINK CHECK' not in skill
 
 
+def test_analyze_meeting_person_data_fail_closed_contract():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    checks = skill.split('## Person-data checks', 1)[1].split('## Step 1:', 1)[0]
+    report = skill.split('## Step 7:', 1)[0].split('## Person-data checks\n', 1)[-1]
+    reply = skill.split('## Step 11: Surface to the user', 1)[1]
+    assert 'exact email or other exact identifier match' in checks
+    assert 'entity records a relationship to the operator' in checks
+    assert 'no objection or stop-tracking marker' in checks
+    assert 'BEFORE the `calendar_event` is stored' in checks
+    assert 'Before creating any `REFERS_TO` edge' in checks
+    assert 'retrieval error, partial read, unknown shape' in checks
+    assert 'do not link it, do not edit or delete it, leave `calendar_event_entity_id` null' in checks
+    assert 'eligibility UNVERIFIED' in checks
+    assert 'retry the read' in checks
+    assert 'until then no attendee is linked and nothing is stored' in checks
+    assert 'stored attendee data predates the checks' not in skill
+    for reason in ('no recorded relationship', 'objection on record',
+                   'missing identifier', 'check could not complete'):
+        assert reason in checks
+        assert reason in report
+        assert reason in reply
+    assert 'Calendar read failed: eligibility UNVERIFIED' in report
+    assert 'Calendar read failed: eligibility UNVERIFIED' in reply
+
+
+def test_analyze_meeting_derived_output_contract():
+    skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
+    report = skill.split('Template:', 1)[1].split('## Step 7:', 1)[0]
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    assert 'The calendar event\'s title is never read, copied or stored' in skill
+    assert 'NO verbatim quotes' in skill
+    assert 'matched @ <start_time>' in report
+    assert 'calendar title' not in report.lower()
+    assert 'calendar_event_entity_id' in store
+    assert 'no title' in store
+    assert '`decisions` (array of `{ what, who }` — paraphrase' in store
+    assert '`recap_message` per LINKED participant' in store
+    assert '`backed_by` (paraphrase — private)' in store
+    assert '`quote`' not in store
+    assert '`calendar_title`' not in store
+
+
+def test_analyze_neotoma_feedback_unlinked_output_contract():
+    skill = (_ROOT / '.claude/skills/analyze-neotoma-feedback/SKILL.md').read_text(encoding='utf-8')
+    participant = skill.split('## Participant data in every output', 1)[1].split('## Step 1:', 1)[0]
+    store = skill.split('Attach the raw source via', 1)[1].split('### Relationships', 1)[0]
+    assert 'CONTACT-LINK CHECK' in participant
+    assert 'participant edge or sidecar contact reference' in participant
+    assert 'use only a role label' in participant
+    assert 'A failed or unavailable check\nfails closed' in participant
+    assert 'labeled `paraphrase: ...`' in participant
+    assert 'attributed to the role label' in participant
+    assert 'without quote marks or identifying details' in participant
+    assert 'only when it contains no unlinked participant\'s name, identifier, or verbatim speech' in store
+    assert 'minimized, role-labeled paraphrase instead' in store
+    assert 'URL scraper payloads in `api_response_data`' in store
+
+
 def test_analyze_meeting_identity_uses_transcript_text_in_every_source_mode():
     skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
     provenance = skill.split('**Opaque provenance.**', 1)[1].split('## Step 1:', 1)[0]
