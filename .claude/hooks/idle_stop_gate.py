@@ -516,7 +516,14 @@ def _settings_pair() -> tuple[str, str] | None:
             if not separator or key in values:
                 return None
             if key in ("NEOTOMA_BASE_URL", si.BEARER_ENV):
-                values[key] = value.strip().strip('"').strip("'")
+                value = value.strip()
+                if value.startswith(("'", '"')) and value.endswith(value[0]) and len(value) >= 2:
+                    value = value[1:-1]
+                    if value != value.strip():
+                        return None
+                if "'" in value or '"' in value:
+                    return None
+                values[key] = value
         pair = values.get("NEOTOMA_BASE_URL", ""), values.get(si.BEARER_ENV, "")
         return pair if _credentials_valid(*pair) else None
     except (OSError, UnicodeError, ValueError):

@@ -823,15 +823,27 @@ class RejectedEnvironmentCredential(GateCase):
             "NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN=\n",
             "NEOTOMA_BASE_URL=https://example.test\nbroken line\nNEOTOMA_BEARER_TOKEN=x\n",
             "NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN=x\x00y\n",
+            'NEOTOMA_BASE_URL="https://example.test\nNEOTOMA_BEARER_TOKEN=x\n',
+            "NEOTOMA_BASE_URL='https://example.test\nNEOTOMA_BEARER_TOKEN=x\n",
+            'NEOTOMA_BASE_URL="https://example.test\'\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL=""https://example.test""\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL="https://exam"ple.test"\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL="https://example.test"junk\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL=" https://example.test"\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL="https://example.test "\nNEOTOMA_BEARER_TOKEN=x\n',
+            'NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN="x\n',
+            'NEOTOMA_BASE_URL=https://example.test\nNEOTOMA_BEARER_TOKEN="x"junk\n',
         )
         for content in contents:
             with self.subTest(content=content):
                 self.receipt.unlink(missing_ok=True)
                 calls, message = self.run_with_settings(contents=content)
-                self.assertEqual(len(calls), 1)
+                self.assertEqual([(base, bearer) for base, bearer, _ in calls],
+                                 [("https://example.test", "env-token")])
                 self.assertIn("turn was allowed", message["systemMessage"])
                 calls, message = self.run_with_settings(contents=content)
-                self.assertEqual(len(calls), 1)
+                self.assertEqual([(base, bearer) for base, bearer, _ in calls],
+                                 [("https://example.test", "env-token")])
                 self.assertEqual(message, {})
         self.receipt.unlink(missing_ok=True)
         settings_dir = self.role_path.parent / "neotoma-settings.env"
