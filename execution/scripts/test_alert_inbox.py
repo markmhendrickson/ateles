@@ -188,6 +188,80 @@ def wrapped_record(number):
     return item
 
 
+def layered_record(number):
+    item = wrapped_record(number)
+    layers = [item, item["snapshot"], item["snapshot"]["observation"]]
+    leaf = layers[-1]["fields"]
+    for layer in layers:
+        for field in (
+            "entity_id", "status", "tags", "level", "title", "created_at", "updated_at"
+        ):
+            if field == "level":
+                layer[field] = "warn"
+            elif field == "updated_at":
+                layer[field] = item["created_at"]
+            else:
+                layer[field] = leaf.get(field, item.get(field))
+    leaf["entity_id"] = item["entity_id"]
+    leaf["level"] = "warn"
+    leaf["created_at"] = item["created_at"]
+    leaf["updated_at"] = item["created_at"]
+    return item, [*layers, leaf]
+
+
+@pytest.mark.parametrize("command", ["list", "watch"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "entity_id", "entity_type", "status", "tags", "level", "title",
+        "created_at", "updated_at",
+    ],
+)
+@pytest.mark.parametrize("layer", range(4))
+@pytest.mark.parametrize("fault", ["conflict", "malformed", "missing"])
+def test_every_layer_refuses_inconsistent_fields_before_output(
+    monkeypatch, capsys, command, field, layer, fault
+):
+    bad, layers = layered_record(2)
+    target = layers[layer]
+    if fault == "missing":
+        target.pop(field)
+    elif fault == "malformed":
+        target[field] = 17
+    elif field == "entity_id":
+        target[field] = eid(3)
+    elif field == "entity_type":
+        target[field] = "task"
+    elif field == "tags":
+        target[field] = ["notify", "level:blocker", "daemon:apis"]
+    elif field in ("created_at", "updated_at"):
+        target[field] = "2020-01-01T00:00:00Z"
+    else:
+        target[field] = "resolved" if field == "status" else "different"
+    query(monkeypatch, {"entities": [row(1), bad], "total": 2})
+    if command == "watch":
+        monkeypatch.setattr(
+            inbox, "watch", lambda level, interval: inbox.watch_once(level)
+        )
+        monkeypatch.setattr(inbox, "_read_seen", lambda: set())
+    assert inbox.main([command]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "alert inbox error:" in captured.err
+    assert field in captured.err or (
+        field == "entity_type" and "record type" in captured.err
+    )
+
+
+def test_resolved_outer_open_inner_is_refused(monkeypatch, capsys):
+    bad, layers = layered_record(2)
+    layers[0]["status"] = "resolved"
+    query(monkeypatch, {"entities": [row(1), bad], "total": 2})
+    assert inbox.main(["list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "mismatched escalation status" in captured.err
+
+
 @pytest.mark.parametrize("layer", range(4))
 @pytest.mark.parametrize("bad_type", [None, "task"])
 def test_snapshot_observation_and_fields_each_require_type(
@@ -263,8 +337,8 @@ def test_watch_rejects_invalid_interval_before_start(monkeypatch, capsys, interv
     "failure,reason",
     [
         (inbox.IncompletePage, "incomplete query"),
-        (inbox.MalformedRecord, "malformed record"),
-        (inbox.SeenStateError, "unreadable seen-state file"),
+        (inbox.SeenStateError, "unreadable seen-state file; check the watch state"),
+        (inbox.SeenStateWriteError, "seen-state write failed; check state storage"),
         (inbox.ConnectionUnavailable, "connection unavailable"),
     ],
 )
@@ -291,6 +365,16 @@ def test_watch_reports_safe_specific_reason_and_retries(
     out = capsys.readouterr().out
     assert len(calls) == 2 and f"alert inbox error: {reason}; retrying" in out
     assert marker not in out and "access_token" not in out
+
+
+def test_watch_refuses_malformed_first_page_without_stdout(monkeypatch, capsys):
+    bad, layers = layered_record(2)
+    layers[0]["status"] = "resolved"
+    query(monkeypatch, {"entities": [row(1), bad], "total": 2})
+    monkeypatch.setattr(inbox, "_read_seen", lambda: set())
+    assert inbox.main(["watch", "--interval", "1"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "mismatched escalation status" in captured.err
 
 
 def test_watch_truncated_page_keeps_seen_file_untouched(monkeypatch, tmp_path, capsys):
@@ -354,8 +438,11 @@ def test_watch_state_write_failure_reports_safe_reason_and_retries(
     captured = capsys.readouterr()
     out = captured.out
     assert len(attempts) == 2
-    assert "alert inbox error: unreadable seen-state file; retrying" in out
-    assert out.count(eid(1)) == 2  # title and ID from the successful retry only
+    assert (
+        "alert inbox error: seen-state write failed; check state storage; retrying"
+        in out
+    )
+    assert out.count(eid(1)) == 4  # each printed attempt contains title and ID
     assert marker not in captured.out + captured.err
     assert inbox._read_seen() == {eid(1)}
 
@@ -435,3 +522,74 @@ def test_watch_unreadable_state_has_safe_reason(monkeypatch, tmp_path, capsys):
         inbox.watch("warn", 1)
     out = capsys.readouterr().out
     assert "unreadable seen-state file" in out and "secret-token" not in out
+
+
+def test_watch_state_read_oserror_has_safe_reason(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
+    marker = "secret-token?access_token=hidden"
+    real_read = inbox.Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path.name == "alert-inbox-seen.json":
+            raise OSError(marker)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(inbox.Path, "read_text", unreadable)
+    monkeypatch.setattr(
+        inbox.time, "sleep", lambda _: (_ for _ in ()).throw(KeyboardInterrupt)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        inbox.watch("warn", 1)
+    captured = capsys.readouterr()
+    assert "unreadable seen-state file; check the watch state" in captured.out
+    assert marker not in captured.out + captured.err
+
+
+def test_print_failure_does_not_save_seen_id(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(inbox.sink, "sink_dir", lambda: tmp_path)
+    monkeypatch.setattr(inbox, "_open_alerts", lambda _: [row(1)])
+    real_print = print
+    calls = []
+
+    def failing_print(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("private-sentinel")
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr("builtins.print", failing_print)
+    with pytest.raises(OSError):
+        inbox.watch_once("warn")
+    assert inbox._read_seen() == set()
+    assert capsys.readouterr().out == ""
+    inbox.watch_once("warn")
+    assert inbox._read_seen() == {eid(1)}
+    assert eid(1) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "timestamp,age",
+    [
+        (None, "age unknown"),
+        ("broken", "age unknown"),
+        ("2030-01-01T00:00:00Z", "0m"),
+        ("2027-01-01T00:00:00", "age unknown"),
+    ],
+)
+def test_age_unknown_or_future_with_pinned_clock(monkeypatch, capsys, timestamp, age):
+    item = row(1)
+    if timestamp is None:
+        item.pop("created_at")
+    else:
+        item["created_at"] = timestamp
+    query(monkeypatch, {"entities": [row(2, minutes=10), item], "total": 2})
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(inbox, "datetime", Clock)
+    assert inbox.main(["list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert eid(1) in lines[0] and lines[0].endswith(age)

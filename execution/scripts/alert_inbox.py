@@ -49,6 +49,10 @@ class SeenStateError(InboxError):
     pass
 
 
+class SeenStateWriteError(InboxError):
+    pass
+
+
 class ConnectionUnavailable(InboxError):
     pass
 
@@ -93,14 +97,40 @@ def _record(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
     entity_id = ids[0]
     if any(value != entity_id for value in ids):
         raise MalformedRecord("mismatched escalation id")
-    snap = layers[-1]
-    tags = snap.get("tags")
-    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
-        raise MalformedRecord("malformed escalation tags")
-    if not isinstance(snap.get("status"), str):
-        raise MalformedRecord("malformed escalation status")
-    if not isinstance(snap.get("title"), str):
-        raise MalformedRecord("malformed escalation title")
+    id_presence = ["entity_id" in layer or "id" in layer for layer in layers]
+    if 1 < sum(id_presence) < len(layers):
+        raise MalformedRecord("missing escalation id")
+    snap = dict(layers[-1])
+    for field in ("status", "tags", "level", "title", "created_at", "updated_at"):
+        present = [field in layer for layer in layers]
+        if not any(present):
+            if field in ("status", "tags", "title"):
+                raise MalformedRecord(f"malformed escalation {field}")
+            continue
+        # A field may live at one layer, or be repeated consistently at every
+        # layer. A partial repetition cannot establish which value is current.
+        if 1 < sum(present) < len(layers):
+            raise MalformedRecord(f"missing escalation {field}")
+        values = [layer[field] for layer in layers if field in layer]
+        if field == "tags":
+            if any(not isinstance(value, list) or not all(
+                isinstance(tag, str) for tag in value
+            ) for value in values):
+                raise MalformedRecord("malformed escalation tags")
+            normalized = [sorted(value) for value in values]
+        elif field in ("status", "title", "level"):
+            if any(not isinstance(value, str) for value in values):
+                raise MalformedRecord(f"malformed escalation {field}")
+            normalized = values
+        else:
+            if any(not isinstance(value, str) for value in values):
+                raise MalformedRecord(f"malformed escalation {field}")
+            normalized = values
+        if any(value != normalized[0] for value in normalized[1:]):
+            raise MalformedRecord(f"mismatched escalation {field}")
+        snap[field] = values[-1]
+    if snap.get("level") is not None and snap["level"] != _level(snap):
+        raise MalformedRecord("mismatched escalation level")
     return snap, entity_id
 
 
@@ -172,15 +202,20 @@ def _open_alerts(min_level: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _when(row: dict[str, Any]) -> datetime:
+def _when(row: dict[str, Any]) -> datetime | None:
     snap, _ = _record(row)
     raw = row.get("updated_at") or row.get("created_at") or snap.get("created_at")
     try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(
-            timezone.utc
-        )
-    except (ValueError, TypeError):
-        return datetime.fromtimestamp(0, timezone.utc)
+        if not isinstance(raw, str):
+            return None
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+    except ValueError:
+        return None
+
+
+def _sort_when(row: dict[str, Any]) -> datetime:
+    return _when(row) or datetime.max.replace(tzinfo=timezone.utc)
 
 
 def _line(row: dict[str, Any], now: datetime) -> str:
@@ -194,13 +229,18 @@ def _line(row: dict[str, Any], now: datetime) -> str:
         ),
         "unknown",
     )
-    age = max(0, int((now - _when(row)).total_seconds() // 60))
+    when = _when(row)
+    age = (
+        f"{max(0, int((now - when).total_seconds() // 60))}m"
+        if when
+        else "age unknown"
+    )
     title = sink._one_line(sink.scrub(snap.get("title", "")), sink.TITLE_MAX)
-    return f"{CLASS[level]} {level} {daemon} {title} {entity_id} {age}m"
+    return f"{CLASS[level]} {level} {daemon} {title} {entity_id} {age}"
 
 
 def list_alerts(min_level: str) -> None:
-    rows = sorted(_open_alerts(min_level), key=_when, reverse=True)
+    rows = sorted(_open_alerts(min_level), key=_sort_when, reverse=True)
     now = datetime.now(timezone.utc)
     for row in rows:
         print(_line(row, now))
@@ -250,41 +290,47 @@ def _write_seen(seen: set[str]) -> None:
         finally:
             tmp.unlink(missing_ok=True)
     except OSError:
-        raise SeenStateError("alert watch state write failed") from None
+        raise SeenStateWriteError("alert watch state write failed") from None
 
 
 def watch_once(min_level: str) -> None:
     seen = _read_seen()
-    rows = sorted(_open_alerts(min_level), key=_when, reverse=True)
+    rows = sorted(_open_alerts(min_level), key=_sort_when, reverse=True)
     now = datetime.now(timezone.utc)
     for row in rows:
         _, entity_id = _record(row)
         if entity_id not in seen:
             line = _line(row, now)
             updated = seen | {entity_id}
+            print(line, flush=True)
             _write_seen(updated)
             seen = updated
-            print(line, flush=True)
 
 
 def watch(min_level: str, interval: float) -> None:
-    print(
-        f"alert inbox watch started (minimum level {min_level}); new alerts print here",
-        flush=True,
-    )
+    started = False
     while True:
         try:
             watch_once(min_level)
+        except MalformedRecord:
+            raise
         except Exception as exc:
             if isinstance(exc, IncompletePage):
                 reason = "incomplete query"
-            elif isinstance(exc, MalformedRecord):
-                reason = "malformed record"
             elif isinstance(exc, SeenStateError):
-                reason = "unreadable seen-state file"
+                reason = "unreadable seen-state file; check the watch state"
+            elif isinstance(exc, SeenStateWriteError):
+                reason = "seen-state write failed; check state storage"
             else:
                 reason = "connection unavailable"
             print(f"alert inbox error: {reason}; retrying", flush=True)
+        else:
+            if not started:
+                print(
+                    f"alert inbox watch started (minimum level {min_level}); new alerts print here",
+                    flush=True,
+                )
+                started = True
         time.sleep(interval)
 
 
