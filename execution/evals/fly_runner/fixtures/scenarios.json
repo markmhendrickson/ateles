@@ -1149,7 +1149,7 @@
       "expect": {
         "exit": 1,
         "ok": false,
-        "reason_contains": "instance_id is missing",
+        "reason_contains": "configured login machine m-codex returned an incomplete answer (FlyInvalid); nothing was launched; retry later",
         "cooled_until": true,
         "local_cli_ran": false,
         "login_mutations": 0,
