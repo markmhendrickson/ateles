@@ -1530,6 +1530,7 @@ def test_daily_first_run_seeds_and_stops_before_removal_or_strip(repo, capsys):
         ("header", "keep-list-header-invalid"),
         ("malformed", "keep-list-malformed"),
         ("unreadable", "keep-list-unreadable"),
+        ("symlink", "keep-list-symlink"),
     ],
 )
 def test_daily_damaged_private_list_stops_cleanup(repo, capsys, damage, reason):
@@ -1541,6 +1542,11 @@ def test_daily_damaged_private_list_stops_cleanup(repo, capsys, damage, reason):
         path.write_text("# wrong\n")
     elif damage == "malformed":
         path.write_text(wp.KEEP_LIST_HEADER + "\nrelative/path\n")
+    elif damage == "symlink":
+        path.unlink()
+        target = Path(repo.home) / "elsewhere.txt"
+        target.write_text(wp.KEEP_LIST_HEADER + "\n")
+        path.symlink_to(target)
     else:
         path.write_bytes(b"\xff")
     code, summ = run_main(repo, "--daily", "--apply")

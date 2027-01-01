@@ -595,7 +595,10 @@ def private_keep_paths():
     try:
         if os.path.islink(path):
             return None, "keep-list-symlink"
-        with open(path, encoding="utf-8") as source:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return None, "keep-list-unreadable"
             lines = source.read().splitlines()
     except FileNotFoundError:
         return None, "keep-list-missing"
@@ -633,7 +636,8 @@ def initialise_private_keep_list():
             return "keep-list-seed-failed"
         paths, reason = private_keep_paths()
         try:
-            with open(marker, encoding="utf-8") as source:
+            fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, encoding="utf-8") as source:
                 marker_ok = source.read() == "seeded\n"
         except (OSError, UnicodeError):
             marker_ok = False
@@ -645,7 +649,8 @@ def initialise_private_keep_list():
     if not os.path.isfile(marker) or os.path.islink(marker):
         return "keep-list-seed-marker-invalid"
     try:
-        with open(marker, encoding="utf-8") as source:
+        fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as source:
             if source.read() != "seeded\n":
                 return "keep-list-seed-marker-invalid"
     except (OSError, UnicodeError):
