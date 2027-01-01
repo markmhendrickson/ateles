@@ -208,6 +208,8 @@ class UnroutableLedger:
     _last_emit: float = 0.0
     # entity_id -> {"n": attempts, "reported": ts}
     _unreadable: dict[str, dict] = field(default_factory=dict)
+    # task id -> first time a complete route was observed without a claim.
+    _unclaimed: dict[str, float] = field(default_factory=dict)
     _pending_unreadable: set = field(default_factory=set)
     # field name -> keys this instance deliberately deleted. Consulted by the
     # merge so a delete is not undone by unioning the prior file back in.
@@ -254,6 +256,12 @@ class UnroutableLedger:
             self._unreadable = {
                 k: v for k, v in unreadable.items() if isinstance(v, dict)
             }
+        unclaimed = raw.get("unclaimed")
+        if isinstance(unclaimed, dict):
+            self._unclaimed = {
+                k: float(v) for k, v in unclaimed.items()
+                if isinstance(k, str) and isinstance(v, (int, float))
+            }
         roles = raw.get("roles")
         if isinstance(roles, dict):
             self._roles = {
@@ -279,13 +287,15 @@ class UnroutableLedger:
             # its own instance — the failure mode is invisible data loss that
             # only shows up as a re-page after the next restart.
             tasks, roles, unreadable = dict(self._seen), dict(self._roles), dict(self._unreadable)
+            unclaimed = dict(self._unclaimed)
             try:
                 prior = json.loads(self.path.read_text())
             except (FileNotFoundError, ValueError, OSError):
                 prior = {}
             if isinstance(prior, dict):
                 for key, mine in (
-                    ("tasks", tasks), ("roles", roles), ("unreadable", unreadable)
+                    ("tasks", tasks), ("roles", roles), ("unreadable", unreadable),
+                    ("unclaimed", unclaimed),
                 ):
                     theirs = prior.get(key)
                     if isinstance(theirs, dict):
@@ -310,6 +320,7 @@ class UnroutableLedger:
                     "tasks": tasks,
                     "roles": roles,
                     "unreadable": unreadable,
+                    "unclaimed": unclaimed,
                 },
                 sort_keys=True,
             )
@@ -330,6 +341,28 @@ class UnroutableLedger:
             log.warning("[unroutable] could not persist ledger to %s: %s", self.path, exc)
 
     # ── decision logic (unit-tested, no I/O) ───────────────────────────────
+
+    def track_unclaimed(self, entity_id: str, now: float) -> float:
+        """Keep the first observed time through restarts."""
+        if not self._loaded:
+            self.load()
+        if entity_id not in self._unclaimed:
+            self._unclaimed[entity_id] = now
+            self._tombstones.get("unclaimed", set()).discard(entity_id)
+            self.save()
+        return self._unclaimed[entity_id]
+
+    def clear_unclaimed(self, entity_id: str) -> None:
+        if not self._loaded:
+            self.load()
+        if self._unclaimed.pop(entity_id, None) is not None:
+            self._tombstones.setdefault("unclaimed", set()).add(entity_id)
+            self.save()
+
+    def unclaimed_candidates(self) -> dict[str, float]:
+        if not self._loaded:
+            self.load()
+        return dict(self._unclaimed)
 
     def should_escalate(self, entity_id: str, fp: str, now: float) -> tuple[bool, str]:
         """(escalate?, reason). Pure — the caller owns side effects."""
