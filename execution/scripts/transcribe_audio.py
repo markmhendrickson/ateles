@@ -3181,7 +3181,7 @@ def _validate_transcription_result(result: object, *, paired: bool) -> None:
         try:
             if "segments" in raw:
                 require(isinstance(raw["segments"], list) and bool(raw["segments"]), "raw_response.segments")
-                events = []
+                has_content = False
                 for segment in raw["segments"]:
                     _validate_elevenlabs_raw_body(segment)
                     require("transcripts" in segment, "raw_response.segment.transcripts")
@@ -3189,25 +3189,11 @@ def _validate_transcription_result(result: object, *, paired: bool) -> None:
                         channel = _multichannel_channel_index(
                             channel_transcript, position, len(segment["transcripts"])
                         )
-                        timed, _fallback = _accepted_multichannel_content(
+                        timed, fallback = _accepted_multichannel_content(
                             channel_transcript, channel, 0.0
                         )
-                        events.extend(timed)
-                # Empty transcripts are valid no-word evidence. A text-only
-                # split with no timing still cannot establish a
-                # complete result and remains refused.
-                explicitly_empty = all(
-                    segment["transcripts"] and all(
-                        not str(channel_transcript.get("text") or "").strip()
-                        and not any(
-                            isinstance(word, dict) and str(word.get("text") or "").strip()
-                            for word in channel_transcript.get("words") or []
-                        )
-                        for channel_transcript in segment["transcripts"]
-                    )
-                    for segment in raw["segments"]
-                )
-                require(bool(events) or explicitly_empty, "raw_response.segments content")
+                        has_content = has_content or bool(timed or fallback)
+                require(has_content, "raw_response.segments content")
             else:
                 parsed, _language = _parse_elevenlabs_stt_response_raw(raw, result["language"])
                 require(text(parsed), "raw_response content")

@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import types
+from itertools import product
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -731,6 +732,87 @@ def test_split_untimed_text_survives_validation_and_storage(tmp_path, monkeypatc
     assert "partial word timing" in stored["transcription_text"]
 
 
+@pytest.mark.parametrize("other_channel", ["empty", "partial"])
+def test_split_partial_timing_without_other_timed_channel_validates(
+    tmp_path, monkeypatch, other_channel
+):
+    def partial(channel):
+        return {"text": f"{channel} text", "words": [
+            {"type": "word", "text": channel, "start": 0, "end": 0.2},
+            {"type": "word", "text": "text"},
+        ]}
+
+    system = partial("system") if other_channel == "partial" else {"text": "", "words": []}
+    bodies = [{"transcripts": [system, partial("mic")]} for _ in range(2)]
+    result = _transcribe_split_bodies(tmp_path, monkeypatch, bodies)
+    rendered = result["transcription_text"]
+    ta._validate_transcription_result(result, paired=False)
+    assert rendered.count("[Mic]\nmic text") == 2
+    if other_channel == "partial":
+        assert rendered.count("[System]\nsystem text") == 2
+    assert "no speech detected" not in rendered.lower()
+    assert "transcript missing" not in rendered.lower()
+
+
+_CHANNEL_SHAPES = ("timed", "partial", "untimed", "empty", "missing")
+
+
+@pytest.mark.parametrize(
+    "shapes", [*product(_CHANNEL_SHAPES, repeat=2), *product(_CHANNEL_SHAPES, repeat=4)]
+)
+def test_multichannel_content_shape_table(shapes):
+    """The rendered words and validation decision agree for every channel shape."""
+    batches = []
+    expected_words = []
+    for segment_index in range(len(shapes) // 2):
+        transcripts = []
+        for channel_index, channel in enumerate(("system", "mic")):
+            shape = shapes[2 * segment_index + channel_index]
+            if shape == "missing":
+                continue
+            prefix = f"{channel}{'one' if segment_index == 0 else 'two'}"
+            suffix = f"end{'one' if segment_index == 0 else 'two'}{channel}"
+            phrase = f"{prefix} {suffix}"
+            words = [
+                {"type": "word", "text": prefix, "start": 0, "end": 0.2,
+                 "channel_index": channel_index},
+                {"type": "word", "text": suffix, "start": 0.3, "end": 0.5,
+                 "channel_index": channel_index},
+            ]
+            if shape == "partial":
+                words[1].pop("start")
+                words[1].pop("end")
+            elif shape == "untimed":
+                words = []
+            elif shape == "empty":
+                phrase, words = "", []
+            transcripts.append({"text": phrase, "words": words})
+            if phrase:
+                expected_words.extend((prefix, suffix))
+        batches.append((transcripts, float(segment_index)))
+
+    rendered = ta._render_multichannel_batches(batches)
+    result = {
+        "backend": ta.BACKEND_ELEVENLABS, "transcription_engine": "elevenlabs_stt",
+        "transcription_model": "synthetic-model", "transcription_text": rendered,
+        "language": "en", "audio_duration_seconds": float(len(batches)),
+        "file_size_bytes": 9,
+        "raw_response": ({"transcripts": batches[0][0]} if len(batches) == 1 else
+                         {"segments": [{"transcripts": transcripts} for transcripts, _ in batches]}),
+    }
+    expected_valid = bool(expected_words) or len(batches) == 1
+    if expected_valid:
+        ta._validate_transcription_result(result, paired=False)
+    else:
+        with pytest.raises(ta.IncompleteTranscriptionResult):
+            ta._validate_transcription_result(result, paired=False)
+    for word in expected_words:
+        assert rendered.split().count(word) == 1
+    if len(batches) > 1:
+        assert "no speech detected" not in rendered.lower()
+        assert "transcript missing" not in rendered.lower()
+
+
 @pytest.mark.parametrize("text_present", [False, True])
 @pytest.mark.parametrize("word_shape", ["absent", "empty", "untimed", "partial", "timed"])
 def test_split_renderer_and_validator_share_channel_acceptance(text_present, word_shape):
@@ -760,7 +842,7 @@ def test_split_renderer_and_validator_share_channel_acceptance(text_present, wor
         assert "channel 1 (mic): no speech detected" not in rendered
 
 
-def test_split_without_any_timed_evidence_stays_refused():
+def test_split_without_any_timed_evidence_keeps_text():
     raw = {"segments": [{"transcripts": [{"text": "not timestamped"}]}]}
     rendered = ta._render_multichannel_batches([(raw["segments"][0]["transcripts"], 0.0)])
     assert "not timestamped" in rendered
@@ -770,9 +852,10 @@ def test_split_without_any_timed_evidence_stays_refused():
         "language": "en", "audio_duration_seconds": 1.0, "file_size_bytes": 9,
         "raw_response": raw,
     }
-    with pytest.raises(ta.IncompleteTranscriptionResult, match="invalid ElevenLabs raw evidence") as exc:
-        ta._validate_transcription_result(result, paired=False)
-    assert "raw_response.segments content" in str(exc.value.__cause__)
+    ta._validate_transcription_result(result, paired=False)
+    assert rendered.count("not timestamped") == 1
+    assert "no speech detected" not in rendered.lower()
+    assert "transcript missing" not in rendered.lower()
 
 
 # ---------------------------------------------------------------------------
