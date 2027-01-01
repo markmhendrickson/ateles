@@ -1088,9 +1088,9 @@ def test_unreadable_fly_ledger_at_start_up_sends_one_blocker(monkeypatch, tmp_pa
     _, notifier = _run_main(monkeypatch, tmp_path, unreadable_ledger=True)
     assert len(notifier.sent) == 2
     blockers = [message for message in notifier.sent
-                if message.startswith("Fly queued build report blocked:")]
+                if message.startswith("Fly dispatcher restart:")]
     assert len(blockers) == 1
-    assert "ledger or machine state is unknown" in blockers[0]
+    assert "cleanup unknown: True; not touched: ledger state unknown" in blockers[0]
 
 
 def test_start_up_runs_no_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):

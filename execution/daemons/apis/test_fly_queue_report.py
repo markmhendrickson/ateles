@@ -340,7 +340,8 @@ def test_prior_orphaned_receipt_does_not_block_later_live_attempt(monkeypatch, t
     later_run = "fly-ffffffffffffffff"
     with ledger._locked():
         doc = ledger._load()
-        doc["owners"]["new"] = fly_runner.this_process_owner("new")
+        doc["owners"]["new"] = {**fly_runner.this_process_owner("new"),
+                                "heartbeat": ledger._clock()}
         ledger._save(doc)
     read_snapshot = ledger.snapshot
     reads = 0
@@ -831,6 +832,22 @@ def test_missing_owner_record_blocks_without_note(monkeypatch):
         "Fly queued build report blocked: ledger or machine state is unknown; "
         "no task note was written."
     ]
+
+
+def test_unknown_queue_read_after_startup_reports_on_later_pass(monkeypatch):
+    notes = _setup(monkeypatch)
+    monkeypatch.setattr(report.fly_runner.FlyLedger, "snapshot", lambda _: {
+        "owners": {},
+        "queue_waiters": {RUN: {"provider": "codex", "task_id": TASK,
+                                "owner": "missing", "review": False}},
+    })
+    notices = Notices()
+
+    asyncio.run(report.report_dead_waiters(notices, suppress_unknown=True))
+    assert notices.messages == []
+    asyncio.run(report.report_dead_waiters(notices))
+    assert notes["writes"] == 0
+    assert notices.keys == {"fly-queue-report:unknown"}
 
 
 def _assert_malformed_queue_identity_blocks(monkeypatch, run_id, task_id):

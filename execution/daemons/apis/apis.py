@@ -8716,12 +8716,18 @@ async def main() -> None:
 
     async def fly_queue_report_sweep() -> None:
         # Reporting stays active in cloud-only mode; this never dispatches work.
+        first_pass = True  # startup settlement has already reported an unknown read
         while True:
             try:
-                await fly_queue_report.report_dead_waiters(notifier)
+                if first_pass:
+                    await fly_queue_report.report_dead_waiters(
+                        notifier, suppress_unknown=True)
+                else:
+                    await fly_queue_report.report_dead_waiters(notifier)
             except Exception as exc:  # noqa: BLE001 — preserve the dispatcher loop
                 log.error("[%s] Fly queue report failed (%s)", DAEMON_NAME,
                           type(exc).__name__)
+            first_pass = False
             await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`

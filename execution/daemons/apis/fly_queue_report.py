@@ -44,8 +44,8 @@ def _note_once(task_id: str, run_id: str, reason: str) -> bool:
     return isinstance(saved, dict) and saved.get("notes") == value
 
 
-async def report_dead_waiters(notifier) -> None:
-    """Observe only; an unknown ledger or Fly read produces one blocker alert."""
+async def report_dead_waiters(notifier, *, suppress_unknown: bool = False) -> None:
+    """Observe only; report an unknown read unless startup already reported it."""
     try:
         ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
         if not ledger.path.exists():
@@ -73,8 +73,9 @@ async def report_dead_waiters(notifier) -> None:
         active = {value for row in machines["machines"]
                   for value in (row["run_id"], row["job_run_id"]) if value}
     except Exception:
-        _send(notifier, "Fly queued build report blocked: ledger or machine state is unknown; "
-              "no task note was written.", "fly-queue-report:unknown")
+        if not suppress_unknown:
+            _send(notifier, "Fly queued build report blocked: ledger or machine state is unknown; "
+                  "no task note was written.", "fly-queue-report:unknown")
         return
 
     for run_id, row in dead:
