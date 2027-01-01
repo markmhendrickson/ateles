@@ -120,6 +120,83 @@ class GateCase(unittest.TestCase):
 
 
 class TaskRules(GateCase):
+    def test_rejected_environment_pair_uses_complete_file_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.env"
+            path.write_text("NEOTOMA_BASE_URL=https://file.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            calls = []
+
+            def server(base, bearer, body):
+                calls.append((base, bearer))
+                if base == "https://env.example.test":
+                    raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+                rows = [task()]
+                found = [row for row in rows if matches(row, body["snapshot_filters"])]
+                return {"entities": found[body["offset"]:body["offset"] + body["limit"]],
+                        "total": len(found), "offset": body["offset"]}
+
+            out = io.StringIO()
+            with patch.dict(os.environ, {"NEOTOMA_BASE_URL": "https://env.example.test",
+                                      "NEOTOMA_BEARER_TOKEN": "env-token"}), \
+                 patch.object(si, "_NEOTOMA_ENV_PATH", path), \
+                 patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+                 patch.object(gate, "_ask", side_effect=server), contextlib.redirect_stdout(out):
+                code = gate.main()
+            payload = json.loads(out.getvalue())
+            self.assertEqual(code, 2)
+            self.assertIn(MOVE, payload["reason"])
+            self.assertIn("file", json.dumps(payload).lower())
+            self.assertNotIn("env-token", out.getvalue())
+            self.assertNotIn("file-token", out.getvalue())
+            self.assertEqual(calls.count(("https://env.example.test", "env-token")), 1)
+            self.assertIn(("https://file.example.test", "file-token"), calls)
+
+    def test_file_pair_alone_answers_task_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.env"
+            path.write_text("NEOTOMA_BASE_URL=https://file.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            calls = []
+
+            def server(base, bearer, body):
+                calls.append((base, bearer))
+                return {"entities": [], "total": 0, "offset": body["offset"]}
+
+            out = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), patch.object(si, "_NEOTOMA_ENV_PATH", path), \
+                 patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+                 patch.object(gate, "_ask", side_effect=server), contextlib.redirect_stdout(out):
+                code = gate.main()
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, [("https://file.example.test", "file-token")])
+
+    def test_both_pairs_rejected_announce_credential_cause_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.env"
+            path.write_text("NEOTOMA_BASE_URL=https://file.example.test\nNEOTOMA_BEARER_TOKEN=file-token\n")
+            calls = []
+
+            def server(base, bearer, body):
+                calls.append(base)
+                raise urllib.error.HTTPError(base, 401, "rejected", {}, None)
+
+            notices = []
+            with patch.dict(os.environ, {"NEOTOMA_BASE_URL": "https://env.example.test",
+                                      "NEOTOMA_BEARER_TOKEN": "env-token"}), \
+                 patch.object(si, "_NEOTOMA_ENV_PATH", path), \
+                 patch.object(gate, "read_hook_input", return_value={"session_id": "session-one"}), \
+                 patch.object(gate, "_ask", side_effect=server):
+                for _ in range(2):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(gate.main(), 0)
+                    notices.append(json.loads(out.getvalue()) if out.getvalue() else {})
+            self.assertIn("credential", notices[0]["systemMessage"].lower())
+            self.assertNotIn("timeout", notices[0]["systemMessage"].lower())
+            self.assertNotIn("env-token", notices[0]["systemMessage"])
+            self.assertNotIn("file-token", notices[0]["systemMessage"])
+            self.assertNotIn("systemMessage", notices[1])
+            self.assertIn("https://file.example.test", calls)
+
     def test_failed_reads_announce_once_per_session_and_cause(self):
         failures = (
             (TimeoutError("slow read"), "timeout"),

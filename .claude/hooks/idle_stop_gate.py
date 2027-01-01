@@ -164,6 +164,8 @@ def _query(owner: str, base: str, bearer: str, states: tuple[str, ...] | None, l
             data = _ask(base, bearer, body)
             break
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise TaskReadError("credentials", "the task read rejected its credentials (HTTP 401)") from exc
             if attempt == 0:
                 continue
             raise TaskReadError("http", f"the task read returned HTTP {exc.code} twice") from exc
@@ -481,6 +483,14 @@ def _credentials_valid(base: str, bearer: str) -> bool:
             and not parsed.fragment)
 
 
+def _read_with_credentials(owner: str, base: str, bearer: str,
+                           deadline: float) -> tuple[int, list[str], str, list[tuple[str, str, int]]]:
+    total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
+    idle = _within_limit(deadline, lambda: _idle_candidates(
+        query_runnable_tasks(owner, base, bearer), owner)) if total and not unknown else []
+    return total, movable, unknown, idle
+
+
 def _unknown_role() -> int:
     return _block(
         "Owned task state is unknown: task read could not be made "
@@ -539,16 +549,41 @@ def main() -> int:
             if not _credentials_valid(base, bearer):
                 return _allow_read_failure(session_id, role, owner, TaskReadError(
                     "credentials", "Neotoma credentials are missing or malformed, or the address is not https"))
+            source_note = None
             try:
-                total, movable, unknown = read_owned_state(owner, base, bearer, deadline)
-                if unknown:
-                    return _allow_read_failure(session_id, role, owner, TaskReadError("incomplete", unknown))
-                idle = _within_limit(deadline, lambda: _idle_candidates(
-                    query_runnable_tasks(owner, base, bearer), owner)) if total else []
+                total, movable, unknown, idle = _read_with_credentials(owner, base, bearer, deadline)
+            except TaskReadError as exc:
+                env_complete = bool(os.environ.get("NEOTOMA_BASE_URL", "").strip()
+                                    and os.environ.get(si.BEARER_ENV, "").strip())
+                if exc.cause != "credentials":
+                    return _allow_read_failure(session_id, role, owner, exc)
+                if not env_complete:
+                    return _allow_read_failure(session_id, role, owner, TaskReadError(
+                        "credentials", "file credentials were rejected (HTTP 401)"))
+                file_values = si._read_neotoma_env_file()
+                file_base = file_values.get("NEOTOMA_BASE_URL", "").strip()
+                file_bearer = file_values.get(si.BEARER_ENV, "").strip()
+                if not _credentials_valid(file_base, file_bearer):
+                    return _allow_read_failure(session_id, role, owner, TaskReadError(
+                        "credentials", "environment credentials were rejected; no valid complete file pair is available"))
+                try:
+                    total, movable, unknown, idle = _read_with_credentials(owner, file_base, file_bearer, deadline)
+                except TaskReadError as fallback_error:
+                    if fallback_error.cause == "credentials":
+                        fallback_error = TaskReadError(
+                            "credentials", "environment and file credentials were rejected (HTTP 401)")
+                    return _allow_read_failure(session_id, role, owner, fallback_error)
+                except Exception as fallback_error:  # noqa: BLE001 — no partial read proves a refusal
+                    return _allow_read_failure(session_id, role, owner, fallback_error)
+                source_note = "Idle stop gate: environment credentials were rejected; file credentials answered the task read."
             except Exception as exc:  # noqa: BLE001 — no partial read is evidence for a refusal
                 return _allow_read_failure(session_id, role, owner, exc)
+            if unknown:
+                return _allow_read_failure(session_id, role, owner, TaskReadError("incomplete", unknown))
             read_succeeded = True
             if total == 0:
+                if source_note:
+                    print(json.dumps({"systemMessage": source_note}))
                 return 0
             # A turn is refused once, so the one refusal names everything that was found.
             reasons = []
@@ -590,7 +625,9 @@ def main() -> int:
                                    "The refusal receipt could not be written, so another stop may be refused too; "
                                    "dispatch the first task, set blocked_reason, or set status to in_progress.")
             if reasons:
-                return _block(" ".join(reasons))
+                return _block(" ".join(reasons), source_note)
+            if source_note:
+                print(json.dumps({"systemMessage": source_note}))
             return 0
         except Exception as exc:  # noqa: BLE001 — completed reads keep the refusal path
             if read_succeeded:
