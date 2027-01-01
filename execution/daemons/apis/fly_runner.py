@@ -1534,6 +1534,14 @@ class FlyLedger:
             doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
             return doc
 
+    def with_task_recovery_fence(self, decision: Callable[[dict], tuple]):
+        """Keep attempt entry and task recovery ordered under the ledger lock."""
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            doc = snap.document()
+            doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
+            return decision(doc)
+
     def queue_enter(self, run_id: str, provider: str, task_id: str,
                     owner: str, now: float, *, review: bool = False) -> None:
         """Record a waiter before it begins competing for a login machine."""

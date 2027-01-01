@@ -295,6 +295,88 @@ def test_startup_does_not_block_task_with_live_machine_run(monkeypatch, tmp_path
     assert "not touched: " + TASK + ": live machine run" in notices.messages[0]
 
 
+def test_startup_recovers_dead_waiter_despite_unrelated_machine_run(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    other_run = "fly-1111111111111111"
+    with ledger._locked():
+        doc = ledger._load()
+        doc["in_flight"][other_run] = {
+            "run_id": other_run, "owner": "old", "started_at": 1, "deadline": 2,
+            "max_cost_usd": 1, "login": False, "task_id": "ent_other"}
+        ledger._save(doc)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    async def machine_read(_):
+        return _machine_status(run_id=other_run)
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", machine_read)
+    _task_writes(monkeypatch, state)
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "blocked"
+    assert RUN not in ledger.snapshot()["queue_waiters"]
+    assert other_run in ledger.snapshot()["in_flight"]
+    assert "tasks confirmed blocked (1)" in notices.messages[0]
+
+
+def test_startup_leaves_unknown_machine_owner_untouched(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    async def machine_read(_):
+        return _machine_status(run_id="fly-2222222222222222")
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", machine_read)
+    _task_writes(monkeypatch, state)
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert "machine run owner unknown" in notices.messages[0]
+
+
+def test_startup_fences_later_waiter_and_run_before_task_write(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    _task_writes(monkeypatch, state)
+    original = apis._startup_task_evidence
+    later_run = "fly-3333333333333333"
+    injected = False
+
+    def evidence(doc, task_id, machines):
+        nonlocal injected
+        result = original(doc, task_id, machines)
+        if not injected:
+            injected = True
+            with ledger._locked():
+                held = ledger._load()
+                held["owners"]["new"] = fly_runner.this_process_owner("new")
+                held["queue_waiters"][later_run] = {
+                    "provider": "codex", "task_id": TASK, "owner": "new",
+                    "entered_at": 4, "updated_at": 4, "review": False}
+                held["in_flight"][later_run] = {
+                    "run_id": later_run, "owner": "new", "started_at": 4,
+                    "deadline": 5, "max_cost_usd": 1, "login": False, "task_id": TASK}
+                ledger._save(held)
+        return result
+
+    monkeypatch.setattr(apis, "_startup_task_evidence", evidence)
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert injected and state["status"] == "executing"
+    assert set(ledger.snapshot()["queue_waiters"]) == {RUN, later_run}
+    assert later_run in ledger.snapshot()["in_flight"]
+    assert "not touched: " + TASK in notices.messages[0]
+
+
 @pytest.mark.parametrize("evidence,reason", [
     ("in_flight", "in-flight run"),
     ("delivered", "delivered or changed receipt"),
@@ -827,7 +909,7 @@ def test_missing_owner_record_blocks_without_note(monkeypatch):
     asyncio.run(report.report_dead_waiters(notices))
 
     assert notes["writes"] == 0
-    assert notices.keys == {"fly-queue-report:unknown"}
+    assert notices.keys == {"fly-queue-report:unknown:ledger"}
     assert notices.messages == [
         "Fly queued build report blocked: ledger or machine state is unknown; "
         "no task note was written."
@@ -843,11 +925,62 @@ def test_unknown_queue_read_after_startup_reports_on_later_pass(monkeypatch):
     })
     notices = Notices()
 
-    asyncio.run(report.report_dead_waiters(notices, suppress_unknown=True))
+    asyncio.run(report.report_dead_waiters(notices, suppress_unknown_causes={"ledger"}))
     assert notices.messages == []
     asyncio.run(report.report_dead_waiters(notices))
     assert notes["writes"] == 0
-    assert notices.keys == {"fly-queue-report:unknown"}
+    assert notices.keys == {"fly-queue-report:unknown:ledger"}
+
+
+def test_successful_startup_does_not_suppress_first_reporter_read_failure(
+        monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    _task_writes(monkeypatch, state)
+    notices = Notices()
+    reported = set()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices, reported))
+    assert reported == set()
+    initial_count = len(notices.messages)
+    _setup(monkeypatch)
+    monkeypatch.setattr(report.fly_runner.FlyLedger, "snapshot",
+                        lambda _: (_ for _ in ()).throw(OSError("read failed")))
+    asyncio.run(report.report_dead_waiters(notices, suppress_unknown_causes=reported))
+    assert len(notices.messages) == initial_count + 1
+    assert notices.send_kwargs[-1]["dedupe_key"] == "fly-queue-report:unknown:ledger"
+
+
+@pytest.mark.parametrize("reporter_cause,expected_extra", [
+    ("machine", 0), ("ledger", 1),
+])
+def test_first_reporter_suppresses_only_startup_reported_cause(
+        monkeypatch, tmp_path, reporter_cause, expected_extra):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger, stale=True)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+
+    async def unreadable_machine(_):
+        raise OSError("machine read failed")
+
+    monkeypatch.setattr(apis.fly_machine_status, "collect", unreadable_machine)
+    _task_writes(monkeypatch, state)
+    notices = Notices()
+    reported = set()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices, reported))
+    assert reported == {"machine"}
+    assert len(notices.messages) == 1
+    _setup(monkeypatch, complete=False)
+    if reporter_cause == "ledger":
+        monkeypatch.setattr(report.fly_runner.FlyLedger, "snapshot",
+                            lambda _: (_ for _ in ()).throw(OSError("read failed")))
+    asyncio.run(report.report_dead_waiters(notices, suppress_unknown_causes=reported))
+    assert len(notices.messages) == 1 + expected_extra
 
 
 def _assert_malformed_queue_identity_blocks(monkeypatch, run_id, task_id):
@@ -862,7 +995,7 @@ def _assert_malformed_queue_identity_blocks(monkeypatch, run_id, task_id):
     asyncio.run(report.report_dead_waiters(notices))
 
     assert notes["writes"] == 0
-    assert notices.keys == {"fly-queue-report:unknown"}
+    assert notices.keys == {"fly-queue-report:unknown:ledger"}
     assert notices.messages == [
         "Fly queued build report blocked: ledger or machine state is unknown; "
         "no task note was written."
@@ -931,7 +1064,7 @@ def test_report_alerts_are_retryable(monkeypatch, alert_path):
     assert len(notices.send_kwargs) == 1
     assert notices.send_kwargs[0]["dedupe_key"] == {
         "dead_waiter": f"fly-queue-report:{RUN}",
-        "unknown_state": "fly-queue-report:unknown",
+        "unknown_state": "fly-queue-report:unknown:machine",
         "note_write_failure": f"fly-queue-report:note:{RUN}",
     }[alert_path]
     assert notices.send_kwargs[0]["retryable"] is True

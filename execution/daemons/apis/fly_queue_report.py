@@ -44,8 +44,10 @@ def _note_once(task_id: str, run_id: str, reason: str) -> bool:
     return isinstance(saved, dict) and saved.get("notes") == value
 
 
-async def report_dead_waiters(notifier, *, suppress_unknown: bool = False) -> None:
+async def report_dead_waiters(notifier, *,
+                              suppress_unknown_causes: set[str] | frozenset[str] = frozenset()) -> None:
     """Observe only; report an unknown read unless startup already reported it."""
+    cause = "ledger"
     try:
         ledger = fly_runner.FlyLedger(fly_runner.FlyConfig.from_env().ledger_path)
         if not ledger.path.exists():
@@ -66,6 +68,7 @@ async def report_dead_waiters(notifier, *, suppress_unknown: bool = False) -> No
                for run_id, row in dead):
             raise ValueError("unreportable queue identity")
         providers = tuple(sorted({row["provider"] for _, row in dead}))
+        cause = "machine"
         machines = await fly_machine_status.collect(providers)
         fly_machine_status._check_envelope(machines)
         if not machines["complete"]:
@@ -73,9 +76,9 @@ async def report_dead_waiters(notifier, *, suppress_unknown: bool = False) -> No
         active = {value for row in machines["machines"]
                   for value in (row["run_id"], row["job_run_id"]) if value}
     except Exception:
-        if not suppress_unknown:
+        if cause not in suppress_unknown_causes:
             _send(notifier, "Fly queued build report blocked: ledger or machine state is unknown; "
-                  "no task note was written.", "fly-queue-report:unknown")
+                  "no task note was written.", f"fly-queue-report:unknown:{cause}")
         return
 
     for run_id, row in dead:
