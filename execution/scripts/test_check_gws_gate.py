@@ -24,14 +24,10 @@ class StandIn:
         self.base = base
         self.bin = base / "npm bin"
         self.bin.mkdir()
-        package = base / "npm lib/node_modules/@googleworkspace/cli"
-        package.mkdir(parents=True)
-        (package / "package.json").write_text('{"name":"@googleworkspace/cli","bin":{"gws":"run.py"}}')
-        self.program = package / "run.py"
-        self.program.write_text(PROGRAM)
-        self.program.chmod(0o755)
-        for folder in (self.bin, package, package.parent, package.parent.parent):  # whatever the umask is
-            folder.chmod(0o755)
+        self.bin.chmod(0o755)  # whatever the umask is
+        self.package = base / "npm lib/node_modules/@googleworkspace/cli"
+        self.program = self.package / "run.py"
+        self.moved = 0
         self.home = base / "home"
         self.home.mkdir()
         self.tools = base / "tools"
@@ -44,11 +40,17 @@ class StandIn:
         self.npm()
 
     def npm(self):
+        """It installs a package that is not there. About a damaged one, or a foreign file or link in its way, nothing is assumed."""
         link = self.bin / "gws"
-        if files.is_there(link) and not check._is_original(link):
+        if files.is_there(link) and not check._is_original(link) or self.package.exists() and check._program_of(self.package) is None:
             raise AssertionError("npm refuses")
         if files.is_there(link):
             link.unlink()
+        for folder in (self.package.parents[1], self.package.parent, self.package):
+            if not folder.exists():
+                folder.mkdir(parents=True)
+                folder.chmod(0o755)
+        (self.package / "package.json").write_text('{"name":"@googleworkspace/cli","bin":{"gws":"run.py"}}')
         self.program.write_text(PROGRAM)
         self.program.chmod(0o755)
         link.symlink_to(self.program)
@@ -81,7 +83,7 @@ def stand(tmp_path, monkeypatch):
     for name, value in setup.env.items():
         monkeypatch.setenv(name, value)
     yield setup
-    assert not setup.program.with_name("started").exists()
+    assert not list(setup.base.rglob("started"))
 
 
 @pytest.mark.parametrize("name", ["gws", check.ORIGINAL])
@@ -198,9 +200,73 @@ def test_missing_record_cannot_prove_the_launcher_is_ours(stand):
     (stand.bin / files.RECORD_NAME).unlink()
     result = checked(stand)
     assert "fingerprint: gws; use the move away step above" in result.stderr
-    assert "move away gws.ateles-original, gws" in result.stderr
+    listed = ", ".join((*check.COPIES, check.ORIGINAL, "gws"))
+    assert f"record: {files.RECORD_NAME}; move away {listed}; this record is missing, so" in result.stderr
     follow_printed_steps(stand, result.stderr)
     assert stand.run().stderr == f"not installed: gws; not installed: run {check.INSTALLER}\n"
+
+
+def damage(path, how):
+    """Take this file away or damage it. A link is pointed at another file."""
+    link = path.is_symlink()
+    if how == "missing":
+        path.unlink()
+    elif link:
+        path.unlink()
+        path.symlink_to("elsewhere")
+    else:
+        path.write_text(how)
+
+
+# What is missing or damaged, and how the line begins that names it.
+PARTS = [
+    *((files.RECORD_NAME, how, f"record: {files.RECORD_NAME}; ") for how in ("missing", "bad", "")),
+    *((name, "missing", f"copied file: {name}; ") for name in check.COPIES), *((name, "bad", f"fingerprint: {name}; ") for name in check.COPIES),
+    (check.ORIGINAL, "missing", f"original: {check.ORIGINAL}; it is missing"), (check.ORIGINAL, "bad", f"fingerprint: {check.ORIGINAL}; "),
+    ("gws", "missing", "npm installation: gws; "), ("gws", "bad", "npm installation: gws; move away gws"),
+    ("program", "missing", f"original access: {check.ORIGINAL}; "),
+    *(("package.json", how, "package: ") for how in ("missing", "{", "[]", "{}", '{"name":"other","bin":{"gws":"run.py"}}', '{"name":"@googleworkspace/cli"}')),
+    ("package.json", '{"name":"@googleworkspace/cli","bin":{"gws":"other.py"}}', f"original: {check.ORIGINAL}; move away "),
+    ("package folder", "missing", f"original access: {check.ORIGINAL}; "),
+]
+
+
+@pytest.mark.parametrize("part, how, line", PARTS)
+def test_each_part_that_is_missing_or_damaged_is_named_and_its_steps_solve_it(stand, part, how, line):
+    """After the steps, the next run asks only for the installer, and after that one nothing is left."""
+    stand.install()
+    if part == "package folder":
+        stand.package.rename(stand.base / "gone")
+    else:
+        damage({"program": stand.program, "package.json": stand.package / "package.json"}.get(part, stand.bin / part), how)
+    result = checked(stand)
+    assert [text for text in result.stderr.splitlines() if text.startswith(line)], result.stderr
+    assert part != "package.json" or line != "package: " or f"package: {stand.package / 'package.json'}; move the folder {shlex.quote(str(stand.package))} away" in result.stderr
+    follow_printed_steps(stand, result.stderr)
+    left = check.look(stand.bin)
+    assert {item.kind for item in left} <= {"not installed", "copied file", "launcher version"}, left
+    stand.install()
+    assert check.look(stand.bin) == []
+
+
+def test_a_launcher_that_is_left_alone_is_named_with_its_missing_record(stand):
+    stand.install()
+    for name in (files.RECORD_NAME, check.ORIGINAL, *check.COPIES):
+        (stand.bin / name).unlink()
+    result = checked(stand)
+    assert f"record: {files.RECORD_NAME}; move away gws; this record is missing, so" in result.stderr
+    assert all(f"copied file: {name}; " in result.stderr for name in check.COPIES)
+    follow_printed_steps(stand, result.stderr)
+    assert {item.kind for item in check.look(stand.bin)} == {"not installed"}
+
+
+@pytest.mark.parametrize("how", ["missing", "{"])
+def test_a_damaged_package_is_named_without_the_launcher_too(stand, how):
+    damage(stand.package / "package.json", how)
+    found = check.look(stand.bin)
+    assert [item.kind for item in found] == ["package", "npm installation"]
+    follow_printed_steps(stand, stand.run().stderr)
+    assert [item.kind for item in check.look(stand.bin)] == ["not installed"]
 
 
 @pytest.mark.parametrize("name", [check.ORIGINAL, *check.COPIES, "gws"])
@@ -409,7 +475,8 @@ def test_unreadable_path_exits_one(stand, name):
 FAULTS = ("incomplete checkout", "folder mode", "part", "bad record", "changed module",
           "changed launcher", "writable module", "launcher not executable", "writable program",
           "missing gws", "foreign gws", "missing original",
-          "missing module", "module from another checkout")
+          "missing module", "module from another checkout",
+          "missing record", "missing package.json", "damaged package.json", "missing package")
 
 
 def follow_printed_steps(stand, report):
@@ -425,6 +492,10 @@ def follow_printed_steps(stand, report):
                 if name in names:
                     assert files.is_there(stand.bin / name), (name, report)
                     (stand.bin / name).unlink()
+        if "move the folder " in step:
+            folder = Path(shlex.split(step.split("move the folder ", 1)[1].split(" away;", 1)[0])[0])
+            stand.moved += 1
+            folder.rename(stand.base / f"moved {stand.moved}")
         if "chmod go-w " in step:
             args = shlex.split(step.split("chmod go-w ", 1)[1].split(";", 1)[0])
             assert len(args) == 1, step
@@ -476,6 +547,14 @@ def inject(stand, fault, monkeypatch):
         (path / check.ORIGINAL).unlink()
     elif fault == "missing module":
         (path / check.COPIES[0]).unlink()
+    elif fault == "missing record":
+        (path / files.RECORD_NAME).unlink()
+    elif fault == "missing package.json":
+        (stand.package / "package.json").unlink()
+    elif fault == "damaged package.json":
+        (stand.package / "package.json").write_text("{")
+    elif fault == "missing package":
+        stand.package.rename(stand.base / "gone")
     elif fault == "module from another checkout":
         (path / check.COPIES[2]).unlink()
         (path / check.COPIES[2]).symlink_to(stand.base / "other-checkout.py")
@@ -489,14 +568,18 @@ EXPECTED = {"incomplete checkout": ("checkout", check.SOURCES[0]),
             "writable program": ("original mode", check.ORIGINAL),
             "missing gws": ("npm installation", "gws"), "foreign gws": ("npm installation", "gws"),
             "missing original": ("npm installation", "gws"), "missing module": ("copied file", check.COPIES[0]),
-            "module from another checkout": ("fingerprint", check.COPIES[2])}
+            "module from another checkout": ("fingerprint", check.COPIES[2]),
+            "missing record": ("record", files.RECORD_NAME), "missing package.json": ("package", "package.json"),
+            "damaged package.json": ("package", "package.json"), "missing package": ("original access", check.ORIGINAL)}
 
 
 def compatible(faults):
     """Leave out two faults that cannot be there at the same moment."""
     choices = ({"missing gws", "foreign gws", "changed launcher", "launcher not executable"},
                {"missing module", "changed module"},
-               {"missing original", "writable program"})
+               {"bad record", "missing record"},
+               {"missing original", "writable program", "missing package"},  # without the link, this run cannot know its package
+               {"missing original", "missing package.json", "damaged package.json", "missing package"})
     return all(len(set(faults) & group) <= 1 for group in choices)
 
 

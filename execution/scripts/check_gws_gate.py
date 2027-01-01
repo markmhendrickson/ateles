@@ -37,14 +37,27 @@ def _is_launcher(path):
         return False
 
 
+def _package(program):
+    """The folder of npm's package that this program is in, or None."""
+    return next((parent for parent in program.parents if parent.parts[-3:] == ("node_modules", *PACKAGE.split("/"))), None)
+
+
+def _program_of(package):
+    """The program that this package names as its gws, or None if its package.json is missing or damaged, or is that of another package."""
+    try:
+        data = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        return (package / data["bin"]["gws"]).resolve() if data["name"] == PACKAGE else None
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _is_original(path):
     """Whether this is npm's link to the program that the installed package itself names as its gws."""
     try:
         program = path.resolve(strict=True)
-        folder = next(parent for parent in program.parents if parent.parts[-3:] == ("node_modules", *PACKAGE.split("/")))
-        package = json.loads((folder / "package.json").read_text(encoding="utf-8"))
-        return path.is_symlink() and package["name"] == PACKAGE and (folder / package["bin"]["gws"]).resolve() == program
-    except (OSError, RuntimeError, StopIteration, ValueError, KeyError, TypeError):
+        package = _package(program)
+        return path.is_symlink() and package is not None and _program_of(package) == program
+    except (OSError, RuntimeError):
         return False
 
 
@@ -133,10 +146,10 @@ def look(folder):
     launcher = _is_launcher(launcher_path)
     original = _is_original(original_path)
     npm_link = _is_original(launcher_path)
-    if record_present and record is None:
-        copied = [name for name in (*COPIES, ORIGINAL, *(("gws",) if not npm_link else ())) if is_there(folder / name)]
+    copied = [name for name in (*COPIES, ORIGINAL, *(("gws",) if launcher else ())) if is_there(folder / name)]
+    if copied and not record_present or record_present and record is None:
         add("record", RECORD_NAME, move(RECORD_NAME, *copied) +
-            "; nothing shows whose copied files they are")
+            f"; this record is {'damaged' if record_present else 'missing'}, so nothing shows whose copied files they are")
         for name in COPIES:
             if not is_there(folder / name):
                 add("copied file", name, "check again after the steps above")
@@ -144,7 +157,7 @@ def look(folder):
     if record is not None:
         for name in (ORIGINAL, *COPIES, *(("gws",) if launcher else ())):
             path = folder / name
-            if name in COPIES and (record_present or launcher) and not is_there(path):
+            if name in COPIES and record_present and not is_there(path):
                 add("copied file", name, "check again after the steps above")
             if is_there(path) and fingerprint(contents(path)) not in record:
                 add("fingerprint", name, move(name))
@@ -186,6 +199,15 @@ def look(folder):
             add("launcher version", "gws", "check again after the steps above")
     elif npm_link:
         add("not installed", "gws", "not installed: check again after the steps above")
+    if launcher and not is_there(original_path):
+        add("original", ORIGINAL, "it is missing; the npm installation below brings the program back, and the installer this link")
+    elif launcher and not original:
+        add("original", ORIGINAL, move(ORIGINAL) + "; it does not lead to the program that npm's package names")
+    # Last before npm: the steps above may concern files in this folder.
+    packages = {_package(path.resolve()) for path in (original_path, launcher_path) if path.is_symlink()} - {None}
+    for package in sorted(packages):
+        if is_there(package) and _program_of(package) is None:
+            add("package", str(package / "package.json"), f"move the folder {shlex.quote(str(package))} away; this file is missing, damaged or of another package")
     if needs_npm or "gws" in moved or not is_there(launcher_path):
         # npm cannot replace a foreign original. This entry follows every move.
         preparation = move("gws")
