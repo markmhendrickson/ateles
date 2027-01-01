@@ -789,8 +789,11 @@ For each matched calendar event:
   Treat a completed ineligible stored-attendee check as REJECTED, not UNVERIFIED;
   use the matched calendar_event_id if the stored event has no retrieved entity id.
   Paraphrase every derived output without quote marks, including the report,
-  stored fields and reply. Keep the transcript stem only in the watcher's
-  completion marker; use the opaque reference for the report and stored fields.
+  generated analysis fields and reply. The unmodified raw transcript attachment,
+  the watcher's stem-based completion marker, and the invoking `agent_message`
+  are the only places the supplied path or stem may appear; never copy either
+  into a generated analysis field or name. Use the opaque reference for the
+  report path and generated analysis fields and names.
 
 If no calendar event matches within the ±90-minute window, note
 `_Calendar: no matching event found._` and proceed without it.

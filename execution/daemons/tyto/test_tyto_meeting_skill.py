@@ -177,7 +177,10 @@ def test_default_prompt_defers_person_data_to_skill_checks(rig):
     assert 'completed ineligible stored-attendee check as REJECTED' in instructions
     assert 'matched calendar_event_id if the stored event has no retrieved entity id' in instructions
     assert 'Paraphrase every derived output without quote marks' in instructions
-    assert "Keep the transcript stem only in the watcher's" in instructions
+    assert ('The unmodified raw transcript attachment,\n  the watcher\'s '
+            'stem-based completion marker, and the invoking `agent_message`\n'
+            '  are the only places the supplied path or stem may appear; never '
+            'copy either\n  into a generated analysis field or name.') in instructions
     for conflicting_instruction in (
         'Extract title, attendees',
         'Cross-reference attendees with speaker labels',
@@ -212,6 +215,15 @@ def test_analyze_meeting_person_data_fail_closed_contract():
     reply = skill.split('## Step 11: Surface to the user', 1)[1]
     assert 'exact email or other exact identifier match' in checks
     assert 'entity records a relationship to the operator' in checks
+    relationship_rule = ('a relationship requires record content stating a relationship '
+                         'to the operator or a recorded prior interaction with the operator; '
+                         'a present but empty or unrelated `relationship` or `context` '
+                         'field is `no recorded relationship`.')
+    eligibility = checks.split('**ELIGIBILITY CHECK', 1)[1].split('**CONTACT-LINK CHECK', 1)[0]
+    contact_link = checks.split('**CONTACT-LINK CHECK', 1)[1].split('**Reused calendar event', 1)[0]
+    for section in (eligibility, contact_link):
+        assert relationship_rule in section
+    assert "the field's presence alone does not count" in checks
     assert 'no objection or stop-tracking marker' in checks
     assert 'BEFORE the `calendar_event` is stored' in checks
     assert 'Before creating any `REFERS_TO` edge' in checks
@@ -221,31 +233,38 @@ def test_analyze_meeting_person_data_fail_closed_contract():
     assert 'retry the read' in checks
     calendar_read = ('Calendar read failed: eligibility UNVERIFIED; event id '
                      '<entity_id if retrieved, otherwise calendar_event_id>; '
-                     'retry the read; no attendee or calendar-event data from that match '
-                     'is stored or linked by this run; the meeting analysis is stored '
+                     'retry the read; no derived attendee or calendar-event data from that match '
+                     'is stored or linked by this run (the unmodified raw transcript attachment '
+                     'and the invoking message are the only raw-source copies); the meeting analysis is stored '
                      'without the calendar link.')
     ineligible_attendee = ('Calendar event not linked: stored attendee ineligible '
                            '(check completed); event id <calendar_event_id or entity_id>; '
-                           'review the stored attendee record; no attendee or calendar-event '
+                           'review the stored attendee record; no derived attendee or calendar-event '
                            'data from that match is '
-                           'stored or linked by this run; the meeting analysis is stored '
+                           'stored or linked by this run (the unmodified raw transcript attachment '
+                           'and the invoking message are the only raw-source copies); the meeting analysis is stored '
                            'without the calendar link.')
     contact_unverified = ('Contact lookup UNVERIFIED: <role label>; id <contact entity id '
                           'if known, otherwise source reference>; retry the exact-identifier '
-                          'lookup and relationship/objection read; no contact is created '
-                          'or linked; the meeting analysis is stored with a role label '
+                          'lookup and relationship/objection read; no derived contact data is created '
+                          'or linked by this run (the unmodified raw transcript attachment '
+                          'and the invoking message are the only raw-source copies); the meeting analysis is stored with a role label '
                           'and without a contact link.')
     attendee_unverified = ('Attendee eligibility UNVERIFIED: event id '
                            '<calendar_event_id or entity_id>; retry the exact-identifier '
-                           'lookup and relationship/objection read; no data for the affected '
-                           'attendee is stored or linked by this run; the meeting analysis '
+                           'lookup and relationship/objection read; no derived attendee data '
+                           'is stored or linked by this run (the unmodified raw transcript '
+                           'attachment and the invoking message are the only raw-source copies); '
+                           'the meeting analysis '
                            'is stored without that attendee.')
     calendar_lookup_unverified = ('Calendar lookup UNVERIFIED: source id <ref>; retry the '
-                                  'calendar search; no attendee or calendar-event data from '
-                                  'that lookup is stored or linked by this run; the meeting '
+                                  'calendar search; no derived attendee or calendar-event data from '
+                                  'that lookup is stored or linked by this run (the unmodified raw '
+                                  'transcript attachment and the invoking message are the only raw-source copies); the meeting '
                                   'analysis is stored without a calendar link.')
     for sentence in (calendar_read, ineligible_attendee, contact_unverified,
                      attendee_unverified, calendar_lookup_unverified):
+        assert 'only raw-source copies' in sentence
         for section in (checks, report, reply):
             assert sentence in section
     assert 'eligibility for reuse UNVERIFIED' not in skill
@@ -292,11 +311,13 @@ def test_analyze_meeting_report_and_watcher_marker_provenance():
     skill = (_ROOT / '.claude/skills/analyze-meeting/SKILL.md').read_text(encoding='utf-8')
     provenance = skill.split('**Opaque provenance.**', 1)[1].split('## Step 1:', 1)[0]
     step_6 = skill.split('## Step 6: Write the report', 1)[1].split('## Step 7:', 1)[0]
-    promise = ('The report file and every stored field use opaque <YYYY-MM-DD>_<ref12> '
-               'provenance; only the watcher completion marker keeps the transcript file '
-               'stem as supplied, and that stem is never copied into the report, a stored '
-               'field or the reply.')
-    for section in (provenance, step_6):
+    store = skill.split('## Step 7:', 1)[1].split('### Relationships', 1)[0]
+    promise = ('The report path and generated analysis fields and names use opaque '
+               '<YYYY-MM-DD>_<ref12> provenance. The unmodified raw transcript '
+               'attachment, the watcher\'s stem-based completion marker, and the '
+               'invoking `agent_message` are the only places the supplied path or stem '
+               'may appear; never copy either into a generated field or name.')
+    for section in (provenance, step_6, store):
         assert promise in section
     stem = 'Speaker Example - Private Meeting'
     ref12 = hashlib.sha256(b'fixture transcript').hexdigest()[:12]
@@ -313,8 +334,8 @@ def test_analyze_meeting_report_and_watcher_marker_provenance():
     assert step_6.count('<transcript_stem>') == 1
     assert 'Its only content is `Analysis written: <ref12>`' in step_6
     assert stem not in f'Analysis written: {ref12}'
-    assert 'report paths and stored keys use the opaque provenance reference' in skill
-    assert 'The watcher completion marker alone keeps the supplied transcript stem' in skill
+    assert 'report paths and generated fields and keys use the opaque provenance reference' in skill
+    assert 'the raw attachment and invoking `agent_message` may contain the supplied path or stem' in skill
 
 
 def test_analyze_meeting_identity_uses_transcript_text_in_every_source_mode():
