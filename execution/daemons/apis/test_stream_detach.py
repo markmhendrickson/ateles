@@ -257,10 +257,14 @@ async def test_cancelled_detached_approval_is_held_with_reason(
             raise apis.fly_runner.FlyLedgerError("ledger unreadable")
         held = ({**receipt, "approval_checkpoint_id": "ent_prior"}
                 if receipt_case == "prior" else receipt)
+        malformed_after_start = started.is_set()
         deliveries = ({"key": held} if receipt_case in {"prior", "current"} else
-                      {"bad": None, "key": receipt} if receipt_case == "bad_before" else
-                      {"key": receipt, "bad": None} if receipt_case == "bad_after" else
-                      {"bad": None} if receipt_case == "bad_only" else {})
+                      {"bad": None, "key": receipt}
+                      if receipt_case == "bad_before" and malformed_after_start else
+                      {"key": receipt, "bad": None}
+                      if receipt_case == "bad_after" and malformed_after_start else
+                      {"bad": None}
+                      if receipt_case == "bad_only" and malformed_after_start else {})
         waiters = ({"fly-" + "c" * 16: {"task_id": task_id,
                     "approval_checkpoint_id": "ent_prior"}}
                    if receipt_case == "other_waiter" else {})
