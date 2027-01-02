@@ -5363,6 +5363,57 @@ async def _dispatch_task(
                 run_agent_session_id=run_agent_session_id,
                 **lifecycle_binding,
             )
+        except asyncio.CancelledError:
+            # A short-lived event loop used to cancel this detached task after
+            # EXECUTING had been written. Do not leave that lifecycle claim
+            # behind when the child never reached an accepted run.
+            reason = (
+                "approved dispatch was cancelled before its outcome was confirmed; "
+                "fresh approval or delivery reconciliation is required"
+            )
+            try:
+                fresh = fetch_task_snapshot(entity_id)
+                if (isinstance(fresh, dict)
+                        and normalize_status(fresh.get("status")) == TaskStatus.EXECUTING.value):
+                    ledger = build_delivery._delivery_ledger().snapshot()
+                    receipts = _task_receipts(ledger, entity_id)
+                    has_run = any(
+                        isinstance(receipt.get("run_id"), str) and receipt["run_id"]
+                        for _, receipt in receipts
+                    )
+                    queued = any(
+                        isinstance(waiter, dict) and waiter.get("task_id") == entity_id
+                        for waiter in ledger.get("queue_waiters", {}).values()
+                    )
+                    if not has_run and not queued:
+                        outcome = _conditional_recovery_write(
+                            entity_id, TaskStatus.EXECUTING.value,
+                            [("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
+                            f"cancelled-approved-{release_key or trigger}",
+                            evidence=_recovery_evidence(fresh),
+                        )
+                    else:
+                        outcome = False
+                    if outcome and run_session:
+                        update_run_session_status(run_session, status="failed")
+                    if outcome and not receipts:
+                        held = fetch_task_snapshot(entity_id)
+                        if isinstance(held, dict):
+                            _file_fresh_checkpoint(
+                                prior_checkpoint_id=release_key,
+                                task_id=entity_id,
+                                task_snapshot=held,
+                                notifier=notifier,
+                                reason=reason,
+                                context_label="cancelled-approved",
+                            )
+            except Exception:  # noqa: BLE001 — cancellation must remain visible
+                log.exception("[%s] cancelled dispatch %s could not be held", DAEMON_NAME, entity_id)
+            notifier.send(
+                f"Approved dispatch {entity_id} was cancelled; task requires read-back and recovery",
+                priority=Priority.BLOCKER, handler=DAEMON_NAME,
+            )
+            raise
         except Exception as exc:
             # Unexpected crash in the spawn machinery itself → record as a
             # failed run.

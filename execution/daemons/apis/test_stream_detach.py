@@ -230,6 +230,46 @@ async def test_detached_run_that_raises_is_logged_and_marks_failed(
     assert failures[0].exc_info and isinstance(failures[0].exc_info[1], RuntimeError)
 
 
+@pytest.mark.asyncio
+async def test_cancelled_detached_approval_is_held_with_reason(
+    monkeypatch, release_store
+):
+    records, brief_id, task_id = release_store
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def cancelled_spawn(*args, **kwargs):
+        started.set()
+        await never.wait()
+
+    _approve_and_run_real(monkeypatch, records, brief_id, cancelled_spawn)
+    monkeypatch.setattr(
+        apis.build_delivery, "_delivery_ledger",
+        lambda: type("Ledger", (), {"snapshot": lambda self: {"deliveries": {}, "queue_waiters": {}}})(),
+    )
+    filed = []
+    monkeypatch.setattr(
+        apis, "_file_fresh_checkpoint", lambda **kwargs: filed.append(kwargs) or "ent_new"
+    )
+
+    def hold(task_id_arg, expected, writes, suffix, *, evidence):
+        assert expected == "executing"
+        assert task_id_arg == task_id
+        records[task_id]["snapshot"].update(dict(writes))
+        return True
+
+    monkeypatch.setattr(apis, "_conditional_recovery_write", hold)
+    await apis.handle_event(_event(CHECKPOINT_TYPE, brief_id, "updated", {}), _Notifier())
+    await asyncio.wait_for(started.wait(), timeout=RETURN_TIMEOUT)
+    tasks = list(apis._background_dispatch_tasks)
+    assert len(tasks) == 1
+    tasks[0].cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert records[task_id]["snapshot"]["status"] == "blocked"
+    assert "cancelled" in records[task_id]["snapshot"]["blocked_reason"]
+    assert len(filed) == 1
+
+
 # ── Security question from the #1652 review: redelivery after cache eviction ──
 #
 # This settles the open security-review question on #1652. `_seen_created`

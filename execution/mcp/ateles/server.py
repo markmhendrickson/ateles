@@ -2514,6 +2514,8 @@ async def _resolve_checkpoint(
     checkpoint_id: str,
     action: str,
     resolver_aauth_headers: dict[str, str] | None = None,
+    *,
+    consume_inline: bool = True,
 ) -> dict:
     action_lower = action.strip().lower()
     if action_lower not in ("approve", "reject"):
@@ -2635,6 +2637,16 @@ async def _resolve_checkpoint(
             and str(task_snap.get("status") or "").strip().lower() == "declined"
         ):
             action_taken = "rejected — task marked declined"
+
+    if action_lower == "approve" and not consume_inline:
+        # A short-lived caller cannot own a detached dispatch. The daemon's
+        # checkpoint event is the sole consumer of this signed resolution.
+        return {
+            "checkpoint_id": checkpoint_id,
+            "new_status": new_status,
+            "task_entity_id": task_id,
+            "action_taken": "approved — awaiting daemon dispatch",
+        }
 
     if action_lower == "approve":
         # Read the write back before releasing anything. The original defect

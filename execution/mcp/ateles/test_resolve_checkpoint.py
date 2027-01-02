@@ -38,6 +38,7 @@ for _path in (_REPO_ROOT, _MCP_DIR, _SCRIPTS):
         sys.path.insert(0, str(_path))
 
 import resolve_checkpoint as rc  # noqa: E402
+_AWAIT_DISPATCH_READBACK = rc._await_dispatch_readback
 from lib.daemon_runtime.aauth_httpsig import (  # noqa: E402
     jwk_thumbprint,
     public_part_of,
@@ -124,6 +125,74 @@ def _denial_store(tmp_path, monkeypatch) -> Path:
 @pytest.fixture(autouse=True)
 def _no_batch_delay(monkeypatch):
     monkeypatch.setattr(rc, "BATCH_ITEM_DELAY_SECONDS", 0)
+    monkeypatch.setattr(rc, "DISPATCH_READBACK_SECONDS", 0)
+    monkeypatch.setattr(rc, "_await_dispatch_readback", lambda *_: True)
+
+
+def test_cli_approval_does_not_consume_inline(monkeypatch):
+    calls = []
+
+    async def resolve(checkpoint_id, action, resolver_aauth_headers=None, *, consume_inline=True):
+        calls.append((checkpoint_id, action, consume_inline))
+        return {"new_status": "approved"}
+
+    monkeypatch.setattr(rc.ateles_server, "_resolve_checkpoint", resolve)
+    assert rc._submit_resolution("ent_cp", "approve", {"signature": "test"}) == {
+        "new_status": "approved"
+    }
+    assert calls == [("ent_cp", "approve", False)]
+
+
+def test_cli_exit_before_daemon_dispatch_leaves_task_held(monkeypatch, capsys):
+    key_text, _key, jkt = _key_material()
+    checkpoint = _checkpoint_entity("ent_cp")
+    task = {"entity_type": "task", "snapshot": {"status": "awaiting_approval"}}
+    reads = {"/entities/ent_cp": checkpoint, "/entities/ent_task_1": task}
+
+    async def resolve(checkpoint_id, action, resolver_aauth_headers=None, *, consume_inline=True):
+        assert consume_inline is False
+        checkpoint["snapshot"]["status"] = "approved"
+        return {"new_status": "approved"}
+
+    monkeypatch.setattr(rc.ateles_server, "_get", lambda path: reads.get(path))
+    monkeypatch.setattr(
+        rc.ateles_server, "_checkpoint_resolver_authority", lambda *_: (SUB, jkt, OWNER)
+    )
+    monkeypatch.setattr(rc.ateles_server, "_resolve_checkpoint", resolve)
+    monkeypatch.setattr(rc, "sign_checkpoint_resolution", lambda *args, **kwargs: {"signature": "test"})
+    monkeypatch.setattr(rc, "_await_dispatch_readback", lambda *_: False)
+    monkeypatch.setattr(
+        rc.subprocess,
+        "run",
+        mock.Mock(side_effect=[_op_result(), _op_result(key_text)]),
+    )
+
+    assert rc.main(["ent_cp", "approve", "--key-ref", KEY_REF]) == rc.EXIT_FAILURE
+    assert task["snapshot"]["status"] == "awaiting_approval"
+    assert checkpoint["snapshot"].get("resolved_dispatched") is not True
+    assert "daemon run not confirmed" in capsys.readouterr().out
+
+
+def test_dispatch_readback_requires_run_id(monkeypatch):
+    import build_delivery
+
+    checkpoint = _checkpoint_entity("ent_cp", status="approved")
+    checkpoint["snapshot"]["resolved_dispatched"] = True
+    task = {"entity_type": "task", "snapshot": {"status": "executing"}}
+    monkeypatch.setattr(
+        rc.ateles_server,
+        "_get",
+        lambda path: checkpoint if path.endswith("ent_cp") else task,
+    )
+    receipt = {"task_id": "ent_task_1", "run_id": ""}
+    monkeypatch.setattr(
+        build_delivery,
+        "_delivery_ledger",
+        lambda: mock.Mock(snapshot=lambda: {"deliveries": {"key": receipt}}),
+    )
+    assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
+    receipt["run_id"] = "run_1"
+    assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is True
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +244,7 @@ def test_approve_signs_with_checkpoint_authority_and_requires_approved_readback(
         )
         return signed_headers
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         resolve_calls.append((checkpoint_id_arg, action, resolver_aauth_headers))
         return {
             "checkpoint_id": checkpoint_id_arg,
@@ -227,7 +296,7 @@ def test_readback_still_awaiting_prints_failed_and_exits_1(capsys):
     checkpoint_id = "ent_cp_stuck"
     entity = _checkpoint_entity(checkpoint_id)
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {
             "checkpoint_id": checkpoint_id_arg,
             "new_status": "approved",
@@ -522,7 +591,7 @@ def test_op_read_happens_only_after_confirmation(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved"}
 
     with (
@@ -594,7 +663,8 @@ def test_batch_stops_at_first_failure_unless_keep_going(tmp_path, capsys):
             "content-type": "application/json",
         }
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
+        assert kwargs["consume_inline"] is False
         return {
             "checkpoint_id": checkpoint_id_arg,
             "new_status": "approved",
@@ -789,7 +859,7 @@ def test_selection_listed_before_confirmation_and_release_result_shown(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved", "action_taken": "approved and task released"}
 
     with (
@@ -923,7 +993,7 @@ def test_real_run_signs_out_before_reading_key(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved"}
 
     with (

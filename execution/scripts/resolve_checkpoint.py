@@ -61,6 +61,8 @@ ENV_KEY_REF = "ATELES_CHECKPOINT_RESOLVER_OP_REF"
 TITLE_MAX = 60
 REASON_MAX = 160
 BATCH_ITEM_DELAY_SECONDS = 2.0
+DISPATCH_READBACK_SECONDS = 15.0
+DISPATCH_READBACK_INTERVAL_SECONDS = 1.0
 OP_ENV_ALLOWLIST = (
     "HOME",
     "PATH",
@@ -327,8 +329,41 @@ def _submit_resolution(
             checkpoint_id,
             action,
             resolver_aauth_headers=headers,
+            consume_inline=action != "approve",
         )
     )
+
+
+def _await_dispatch_readback(checkpoint_id: str, task_id: str) -> bool:
+    """Require a daemon claim and a real Fly run, not merely EXECUTING."""
+    import build_delivery
+
+    deadline = time.monotonic() + DISPATCH_READBACK_SECONDS
+    while True:
+        checkpoint = ateles_server._get(f"/entities/{checkpoint_id}")
+        task = ateles_server._get(f"/entities/{task_id}")
+        if checkpoint is not None and task is not None:
+            brief = ateles_server._snapshot_of(checkpoint)
+            task_snapshot = ateles_server._snapshot_of(task)
+            if brief.get("resolved_dispatched") is True and str(
+                task_snapshot.get("status") or ""
+            ).lower() in {"executing", "verified", "done"}:
+                try:
+                    ledger = build_delivery._delivery_ledger().snapshot()
+                    receipts = ledger.get("deliveries", {})
+                    if any(
+                        isinstance(receipt, dict)
+                        and receipt.get("task_id") == task_id
+                        and isinstance(receipt.get("run_id"), str)
+                        and bool(receipt["run_id"])
+                        for receipt in receipts.values()
+                    ):
+                        return True
+                except (OSError, ValueError, TypeError):
+                    pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(DISPATCH_READBACK_INTERVAL_SECONDS)
 
 
 def _read_back_status(checkpoint_id: str) -> str:
@@ -419,9 +454,18 @@ def resolve_one(
         _print_result_line(checkpoint_id, title, status, failed=True, detail=detail)
         raise ReportedResolveError(detail)
 
+    if action == "approve":
+        task_id = str(snap.get("task_entity_id") or "")
+        if not task_id or not _await_dispatch_readback(checkpoint_id, task_id):
+            detail = "approval recorded; daemon run not confirmed within read-back window"
+            _print_result_line(checkpoint_id, title, status, failed=True, detail=detail)
+            raise ReportedResolveError(detail)
+
     # The server says separately whether the held task was released; an
     # approved checkpoint is not proof that the work resumed.
     action_taken = result.get("action_taken") if isinstance(result, dict) else None
+    if action == "approve":
+        action_taken = "daemon run accepted"
     _print_result_line(
         checkpoint_id, title, status, detail=str(action_taken) if action_taken else None
     )

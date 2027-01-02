@@ -464,6 +464,24 @@ class TestResolveCheckpoint(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(readback.stop)
         self.addCleanup(owner.stop)
 
+    @patch("server._consume_checkpoint_resolution")
+    @patch("server._correct", return_value=True)
+    @patch("server._get")
+    async def test_short_lived_resolver_only_signs_approval(
+        self, mock_get, _mock_correct, mock_consume
+    ):
+        mock_get.side_effect = [
+            {"entity_type": "checkpoint_brief", "snapshot": {
+                "status": "awaiting_operator", "task_entity_id": "ent_task_1"}},
+            {"entity_type": "checkpoint_brief", "snapshot": {
+                "status": "approved", "task_entity_id": "ent_task_1"}},
+        ]
+        result = await srv._resolve_checkpoint(
+            "ent_cp1", "approve", _DUMMY_RESOLVER_HEADERS, consume_inline=False
+        )
+        self.assertEqual(result["action_taken"], "approved — awaiting daemon dispatch")
+        mock_consume.assert_not_called()
+
     @patch("server._get")
     async def test_missing_authenticated_resolver_context_cannot_resolve(
         self, mock_get
