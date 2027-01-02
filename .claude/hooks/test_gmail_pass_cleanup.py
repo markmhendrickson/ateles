@@ -116,6 +116,15 @@ def test_the_end_of_another_tool_gives_no_warning(home):
     assert home.warning({"tool_name": "Read"}) == "" and home.records() == ["use-1"]
 
 
+@pytest.mark.parametrize("name", [{}, {"tool_name": None}])
+def test_matching_ids_without_tool_name_close_only_their_approval(home, name):
+    """The id of the command says which one ended. These settings send only the end of Bash commands here."""
+    home.open(number="first")
+    home.open(session="session-b", number="other")
+    assert home.warning({"session_id": "session-a", "tool_use_id": "first", **name}) == ""
+    assert home.records() == ["other"]
+
+
 def test_an_end_without_an_approval_leaves_no_trace(home):
     home.end()
     assert not home.state.exists()
