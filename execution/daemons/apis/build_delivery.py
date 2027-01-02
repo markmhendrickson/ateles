@@ -1672,7 +1672,10 @@ def approved_run_receipt(document: dict, checkpoint_id: str, task_id: str) -> bo
                 and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)
                 and isinstance(branch, str) and EXISTING_BRANCH_RE.fullmatch(branch)):
             return False
-        if run_id in in_flight or entry.get("status") != "launching":
+        status = entry.get("status")
+        if (status == "launching" and run_id in in_flight
+                or isinstance(status, str) and status != "launching"
+                and status in _RECOGNIZED_RECEIPT_STATUSES):
             return True
     return False
 

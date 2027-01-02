@@ -5386,7 +5386,7 @@ async def _dispatch_task(
                         ledger = build_delivery._delivery_ledger().snapshot()
                         has_run = bool(release_key) and build_delivery.approved_run_receipt(
                             ledger, release_key, entity_id)
-                        waiters = ledger["queue_waiters"]
+                        waiters = ledger.get("queue_waiters", {})
                         if not isinstance(waiters, dict):
                             raise ValueError("unreadable queue waiters")
                         queued = any(

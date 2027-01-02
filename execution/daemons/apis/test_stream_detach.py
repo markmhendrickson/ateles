@@ -231,9 +231,9 @@ async def test_detached_run_that_raises_is_logged_and_marks_failed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("receipt_case", ["empty", "unreadable", "prior", "current"])
 async def test_cancelled_detached_approval_is_held_with_reason(
-    monkeypatch, release_store, unreadable
+    monkeypatch, release_store, receipt_case
 ):
     records, brief_id, task_id = release_store
     started = asyncio.Event()
@@ -244,10 +244,16 @@ async def test_cancelled_detached_approval_is_held_with_reason(
         await never.wait()
 
     _approve_and_run_real(monkeypatch, records, brief_id, cancelled_spawn)
+    receipt = {"task_id": task_id, "approval_checkpoint_id": brief_id,
+               "status": "updated", "branch": "cicada/current", "token": "a" * 32,
+               "run_id": "fly-" + "b" * 16}
     def ledger_snapshot(self):
-        if unreadable:
+        if receipt_case == "unreadable":
             raise OSError("ledger unreadable")
-        return {"deliveries": {}, "queue_waiters": {}, "in_flight": {}}
+        held = ({**receipt, "approval_checkpoint_id": "ent_prior"}
+                if receipt_case == "prior" else receipt)
+        return {"deliveries": {"key": held} if receipt_case in {"prior", "current"} else {},
+                "in_flight": {}}
 
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger",
                         lambda: type("Ledger", (), {"snapshot": ledger_snapshot})())
@@ -263,16 +269,22 @@ async def test_cancelled_detached_approval_is_held_with_reason(
         return True
 
     monkeypatch.setattr(apis, "_conditional_recovery_write", hold)
-    await apis.handle_event(_event(CHECKPOINT_TYPE, brief_id, "updated", {}), _Notifier())
+    notifier = _Notifier()
+    await apis.handle_event(_event(CHECKPOINT_TYPE, brief_id, "updated", {}), notifier)
     await asyncio.wait_for(started.wait(), timeout=RETURN_TIMEOUT)
     tasks = list(apis._background_dispatch_tasks)
     assert len(tasks) == 1
     tasks[0].cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    if receipt_case == "current":
+        assert records[task_id]["snapshot"]["status"] == "executing"
+        assert len(filed) == 0
+        assert any("run found" in message for message in notifier.sent)
+        return
     assert records[task_id]["snapshot"]["status"] == "blocked"
     assert "cancelled" in records[task_id]["snapshot"]["blocked_reason"]
-    assert len(filed) == (0 if unreadable else 1)
-    if unreadable:
+    assert len(filed) == (0 if receipt_case == "unreadable" else 1)
+    if receipt_case == "unreadable":
         assert "unreadable" in records[task_id]["snapshot"]["blocked_reason"]
 
 
