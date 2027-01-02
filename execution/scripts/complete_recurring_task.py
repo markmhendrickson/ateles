@@ -17,6 +17,11 @@ accepts that store only once for each closed task. They cannot close it on
 something that has changed either: the closing is one transaction, which Neotoma
 refuses if this task or the next one was written to since it was looked at.
 
+That transaction cannot watch links, and Neotoma has nothing that can. So the
+links are read once more after the closing. If one is missing by then, if a second
+next task is there, or if that cannot be read, this command opens this task again
+and ends with 1. It says "is closed" only after that check.
+
 Exit codes: 0 done (or shown), 1 refused or failed. Output names ids, dates and
 the rule, never the text of a task.
 """
@@ -39,10 +44,20 @@ from execution.scripts import next_recurring_task as reading  # noqa: E402
 from execution.scripts.metrics import neotoma_io  # noqa: E402
 from execution.scripts.next_recurring_task import Plan, Refused, Requester, Unclear  # noqa: E402
 from lib.capabilities import neotoma_http  # noqa: E402
-from lib.daemon_runtime.task_lifecycle import TaskStatus  # noqa: E402
+from lib.daemon_runtime.task_lifecycle import TaskStatus, is_terminal  # noqa: E402
 from lib.recurrence import RecurrenceError  # noqa: E402
 
 AGAIN = "Run the command again: it says what is done and does the rest."
+UNUSABLE = (neotoma_http.NeotomaRequestError, neotoma_http.NeotomaConfigError, OSError, ValueError, TypeError, AttributeError)
+
+
+def reason(exc: BaseException) -> str:
+    """What went wrong, without the text of an answer."""
+    if isinstance(exc, (Refused, neotoma_http.NeotomaConfigError)):
+        return str(exc)
+    if isinstance(exc, neotoma_http.NeotomaRequestError):
+        return f"Neotoma answered HTTP {exc.status}"
+    return f"Neotoma could not be used ({type(exc).__name__})"
 
 
 def create_next(found: Plan, request: Requester) -> str:
@@ -96,6 +111,34 @@ def close(both: list[dict[str, Any]], closed: date, status: str, request: Reques
         raise Refused(f"something else was written to {' or '.join(one['entity_id'] for one in both)} in the meantime, so this run closed nothing. {AGAIN}") from None
 
 
+def confirm(task_id: str, new: str | None, status: str, closed: date, request: Requester) -> None:
+    """Refused unless this task is closed as written and the next one, and no other, follows it and is part of the same things."""
+    this = reading.read_task(task_id, request)
+    if (this.get("status"), reading.stored_day(this.get("completed_date"))) != (status, closed):
+        raise Refused(f"{task_id} was not read back as closed")
+    if reading.follower(task_id, request) != (new, new is not None):
+        raise Refused(f"the FOLLOWS link of {new} to {task_id} is not there any more" if new else f"a next task of {task_id} has appeared")
+    if new:
+        reading.read_task(new, request, task_id)
+        whole, there = ({row["target_entity_id"] for row in reading.links(request, "PART_OF", source_entity_id=one)} for one in (task_id, new))
+        if whole - there:
+            raise Refused(f"{new} is not linked with PART_OF to {', '.join(sorted(whole - there))}")
+
+
+def open_again(task_id: str, before: str, status: str, request: Requester) -> bool:
+    """Take back the closing that this run wrote, and nothing that someone else wrote since. True if this task is open now."""
+    try:
+        this = version(task_id, request)
+        if this["expected_snapshot"]["status"] == status:
+            this["changes"] = [{"field": "status", "value": before}]
+            request("POST", "/corrections/transaction", {
+                "idempotency_key": f"recurring-open-{task_id}-{this['expected_observation_count']}", "entities": [this]})
+        now = reading.read_task(task_id, request).get("status")
+        return isinstance(now, str) and not is_terminal(now)
+    except (Refused, *UNUSABLE):
+        return False
+
+
 def complete(task_id: str, *, today: date, done: bool = True, apply: bool = False, request: Requester = neotoma_io.request,
              holder: Callable[..., str | None] = routing.resolve_skill, say: Callable[[str], None] = print) -> None:
     """Create the next task, then close this one. Every decision is made by plan(), which is asked again before the closing."""
@@ -118,9 +161,12 @@ def complete(task_id: str, *, today: date, done: bool = True, apply: bool = Fals
     if new:
         say(f"Next task is in place: {new}, due {ready.wanted['due_date']}.")
     close(both, found.closed, status, request)
-    after = reading.read_task(task_id, request)
-    if (after.get("status"), reading.stored_day(after.get("completed_date"))) != (status, found.closed):
-        raise Refused(f"{task_id} was not read back as closed. {AGAIN}")
+    try:
+        confirm(task_id, new, status, found.closed, request)
+    except (Refused, *UNUSABLE) as exc:
+        before = ready.task["status"]
+        state = "is open now" if open_again(task_id, before, status, request) else f"may still be closed; if it is, set its status back to {before}"
+        raise Refused(f"the check after the closing did not pass: {reason(exc)}. {task_id} {state}. {AGAIN}") from None
     say(f"{task_id} is closed as {status}, completed_date {found.closed}.")
 
 
@@ -134,10 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         complete(args.task_id, today=date.today(), done=not args.not_done, apply=args.apply)
     except (Refused, RecurrenceError, neotoma_http.NeotomaConfigError, routing.OperatorIdentityUnavailable) as exc:
         print(f"Refused: {exc}", file=sys.stderr)
-    except neotoma_http.NeotomaRequestError as exc:
-        print(f"Neotoma answered HTTP {exc.status}. The task may be open or closed. {AGAIN}", file=sys.stderr)
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        print(f"Neotoma could not be used ({type(exc).__name__}). The task may be open or closed. {AGAIN}", file=sys.stderr)
+    except UNUSABLE as exc:
+        print(f"{reason(exc)}. The task may be open or closed. {AGAIN}", file=sys.stderr)
     else:
         return 0
     return 1
