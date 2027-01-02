@@ -655,7 +655,47 @@ def test_a_task_that_cannot_be_read_back_is_not_closed(bad):
     assert store.tasks[TASK]["status"] == "pending"
 
 
-@pytest.mark.parametrize("path", ["/store", "/create_relationship", "/corrections/transaction"])
+def lost_answer(store, error, effect=lambda: None):
+    """Neotoma closes the task, but this is all that arrives."""
+    def answer(body):
+        store.answers.clear()
+        store.read("POST", "/corrections/transaction", body)
+        effect()
+        raise error
+    store.answers["/corrections/transaction"] = answer
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda error: f"{type(error).__name__} {getattr(error, 'status', '')}")
+def test_a_closing_whose_answer_is_lost_is_checked_like_any_other(error):
+    store = Writable()
+    lost_answer(store, error)
+    assert f"{TASK} is closed as done" in complete(store)
+    assert finished(store)
+    for change, _ in LINKS.values():
+        store = Writable()
+        store.gone = {}
+        lost_answer(store, error, lambda: change(store))
+        said = attempt(store)
+        assert said.startswith("the closing had no usable answer: ") and f"{TASK} may still be closed" in said
+        assert store.tasks[TASK]["status"] == "done" and store.writes.count("/corrections/transaction") == 1, "nobody can tell whose closing that is"
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda error: f"{type(error).__name__} {getattr(error, 'status', '')}")
+def test_a_closing_that_fails_without_an_effect_leaves_this_task_open(error):
+    store = Writable()
+
+    def fail(body):
+        raise error
+    store.answers["/corrections/transaction"] = fail
+    said = attempt(store)
+    assert command.reason(error) in said and f"{TASK} was not read back as closed" in said and "Run the command again" in said
+    assert store.tasks[TASK]["status"] == "pending"
+    store.answers.clear()
+    complete(store)
+    assert finished(store)
+
+
+@pytest.mark.parametrize("path", ["/store", "/create_relationship"])
 @pytest.mark.parametrize("status", [400, 403, 404, 500, 503])
 def test_any_other_answer_of_the_server_is_passed_on(path, status):
     store = Writable()

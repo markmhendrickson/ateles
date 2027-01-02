@@ -21,8 +21,8 @@ That transaction cannot watch links, and Neotoma has nothing that can. So the
 links are read once more after the closing. If one is missing by then, if a second
 next task is there, or if that cannot be read, this command opens this task again
 and ends with 1. It takes back only its own closing: if something else was written
-to this task since, it changes nothing and says so. It says "is closed" only after
-that check.
+to this task since, it changes nothing and says so. A closing without an answer is
+checked in the same way. It says "is closed" only after that check.
 
 Exit codes: 0 done (or shown), 1 refused or failed. Output names ids, dates and
 the rule, never the text of a task.
@@ -116,7 +116,7 @@ def close(both: list[dict[str, Any]], closed: date, status: str, request: Reques
             raise
         raise Refused(f"something else was written to {' or '.join(one['entity_id'] for one in both)} in the meantime, so this run closed nothing. {AGAIN}") from None
     rows = answer.get("entities") if answer.get("status") == "applied" else None
-    counts = [row.get("observation_count") for row in rows if isinstance(row, dict) and row.get("entity_id") == this["entity_id"]] if isinstance(rows, list) else []
+    counts = [row.get("observation_count") for row in rows or [] if row.get("entity_id") == this["entity_id"]]
     if len(counts) != 1 or type(counts[0]) is not int:
         return None
     return {"entity_id": this["entity_id"], "entity_type": "task", "expected_observation_count": counts[0], "expected_snapshot": {"status": status}}
@@ -175,7 +175,11 @@ def complete(task_id: str, *, today: date, done: bool = True, apply: bool = Fals
         raise Refused(f"the next task {new or ''} was not read back as it should be, or something changed in the meantime, so {task_id} was not closed. {AGAIN}")
     if new:
         say(f"Next task is in place: {new}, due {ready.wanted['due_date']}.")
-    written = close(both, found.closed, status, request)
+    written, doubt = None, ""
+    try:
+        written = close(both, found.closed, status, request)
+    except UNUSABLE as exc:  # it may have closed this task all the same, so what follows is checked in any case
+        doubt = f"the closing had no usable answer: {reason(exc)}; "
     try:
         confirm(task_id, new, status, found.closed, request)
     except (Refused, *UNUSABLE) as exc:
@@ -183,7 +187,7 @@ def complete(task_id: str, *, today: date, done: bool = True, apply: bool = Fals
         state = "is open again, as it was before" if open_again(written, before, request) else (
             "may still be closed, or something else was written to it since, which stays. Look at it. If it should be open, "
             f"set its status to {before['status']} and its completed_date to {before['completed_date'] or 'nothing'}")
-        raise Refused(f"the check after the closing did not pass: {reason(exc)}. {task_id} {state}. {AGAIN}") from None
+        raise Refused(f"{doubt}the check after the closing did not pass: {reason(exc)}. {task_id} {state}. {AGAIN}") from None
     say(f"{task_id} is closed as {status}, completed_date {found.closed}.")
 
 
