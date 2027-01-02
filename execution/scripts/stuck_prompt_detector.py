@@ -265,7 +265,7 @@ def _send_notification(message):
     try:
         if _notify(message) is not True:
             raise DetectorUnavailable("send notification", "alert transport")
-    except (OSError, ValueError, RuntimeError) as exc:
+    except Exception as exc:
         raise DetectorUnavailable("send notification", "alert transport") from exc
     return True
 
@@ -289,7 +289,7 @@ def main(argv=None):
         if args.decisions_desk:
             session_id = os.environ.get("ATELES_DECISIONS_DESK_SESSION_ID", "").strip()
             if session_id and (args.briefs is None or args.tasks is None):
-                raise ValueError("decision records are required")
+                raise DetectorUnavailable("read decision records", "missing --briefs or --tasks")
             desk_state = args.state.with_name(args.state.stem + "-decisions-desk.json")
             check_decisions_desk(args.projects_root, session_id, args.briefs, args.tasks, desk_state, now, _send_notification)
         else:

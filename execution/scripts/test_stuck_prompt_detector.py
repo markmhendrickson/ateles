@@ -239,6 +239,12 @@ def test_cli_reports_missing_desk_projects_root(tmp_path, monkeypatch, capsys):
     assert str(root) in capsys.readouterr().err
 
 
+def test_cli_names_missing_decision_record_arguments(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ATELES_DECISIONS_DESK_SESSION_ID", "desk")
+    assert detector.main(["--decisions-desk", "--projects-root", str(tmp_path), "--state", str(tmp_path / "state.json")]) != 0
+    assert "missing --briefs or --tasks" in capsys.readouterr().err
+
+
 def test_cli_reports_malformed_decision_row(tmp_path, monkeypatch, capsys):
     root = tmp_path / "projects"
     transcript(root, [tool(NOW - timedelta(hours=3))], modified=datetime.now(timezone.utc))
@@ -266,6 +272,18 @@ def test_cli_reports_store_read_and_notification_failure(tmp_path, monkeypatch, 
     output = capsys.readouterr()
     assert "notification" in output.err
     assert "unavailable" in output.err
+
+
+def test_cli_reports_notification_exception_without_exception_text(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "projects"
+    transcript(root, [tool(datetime.now(timezone.utc) - timedelta(minutes=25))], modified=datetime.now(timezone.utc))
+    def failed_notification(_):
+        raise ImportError("private detail")
+    monkeypatch.setattr(detector, "_notify", failed_notification)
+    assert detector.main(["--notify", "--projects-root", str(root), "--state", str(tmp_path / "state.json")]) != 0
+    output = capsys.readouterr()
+    assert "send notification" in output.err
+    assert "private detail" not in output.err
 
 
 def test_state_write_failure_preserves_previous_file(tmp_path, monkeypatch, capsys):
