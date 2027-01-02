@@ -478,7 +478,115 @@ def test_cloud_only_startup_settlement_starts_no_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(apis, "dispatch_task", lambda *a, **k: pytest.fail("dispatch started"))
     assert asyncio.run(apis.settle_orphaned_fly_startup()) == {"receipts": 1}
     source = Path(apis.__file__).read_text()
-    assert "await settle_orphaned_fly_startup()" in source
+    assert "await settle_orphaned_fly_startup(notifier, reported_fly_unknown)" in source
+
+
+def _dead_build(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    owner = fly_runner.this_process_owner("old")
+    owner["pid"] = 999999999
+    with ledger._locked():
+        doc = ledger._load()
+        doc["owners"]["old"] = {**owner, "heartbeat": 1}
+        ledger._save(doc)
+    state = {"status": "executing", "notes": "", "version": 1}
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    monkeypatch.setattr(apis.fly_machine_status, "collect", lambda _: _empty_machines())
+    _task_writes(monkeypatch, state)
+    return ledger, state
+
+
+def test_dead_waiter_block_claim_and_real_attempt_entries(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    notices = Notices()
+    # This is the snapshot a competing dispatcher read before startup blocks.
+    prior, _ = apis.fetch_task_snapshot_and_version(TASK)
+    assert asyncio.run(apis.settle_orphaned_fly_startup(notices)) == {"receipts": 0}
+    assert prior["status"] == "executing" and state["status"] == "blocked"
+    assert RUN not in ledger.snapshot()["queue_waiters"]
+    assert TASK in ledger.snapshot()["recovery_claims"]
+    assert len(notices.messages) == 1 and "tasks confirmed blocked (1)" in notices.messages[0]
+    with pytest.raises(fly_runner.FlyLedgerError, match="recovery claim"):
+        ledger.queue_enter("later", "codex", TASK, "new", 2)
+    config = fly_runner.FlyConfig(app="x", api_token="", image="", region="")
+    with pytest.raises(fly_runner.FlyLedgerError, match="recovery claim"):
+        ledger.reserve(config, run_id="later", owner="new", max_run_seconds=60,
+                       task_id=TASK)
+    with pytest.raises(fly_runner.FlyLedgerError, match="recovery claim"):
+        ledger.reserve_delivery("new-build", {"status": "launching", "task_id": TASK})
+
+
+def test_dead_waiter_unconfirmed_task_write_keeps_waiter(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: SimpleNamespace(ok=False, version=None, conflict=False))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert TASK in ledger.snapshot()["recovery_claims"]
+    assert len(notices.messages) == 1 and "task updates unconfirmed (1)" in notices.messages[0]
+
+
+def test_dead_waiter_unconfirmed_readback_does_not_remove_waiter(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    monkeypatch.setattr(apis, "set_task_field_if_version",
+                        lambda *a, **k: SimpleNamespace(ok=True, version="2", conflict=False))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "executing"
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert "task updates unconfirmed (1)" in notices.messages[0]
+
+
+def test_dead_waiter_cleanup_crash_retries_without_second_task_write(monkeypatch, tmp_path):
+    ledger, state = _dead_build(monkeypatch, tmp_path)
+    original = ledger.remove_dead_waiters
+    monkeypatch.setattr(ledger, "remove_dead_waiters",
+                        lambda **_: (_ for _ in ()).throw(OSError("cleanup interrupted")))
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert state["status"] == "blocked" and RUN in ledger.snapshot()["queue_waiters"]
+    version = state["version"]
+    monkeypatch.setattr(ledger, "remove_dead_waiters", original)
+    asyncio.run(apis.settle_orphaned_fly_startup(Notices()))
+    assert state["version"] == version
+    assert RUN not in ledger.snapshot()["queue_waiters"]
+
+
+def test_remove_dead_waiters_requires_expected_row_and_claim(monkeypatch, tmp_path):
+    ledger, _ = _dead_build(monkeypatch, tmp_path)
+    row = ledger.snapshot()["queue_waiters"][RUN]
+    with pytest.raises(TypeError):
+        ledger.remove_dead_waiters(claims={TASK: {"reason": "x"}})
+    with pytest.raises(TypeError):
+        ledger.remove_dead_waiters(expected={RUN: row})
+    with pytest.raises(fly_runner.FlyLedgerError, match="required"):
+        ledger.remove_dead_waiters(expected={}, claims={})
+    with pytest.raises(fly_runner.FlyLedgerError, match="required"):
+        ledger.remove_dead_waiters(expected={RUN: row}, claims={})
+    with pytest.raises(fly_runner.FlyLedgerError, match="evidence changed"):
+        ledger.remove_dead_waiters(expected={RUN: row}, claims={"other": {"reason": "x"}})
+    assert RUN in ledger.snapshot()["queue_waiters"]
+
+
+def test_legacy_ledger_loads_without_recovery_claims(tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    assert "recovery_claims" not in json.loads(ledger.path.read_text())
+    assert "recovery_claims" not in ledger.snapshot()
+
+
+def test_live_waiter_startup_sends_no_alert(monkeypatch, tmp_path):
+    ledger = fly_runner.FlyLedger(tmp_path / "ledger.json")
+    ledger.queue_enter(RUN, "codex", TASK, "old", 1)
+    _record_owner(ledger)
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger", lambda: ledger)
+    notices = Notices()
+    asyncio.run(apis.settle_orphaned_fly_startup(notices))
+    assert RUN in ledger.snapshot()["queue_waiters"]
+    assert notices.messages == []
 
 
 def test_settled_runless_correction_can_be_superseded_against_same_head(monkeypatch, tmp_path):
@@ -767,7 +875,7 @@ def test_report_scheduled_in_cloud_only_mode():
     sweep = source.split("    async def fly_queue_report_sweep() -> None:", 1)[1]
     sweep = sweep.split("    # 7.", 1)[0]
     assert "cloud_only.skip_catch_up" not in sweep
-    assert "await fly_queue_report.report_dead_waiters(notifier)" in sweep
+    assert "await fly_queue_report.report_dead_waiters(" in sweep
     assert "await asyncio.sleep(_RECOVERY_INTERVAL_S)" in sweep
     assert "        fly_queue_report_sweep()," in source
 

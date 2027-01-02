@@ -44,6 +44,8 @@ ALLOWLIST: dict[str, str] = {
         'an older pre-queue ledger has no waiters; present malformed waiters fail closed',
     "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('run_durations', {})":
         'an older pre-queue ledger has no run history; present malformed history fails closed',
+    "execution/daemons/apis/fly_runner.py:FlyLedger._snapshot:raw.get('recovery_claims', {})":
+        'an older pre-claim ledger has no claims; present malformed claims fail closed',
     'execution/daemons/apis/fly_runner.py:_CrossProcessLoginLock.held_elsewhere:return True':
         "only BlockingIOError: the kernel's positive answer that another process holds it",
 
