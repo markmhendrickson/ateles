@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ BASH = shutil.which("bash")
 class Home:
     def __init__(self, path):
         self.state = path / ".local/state/ateles/gmail-gate"
+        self.hook = HOOK
         self.env = {"HOME": str(path), "PATH": os.defpath, "CLAUDE_CODE_SESSION_ID": "session-a"}
 
     def open(self, session="session-a", number="use-1"):
@@ -31,8 +33,22 @@ class Home:
 
     def run(self, event="", args=(), **settings):
         env = {key: value for key, value in {**self.env, **settings}.items() if value is not None}
-        return subprocess.run([sys.executable, str(HOOK), *args], env=env, capture_output=True, text=True,
+        return subprocess.run([sys.executable, str(self.hook), *args], env=env, capture_output=True, text=True,
                               input=event if isinstance(event, str) else json.dumps(event))
+
+    def checkout(self, folder, *more):
+        """The hook runs from a copy, whose path a command has to quote."""
+        root = folder / "a checkout"
+        for path in (".claude/hooks/gmail_pass_cleanup.py", "lib/gmail_approval.py", *more):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / path, root / path)
+        self.hook = root / ".claude/hooks/gmail_pass_cleanup.py"
+        return root
+
+    def shell(self, command):
+        """A command from a message, as a shell of this session runs it. Only python3 is replaced, by the one of these tests."""
+        command = command.replace("python3", shlex.quote(sys.executable), 1)
+        return subprocess.run([BASH, "-c", command], env=self.env, capture_output=True, text=True)
 
     def end(self, number="use-1", session="session-a", event="PostToolUse", tool="Bash"):
         result = self.run({"hook_event_name": event, "session_id": session, "tool_name": tool, "tool_use_id": number})
@@ -90,24 +106,73 @@ def test_closing_by_hand_ends_the_approval_in_any_state(home, session, settings,
     assert not list(home.state.glob("approval-*"))
 
 
+def _advised(text):
+    """The one command that a message gives."""
+    (command,) = re.findall(r"`(python3 .+? --close)`", text)
+    return command
+
+
 @pytest.mark.parametrize("args, settings", [(["--close"], {"CLAUDE_CODE_SESSION_ID": None}), (["--help"], {}), (["--close", "x"], {})])
-def test_closing_by_hand_says_if_it_closed_nothing(home, args, settings):
+def test_closing_by_hand_says_if_it_closed_nothing_and_its_advice_works(home, args, settings):
     home.open()
     result = home.run(args=args, **settings)
-    assert result.returncode == 1 and not result.stdout and "gmail_pass_cleanup.py --close" in result.stderr and home.records()
+    assert result.returncode == 1 and not result.stdout and result.stderr.startswith("Nothing was closed.") and home.records()
+    assert home.shell(_advised(result.stderr)).returncode == 0 and not home.records()
 
 
-def test_a_failed_closing_says_when_the_approval_ends_and_how_to_end_it(home):
-    home.open()
-    lock = next(path for path in home.state.iterdir() if not path.name.startswith("approval-"))
+def _lock_is_a_folder(home, _root):
+    lock = home.state / "lock"
     lock.unlink()
-    lock.mkdir()  # the lock cannot be taken
+    lock.mkdir()
+    return lock.rmdir, str(lock)
+
+
+def _lock_is_closed_to_us(home, _root):
+    lock = home.state / "lock"
+    lock.chmod(0)
+    return lambda: lock.chmod(0o600), str(lock)
+
+
+def _folder_is_read_only(home, _root):
+    home.state.chmod(0o500)
+    return lambda: home.state.chmod(0o700), str(home.state)
+
+
+def _module_is_gone(_home, root):
+    module = root / "lib/gmail_approval.py"
+    away = module.rename(root / "away")
+    return lambda: away.rename(module), "gmail_approval"
+
+
+@pytest.mark.parametrize("obstruct", [_lock_is_a_folder, _lock_is_closed_to_us, _folder_is_read_only, _module_is_gone])
+def test_each_message_is_true_while_the_cause_is_there_and_its_advice_works_once_it_is_gone(home, tmp_path, obstruct):
+    if os.geteuid() == 0 and obstruct in (_lock_is_closed_to_us, _folder_is_read_only):
+        pytest.skip("root may write everywhere")
+    root = home.checkout(tmp_path, ".claude/hooks/_session_integrity.py")
+    home.open()
+    clear, named = obstruct(home, root)
+    try:
+        result = home.run({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
+        assert result.returncode == 0 and not result.stdout and home.records() == ["use-1"]
+        assert "not closed: " in result.stderr and named in result.stderr and "ten minutes after it was opened" in result.stderr
+        assert "first put right what this error says" in result.stderr
+        command = _advised(result.stderr)
+        early = home.shell(command)  # the reader runs it without putting anything right
+        assert early.returncode == 1 and not early.stdout and home.records() == ["use-1"]
+        assert early.stderr.startswith("Not closed: ") and named in early.stderr and "ten minutes after it was opened" in early.stderr
+        assert "put right what this error says, then run this command again" in early.stderr
+    finally:
+        clear()
+    done = home.shell(command)
+    assert (done.returncode, done.stdout) == (0, "This session has no open Gmail approval now.\n") and not home.records()
+
+
+def test_closing_by_hand_works_where_the_hook_itself_cannot_read_its_event(home, tmp_path):
+    home.checkout(tmp_path)  # without the module that reads the event
+    home.open()
     result = home.run({"session_id": "session-a", "tool_name": "Bash", "tool_use_id": "use-1"})
-    assert result.returncode == 0 and not result.stdout and home.records() == ["use-1"]
-    assert "the approval was not closed" in result.stderr and "ten minutes after it was opened" in result.stderr
-    lock.rmdir()
-    command = re.search(r"`(python3 .+ --close)`", result.stderr)[1].replace("python3", f'"{sys.executable}"', 1)
-    assert subprocess.run([BASH, "-c", command], env=home.env, capture_output=True).returncode == 0 and not home.records()
+    assert result.returncode == 0 and "_session_integrity" in result.stderr and home.records()
+    assert home.shell(_advised(result.stderr)).returncode == 0 and not home.records()
 
 
 def _wired(path, event):
