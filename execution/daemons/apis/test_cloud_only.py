@@ -1014,7 +1014,12 @@ def _run_main(monkeypatch, tmp_path, *, unreadable_ledger=False):
         called.add("held_checkpoints")
         return {}, 0
 
-    notifier = _StubNotifier()
+    class AcceptedNotifier(_StubNotifier):
+        def send(self, message, priority=None, handler=None, **kwargs):
+            super().send(message, priority=priority, handler=handler, **kwargs)
+            return True
+
+    notifier = AcceptedNotifier()
     ledger_path = tmp_path / "fly-ledger.json"
     ledger_path.touch()
 
@@ -1080,13 +1085,14 @@ def test_start_up_runs_every_catch_up_with_the_mode_off(monkeypatch, tmp_path, c
     )
 
 
-def test_unreadable_fly_ledger_at_start_up_sends_one_blocker(monkeypatch, tmp_path):
+def test_unreadable_fly_ledger_without_task_ids_does_not_suppress_reporter(monkeypatch, tmp_path):
     _, notifier = _run_main(monkeypatch, tmp_path, unreadable_ledger=True)
-    assert len(notifier.sent) == 2
+    assert len(notifier.sent) == 3
     blockers = [message for message in notifier.sent
-                if message.startswith("Fly queued build report blocked:")]
+                if message.startswith("Fly dispatcher restart:")]
     assert len(blockers) == 1
-    assert "ledger or machine state is unknown" in blockers[0]
+    assert "ledger unreadable" in blockers[0]
+    assert any("Fly queued build report blocked" in message for message in notifier.sent)
 
 
 def test_start_up_runs_no_catch_up_with_the_mode_on(monkeypatch, tmp_path, caplog, on):

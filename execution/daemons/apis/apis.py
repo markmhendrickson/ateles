@@ -763,7 +763,6 @@ from red_conditions import ApisNotifier  # noqa: E402
 from skill_runner import (  # noqa: E402
     SkillResult,
     _redact_output_text,
-    _redact_secrets,
     run_skill,
     write_dispatch_failure_log,
 )
@@ -2802,17 +2801,85 @@ _STARTUP_RECEIPT_AUDIT_LOST = (
     "audit line was not written (%s). Check that the receipt and the audit file agree.")
 
 
-async def settle_orphaned_fly_startup() -> dict[str, int]:
+def _dead_waiter_evidence(snap, task_id: str, machines: dict) -> bool:
+    """Only a dead build waiter with no other known work is recoverable here."""
+    rows = [row for row in snap.queue_waiters.values() if row["task_id"] == task_id]
+    if (not rows or any(row.get("review") or not fly_runner.owner_provably_dead(
+            snap.owners.get(row["owner"])) for row in rows)
+            or any(row.get("task_id") == task_id for row in snap.entries.values())
+            or any(row.get("task_id") == task_id for row in snap.deliveries.values())):
+        return False
+    # An unidentified machine could belong to this task. Require a complete,
+    # provider-wide read with no active run before treating the waiter as dead.
+    return (machines.get("complete") is True and not machines.get("errors")
+            and {row["provider"] for row in machines["machines"]}
+            == set(fly_machine_status.PROVIDERS)
+            and all(row["machine_state"] == "absent" and row["run_id"] is None
+                    and row["job_run_id"] is None and not row["run_marker_present"]
+                    and not row["job_config_present"] for row in machines["machines"]))
+
+
+def _block_dead_fly_waiter(task_id: str, run_id: str, reason: str) -> bool:
+    fresh = fetch_task_snapshot(task_id)
+    if not isinstance(fresh, dict):
+        return False
+    marker = f"Fly queued build {task_id} interrupted by dispatcher restart"
+    def confirmed(task: dict) -> bool:
+        notes = task.get("notes")
+        return (normalize_status(task.get("status")) == TaskStatus.BLOCKED.value
+                and task.get("blocked_reason") == reason
+                and isinstance(notes, str)
+                and any(line.endswith(f": {marker}. {reason}")
+                        and _dated_recovery_note(line) for line in notes.splitlines()))
+    if normalize_status(fresh.get("status")) == TaskStatus.BLOCKED.value:
+        return confirmed(fresh)
+    if normalize_status(fresh.get("status")) != TaskStatus.EXECUTING.value:
+        return False
+    previous = fresh.get("notes")
+    if not isinstance(previous, str):
+        return False
+    note = previous + ("\n" if previous else "") + datetime.now(timezone.utc).isoformat(
+        timespec="seconds") + f": {marker}. {reason}"
+    written = _conditional_recovery_write(
+        task_id, TaskStatus.EXECUTING.value,
+        [("notes", note), ("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
+        f"startup-dead-waiter-{run_id}", evidence=_recovery_evidence(fresh))
+    if not written:
+        return False
+    saved = fetch_task_snapshot(task_id)
+    return isinstance(saved, dict) and confirmed(saved)
+
+
+def _dated_recovery_note(line: str) -> bool:
+    try:
+        stamp = datetime.fromisoformat(line.split(": ", 1)[0])
+        return stamp.tzinfo is not None and stamp.utcoffset() is not None
+    except ValueError:
+        return False
+
+
+async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
+                                     reported_unknown: set[str] | None = None
+                                     ) -> dict[str, int]:
     """Settle only a Fly launch receipt whose pre-start owner or launch is no longer live.
 
     This runs once before the dispatcher accepts events, including in cloud-only
-    mode. It never dispatches, starts a local process, removes a receipt or writes
-    a task: a task left executing by a dead owner is not settled here.
+    mode. Dead queued builds are blocked for reconciliation, never relaunched.
     """
     import fly_delivery_receipt
 
     counts = {"receipts": 0}
     started_at = time.time()
+    blocked: list[str] = []
+    unconfirmed: list[str] = []
+    claim_unknown: list[str] = []
+    confirmation_unknown: list[str] = []
+    ledger_recheck_unknown: list[str] = []
+    evidence_unknown: list[str] = []
+    removed: list[str] = []
+    cleanup_unknown: list[str] = []
+    machine_unknown: list[str] = []
+    ledger = None
     try:
         ledger = build_delivery._delivery_ledger()
         if not ledger.path.exists():
@@ -2823,8 +2890,23 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
         if any(row["owner"] not in owners for row in waiters.values()):
             raise fly_runner.FlyLedgerError("queue owner record missing")
     except Exception as exc:  # noqa: BLE001 — no partial ledger read is proof
+        affected = (fly_runner.queued_task_ids_in_unreadable_ledger(ledger)
+                    if ledger is not None else set())
         log.error("[%s] Fly startup settlement: ledger unknown (%s)",
                   DAEMON_NAME, type(exc).__name__)
+        if notifier is not None:
+            try:
+                names = ("affected queued tasks: " + ", ".join(sorted(affected))
+                         if affected else "queued task ids unavailable until the ledger can be read")
+                sent = notifier.send("Fly dispatcher restart: ledger unreadable; " + names + ".",
+                                     priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                                     dedupe_key=f"fly-startup-unknown:{started_at}", retryable=True)
+                if sent is not True:
+                    log.error("[%s] Fly startup ledger-unreadable alert was not accepted", DAEMON_NAME)
+                elif reported_unknown is not None:
+                    reported_unknown.update(affected)
+            except Exception:  # noqa: BLE001 — local report remains
+                log.exception("[%s] Fly startup ledger-unreadable alert could not be sent", DAEMON_NAME)
         log.info("[%s] Fly startup settlement: receipts=0", DAEMON_NAME)
         return counts
 
@@ -2838,16 +2920,17 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
     machines_known = not dead and not receipt_candidates
     if dead or receipt_candidates:
         try:
-            providers = (fly_machine_status.PROVIDERS if receipt_candidates else
-                         tuple(sorted({row["provider"] for _, row in dead})))
-            machines = await fly_machine_status.collect(providers)
+            machines = await fly_machine_status.collect(fly_machine_status.PROVIDERS)
             fly_machine_status._check_envelope(machines)
-            if not machines["complete"]:
+            if (not machines["complete"] or machines["errors"]
+                    or {row["provider"] for row in machines["machines"]}
+                    != set(fly_machine_status.PROVIDERS)):
                 raise ValueError("incomplete Fly machine read")
             machines_known = True
         except Exception as exc:  # noqa: BLE001 — machine state is unknown
             log.error("[%s] Fly startup settlement: machine state unknown (%s)",
                       DAEMON_NAME, type(exc).__name__)
+            machine_unknown = sorted({row["task_id"] for _, row in dead})
 
     for key, entry in doc.get("deliveries", {}).items():
         if entry.get("status") != "launching":
@@ -2895,6 +2978,101 @@ async def settle_orphaned_fly_startup() -> dict[str, int]:
         except Exception as exc:  # noqa: BLE001 — uncertain writes stay visible for inspection
             log.error("[%s] Fly startup settlement: receipt %s uncertain (%s)",
                       DAEMON_NAME, key, type(exc).__name__)
+    if dead and machines_known:
+        for run_id, row in dead:
+            task_id = row["task_id"]
+            reason = ("Former dispatcher owned a queued Fly build. Delivery evidence is "
+                      "incomplete; inspect the branch and ledger before refiling the task.")
+            phase = "ledger recheck"
+            def decide(snap, claim, confirm):
+                nonlocal phase
+                if (snap.queue_waiters.get(run_id) != row
+                        or not _dead_waiter_evidence(snap, task_id, machines)):
+                    return "untouched", None
+                phase = "claim persistence"
+                claim()
+                phase = "task update"
+                if not _block_dead_fly_waiter(task_id, run_id, reason):
+                    return "unconfirmed", None
+                phase = "claim confirmation"
+                return "blocked", confirm()
+            try:
+                outcome, claim = await asyncio.to_thread(
+                    ledger.with_task_recovery_claim, task_id, reason, decide)
+            except Exception as exc:  # noqa: BLE001 — claim or task outcome unknown
+                log.error("[%s] Fly startup %s for %s uncertain (%s)",
+                          DAEMON_NAME, phase, task_id, type(exc).__name__)
+                affected = {"ledger recheck": ledger_recheck_unknown,
+                            "claim persistence": claim_unknown,
+                            "task update": unconfirmed,
+                            "claim confirmation": confirmation_unknown}[phase]
+                if task_id not in affected:
+                    affected.append(task_id)
+                continue
+            if outcome == "untouched":
+                try:
+                    fresh = await asyncio.to_thread(ledger.snapshot)
+                    fresh_row = fresh.get("queue_waiters", {}).get(run_id)
+                    live = (fresh_row is None or fresh_row.get("review") is True
+                            or not fly_runner.owner_provably_dead(
+                                fresh.get("owners", {}).get(fresh_row["owner"])))
+                except Exception:
+                    live = False
+                if not live and task_id not in evidence_unknown:
+                    evidence_unknown.append(task_id)
+                continue
+            if outcome != "blocked":
+                if task_id not in unconfirmed:
+                    unconfirmed.append(task_id)
+                continue
+            if task_id not in blocked:
+                blocked.append(task_id)
+            try:
+                removed.extend(await asyncio.to_thread(
+                    ledger.remove_dead_waiters, expected={run_id: row},
+                    claims={task_id: claim}))
+            except Exception as exc:  # noqa: BLE001 — leave claim for safe retry
+                log.error("[%s] Fly startup waiter cleanup for %s uncertain (%s)",
+                          DAEMON_NAME, task_id, type(exc).__name__)
+                if task_id not in cleanup_unknown:
+                    cleanup_unknown.append(task_id)
+    if notifier is not None and (blocked or unconfirmed or claim_unknown
+                                 or confirmation_unknown or ledger_recheck_unknown
+                                 or evidence_unknown or machine_unknown or cleanup_unknown):
+        parts = []
+        if machine_unknown:
+            parts.append(f"machine read unknown for queued tasks: {', '.join(machine_unknown)}")
+        if blocked:
+            parts.append(f"tasks confirmed blocked ({len(blocked)}): {', '.join(blocked)}")
+        if unconfirmed:
+            parts.append(f"task updates unconfirmed ({len(unconfirmed)}): {', '.join(unconfirmed)}")
+        if claim_unknown:
+            parts.append("recovery claim persistence unknown for queued tasks: "
+                         + ", ".join(claim_unknown))
+        if confirmation_unknown:
+            parts.append("recovery claim confirmation unknown for queued tasks: "
+                         + ", ".join(confirmation_unknown))
+        if ledger_recheck_unknown:
+            parts.append("ledger recheck unreadable for queued tasks: "
+                         + ", ".join(ledger_recheck_unknown))
+        if evidence_unknown:
+            parts.append("waiter evidence unconfirmed before task update for queued tasks: "
+                         + ", ".join(evidence_unknown))
+        if cleanup_unknown:
+            parts.append(f"waiter cleanup unknown for queued tasks: {', '.join(cleanup_unknown)}")
+        if removed:
+            parts.append(f"waiters removed ({len(removed)}): {', '.join(removed)}")
+        message = "Fly dispatcher restart: " + "; ".join(parts) + "."
+        try:
+            sent = notifier.send(message, priority=Priority.BLOCKER, handler=DAEMON_NAME,
+                                 dedupe_key=f"fly-startup-dropped:{started_at}",
+                                 retryable=True)
+            if sent is not True:
+                log.error("[%s] Fly startup queued-task summary alert was not accepted", DAEMON_NAME)
+            elif reported_unknown is not None and machine_unknown:
+                reported_unknown.update(machine_unknown)
+        except Exception:  # noqa: BLE001 — local report remains
+            log.exception("[%s] Fly startup queued-task summary alert could not be sent", DAEMON_NAME)
     log.info("[%s] Fly startup settlement: receipts=%d", DAEMON_NAME, counts["receipts"])
     return counts
 # [COPY: blocked-for-reconciliation reason, naming the receipt status and what the operator should check or do]
@@ -8551,12 +8729,15 @@ async def main() -> None:
 
     async def fly_queue_report_sweep() -> None:
         # Reporting stays active in cloud-only mode; this never dispatches work.
+        first_pass = True
         while True:
             try:
-                await fly_queue_report.report_dead_waiters(notifier)
+                await fly_queue_report.report_dead_waiters(
+                    notifier, suppress_unknown_causes=reported_fly_unknown if first_pass else frozenset())
             except Exception as exc:  # noqa: BLE001 — preserve the dispatcher loop
                 log.error("[%s] Fly queue report failed (%s)", DAEMON_NAME,
                           type(exc).__name__)
+            first_pass = False
             await asyncio.sleep(_RECOVERY_INTERVAL_S)
 
     # 7. Issue-pipeline resume sweep: the task watchdog above resumes `task`
@@ -8739,7 +8920,8 @@ async def main() -> None:
 
     # One bounded settlement before the event loop accepts new work. This is
     # read/write housekeeping, so it also runs when catch-up is off.
-    await settle_orphaned_fly_startup()
+    reported_fly_unknown: set[str] = set()
+    await settle_orphaned_fly_startup(notifier, reported_fly_unknown)
     log.info(f"[{DAEMON_NAME}] Subscribing to SSE: {SUBSCRIBE_ENTITY_TYPES}")
     await asyncio.gather(
         sse.stream(dispatch),
