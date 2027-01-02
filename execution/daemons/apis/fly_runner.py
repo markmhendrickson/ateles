@@ -456,6 +456,16 @@ def _finite_number(value: Any, low: float, high: float) -> bool:
     return low <= value <= high
 
 
+def _ledger_instant(value: Any) -> bool:
+    if not _finite_number(value, 0, MAX_RECORD_NUMBER):
+        return False
+    try:
+        parsed = datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
 def _type_ok(value: Any, expected: str) -> bool:
     if expected == NONEMPTY_STR:
         return isinstance(value, str) and bool(value)
@@ -994,6 +1004,27 @@ class FlyLedgerError(Exception):
     """The ledger file exists but cannot be read: accounting is unknown."""
 
 
+def queued_task_ids_in_unreadable_ledger(ledger: "FlyLedger") -> set[str]:
+    """Best-effort labels for an alert; never use unvalidated rows as evidence."""
+    ids: set[str] = set()
+    try:
+        _, raw = ledger._read_document()
+    except (FlyLedgerError, AttributeError):
+        return ids
+    if not isinstance(raw, dict):
+        return ids
+    for section in ("queue_waiters", "in_flight", "deliveries"):
+        rows = raw.get(section)
+        if isinstance(rows, dict):
+            ids.update(row["task_id"] for row in rows.values()
+                       if isinstance(row, dict) and isinstance(row.get("task_id"), str)
+                       and row["task_id"])
+    claims = raw.get("recovery_claims")
+    if isinstance(claims, dict):
+        ids.update(key for key in claims if isinstance(key, str) and key)
+    return ids
+
+
 def _new_entry(entry: dict) -> dict:
     """A reservation about to be written must pass the same validator every
     read applies, or nothing is written."""
@@ -1159,6 +1190,8 @@ class FlyLedger:
                 raise FlyLedgerError(f"Fly ledger {name}: reservation {key}: {exc}") from None
             if entry["run_id"] != key:
                 raise FlyLedgerError(f"Fly ledger {name}: reservation {key} names another run")
+            if not _ledger_instant(entry["started_at"]) or not _ledger_instant(entry["deadline"]):
+                raise FlyLedgerError(f"Fly ledger {name}: reservation {key} timestamp is unreadable")
             entries[key] = copy.deepcopy(entry)
         owners: dict[str, dict] = {}
         for key, record in raw["owners"].items():
@@ -1168,6 +1201,8 @@ class FlyLedger:
                 raise FlyLedgerError(f"Fly ledger {name}: owner {key}: {exc}") from None
             if record["id"] != key:
                 raise FlyLedgerError(f"Fly ledger {name}: owner {key} names another owner")
+            if not _ledger_instant(record["heartbeat"]):
+                raise FlyLedgerError(f"Fly ledger {name}: owner {key} heartbeat is unreadable")
             owners[key] = copy.deepcopy(record)
         deliveries = raw.get("deliveries", {})
         if not isinstance(deliveries, dict) or not all(
@@ -1189,8 +1224,9 @@ class FlyLedger:
             and value["provider"] in LOGIN_PROVIDERS
             and isinstance(value["task_id"], str)
             and isinstance(value["owner"], str)
-            and _finite_number(value["entered_at"], 0, MAX_RECORD_NUMBER)
-            and _finite_number(value["updated_at"], value["entered_at"], MAX_RECORD_NUMBER)
+            and _ledger_instant(value["entered_at"])
+            and _ledger_instant(value["updated_at"])
+            and value["updated_at"] >= value["entered_at"]
             for key, value in waiters.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: queue waiters are unreadable")
@@ -1208,10 +1244,11 @@ class FlyLedger:
             and isinstance(value, dict)
             and {"claimed_at", "reason"} <= set(value)
             and set(value) <= {"claimed_at", "reason", "confirmed_at"}
-            and _finite_number(value["claimed_at"], 0, MAX_RECORD_NUMBER)
+            and _ledger_instant(value["claimed_at"])
             and isinstance(value["reason"], str) and value["reason"]
-            and ("confirmed_at" not in value or _finite_number(
-                value["confirmed_at"], value["claimed_at"], MAX_RECORD_NUMBER))
+            and ("confirmed_at" not in value or (
+                _ledger_instant(value["confirmed_at"])
+                and value["confirmed_at"] >= value["claimed_at"]))
             for task_id, value in claims.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: recovery claims are unreadable")
