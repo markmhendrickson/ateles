@@ -134,6 +134,22 @@ def test_unreadable_ledger_on_approved_release_is_blocked(held):
     assert "no Fly delivery was reserved" not in reason
 
 
+def test_unreadable_ledger_before_spawn_leaves_no_executing_task_or_run(held, monkeypatch):
+    _, path, writes, spawns, store = held
+    path.write_text("{not json")
+    notifier = _Notifier()
+
+    asyncio.run(apis.dispatch_task(TASK, _task(), "approved", notifier,
+                                   gate_override=True, release_key="ent_cp_1"))
+
+    assert spawns == []
+    assert store["status"] == "blocked"
+    assert "could not be read" in store["blocked_reason"]
+    assert "unknown until the ledger reads" in store["blocked_reason"]
+    assert all(value != "executing" for _, field, value, _ in writes if field == "status")
+    assert notifier.sent
+
+
 def test_each_release_writes_its_own_refusal(held):
     ledger, _, writes, _, store = held
     _other_tasks_live_run(ledger)

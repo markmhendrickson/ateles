@@ -1186,7 +1186,8 @@ async def _spawn_harness_skill(
                 action_class=action_class, target=target, task_snapshot=snapshot,
                 task_lifecycle_version=_lifecycle_version,
                 task_lifecycle_provenance=_lifecycle_provenance, **pinned,
-                approval_checkpoint_id=_approval_checkpoint_id,
+                **({"approval_checkpoint_id": _approval_checkpoint_id}
+                   if _approval_checkpoint_id else {}),
             )  # fmt: skip
             if fly_result is not None:
                 return fly_result
@@ -5367,7 +5368,8 @@ async def _dispatch_task(
                 run_conversation_id=run_conversation_id,
                 run_agent_session_id=run_agent_session_id,
                 **lifecycle_binding,
-                _approval_checkpoint_id=release_key if trigger == "approved" else "",
+                **({"_approval_checkpoint_id": release_key}
+                   if trigger == "approved" and release_key else {}),
             )
         except asyncio.CancelledError:
             # A short-lived event loop used to cancel this detached task after

@@ -248,7 +248,7 @@ async def test_cancelled_detached_approval_is_held_with_reason(
                "status": "updated", "branch": "cicada/current", "token": "a" * 32,
                "run_id": "fly-" + "b" * 16}
     def ledger_snapshot(self):
-        if receipt_case == "unreadable":
+        if receipt_case == "unreadable" and started.is_set():
             raise OSError("ledger unreadable")
         held = ({**receipt, "approval_checkpoint_id": "ent_prior"}
                 if receipt_case == "prior" else receipt)
