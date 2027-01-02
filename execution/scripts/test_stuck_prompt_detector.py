@@ -70,7 +70,9 @@ def test_tail_reads_at_most_200_kib_and_never_starts_large_file_at_zero(tmp_path
     monkeypatch.setattr(Path, "open", watched_open)
     result = detector.scan_projects(root, tmp_path / "state", NOW)
     assert [item.tool_use_id for item in result.findings] == ["tail"]
-    assert all(item[1] > 0 and item[2] <= detector.TAIL_BYTES for item in observations if item[0] == "read")
+    reads = [item for item in observations if item[0] == "read"]
+    assert reads and all(item[1] > 0 for item in reads)
+    assert sum(item[2] for item in reads) <= detector.TAIL_BYTES
 
 
 def test_modification_window_boundary_and_old_sessions_not_alerted(tmp_path):
