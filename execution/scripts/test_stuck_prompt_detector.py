@@ -183,6 +183,18 @@ def test_incomplete_or_outside_window_scan_preserves_receipt(tmp_path):
     assert json.loads(state.read_text()) == receipt
 
 
+def test_call_scrolling_out_of_tail_does_not_clear_receipt(tmp_path):
+    root = tmp_path / "projects"
+    path = transcript(root, [call(NOW - timedelta(minutes=25))])
+    state = tmp_path / "state"
+    detector.scan_projects(root, state, NOW, lambda *_: True)
+    receipt = json.loads(state.read_text())
+    with path.open("a") as handle:
+        handle.write((event("user", NOW, [{"type": "text", "text": "x" * 1000}]) + "\n") * 210)
+    detector.scan_projects(root, state, NOW + timedelta(minutes=1), lambda *_: True)
+    assert json.loads(state.read_text()) == receipt
+
+
 def test_cli_summarizes_empty_scan_and_missing_root(tmp_path, capsys):
     root = tmp_path / "projects"
     root.mkdir()

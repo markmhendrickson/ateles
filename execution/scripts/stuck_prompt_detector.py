@@ -71,7 +71,7 @@ def _paths(root: Path):
         yield from paths
 
 
-def _tail_lines(path: Path) -> list[bytes]:
+def _tail_lines(path: Path) -> tuple[list[bytes], bool]:
     try:
         with path.open("rb") as handle:
             size = os.fstat(handle.fileno()).st_size
@@ -83,11 +83,11 @@ def _tail_lines(path: Path) -> list[bytes]:
     if len(data) != size - start:
         raise DetectorUnavailable("read transcript", path)
     lines = data.splitlines()
-    return lines[1:] if start and lines else lines
+    return (lines[1:] if start and lines else lines), start == 0
 
 
-def _parse_calls(path: Path) -> tuple[list[Pending], set[str], bool]:
-    lines = _tail_lines(path)
+def _parse_calls(path: Path) -> tuple[list[Pending], set[str], bool, bool]:
+    lines, whole_file = _tail_lines(path)
     pending: dict[str, Pending] = {}
     resolved: set[str] = set()
     malformed = 0
@@ -132,7 +132,7 @@ def _parse_calls(path: Path) -> tuple[list[Pending], set[str], bool]:
         print(f"stuck-prompt detector malformed lines: {path} count={malformed}", file=sys.stderr)
     if lines and malformed == len(lines):
         raise MalformedTailUnavailable("read transcript (all tail lines malformed)", path)
-    return list(pending.values()), resolved, bool(malformed)
+    return list(pending.values()), resolved, bool(malformed), whole_file
 
 
 def _load_state(path: Path) -> dict[str, str]:
@@ -183,7 +183,7 @@ def scan_projects(root: Path, state_path: Path, now: datetime, report=None) -> S
                 result.outside_window += 1
                 continue
             result.scanned += 1
-            calls, resolved, malformed = _parse_calls(path)
+            calls, resolved, malformed, whole_file = _parse_calls(path)
         except (DetectorUnavailable, OSError, ValueError, OverflowError) as exc:
             result.unavailable += 1
             if isinstance(exc, MalformedTailUnavailable):
@@ -196,7 +196,8 @@ def scan_projects(root: Path, state_path: Path, now: datetime, report=None) -> S
             active = {_key(path, call.tool_use_id) for call in calls}
             for key in list(state):
                 if key.startswith(f"{path.parent.name}:{path.stem}:") and (
-                    key.rsplit(":", 1)[-1] in resolved or (not malformed and key not in active)
+                    key.rsplit(":", 1)[-1] in resolved
+                    or (whole_file and not malformed and key not in active)
                 ):
                     del state[key]
         for call in calls:
