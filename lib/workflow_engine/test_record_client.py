@@ -11,6 +11,7 @@ import pytest
 
 from lib.workflow_engine.record import EMPTY, UNKNOWN, ProductionWriteRefused
 from lib.workflow_engine.record_client import (
+    LIVE_CHECKPOINT_TYPE,
     REQUEST_PACE_SECONDS,
     NeotomaCheckpointWriter,
     NeotomaRecordReader,
@@ -102,7 +103,7 @@ def test_write_readback_missing_field_fails():
 
 
 def test_write_matching_readback_succeeds():
-    fields = {"entity_type": "checkpoint_brief", "task_id": "task-1", "reason": "missing", "idempotency_key": "key-1", "needed_input": None}
+    fields = {"entity_type": LIVE_CHECKPOINT_TYPE, "task_id": "task-1", "reason": "missing", "idempotency_key": "key-1", "needed_input": None}
 
     def handler(request):
         if request.url.path == "/store":

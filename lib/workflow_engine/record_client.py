@@ -28,6 +28,8 @@ from lib.workflow_engine.record import (
 REQUEST_TIMEOUT_SECONDS = 10.0
 REQUEST_PACE_SECONDS = 0.5
 QUERY_PAGE_SIZE = 100
+# The store still uses this retired name for held-action records until migration.md runs.
+LIVE_CHECKPOINT_TYPE = "checkpoint_brief"
 
 
 @dataclass(frozen=True)
@@ -207,7 +209,7 @@ class NeotomaCheckpointWriter(_NeotomaHTTP):
 
     def raise_checkpoint(self, task_id: str, reason: str, *, idempotency_key: str,
                          needed_input: str | None = None) -> CheckpointRaised:
-        fields = {"entity_type": "checkpoint_brief", "task_id": task_id, "reason": reason,
+        fields = {"entity_type": LIVE_CHECKPOINT_TYPE, "task_id": task_id, "reason": reason,
                   "idempotency_key": idempotency_key, "needed_input": needed_input}
         data = self._json("POST", "/store", body={"entities": [fields], "idempotency_key": idempotency_key,
                                                     "observation_source": "workflow_state"})
@@ -223,7 +225,7 @@ class NeotomaCheckpointWriter(_NeotomaHTTP):
         return CheckpointRaised(task_id, reason, idempotency_key, needed_input)
 
     def open_checkpoints_for_task(self, task_id: str) -> list[CheckpointRaised]:
-        rows = self._query("checkpoint_brief")
+        rows = self._query(LIVE_CHECKPOINT_TYPE)
         if rows is UNKNOWN:
             raise RuntimeError("Neotoma checkpoint read failed")
         if rows is EMPTY:
