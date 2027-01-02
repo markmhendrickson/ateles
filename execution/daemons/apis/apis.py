@@ -1047,6 +1047,7 @@ async def _spawn_harness_skill(
     run_agent_session_id: str | None = None,
     _lifecycle_version: str | None = None,
     _lifecycle_provenance: _ApprovedCorrectionLifecycle | None = None,
+    _approval_checkpoint_id: str = "",
 ) -> "object":
     """
     Spawn a T4 agent for a task event. The subprocess mechanics live in
@@ -1185,6 +1186,7 @@ async def _spawn_harness_skill(
                 action_class=action_class, target=target, task_snapshot=snapshot,
                 task_lifecycle_version=_lifecycle_version,
                 task_lifecycle_provenance=_lifecycle_provenance, **pinned,
+                approval_checkpoint_id=_approval_checkpoint_id,
             )  # fmt: skip
             if fly_result is not None:
                 return fly_result
@@ -1741,7 +1743,8 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
                                  repository: str, key, run_agent_session_id: str | None,
                                  notifier, action_class: str, target=None, task_snapshot=None,
                                  task_lifecycle_version=None, task_lifecycle_provenance=None,
-                                 required_provider: str | None = None):  # fmt: skip
+                                 required_provider: str | None = None,
+                                 approval_checkpoint_id: str = ""):  # fmt: skip
     """A task-routed build delivered on Fly, or None to run it locally."""
     try:
         receipt_key = build_delivery.fly_delivery_key(
@@ -1753,6 +1756,8 @@ async def _run_fly_delivery_task(skill: str, prompt: str, *, entity_id: str, rol
             issue_number=key[1] if key else None, target=target, source_key=source_key,
             task_id=entity_id,
         )
+        if plan is not None and approval_checkpoint_id:
+            plan = dataclasses.replace(plan, approval_checkpoint_id=approval_checkpoint_id)
     except build_delivery.BuildWorktreeError as exc:
         if target:
             return _correction_not_started(skill, f"build not started: {exc.reason}")
@@ -5362,6 +5367,7 @@ async def _dispatch_task(
                 run_conversation_id=run_conversation_id,
                 run_agent_session_id=run_agent_session_id,
                 **lifecycle_binding,
+                _approval_checkpoint_id=release_key if trigger == "approved" else "",
             )
         except asyncio.CancelledError:
             # A short-lived event loop used to cancel this detached task after
@@ -5371,32 +5377,44 @@ async def _dispatch_task(
                 "approved dispatch was cancelled before its outcome was confirmed; "
                 "fresh approval or delivery reconciliation is required"
             )
+            observed = "task state could not be confirmed"
             try:
                 fresh = fetch_task_snapshot(entity_id)
                 if (isinstance(fresh, dict)
                         and normalize_status(fresh.get("status")) == TaskStatus.EXECUTING.value):
-                    ledger = build_delivery._delivery_ledger().snapshot()
-                    receipts = _task_receipts(ledger, entity_id)
-                    has_run = any(
-                        isinstance(receipt.get("run_id"), str) and receipt["run_id"]
-                        for _, receipt in receipts
-                    )
-                    queued = any(
-                        isinstance(waiter, dict) and waiter.get("task_id") == entity_id
-                        for waiter in ledger.get("queue_waiters", {}).values()
-                    )
+                    try:
+                        ledger = build_delivery._delivery_ledger().snapshot()
+                        has_run = bool(release_key) and build_delivery.approved_run_receipt(
+                            ledger, release_key, entity_id)
+                        waiters = ledger["queue_waiters"]
+                        if not isinstance(waiters, dict):
+                            raise ValueError("unreadable queue waiters")
+                        queued = any(
+                            isinstance(waiter, dict) and waiter.get("task_id") == entity_id
+                            for waiter in waiters.values())
+                        unknown = False
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                        has_run = queued = False
+                        unknown = True
                     if not has_run and not queued:
+                        hold_reason = (reason if not unknown else
+                                       "approved dispatch was cancelled and its delivery ledger "
+                                       "is unreadable; run outcome unknown; reconciliation required")
                         outcome = _conditional_recovery_write(
                             entity_id, TaskStatus.EXECUTING.value,
-                            [("blocked_reason", reason), ("status", TaskStatus.BLOCKED.value)],
+                            [("blocked_reason", hold_reason), ("status", TaskStatus.BLOCKED.value)],
                             f"cancelled-approved-{release_key or trigger}",
                             evidence=_recovery_evidence(fresh),
                         )
+                        observed = ("task held for delivery reconciliation" if outcome
+                                    else "task hold not confirmed; inspect current state")
                     else:
                         outcome = False
+                        observed = ("current approval's run found" if has_run
+                                    else "queued waiter found")
                     if outcome and run_session:
                         update_run_session_status(run_session, status="failed")
-                    if outcome and not receipts:
+                    if outcome and not unknown:
                         held = fetch_task_snapshot(entity_id)
                         if isinstance(held, dict):
                             _file_fresh_checkpoint(
@@ -5410,7 +5428,7 @@ async def _dispatch_task(
             except Exception:  # noqa: BLE001 — cancellation must remain visible
                 log.exception("[%s] cancelled dispatch %s could not be held", DAEMON_NAME, entity_id)
             notifier.send(
-                f"Approved dispatch {entity_id} was cancelled; task requires read-back and recovery",
+                f"Approved dispatch {entity_id} was cancelled; {observed}",
                 priority=Priority.BLOCKER, handler=DAEMON_NAME,
             )
             raise

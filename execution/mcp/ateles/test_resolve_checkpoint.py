@@ -184,14 +184,22 @@ def test_dispatch_readback_requires_run_id(monkeypatch):
         "_get",
         lambda path: checkpoint if path.endswith("ent_cp") else task,
     )
-    receipt = {"task_id": "ent_task_1", "run_id": ""}
+    receipt = {"task_id": "ent_task_1", "run_id": "",
+               "approval_checkpoint_id": "ent_cp", "branch": "cicada/current",
+               "token": "a" * 32, "status": "launching"}
+    prior = {**receipt, "approval_checkpoint_id": "ent_prior",
+             "run_id": "fly-" + "b" * 16, "status": "updated"}
+    document = {"deliveries": {"prior": prior, "current": receipt}, "in_flight": {}}
     monkeypatch.setattr(
         build_delivery,
         "_delivery_ledger",
-        lambda: mock.Mock(snapshot=lambda: {"deliveries": {"key": receipt}}),
+        lambda: mock.Mock(snapshot=lambda: document),
     )
     assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
-    receipt["run_id"] = "run_1"
+    receipt["run_id"] = "malformed"
+    assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
+    receipt["run_id"] = "fly-" + "c" * 16
+    document["in_flight"][receipt["run_id"]] = {"run_id": receipt["run_id"]}
     assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is True
 
 

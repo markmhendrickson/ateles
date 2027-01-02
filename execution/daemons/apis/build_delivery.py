@@ -853,6 +853,7 @@ class FlyDeliveryPlan:
     # findable by task when its key no longer derives from the task (the
     # task's repository changed mid-run). Empty for a non-task delivery.
     task_id: str = ""
+    approval_checkpoint_id: str = ""
 
     def spec(self) -> dict:
         """The job.json delivery spec the Fly job runner accepts."""
@@ -1647,7 +1648,33 @@ def _reserve_delivery(plan: FlyDeliveryPlan) -> str:
 
 
 def _task_fields(plan: FlyDeliveryPlan) -> dict:
-    return {"task_id": plan.task_id} if plan.task_id else {}
+    fields = {"task_id": plan.task_id} if plan.task_id else {}
+    if plan.approval_checkpoint_id:
+        fields["approval_checkpoint_id"] = plan.approval_checkpoint_id
+    return fields
+
+
+def approved_run_receipt(document: dict, checkpoint_id: str, task_id: str) -> bool:
+    """Whether this approval owns a well-formed receipt for an accepted run."""
+    if not isinstance(document, dict):
+        return False
+    receipts = document.get("deliveries")
+    in_flight = document.get("in_flight")
+    if not isinstance(receipts, dict) or not isinstance(in_flight, dict):
+        return False
+    for key, entry in receipts.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            return False
+        if entry.get("approval_checkpoint_id") != checkpoint_id or entry.get("task_id") != task_id:
+            continue
+        run_id, token, branch = entry.get("run_id"), entry.get("token"), entry.get("branch")
+        if not (isinstance(run_id, str) and re.fullmatch(r"fly-[0-9a-f]{16}", run_id)
+                and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)
+                and isinstance(branch, str) and EXISTING_BRANCH_RE.fullmatch(branch)):
+            return False
+        if run_id in in_flight or entry.get("status") != "launching":
+            return True
+    return False
 
 
 def _reservation_entry(plan: FlyDeliveryPlan, token: str) -> dict:

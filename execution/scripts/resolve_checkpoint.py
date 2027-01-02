@@ -350,14 +350,7 @@ def _await_dispatch_readback(checkpoint_id: str, task_id: str) -> bool:
             ).lower() in {"executing", "verified", "done"}:
                 try:
                     ledger = build_delivery._delivery_ledger().snapshot()
-                    receipts = ledger.get("deliveries", {})
-                    if any(
-                        isinstance(receipt, dict)
-                        and receipt.get("task_id") == task_id
-                        and isinstance(receipt.get("run_id"), str)
-                        and bool(receipt["run_id"])
-                        for receipt in receipts.values()
-                    ):
+                    if build_delivery.approved_run_receipt(ledger, checkpoint_id, task_id):
                         return True
                 except (OSError, ValueError, TypeError):
                     pass

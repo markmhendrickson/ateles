@@ -231,8 +231,9 @@ async def test_detached_run_that_raises_is_logged_and_marks_failed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [False, True])
 async def test_cancelled_detached_approval_is_held_with_reason(
-    monkeypatch, release_store
+    monkeypatch, release_store, unreadable
 ):
     records, brief_id, task_id = release_store
     started = asyncio.Event()
@@ -243,10 +244,13 @@ async def test_cancelled_detached_approval_is_held_with_reason(
         await never.wait()
 
     _approve_and_run_real(monkeypatch, records, brief_id, cancelled_spawn)
-    monkeypatch.setattr(
-        apis.build_delivery, "_delivery_ledger",
-        lambda: type("Ledger", (), {"snapshot": lambda self: {"deliveries": {}, "queue_waiters": {}}})(),
-    )
+    def ledger_snapshot(self):
+        if unreadable:
+            raise OSError("ledger unreadable")
+        return {"deliveries": {}, "queue_waiters": {}, "in_flight": {}}
+
+    monkeypatch.setattr(apis.build_delivery, "_delivery_ledger",
+                        lambda: type("Ledger", (), {"snapshot": ledger_snapshot})())
     filed = []
     monkeypatch.setattr(
         apis, "_file_fresh_checkpoint", lambda **kwargs: filed.append(kwargs) or "ent_new"
@@ -267,7 +271,9 @@ async def test_cancelled_detached_approval_is_held_with_reason(
     await asyncio.gather(*tasks, return_exceptions=True)
     assert records[task_id]["snapshot"]["status"] == "blocked"
     assert "cancelled" in records[task_id]["snapshot"]["blocked_reason"]
-    assert len(filed) == 1
+    assert len(filed) == (0 if unreadable else 1)
+    if unreadable:
+        assert "unreadable" in records[task_id]["snapshot"]["blocked_reason"]
 
 
 # ── Security question from the #1652 review: redelivery after cache eviction ──
