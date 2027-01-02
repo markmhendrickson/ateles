@@ -32,12 +32,13 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NoReturn
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MCP_DIR = _REPO_ROOT / "execution" / "mcp" / "ateles"
@@ -327,6 +328,7 @@ def _submit_resolution(
             checkpoint_id,
             action,
             resolver_aauth_headers=headers,
+            consume_inline=action != "approve",
         )
     )
 
@@ -362,6 +364,20 @@ def _print_result_line(
 
 class ReportedResolveError(ResolveError):
     """ResolveError whose operator-facing result line was already printed."""
+
+
+def _report_unexpected_resolution_error(
+    checkpoint_id: str, title: object, exc: Exception
+) -> NoReturn:
+    """Keep the checkpoint title while hiding backend exception details."""
+    _print_result_line(
+        checkpoint_id,
+        title,
+        "",
+        failed=True,
+        detail=f"resolution failed ({type(exc).__name__})",
+    )
+    raise ReportedResolveError("resolution failed") from exc
 
 
 def dry_run_one(checkpoint_id: str) -> None:
@@ -406,21 +422,40 @@ def resolve_one(
     except ResolveError as exc:
         _print_result_line(checkpoint_id, title, "", failed=True, detail=str(exc))
         raise ReportedResolveError(str(exc)) from exc
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
 
-    result = _submit_resolution(checkpoint_id, action, headers)
+    try:
+        result = _submit_resolution(checkpoint_id, action, headers)
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
     if isinstance(result, dict) and result.get("error"):
         detail = str(result["error"])
         _print_result_line(checkpoint_id, title, "", failed=True, detail=detail)
         raise ReportedResolveError(detail)
+    if not isinstance(result, dict) or result.get("new_status") != expected:
+        detail = "resolution did not return the expected checkpoint status"
+        _print_result_line(checkpoint_id, title, "", failed=True, detail=detail)
+        raise ReportedResolveError(detail)
 
-    status = _read_back_status(checkpoint_id)
+    try:
+        status = _read_back_status(checkpoint_id)
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
     if status != expected:
         detail = f"read-back status is '{status or '(empty)'}', expected '{expected}'"
         _print_result_line(checkpoint_id, title, status, failed=True, detail=detail)
         raise ReportedResolveError(detail)
 
-    # The server says separately whether the held task was released; an
-    # approved checkpoint is not proof that the work resumed.
+    if action == "approve":
+        task_id = snap.get("task_entity_id")
+        detail = "approval signed; the dispatcher will start the run"
+        if isinstance(task_id, str) and task_id:
+            detail += f"; check the task afterwards: neotoma show {shlex.quote(task_id)}"
+        _print_result_line(checkpoint_id, title, status, detail=detail)
+        return
+
+    # The server says separately whether the held task was declined.
     action_taken = result.get("action_taken") if isinstance(result, dict) else None
     _print_result_line(
         checkpoint_id, title, status, detail=str(action_taken) if action_taken else None
@@ -477,7 +512,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--keep-going",
         action="store_true",
-        help="in batch mode, continue after a failure",
+        help="in reject batch mode, continue after a failure (approval batches always continue)",
     )
     parser.add_argument(
         "--dry-run",
@@ -572,7 +607,20 @@ def main(argv: list[str] | None = None) -> int:
                             failed=True,
                             detail=str(exc),
                         )
-                    if args.batch and not args.keep_going:
+                    if args.batch and args.action != "approve" and not args.keep_going:
+                        break
+                except Exception as exc:
+                    # Keep processing independently signed approvals. A
+                    # backend exception may contain private request details.
+                    failed += 1
+                    _print_result_line(
+                        checkpoint_id,
+                        "",
+                        "",
+                        failed=True,
+                        detail=f"resolution failed ({type(exc).__name__})",
+                    )
+                    if args.batch and args.action != "approve" and not args.keep_going:
                         break
         finally:
             private_jwk = None

@@ -2514,6 +2514,8 @@ async def _resolve_checkpoint(
     checkpoint_id: str,
     action: str,
     resolver_aauth_headers: dict[str, str] | None = None,
+    *,
+    consume_inline: bool = True,
 ) -> dict:
     action_lower = action.strip().lower()
     if action_lower not in ("approve", "reject"):
@@ -2607,6 +2609,16 @@ async def _resolve_checkpoint(
         }
 
     task_id = snap.get("task_entity_id")
+    if action_lower == "approve" and not consume_inline:
+        # A short-lived resolver cannot own a detached dispatch. The daemon
+        # consumes the authenticated resolution after this process exits.
+        return {
+            "checkpoint_id": checkpoint_id,
+            "new_status": new_status,
+            "task_entity_id": task_id,
+            "action_taken": "approved — awaiting daemon dispatch",
+        }
+
     action_taken = "rejected — task decline not confirmed by read-back"
     if action_lower == "reject":
         # The Apis consumer owns task decline as well as release. It verifies

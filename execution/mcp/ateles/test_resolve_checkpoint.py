@@ -126,6 +126,61 @@ def _no_batch_delay(monkeypatch):
     monkeypatch.setattr(rc, "BATCH_ITEM_DELAY_SECONDS", 0)
 
 
+def test_cli_signs_without_consuming_or_moving_task(monkeypatch, capsys):
+    key_text, _key, jkt = _key_material()
+    checkpoint = _checkpoint_entity("ent_cp")
+    task = {"entity_type": "task", "snapshot": {"status": "awaiting_approval"}}
+    reads = {"/entities/ent_cp": checkpoint, "/entities/ent_task_1": task}
+    calls = []
+
+    async def resolve(
+        checkpoint_id, action, resolver_aauth_headers=None, *, consume_inline=True
+    ):
+        calls.append((checkpoint_id, action, consume_inline))
+        assert consume_inline is False
+        checkpoint["snapshot"]["status"] = "approved"
+        return {"new_status": "approved", "action_taken": "run started"}
+
+    monkeypatch.setattr(rc.ateles_server, "_get", lambda path: reads.get(path))
+    monkeypatch.setattr(
+        rc.ateles_server, "_checkpoint_resolver_authority", lambda *_: (SUB, jkt, OWNER)
+    )
+    monkeypatch.setattr(rc.ateles_server, "_resolve_checkpoint", resolve)
+    monkeypatch.setattr(
+        rc, "sign_checkpoint_resolution", lambda *args, **kwargs: {"signature": "test"}
+    )
+    monkeypatch.setattr(
+        rc.subprocess,
+        "run",
+        mock.Mock(side_effect=[_op_result(), _op_result(key_text)]),
+    )
+
+    assert rc.main(["ent_cp", "approve", "--key-ref", KEY_REF]) == rc.EXIT_OK
+    assert calls == [("ent_cp", "approve", False)]
+    assert task["snapshot"]["status"] == "awaiting_approval"
+    assert "resolved_dispatched" not in checkpoint["snapshot"]
+    output = capsys.readouterr().out
+    assert "approval signed; the dispatcher will start the run" in output
+    assert "neotoma show ent_task_1" in output
+    assert not any(
+        word in output.lower()
+        for word in ("run accepted", "run started", "run confirmed")
+    )
+
+
+def test_cli_refuses_missing_resolution_result_even_with_approved_snapshot(monkeypatch):
+    checkpoint = _checkpoint_entity("ent_cp")
+    monkeypatch.setattr(
+        rc, "load_checkpoint", lambda *_: (checkpoint, checkpoint["snapshot"], SUB, "jkt")
+    )
+    monkeypatch.setattr(rc, "_sign_headers", lambda *args, **kwargs: {"signature": "test"})
+    monkeypatch.setattr(rc, "_submit_resolution", lambda *args: None)
+    monkeypatch.setattr(rc, "_read_back_status", lambda *_: "approved")
+
+    with pytest.raises(rc.ReportedResolveError, match="expected checkpoint status"):
+        rc.resolve_one("ent_cp", "approve", private_jwk={})
+
+
 @pytest.fixture(autouse=True)
 def _no_parent_op_auth(monkeypatch):
     """Keep unrelated developer authentication out of ordinary test cases."""
@@ -175,7 +230,7 @@ def test_approve_signs_with_checkpoint_authority_and_requires_approved_readback(
         )
         return signed_headers
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         resolve_calls.append((checkpoint_id_arg, action, resolver_aauth_headers))
         return {
             "checkpoint_id": checkpoint_id_arg,
@@ -227,7 +282,7 @@ def test_readback_still_awaiting_prints_failed_and_exits_1(capsys):
     checkpoint_id = "ent_cp_stuck"
     entity = _checkpoint_entity(checkpoint_id)
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {
             "checkpoint_id": checkpoint_id_arg,
             "new_status": "approved",
@@ -522,7 +577,7 @@ def test_op_read_happens_only_after_confirmation(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved"}
 
     with (
@@ -554,8 +609,8 @@ def test_op_read_happens_only_after_confirmation(capsys):
     assert "-> approved" in capsys.readouterr().out
 
 
-def test_batch_stops_at_first_failure_unless_keep_going(tmp_path, capsys):
-    """Red before: batch always continued / counts were wrong."""
+def test_batch_reports_every_approval_even_after_failure(tmp_path, capsys):
+    """Each selected approval gets a result even when a prior read-back fails."""
     key_text, _jwk, jkt = _key_material()
     batch = tmp_path / "batch.txt"
     batch.write_text("# comment\n\nent_a\nent_b\nent_c\n")
@@ -594,7 +649,9 @@ def test_batch_stops_at_first_failure_unless_keep_going(tmp_path, capsys):
             "content-type": "application/json",
         }
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
+        if checkpoint_id_arg == "ent_b":
+            raise RuntimeError("internal detail must not leak")
         return {
             "checkpoint_id": checkpoint_id_arg,
             "new_status": "approved",
@@ -639,11 +696,18 @@ def test_batch_stops_at_first_failure_unless_keep_going(tmp_path, capsys):
 
     store.clear()
     store.update(entities)
-    code_stop = run_batch()
-    out_stop = capsys.readouterr().out
-    assert code_stop == 1
-    assert "done=1 skipped=0 failed=1" in out_stop
-    assert "ent_c Third -> " not in out_stop  # listed for consent, never resolved
+    code_default = run_batch()
+    out_default = capsys.readouterr().out
+    assert code_default == 1
+    assert "done=2 skipped=0 failed=1" in out_default
+    assert "ent_c Third -> approved" in out_default
+    failed_lines = [
+        line for line in out_default.splitlines() if line.startswith("ent_b Second ->")
+    ]
+    assert len(failed_lines) == 1
+    assert "ent_b Second -> FAILED" in failed_lines[0]
+    assert "-> approved" not in failed_lines[0]
+    assert "internal detail must not leak" not in out_default
 
     store.clear()
     store.update(entities)
@@ -652,6 +716,12 @@ def test_batch_stops_at_first_failure_unless_keep_going(tmp_path, capsys):
     assert code_keep == 1
     assert "done=2 skipped=0 failed=1" in out_keep
     assert "ent_c Third -> approved" in out_keep
+    failed_lines = [
+        line for line in out_keep.splitlines() if line.startswith("ent_b Second ->")
+    ]
+    assert len(failed_lines) == 1
+    assert "ent_b Second -> FAILED" in failed_lines[0]
+    assert "-> approved" not in failed_lines[0]
 
 
 def test_dry_run_never_calls_signer(tmp_path, capsys):
@@ -789,7 +859,7 @@ def test_selection_listed_before_confirmation_and_release_result_shown(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved", "action_taken": "approved and task released"}
 
     with (
@@ -822,7 +892,9 @@ def test_selection_listed_before_confirmation_and_release_result_shown(capsys):
         ["op", "read", "--no-newline", KEY_REF],
     ]
     assert seen_before_prompt and f"{checkpoint_id} title=" in seen_before_prompt[0]
-    assert "approved and task released" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "approval signed; the dispatcher will start the run" in output
+    assert "approved and task released" not in output
 
 
 @pytest.mark.parametrize(
@@ -923,7 +995,7 @@ def test_real_run_signs_out_before_reading_key(capsys):
         )
         return {"signature": "s"}
 
-    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None):
+    async def fake_resolve(checkpoint_id_arg, action, resolver_aauth_headers=None, **kwargs):
         return {"new_status": "approved"}
 
     with (
