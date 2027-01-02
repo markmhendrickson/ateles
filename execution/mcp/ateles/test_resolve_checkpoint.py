@@ -199,8 +199,59 @@ def test_dispatch_readback_requires_run_id(monkeypatch):
     receipt["run_id"] = "malformed"
     assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
     receipt["run_id"] = "fly-" + "c" * 16
-    document["in_flight"][receipt["run_id"]] = {"run_id": receipt["run_id"]}
+    document["in_flight"][receipt["run_id"]] = {
+        "run_id": receipt["run_id"], "task_id": "ent_task_1"
+    }
     assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is True
+
+
+def test_dispatch_readback_rejects_other_tasks_in_flight_run(monkeypatch):
+    import build_delivery
+
+    checkpoint = _checkpoint_entity("ent_cp", status="approved")
+    checkpoint["snapshot"]["resolved_dispatched"] = True
+    task = {"entity_type": "task", "snapshot": {"status": "executing"}}
+    monkeypatch.setattr(
+        rc.ateles_server, "_get",
+        lambda path: checkpoint if path.endswith("ent_cp") else task,
+    )
+    run_id = "fly-" + "b" * 16
+    receipt = {"task_id": "ent_task_1", "approval_checkpoint_id": "ent_cp",
+               "status": "launching", "branch": "cicada/current",
+               "token": "a" * 32, "run_id": run_id}
+    document = {"deliveries": {"matching": receipt},
+                "in_flight": {run_id: {"run_id": run_id, "task_id": "ent_other"}}}
+    monkeypatch.setattr(
+        build_delivery, "_delivery_ledger",
+        lambda: mock.Mock(snapshot=lambda: document),
+    )
+    monkeypatch.setattr(rc, "DISPATCH_READBACK_SECONDS", 0)
+    assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
+
+
+@pytest.mark.parametrize("position", ["before", "after", "only"])
+def test_dispatch_readback_rejects_unreadable_delivery_set(monkeypatch, position):
+    import build_delivery
+
+    checkpoint = _checkpoint_entity("ent_cp", status="approved")
+    checkpoint["snapshot"]["resolved_dispatched"] = True
+    task = {"entity_type": "task", "snapshot": {"status": "executing"}}
+    monkeypatch.setattr(
+        rc.ateles_server, "_get",
+        lambda path: checkpoint if path.endswith("ent_cp") else task,
+    )
+    matching = {"task_id": "ent_task_1", "approval_checkpoint_id": "ent_cp",
+                "status": "updated", "branch": "cicada/current",
+                "token": "a" * 32, "run_id": "fly-" + "b" * 16}
+    deliveries = ({"bad": None} if position == "only" else
+                  {"bad": None, "matching": matching} if position == "before" else
+                  {"matching": matching, "bad": None})
+    monkeypatch.setattr(
+        build_delivery, "_delivery_ledger",
+        lambda: mock.Mock(snapshot=lambda: {"deliveries": deliveries, "in_flight": {}}),
+    )
+    monkeypatch.setattr(rc, "DISPATCH_READBACK_SECONDS", 0)
+    assert _AWAIT_DISPATCH_READBACK("ent_cp", "ent_task_1") is False
 
 
 @pytest.fixture(autouse=True)

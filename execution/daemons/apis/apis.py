@@ -5388,17 +5388,12 @@ async def _dispatch_task(
                         ledger = build_delivery._delivery_ledger().snapshot()
                         has_run = bool(release_key) and build_delivery.approved_run_receipt(
                             ledger, release_key, entity_id)
-                        waiters = ledger.get("queue_waiters", {})
-                        if not isinstance(waiters, dict):
-                            raise ValueError("unreadable queue waiters")
-                        queued = any(
-                            isinstance(waiter, dict) and waiter.get("task_id") == entity_id
-                            for waiter in waiters.values())
                         unknown = False
-                    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                        has_run = queued = False
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError,
+                            fly_runner.FlyLedgerError):
+                        has_run = False
                         unknown = True
-                    if not has_run and not queued:
+                    if not has_run:
                         hold_reason = (reason if not unknown else
                                        "approved dispatch was cancelled and its delivery ledger "
                                        "is unreadable; run outcome unknown; reconciliation required")
@@ -5412,8 +5407,7 @@ async def _dispatch_task(
                                     else "task hold not confirmed; inspect current state")
                     else:
                         outcome = False
-                        observed = ("current approval's run found" if has_run
-                                    else "queued waiter found")
+                        observed = "current approval's run found"
                     if outcome and run_session:
                         update_run_session_status(run_session, status="failed")
                     if outcome and not unknown:

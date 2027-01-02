@@ -231,7 +231,10 @@ async def test_detached_run_that_raises_is_logged_and_marks_failed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("receipt_case", ["empty", "unreadable", "prior", "current"])
+@pytest.mark.parametrize("receipt_case", [
+    "empty", "unreadable", "ledger_error", "prior", "current", "bad_before", "bad_after",
+    "bad_only", "other_waiter",
+])
 async def test_cancelled_detached_approval_is_held_with_reason(
     monkeypatch, release_store, receipt_case
 ):
@@ -250,10 +253,18 @@ async def test_cancelled_detached_approval_is_held_with_reason(
     def ledger_snapshot(self):
         if receipt_case == "unreadable" and started.is_set():
             raise OSError("ledger unreadable")
+        if receipt_case == "ledger_error" and started.is_set():
+            raise apis.fly_runner.FlyLedgerError("ledger unreadable")
         held = ({**receipt, "approval_checkpoint_id": "ent_prior"}
                 if receipt_case == "prior" else receipt)
-        return {"deliveries": {"key": held} if receipt_case in {"prior", "current"} else {},
-                "in_flight": {}}
+        deliveries = ({"key": held} if receipt_case in {"prior", "current"} else
+                      {"bad": None, "key": receipt} if receipt_case == "bad_before" else
+                      {"key": receipt, "bad": None} if receipt_case == "bad_after" else
+                      {"bad": None} if receipt_case == "bad_only" else {})
+        waiters = ({"fly-" + "c" * 16: {"task_id": task_id,
+                    "approval_checkpoint_id": "ent_prior"}}
+                   if receipt_case == "other_waiter" else {})
+        return {"deliveries": deliveries, "in_flight": {}, "queue_waiters": waiters}
 
     monkeypatch.setattr(apis.build_delivery, "_delivery_ledger",
                         lambda: type("Ledger", (), {"snapshot": ledger_snapshot})())
@@ -283,8 +294,9 @@ async def test_cancelled_detached_approval_is_held_with_reason(
         return
     assert records[task_id]["snapshot"]["status"] == "blocked"
     assert "cancelled" in records[task_id]["snapshot"]["blocked_reason"]
-    assert len(filed) == (0 if receipt_case == "unreadable" else 1)
-    if receipt_case == "unreadable":
+    unreadable_cases = {"unreadable", "ledger_error", "bad_before", "bad_after", "bad_only"}
+    assert len(filed) == (0 if receipt_case in unreadable_cases else 1)
+    if receipt_case in unreadable_cases:
         assert "unreadable" in records[task_id]["snapshot"]["blocked_reason"]
 
 

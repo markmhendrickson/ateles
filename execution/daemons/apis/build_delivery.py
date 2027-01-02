@@ -1655,29 +1655,43 @@ def _task_fields(plan: FlyDeliveryPlan) -> dict:
 
 
 def approved_run_receipt(document: dict, checkpoint_id: str, task_id: str) -> bool:
-    """Whether this approval owns a well-formed receipt for an accepted run."""
+    """Whether this approval owns an accepted run in a fully readable delivery set.
+
+    An invalid row makes the whole set unknown, even when a matching row came
+    earlier. Callers must treat ValueError as an unreadable ledger.
+    """
     if not isinstance(document, dict):
-        return False
+        raise ValueError("unreadable delivery ledger")
     receipts = document.get("deliveries")
     in_flight = document.get("in_flight")
     if not isinstance(receipts, dict) or not isinstance(in_flight, dict):
-        return False
+        raise ValueError("unreadable delivery ledger")
+    accepted = False
     for key, entry in receipts.items():
-        if not isinstance(key, str) or not isinstance(entry, dict):
-            return False
+        if not isinstance(key, str) or not key or not isinstance(entry, dict):
+            raise ValueError("unreadable delivery receipt")
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in _RECOGNIZED_RECEIPT_STATUSES:
+            raise ValueError("unreadable delivery receipt status")
+        run_id, token, branch = entry.get("run_id"), entry.get("token"), entry.get("branch")
+        if not (isinstance(run_id, str) and
+                (not run_id or re.fullmatch(r"fly-[0-9a-f]{16}", run_id)) and
+                isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) and
+                isinstance(branch, str) and EXISTING_BRANCH_RE.fullmatch(branch)):
+            raise ValueError("unreadable delivery receipt identity")
+        for field in ("task_id", "approval_checkpoint_id"):
+            if field in entry and (not isinstance(entry[field], str) or not entry[field]):
+                raise ValueError("unreadable delivery receipt owner")
         if entry.get("approval_checkpoint_id") != checkpoint_id or entry.get("task_id") != task_id:
             continue
-        run_id, token, branch = entry.get("run_id"), entry.get("token"), entry.get("branch")
-        if not (isinstance(run_id, str) and re.fullmatch(r"fly-[0-9a-f]{16}", run_id)
-                and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)
-                and isinstance(branch, str) and EXISTING_BRANCH_RE.fullmatch(branch)):
-            return False
-        status = entry.get("status")
-        if (status == "launching" and run_id in in_flight
+        if not run_id:
+            raise ValueError("unreadable approved delivery receipt")
+        if (status == "launching" and isinstance(in_flight.get(run_id), dict)
+                and in_flight[run_id].get("task_id") == task_id
                 or isinstance(status, str) and status != "launching"
                 and status in _RECOGNIZED_RECEIPT_STATUSES):
-            return True
-    return False
+            accepted = True
+    return accepted
 
 
 def _reservation_entry(plan: FlyDeliveryPlan, token: str) -> dict:

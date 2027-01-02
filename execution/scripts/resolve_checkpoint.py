@@ -337,6 +337,7 @@ def _submit_resolution(
 def _await_dispatch_readback(checkpoint_id: str, task_id: str) -> bool:
     """Require a daemon claim and a real Fly run, not merely EXECUTING."""
     import build_delivery
+    import fly_runner
 
     deadline = time.monotonic() + DISPATCH_READBACK_SECONDS
     while True:
@@ -352,7 +353,7 @@ def _await_dispatch_readback(checkpoint_id: str, task_id: str) -> bool:
                     ledger = build_delivery._delivery_ledger().snapshot()
                     if build_delivery.approved_run_receipt(ledger, checkpoint_id, task_id):
                         return True
-                except (OSError, ValueError, TypeError):
+                except (OSError, ValueError, TypeError, fly_runner.FlyLedgerError):
                     pass
         if time.monotonic() >= deadline:
             return False
