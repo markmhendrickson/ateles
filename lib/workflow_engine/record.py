@@ -88,6 +88,7 @@ class WorkflowDeclaration:
     declaration_scope: str
     workflow_type: str
     steps: tuple["StepDeclaration", ...]
+    version: str | None = None
 
     def step_by_name(self, name: str) -> "StepDeclaration | None":
         for step in self.steps:

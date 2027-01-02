@@ -93,15 +93,17 @@ def route_enquiry(
 
     matches: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    seen_ids: set[str] = set()
     for row in rows:
         if not _valid_row(row):
             return Unknown("invalid_declaration")
         if row["declaration_scope"] != scope:
-            continue
+            return Unknown("inconsistent_inventory")
         key = (scope, row["workflow_type"])
-        if key in seen:
+        if key in seen or row["entity_id"] in seen_ids:
             return Unknown("duplicate_declaration")
         seen.add(key)
+        seen_ids.add(row["entity_id"])
         try:
             declaration = read_workflow_declaration(reader, *key)
         except Exception:
@@ -112,6 +114,7 @@ def route_enquiry(
             declaration.entity_id != row["entity_id"]
             or declaration.declaration_scope != scope
             or declaration.workflow_type != row["workflow_type"]
+            or declaration.version != row["version"]
         ):
             return Unknown("inconsistent_declaration")
         if all(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from lib.workflow_engine.intake import Routed, Unknown, Unrouted, route_enquiry
@@ -22,6 +24,7 @@ def _reader(*workflows: tuple[str, dict, str, tuple[str, ...]]) -> FakeRecordCli
                 declaration_scope="scope-a",
                 workflow_type=name,
                 steps=(StepDeclaration(name="first", owner_role="worker"),),
+                version=version,
             )
         )
         rows.append(
@@ -110,6 +113,66 @@ def test_duplicate_candidate_refuses_instead_of_routing_first():
     reader = _reader(("one", MATCH, "v1", ()))
     reader.rows["workflow"].append(dict(reader.rows["workflow"][0]))
     assert route_enquiry(TASK, reader) == Unknown("duplicate_declaration")
+
+
+@pytest.mark.parametrize("alongside_match", [False, True])
+def test_out_of_scope_inventory_row_is_unknown(alongside_match):
+    reader = _reader(("one", MATCH, "v1", ()))
+    row = {**reader.rows["workflow"][0], "declaration_scope": "scope-b"}
+    reader.rows["workflow"] = (
+        [reader.rows["workflow"][0]] if alongside_match else []
+    ) + [row]
+    assert route_enquiry(TASK, reader) == Unknown("inconsistent_inventory")
+    assert reader.write_call_count == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("entity_id", "wf-other"),
+        ("declaration_scope", "scope-b"),
+        ("workflow_type", "other"),
+        ("version", "v2"),
+    ],
+)
+def test_candidate_reader_identity_mismatch_is_unknown(field, value):
+    reader = _reader(("one", MATCH, "v1", ()))
+    key = ("scope-a", "one")
+    reader.declarations[key] = replace(reader.declarations[key], **{field: value})
+    assert route_enquiry(TASK, reader) == Unknown("inconsistent_declaration")
+    assert reader.write_call_count == 0
+
+
+def test_duplicate_id_across_types_is_unknown():
+    reader = _reader(
+        ("one", MATCH, "v1", ()),
+        ("two", {"channel": "web", "task_type": "enquiry"}, "v1", ()),
+    )
+    reader.rows["workflow"][1]["entity_id"] = "wf-one"
+    assert route_enquiry(TASK, reader) == Unknown("duplicate_declaration")
+    assert reader.write_call_count == 0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "entity_id", "declaration_scope", "workflow_type", "version",
+        "intake", "allowed_task_fields",
+    ],
+)
+def test_missing_required_inventory_field_is_unknown(field):
+    reader = _reader(("one", MATCH, "v1", ()))
+    del reader.rows["workflow"][0][field]
+    assert route_enquiry(TASK, reader) == Unknown("invalid_declaration")
+    assert reader.write_call_count == 0
+
+
+def test_missing_reader_version_is_unknown():
+    reader = _reader(("one", MATCH, "v1", ()))
+    key = ("scope-a", "one")
+    reader.declarations[key] = replace(reader.declarations[key], version=None)
+    assert route_enquiry(TASK, reader) == Unknown("inconsistent_declaration")
+    assert reader.write_call_count == 0
 
 
 @pytest.mark.parametrize("missing", ["channel", "task_type", "language"])
