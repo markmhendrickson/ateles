@@ -892,7 +892,9 @@ def test_selection_listed_before_confirmation_and_release_result_shown(capsys):
         ["op", "read", "--no-newline", KEY_REF],
     ]
     assert seen_before_prompt and f"{checkpoint_id} title=" in seen_before_prompt[0]
-    assert "approved and task released" in capsys.readouterr().out
+    result_output = capsys.readouterr().out
+    assert "daemon run accepted" in result_output
+    assert "approved and task released" not in result_output
 
 
 @pytest.mark.parametrize(
