@@ -701,7 +701,12 @@ def test_batch_reports_every_approval_even_after_failure(tmp_path, capsys):
     assert code_default == 1
     assert "done=2 skipped=0 failed=1" in out_default
     assert "ent_c Third -> approved" in out_default
-    assert "ent_b Second -> FAILED" in out_default
+    failed_lines = [
+        line for line in out_default.splitlines() if line.startswith("ent_b Second ->")
+    ]
+    assert len(failed_lines) == 1
+    assert "ent_b Second -> FAILED" in failed_lines[0]
+    assert "-> approved" not in failed_lines[0]
     assert "internal detail must not leak" not in out_default
 
     store.clear()
@@ -711,6 +716,12 @@ def test_batch_reports_every_approval_even_after_failure(tmp_path, capsys):
     assert code_keep == 1
     assert "done=2 skipped=0 failed=1" in out_keep
     assert "ent_c Third -> approved" in out_keep
+    failed_lines = [
+        line for line in out_keep.splitlines() if line.startswith("ent_b Second ->")
+    ]
+    assert len(failed_lines) == 1
+    assert "ent_b Second -> FAILED" in failed_lines[0]
+    assert "-> approved" not in failed_lines[0]
 
 
 def test_dry_run_never_calls_signer(tmp_path, capsys):

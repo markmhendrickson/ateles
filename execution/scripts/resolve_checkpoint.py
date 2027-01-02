@@ -38,7 +38,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NoReturn
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MCP_DIR = _REPO_ROOT / "execution" / "mcp" / "ateles"
@@ -366,6 +366,20 @@ class ReportedResolveError(ResolveError):
     """ResolveError whose operator-facing result line was already printed."""
 
 
+def _report_unexpected_resolution_error(
+    checkpoint_id: str, title: object, exc: Exception
+) -> NoReturn:
+    """Keep the checkpoint title while hiding backend exception details."""
+    _print_result_line(
+        checkpoint_id,
+        title,
+        "",
+        failed=True,
+        detail=f"resolution failed ({type(exc).__name__})",
+    )
+    raise ReportedResolveError("resolution failed") from exc
+
+
 def dry_run_one(checkpoint_id: str) -> None:
     _data, snap, _sub, _jkt = load_checkpoint(checkpoint_id)
     title = _truncate_title(snap.get("title")) or "(no title)"
@@ -408,8 +422,13 @@ def resolve_one(
     except ResolveError as exc:
         _print_result_line(checkpoint_id, title, "", failed=True, detail=str(exc))
         raise ReportedResolveError(str(exc)) from exc
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
 
-    result = _submit_resolution(checkpoint_id, action, headers)
+    try:
+        result = _submit_resolution(checkpoint_id, action, headers)
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
     if isinstance(result, dict) and result.get("error"):
         detail = str(result["error"])
         _print_result_line(checkpoint_id, title, "", failed=True, detail=detail)
@@ -419,7 +438,10 @@ def resolve_one(
         _print_result_line(checkpoint_id, title, "", failed=True, detail=detail)
         raise ReportedResolveError(detail)
 
-    status = _read_back_status(checkpoint_id)
+    try:
+        status = _read_back_status(checkpoint_id)
+    except Exception as exc:
+        _report_unexpected_resolution_error(checkpoint_id, title, exc)
     if status != expected:
         detail = f"read-back status is '{status or '(empty)'}', expected '{expected}'"
         _print_result_line(checkpoint_id, title, status, failed=True, detail=detail)
