@@ -3041,16 +3041,17 @@ async def settle_orphaned_fly_startup(notifier: Notifier | None = None,
             if "unknown" in skip:
                 cleanup_unknown = True
             continue
-        def fenced_write(locked: dict) -> tuple[str, bool, dict]:
+        def fenced_write(locked: dict, claim) -> tuple[str, bool, dict]:
             # Every attempt enters through queue_enter or reserve under this lock.
             changed = _startup_task_evidence(locked, task_id, fresh_machines)
             if changed:
                 return changed, False, locked
+            claim(reason)
             return "", _record_dropped_fly_task(task_id, marker, reason), locked
 
         try:
             changed, saved, locked = await asyncio.to_thread(
-                ledger.with_task_recovery_fence, fenced_write)
+                ledger.with_task_recovery_fence, task_id, fenced_write)
         except Exception as exc:  # noqa: BLE001 — no task write is assumed successful
             changed, saved, locked = f"fenced evidence unknown ({type(exc).__name__})", False, {}
         if changed:
@@ -5057,6 +5058,20 @@ async def _dispatch_task(
         return
 
     job = _activity.started(f"routing task {entity_id} → {skill}: {title[:60]}")
+
+    # A fresh checkpoint approval releases a recovery hold before a new launch.
+    if gate_override and skill in build_delivery.BUILDER_SKILLS:
+        try:
+            await asyncio.to_thread(build_delivery._delivery_ledger().clear_recovery_claim,
+                                    entity_id)
+        except Exception as exc:  # noqa: BLE001 — no release on an unknown ledger write
+            log.error("[%s] recovery claim release for %s unknown (%s)",
+                      DAEMON_NAME, entity_id, type(exc).__name__)
+            notifier.send(f"Approved task {entity_id} recovery claim could not be cleared; "
+                          "this attempt was not started.", priority=Priority.BLOCKER,
+                          handler=DAEMON_NAME)
+            job.failed(f"task {entity_id} recovery claim release unknown")
+            return
 
     # Lifecycle: the dispatcher resolved an owner — record ROUTED so the task can
     # never read "pending" while it is actually in flight.

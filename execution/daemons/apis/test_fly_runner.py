@@ -1353,6 +1353,89 @@ def test_saving_legacy_ledger_keeps_queue_waiters_absent(tmp_path):
     assert "queue_waiters" not in json.loads(path.read_text())
 
 
+def test_recovery_claim_fences_real_queue_and_reservation_entries(tmp_path):
+    import threading
+
+    task = "ent_recovering"
+    other = "ent_unrelated"
+    ledger = fly_runner.FlyLedger(tmp_path / "l.json")
+    config = fly_runner.FlyConfig(app="x", api_token="", image="", region="")
+    inside = threading.Event()
+    release = threading.Event()
+    started = {name: threading.Event() for name in ("queue", "reserve", "other")}
+    finished = {name: threading.Event() for name in started}
+    outcomes = {}
+
+    def decision(doc, claim):
+        claim("restart recovery")
+        inside.set()
+        assert release.wait(5)
+        return "", True, doc
+
+    def enter(name, operation):
+        started[name].set()
+        try:
+            operation()
+            outcomes[name] = "entered"
+        except fly_runner.FlyLedgerError as exc:
+            outcomes[name] = str(exc)
+        finally:
+            finished[name].set()
+
+    fence = threading.Thread(target=lambda: ledger.with_task_recovery_fence(task, decision))
+    fence.start()
+    threads = []
+    try:
+        assert inside.wait(5)
+        operations = {
+            "queue": lambda: ledger.queue_enter("queued", "codex", task, "owner", 1),
+            "reserve": lambda: ledger.reserve(config, run_id="reserved", owner="owner",
+                                               max_run_seconds=60, task_id=task),
+            "other": lambda: ledger.queue_enter("other", "codex", other, "owner", 1),
+        }
+        for name, operation in operations.items():
+            thread = threading.Thread(target=enter, args=(name, operation))
+            threads.append(thread)
+            thread.start()
+            assert started[name].wait(5)
+        assert not any(event.is_set() for event in finished.values())
+    finally:
+        release.set()
+        fence.join(5)
+        for thread in threads:
+            thread.join(5)
+
+    assert not fence.is_alive() and all(not thread.is_alive() for thread in threads)
+    assert "recovery claim" in outcomes["queue"]
+    assert "recovery claim" in outcomes["reserve"]
+    assert outcomes["other"] == "entered"
+    doc = ledger.snapshot()
+    assert task in doc["recovery_claims"]
+    assert task in fly_runner.FlyLedger(ledger.path).snapshot()["recovery_claims"]
+    assert "queued" not in doc["queue_waiters"]
+    assert "reserved" not in doc["in_flight"]
+    assert "other" in doc["queue_waiters"]
+
+    ledger.clear_recovery_claim(task)
+    assert task not in ledger.snapshot().get("recovery_claims", {})
+    ledger.queue_enter("queued", "codex", task, "owner", 2)
+    ledger.reserve(config, run_id="reserved", owner="owner", max_run_seconds=60,
+                   task_id=task)
+    assert "queued" in ledger.snapshot()["queue_waiters"]
+    assert "reserved" in ledger.snapshot()["in_flight"]
+
+
+def test_legacy_ledger_has_no_recovery_claims(tmp_path):
+    path = tmp_path / "l.json"
+    ledger = fly_runner.FlyLedger(path)
+    ledger.queue_enter("old", "codex", "ent_old", "owner", 1)
+    assert "recovery_claims" not in json.loads(path.read_text())
+    assert ledger.snapshot().get("recovery_claims", {}) == {}
+    ledger.reserve(fly_runner.FlyConfig(app="x", api_token="", image="", region=""),
+                   run_id="fresh", owner="owner", max_run_seconds=60,
+                   task_id="ent_old")
+
+
 def test_spend_accrues_from_machine_seconds(fly_env, tmp_path):
     config = fly_runner.FlyConfig.from_env()
     ledger = fly_runner.FlyLedger(tmp_path / "l.json", clock=lambda: 1000.0)

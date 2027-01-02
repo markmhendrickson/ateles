@@ -415,7 +415,7 @@ OPTIONAL_FIELDS: dict[str, dict[str, type | tuple | str]] = {
                      "claim_write_at": NUMBER, "provider": str, "task_id": str},
     # Every other kind declares that it has no optional fields.
     "machine": {}, "list_entry": {}, "lease_view": {}, "lease_grant": {},
-    "ledger": {"queue_waiters": dict, "run_durations": dict},
+    "ledger": {"queue_waiters": dict, "run_durations": dict, "recovery_claims": dict},
     "owner_record": {}, "result_record": {},
 }  # fmt: skip
 
@@ -1018,6 +1018,7 @@ class LedgerSnapshot:
     deliveries: dict[str, dict] = field(default_factory=dict)
     queue_waiters: dict[str, dict] = field(default_factory=dict)
     run_durations: dict[str, list[float]] = field(default_factory=dict)
+    recovery_claims: dict[str, dict] = field(default_factory=dict)
 
     def outstanding_usd(self) -> float:
         """The reserved maximum cost of every reservation still held,
@@ -1056,6 +1057,8 @@ class LedgerSnapshot:
             **({"deliveries": copy.deepcopy(self.deliveries)} if self.deliveries else {}),
             **({"queue_waiters": copy.deepcopy(self.queue_waiters)} if self.queue_waiters else {}),
             **({"run_durations": copy.deepcopy(self.run_durations)} if self.run_durations else {}),
+            **({"recovery_claims": copy.deepcopy(self.recovery_claims)}
+              if self.recovery_claims else {}),
         }  # fmt: skip
 
 
@@ -1195,6 +1198,15 @@ class FlyLedger:
             for provider, values in durations.items()
         ):
             raise FlyLedgerError(f"Fly ledger {name}: run durations are unreadable")
+        claims = raw.get("recovery_claims", {})
+        if not isinstance(claims, dict) or not all(
+            isinstance(task_id, str) and task_id
+            and isinstance(value, dict) and set(value) == {"claimed_at", "reason"}
+            and _finite_number(value["claimed_at"], 0, MAX_RECORD_NUMBER)
+            and isinstance(value["reason"], str) and value["reason"]
+            for task_id, value in claims.items()
+        ):
+            raise FlyLedgerError(f"Fly ledger {name}: recovery claims are unreadable")
         period = {"month": raw["month"], "day": raw["day"], "spend_usd": raw["spend_usd"],
                   "launches_today": raw["launches_today"]}  # fmt: skip
         self._roll(period, now)  # refuses a later period; resets only on a rollover
@@ -1203,6 +1215,7 @@ class FlyLedger:
             launches_today=period["launches_today"], local_fallbacks=raw["local_fallbacks"],
             entries=entries, owners=owners, deliveries=copy.deepcopy(deliveries),
             queue_waiters=copy.deepcopy(waiters), run_durations=copy.deepcopy(durations),
+            recovery_claims=copy.deepcopy(claims),
         )
         if admission:
             if config is None:
@@ -1534,19 +1547,41 @@ class FlyLedger:
             doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
             return doc
 
-    def with_task_recovery_fence(self, decision: Callable[[dict], tuple]):
-        """Keep attempt entry and task recovery ordered under the ledger lock."""
+    def with_task_recovery_fence(self, task_id: str, decision: Callable[[dict, Callable], tuple]):
+        """Keep recovery claim, task write and attempt entry ordered under one lock."""
         with self._locked():
             snap = self._snapshot(self._clock())
             doc = snap.document()
             doc["queue_waiters"] = copy.deepcopy(snap.queue_waiters)
-            return decision(doc)
+
+            def claim(reason: str) -> None:
+                if task_id not in snap.recovery_claims:
+                    doc["recovery_claims"] = {**snap.recovery_claims, task_id: {
+                        "claimed_at": self._clock(), "reason": reason}}
+                    self._save(doc)
+                    if task_id not in self._snapshot(self._clock()).recovery_claims:
+                        raise FlyLedgerError("recovery claim did not read back")
+
+            return decision(doc, claim)
+
+    def clear_recovery_claim(self, task_id: str) -> None:
+        """Release a recovery hold only for a fresh approved dispatch."""
+        with self._locked():
+            snap = self._snapshot(self._clock())
+            if task_id in snap.recovery_claims:
+                doc = snap.document()
+                del doc["recovery_claims"][task_id]
+                self._save(doc)
+                if task_id in self._snapshot(self._clock()).recovery_claims:
+                    raise FlyLedgerError("recovery claim removal did not read back")
 
     def queue_enter(self, run_id: str, provider: str, task_id: str,
                     owner: str, now: float, *, review: bool = False) -> None:
         """Record a waiter before it begins competing for a login machine."""
         with self._locked():
             snap = self._snapshot(self._clock())
+            if task_id in snap.recovery_claims:
+                raise FlyLedgerError(f"task {task_id} has a recovery claim; fresh approval required")
             waiters = dict(snap.queue_waiters)
             waiters[run_id] = {"provider": provider, "task_id": task_id, "owner": owner,
                                "entered_at": now, "updated_at": now, "review": review}
@@ -1659,6 +1694,8 @@ class FlyLedger:
                     f"{exc}. The Fly ledger needs operator repair; no Fly launches "
                     "until it is fixed (spend and caps are unknown).", "",
                 ) from None
+            if task_id and task_id in snap.recovery_claims:
+                raise FlyLedgerError(f"task {task_id} has a recovery claim; fresh approval required")
             if run_id in snap.entries:
                 raise FlyRefusal(f"Fly run {run_id} already holds a reservation", "")
             worst = max_run_seconds * config.rate_per_second_usd
