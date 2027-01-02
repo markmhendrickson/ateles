@@ -25,7 +25,7 @@ _SCAN_CONTEXT = ContextVar("pre_panel_scan_context")
 
 
 def pr(checks=None, body=BODY, additions=10, deletions=2):
-    return {"headRefOid": HEAD, "baseRefName": "main", "body": body,
+    return {"headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE, "body": body,
             "additions": additions, "deletions": deletions, "statusCheckRollup": checks if checks is not None else
             [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS", "id": 20}]}
 
@@ -293,7 +293,7 @@ def _runner(tmp_path, *, remote="https://github.com/owner/repo.git\n", fetched=H
         elif command[:3] == ["git", "rev-parse", "--git-common-dir"]:
             out = ".\n"
         elif command[:2] == ["git", "rev-parse"]:
-            out = fetched
+            out = BASE + "\n" if command[2].startswith("refs/pre-panel/base/") else fetched
         elif command[:3] == ["git", "init", "--bare"]:
             (Path(command[3]) / "objects" / "info").mkdir(parents=True)
             out = ""
@@ -358,7 +358,9 @@ def test_body_path_is_not_checked_and_pass_ends_with_notice(tmp_path, capsys):
 @pytest.mark.parametrize("fault,expected", [
     ("remote_other_host", "origin is not the configured repository"),
     ("remote_suffix_only", "origin is not the configured repository"),
+    ("remote_ssh", "origin is not the configured repository"),
     ("head_moved", "PR head moved"),
+    ("base_moved", "PR base commit moved before scan"),
     ("config_missing", "gitleaks configuration missing on base"),
     ("config_empty", "gitleaks configuration empty on base"),
     ("scan_fails", "gitleaks failed"),
@@ -367,12 +369,21 @@ def test_scan_refusals_exit_one_without_a_pass(tmp_path, capsys, fault, expected
     options = {
         "remote_other_host": {"remote": "https://example.test/owner/repo.git\n"},
         "remote_suffix_only": {"remote": "https://github.com/someone-else/owner/repo.git\n"},
+        "remote_ssh": {"remote": "git@github.com:owner/repo.git\n"},
         "head_moved": {"fetched": "c" * 40 + "\n"},
+        "base_moved": {},
         "config_missing": {"config_missing": True},
         "config_empty": {"config": "   \n"},
         "scan_fails": {"scan_exit": 1},
     }[fault]
     fake_run, _seen = _runner(tmp_path, **options)
+    if fault == "base_moved":
+        prior = fake_run
+
+        def fake_run(command, **kwargs):
+            if command[:3] == ["git", "rev-parse", "refs/pre-panel/base/4"]:
+                return subprocess.CompletedProcess(command, 0, "c" * 40 + "\n", "")
+            return prior(command, **kwargs)
     assert _main(tmp_path, fake_run) == 1
     out = capsys.readouterr().out
     assert expected in out and "GATE PASS" not in out
@@ -607,6 +618,7 @@ def _scan_snapshot(scan):
 def _patch_local_gate(monkeypatch, recorded=None):
     real_run = gate.run
     real_tempdir = gate.tempfile.TemporaryDirectory
+    monkeypatch.setenv("ATELES_GH_TOKEN", "synthetic-test-value")
 
     def local_run(command, **kwargs):
         remote, _scan, _head, scan_fails, fetched_head, barrier = _SCAN_CONTEXT.get()
@@ -642,7 +654,11 @@ def _patch_local_gate(monkeypatch, recorded=None):
     monkeypatch.setattr(gate, "run", local_run)
     monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", RecordedDirectory)
     monkeypatch.setattr(gate, "gh_json", lambda command: (
-        {**pr(), "headRefOid": _SCAN_CONTEXT.get()[2]} if "body,additions" in command[-1]
+        {**pr(), "headRefOid": _SCAN_CONTEXT.get()[2],
+         "baseRefOid": subprocess.check_output(
+             ["git", "--git-dir", str(_SCAN_CONTEXT.get()[0]), "rev-parse", "refs/heads/main"],
+             text=True).strip()}
+        if "body,additions" in command[-1]
         else {"headRefOid": _SCAN_CONTEXT.get()[2]}))
     monkeypatch.setattr(gate, "head_checks", lambda repo, sha: [check()])
 
@@ -836,7 +852,7 @@ if args[:2] == ["pr", "view"] and "body,additions" in args[-1]:
         Path(os.environ["PHASE_MARKER"]).write_text(str(os.getpid()))
         import signal
         signal.pause()
-    value = {"headRefOid": os.environ["TEST_HEAD"], "baseRefName": "main",
+    value = {"headRefOid": os.environ["TEST_HEAD"], "baseRefName": "main", "baseRefOid": os.environ["TEST_BASE"],
              "body": "Design basis: docs/foundation/principles.md#purpose", "additions": 1, "deletions": 1}
 elif args[:2] == ["pr", "view"]:
     value = {"headRefOid": os.environ["TEST_HEAD"]}
@@ -860,12 +876,13 @@ if os.environ["BLOCK_PHASE"] == "scan":
     marker = tmp_path / "phase"
     gh_shim = shims / "gh"
     gh_shim.write_text(gh_shim.read_text().replace('os.environ["TEST_HEAD"]', repr(head))
+                       .replace('os.environ["TEST_BASE"]', repr(_base))
                        .replace('os.environ["BLOCK_PHASE"]', repr(phase))
                        .replace('os.environ["PHASE_MARKER"]', repr(str(marker))))
     env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}", "TMPDIR": str(scratch),
            "ATELES_GH_TOKEN": "synthetic-test-value", "BLOCK_PHASE": phase,
            "PHASE_MARKER": str(marker), "LOCAL_REMOTE": str(remote),
-           "REAL_GIT": real_git, "TEST_HEAD": head}
+           "REAL_GIT": real_git, "TEST_HEAD": head, "TEST_BASE": _base}
     process = subprocess.Popen(
         [sys.executable, str(Path(gate.__file__)), "4", "--repo", "owner/repo",
          "--scan-tree", str(scan), "--expected-head", head],
@@ -976,8 +993,12 @@ def test_final_decision_rechecks_live_head_and_checks(tmp_path, capsys, final_st
 
 @pytest.mark.parametrize("change,expected", [
     ({"body": "No design basis"}, "Design basis"),
+    ({"body": BODY + "\nUpdated text"}, "PR body changed during scan"),
     ({"additions": 1201}, "size 1203 exceeds 1200"),
+    ({"additions": 11}, "PR additions changed during scan"),
+    ({"deletions": 3}, "PR deletions changed during scan"),
     ({"baseRefName": "other"}, "PR base changed during scan"),
+    ({"baseRefOid": "c" * 40}, "PR base commit changed during scan"),
 ])
 def test_final_decision_rechecks_body_counts_and_base(tmp_path, capsys, change, expected):
     fake_run, _seen = _runner(tmp_path)
@@ -996,13 +1017,67 @@ def test_final_decision_rechecks_body_counts_and_base(tmp_path, capsys, change, 
     assert reads == 2 and expected in output and "GATE PASS" not in output
 
 
-@pytest.mark.parametrize("phase", ["before_verdict", "after_verdict", "restore", "cleanup"])
+def test_final_green_check_record_change_refuses(tmp_path, capsys):
+    fake_run, _seen = _runner(tmp_path)
+    reads = 0
+
+    def changed_check(command, **kwargs):
+        nonlocal reads
+        if command[0] == "gh" and "check-runs" in command[2]:
+            reads += 1
+            if reads == 2:
+                return subprocess.CompletedProcess(command, 0, json.dumps([{
+                    "total_count": 1, "check_runs": [
+                        {"id": 21, "name": "unit", "status": "completed", "conclusion": "success"}]}]), "")
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, changed_check) == 1
+    assert "PR checks changed during scan" in capsys.readouterr().out
+
+
+def test_all_git_calls_discard_inherited_credentials(tmp_path, monkeypatch):
+    fake_run, seen = _runner(tmp_path)
+    poison = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper",
+              "GIT_CONFIG_VALUE_0": "!poison", "GIT_ASKPASS": "/poison",
+              "SSH_AUTH_SOCK": "/poison", "SSH_ASKPASS": "/poison",
+              "HOME": "/poison", "XDG_CONFIG_HOME": "/poison"}
+    monkeypatch.setattr(gate.os, "environ", {**os.environ, **poison,
+                                             "ATELES_GH_TOKEN": "synthetic-test-value"})
+    captured = []
+
+    def observe(command, **kwargs):
+        if command[0] in ("git", "gitleaks"):
+            captured.append((command, kwargs["env"]))
+        return fake_run(command, **kwargs)
+
+    assert _main(tmp_path, observe) == 0
+    assert captured and len(captured) == len([cmd for cmd in seen if cmd[0] in ("git", "gitleaks")])
+    for command, env in captured:
+        assert env["HOME"] == env["XDG_CONFIG_HOME"] == "/dev/null"
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_VALUE_0"] == ""
+        assert env["GIT_CONFIG_VALUE_1"] == "/bin/false"
+        assert env["GIT_ASKPASS"] == env["SSH_ASKPASS"] == "/bin/false"
+        assert "SSH_AUTH_SOCK" not in env and "ATELES_GH_TOKEN" not in env
+        if command[1] == "fetch":
+            assert env["GIT_CONFIG_COUNT"] == "3"
+            assert env["GIT_CONFIG_KEY_2"] == "http.https://github.com/.extraheader"
+            assert "synthetic-test-value" not in str(command)
+        else:
+            assert env["GIT_CONFIG_COUNT"] == "2"
+
+
+@pytest.mark.parametrize("phase", ["before_pending_check", "before_verdict", "during_verdict",
+                                   "after_verdict", "restore", "cleanup"])
 def test_completion_signal_has_one_consistent_verdict(tmp_path, monkeypatch, capsys, phase):
     fake_run, _seen = _runner(tmp_path)
     original_handlers = {number: signal.getsignal(number) for number in gate.TERMINATION_SIGNALS}
     original_print = print
     original_signal = signal.signal
     original_directory = gate.tempfile.TemporaryDirectory
+    original_main = gate._main
+    writer_type = getattr(gate, "VerdictWriter", None)
+    original_write = writer_type.write if writer_type else None
     directories = []
     fired = False
 
@@ -1022,6 +1097,17 @@ def test_completion_signal_has_one_consistent_verdict(tmp_path, monkeypatch, cap
         else:
             original_print(*args, **kwargs)
 
+    def watched_write(self, value):
+        if phase == "during_verdict" and value == "\n" and not self.committed:
+            signal_once()
+        return original_write(self, value)
+
+    def watched_main(argv):
+        value = original_main(argv)
+        if phase == "before_pending_check":
+            signal_once()
+        return value
+
     def watched_signal(number, handler):
         result = original_signal(number, handler)
         if phase == "restore" and number == gate.TERMINATION_SIGNALS[0] and handler == original_handlers[number]:
@@ -1040,6 +1126,9 @@ def test_completion_signal_has_one_consistent_verdict(tmp_path, monkeypatch, cap
             super().cleanup()
 
     monkeypatch.setattr("builtins.print", watched_print)
+    monkeypatch.setattr(gate, "_main", watched_main)
+    if writer_type:
+        monkeypatch.setattr(writer_type, "write", watched_write)
     monkeypatch.setattr(signal, "signal", watched_signal)
     monkeypatch.setattr(gate.tempfile, "TemporaryDirectory", WatchedDirectory)
     result = _main(tmp_path, fake_run)
@@ -1048,5 +1137,9 @@ def test_completion_signal_has_one_consistent_verdict(tmp_path, monkeypatch, cap
     verdicts = [line for line in output.splitlines() if line.startswith(("GATE PASS", "GATE REFUSE"))]
     assert len(verdicts) == 1
     assert (result == 0) == verdicts[0].startswith("GATE PASS")
+    if phase in ("before_pending_check", "before_verdict", "during_verdict", "cleanup"):
+        assert result != 0 and verdicts[0].startswith("GATE REFUSE")
+    else:
+        assert result == 0 and verdicts[0] == f"GATE PASS {HEAD}"
     assert {number: signal.getsignal(number) for number in gate.TERMINATION_SIGNALS} == original_handlers
     assert directories and all(not path.exists() for path in directories)

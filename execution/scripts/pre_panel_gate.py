@@ -3,7 +3,7 @@
 
 Configure with --repo, --expected-head, --scan-tree, --size-limit (default 1200), and
 ATELES_GH_TOKEN. The scan tree must be a dedicated checkout whose origin is
-exactly the configured repository on github.com. Exit 0 and "GATE PASS <sha>" mean
+the configured repository's HTTPS URL on github.com. Exit 0 and "GATE PASS <sha>" mean
 every check passed; any other exit is a refusal with its reasons on stdout. This
 command only reports: a launcher that starts a review panel must itself treat a
 non-zero exit as a refusal. It does not count or limit panels. No credential
@@ -19,6 +19,7 @@ pull requests already public in this repository, and no credentials.
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 import json
 import os
@@ -70,6 +71,9 @@ def termination_handlers():
         with defer_termination():
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
+            if current_thread() is main_thread():
+                for signum in signal.sigpending().intersection(TERMINATION_SIGNALS):
+                    signal.sigwait({signum})
 
 
 @contextmanager
@@ -251,6 +255,32 @@ def github_env() -> dict:
     return {"GH_TOKEN": token, "PATH": os.environ.get("PATH", "")}
 
 
+def git_env(*, authenticate: bool = False) -> dict:
+    """Use a controlled Git configuration and no inherited credential channels."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_", "SSH_", "GH_")) and
+           key not in ("ATELES_GH_TOKEN", "HOME", "XDG_CONFIG_HOME", "ASKPASS")}
+    env.update(HOME="/dev/null", XDG_CONFIG_HOME="/dev/null",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false", SSH_ASKPASS="/bin/false")
+    settings = [("credential.helper", ""), ("core.askPass", "/bin/false")]
+    if authenticate:
+        token = os.environ.get("ATELES_GH_TOKEN", "")
+        if not token:
+            raise RuntimeError("ATELES_GH_TOKEN is unset")
+        authorization = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        settings.append(("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {authorization}"))
+    env["GIT_CONFIG_COUNT"] = str(len(settings))
+    for index, (key, value) in enumerate(settings):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
+def git_run(args: list[str], *, cwd: Path | None = None, authenticate: bool = False) -> str:
+    return run(["git", *args], cwd=cwd, env=git_env(authenticate=authenticate))
+
+
 def gh_json(args: list[str]):
     return json.loads(run(["gh", *args], env=github_env()))
 
@@ -303,12 +333,11 @@ def fetch_scan_refs(tree: Path, repo: str, number: int, base: str):
         raise ValueError("repository name invalid")
     if not tree.is_dir():
         raise ValueError("scan tree missing")
-    remote_url = run(["git", "remote", "get-url", "origin"], cwd=tree).strip()
-    remote = remote_url.removesuffix(".git")
-    if remote not in (f"https://github.com/{repo}", f"git@github.com:{repo}", f"ssh://git@github.com/{repo}"):
+    remote_url = git_run(["remote", "get-url", "origin"], cwd=tree).strip()
+    if remote_url not in (f"https://github.com/{repo}", f"https://github.com/{repo}.git"):
         raise ValueError("scan tree origin is not the configured repository on github.com")
     try:
-        common_dir = Path(run(["git", "rev-parse", "--git-common-dir"], cwd=tree).strip())
+        common_dir = Path(git_run(["rev-parse", "--git-common-dir"], cwd=tree).strip())
     except RuntimeError:
         raise ValueError("scan tree object directory missing or unreadable") from None
     if not common_dir.is_absolute():
@@ -320,23 +349,25 @@ def fetch_scan_refs(tree: Path, repo: str, number: int, base: str):
     head_ref = f"refs/pre-panel/head/{number}"
     with scan_directory() as scratch:
         scan_repo = Path(scratch) / "repo.git"
-        run(["git", "init", "--bare", str(scan_repo)])
+        git_run(["init", "--bare", str(scan_repo)])
         alternate = scan_repo / "objects" / "info" / "alternates"
         alternate.write_text(f"{objects}\n")
-        run(["git", "fetch", "--quiet", "--no-write-fetch-head", "--force", remote_url,
-             f"refs/heads/{base}:{base_ref}", f"refs/pull/{number}/head:{head_ref}"], cwd=scan_repo)
-        yield scan_repo, base_ref, head_ref
+        git_run(["fetch", "--quiet", "--no-write-fetch-head", "--force", remote_url,
+                 f"refs/heads/{base}:{base_ref}", f"refs/pull/{number}/head:{head_ref}"],
+                cwd=scan_repo, authenticate=True)
+        base_commit = git_run(["rev-parse", base_ref], cwd=scan_repo).strip()
+        yield scan_repo, base_ref, head_ref, base_commit
 
 
 def scan_commits(tree: Path, base_ref: str, head_ref: str, head: str) -> bool:
-    fetched = run(["git", "rev-parse", head_ref], cwd=tree).strip()
+    fetched = git_run(["rev-parse", head_ref], cwd=tree).strip()
     if fetched != head:
         raise ValueError("PR head moved during scan")
-    common = run(["git", "merge-base", base_ref, head_ref], cwd=tree).strip()
+    common = git_run(["merge-base", base_ref, head_ref], cwd=tree).strip()
     # The scan configuration comes from the base revision, never from the tree's
     # checked-out files: a pull request cannot change the rules that scan its own commits.
     try:
-        configuration = run(["git", "show", f"{base_ref}:.gitleaks.toml"], cwd=tree)
+        configuration = git_run(["show", f"{base_ref}:.gitleaks.toml"], cwd=tree)
     except RuntimeError:
         raise ValueError("gitleaks configuration missing on base") from None
     if not configuration.strip():
@@ -347,7 +378,7 @@ def scan_commits(tree: Path, base_ref: str, head_ref: str, head: str) -> bool:
         config.flush()
         run(["gitleaks", "git", str(tree), "--config", f"/proc/self/fd/{config.fileno()}",
              f"--log-opts={common}..{head_ref}", "--no-banner", "--redact"],
-            pass_fds=(config.fileno(),))
+            env=git_env(), pass_fds=(config.fileno(),))
     return True
 
 
@@ -356,9 +387,29 @@ class RefusingArgumentParser(argparse.ArgumentParser):
         raise ValueError(f"arguments invalid: {message}")
 
 
+class VerdictWriter:
+    """Buffer print's pieces until its complete verdict line can be committed."""
+
+    def __init__(self):
+        self.parts: list[str] = []
+        self.committed = False
+
+    def write(self, text: str) -> int:
+        self.parts.append(text)
+        if "\n" in text:
+            sys.stdout.write("".join(self.parts))
+            self.committed = True
+            self.parts.clear()
+        return len(text)
+
+    def flush(self) -> None:
+        if self.committed:
+            sys.stdout.flush()
+
+
 def main(argv: list[str] | None = None) -> int:
-    blocked = None
     result, verdict = 1, "GATE REFUSE command did not complete"
+    writer = VerdictWriter()
     try:
         with termination_handlers():
             try:
@@ -367,38 +418,32 @@ def main(argv: list[str] | None = None) -> int:
                 result, verdict = 128 + exc.signum, f"GATE REFUSE run interrupted by {signal.Signals(exc.signum).name}"
             except (Exception, SystemExit) as exc:
                 result, verdict = 1, f"GATE REFUSE command failed: {exc}"
-            finally:
-                # Keep signals deferred through handler restoration and verdict output.
-                # A pending signal before the verdict is emitted changes it to a refusal.
-                if current_thread() is main_thread():
-                    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
-    except Interrupted as exc:
-        result, verdict = 128 + exc.signum, f"GATE REFUSE run interrupted by {signal.Signals(exc.signum).name}"
-    except (Exception, SystemExit) as exc:
-        result, verdict = 1, f"GATE REFUSE command failed: {exc}"
-    finally:
-        try:
-            if blocked is not None:
-                pending = signal.sigpending().intersection(TERMINATION_SIGNALS)
-                if pending:
-                    signum = min(pending)
-                    for number in pending:
-                        signal.sigwait({number})
-                    result = 128 + signum
-                    verdict = f"GATE REFUSE run interrupted by {signal.Signals(signum).name}"
-            print(verdict, flush=True)
+            try:
+                # The handler remains active through the verdict write. A signal
+                # injected immediately before it replaces a prospective pass.
+                print(verdict, file=writer, flush=True)
+            except Interrupted as exc:
+                if not writer.committed:
+                    result = 128 + exc.signum
+                    verdict = f"GATE REFUSE run interrupted by {signal.Signals(exc.signum).name}"
+                    writer.parts.clear()
+                    print(verdict, file=writer, flush=True)
             if result == 0:
                 print("No persistent state remains after normal completion.", flush=True)
                 print(f"SIGKILL or power loss may leave one {SCAN_TEMP_PREFIX} directory under the system "
                       "temporary directory until operating-system temporary-file cleanup; it contains "
                       "only already-public pull request objects and no credentials.", flush=True)
                 print("Paths named in the pull request body are NOT checked by this command.", flush=True)
-        finally:
-            if blocked is not None:
-                # A signal arriving after the committed verdict cannot change that verdict.
-                for number in signal.sigpending().intersection(TERMINATION_SIGNALS):
-                    signal.sigwait({number})
-                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+    except Interrupted as exc:
+        if not writer.committed:
+            result, verdict = 128 + exc.signum, f"GATE REFUSE run interrupted by {signal.Signals(exc.signum).name}"
+            writer.parts.clear()
+            print(verdict, file=writer, flush=True)
+    except (Exception, SystemExit) as exc:
+        if not writer.committed:
+            result, verdict = 1, f"GATE REFUSE command failed: {exc}"
+            writer.parts.clear()
+            print(verdict, file=writer, flush=True)
     return result
 
 
@@ -420,9 +465,12 @@ def _main(argv: list[str] | None = None) -> int:
         if not re.fullmatch(r"[0-9a-f]{40}", args.expected_head):
             raise ValueError("arguments invalid: expected head must be a full 40-character lowercase SHA")
         data = gh_json(["pr", "view", str(args.pr), "--repo", args.repo, "--json",
-                        "body,additions,deletions,headRefOid,baseRefName"])
+                        "body,additions,deletions,headRefOid,baseRefName,baseRefOid"])
         head = data["headRefOid"]
         base_name = data["baseRefName"]
+        base_commit = data["baseRefOid"]
+        if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit):
+            raise ValueError("base commit unreadable")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         return 1, f"GATE REFUSE {exc}"
     # The remaining stages are independent: one failing must not hide another.
@@ -435,7 +483,9 @@ def _main(argv: list[str] | None = None) -> int:
         reasons.append(f"checks unreadable: {exc}")
     scan_result, scan_failed = False, False
     try:
-        with fetch_scan_refs(args.scan_tree, args.repo, args.pr, base_name) as (scan_repo, base_ref, head_ref):
+        with fetch_scan_refs(args.scan_tree, args.repo, args.pr, base_name) as (scan_repo, base_ref, head_ref, fetched_base):
+            if fetched_base != base_commit:
+                raise ValueError("PR base commit moved before scan")
             scan_result = scan_commits(scan_repo, base_ref, head_ref, head)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         scan_failed = True
@@ -446,10 +496,10 @@ def _main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         reasons.append(str(exc))
     try:
-        # Re-read all mutable verdict inputs: head, checks, counts, body, and base.
-        # The scan result is bound to the fetched head and immutable local refs.
+        # Re-read the complete snapshot used to decide and scan. Any movement
+        # invalidates the scan, including movement to another otherwise-green state.
         live = gh_json(["pr", "view", str(args.pr), "--repo", args.repo, "--json",
-                        "body,additions,deletions,headRefOid,baseRefName"])
+                        "body,additions,deletions,headRefOid,baseRefName,baseRefOid"])
         live_head = live["headRefOid"]
         if not isinstance(live_head, str) or not re.fullmatch(r"[0-9a-f]{40}", live_head):
             raise ValueError("head value malformed")
@@ -457,11 +507,18 @@ def _main(argv: list[str] | None = None) -> int:
             reasons.append(f"PR head {live_head} differs from expected head {args.expected_head}")
         if live.get("baseRefName") != base_name:
             reasons.append("PR base changed during scan")
+        if live.get("baseRefOid") != base_commit:
+            reasons.append("PR base commit changed during scan")
+        for field in ("body", "additions", "deletions"):
+            if live.get(field) != data.get(field) or type(live.get(field)) is not type(data.get(field)):
+                reasons.append(f"PR {field} changed during scan")
         try:
             live["statusCheckRollup"] = head_checks(args.repo, live_head)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             live["statusCheckRollup"] = None
             reasons.append(f"final checks unreadable: {exc}")
+        if live["statusCheckRollup"] != data["statusCheckRollup"]:
+            reasons.append("PR checks changed during scan")
         reasons += evaluate(live, scan_clean=lambda: scan_result or scan_failed,
                             size_limit=args.size_limit)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
