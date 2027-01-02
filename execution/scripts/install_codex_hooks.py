@@ -33,6 +33,7 @@ MANAGED_SCRIPT_NAMES = frozenset(
         "rule_injection_gate.py",
         "sibling_repo_worktree_guard.py",
         "gmail_send_gate.py",
+        "gmail_pass_cleanup.py",
         "git_stash_guard.py",
         "gh_identity_guard.py",
         "credential_read_guard.py",
